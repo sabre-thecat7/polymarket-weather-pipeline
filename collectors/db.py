@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS station_daily (
 CREATE TABLE IF NOT EXISTS market_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     fetch_ts TEXT NOT NULL,
+    city TEXT NOT NULL,
     market_date TEXT NOT NULL,
     bucket_label TEXT NOT NULL,
     bucket_mid_f REAL,
@@ -86,7 +87,7 @@ CREATE TABLE IF NOT EXISTS market_snapshots (
     clob_token_yes TEXT,
     lifecycle TEXT,
     is_favorite INTEGER DEFAULT 0,
-    UNIQUE(fetch_ts, market_date, bucket_label)
+    UNIQUE(fetch_ts, market_date, city, bucket_label)
 );
 
 CREATE TABLE IF NOT EXISTS collector_log (
@@ -103,7 +104,7 @@ CREATE INDEX IF NOT EXISTS idx_nwp_valid ON nwp_forecasts(valid_date, model);
 CREATE INDEX IF NOT EXISTS idx_nwp_fetch ON nwp_forecasts(fetch_ts);
 CREATE INDEX IF NOT EXISTS idx_obs_station_time ON station_obs_hourly(station, obs_time);
 CREATE INDEX IF NOT EXISTS idx_daily_station ON station_daily(station, date);
-CREATE INDEX IF NOT EXISTS idx_market_date ON market_snapshots(market_date, fetch_ts);
+CREATE INDEX IF NOT EXISTS idx_market_date ON market_snapshots(market_date, city, fetch_ts);
 CREATE INDEX IF NOT EXISTS idx_log_ts ON collector_log(ts, collector);
 """
 

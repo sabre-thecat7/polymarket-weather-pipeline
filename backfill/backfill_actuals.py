@@ -1,0 +1,136 @@
+"""
+Backfill historical daily highs/lows from IEM for all stations.
+Covers Jan 1 2025 to present. Run once.
+
+Usage: python -m backfill.backfill_actuals
+"""
+
+import csv
+import io
+import sys
+import os
+from datetime import datetime, timezone
+
+import httpx
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config import STATIONS, USER_AGENT
+from collectors.db import get_db, init_db, log_collection
+
+IEM_DAILY_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/daily.py"
+
+START_YEAR = 2025
+START_MONTH = 1
+START_DAY = 1
+
+# IEM network codes per station
+STATION_NETWORKS = {
+    "KLGA": "NY_ASOS", "KEWR": "NJ_ASOS", "KJFK": "NY_ASOS",
+    "KNYC": "NY_ASOS", "KTEB": "NJ_ASOS", "KPHL": "PA_ASOS",
+    "KALB": "NY_ASOS", "KISP": "NY_ASOS",
+}
+
+
+def backfill_station_daily(station_icao, iem_id):
+    """Fetch daily summaries from IEM daily.py for one station."""
+    now = datetime.now(timezone.utc)
+    network = STATION_NETWORKS.get(station_icao, "NY_ASOS")
+
+    params = {
+        "station": iem_id,
+        "network": network,
+        "year1": str(START_YEAR),
+        "month1": str(START_MONTH),
+        "day1": str(START_DAY),
+        "year2": now.strftime("%Y"),
+        "month2": now.strftime("%m"),
+        "day2": now.strftime("%d"),
+        "format": "comma",
+    }
+
+    client = httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=60)
+    try:
+        resp = client.get(IEM_DAILY_URL, params=params)
+        resp.raise_for_status()
+    finally:
+        client.close()
+
+    cleaned = "\n".join(
+        line for line in resp.text.splitlines() if not line.startswith("#")
+    )
+    reader = csv.DictReader(io.StringIO(cleaned))
+
+    rows = []
+    for rec in reader:
+        date = rec.get("day")
+        if not date:
+            continue
+        rows.append((
+            station_icao,
+            date,
+            _float(rec.get("max_temp_f")),
+            _float(rec.get("min_temp_f")),
+            _float(rec.get("max_wind_speed_kts")),
+            _int(rec.get("avg_wind_drct")),
+            _float(rec.get("precip_in")),
+            "iem",
+        ))
+
+    return rows
+
+
+def main():
+    init_db()
+    total = 0
+
+    for icao, info in STATIONS.items():
+        print(f"Backfilling {icao}...")
+        try:
+            rows = backfill_station_daily(icao, info["iem_id"])
+            if not rows:
+                print(f"  {icao}: no data returned")
+                continue
+
+            conn = get_db()
+            try:
+                cur = conn.executemany(
+                    "INSERT OR IGNORE INTO station_daily "
+                    "(station, date, max_temp_f, min_temp_f, max_wind_kt, "
+                    "dominant_wind_dir, total_precip_in, source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                conn.commit()
+                inserted = cur.rowcount
+                total += inserted
+                print(f"  {icao}: {inserted} days inserted ({len(rows)} fetched)")
+            finally:
+                conn.close()
+        except Exception as e:
+            print(f"  {icao}: ERROR — {e}")
+
+    log_collection("backfill_actuals", "ok",
+                   f"all stations from {START_YEAR}-{START_MONTH:02d}-{START_DAY:02d}", total)
+    print(f"\nBackfill complete: {total} total daily rows inserted")
+
+
+def _float(val):
+    if val is None or val == "" or val == "M" or val == "None":
+        return None
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _int(val):
+    if val is None or val == "" or val == "M" or val == "None":
+        return None
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return None
+
+
+if __name__ == "__main__":
+    main()
