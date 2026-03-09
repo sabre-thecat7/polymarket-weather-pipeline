@@ -1,0 +1,18 @@
+[project]
+name = "polymarket-weather"
+version = "0.1.0"
+description = "Weather trading system for Polymarket temperature markets"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "apscheduler>=3.10,<4",
+    "py-clob-client>=0.18",
+    "web3>=7.14.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]

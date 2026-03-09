@@ -1,8 +1,18 @@
 """Shared constants for the weather data pipeline."""
 
+import logging
 import os
 
-DB_PATH = os.path.expanduser("~/polymarket/weather_trading.db")
+
+def setup_logging(level=logging.INFO):
+    """Configure structured logging for the pipeline."""
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 
 KLGA = {"lat": 40.7731, "lon": -73.8712}
 
@@ -17,7 +27,7 @@ STATIONS = {
     "KISP": {"lat": 40.7952, "lon": -73.1002, "iem_id": "ISP", "role": "coastal"},
 }
 
-NWP_MODELS = ["gfs_seamless", "ecmwf_ifs04", "ncep_hrrr_conus", "ncep_nbm_conus"]
+NWP_MODELS = ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"]
 ENSEMBLE_MODELS = ["gfs_seamless", "ecmwf_ifs025"]
 
 OPEN_METEO_BASE = "https://api.open-meteo.com/v1"

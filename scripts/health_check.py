@@ -1,0 +1,413 @@
+"""
+Health check for the weather data pipeline.
+
+Checks collector freshness, data quality, coverage gaps, and DB integrity.
+Exit code 0 = healthy, 1 = warnings, 2 = critical.
+
+Usage: uv run python -m scripts.health_check [--verbose]
+"""
+
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from collectors.db import get_db
+
+VERBOSE = "--verbose" in sys.argv or "-v" in sys.argv
+
+# Max minutes since last successful collection before alerting.
+COLLECTOR_THRESHOLDS = {
+    "forecast": 90,     # runs every 60 min
+    "ensemble": 420,    # runs every 6h
+    "station": 90,      # runs every 60 min
+    "market": 45,       # runs every 30 min
+}
+
+# Minimum expected rows per collection cycle.
+MIN_ROWS_PER_RUN = {
+    "forecast": 3,      # 3 models × N dates
+    "ensemble": 2,      # 2 models
+    "station": 1,       # at least 1 station
+    "market": 9,        # at least 1 event × 9 buckets
+}
+
+
+def _section(title):
+    print(f"\n{'─' * 50}")
+    print(f"  {title}")
+    print(f"{'─' * 50}")
+
+
+def check_collector_freshness(conn, issues):
+    """Check each collector has run recently and successfully."""
+    _section("COLLECTOR STATUS")
+
+    for collector, max_minutes in COLLECTOR_THRESHOLDS.items():
+        # Last successful run.
+        ok_row = conn.execute(
+            "SELECT ts, rows_inserted FROM collector_log "
+            "WHERE collector = ? AND status = 'ok' "
+            "ORDER BY ts DESC LIMIT 1",
+            (collector,),
+        ).fetchone()
+
+        # Last run of any status.
+        last_row = conn.execute(
+            "SELECT ts, status, message FROM collector_log "
+            "WHERE collector = ? ORDER BY ts DESC LIMIT 1",
+            (collector,),
+        ).fetchone()
+
+        if not ok_row:
+            issues.append(("CRIT", f"{collector}: never completed successfully"))
+            print(f"  {collector:>10}  ✗ NEVER RUN")
+            continue
+
+        ts, rows = ok_row
+        minutes_ago = conn.execute(
+            "SELECT CAST((julianday('now') - julianday(?)) * 1440 AS INTEGER)",
+            (ts,),
+        ).fetchone()[0]
+
+        # Check if last run was an error (even if a previous one was ok).
+        last_ts, last_status, last_msg = last_row
+        if last_status != "ok" and last_ts != ts:
+            issues.append(("WARN", f"{collector}: last run errored — {last_msg}"))
+
+        min_rows = MIN_ROWS_PER_RUN.get(collector, 1)
+        row_flag = ""
+        if rows < min_rows:
+            issues.append(("WARN", f"{collector}: only {rows} rows (expected ≥{min_rows})"))
+            row_flag = f" ⚠ low"
+
+        if minutes_ago > max_minutes:
+            issues.append(("CRIT", f"{collector}: stale — {minutes_ago}m ago (limit {max_minutes}m)"))
+            print(f"  {collector:>10}  ✗ STALE  {minutes_ago}m ago  ({rows} rows{row_flag})")
+        else:
+            print(f"  {collector:>10}  ✓  {minutes_ago}m ago  ({rows} rows{row_flag})")
+
+    # Recent error rate.
+    error_count = conn.execute(
+        "SELECT COUNT(*) FROM collector_log "
+        "WHERE status != 'ok' AND ts > datetime('now', '-24 hours')"
+    ).fetchone()[0]
+    if error_count > 0:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM collector_log "
+            "WHERE ts > datetime('now', '-24 hours')"
+        ).fetchone()[0]
+        pct = error_count / total * 100 if total else 0
+        print(f"\n  Errors (24h): {error_count}/{total} ({pct:.0f}%)")
+        if pct > 20:
+            issues.append(("WARN", f"High error rate: {pct:.0f}% in last 24h"))
+
+
+def check_table_sizes(conn, issues):
+    """Report table row counts and flag anomalies."""
+    _section("TABLE SIZES")
+
+    # Table names are hardcoded constants — validated against known set.
+    KNOWN_TABLES = frozenset({
+        "nwp_forecasts", "ensemble_forecasts", "station_obs_hourly",
+        "station_daily", "market_snapshots", "order_log",
+        "collector_log", "raw_responses",
+    })
+    tables = [
+        ("nwp_forecasts", 100),
+        ("ensemble_forecasts", 50),
+        ("station_obs_hourly", 100),
+        ("station_daily", 50),
+        ("market_snapshots", 100),
+        ("order_log", 0),
+        ("collector_log", 10),
+        ("raw_responses", 50),
+    ]
+
+    for table, min_expected in tables:
+        if table not in KNOWN_TABLES:
+            continue
+        try:
+            count = conn.execute(f"SELECT COUNT(*) FROM [{table}]").fetchone()[0]
+        except Exception as e:
+            count = 0
+            if VERBOSE:
+                print(f"  {table}: query failed — {e}")
+        flag = " ⚠ low" if count < min_expected else ""
+        print(f"  {table:>22}: {count:>8,} rows{flag}")
+        if count < min_expected and min_expected > 0:
+            issues.append(("WARN", f"{table}: only {count} rows (expected ≥{min_expected})"))
+
+
+def check_data_freshness(conn, issues):
+    """Check that key tables have recent data."""
+    _section("DATA FRESHNESS")
+
+    # Hardcoded table/column pairs — safe from injection.
+    FRESHNESS_QUERIES = {
+        "nwp_forecasts:fetch_ts": "SELECT MAX(fetch_ts) FROM nwp_forecasts",
+        "ensemble_forecasts:fetch_ts": "SELECT MAX(fetch_ts) FROM ensemble_forecasts",
+        "station_obs_hourly:obs_time": "SELECT MAX(obs_time) FROM station_obs_hourly",
+        "station_daily:date": "SELECT MAX(date) FROM station_daily",
+        "market_snapshots:fetch_ts": "SELECT MAX(fetch_ts) FROM market_snapshots",
+    }
+    checks = [
+        ("nwp_forecasts:fetch_ts", "Latest NWP fetch", True),
+        ("ensemble_forecasts:fetch_ts", "Latest ensemble fetch", True),
+        ("station_obs_hourly:obs_time", "Latest station obs", True),
+        ("station_daily:date", "Latest daily summary", False),
+        ("market_snapshots:fetch_ts", "Latest market snapshot", True),
+    ]
+
+    for key, label, show_age in checks:
+        table = key.split(":")[0]
+        row = conn.execute(FRESHNESS_QUERIES[key]).fetchone()
+        latest = row[0] if row else None
+        if latest:
+            if show_age:
+                minutes_ago = conn.execute(
+                    "SELECT CAST((julianday('now') - julianday(?)) * 1440 AS INTEGER)",
+                    (latest,),
+                ).fetchone()[0]
+                if minutes_ago >= 0:
+                    age = f"{minutes_ago}m ago" if minutes_ago < 120 else f"{minutes_ago // 60}h ago"
+                else:
+                    age = f"+{-minutes_ago // 60}h ahead"
+                print(f"  {label:>25}: {latest}  ({age})")
+            else:
+                print(f"  {label:>25}: {latest}")
+        else:
+            print(f"  {label:>25}: NO DATA")
+            issues.append(("CRIT", f"{table}: no data at all"))
+
+
+def check_coverage_gaps(conn, issues):
+    """Check for missing dates in station_daily and nwp_forecasts."""
+    _section("COVERAGE GAPS")
+
+    # Station daily gaps for KLGA (last 7 days).
+    gaps = conn.execute("""
+        WITH RECURSIVE dates(d) AS (
+            SELECT date('now', '-7 days')
+            UNION ALL
+            SELECT date(d, '+1 day') FROM dates WHERE d < date('now', '-1 day')
+        )
+        SELECT d FROM dates
+        WHERE d NOT IN (
+            SELECT date FROM station_daily WHERE station = 'KLGA'
+        )
+        ORDER BY d
+    """).fetchall()
+
+    if gaps:
+        gap_dates = ", ".join(r[0] for r in gaps)
+        print(f"  KLGA daily missing: {gap_dates}")
+        issues.append(("WARN", f"KLGA daily gaps (7d): {gap_dates}"))
+    else:
+        print(f"  KLGA daily: complete (last 7 days)")
+
+    # NWP forecast gaps (last 3 days, should have all 3 models).
+    model_gaps = conn.execute("""
+        WITH RECURSIVE dates(d) AS (
+            SELECT date('now', '-3 days')
+            UNION ALL
+            SELECT date(d, '+1 day') FROM dates WHERE d < date('now')
+        )
+        SELECT d, GROUP_CONCAT(DISTINCT model) AS models,
+               COUNT(DISTINCT model) AS n_models
+        FROM dates
+        LEFT JOIN nwp_forecasts ON valid_date = d
+        GROUP BY d
+        HAVING n_models < 3
+        ORDER BY d
+    """).fetchall()
+
+    if model_gaps:
+        for d, models, n in model_gaps:
+            present = models or "none"
+            print(f"  NWP {d}: only {n}/3 models ({present})")
+        issues.append(("WARN", f"NWP model gaps in last 3 days"))
+    else:
+        print(f"  NWP forecasts: all 3 models present (last 3 days)")
+
+    # Market snapshot gaps (should have NYC for upcoming dates).
+    nyc_dates = conn.execute("""
+        SELECT DISTINCT market_date FROM market_snapshots
+        WHERE city = 'NYC' AND market_date >= date('now')
+        ORDER BY market_date
+    """).fetchall()
+
+    if nyc_dates:
+        dates_str = ", ".join(r[0] for r in nyc_dates)
+        print(f"  NYC markets active: {dates_str}")
+    else:
+        print(f"  NYC markets: NO UPCOMING DATES")
+        issues.append(("WARN", "No upcoming NYC market data"))
+
+
+def check_data_quality(conn, issues):
+    """Spot-check data quality — NULL rates, outliers, stale rollups."""
+    _section("DATA QUALITY")
+
+    # Temp readings per source in recent station obs.
+    # IEM ASOS returns many M (NULL) fields — that's normal.
+    # We care about having *some* non-NULL temps from at least one source.
+    source_check = conn.execute("""
+        SELECT source,
+               COUNT(*) AS total,
+               SUM(CASE WHEN temp_f IS NOT NULL THEN 1 ELSE 0 END) AS valid
+        FROM station_obs_hourly
+        WHERE station = 'KLGA'
+        AND obs_time > datetime('now', '-24 hours')
+        GROUP BY source
+    """).fetchall()
+
+    total_valid = 0
+    for source, total, valid in source_check:
+        total_valid += valid
+        print(f"  KLGA {source} (24h): {valid}/{total} temps")
+
+    if not source_check:
+        print(f"  KLGA obs (24h): NO DATA")
+        issues.append(("CRIT", "No KLGA obs in last 24h"))
+    elif total_valid < 12:
+        issues.append(("WARN", f"KLGA: only {total_valid} valid temp readings in 24h"))
+
+    # Stale obs_rollup entries (should have been upgraded to iem).
+    stale_rollups = conn.execute("""
+        SELECT COUNT(*) FROM station_daily
+        WHERE source = 'obs_rollup'
+        AND station = 'KLGA'
+        AND date < date('now', '-3 days')
+    """).fetchone()[0]
+
+    if stale_rollups > 0:
+        print(f"  Stale obs_rollups (KLGA, >3d old): {stale_rollups} ⚠")
+        issues.append(("WARN", f"{stale_rollups} stale obs_rollup entries not upgraded to IEM"))
+    else:
+        print(f"  obs_rollup→iem upgrades: all current")
+
+    # Temperature outlier check (KLGA readings outside -20 to 120°F).
+    outliers = conn.execute("""
+        SELECT COUNT(*) FROM station_obs_hourly
+        WHERE station = 'KLGA'
+        AND (temp_f < -20 OR temp_f > 120)
+    """).fetchone()[0]
+
+    if outliers > 0:
+        print(f"  KLGA temp outliers: {outliers} readings outside [-20, 120]°F ⚠")
+        issues.append(("WARN", f"{outliers} KLGA temp outliers"))
+    else:
+        print(f"  KLGA temp range: all within bounds")
+
+    # Market snapshot: check for missing clob_token_no.
+    missing_tokens = conn.execute("""
+        SELECT COUNT(*) FROM market_snapshots
+        WHERE fetch_ts = (SELECT MAX(fetch_ts) FROM market_snapshots)
+        AND clob_token_no IS NULL
+    """).fetchone()[0]
+
+    if missing_tokens > 0:
+        print(f"  Latest snapshot missing clob_token_no: {missing_tokens} rows ⚠")
+        issues.append(("WARN", f"{missing_tokens} market rows missing NO token"))
+    else:
+        print(f"  Market tokens: YES and NO both populated")
+
+
+def check_db_integrity(conn, issues):
+    """Run SQLite integrity checks."""
+    _section("DB INTEGRITY")
+
+    result = conn.execute("PRAGMA integrity_check").fetchone()[0]
+    if result == "ok":
+        print(f"  SQLite integrity: ok")
+    else:
+        print(f"  SQLite integrity: FAILED — {result}")
+        issues.append(("CRIT", f"DB integrity check failed: {result}"))
+
+    # DB file size.
+    from config import DB_PATH
+    size_mb = os.path.getsize(DB_PATH) / (1024 * 1024)
+    print(f"  DB size: {size_mb:.1f} MB")
+    if size_mb > 500:
+        issues.append(("WARN", f"DB size {size_mb:.0f} MB — consider archiving old data"))
+
+    # WAL size.
+    wal_path = DB_PATH + "-wal"
+    if os.path.exists(wal_path):
+        wal_mb = os.path.getsize(wal_path) / (1024 * 1024)
+        print(f"  WAL size: {wal_mb:.1f} MB")
+        if wal_mb > 50:
+            issues.append(("WARN", f"WAL file {wal_mb:.0f} MB — consider checkpoint"))
+
+
+def check_scheduler(issues):
+    """Check if the scheduler process is running."""
+    _section("SCHEDULER")
+
+    import subprocess
+    result = subprocess.run(
+        ["pgrep", "-f", "scheduler.py"],
+        capture_output=True, text=True,
+    )
+    pids = result.stdout.strip().split("\n") if result.stdout.strip() else []
+    # Filter out our own process.
+    pids = [p for p in pids if p]
+
+    if len(pids) >= 2:  # parent + child
+        print(f"  Scheduler: running (PIDs: {', '.join(pids)})")
+    elif len(pids) == 1:
+        print(f"  Scheduler: running (PID: {pids[0]})")
+    else:
+        print(f"  Scheduler: NOT RUNNING ✗")
+        issues.append(("CRIT", "Scheduler process not found"))
+
+
+def check_health():
+    issues = []
+
+    print("=" * 50)
+    print("  PIPELINE HEALTH CHECK")
+    print("=" * 50)
+
+    conn = get_db()
+    try:
+        check_collector_freshness(conn, issues)
+        check_table_sizes(conn, issues)
+        check_data_freshness(conn, issues)
+        check_coverage_gaps(conn, issues)
+        check_data_quality(conn, issues)
+        check_db_integrity(conn, issues)
+    finally:
+        conn.close()
+
+    check_scheduler(issues)
+
+    # Summary.
+    _section("SUMMARY")
+
+    crits = [i for i in issues if i[0] == "CRIT"]
+    warns = [i for i in issues if i[0] == "WARN"]
+
+    if crits:
+        print(f"\n  CRITICAL ({len(crits)}):")
+        for _, msg in crits:
+            print(f"    ✗ {msg}")
+
+    if warns:
+        print(f"\n  WARNINGS ({len(warns)}):")
+        for _, msg in warns:
+            print(f"    ⚠ {msg}")
+
+    if not issues:
+        print(f"\n  All checks passed. Pipeline is healthy.")
+        return 0
+    elif crits:
+        return 2
+    else:
+        return 1
+
+
+if __name__ == "__main__":
+    exit_code = check_health()
+    sys.exit(exit_code)

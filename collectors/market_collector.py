@@ -4,6 +4,7 @@ Runs every 30 minutes. Captures all active "Highest Temperature in <City>" marke
 """
 
 import json
+import logging
 import re
 import sys
 import os
@@ -13,7 +14,9 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import GAMMA_API, USER_AGENT
-from collectors.db import get_db, log_collection
+from collectors.db import open_db, log_collection, fetch_with_retry
+
+log = logging.getLogger(__name__)
 
 TITLE_PATTERN = re.compile(r"highest temperature in (.+?) on (.+)\?", re.IGNORECASE)
 BUCKET_RANGE = re.compile(r"([\d.]+)\s*[-–]\s*([\d.]+)")
@@ -31,7 +34,8 @@ def fetch_temperature_events(client):
     limit = 50
 
     for _ in range(MAX_PAGES):
-        resp = client.get(
+        resp = fetch_with_retry(
+            client,
             f"{GAMMA_API}/events",
             params={
                 "tag_id": WEATHER_TAG_ID,
@@ -42,7 +46,6 @@ def fetch_temperature_events(client):
             },
             timeout=30,
         )
-        resp.raise_for_status()
         batch = resp.json()
         if not batch:
             break
@@ -130,14 +133,12 @@ def collect_markets():
     errors = []
     fetch_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    client = httpx.Client(
+    with httpx.Client(
         headers={"User-Agent": USER_AGENT},
         follow_redirects=True,
-    )
-
-    try:
+    ) as client:
         events = fetch_temperature_events(client)
-        print(f"  Found {len(events)} active temperature events")
+        log.info("Found %d active temperature events", len(events))
 
         for event in events:
             try:
@@ -161,8 +162,8 @@ def collect_markets():
                     else:
                         prices = prices_raw or []
 
-                    yes_price = float(prices[0]) if len(prices) > 0 else None
-                    no_price = float(prices[1]) if len(prices) > 1 else None
+                    yes_price = _bounded_price(prices[0]) if len(prices) > 0 else None
+                    no_price = _bounded_price(prices[1]) if len(prices) > 1 else None
 
                     volume = _float(mkt.get("volume"))
                     condition_id = mkt.get("conditionId", mkt.get("condition_id"))
@@ -173,6 +174,7 @@ def collect_markets():
                         except (json.JSONDecodeError, TypeError):
                             clob_tokens = []
                     clob_token_yes = clob_tokens[0] if clob_tokens else None
+                    clob_token_no = clob_tokens[1] if len(clob_tokens) > 1 else None
 
                     rows.append([
                         fetch_ts,
@@ -187,6 +189,7 @@ def collect_markets():
                         clob_token_yes,
                         lifecycle,
                         0,  # is_favorite
+                        clob_token_no,
                     ])
 
                 # Mark the highest-priced bucket as favorite
@@ -195,42 +198,49 @@ def collect_markets():
                         range(len(rows)),
                         key=lambda i: rows[i][5] or 0,  # yes_price
                     )
-                    rows[max_idx][11] = 1
+                    rows[max_idx][11] = 1  # is_favorite index
 
                 inserted = _insert_snapshots(rows)
                 total_inserted += inserted
-                print(f"  {city} {market_date} [{lifecycle}]: {inserted} buckets")
+                log.info("%s %s [%s]: %d buckets", city, market_date, lifecycle, inserted)
 
-            except Exception as e:
+            except (httpx.HTTPError, ValueError, KeyError) as e:
                 title = event.get("title", "?")
                 errors.append(f"{title}: {e}")
-                print(f"  {title}: ERROR — {e}")
-    finally:
-        client.close()
+                log.error("%s: %s", title, e)
 
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
     log_collection("market", status, msg, total_inserted)
-    print(f"Market collection done: {total_inserted} rows, status={status}")
+    log.info("Market collection done: %d rows, status=%s", total_inserted, status)
     return total_inserted
 
 
 def _insert_snapshots(rows):
     if not rows:
         return 0
-    conn = get_db()
-    try:
+    with open_db() as conn:
         cur = conn.executemany(
             "INSERT OR IGNORE INTO market_snapshots "
             "(fetch_ts, city, market_date, bucket_label, bucket_mid_f, yes_price, "
-            "no_price, volume, condition_id, clob_token_yes, lifecycle, is_favorite) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "no_price, volume, condition_id, clob_token_yes, lifecycle, is_favorite, "
+            "clob_token_no) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rows,
         )
         conn.commit()
         return cur.rowcount
-    finally:
-        conn.close()
+
+
+def _bounded_price(val):
+    """Parse a price value, returning None if outside [0, 1]."""
+    try:
+        p = float(val)
+    except (ValueError, TypeError):
+        return None
+    if p < 0 or p > 1:
+        return None
+    return p
 
 
 def _float(val):
@@ -243,4 +253,6 @@ def _float(val):
 
 
 if __name__ == "__main__":
+    from config import setup_logging
+    setup_logging()
     collect_markets()

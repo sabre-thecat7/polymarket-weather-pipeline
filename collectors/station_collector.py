@@ -5,15 +5,19 @@ Primary: KLGA. Cross-checks: KEWR, KJFK, KNYC, KTEB, KPHL, KALB, KISP.
 
 import csv
 import io
+import logging
 import sys
 import os
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import STATIONS, IEM_BASE, NWS_BASE, USER_AGENT
-from collectors.db import get_db, log_collection
+from collectors.db import open_db, log_collection, fetch_with_retry
+
+log = logging.getLogger(__name__)
 
 
 def fetch_iem_hourly(client, station_icao, iem_id):
@@ -36,8 +40,7 @@ def fetch_iem_hourly(client, station_icao, iem_id):
         "day2": now.strftime("%d"),
     }
 
-    resp = client.get(IEM_BASE, params=params, timeout=30)
-    resp.raise_for_status()
+    resp = fetch_with_retry(client, IEM_BASE, params=params, timeout=30)
 
     rows = []
     # IEM prefixes responses with #DEBUG comment lines — strip them
@@ -70,8 +73,7 @@ def fetch_iem_hourly(client, station_icao, iem_id):
 def fetch_nws_latest(client, station_icao):
     """Fetch latest observation from NWS API for one station."""
     url = f"{NWS_BASE}/stations/{station_icao}/observations/latest"
-    resp = client.get(url, timeout=30)
-    resp.raise_for_status()
+    resp = fetch_with_retry(client, url, timeout=30)
     data = resp.json()
 
     props = data.get("properties", {})
@@ -125,47 +127,281 @@ def collect_stations():
     total_inserted = 0
     errors = []
 
-    client = httpx.Client(
+    with httpx.Client(
         headers={"User-Agent": USER_AGENT, "Accept": "application/geo+json"},
         follow_redirects=True,
-    )
-
-    try:
+    ) as client:
         for icao, info in STATIONS.items():
             # IEM hourly
             try:
                 rows = fetch_iem_hourly(client, icao, info["iem_id"])
                 inserted = _insert_obs(rows)
                 total_inserted += inserted
-                print(f"  {icao} IEM: {inserted} rows inserted")
-            except Exception as e:
+                log.info("%s IEM: %d rows inserted", icao, inserted)
+            except (httpx.HTTPError, ValueError, KeyError) as e:
                 errors.append(f"{icao}/iem: {e}")
-                print(f"  {icao} IEM: ERROR — {e}")
+                log.error("%s IEM: %s", icao, e)
 
             # NWS latest
             try:
                 rows = fetch_nws_latest(client, icao)
                 inserted = _insert_obs(rows)
                 total_inserted += inserted
-                print(f"  {icao} NWS: {inserted} rows inserted")
-            except Exception as e:
+                log.info("%s NWS: %d rows inserted", icao, inserted)
+            except (httpx.HTTPError, ValueError, KeyError) as e:
                 errors.append(f"{icao}/nws: {e}")
-                print(f"  {icao} NWS: ERROR — {e}")
-    finally:
-        client.close()
+                log.error("%s NWS: %s", icao, e)
+
+        # Roll up hourly obs into daily summaries for any missing dates.
+        try:
+            rollup_count = rollup_daily()
+            total_inserted += rollup_count
+        except (ValueError,) as e:
+            errors.append(f"rollup: {e}")
+            log.error("Daily rollup: %s", e)
+
+        # Retry IEM daily for dates that only have obs_rollup.
+        try:
+            retry_count = retry_iem_daily(client)
+            total_inserted += retry_count
+        except (httpx.HTTPError, ValueError, KeyError) as e:
+            errors.append(f"iem_daily_retry: {e}")
+            log.error("IEM daily retry: %s", e)
 
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
     log_collection("station", status, msg, total_inserted)
-    print(f"Station collection done: {total_inserted} rows, status={status}")
+    log.info("Station collection done: %d rows, status=%s", total_inserted, status)
     return total_inserted
+
+
+def _et_offset_hours():
+    """Return current UTC→ET offset as a string like '-4 hours' or '-5 hours'.
+    Handles EST/EDT automatically via system timezone data."""
+    now = datetime.now(timezone.utc)
+    et_offset = now.astimezone(ZoneInfo("America/New_York")).utcoffset()
+    hours = int(et_offset.total_seconds() // 3600)
+    return f"{hours} hours"
+
+
+def rollup_daily():
+    """
+    Synthesize station_daily rows from station_obs_hourly for dates
+    that have hourly obs but no daily summary yet.
+
+    Handles mixed timestamp formats:
+      - IEM: local ET strings like '2026-03-09 14:51'
+      - NWS: UTC ISO strings like '2026-03-09T19:45:00+00:00'
+
+    We normalize to ET local date using:
+      - IEM (no '+'/T with +): date(obs_time) — already local
+      - NWS (contains '+'): date(obs_time, offset) — UTC to ET
+
+    Only rolls up dates that are complete (yesterday or earlier) with
+    >= 18 hourly obs to avoid partial days.
+    """
+    et_offset = _et_offset_hours()
+    with open_db() as conn:
+        rows = conn.execute("""
+            WITH obs_local AS (
+                SELECT station, temp_f, wind_speed_kt,
+                       CASE
+                           WHEN obs_time LIKE '%+%'
+                           THEN date(obs_time, ?)
+                           ELSE date(obs_time)
+                       END AS local_date
+                FROM station_obs_hourly
+                WHERE temp_f IS NOT NULL
+            ),
+            hourly_days AS (
+                SELECT station,
+                       local_date,
+                       MAX(temp_f) AS max_temp_f,
+                       MIN(temp_f) AS min_temp_f,
+                       MAX(wind_speed_kt) AS max_wind_kt,
+                       COUNT(*) AS obs_count
+                FROM obs_local
+                WHERE local_date < date('now', ?)
+                GROUP BY station, local_date
+                HAVING obs_count >= 18
+            )
+            SELECT h.station, h.local_date, h.max_temp_f, h.min_temp_f,
+                   h.max_wind_kt
+            FROM hourly_days h
+            LEFT JOIN station_daily d
+              ON h.station = d.station
+             AND h.local_date = d.date
+             AND d.source = 'obs_rollup'
+            LEFT JOIN station_daily iem
+              ON h.station = iem.station
+             AND h.local_date = iem.date
+             AND iem.source = 'iem'
+            WHERE d.id IS NULL
+              AND iem.id IS NULL
+            ORDER BY h.station, h.local_date
+        """, [et_offset, et_offset]).fetchall()
+
+        if not rows:
+            updated = _update_stale_rollups(conn, et_offset)
+            return updated
+
+        cur = conn.executemany(
+            "INSERT OR IGNORE INTO station_daily "
+            "(station, date, max_temp_f, min_temp_f, max_wind_kt, "
+            "dominant_wind_dir, total_precip_in, source) "
+            "VALUES (?, ?, ?, ?, ?, NULL, NULL, 'obs_rollup')",
+            rows,
+        )
+        conn.commit()
+        inserted = cur.rowcount
+        if inserted:
+            log.info("Daily rollup: %d days synthesized from hourly obs", inserted)
+
+        updated = _update_stale_rollups(conn, et_offset)
+        return inserted + updated
+
+
+def _update_stale_rollups(conn, et_offset):
+    """
+    Update obs_rollup rows where the hourly max has changed
+    (e.g., rollup ran on a partial day that's now complete).
+    """
+    rows = conn.execute("""
+        WITH obs_local AS (
+            SELECT station, temp_f,
+                   CASE
+                       WHEN obs_time LIKE '%+%'
+                       THEN date(obs_time, ?)
+                       ELSE date(obs_time)
+                   END AS local_date
+            FROM station_obs_hourly
+            WHERE temp_f IS NOT NULL
+        ),
+        hourly_max AS (
+            SELECT station, local_date, MAX(temp_f) AS hourly_max_f
+            FROM obs_local
+            WHERE local_date < date('now', ?)
+            GROUP BY station, local_date
+        )
+        SELECT d.id, h.hourly_max_f
+        FROM station_daily d
+        JOIN hourly_max h
+          ON d.station = h.station AND d.date = h.local_date
+        WHERE d.source = 'obs_rollup'
+          AND ABS(d.max_temp_f - h.hourly_max_f) > 0.1
+    """, [et_offset, et_offset]).fetchall()
+
+    if not rows:
+        return 0
+
+    for row_id, new_max in rows:
+        conn.execute(
+            "UPDATE station_daily SET max_temp_f = ? WHERE id = ?",
+            [new_max, row_id],
+        )
+    conn.commit()
+    if rows:
+        log.info("Daily rollup: %d stale rows updated", len(rows))
+    return len(rows)
+
+
+IEM_DAILY_API = "https://mesonet.agron.iastate.edu/api/1/daily.json"
+
+
+def retry_iem_daily(client):
+    """
+    Replace obs_rollup entries with authoritative IEM daily summaries.
+
+    Polls the IEM daily JSON API for dates that only have obs_rollup
+    source. When IEM has the real value, updates station_daily.
+    """
+    with open_db() as conn:
+        rollup_dates = conn.execute("""
+            SELECT r.station, r.date, r.id, r.max_temp_f
+            FROM station_daily r
+            WHERE r.source = 'obs_rollup'
+            AND NOT EXISTS (
+                SELECT 1 FROM station_daily d
+                WHERE d.station = r.station AND d.date = r.date
+                AND d.source = 'iem'
+            )
+            ORDER BY r.date
+        """).fetchall()
+
+        if not rollup_dates:
+            return 0
+
+        # Group by station to minimize API calls.
+        by_station = {}
+        for station, date, row_id, old_max in rollup_dates:
+            if station not in by_station:
+                by_station[station] = []
+            by_station[station].append((date, row_id, old_max))
+
+        updated = 0
+        for station, entries in by_station.items():
+            info = STATIONS.get(station)
+            if not info:
+                continue
+            iem_id = info["iem_id"]
+
+            dates = [e[0] for e in entries]
+            min_date = min(dates)
+            max_date = max(dates)
+
+            try:
+                resp = fetch_with_retry(
+                    client,
+                    IEM_DAILY_API,
+                    params={
+                        "station": iem_id,
+                        "network": "NY_ASOS",
+                        "year1": min_date[:4],
+                        "month1": str(int(min_date[5:7])),
+                        "day1": str(int(min_date[8:10])),
+                        "year2": max_date[:4],
+                        "month2": str(int(max_date[5:7])),
+                        "day2": str(int(max_date[8:10])),
+                    },
+                    timeout=30,
+                )
+                api_data = resp.json()
+            except (httpx.HTTPError, ValueError) as e:
+                log.warning("IEM daily retry %s: API error — %s", station, e)
+                continue
+
+            # Build lookup of date → max_tmpf from API response.
+            iem_by_date = {}
+            for row in api_data.get("data", []):
+                d = row.get("date")
+                max_t = row.get("max_tmpf")
+                if d and max_t is not None:
+                    iem_by_date[d] = max_t
+
+            # Update obs_rollup → iem for dates where API has data.
+            for date, row_id, old_max in entries:
+                if date in iem_by_date:
+                    new_max = iem_by_date[date]
+                    conn.execute(
+                        "UPDATE station_daily SET max_temp_f = ?, source = 'iem' "
+                        "WHERE id = ?",
+                        [new_max, row_id],
+                    )
+                    if abs(new_max - old_max) > 0.1:
+                        log.info("IEM daily retry: %s %s %.1f→%.1f°F",
+                                 station, date, old_max, new_max)
+                    updated += 1
+
+        conn.commit()
+        if updated:
+            log.info("IEM daily retry: %d rows upgraded from obs_rollup → iem", updated)
+        return updated
 
 
 def _insert_obs(rows):
     if not rows:
         return 0
-    conn = get_db()
-    try:
+    with open_db() as conn:
         cur = conn.executemany(
             "INSERT OR IGNORE INTO station_obs_hourly "
             "(station, obs_time, temp_f, dewpoint_f, wind_dir, wind_speed_kt, "
@@ -176,8 +412,6 @@ def _insert_obs(rows):
         )
         conn.commit()
         return cur.rowcount
-    finally:
-        conn.close()
 
 
 def _nested_val(props, key):
@@ -215,4 +449,6 @@ def _int(val):
 
 
 if __name__ == "__main__":
+    from config import setup_logging
+    setup_logging()
     collect_stations()

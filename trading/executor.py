@@ -1,0 +1,588 @@
+"""
+Order execution for Polymarket weather markets.
+
+Takes signals from models/signals.py or models/live_tracker.py and
+places limit orders via the Polymarket CLOB API.
+
+Requires environment variables:
+    POLY_PRIVATE_KEY   — Ethereum private key (hex, with or without 0x)
+    POLY_FUNDER        — Address holding USDC (defaults to key's address)
+
+Usage:
+    python -m trading.executor                    # Execute today's signals (dry run)
+    python -m trading.executor --live             # Execute for real
+    python -m trading.executor --tracker --live   # Execute live tracker signals
+"""
+
+import logging
+import os
+import subprocess
+import sys
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from collectors.db import open_db
+from models.signals import generate_signals
+from models.live_tracker import live_signals
+
+log = logging.getLogger(__name__)
+
+# Minimum edge required to place an order.
+MIN_EDGE = 0.03  # 3%
+
+# Minimum size to bother placing.
+MIN_SIZE_USD = 1.0
+
+
+_dotenv_cache: dict | None = None
+
+
+def _load_env() -> dict:
+    """Load key-value pairs from .env file. Returns dict, never touches os.environ."""
+    global _dotenv_cache
+    if _dotenv_cache is not None:
+        return _dotenv_cache
+
+    _dotenv_cache = {}
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(env_path):
+        return _dotenv_cache
+
+    with open(env_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if key:
+                _dotenv_cache[key] = value
+    return _dotenv_cache
+
+
+def _get_keychain_secret(service: str, account: str) -> str | None:
+    """Read a secret from macOS Keychain. Returns None if not found."""
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password",
+             "-s", service, "-a", account, "-w"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return None
+
+
+def _get_private_key() -> str:
+    """Resolve private key from: env var → .env file → macOS Keychain."""
+    key = os.environ.get("POLY_PRIVATE_KEY")
+    if key:
+        return key
+
+    dotenv = _load_env()
+    key = dotenv.get("POLY_PRIVATE_KEY")
+    if key:
+        return key
+
+    # Try macOS Keychain as fallback.
+    key = _get_keychain_secret("polymarket", "private_key")
+    if key:
+        return key
+
+    raise RuntimeError(
+        "POLY_PRIVATE_KEY not found. Set it via one of:\n"
+        "  1. export POLY_PRIVATE_KEY=0x...           (env var)\n"
+        "  2. echo 'POLY_PRIVATE_KEY=0x...' > .env    (dotenv file)\n"
+        "  3. security add-generic-password -s polymarket -a private_key -w 0x...  (Keychain)"
+    )
+
+
+def _get_clob_client():
+    """Initialize and return the Polymarket CLOB client."""
+    from py_clob_client.client import ClobClient
+
+    private_key = _get_private_key()
+
+    dotenv = _load_env()
+    funder = os.environ.get("POLY_FUNDER") or dotenv.get("POLY_FUNDER")
+    if not funder:
+        funder = _get_keychain_secret("polymarket", "funder")
+    if not funder:
+        raise RuntimeError(
+            "POLY_FUNDER not found. Set proxy wallet address via env, .env, or Keychain.\n"
+            "  security add-generic-password -s polymarket -a funder -w 0x..."
+        )
+
+    client = ClobClient(
+        "https://clob.polymarket.com",
+        key=private_key,
+        chain_id=137,  # Polygon mainnet
+        signature_type=2,  # Neg-risk EOA with proxy
+        funder=funder,
+    )
+    client.set_api_creds(client.create_or_derive_api_creds())
+    return client
+
+
+def _log_order(target_date, bucket, side, price, size, order_id, status):
+    """Log order to database for tracking."""
+    with open_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS order_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT DEFAULT (datetime('now')),
+                market_date TEXT,
+                bucket TEXT,
+                side TEXT,
+                price REAL,
+                size_usd REAL,
+                order_id TEXT,
+                status TEXT
+            )
+        """)
+        conn.execute(
+            "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
+            "order_id, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [target_date, bucket, side, price, size, order_id, status],
+        )
+        conn.commit()
+
+
+def check_spread(client, token_id, price, side, label=""):
+    """Check bid/ask spread and validate order price against the book.
+
+    Returns (ok: bool, reason: str, book_info: dict).
+    If ok=False, the order should not be placed.
+    """
+    try:
+        book = client.get_order_book(token_id)
+    except Exception as e:
+        return False, f"can't fetch order book: {e}", {}
+
+    bids = book.get("bids", [])
+    asks = book.get("asks", [])
+
+    best_bid = float(bids[0]["price"]) if bids else 0
+    best_ask = float(asks[0]["price"]) if asks else 1.0
+    spread = best_ask - best_bid
+
+    info = {
+        "best_bid": best_bid,
+        "best_ask": best_ask,
+        "spread": spread,
+        "bid_depth": len(bids),
+        "ask_depth": len(asks),
+    }
+
+    # Warn on wide spreads (>15 cents)
+    if spread > 0.15:
+        log.warning("Wide spread on %s: bid=$%.3f ask=$%.3f spread=$%.3f",
+                     label, best_bid, best_ask, spread)
+
+    # Block if no liquidity at all
+    if not bids and not asks:
+        return False, "empty order book — no bids or asks", info
+
+    # For BUY orders: don't buy above best ask (overpaying)
+    if side.upper() in ("BUY", "YES"):
+        if best_ask > 0 and price > best_ask * 1.05:
+            return False, (f"buy price ${price:.3f} > 105% of best ask "
+                           f"${best_ask:.3f}"), info
+        # Don't buy into a penny-ask market with no real liquidity
+        if best_bid < 0.01 and price > 0.10:
+            return False, (f"bid side is empty (best_bid=${best_bid:.3f}) — "
+                           f"no exit liquidity"), info
+
+    # For SELL orders: don't sell below best bid (giving away value)
+    if side.upper() in ("SELL", "NO"):
+        if best_bid > 0 and price < best_bid * 0.50:
+            return False, (f"sell price ${price:.3f} < 50% of best bid "
+                           f"${best_bid:.3f}"), info
+        # Don't sell into a penny-bid market
+        if best_bid < 0.02:
+            return False, (f"best bid is ${best_bid:.3f} — refusing to sell "
+                           f"into penny bids"), info
+
+    return True, "ok", info
+
+
+def execute_signal(client, signal, target_date, dry_run=True):
+    """
+    Place a single order based on a signal.
+
+    For YES signals: buy YES tokens at the current market price.
+    For NO signals: buy NO tokens at (1 - yes_price).
+    Uses limit orders (GTC) at the signal's market price.
+    """
+    from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
+    from py_clob_client.order_builder.constants import BUY
+
+    side = signal.get("side")
+    if side not in ("YES", "NO"):
+        return None
+
+    bucket = signal.get("bucket", "")
+    size_usd = signal.get("size_usd", 0)
+    edge = signal.get("edge", 0)
+
+    if size_usd < MIN_SIZE_USD:
+        print(f"  SKIP {side} {bucket}: size ${size_usd:.2f} below minimum")
+        return None
+
+    if abs(edge) < MIN_EDGE:
+        print(f"  SKIP {side} {bucket}: edge {edge:+.1%} below {MIN_EDGE:.0%} threshold")
+        return None
+
+    # Look up token IDs.
+    # For signal layer, bucket is a short label. Match against full label.
+    mkt_prob = signal.get("mkt_prob", 0)
+
+    # Get token IDs from the condition_id in the signal.
+    condition_id = signal.get("condition_id")
+    if not condition_id:
+        print(f"  SKIP {side} {bucket}: no condition_id")
+        return None
+
+    with open_db() as conn:
+        row = conn.execute("""
+            SELECT clob_token_yes, clob_token_no
+            FROM market_snapshots
+            WHERE condition_id = ?
+            AND fetch_ts = (
+                SELECT MAX(fetch_ts) FROM market_snapshots
+                WHERE condition_id = ?
+            )
+            LIMIT 1
+        """, [condition_id, condition_id]).fetchone()
+
+    if not row:
+        print(f"  SKIP {side} {bucket}: token IDs not found")
+        return None
+
+    token_yes, token_no = row
+
+    # Get tick size from CLOB for proper price rounding.
+    try:
+        tick_size = float(client.get_tick_size(condition_id)) if client else 0.001
+    except (ValueError, KeyError, AttributeError):
+        tick_size = 0.001
+
+    def round_to_tick(p):
+        """Round price to nearest valid tick."""
+        if tick_size <= 0:
+            return round(p, 3)
+        return round(round(p / tick_size) * tick_size, 4)
+
+    if side == "YES":
+        token_id = token_yes
+        price = round_to_tick(mkt_prob)
+        shares = round(size_usd / price, 2) if price > 0 else 0
+    else:
+        token_id = token_no
+        price = round_to_tick(1.0 - mkt_prob)
+        shares = round(size_usd / price, 2) if price > 0 else 0
+
+    if not token_id:
+        print(f"  SKIP {side} {bucket}: no {side} token ID (need collector update)")
+        return None
+
+    MIN_SHARES = 5  # Polymarket minimum order size
+    if shares < MIN_SHARES:
+        if shares <= 0:
+            print(f"  SKIP {side} {bucket}: 0 shares at price {price}")
+        else:
+            print(f"  SKIP {side} {bucket}: {shares:.1f} shares below minimum {MIN_SHARES}")
+        return None
+
+    # Check bid/ask spread before placing order.
+    if client and not dry_run:
+        ok, reason, book = check_spread(client, token_id, price, side, bucket)
+        if not ok:
+            print(f"  BLOCKED {side} {bucket}: {reason}")
+            _log_order(target_date, bucket, side, price, size_usd, None,
+                       f"blocked: {reason}")
+            return {"status": "blocked", "reason": reason}
+        if book:
+            print(f"  Book: bid=${book['best_bid']:.3f} ask=${book['best_ask']:.3f} "
+                  f"spread=${book['spread']:.3f}")
+
+    print(f"  {'[DRY] ' if dry_run else ''}ORDER: {side} {bucket}  "
+          f"{shares:.0f} shares @ ${price:.2f}  "
+          f"(${size_usd:.2f}, edge={edge:+.1%})")
+
+    if dry_run:
+        _log_order(target_date, bucket, side, price, size_usd, "DRY_RUN", "dry_run")
+        return {"status": "dry_run", "side": side, "bucket": bucket,
+                "shares": shares, "price": price}
+
+    # Place the order.
+    try:
+        order_args = OrderArgs(
+            token_id=token_id,
+            price=price,
+            size=shares,
+            side=BUY,
+        )
+        options = PartialCreateOrderOptions(
+            tick_size=str(tick_size),
+            neg_risk=True,
+        )
+        order = client.create_order(order_args, options=options)
+        resp = client.post_order(order, OrderType.GTC)
+        order_id = resp.get("orderID", resp.get("id", str(resp)))
+        print(f"         → Order placed: {order_id}")
+        _log_order(target_date, bucket, side, price, size_usd, order_id, "placed")
+        return {"status": "placed", "order_id": order_id, "side": side,
+                "bucket": bucket, "shares": shares, "price": price}
+    except Exception as e:
+        print(f"         → FAILED: {e}")
+        _log_order(target_date, bucket, side, price, size_usd, None, f"error: {e}")
+        return {"status": "error", "error": str(e)}
+
+
+def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=1000.0):
+    """Execute trades based on model signals."""
+    target_date = target_date or datetime.now().strftime("%Y-%m-%d")
+
+    print(f"=== Execute Model Signals: {target_date} D-{lead_hours // 24} "
+          f"{'[DRY RUN]' if dry_run else '[LIVE]'} ===\n")
+
+    result = generate_signals(target_date, lead_hours, bankroll=bankroll)
+    if "error" in result:
+        print(f"Error: {result['error']}")
+        return
+
+    mi = result["model_info"]
+    print(f"Model: {mi['posterior_mean']:.1f} ± {mi['posterior_std']:.1f}°F")
+    pf = result["portfolio"]
+    print(f"Portfolio: ${pf['deployed']:.0f} deployed, "
+          f"${pf['remaining']:.0f} remaining\n")
+
+    client = None
+    if not dry_run:
+        client = _get_clob_client()
+
+    orders = []
+    for s in result["signals"]:
+        if s["side"] in ("YES", "NO"):
+            order = execute_signal(client, s, target_date, dry_run)
+            if order:
+                orders.append(order)
+
+    print(f"\nOrders: {len(orders)} "
+          f"({'dry run' if dry_run else 'placed'})")
+    return orders
+
+
+def run_tracker_signals(dry_run=True, target_date=None, bankroll=1000.0):
+    """Execute trades based on live tracker confirmed outcomes."""
+    target_date = target_date or datetime.now().strftime("%Y-%m-%d")
+
+    print(f"=== Execute Live Tracker: {target_date} "
+          f"{'[DRY RUN]' if dry_run else '[LIVE]'} ===\n")
+
+    result = live_signals(target_date, bankroll=bankroll)
+    if "error" in result:
+        print(f"Error: {result['error']}")
+        return
+
+    obs = result["obs"]
+    print(f"Max so far: {obs['max_so_far']:.1f}°F  |  "
+          f"Latest: {obs['latest_temp']:.1f}°F\n")
+
+    client = None
+    if not dry_run:
+        client = _get_clob_client()
+
+    orders = []
+    for s in result["actionable"]:
+        order = execute_signal(client, s, target_date, dry_run)
+        if order:
+            orders.append(order)
+
+    if not orders:
+        print("No actionable confirmed outcomes.")
+    else:
+        print(f"\nOrders: {len(orders)} "
+              f"({'dry run' if dry_run else 'placed'})")
+    return orders
+
+
+def market_order(token_id, amount_usd, side, condition_id=None):
+    """Place a market order (FOK) for a given token.
+
+    Args:
+        token_id: CLOB token ID
+        amount_usd: Dollar amount to trade
+        side: "buy" or "sell"
+        condition_id: Market condition ID (for tick size lookup)
+    """
+    from py_clob_client.clob_types import (
+        MarketOrderArgs, OrderType, PartialCreateOrderOptions,
+    )
+    from py_clob_client.order_builder.constants import BUY, SELL
+
+    client = _get_clob_client()
+
+    clob_side = BUY if side.lower() == "buy" else SELL
+    price_side = "buy" if side.lower() == "buy" else "sell"
+
+    price_resp = client.get_price(token_id, price_side)
+    if not price_resp or "price" not in price_resp:
+        print(f"  BLOCKED: no price returned for {side}")
+        return None
+    price = float(price_resp["price"])
+
+    # Check bid/ask spread before placing order.
+    ok, reason, book = check_spread(client, token_id, price, side, "market_order")
+    if not ok:
+        print(f"  BLOCKED: {reason}")
+        return None
+    if book:
+        print(f"  Book: bid=${book['best_bid']:.3f} ask=${book['best_ask']:.3f} "
+              f"spread=${book['spread']:.3f}")
+
+    tick_size = "0.001"
+    if condition_id:
+        try:
+            tick_size = str(client.get_tick_size(condition_id))
+        except Exception:
+            pass
+
+    options = PartialCreateOrderOptions(tick_size=tick_size, neg_risk=True)
+    order = client.create_market_order(
+        MarketOrderArgs(
+            token_id=token_id,
+            amount=amount_usd,
+            side=clob_side,
+            price=price,
+            order_type=OrderType.FOK,
+        ),
+        options=options,
+    )
+    resp = client.post_order(order, OrderType.FOK)
+    order_id = resp.get("orderID", "?")
+    status = resp.get("status", "?")
+    print(f"  Market {side.upper()}: ${amount_usd:.2f} @ {price:.3f}  "
+          f"→ {status} ({order_id[:16]}...)")
+    return resp
+
+
+def cancel_all_orders():
+    """Cancel all open orders."""
+    client = _get_clob_client()
+    resp = client.cancel_all()
+    canceled = resp.get("canceled", [])
+    not_canceled = resp.get("not_canceled", {})
+    print(f"Canceled: {len(canceled)} orders")
+    if not_canceled:
+        print(f"Failed to cancel: {not_canceled}")
+    return resp
+
+
+def show_positions():
+    """Show open orders and recent trades."""
+    client = _get_clob_client()
+
+    orders = client.get_orders()
+    print(f"=== Open Orders: {len(orders)} ===")
+    for o in orders:
+        print(f"  {o.get('side'):>4} {o.get('original_size', '?'):>8} "
+              f"@ {o.get('price', '?')}  status={o.get('status')}")
+
+    trades = client.get_trades()
+    print(f"\n=== Recent Trades: {len(trades)} ===")
+    for t in trades[:10]:
+        print(f"  {t['side']:>4} {t['size']:>8} @ {t['price']}  "
+              f"status={t['status']}  outcome={t.get('outcome', '?')}")
+
+
+def main():
+    args = sys.argv[1:]
+
+    # Direct commands
+    if "--cancel-all" in args:
+        cancel_all_orders()
+        return
+
+    if "--positions" in args:
+        show_positions()
+        return
+
+    if "--market-buy" in args or "--market-sell" in args:
+        is_sell = "--market-sell" in args
+        side = "sell" if is_sell else "buy"
+
+        # Parse: --market-buy <amount> <date> <bucket_pattern>
+        # e.g.: --market-buy 5 2026-03-11 56
+        flag = "--market-sell" if is_sell else "--market-buy"
+        idx = args.index(flag)
+        remaining = args[idx + 1:]
+        if len(remaining) < 3:
+            print(f"Usage: --{flag} <amount_usd> <date> <bucket_pattern>")
+            print(f"  e.g.: python -m trading.executor {flag} 5 2026-03-11 56")
+            return
+
+        try:
+            amount = float(remaining[0])
+        except ValueError:
+            print(f"Invalid amount: {remaining[0]}")
+            return
+        target_date = remaining[1]
+        bucket_pat = remaining[2]
+
+        with open_db() as conn:
+            row = conn.execute("""
+                SELECT clob_token_yes, clob_token_no, condition_id, bucket_label
+                FROM market_snapshots
+                WHERE city = 'NYC' AND market_date = ?
+                AND bucket_label LIKE ?
+                AND fetch_ts = (
+                    SELECT MAX(fetch_ts) FROM market_snapshots
+                    WHERE market_date = ? AND city = 'NYC'
+                )
+                LIMIT 1
+            """, [target_date, f"%{bucket_pat}%", target_date]).fetchone()
+
+        if not row:
+            print(f"No market found for {target_date} bucket matching '{bucket_pat}'")
+            return
+
+        token_yes, token_no, condition_id, label = row
+        token_id = token_no if side.lower() == "sell" else token_yes
+        print(f"Market {side.upper()}: {label} ({target_date})")
+        market_order(token_id, amount, side, condition_id)
+        return
+
+    # Signal-based execution
+    dry_run = "--live" not in args
+    use_tracker = "--tracker" in args
+
+    target_date = None
+    bankroll = 1000.0
+    skip_next = False
+    for i, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--bankroll" and i + 1 < len(args):
+            try:
+                bankroll = float(args[i + 1])
+            except ValueError:
+                print(f"Invalid bankroll: {args[i + 1]}")
+                return
+            skip_next = True
+        elif not arg.startswith("-"):
+            target_date = arg
+
+    if use_tracker:
+        run_tracker_signals(dry_run=dry_run, target_date=target_date, bankroll=bankroll)
+    else:
+        run_model_signals(dry_run=dry_run, target_date=target_date, bankroll=bankroll)
+
+
+if __name__ == "__main__":
+    main()

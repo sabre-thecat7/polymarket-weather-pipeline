@@ -2,7 +2,7 @@
 Backfill ERA5 climatology from Open-Meteo archive API.
 62 years of daily high temps at KLGA for building climatological priors.
 
-Usage: python -m backfill.backfill_era5
+Usage: python -m scripts.backfill_era5
 """
 
 import json

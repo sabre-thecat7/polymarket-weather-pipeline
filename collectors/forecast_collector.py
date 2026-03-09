@@ -4,15 +4,21 @@ Models: GFS, ECMWF, HRRR, NBM — all fetched hourly.
 """
 
 import json
+import logging
 import sys
 import os
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 
+ET = ZoneInfo("America/New_York")
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import KLGA, NWP_MODELS, OPEN_METEO_BASE, USER_AGENT
-from collectors.db import get_db, log_collection, store_raw_response
+from collectors.db import open_db, log_collection, store_raw_response, fetch_with_retry
+
+log = logging.getLogger(__name__)
 
 FORECAST_URL = f"{OPEN_METEO_BASE}/forecast"
 
@@ -27,12 +33,20 @@ COMMON_PARAMS = {
 }
 
 
-def fetch_model(client, model):
+def _compute_lead_hours(fetch_dt, valid_date_str):
+    """Compute lead hours from fetch time to noon ET of the valid date."""
+    valid_noon = datetime.strptime(valid_date_str, "%Y-%m-%d").replace(
+        hour=12, tzinfo=ET
+    )
+    delta_hours = (valid_noon - fetch_dt.astimezone(ET)).total_seconds() / 3600
+    return max(0, round(delta_hours))
+
+
+def fetch_model(client, model, fetch_dt):
     """Fetch forecast for a single model. Returns (data_dict, rows)."""
     params = {**COMMON_PARAMS, "models": model}
 
-    resp = client.get(FORECAST_URL, params=params, timeout=30)
-    resp.raise_for_status()
+    resp = fetch_with_retry(client, FORECAST_URL, params=params, timeout=30)
     data = resp.json()
 
     daily = data.get("daily", {})
@@ -47,6 +61,7 @@ def fetch_model(client, model):
     for i, date in enumerate(dates):
         rows.append({
             "valid_date": date,
+            "lead_hours": _compute_lead_hours(fetch_dt, date),
             "high_f": highs[i] if i < len(highs) else None,
             "low_f": lows[i] if i < len(lows) else None,
             "wind_max_mph": winds[i] if i < len(winds) else None,
@@ -61,28 +76,25 @@ def collect_forecasts():
     """Fetch all NWP models and insert into nwp_forecasts."""
     total_inserted = 0
     errors = []
-    fetch_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fetch_dt = datetime.now(timezone.utc)
+    fetch_ts = fetch_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    client = httpx.Client(headers={"User-Agent": USER_AGENT})
-
-    try:
+    with httpx.Client(headers={"User-Agent": USER_AGENT}) as client:
         for model in NWP_MODELS:
             try:
-                data, rows = fetch_model(client, model)
+                data, rows = fetch_model(client, model, fetch_dt)
 
-                conn = get_db()
-                try:
+                with open_db() as conn:
                     raw_id = store_raw_response(
                         conn, fetch_ts, "open_meteo_forecast", model, json.dumps(data)
                     )
-
                     cur = conn.executemany(
                         "INSERT OR IGNORE INTO nwp_forecasts "
                         "(fetch_ts, model, valid_date, lead_hours, high_f, low_f, "
                         "wind_max_mph, wind_dir_dominant, precip_sum_in, raw_response_id) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         [
-                            (fetch_ts, model, r["valid_date"], None,
+                            (fetch_ts, model, r["valid_date"], r["lead_hours"],
                              r["high_f"], r["low_f"], r["wind_max_mph"],
                              r["wind_dir_dominant"], r["precip_sum_in"], raw_id)
                             for r in rows
@@ -91,22 +103,20 @@ def collect_forecasts():
                     inserted = cur.rowcount
                     conn.commit()
                     total_inserted += inserted
-                    print(f"  {model}: {inserted} rows inserted")
-                finally:
-                    conn.close()
+                    log.info("%s: %d rows inserted", model, inserted)
 
-            except Exception as e:
+            except (httpx.HTTPError, ValueError, KeyError) as e:
                 errors.append(f"{model}: {e}")
-                print(f"  {model}: ERROR — {e}")
-    finally:
-        client.close()
+                log.error("%s: %s", model, e)
 
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
     log_collection("forecast", status, msg, total_inserted)
-    print(f"Forecast collection done: {total_inserted} rows, status={status}")
+    log.info("Forecast collection done: %d rows, status=%s", total_inserted, status)
     return total_inserted
 
 
 if __name__ == "__main__":
+    from config import setup_logging
+    setup_logging()
     collect_forecasts()

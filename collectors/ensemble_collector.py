@@ -4,6 +4,7 @@ Models: GEFS (31 members), ECMWF ENS (51 members) — fetched every 6 hours.
 """
 
 import json
+import logging
 import math
 import sys
 import os
@@ -13,7 +14,9 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import KLGA, ENSEMBLE_MODELS, USER_AGENT
-from collectors.db import get_db, log_collection, store_raw_response
+from collectors.db import open_db, log_collection, store_raw_response, fetch_with_retry
+
+log = logging.getLogger(__name__)
 
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 
@@ -36,8 +39,7 @@ def fetch_ensemble(client, model):
     """Fetch ensemble spread for a single model. Returns (data_dict, rows)."""
     params = {**COMMON_PARAMS, "models": model}
 
-    resp = client.get(ENSEMBLE_URL, params=params, timeout=30)
-    resp.raise_for_status()
+    resp = fetch_with_retry(client, ENSEMBLE_URL, params=params, timeout=30)
     data = resp.json()
 
     daily = data.get("daily", {})
@@ -88,19 +90,15 @@ def collect_ensembles():
     errors = []
     fetch_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    client = httpx.Client(headers={"User-Agent": USER_AGENT})
-
-    try:
+    with httpx.Client(headers={"User-Agent": USER_AGENT}) as client:
         for model in ENSEMBLE_MODELS:
             try:
                 data, rows = fetch_ensemble(client, model)
 
-                conn = get_db()
-                try:
+                with open_db() as conn:
                     raw_id = store_raw_response(
                         conn, fetch_ts, "open_meteo_ensemble", model, json.dumps(data)
                     )
-
                     cur = conn.executemany(
                         "INSERT OR IGNORE INTO ensemble_forecasts "
                         "(fetch_ts, model, valid_date, member_count, high_mean_f, "
@@ -116,22 +114,20 @@ def collect_ensembles():
                     inserted = cur.rowcount
                     conn.commit()
                     total_inserted += inserted
-                    print(f"  {model}: {inserted} rows inserted")
-                finally:
-                    conn.close()
+                    log.info("%s: %d rows inserted", model, inserted)
 
-            except Exception as e:
+            except (httpx.HTTPError, ValueError, KeyError) as e:
                 errors.append(f"{model}: {e}")
-                print(f"  {model}: ERROR — {e}")
-    finally:
-        client.close()
+                log.error("%s: %s", model, e)
 
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
     log_collection("ensemble", status, msg, total_inserted)
-    print(f"Ensemble collection done: {total_inserted} rows, status={status}")
+    log.info("Ensemble collection done: %d rows, status=%s", total_inserted, status)
     return total_inserted
 
 
 if __name__ == "__main__":
+    from config import setup_logging
+    setup_logging()
     collect_ensembles()

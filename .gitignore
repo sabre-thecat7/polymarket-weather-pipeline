@@ -1,19 +1,27 @@
+# Secrets — NEVER commit these
+.env
+.env.*
+*.key
+*.pem
+
 # Python
 __pycache__/
 *.pyc
 .venv/
 
 # Data
+data/
 *.db
 *.db-wal
 *.db-shm
 
 # Logs
 logs/
+*.log
+nohup.out
 
 # OS
 .DS_Store
 
 # Extracted data (large CSVs)
-temperature_events.csv
-temperature_markets.csv
+*.csv

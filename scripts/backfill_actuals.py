@@ -2,7 +2,7 @@
 Backfill historical daily highs/lows from IEM for all stations.
 Covers Jan 1 2025 to present. Run once.
 
-Usage: python -m backfill.backfill_actuals
+Usage: python -m scripts.backfill_actuals
 """
 
 import csv

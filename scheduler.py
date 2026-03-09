@@ -7,11 +7,13 @@ Usage:
     python scheduler.py --once   # Run all collectors once and exit
 """
 
+import logging
 import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from config import setup_logging
 from apscheduler.schedulers.blocking import BlockingScheduler
 from collectors.db import init_db
 from collectors.forecast_collector import collect_forecasts
@@ -19,18 +21,21 @@ from collectors.ensemble_collector import collect_ensembles
 from collectors.station_collector import collect_stations
 from collectors.market_collector import collect_markets
 
+log = logging.getLogger(__name__)
+
 
 def run_all_once():
     """Run every collector once immediately."""
-    print("=== Running all collectors ===")
+    log.info("=== Running all collectors ===")
     collect_forecasts()
     collect_ensembles()
     collect_stations()
     collect_markets()
-    print("=== All collectors finished ===\n")
+    log.info("=== All collectors finished ===")
 
 
 def main():
+    setup_logging()
     init_db()
 
     run_all_once()
@@ -42,7 +47,7 @@ def main():
         job_defaults={
             "coalesce": True,
             "max_instances": 1,
-            "misfire_grace_time": 300,
+            "misfire_grace_time": None,  # Always run missed jobs on wake
         }
     )
 
@@ -51,16 +56,13 @@ def main():
     scheduler.add_job(collect_stations, "interval", minutes=60, id="stations")
     scheduler.add_job(collect_markets, "interval", minutes=30, id="markets")
 
-    print("Scheduler started. Press Ctrl+C to stop.")
-    print("  forecasts:  every 60 min")
-    print("  ensembles:  every 6 hours")
-    print("  stations:   every 60 min")
-    print("  markets:    every 30 min")
+    log.info("Scheduler started. Ctrl+C to stop.")
+    log.info("  forecasts: every 60 min | ensembles: every 6h | stations: every 60 min | markets: every 30 min")
 
     try:
         scheduler.start()
     except KeyboardInterrupt:
-        print("\nScheduler stopped.")
+        log.info("Scheduler stopped.")
 
 
 if __name__ == "__main__":

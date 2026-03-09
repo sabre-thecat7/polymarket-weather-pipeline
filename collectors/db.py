@@ -1,8 +1,13 @@
-"""Database connection, schema init, and logging helpers."""
+"""Database connection, schema init, logging helpers, and shared utilities."""
 
+import logging
 import sqlite3
 import os
+import time
+from contextlib import contextmanager
 from config import DB_PATH
+
+log = logging.getLogger(__name__)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS raw_responses (
@@ -85,6 +90,7 @@ CREATE TABLE IF NOT EXISTS market_snapshots (
     volume REAL,
     condition_id TEXT,
     clob_token_yes TEXT,
+    clob_token_no TEXT,
     lifecycle TEXT,
     is_favorite INTEGER DEFAULT 0,
     UNIQUE(fetch_ts, market_date, city, bucket_label)
@@ -99,17 +105,35 @@ CREATE TABLE IF NOT EXISTS collector_log (
     rows_inserted INTEGER DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS model_calibration (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cal_ts TEXT NOT NULL,
+    model TEXT NOT NULL,
+    lead_hours INTEGER NOT NULL,
+    window TEXT NOT NULL,
+    n_samples INTEGER NOT NULL,
+    bias REAL NOT NULL,
+    mae REAL NOT NULL,
+    rmse REAL NOT NULL,
+    cold_pct REAL,
+    UNIQUE(cal_ts, model, lead_hours, window)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cal_model ON model_calibration(model, lead_hours, window, cal_ts DESC);
+
 CREATE INDEX IF NOT EXISTS idx_raw_source ON raw_responses(source, fetch_ts);
 CREATE INDEX IF NOT EXISTS idx_nwp_valid ON nwp_forecasts(valid_date, model);
 CREATE INDEX IF NOT EXISTS idx_nwp_fetch ON nwp_forecasts(fetch_ts);
 CREATE INDEX IF NOT EXISTS idx_obs_station_time ON station_obs_hourly(station, obs_time);
 CREATE INDEX IF NOT EXISTS idx_daily_station ON station_daily(station, date);
 CREATE INDEX IF NOT EXISTS idx_market_date ON market_snapshots(market_date, city, fetch_ts);
-CREATE INDEX IF NOT EXISTS idx_log_ts ON collector_log(ts, collector);
+CREATE INDEX IF NOT EXISTS idx_market_condition ON market_snapshots(condition_id, fetch_ts);
+CREATE INDEX IF NOT EXISTS idx_log_collector ON collector_log(collector, ts DESC);
 """
 
 
 def get_db():
+    """Open a new database connection with standard pragmas."""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -118,12 +142,28 @@ def get_db():
     return conn
 
 
-def init_db():
+@contextmanager
+def open_db():
+    """Context manager for database connections."""
     conn = get_db()
     try:
-        conn.executescript(SCHEMA_SQL)
+        yield conn
     finally:
         conn.close()
+
+
+def init_db():
+    with open_db() as conn:
+        conn.executescript(SCHEMA_SQL)
+        _migrate(conn)
+
+
+def _migrate(conn):
+    """Apply schema migrations for columns added after initial creation."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(market_snapshots)").fetchall()}
+    if "clob_token_no" not in cols:
+        conn.execute("ALTER TABLE market_snapshots ADD COLUMN clob_token_no TEXT")
+        conn.commit()
 
 
 def store_raw_response(conn, fetch_ts, source, model, raw_json):
@@ -137,16 +177,33 @@ def store_raw_response(conn, fetch_ts, source, model, raw_json):
 
 
 def log_collection(collector, status, message="", rows=0):
-    conn = get_db()
-    try:
+    with open_db() as conn:
         conn.execute(
             "INSERT INTO collector_log (ts, collector, status, message, rows_inserted) "
             "VALUES (datetime('now'), ?, ?, ?, ?)",
             (collector, status, message, rows),
         )
         conn.commit()
-    finally:
-        conn.close()
+
+
+def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
+    """HTTP GET with exponential backoff on 429/5xx errors."""
+    import httpx
+    for attempt in range(max_retries):
+        resp = client.get(url, params=params, timeout=timeout)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            if attempt < max_retries - 1:
+                wait = 2 ** attempt
+                log.warning("HTTP %d from %s, retrying in %ds...",
+                            resp.status_code, url, wait)
+                time.sleep(wait)
+                continue
+        resp.raise_for_status()
+        return resp
+    raise httpx.HTTPStatusError(
+        f"Failed after {max_retries} retries",
+        request=resp.request, response=resp,
+    )
 
 
 if __name__ == "__main__":

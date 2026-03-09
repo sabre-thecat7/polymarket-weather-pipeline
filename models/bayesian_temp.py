@@ -1,0 +1,924 @@
+"""
+Bayesian temperature model for Polymarket weather trading.
+
+Stage 1.5: Multi-model regression with lead-time interaction terms.
+
+Model: μ = α + Σ(β_m × f_m + γ_m × f_m × lead_days)
+
+Where lead_days = lead_hours / 24 (0=D-0, 1=D-1, 2=D-2, 3=D-3).
+β_m is the base weight for model m at D-0.
+γ_m captures how model m's weight changes per day of lead time.
+Effective weight at lead L: w_m(L) = β_m + γ_m × L
+
+Combined with ERA5 climatological prior via normal-normal conjugate
+Bayesian update to produce calibrated bucket probabilities.
+"""
+
+import logging
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+from typing import Optional
+
+import numpy as np
+from scipy.stats import norm
+
+sys.path.insert(0, __file__.rsplit("/", 2)[0])
+import config
+
+log = logging.getLogger(__name__)
+
+
+# Default Polymarket NYC high-temp buckets (2°F wide).
+DEFAULT_BUCKETS = [
+    ("<30", -np.inf, 30),
+    ("30-31", 30, 32),
+    ("32-33", 32, 34),
+    ("34-35", 34, 36),
+    ("36-37", 36, 38),
+    ("38-39", 38, 40),
+    ("40-41", 40, 42),
+    ("42-43", 42, 44),
+    ("44-45", 44, 46),
+    ("46-47", 46, 48),
+    ("48-49", 48, 50),
+    ("50-51", 50, 52),
+    ("52-53", 52, 54),
+    ("54-55", 54, 56),
+    ("56-57", 56, 58),
+    ("58-59", 58, 60),
+    ("60-61", 60, 62),
+    ("62-63", 62, 64),
+    ("64-65", 64, 66),
+    ("66-67", 66, 68),
+    ("68-69", 68, 70),
+    ("70-71", 70, 72),
+    ("72-73", 72, 74),
+    ("74-75", 74, 76),
+    ("76-77", 76, 78),
+    ("78-79", 78, 80),
+    ("80+", 80, np.inf),
+]
+
+# All NWP models that might have data — auto-filtered during fit().
+CANDIDATE_MODELS = config.NWP_MODELS
+
+# Canonical lead hours we train on.
+LEAD_HOURS = [0, 24, 48, 72]
+
+
+class BayesianTempModel:
+    """
+    Stage 2 Bayesian high-temperature model.
+
+    Stage 1.5: Lead-time interaction regression.
+        μ = α + Σ(β_m × f_m + γ_m × f_m × lead_days)
+
+    Stage 2: Heteroscedastic σ driven by ensemble spread.
+        σ(lead, spread) = σ_base(lead) × (1 + δ × normalized_spread)
+
+    When ensemble members agree (tight spread), σ shrinks → sharper
+    bucket probs → larger Kelly sizes. When they disagree, σ grows →
+    flatter probs → smaller bets. This makes sizing weather-aware.
+
+    δ is calibrated from ensemble-spread-vs-error data when enough
+    samples exist (≥15), otherwise uses a literature-based prior (0.15).
+    """
+
+    # Minimum samples needed to calibrate δ from data.
+    # 30 unique (date, lead) pairs ≈ 8 days × 4 leads.
+    MIN_ENSEMBLE_CAL_SAMPLES = 30
+
+    # Literature-based prior for δ: ensemble spread explains ~15% of
+    # residual variance scaling. Conservative default — will be replaced
+    # once enough data accumulates.
+    DEFAULT_DELTA = 0.15
+
+    # Cap δ to prevent overfitting from small samples.
+    # At max, wide spread (2× mean) doubles σ.
+    MAX_DELTA = 0.50
+
+    def __init__(self, db_path: Optional[str] = None):
+        self.db_path = db_path or config.DB_PATH
+        self.models_used: list[str] = []
+        # β_m: base weight per model (at lead=0)
+        self.beta: dict[str, float] = {}
+        # γ_m: lead-time interaction per model (weight shift per lead_day)
+        self.gamma: dict[str, float] = {}
+        self.intercept: float = 0.0
+        self.residual_std: float = 0.0
+        # Per-lead residual std for more accurate uncertainty
+        self.residual_std_by_lead: dict[int, float] = {}
+        self.biases: dict[str, dict[int, float]] = {}  # {model: {lead: bias}}
+        self.r_squared: float = 0.0
+        self.n_samples: int = 0
+        self._training_data: Optional[dict] = None
+        self._era5_cache: Optional[list] = None
+        # Stage 2: ensemble spread calibration
+        self.delta: float = self.DEFAULT_DELTA
+        self.delta_calibrated: bool = False
+        self.ensemble_cal_samples: int = 0
+        self.mean_spread: float = 5.0  # normalizer, updated during fit
+        self.is_fitted = False
+        # Stage 3: rolling bias correction
+        self.rolling_bias: dict[int, float] = {}  # {lead_hours: bias}
+        self.rolling_window_days: int = 30
+        self.rolling_n: dict[int, int] = {}  # sample count per lead
+
+    # ------------------------------------------------------------------
+    # Data loading
+    # ------------------------------------------------------------------
+
+    def _load_training_data(self) -> list[dict]:
+        """
+        Load (valid_date, lead_hours, model→high_f, actual) rows.
+
+        Each row is one observation: a specific date at a specific lead time,
+        with forecasts from all available models at that (date, lead).
+        """
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute("""
+                SELECT n.valid_date, n.lead_hours, n.model, n.high_f,
+                       s.max_temp_f AS actual
+                FROM nwp_forecasts n
+                JOIN station_daily s
+                  ON n.valid_date = s.date
+                 AND s.station = 'KLGA'
+                 AND s.source IN ('iem', 'obs_rollup')
+                WHERE n.high_f IS NOT NULL
+                  AND s.max_temp_f IS NOT NULL
+                  AND n.lead_hours IN (0, 24, 48, 72)
+                ORDER BY n.valid_date, n.lead_hours, n.model
+            """).fetchall()
+        finally:
+            conn.close()
+
+        # Pivot: group by (date, lead) → {model: forecast, actual: temp}
+        key_map: dict[tuple, dict] = {}
+        for r in rows:
+            key = (r["valid_date"], r["lead_hours"])
+            if key not in key_map:
+                key_map[key] = {"actual": r["actual"]}
+            key_map[key][r["model"]] = r["high_f"]
+
+        return [
+            {"date": k[0], "lead_hours": k[1], **v}
+            for k, v in sorted(key_map.items())
+        ]
+
+    def _load_era5(self) -> list[tuple[str, float]]:
+        """Load all ERA5 climatology records (cached)."""
+        if self._era5_cache is not None:
+            return self._era5_cache
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = conn.execute("""
+                SELECT date, max_temp_f
+                FROM station_daily
+                WHERE station = 'KLGA_ERA5'
+                  AND source  = 'era5'
+                  AND max_temp_f IS NOT NULL
+                ORDER BY date
+            """).fetchall()
+        finally:
+            conn.close()
+        self._era5_cache = rows
+        return rows
+
+    # ------------------------------------------------------------------
+    # Fitting
+    # ------------------------------------------------------------------
+
+    def fit(self) -> "BayesianTempModel":
+        """
+        Fit lead-time interaction regression.
+
+        Feature vector per observation (date, lead):
+            [1, f_gfs, f_ecmwf, f_hrrr, f_nbm,
+             f_gfs*L, f_ecmwf*L, f_hrrr*L, f_nbm*L]
+
+        where L = lead_hours / 24.
+
+        Models missing data at certain leads (HRRR at D-2/D-3) are
+        handled by only including models with >= 50% coverage across
+        all (date, lead) observations, then restricting to observations
+        where all selected models are present.
+        """
+        raw_data = self._load_training_data()
+        if not raw_data:
+            raise RuntimeError("No forecast-actual pairs found in database.")
+
+        # Count model presence across all (date, lead) observations.
+        n_obs = len(raw_data)
+        model_counts = {}
+        for obs in raw_data:
+            for m in CANDIDATE_MODELS:
+                if m in obs:
+                    model_counts[m] = model_counts.get(m, 0) + 1
+
+        # Keep models present in >= 75% of observations.
+        # This excludes models that lack full lead-time coverage
+        # (e.g. HRRR only has D-0/D-1), which would cause the
+        # "require all models" filter to drop all D-2/D-3 training data.
+        self.models_used = [
+            m for m in CANDIDATE_MODELS
+            if model_counts.get(m, 0) >= 0.75 * n_obs
+        ]
+        if not self.models_used:
+            best = max(model_counts, key=model_counts.get)
+            self.models_used = [best]
+
+        # Build design matrix: rows where ALL selected models have data.
+        dates_leads = []
+        X_rows = []
+        y_rows = []
+        lead_hours_arr = []
+
+        for obs in raw_data:
+            if not all(m in obs for m in self.models_used):
+                continue
+            lead_days = obs["lead_hours"] / 24.0
+            # Feature vector: [f_m1, f_m2, ..., f_m1*L, f_m2*L, ...]
+            base = [obs[m] for m in self.models_used]
+            interaction = [obs[m] * lead_days for m in self.models_used]
+            X_rows.append(base + interaction)
+            y_rows.append(obs["actual"])
+            dates_leads.append((obs["date"], obs["lead_hours"]))
+            lead_hours_arr.append(obs["lead_hours"])
+
+        X = np.array(X_rows)
+        y = np.array(y_rows)
+        leads = np.array(lead_hours_arr)
+        self.n_samples = len(y)
+        k = len(self.models_used)
+
+        if self.n_samples < 2 * k + 2:
+            raise RuntimeError(
+                f"Only {self.n_samples} samples for {2*k+1} parameters — "
+                f"need at least {2*k+2}."
+            )
+
+        # Store training data for cross-validation.
+        self._training_data = {
+            "X": X, "y": y, "dates_leads": dates_leads, "leads": leads
+        }
+
+        # Per-model per-lead bias.
+        for m in self.models_used:
+            self.biases[m] = {}
+        for obs in raw_data:
+            lh = obs["lead_hours"]
+            for m in self.models_used:
+                if m in obs:
+                    if lh not in self.biases[m]:
+                        self.biases[m][lh] = []
+                    self.biases[m][lh].append(obs[m] - obs["actual"])
+        for m in self.models_used:
+            for lh in list(self.biases[m]):
+                vals = self.biases[m][lh]
+                self.biases[m][lh] = float(np.mean(vals))
+
+        # OLS: y = α + β·f + γ·f·L
+        X_aug = np.column_stack([np.ones(self.n_samples), X])
+        beta_vec, *_ = np.linalg.lstsq(X_aug, y, rcond=None)
+
+        self.intercept = float(beta_vec[0])
+        for i, m in enumerate(self.models_used):
+            self.beta[m] = float(beta_vec[1 + i])
+            self.gamma[m] = float(beta_vec[1 + k + i])
+
+        # Residuals.
+        y_hat = X_aug @ beta_vec
+        residuals = y - y_hat
+
+        # Global residual std.
+        n_params = len(beta_vec)
+        self.residual_std = max(
+            float(np.std(residuals, ddof=n_params)), 1.0
+        )
+
+        # Per-lead residual std.
+        for lh in LEAD_HOURS:
+            mask = leads == lh
+            if mask.sum() >= 5:
+                self.residual_std_by_lead[lh] = max(
+                    float(np.std(residuals[mask], ddof=1)), 1.0
+                )
+            else:
+                self.residual_std_by_lead[lh] = self.residual_std
+
+        # R².
+        ss_res = np.sum(residuals ** 2)
+        ss_tot = np.sum((y - np.mean(y)) ** 2)
+        self.r_squared = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
+
+        # --- Stage 2: calibrate δ from ensemble spread vs |residual| ---
+        self._calibrate_ensemble_delta(residuals, dates_leads)
+
+        # --- Stage 3: rolling bias correction ---
+        self._compute_rolling_bias(residuals, dates_leads, leads)
+
+        self.is_fitted = True
+        return self
+
+    def _calibrate_ensemble_delta(self, residuals, dates_leads):
+        """
+        Fit δ in: σ = σ_base × (1 + δ × spread/mean_spread)
+
+        Uses the regression residuals paired with ensemble spread data.
+        If < MIN_ENSEMBLE_CAL_SAMPLES pairs exist, uses DEFAULT_DELTA.
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # Load average ensemble spread per valid_date (avg across models)
+            rows = conn.execute("""
+                SELECT valid_date, AVG(high_spread_f) as avg_spread
+                FROM ensemble_forecasts
+                WHERE high_spread_f IS NOT NULL AND member_count > 0
+                GROUP BY valid_date
+            """).fetchall()
+        finally:
+            conn.close()
+
+        spread_by_date = {r[0]: r[1] for r in rows}
+
+        # Match residuals to spreads
+        paired = []  # (|residual|, spread, lead_hours)
+        for i, (date, lh) in enumerate(dates_leads):
+            if date in spread_by_date:
+                paired.append((
+                    abs(residuals[i]),
+                    spread_by_date[date],
+                    lh,
+                ))
+
+        self.ensemble_cal_samples = len(paired)
+
+        if len(paired) < self.MIN_ENSEMBLE_CAL_SAMPLES:
+            self.delta = self.DEFAULT_DELTA
+            self.delta_calibrated = False
+            if paired:
+                self.mean_spread = float(np.mean([p[1] for p in paired]))
+            return
+
+        # Enough data to calibrate.
+        abs_resid = np.array([p[0] for p in paired])
+        spreads = np.array([p[1] for p in paired])
+        leads_paired = np.array([p[2] for p in paired])
+
+        self.mean_spread = float(np.mean(spreads))
+        norm_spread = spreads / self.mean_spread
+
+        # Get the expected σ_base for each sample's lead
+        sigma_base = np.array([
+            self.residual_std_by_lead.get(int(lh), self.residual_std)
+            for lh in leads_paired
+        ])
+
+        # Fit: |residual| / σ_base ≈ 1 + δ × norm_spread
+        # Using simple OLS: ratio = a + δ × norm_spread
+        ratio = abs_resid / sigma_base
+        A = np.column_stack([np.ones(len(ratio)), norm_spread])
+        coefs, *_ = np.linalg.lstsq(A, ratio, rcond=None)
+
+        # δ should be non-negative and capped to prevent overfitting.
+        raw_delta = max(0.0, float(coefs[1]))
+        self.delta = min(raw_delta, self.MAX_DELTA)
+        self.delta_calibrated = True
+
+    def _compute_rolling_bias(self, residuals, dates_leads, leads):
+        """
+        Compute rolling bias from the most recent rolling_window_days of
+        training data. If the rolling bias diverges significantly from
+        overall (which is ~0 by construction), it signals drift that
+        should be corrected in predictions.
+
+        residuals = actual - predicted (positive = model was too cold)
+        """
+        cutoff = (
+            datetime.now() - timedelta(days=self.rolling_window_days)
+        ).strftime("%Y-%m-%d")
+
+        for lh in LEAD_HOURS:
+            recent_residuals = []
+            for i, (date, obs_lh) in enumerate(dates_leads):
+                if obs_lh == lh and date >= cutoff:
+                    recent_residuals.append(residuals[i])
+
+            if len(recent_residuals) >= 5:
+                self.rolling_bias[lh] = float(np.mean(recent_residuals))
+                self.rolling_n[lh] = len(recent_residuals)
+            else:
+                self.rolling_bias[lh] = 0.0
+                self.rolling_n[lh] = 0
+
+    def store_calibration(self):
+        """
+        Persist calibration metrics to model_calibration table.
+        Stores both all-time and rolling window stats per model per lead.
+        """
+        if not self.is_fitted:
+            return
+
+        cal_ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # Per-model per-lead raw bias (forecast - actual)
+            for m in self.models_used:
+                for lh in LEAD_HOURS:
+                    bias = self.biases[m].get(lh)
+                    if bias is None:
+                        continue
+                    conn.execute(
+                        "INSERT OR REPLACE INTO model_calibration "
+                        "(cal_ts, model, lead_hours, window, n_samples, "
+                        "bias, mae, rmse, cold_pct) "
+                        "VALUES (?, ?, ?, 'all', ?, ?, ?, ?, ?)",
+                        [cal_ts, m, lh, self.n_samples,
+                         bias, abs(bias), abs(bias), 0.0],
+                    )
+
+            # Rolling regression bias per lead
+            for lh in LEAD_HOURS:
+                n = self.rolling_n.get(lh, 0)
+                if n > 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO model_calibration "
+                        "(cal_ts, model, lead_hours, window, n_samples, "
+                        "bias, mae, rmse, cold_pct) "
+                        "VALUES (?, 'regression', ?, 'rolling', ?, ?, ?, ?, ?)",
+                        [cal_ts, lh, n, self.rolling_bias[lh],
+                         abs(self.rolling_bias[lh]),
+                         abs(self.rolling_bias[lh]), 0.0],
+                    )
+
+            conn.commit()
+            log.info("Calibration stored: %d models × %d leads",
+                     len(self.models_used), len(LEAD_HOURS))
+        finally:
+            conn.close()
+
+    def get_bias_correction(self, lead_hours: int) -> float:
+        """
+        Return bias correction to apply to predictions.
+
+        Uses rolling bias if it's significant (|bias| > 0.5°F and
+        n >= 5 samples). The correction shifts the regression mean
+        to compensate for recent drift.
+
+        Returns correction in °F (positive = shift prediction warmer).
+        """
+        lh = self._snap_lead(lead_hours)
+        rolling = self.rolling_bias.get(lh, 0.0)
+        n = self.rolling_n.get(lh, 0)
+
+        # Only correct if we have enough data and the bias is meaningful
+        if n >= 5 and abs(rolling) > 0.5:
+            return rolling
+        return 0.0
+
+    @staticmethod
+    def _snap_lead(lead_hours: int) -> int:
+        """Snap arbitrary lead hours to nearest canonical lead."""
+        return min(LEAD_HOURS, key=lambda lh: abs(lh - lead_hours))
+
+    # ------------------------------------------------------------------
+    # Climatological prior
+    # ------------------------------------------------------------------
+
+    def climatological_prior(
+        self, month: int, day: int, window_days: int = 15
+    ) -> tuple[float, float]:
+        """
+        ERA5 climatological mean and std for a calendar date,
+        using a ±window_days window across 65 years.
+        """
+        era5 = self._load_era5()
+        if not era5:
+            raise RuntimeError("No ERA5 climatology data found.")
+
+        try:
+            target_doy = datetime(2001, month, day).timetuple().tm_yday
+        except ValueError:
+            target_doy = datetime(2001, 2, 28).timetuple().tm_yday
+
+        temps = []
+        for date_str, temp in era5:
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+            doy = dt.timetuple().tm_yday
+            diff = abs(doy - target_doy)
+            diff = min(diff, 365 - diff)
+            if diff <= window_days:
+                temps.append(temp)
+
+        if len(temps) < 10:
+            raise RuntimeError(
+                f"Insufficient ERA5 data near {month:02d}-{day:02d} "
+                f"(found {len(temps)} records)."
+            )
+
+        arr = np.array(temps)
+        return float(np.mean(arr)), float(np.std(arr, ddof=1))
+
+    # ------------------------------------------------------------------
+    # Prediction
+    # ------------------------------------------------------------------
+
+    def effective_weights(self, lead_hours: int) -> dict[str, float]:
+        """
+        Compute effective model weight at a given lead time.
+        w_m(L) = β_m + γ_m × (lead_hours / 24)
+        """
+        L = lead_hours / 24.0
+        return {m: self.beta[m] + self.gamma[m] * L for m in self.models_used}
+
+    def _regression_predict(
+        self, forecasts: dict[str, float], lead_hours: int
+    ) -> float:
+        """Apply fitted regression for specific forecasts and lead time."""
+        L = lead_hours / 24.0
+        result = self.intercept
+        for m in self.models_used:
+            f = forecasts[m]
+            result += self.beta[m] * f + self.gamma[m] * f * L
+        return float(result)
+
+    def _dynamic_sigma(
+        self, lead_hours: int, ensemble_spread: Optional[float] = None
+    ) -> float:
+        """
+        Compute σ, optionally scaled by ensemble spread.
+
+        σ = σ_base(lead) × (1 + δ × spread / mean_spread)
+
+        If ensemble_spread is None, returns σ_base (Stage 1.5 behavior).
+        """
+        sigma_base = self.residual_std_by_lead.get(lead_hours, self.residual_std)
+        if ensemble_spread is None or self.mean_spread <= 0:
+            return sigma_base
+        scale = 1.0 + self.delta * (ensemble_spread / self.mean_spread)
+        return sigma_base * max(scale, 0.5)  # floor at 50% of base
+
+    def predict(
+        self,
+        forecasts: dict[str, float],
+        target_date: str,
+        lead_hours: int = 0,
+        ensemble_spread: Optional[float] = None,
+        buckets: Optional[list[tuple[str, float, float]]] = None,
+    ) -> dict:
+        """
+        Bayesian prediction at a specific lead time.
+
+        Args:
+            forecasts: {model_name: high_f} for models in self.models_used.
+            target_date: "YYYY-MM-DD".
+            lead_hours: 0 (D-0), 24 (D-1), 48 (D-2), or 72 (D-3).
+            ensemble_spread: Optional ensemble spread (°F). When provided,
+                σ is scaled dynamically (Stage 2). When None, uses fixed
+                per-lead σ (Stage 1.5 fallback).
+            buckets: Optional custom bucket list.
+
+        Returns dict with posterior_mean, posterior_std, bucket_probs,
+        effective_weights, and diagnostics.
+        """
+        if not self.is_fitted:
+            raise RuntimeError("Model must be fit() before predict().")
+
+        missing = [m for m in self.models_used if m not in forecasts]
+        if missing:
+            raise ValueError(
+                f"Missing forecasts for: {missing}. "
+                f"Required: {self.models_used}"
+            )
+
+        # --- Likelihood from lead-aware regression ---
+        reg_mean = self._regression_predict(forecasts, lead_hours)
+        reg_std = self._dynamic_sigma(lead_hours, ensemble_spread)
+
+        # --- Stage 3: rolling bias correction ---
+        bias_correction = self.get_bias_correction(lead_hours)
+        reg_mean += bias_correction
+
+        # --- Prior from ERA5 climatology ---
+        dt = datetime.strptime(target_date, "%Y-%m-%d")
+        clim_mean, clim_std = self.climatological_prior(dt.month, dt.day)
+
+        # --- Bayesian conjugate update ---
+        prior_prec = 1.0 / (clim_std ** 2)
+        like_prec = 1.0 / (reg_std ** 2)
+        post_prec = prior_prec + like_prec
+        post_mean = (prior_prec * clim_mean + like_prec * reg_mean) / post_prec
+        post_std = float(np.sqrt(1.0 / post_prec))
+
+        # --- Bucket probabilities ---
+        if buckets is None:
+            buckets = DEFAULT_BUCKETS
+
+        bucket_probs = {}
+        for label, lo, hi in buckets:
+            p = norm.cdf(hi, post_mean, post_std) - norm.cdf(lo, post_mean, post_std)
+            bucket_probs[label] = float(p)
+
+        eff_weights = self.effective_weights(lead_hours)
+
+        return {
+            "posterior_mean": round(float(post_mean), 2),
+            "posterior_std": round(post_std, 2),
+            "bucket_probs": bucket_probs,
+            "prior": {"mean": round(clim_mean, 2), "std": round(clim_std, 2)},
+            "likelihood": {"mean": round(reg_mean, 2), "std": round(reg_std, 2)},
+            "effective_weights": {m: round(w, 4) for m, w in eff_weights.items()},
+            "lead_hours": lead_hours,
+            "intercept": round(self.intercept, 3),
+            "ensemble_spread": ensemble_spread,
+            "sigma_scaling": round(reg_std / self.residual_std_by_lead.get(
+                lead_hours, self.residual_std), 3) if ensemble_spread else 1.0,
+            "bias_correction": round(bias_correction, 2),
+        }
+
+    # ------------------------------------------------------------------
+    # Evaluation
+    # ------------------------------------------------------------------
+
+    def evaluate(self) -> dict:
+        """Leave-one-out cross-validation, overall and per-lead."""
+        if self._training_data is None:
+            raise RuntimeError("Model must be fit() before evaluate().")
+
+        X = self._training_data["X"]
+        y = self._training_data["y"]
+        leads = self._training_data["leads"]
+        n = len(y)
+        errors = np.zeros(n)
+
+        for i in range(n):
+            X_train = np.delete(X, i, axis=0)
+            y_train = np.delete(y, i, axis=0)
+            X_aug = np.column_stack([np.ones(n - 1), X_train])
+            b, *_ = np.linalg.lstsq(X_aug, y_train, rcond=None)
+            x_test = np.concatenate([[1.0], X[i]])
+            errors[i] = y[i] - x_test @ b
+
+        abs_err = np.abs(errors)
+        result = {
+            "overall": {
+                "mae": float(np.mean(abs_err)),
+                "rmse": float(np.sqrt(np.mean(errors ** 2))),
+                "max_error": float(np.max(abs_err)),
+                "bias": float(np.mean(errors)),
+                "n": n,
+            },
+            "by_lead": {},
+        }
+
+        for lh in LEAD_HOURS:
+            mask = leads == lh
+            if mask.sum() < 3:
+                continue
+            e = errors[mask]
+            ae = np.abs(e)
+            result["by_lead"][lh] = {
+                "mae": float(np.mean(ae)),
+                "rmse": float(np.sqrt(np.mean(e ** 2))),
+                "bias": float(np.mean(e)),
+                "n": int(mask.sum()),
+            }
+
+        return result
+
+    # ------------------------------------------------------------------
+    # Diagnostics
+    # ------------------------------------------------------------------
+
+    def diagnostics(self) -> str:
+        """Human-readable summary of model fit."""
+        if not self.is_fitted:
+            return "Model not fitted yet."
+
+        lines = [
+            "=" * 65,
+            "Bayesian Temperature Model — Stage 2 Diagnostics",
+            "=" * 65,
+            "",
+            f"Training samples:  {self.n_samples}",
+            f"Models used:       {', '.join(self.models_used)}",
+            "",
+            "--- Regression coefficients ---",
+            f"  {'':25s}  {'β (base)':>10s}  {'γ (×lead)':>10s}",
+            f"  {'intercept':25s}  {self.intercept:>+10.3f}",
+        ]
+        for m in self.models_used:
+            lines.append(
+                f"  {m:25s}  {self.beta[m]:>+10.4f}  {self.gamma[m]:>+10.6f}"
+            )
+
+        lines.extend(["", "--- Effective weights by lead ---"])
+        header = f"  {'model':25s}" + "".join(f"  {'D-'+str(lh//24):>6s}" for lh in LEAD_HOURS)
+        lines.append(header)
+        for m in self.models_used:
+            vals = "".join(
+                f"  {self.beta[m] + self.gamma[m] * (lh/24):>+6.3f}"
+                for lh in LEAD_HOURS
+            )
+            lines.append(f"  {m:25s}{vals}")
+
+        lines.extend([
+            "",
+            "--- Per-model per-lead bias (forecast − actual) ---",
+        ])
+        header2 = f"  {'model':25s}" + "".join(f"  {'D-'+str(lh//24):>6s}" for lh in LEAD_HOURS)
+        lines.append(header2)
+        for m in self.models_used:
+            vals = ""
+            for lh in LEAD_HOURS:
+                b = self.biases[m].get(lh)
+                vals += f"  {b:>+6.2f}" if b is not None else "     --"
+            lines.append(f"  {m:25s}{vals}")
+
+        lines.extend([
+            "",
+            "--- Residual std by lead ---",
+        ])
+        for lh in LEAD_HOURS:
+            s = self.residual_std_by_lead.get(lh, self.residual_std)
+            lines.append(f"  D-{lh//24}: {s:.2f} °F")
+        lines.append(f"  Global: {self.residual_std:.2f} °F")
+
+        lines.append(f"\nR²: {self.r_squared:.4f}")
+
+        lines.extend([
+            "",
+            "--- Stage 2: Ensemble spread → dynamic σ ---",
+            f"  δ (spread scaling):  {self.delta:.4f}"
+            f"  {'(calibrated)' if self.delta_calibrated else '(prior — need ≥' + str(self.MIN_ENSEMBLE_CAL_SAMPLES) + ' samples)'}",
+            f"  Calibration samples: {self.ensemble_cal_samples}",
+            f"  Mean spread:         {self.mean_spread:.1f} °F",
+            f"  Effect: σ scales by (1 + {self.delta:.3f} × spread/{self.mean_spread:.1f})",
+        ])
+
+        # Stage 3: rolling bias.
+        lines.extend([
+            "",
+            f"--- Stage 3: Rolling bias correction (last {self.rolling_window_days} days) ---",
+        ])
+        for lh in LEAD_HOURS:
+            n = self.rolling_n.get(lh, 0)
+            bias = self.rolling_bias.get(lh, 0.0)
+            correction = self.get_bias_correction(lh)
+            active = "ACTIVE" if correction != 0.0 else "inactive"
+            lines.append(
+                f"  D-{lh//24}: bias={bias:+.2f}°F  n={n}  → correction={correction:+.2f}  [{active}]"
+            )
+
+        # LOO-CV.
+        try:
+            ev = self.evaluate()
+            ov = ev["overall"]
+            lines.extend([
+                "",
+                "--- Leave-one-out cross-validation ---",
+                f"  Overall:  MAE={ov['mae']:.2f}  RMSE={ov['rmse']:.2f}  "
+                f"Bias={ov['bias']:+.2f}  Max={ov['max_error']:.2f}  "
+                f"n={ov['n']}",
+            ])
+            for lh in LEAD_HOURS:
+                if lh in ev["by_lead"]:
+                    bl = ev["by_lead"][lh]
+                    lines.append(
+                        f"  D-{lh//24}:       MAE={bl['mae']:.2f}  "
+                        f"RMSE={bl['rmse']:.2f}  Bias={bl['bias']:+.2f}  "
+                        f"n={bl['n']}"
+                    )
+        except Exception as e:
+            lines.append(f"\nCross-validation failed: {e}")
+
+        lines.extend(["", "=" * 65])
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Convenience: predict from DB
+    # ------------------------------------------------------------------
+
+    def _load_ensemble_spread(self, target_date: str) -> Optional[float]:
+        """Load average ensemble spread for a target date, or None."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute("""
+                SELECT AVG(high_spread_f)
+                FROM ensemble_forecasts
+                WHERE valid_date = ?
+                  AND high_spread_f IS NOT NULL
+                  AND member_count > 0
+            """, [target_date]).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row and row[0] is not None else None
+
+    def predict_from_db(
+        self,
+        target_date: str,
+        lead_hours: int = 0,
+        buckets: Optional[list[tuple[str, float, float]]] = None,
+    ) -> dict:
+        """
+        Load the best available forecasts and ensemble spread for
+        target_date and run predict().
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            placeholders = ",".join("?" * len(self.models_used))
+            rows = conn.execute(f"""
+                WITH ranked AS (
+                    SELECT model, high_f, lead_hours,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY model
+                               ORDER BY ABS(COALESCE(lead_hours, 0) - ?) ASC,
+                                        fetch_ts DESC
+                           ) AS rn
+                    FROM nwp_forecasts
+                    WHERE valid_date = ?
+                      AND high_f IS NOT NULL
+                      AND model IN ({placeholders})
+                )
+                SELECT model, high_f, lead_hours FROM ranked WHERE rn = 1
+            """, [lead_hours, target_date] + self.models_used).fetchall()
+        finally:
+            conn.close()
+
+        forecasts = {m: h for m, h, _ in rows}
+        missing = [m for m in self.models_used if m not in forecasts]
+        if missing:
+            raise ValueError(
+                f"No forecasts in DB for {target_date} near lead={lead_hours}h: "
+                f"missing {missing}"
+            )
+
+        spread = self._load_ensemble_spread(target_date)
+        return self.predict(
+            forecasts, target_date, lead_hours, spread, buckets
+        )
+
+
+# ----------------------------------------------------------------------
+# CLI entry point
+# ----------------------------------------------------------------------
+
+def main():
+    print("Fitting Bayesian temperature model (Stages 1.5 → 2 → 3)...\n")
+    model = BayesianTempModel()
+    model.fit()
+    model.store_calibration()
+    print(model.diagnostics())
+
+    # Demo predictions at different lead times.
+    today = datetime.now().strftime("%Y-%m-%d")
+    for lh in [0, 48]:
+        print(f"\n--- Prediction for {today} at D-{lh//24} (lead={lh}h) ---")
+        try:
+            result = model.predict_from_db(today, lead_hours=lh)
+            ew = result["effective_weights"]
+            weights_str = ", ".join(
+                f"{m.split('_')[0]}={w:+.3f}" for m, w in ew.items()
+            )
+            spread = result.get("ensemble_spread")
+            spread_str = f"{spread:.1f}°F" if spread else "N/A"
+            sigma_scale = result.get("sigma_scaling", 1.0)
+            print(f"  Posterior: {result['posterior_mean']:.1f} ± "
+                  f"{result['posterior_std']:.1f} °F")
+            print(f"  Weights: [{weights_str}]")
+            print(f"  Ensemble spread: {spread_str}  "
+                  f"σ scaling: {sigma_scale:.3f}×")
+            print(f"  Top buckets:")
+            for label, prob in sorted(
+                result["bucket_probs"].items(), key=lambda x: -x[1]
+            )[:5]:
+                print(f"    {label:8s}  {prob*100:5.1f}%")
+        except (ValueError, RuntimeError) as e:
+            print(f"  Skipped: {e}")
+
+    # Show ensemble spread effect: compare tight vs wide spread
+    print(f"\n--- Stage 2 demonstration: spread impact on σ ---")
+    try:
+        # Use D-2 to show the effect most clearly
+        result_no_spread = model.predict_from_db(today, lead_hours=48)
+        base_std = model.residual_std_by_lead.get(48, model.residual_std)
+
+        tight = model._dynamic_sigma(48, ensemble_spread=2.0)
+        avg = model._dynamic_sigma(48, ensemble_spread=model.mean_spread)
+        wide = model._dynamic_sigma(48, ensemble_spread=15.0)
+        print(f"  D-2 base σ: {base_std:.2f}°F")
+        print(f"  Tight spread (2°F):    σ = {tight:.2f}°F  "
+              f"({tight/base_std:.2f}× base)")
+        print(f"  Average spread ({model.mean_spread:.0f}°F):  σ = {avg:.2f}°F  "
+              f"({avg/base_std:.2f}× base)")
+        print(f"  Wide spread (15°F):    σ = {wide:.2f}°F  "
+              f"({wide/base_std:.2f}× base)")
+    except Exception as e:
+        print(f"  Skipped: {e}")
+
+
+if __name__ == "__main__":
+    main()
