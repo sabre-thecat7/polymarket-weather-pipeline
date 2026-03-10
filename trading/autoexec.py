@@ -291,6 +291,14 @@ def auto_execute(mode: str = "dry") -> dict:
                           city, signal["side"], signal["bucket"],
                           target_date, e)
 
+    # Step 6: Resolve dry-run orders against actual temperatures
+    if dry_run:
+        try:
+            from trading.dry_pnl import resolve_dry_orders
+            resolve_dry_orders()
+        except Exception as e:
+            log.error("Dry-run resolution failed: %s", e)
+
     n_orders = len(summary["orders"])
     log.info("Autoexec complete: %d signals, %d orders (%s)",
              len(summary["signals"]), n_orders, mode)
