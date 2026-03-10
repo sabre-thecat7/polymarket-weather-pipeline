@@ -210,6 +210,28 @@ def load_autoexec_runs(limit=15):
 
 
 @st.cache_data(ttl=30)
+def load_dry_pnl():
+    """Load dry-run P&L data from order_log."""
+    conn = _conn()
+    try:
+        cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(order_log)").fetchall()}
+        if "resolved" not in cols or "pnl" not in cols:
+            return None
+
+        rows = conn.execute("""
+            SELECT market_date, bucket, side, price, size_usd, city,
+                   edge, lead_hours, resolved, won, pnl, actual_temp
+            FROM order_log
+            WHERE status = 'dry_run'
+            ORDER BY market_date, city
+        """).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=30)
 def generate_city_signals(city, target_date, lead_hours):
     """Generate signals for a city/date/lead."""
     try:
@@ -721,6 +743,117 @@ def _render_weights(cal_data):
             st.caption(f"Intercept: {cal.get('intercept', 0):+.3f}")
 
 
+def render_dry_pnl():
+    """Dry-run P&L tracker section."""
+    st.header("Dry-Run P&L")
+
+    rows = load_dry_pnl()
+    if not rows:
+        st.info("No dry-run orders yet.")
+        return
+
+    total = len(rows)
+    resolved = [r for r in rows if r.get("resolved")]
+    pending = total - len(resolved)
+
+    if not resolved:
+        st.info(f"{total} dry-run orders pending resolution.")
+        return
+
+    # Overall metrics
+    wins = sum(1 for r in resolved if r.get("won"))
+    losses = len(resolved) - wins
+    total_pnl = sum(r["pnl"] for r in resolved)
+    total_wagered = sum(r["size_usd"] for r in resolved)
+    roi = (total_pnl / total_wagered * 100) if total_wagered > 0 else 0
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric("Total P&L", f"${total_pnl:+.2f}",
+                  delta=f"ROI: {roi:+.1f}%")
+    with c2:
+        wr = wins / len(resolved) if resolved else 0
+        st.metric("Win Rate", f"{wr:.0%}",
+                  delta=f"{wins}W / {losses}L")
+    with c3:
+        st.metric("Wagered", f"${total_wagered:.2f}")
+    with c4:
+        st.metric("Orders", f"{len(resolved)} / {total}",
+                  delta=f"{pending} pending")
+
+    tab_city, tab_side, tab_recent = st.tabs([
+        "By City", "By Side", "Recent Orders"
+    ])
+
+    with tab_city:
+        cities = sorted(set(r.get("city") or "NYC" for r in resolved))
+        city_rows = []
+        for city in cities:
+            cr = [r for r in resolved if (r.get("city") or "NYC") == city]
+            cw = sum(1 for r in cr if r.get("won"))
+            cpnl = sum(r["pnl"] for r in cr)
+            cwag = sum(r["size_usd"] for r in cr)
+            croi = cpnl / cwag * 100 if cwag > 0 else 0
+            city_rows.append({
+                "City": city,
+                "Trades": len(cr),
+                "W": cw,
+                "L": len(cr) - cw,
+                "Win%": f"{cw/len(cr):.0%}" if cr else "—",
+                "P&L": f"${cpnl:+.2f}",
+                "Wagered": f"${cwag:.2f}",
+                "ROI": f"{croi:+.1f}%",
+            })
+        st.dataframe(pd.DataFrame(city_rows),
+                     use_container_width=True, hide_index=True)
+
+    with tab_side:
+        c1, c2 = st.columns(2)
+        for col, side in zip([c1, c2], ["YES", "NO"]):
+            with col:
+                sr = [r for r in resolved if r["side"] == side]
+                if not sr:
+                    st.caption(f"No {side} trades")
+                    continue
+                sw = sum(1 for r in sr if r.get("won"))
+                spnl = sum(r["pnl"] for r in sr)
+                swag = sum(r["size_usd"] for r in sr)
+                sroi = spnl / swag * 100 if swag > 0 else 0
+                st.subheader(f"{side} Trades")
+                st.metric("P&L", f"${spnl:+.2f}",
+                          delta=f"ROI: {sroi:+.1f}%")
+                st.metric("Win Rate",
+                          f"{sw}/{len(sr)} ({sw/len(sr):.0%})")
+
+    with tab_recent:
+        recent = resolved[-20:]
+        st.dataframe(pd.DataFrame([{
+            "Date": r["market_date"],
+            "City": r.get("city") or "NYC",
+            "Side": r["side"],
+            "Bucket": r["bucket"],
+            "Price": f"${r['price']:.2f}",
+            "Size": f"${r['size_usd']:.2f}",
+            "Won": "W" if r.get("won") else "L",
+            "P&L": f"${r['pnl']:+.2f}",
+            "Actual": (f"{r['actual_temp']:.0f}°F"
+                       if r.get("actual_temp") else "—"),
+        } for r in reversed(recent)]),
+                     use_container_width=True, hide_index=True)
+
+    # Cumulative P&L chart by date
+    dates = sorted(set(r["market_date"] for r in resolved))
+    cum_data = []
+    cum = 0
+    for d in dates:
+        dr = [r for r in resolved if r["market_date"] == d]
+        dpnl = sum(r["pnl"] for r in dr)
+        cum += dpnl
+        cum_data.append({"Date": d, "Cumulative P&L ($)": round(cum, 2)})
+    if cum_data:
+        st.line_chart(pd.DataFrame(cum_data).set_index("Date"))
+
+
 def render_resolution_feed():
     """Resolved trades or recent autoexec log."""
     st.header("Resolution Feed")
@@ -813,6 +946,8 @@ def main():
     render_city_overview()
     st.divider()
     render_active_trading()
+    st.divider()
+    render_dry_pnl()
     st.divider()
     render_model_health()
     st.divider()
