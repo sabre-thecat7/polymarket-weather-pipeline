@@ -215,7 +215,7 @@ def check_spread(client, token_id, price, side, label=""):
 
 
 def execute_signal(client, signal, target_date, dry_run=True,
-                   position_mgr=None):
+                   position_mgr=None, min_edge=None):
     """
     Place a single order based on a signal.
 
@@ -240,8 +240,9 @@ def execute_signal(client, signal, target_date, dry_run=True,
         print(f"  SKIP {side} {bucket}: size ${size_usd:.2f} below minimum")
         return None
 
-    if abs(edge) < MIN_EDGE:
-        print(f"  SKIP {side} {bucket}: edge {edge:+.1%} below {MIN_EDGE:.0%} threshold")
+    threshold = min_edge if min_edge is not None else MIN_EDGE
+    if abs(edge) < threshold:
+        print(f"  SKIP {side} {bucket}: edge {edge:+.1%} below {threshold:.0%} threshold")
         return None
 
     # Deduplication: check if we already have a position on this bucket.
@@ -381,17 +382,17 @@ def execute_signal(client, signal, target_date, dry_run=True,
 
 
 def run_model_signals(dry_run=True, target_date=None, lead_hours=0,
-                      bankroll=None):
+                      bankroll=None, city="NYC"):
     """Execute trades based on model signals."""
     bankroll = bankroll or DEFAULT_BANKROLL
     target_date = target_date or datetime.now().strftime("%Y-%m-%d")
     pm = PositionManager()
 
-    print(f"=== Execute Model Signals: {target_date} D-{lead_hours // 24} "
+    print(f"=== Execute Model Signals: {city} {target_date} D-{lead_hours // 24} "
           f"{'[DRY RUN]' if dry_run else '[LIVE]'} "
           f"(bankroll=${bankroll:.0f}) ===\n")
 
-    result = generate_signals(target_date, lead_hours, bankroll=bankroll)
+    result = generate_signals(target_date, lead_hours, city=city, bankroll=bankroll)
     if "error" in result:
         print(f"Error: {result['error']}")
         return
@@ -631,14 +632,14 @@ def main():
             row = conn.execute("""
                 SELECT clob_token_yes, clob_token_no, condition_id, bucket_label
                 FROM market_snapshots
-                WHERE city = 'NYC' AND market_date = ?
+                WHERE city = ? AND market_date = ?
                 AND bucket_label LIKE ?
                 AND fetch_ts = (
                     SELECT MAX(fetch_ts) FROM market_snapshots
-                    WHERE market_date = ? AND city = 'NYC'
+                    WHERE market_date = ? AND city = ?
                 )
                 LIMIT 1
-            """, [target_date, f"%{bucket_pat}%", target_date]).fetchone()
+            """, ["NYC", target_date, f"%{bucket_pat}%", target_date, "NYC"]).fetchone()
 
         if not row:
             print(f"No market found for {target_date} bucket matching '{bucket_pat}'")

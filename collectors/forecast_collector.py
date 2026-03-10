@@ -77,13 +77,9 @@ def collect_forecasts():
     fetch_dt = datetime.now(timezone.utc)
     fetch_ts = fetch_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # NBM is US/Canada only — skip for international cities
-    US_MODELS = set(NWP_MODELS)
-    INTL_MODELS = [m for m in NWP_MODELS if m != "ncep_nbm_conus"]
-
     with httpx.Client(headers={"User-Agent": USER_AGENT}) as client:
         for city_name, city_cfg in CITIES.items():
-            models = NWP_MODELS if city_cfg.get("iem_network") else INTL_MODELS
+            models = city_cfg.get("nwp_models", NWP_MODELS)
             for model in models:
                 try:
                     data, rows = fetch_model(client, model, city_cfg, fetch_dt)

@@ -98,8 +98,13 @@ class BayesianTempModel:
     # At max, wide spread (2× mean) doubles σ.
     MAX_DELTA = 0.50
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, city: str = "NYC"):
         self.db_path = db_path or config.DB_PATH
+        self.city = city
+        city_cfg = config.CITIES.get(city)
+        if not city_cfg:
+            raise ValueError(f"Unknown city: {city}")
+        self.station = city_cfg["primary_station"]
         self.models_used: list[str] = []
         # β_m: base weight per model (at lead=0)
         self.beta: dict[str, float] = {}
@@ -126,6 +131,81 @@ class BayesianTempModel:
         self.rolling_n: dict[int, int] = {}  # sample count per lead
 
     # ------------------------------------------------------------------
+    # Feature detection
+    # ------------------------------------------------------------------
+
+    def detect_features(self) -> dict:
+        """
+        Auto-detect available features for this city from the DB.
+
+        Returns dict with feature availability and computed tier:
+            tier 1: NWP forecasts only (regression)
+            tier 2: + ensemble spread + bias correction (enough actuals)
+            tier 3: + station obs (regime detection, future)
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            nwp = conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT model) FROM nwp_forecasts "
+                "WHERE city = ? AND high_f IS NOT NULL",
+                [self.city],
+            ).fetchone()
+
+            ensemble = conn.execute(
+                "SELECT COUNT(*) FROM ensemble_forecasts "
+                "WHERE city = ? AND high_spread_f IS NOT NULL",
+                [self.city],
+            ).fetchone()
+
+            actuals = conn.execute(
+                "SELECT COUNT(*) FROM station_daily "
+                "WHERE station = ? AND source IN ('iem', 'obs_rollup') "
+                "AND max_temp_f IS NOT NULL",
+                [self.station],
+            ).fetchone()
+
+            era5 = conn.execute(
+                "SELECT COUNT(*) FROM station_daily "
+                "WHERE station = ? AND source = 'era5'",
+                [f"{self.station}_ERA5"],
+            ).fetchone()
+
+            hourly = conn.execute(
+                "SELECT COUNT(*) FROM station_obs_hourly "
+                "WHERE station = ?",
+                [self.station],
+            ).fetchone()
+        finally:
+            conn.close()
+
+        has_nwp = nwp[0] > 0
+        has_ensemble = ensemble[0] > 0
+        has_actuals = actuals[0] >= config.MIN_CALIBRATION_SAMPLES
+        has_era5 = era5[0] > 0
+        has_hourly = hourly[0] > 0
+
+        # Tier: highest stage the model can run
+        tier = 1
+        if has_ensemble and has_actuals:
+            tier = 2
+        if has_hourly:
+            tier = 3  # future: regime detection
+
+        features = {
+            "nwp": has_nwp,
+            "nwp_rows": nwp[0],
+            "nwp_models": nwp[1],
+            "ensemble_spread": has_ensemble,
+            "bias_correction": has_actuals,
+            "actuals_count": actuals[0],
+            "era5_climatology": has_era5,
+            "station_obs": has_hourly,
+            "tier": tier,
+            "can_fit": has_nwp and has_actuals and has_era5,
+        }
+        return features
+
+    # ------------------------------------------------------------------
     # Data loading
     # ------------------------------------------------------------------
 
@@ -145,13 +225,14 @@ class BayesianTempModel:
                 FROM nwp_forecasts n
                 JOIN station_daily s
                   ON n.valid_date = s.date
-                 AND s.station = 'KLGA'
+                 AND s.station = ?
                  AND s.source IN ('iem', 'obs_rollup')
                 WHERE n.high_f IS NOT NULL
                   AND s.max_temp_f IS NOT NULL
                   AND n.lead_hours IN (0, 24, 48, 72)
+                  AND n.city = ?
                 ORDER BY n.valid_date, n.lead_hours, n.model
-            """).fetchall()
+            """, [self.station, self.city]).fetchall()
         finally:
             conn.close()
 
@@ -177,11 +258,11 @@ class BayesianTempModel:
             rows = conn.execute("""
                 SELECT date, max_temp_f
                 FROM station_daily
-                WHERE station = 'KLGA_ERA5'
+                WHERE station = ?
                   AND source  = 'era5'
                   AND max_temp_f IS NOT NULL
                 ORDER BY date
-            """).fetchall()
+            """, [f"{self.station}_ERA5"]).fetchall()
         finally:
             conn.close()
         self._era5_cache = rows
@@ -337,8 +418,9 @@ class BayesianTempModel:
                 SELECT valid_date, AVG(high_spread_f) as avg_spread
                 FROM ensemble_forecasts
                 WHERE high_spread_f IS NOT NULL AND member_count > 0
+                  AND city = ?
                 GROUP BY valid_date
-            """).fetchall()
+            """, [self.city]).fetchall()
         finally:
             conn.close()
 
@@ -459,6 +541,104 @@ class BayesianTempModel:
                      len(self.models_used), len(LEAD_HOURS))
         finally:
             conn.close()
+
+    def save_state(self):
+        """Persist fitted model state to calibration_state table."""
+        if not self.is_fitted:
+            return
+
+        import json
+
+        coefs = json.dumps({"beta": self.beta, "gamma": self.gamma})
+        std_by_lead = json.dumps(
+            {str(k): v for k, v in self.residual_std_by_lead.items()}
+        )
+        rolling_bias = json.dumps(
+            {str(k): v for k, v in self.rolling_bias.items()}
+        )
+        rolling_n = json.dumps(
+            {str(k): v for k, v in self.rolling_n.items()}
+        )
+
+        tier = self.detect_features()["tier"]
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("""
+                INSERT OR REPLACE INTO calibration_state
+                (city, tier, n_samples, models_used, intercept,
+                 regression_coefs, residual_std, residual_std_by_lead,
+                 delta, delta_n, delta_calibrated, mean_spread,
+                 rolling_bias, rolling_n, bias_direction, last_updated)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+                self.city, tier, self.n_samples,
+                json.dumps(self.models_used), self.intercept,
+                coefs, self.residual_std, std_by_lead,
+                self.delta, self.ensemble_cal_samples,
+                1 if self.delta_calibrated else 0, self.mean_spread,
+                rolling_bias, rolling_n,
+                config.CITIES[self.city].get("bias_direction", "unknown"),
+                datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            ])
+            conn.commit()
+            log.info("Calibration state saved for %s: %d samples, δ=%.4f",
+                     self.city, self.n_samples, self.delta)
+        finally:
+            conn.close()
+
+    def load_state(self) -> bool:
+        """
+        Load fitted model state from calibration_state table.
+
+        Returns True if state was loaded, False if no state exists.
+        Allows predict() without re-fitting from raw data.
+        """
+        import json
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT * FROM calibration_state WHERE city = ?",
+                [self.city],
+            ).fetchone()
+        finally:
+            conn.close()
+
+        if not row:
+            return False
+
+        self.models_used = json.loads(row["models_used"])
+        self.intercept = row["intercept"]
+
+        coefs = json.loads(row["regression_coefs"])
+        self.beta = coefs["beta"]
+        self.gamma = coefs["gamma"]
+
+        self.residual_std = row["residual_std"]
+        self.residual_std_by_lead = {
+            int(k): v
+            for k, v in json.loads(row["residual_std_by_lead"]).items()
+        }
+
+        self.delta = row["delta"]
+        self.ensemble_cal_samples = row["delta_n"]
+        self.delta_calibrated = bool(row["delta_calibrated"])
+        self.mean_spread = row["mean_spread"]
+        self.n_samples = row["n_samples"]
+
+        self.rolling_bias = {
+            int(k): v for k, v in json.loads(row["rolling_bias"]).items()
+        }
+        self.rolling_n = {
+            int(k): v for k, v in json.loads(row["rolling_n"]).items()
+        }
+
+        self.is_fitted = True
+        log.info("Calibration state loaded for %s: %d samples, δ=%.4f",
+                 self.city, self.n_samples, self.delta)
+        return True
 
     def get_bias_correction(self, lead_hours: int) -> float:
         """
@@ -812,7 +992,8 @@ class BayesianTempModel:
                 WHERE valid_date = ?
                   AND high_spread_f IS NOT NULL
                   AND member_count > 0
-            """, [target_date]).fetchone()
+                  AND city = ?
+            """, [target_date, self.city]).fetchone()
         finally:
             conn.close()
         return row[0] if row and row[0] is not None else None
@@ -842,9 +1023,10 @@ class BayesianTempModel:
                     WHERE valid_date = ?
                       AND high_f IS NOT NULL
                       AND model IN ({placeholders})
+                      AND city = ?
                 )
                 SELECT model, high_f, lead_hours FROM ranked WHERE rn = 1
-            """, [lead_hours, target_date] + self.models_used).fetchall()
+            """, [lead_hours, target_date] + self.models_used + [self.city]).fetchall()
         finally:
             conn.close()
 

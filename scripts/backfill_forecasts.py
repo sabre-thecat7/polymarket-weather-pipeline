@@ -7,7 +7,9 @@ what each model predicted 0, 1, 2, and 3 days before the valid date.
 Aggregates hourly → daily max/min per date, then stores each lead as a
 separate row with lead_hours ∈ {0, 24, 48, 72}.
 
-Usage: python -m scripts.backfill_forecasts
+Usage:
+    python -m scripts.backfill_forecasts                # All US cities
+    python -m scripts.backfill_forecasts --city Chicago  # Single city
 """
 
 import json
@@ -15,12 +17,12 @@ import sys
 import os
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import KLGA, NWP_MODELS, USER_AGENT
+from config import CITIES, NWP_MODELS, USER_AGENT
 from collectors.db import get_db, init_db, log_collection, store_raw_response
 
 PREVIOUS_RUNS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
@@ -33,8 +35,9 @@ LEAD_CONFIGS = [
     (72, "_previous_day3"),   # D-3: run from 3 days earlier
 ]
 
-# Hourly variables to fetch (base names — suffixes appended per lead)
 HOURLY_VARS = ["temperature_2m"]
+
+US_CITIES = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
 
 
 def _build_hourly_param():
@@ -47,11 +50,7 @@ def _build_hourly_param():
 
 
 def _aggregate_hourly_to_daily(hourly_data):
-    """
-    Convert hourly temperature data into daily max per lead time.
-
-    Returns: {date_str: {lead_hours: max_temp_f}}
-    """
+    """Convert hourly temperature data into daily max per lead time."""
     times = hourly_data.get("time", [])
     result = defaultdict(dict)
 
@@ -59,7 +58,6 @@ def _aggregate_hourly_to_daily(hourly_data):
         key = f"temperature_2m{suffix}"
         values = hourly_data.get(key, [])
 
-        # Group by date and compute daily max
         day_vals = defaultdict(list)
         for i, tm in enumerate(times):
             if i < len(values) and values[i] is not None:
@@ -72,17 +70,14 @@ def _aggregate_hourly_to_daily(hourly_data):
     return result
 
 
-def fetch_model_previous_runs(client, model):
-    """
-    Fetch hourly data with _previous_dayN suffixes for one model.
-    Returns (raw_json_dict, aggregated_daily_dict).
-    """
+def fetch_model_previous_runs(client, model, city_cfg):
+    """Fetch hourly data with _previous_dayN suffixes for one model + city."""
     params = {
-        "latitude": KLGA["lat"],
-        "longitude": KLGA["lon"],
+        "latitude": city_cfg["lat"],
+        "longitude": city_cfg["lon"],
         "hourly": _build_hourly_param(),
         "temperature_unit": "fahrenheit",
-        "timezone": "America/New_York",
+        "timezone": city_cfg["tz"],
         "past_days": 92,
         "forecast_days": 3,
         "models": model,
@@ -101,79 +96,97 @@ def fetch_model_previous_runs(client, model):
 
 def main():
     init_db()
+
+    # Parse --city flag
+    cities = US_CITIES
+    if "--city" in sys.argv:
+        idx = sys.argv.index("--city")
+        if idx + 1 < len(sys.argv):
+            city = sys.argv[idx + 1]
+            if city not in CITIES:
+                print(f"Unknown city: {city}")
+                return
+            cities = [city]
+
     total = 0
     fetch_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
     client = httpx.Client(headers={"User-Agent": USER_AGENT})
 
     try:
-        for idx, model in enumerate(NWP_MODELS):
-            print(f"Backfilling {model}...")
-            try:
-                data, daily = fetch_model_previous_runs(client, model)
+        for city_name in cities:
+            city_cfg = CITIES[city_name]
+            models = city_cfg.get("nwp_models", NWP_MODELS)
+            print(f"\n=== {city_name} ({len(models)} models) ===")
 
-                if not daily:
-                    print(f"  {model}: no data returned")
-                    continue
-
-                # Build rows: one per (date, lead_hours)
-                rows = []
-                for date in sorted(daily):
-                    for lead_hours, high_f in daily[date].items():
-                        # Synthesize a fetch_ts that reflects the model run time:
-                        # D-0 → fetch_ts is the valid date,
-                        # D-1 → fetch_ts is valid date minus 1 day, etc.
-                        run_day_offset = lead_hours // 24
-                        dt = datetime.strptime(date, "%Y-%m-%d")
-                        from datetime import timedelta
-                        run_date = (dt - timedelta(days=run_day_offset)
-                                    ).strftime("%Y-%m-%dT00:00:00Z")
-                        rows.append((
-                            run_date, model, date, lead_hours, high_f,
-                            None, None, None, None,  # low, wind, wind_dir, precip
-                        ))
-
-                conn = get_db()
+            for idx, model in enumerate(models):
+                print(f"  {model}...")
                 try:
-                    raw_id = store_raw_response(
-                        conn, fetch_ts, "open_meteo_previous_runs", model,
-                        json.dumps(data),
+                    data, daily = fetch_model_previous_runs(
+                        client, model, city_cfg
                     )
 
-                    cur = conn.executemany(
-                        "INSERT OR IGNORE INTO nwp_forecasts "
-                        "(fetch_ts, model, valid_date, lead_hours, high_f, "
-                        "low_f, wind_max_mph, wind_dir_dominant, "
-                        "precip_sum_in, raw_response_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [r + (raw_id,) for r in rows],
-                    )
-                    inserted = cur.rowcount
-                    conn.commit()
-                    total += inserted
+                    if not daily:
+                        print(f"    no data returned")
+                        continue
 
-                    # Summarize
-                    lead_counts = defaultdict(int)
-                    for r in rows:
-                        lead_counts[r[3]] += 1
-                    summary = ", ".join(
-                        f"D-{lh//24}({c})" for lh, c in sorted(lead_counts.items())
-                    )
-                    print(f"  {model}: {inserted} rows inserted "
-                          f"({len(rows)} fetched — {summary})")
-                finally:
-                    conn.close()
+                    rows = []
+                    for date in sorted(daily):
+                        for lead_hours, high_f in daily[date].items():
+                            run_day_offset = lead_hours // 24
+                            dt = datetime.strptime(date, "%Y-%m-%d")
+                            run_date = (
+                                dt - timedelta(days=run_day_offset)
+                            ).strftime("%Y-%m-%dT00:00:00Z")
+                            rows.append((
+                                run_date, model, date, lead_hours, high_f,
+                                None, None, None, None,  # low, wind, wind_dir, precip
+                            ))
 
-            except Exception as e:
-                print(f"  {model}: ERROR — {e}")
+                    conn = get_db()
+                    try:
+                        raw_id = store_raw_response(
+                            conn, fetch_ts, "open_meteo_previous_runs",
+                            f"{model}_{city_name}", json.dumps(data),
+                        )
 
-            if idx < len(NWP_MODELS) - 1:
-                time.sleep(2)
+                        cur = conn.executemany(
+                            "INSERT OR IGNORE INTO nwp_forecasts "
+                            "(fetch_ts, model, valid_date, lead_hours, high_f, "
+                            "low_f, wind_max_mph, wind_dir_dominant, "
+                            "precip_sum_in, raw_response_id, city) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            [r + (raw_id, city_name) for r in rows],
+                        )
+                        inserted = cur.rowcount
+                        conn.commit()
+                        total += inserted
+
+                        lead_counts = defaultdict(int)
+                        for r in rows:
+                            lead_counts[r[3]] += 1
+                        summary = ", ".join(
+                            f"D-{lh//24}({c})"
+                            for lh, c in sorted(lead_counts.items())
+                        )
+                        print(f"    {inserted} rows inserted "
+                              f"({len(rows)} fetched — {summary})")
+                    finally:
+                        conn.close()
+
+                except Exception as e:
+                    print(f"    ERROR — {e}")
+
+                if idx < len(models) - 1:
+                    time.sleep(2)
+
+            # Rate limit between cities
+            time.sleep(3)
     finally:
         client.close()
 
     log_collection("backfill_forecasts", "ok",
-                   f"previous_runs D-0/D-1/D-2/D-3, past_days=92", total)
+                   f"{len(cities)} cities, previous_runs D-0/D-1/D-2/D-3",
+                   total)
     print(f"\nBackfill complete: {total} total forecast rows inserted")
 
 
