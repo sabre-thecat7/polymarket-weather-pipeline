@@ -107,7 +107,7 @@ def run_backtest(city="NYC"):
         if date not in actuals:
             continue
 
-        # Check all required models present
+        # Check that at least the global models are present
         missing = [m for m in model.models_used if m not in fc]
         if missing:
             continue
@@ -116,8 +116,10 @@ def run_backtest(city="NYC"):
         spread = spreads.get(date)
 
         try:
+            # Pass all available forecasts so per-lead models can use
+            # extra models (e.g. HRRR at D-0/D-1) when present
             pred = model.predict(
-                {m: fc[m] for m in model.models_used},
+                fc,
                 date, lead_hours, spread,
             )
         except Exception:

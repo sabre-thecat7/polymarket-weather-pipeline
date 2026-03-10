@@ -239,7 +239,7 @@ for _icao, _info in {
 }.items():
     STATIONS[_icao] = _info
 
-NWP_MODELS = ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"]
+NWP_MODELS = ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus", "ncep_hrrr_conus"]
 ENSEMBLE_MODELS = ["gfs_seamless", "ecmwf_ifs025"]
 
 OPEN_METEO_BASE = "https://api.open-meteo.com/v1"
