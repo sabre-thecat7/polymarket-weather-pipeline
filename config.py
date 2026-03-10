@@ -14,6 +14,8 @@ def setup_logging(level=logging.INFO):
 
 DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 
+MIN_CALIBRATION_SAMPLES = 30
+
 # ── City configurations ──────────────────────────────────────────────
 # Each city has a primary station (for model verification), coordinates
 # (for NWP point forecasts), timezone, IEM network, and crosscheck stations.
@@ -24,12 +26,15 @@ CITIES = {
         "tz": "America/New_York",
         "primary_station": "KLGA",
         "iem_network": "NY_ASOS",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"],
+        "bias_direction": "warm",
+        "trade_enabled": True,
         "stations": {
             "KLGA": {"iem_id": "LGA", "role": "primary"},
-            "KEWR": {"iem_id": "EWR", "role": "crosscheck"},
+            "KEWR": {"iem_id": "EWR", "role": "crosscheck", "iem_network": "NJ_ASOS"},
             "KJFK": {"iem_id": "JFK", "role": "crosscheck"},
             "KNYC": {"iem_id": "NYC", "role": "urban_heat"},
-            "KTEB": {"iem_id": "TEB", "role": "crosscheck"},
+            "KTEB": {"iem_id": "TEB", "role": "crosscheck", "iem_network": "NJ_ASOS"},
         },
     },
     "Chicago": {
@@ -37,6 +42,9 @@ CITIES = {
         "tz": "America/Chicago",
         "primary_station": "KORD",
         "iem_network": "IL_ASOS",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"],
+        "bias_direction": "warm",
+        "trade_enabled": True,
         "stations": {
             "KORD": {"iem_id": "ORD", "role": "primary"},
             "KMDW": {"iem_id": "MDW", "role": "crosscheck"},
@@ -47,6 +55,9 @@ CITIES = {
         "tz": "America/Chicago",
         "primary_station": "KDFW",
         "iem_network": "TX_ASOS",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"],
+        "bias_direction": "warm",
+        "trade_enabled": True,
         "stations": {
             "KDFW": {"iem_id": "DFW", "role": "primary"},
             "KDAL": {"iem_id": "DAL", "role": "crosscheck"},
@@ -57,6 +68,9 @@ CITIES = {
         "tz": "America/New_York",
         "primary_station": "KMIA",
         "iem_network": "FL_ASOS",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"],
+        "bias_direction": "warm",
+        "trade_enabled": True,
         "stations": {
             "KMIA": {"iem_id": "MIA", "role": "primary"},
             "KFLL": {"iem_id": "FLL", "role": "crosscheck"},
@@ -67,6 +81,9 @@ CITIES = {
         "tz": "America/New_York",
         "primary_station": "KATL",
         "iem_network": "GA_ASOS",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"],
+        "bias_direction": "warm",
+        "trade_enabled": True,
         "stations": {
             "KATL": {"iem_id": "ATL", "role": "primary"},
             "KPDK": {"iem_id": "PDK", "role": "crosscheck"},
@@ -77,6 +94,9 @@ CITIES = {
         "tz": "America/Los_Angeles",
         "primary_station": "KSEA",
         "iem_network": "WA_ASOS",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"],
+        "bias_direction": "warm",
+        "trade_enabled": True,
         "stations": {
             "KSEA": {"iem_id": "SEA", "role": "primary"},
             "KBFI": {"iem_id": "BFI", "role": "crosscheck"},
@@ -87,72 +107,108 @@ CITIES = {
         "lat": 43.6777, "lon": -79.6248,
         "tz": "America/Toronto",
         "primary_station": "CYYZ",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "London": {
         "lat": 51.4700, "lon": -0.4543,
         "tz": "Europe/London",
         "primary_station": "EGLL",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Paris": {
         "lat": 49.0097, "lon": 2.5479,
         "tz": "Europe/Paris",
         "primary_station": "LFPG",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Munich": {
         "lat": 48.3537, "lon": 11.7750,
         "tz": "Europe/Berlin",
         "primary_station": "EDDM",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Seoul": {
         "lat": 37.5600, "lon": 126.7942,
         "tz": "Asia/Seoul",
         "primary_station": "RKSS",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Tokyo": {
         "lat": 35.5523, "lon": 139.7798,
         "tz": "Asia/Tokyo",
         "primary_station": "RJTT",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Tel Aviv": {
         "lat": 32.0114, "lon": 34.8867,
         "tz": "Asia/Jerusalem",
         "primary_station": "LLBG",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Ankara": {
         "lat": 40.1281, "lon": 32.9951,
         "tz": "Europe/Istanbul",
         "primary_station": "LTAC",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Lucknow": {
         "lat": 26.7606, "lon": 80.8893,
         "tz": "Asia/Kolkata",
         "primary_station": "VILK",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Buenos Aires": {
         "lat": -34.8222, "lon": -58.5358,
         "tz": "America/Argentina/Buenos_Aires",
         "primary_station": "SAEZ",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Sao Paulo": {
         "lat": -23.4356, "lon": -46.4731,
         "tz": "America/Sao_Paulo",
         "primary_station": "SBGR",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
     "Wellington": {
         "lat": -41.3272, "lon": 174.8046,
         "tz": "Pacific/Auckland",
         "primary_station": "NZWN",
+        "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+        "bias_direction": "unknown",
+        "trade_enabled": False,
         "stations": {},
     },
 }
@@ -168,7 +224,8 @@ for _city_name, _city_cfg in CITIES.items():
             STATIONS[_icao] = {
                 "lat": _city_cfg["lat"], "lon": _city_cfg["lon"],
                 "iem_id": _info["iem_id"], "role": _info["role"],
-                "city": _city_name, "iem_network": _city_cfg["iem_network"],
+                "city": _city_name,
+                "iem_network": _info.get("iem_network", _city_cfg.get("iem_network")),
             }
 
 # Keep NYC upstream stations that aren't tied to a specific city
@@ -182,7 +239,7 @@ for _icao, _info in {
 }.items():
     STATIONS[_icao] = _info
 
-NWP_MODELS = ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"]
+NWP_MODELS = ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus", "ncep_hrrr_conus"]
 ENSEMBLE_MODELS = ["gfs_seamless", "ecmwf_ifs025"]
 
 OPEN_METEO_BASE = "https://api.open-meteo.com/v1"

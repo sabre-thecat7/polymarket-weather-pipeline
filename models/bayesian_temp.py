@@ -98,8 +98,13 @@ class BayesianTempModel:
     # At max, wide spread (2× mean) doubles σ.
     MAX_DELTA = 0.50
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, city: str = "NYC"):
         self.db_path = db_path or config.DB_PATH
+        self.city = city
+        city_cfg = config.CITIES.get(city)
+        if not city_cfg:
+            raise ValueError(f"Unknown city: {city}")
+        self.station = city_cfg["primary_station"]
         self.models_used: list[str] = []
         # β_m: base weight per model (at lead=0)
         self.beta: dict[str, float] = {}
@@ -124,6 +129,88 @@ class BayesianTempModel:
         self.rolling_bias: dict[int, float] = {}  # {lead_hours: bias}
         self.rolling_window_days: int = 30
         self.rolling_n: dict[int, int] = {}  # sample count per lead
+        # Per-lead model fitting (allows different model sets per lead)
+        self.per_lead_models: dict[int, list[str]] = {}
+        self.per_lead_intercept: dict[int, float] = {}
+        self.per_lead_beta: dict[int, dict[str, float]] = {}
+        self.per_lead_n: dict[int, int] = {}
+        self.per_lead_r2: dict[int, float] = {}
+        self.use_per_lead: bool = False  # set True when per-lead fitting activates
+
+    # ------------------------------------------------------------------
+    # Feature detection
+    # ------------------------------------------------------------------
+
+    def detect_features(self) -> dict:
+        """
+        Auto-detect available features for this city from the DB.
+
+        Returns dict with feature availability and computed tier:
+            tier 1: NWP forecasts only (regression)
+            tier 2: + ensemble spread + bias correction (enough actuals)
+            tier 3: + station obs (regime detection, future)
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            nwp = conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT model) FROM nwp_forecasts "
+                "WHERE city = ? AND high_f IS NOT NULL",
+                [self.city],
+            ).fetchone()
+
+            ensemble = conn.execute(
+                "SELECT COUNT(*) FROM ensemble_forecasts "
+                "WHERE city = ? AND high_spread_f IS NOT NULL",
+                [self.city],
+            ).fetchone()
+
+            actuals = conn.execute(
+                "SELECT COUNT(*) FROM station_daily "
+                "WHERE station = ? AND source IN ('iem', 'obs_rollup') "
+                "AND max_temp_f IS NOT NULL",
+                [self.station],
+            ).fetchone()
+
+            era5 = conn.execute(
+                "SELECT COUNT(*) FROM station_daily "
+                "WHERE station = ? AND source = 'era5'",
+                [f"{self.station}_ERA5"],
+            ).fetchone()
+
+            hourly = conn.execute(
+                "SELECT COUNT(*) FROM station_obs_hourly "
+                "WHERE station = ?",
+                [self.station],
+            ).fetchone()
+        finally:
+            conn.close()
+
+        has_nwp = nwp[0] > 0
+        has_ensemble = ensemble[0] > 0
+        has_actuals = actuals[0] >= config.MIN_CALIBRATION_SAMPLES
+        has_era5 = era5[0] > 0
+        has_hourly = hourly[0] > 0
+
+        # Tier: highest stage the model can run
+        tier = 1
+        if has_ensemble and has_actuals:
+            tier = 2
+        if has_hourly:
+            tier = 3  # future: regime detection
+
+        features = {
+            "nwp": has_nwp,
+            "nwp_rows": nwp[0],
+            "nwp_models": nwp[1],
+            "ensemble_spread": has_ensemble,
+            "bias_correction": has_actuals,
+            "actuals_count": actuals[0],
+            "era5_climatology": has_era5,
+            "station_obs": has_hourly,
+            "tier": tier,
+            "can_fit": has_nwp and has_actuals and has_era5,
+        }
+        return features
 
     # ------------------------------------------------------------------
     # Data loading
@@ -145,13 +232,14 @@ class BayesianTempModel:
                 FROM nwp_forecasts n
                 JOIN station_daily s
                   ON n.valid_date = s.date
-                 AND s.station = 'KLGA'
+                 AND s.station = ?
                  AND s.source IN ('iem', 'obs_rollup')
                 WHERE n.high_f IS NOT NULL
                   AND s.max_temp_f IS NOT NULL
                   AND n.lead_hours IN (0, 24, 48, 72)
+                  AND n.city = ?
                 ORDER BY n.valid_date, n.lead_hours, n.model
-            """).fetchall()
+            """, [self.station, self.city]).fetchall()
         finally:
             conn.close()
 
@@ -177,11 +265,11 @@ class BayesianTempModel:
             rows = conn.execute("""
                 SELECT date, max_temp_f
                 FROM station_daily
-                WHERE station = 'KLGA_ERA5'
+                WHERE station = ?
                   AND source  = 'era5'
                   AND max_temp_f IS NOT NULL
                 ORDER BY date
-            """).fetchall()
+            """, [f"{self.station}_ERA5"]).fetchall()
         finally:
             conn.close()
         self._era5_cache = rows
@@ -193,24 +281,44 @@ class BayesianTempModel:
 
     def fit(self) -> "BayesianTempModel":
         """
-        Fit lead-time interaction regression.
+        Fit lead-time interaction regression with per-lead model selection.
 
-        Feature vector per observation (date, lead):
-            [1, f_gfs, f_ecmwf, f_hrrr, f_nbm,
-             f_gfs*L, f_ecmwf*L, f_hrrr*L, f_nbm*L]
+        Two-pass fitting:
+        1. Global model: uses models with ≥75% coverage across all leads
+           (same as before — provides γ interaction terms for smooth
+           interpolation).
+        2. Per-lead models: for each lead time, selects models with ≥50%
+           coverage at THAT specific lead. This lets short-range models
+           (HRRR, D-0/D-1 only) contribute where they have data.
 
-        where L = lead_hours / 24.
-
-        Models missing data at certain leads (HRRR at D-2/D-3) are
-        handled by only including models with >= 50% coverage across
-        all (date, lead) observations, then restricting to observations
-        where all selected models are present.
+        If any lead gains extra models from per-lead fitting, predictions
+        at that lead use the per-lead regression instead of the global one.
         """
         raw_data = self._load_training_data()
         if not raw_data:
             raise RuntimeError("No forecast-actual pairs found in database.")
 
-        # Count model presence across all (date, lead) observations.
+        # --- Per-model per-lead bias (computed on all raw data) ---
+        all_models_seen = set()
+        for obs in raw_data:
+            for m in CANDIDATE_MODELS:
+                if m in obs:
+                    all_models_seen.add(m)
+        for m in all_models_seen:
+            self.biases[m] = {}
+        for obs in raw_data:
+            lh = obs["lead_hours"]
+            for m in all_models_seen:
+                if m in obs:
+                    if lh not in self.biases[m]:
+                        self.biases[m][lh] = []
+                    self.biases[m][lh].append(obs[m] - obs["actual"])
+        for m in all_models_seen:
+            for lh in list(self.biases[m]):
+                vals = self.biases[m][lh]
+                self.biases[m][lh] = float(np.mean(vals))
+
+        # ========== Pass 1: Global model (models with ≥75% coverage) ==========
         n_obs = len(raw_data)
         model_counts = {}
         for obs in raw_data:
@@ -218,10 +326,6 @@ class BayesianTempModel:
                 if m in obs:
                     model_counts[m] = model_counts.get(m, 0) + 1
 
-        # Keep models present in >= 75% of observations.
-        # This excludes models that lack full lead-time coverage
-        # (e.g. HRRR only has D-0/D-1), which would cause the
-        # "require all models" filter to drop all D-2/D-3 training data.
         self.models_used = [
             m for m in CANDIDATE_MODELS
             if model_counts.get(m, 0) >= 0.75 * n_obs
@@ -230,7 +334,7 @@ class BayesianTempModel:
             best = max(model_counts, key=model_counts.get)
             self.models_used = [best]
 
-        # Build design matrix: rows where ALL selected models have data.
+        # Build design matrix for global model.
         dates_leads = []
         X_rows = []
         y_rows = []
@@ -240,7 +344,6 @@ class BayesianTempModel:
             if not all(m in obs for m in self.models_used):
                 continue
             lead_days = obs["lead_hours"] / 24.0
-            # Feature vector: [f_m1, f_m2, ..., f_m1*L, f_m2*L, ...]
             base = [obs[m] for m in self.models_used]
             interaction = [obs[m] * lead_days for m in self.models_used]
             X_rows.append(base + interaction)
@@ -260,25 +363,9 @@ class BayesianTempModel:
                 f"need at least {2*k+2}."
             )
 
-        # Store training data for cross-validation.
         self._training_data = {
             "X": X, "y": y, "dates_leads": dates_leads, "leads": leads
         }
-
-        # Per-model per-lead bias.
-        for m in self.models_used:
-            self.biases[m] = {}
-        for obs in raw_data:
-            lh = obs["lead_hours"]
-            for m in self.models_used:
-                if m in obs:
-                    if lh not in self.biases[m]:
-                        self.biases[m][lh] = []
-                    self.biases[m][lh].append(obs[m] - obs["actual"])
-        for m in self.models_used:
-            for lh in list(self.biases[m]):
-                vals = self.biases[m][lh]
-                self.biases[m][lh] = float(np.mean(vals))
 
         # OLS: y = α + β·f + γ·f·L
         X_aug = np.column_stack([np.ones(self.n_samples), X])
@@ -289,17 +376,15 @@ class BayesianTempModel:
             self.beta[m] = float(beta_vec[1 + i])
             self.gamma[m] = float(beta_vec[1 + k + i])
 
-        # Residuals.
+        # Global residuals.
         y_hat = X_aug @ beta_vec
         residuals = y - y_hat
 
-        # Global residual std.
         n_params = len(beta_vec)
         self.residual_std = max(
             float(np.std(residuals, ddof=n_params)), 1.0
         )
 
-        # Per-lead residual std.
         for lh in LEAD_HOURS:
             mask = leads == lh
             if mask.sum() >= 5:
@@ -309,10 +394,90 @@ class BayesianTempModel:
             else:
                 self.residual_std_by_lead[lh] = self.residual_std
 
-        # R².
         ss_res = np.sum(residuals ** 2)
         ss_tot = np.sum((y - np.mean(y)) ** 2)
         self.r_squared = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
+
+        # ========== Pass 2: Per-lead models ==========
+        # For each lead, find models with ≥50% coverage at that lead.
+        # If a lead gets MORE models than the global set, fit a dedicated
+        # regression for that lead (simpler: no interaction terms needed).
+        self.use_per_lead = False
+        for lh in LEAD_HOURS:
+            lead_obs = [obs for obs in raw_data if obs["lead_hours"] == lh]
+            n_lead = len(lead_obs)
+            if n_lead < 10:
+                continue
+
+            # Count model coverage at this specific lead
+            lead_model_counts = {}
+            for obs in lead_obs:
+                for m in CANDIDATE_MODELS:
+                    if m in obs:
+                        lead_model_counts[m] = lead_model_counts.get(m, 0) + 1
+
+            lead_models = [
+                m for m in CANDIDATE_MODELS
+                if lead_model_counts.get(m, 0) >= 0.50 * n_lead
+            ]
+            if not lead_models:
+                continue
+
+            # Only use per-lead if it adds models the global set doesn't have
+            extra_models = set(lead_models) - set(self.models_used)
+            if not extra_models:
+                self.per_lead_models[lh] = list(self.models_used)
+                continue
+
+            # Fit per-lead regression: y = α_l + Σ(β_m × f_m)
+            X_lead = []
+            y_lead = []
+            for obs in lead_obs:
+                if all(m in obs for m in lead_models):
+                    X_lead.append([obs[m] for m in lead_models])
+                    y_lead.append(obs["actual"])
+
+            X_l = np.array(X_lead)
+            y_l = np.array(y_lead)
+            n_l = len(y_l)
+            k_l = len(lead_models)
+
+            if n_l < k_l + 2:
+                continue
+
+            X_l_aug = np.column_stack([np.ones(n_l), X_l])
+            b_l, *_ = np.linalg.lstsq(X_l_aug, y_l, rcond=None)
+
+            self.per_lead_models[lh] = lead_models
+            self.per_lead_intercept[lh] = float(b_l[0])
+            self.per_lead_beta[lh] = {
+                m: float(b_l[1 + i]) for i, m in enumerate(lead_models)
+            }
+            self.per_lead_n[lh] = n_l
+
+            # Per-lead R² and residual std
+            y_hat_l = X_l_aug @ b_l
+            resid_l = y_l - y_hat_l
+            ss_res_l = np.sum(resid_l ** 2)
+            ss_tot_l = np.sum((y_l - np.mean(y_l)) ** 2)
+            self.per_lead_r2[lh] = float(1 - ss_res_l / ss_tot_l) if ss_tot_l > 0 else 0.0
+
+            # Update residual std for this lead from per-lead fit
+            self.residual_std_by_lead[lh] = max(
+                float(np.std(resid_l, ddof=k_l + 1)), 1.0
+            )
+
+            # Update residuals array for this lead (for δ calibration)
+            lead_idx = 0
+            for i in range(len(residuals)):
+                if leads[i] == lh and lead_idx < len(resid_l):
+                    residuals[i] = resid_l[lead_idx]
+                    lead_idx += 1
+
+            self.use_per_lead = True
+            log.info("Per-lead fit D-%d: %d models (%s), n=%d, R²=%.4f",
+                     lh // 24, k_l, ", ".join(lead_models), n_l,
+                     self.per_lead_r2[lh])
 
         # --- Stage 2: calibrate δ from ensemble spread vs |residual| ---
         self._calibrate_ensemble_delta(residuals, dates_leads)
@@ -337,8 +502,9 @@ class BayesianTempModel:
                 SELECT valid_date, AVG(high_spread_f) as avg_spread
                 FROM ensemble_forecasts
                 WHERE high_spread_f IS NOT NULL AND member_count > 0
+                  AND city = ?
                 GROUP BY valid_date
-            """).fetchall()
+            """, [self.city]).fetchall()
         finally:
             conn.close()
 
@@ -460,6 +626,137 @@ class BayesianTempModel:
         finally:
             conn.close()
 
+    def save_state(self):
+        """Persist fitted model state to calibration_state table."""
+        if not self.is_fitted:
+            return
+
+        import json
+
+        coefs = json.dumps({"beta": self.beta, "gamma": self.gamma})
+        std_by_lead = json.dumps(
+            {str(k): v for k, v in self.residual_std_by_lead.items()}
+        )
+        rolling_bias = json.dumps(
+            {str(k): v for k, v in self.rolling_bias.items()}
+        )
+        rolling_n = json.dumps(
+            {str(k): v for k, v in self.rolling_n.items()}
+        )
+        # Per-lead model state
+        per_lead_state = None
+        if self.use_per_lead:
+            per_lead_state = json.dumps({
+                "models": {str(k): v for k, v in self.per_lead_models.items()},
+                "intercept": {str(k): v for k, v in self.per_lead_intercept.items()},
+                "beta": {str(k): v for k, v in self.per_lead_beta.items()},
+                "n": {str(k): v for k, v in self.per_lead_n.items()},
+                "r2": {str(k): v for k, v in self.per_lead_r2.items()},
+            })
+
+        tier = self.detect_features()["tier"]
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # Ensure per_lead_state column exists
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(calibration_state)").fetchall()}
+            if "per_lead_state" not in cols:
+                conn.execute(
+                    "ALTER TABLE calibration_state "
+                    "ADD COLUMN per_lead_state TEXT")
+
+            conn.execute("""
+                INSERT OR REPLACE INTO calibration_state
+                (city, tier, n_samples, models_used, intercept,
+                 regression_coefs, residual_std, residual_std_by_lead,
+                 delta, delta_n, delta_calibrated, mean_spread,
+                 rolling_bias, rolling_n, bias_direction, last_updated,
+                 per_lead_state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+                self.city, tier, self.n_samples,
+                json.dumps(self.models_used), self.intercept,
+                coefs, self.residual_std, std_by_lead,
+                self.delta, self.ensemble_cal_samples,
+                1 if self.delta_calibrated else 0, self.mean_spread,
+                rolling_bias, rolling_n,
+                config.CITIES[self.city].get("bias_direction", "unknown"),
+                datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                per_lead_state,
+            ])
+            conn.commit()
+            log.info("Calibration state saved for %s: %d samples, δ=%.4f%s",
+                     self.city, self.n_samples, self.delta,
+                     " (per-lead)" if self.use_per_lead else "")
+        finally:
+            conn.close()
+
+    def load_state(self) -> bool:
+        """
+        Load fitted model state from calibration_state table.
+
+        Returns True if state was loaded, False if no state exists.
+        Allows predict() without re-fitting from raw data.
+        """
+        import json
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT * FROM calibration_state WHERE city = ?",
+                [self.city],
+            ).fetchone()
+        finally:
+            conn.close()
+
+        if not row:
+            return False
+
+        self.models_used = json.loads(row["models_used"])
+        self.intercept = row["intercept"]
+
+        coefs = json.loads(row["regression_coefs"])
+        self.beta = coefs["beta"]
+        self.gamma = coefs["gamma"]
+
+        self.residual_std = row["residual_std"]
+        self.residual_std_by_lead = {
+            int(k): v
+            for k, v in json.loads(row["residual_std_by_lead"]).items()
+        }
+
+        self.delta = row["delta"]
+        self.ensemble_cal_samples = row["delta_n"]
+        self.delta_calibrated = bool(row["delta_calibrated"])
+        self.mean_spread = row["mean_spread"]
+        self.n_samples = row["n_samples"]
+
+        self.rolling_bias = {
+            int(k): v for k, v in json.loads(row["rolling_bias"]).items()
+        }
+        self.rolling_n = {
+            int(k): v for k, v in json.loads(row["rolling_n"]).items()
+        }
+
+        # Per-lead model state
+        per_lead_raw = row["per_lead_state"] if "per_lead_state" in row.keys() else None
+        if per_lead_raw:
+            pls = json.loads(per_lead_raw)
+            self.per_lead_models = {int(k): v for k, v in pls["models"].items()}
+            self.per_lead_intercept = {int(k): v for k, v in pls["intercept"].items()}
+            self.per_lead_beta = {int(k): v for k, v in pls["beta"].items()}
+            self.per_lead_n = {int(k): v for k, v in pls["n"].items()}
+            self.per_lead_r2 = {int(k): v for k, v in pls["r2"].items()}
+            self.use_per_lead = True
+
+        self.is_fitted = True
+        log.info("Calibration state loaded for %s: %d samples, δ=%.4f%s",
+                 self.city, self.n_samples, self.delta,
+                 " (per-lead)" if self.use_per_lead else "")
+        return True
+
     def get_bias_correction(self, lead_hours: int) -> float:
         """
         Return bias correction to apply to predictions.
@@ -529,8 +826,14 @@ class BayesianTempModel:
     def effective_weights(self, lead_hours: int) -> dict[str, float]:
         """
         Compute effective model weight at a given lead time.
-        w_m(L) = β_m + γ_m × (lead_hours / 24)
+
+        Uses per-lead weights if a per-lead model was fitted for this lead
+        (i.e., extra models like HRRR are available). Otherwise falls back
+        to global interaction model: w_m(L) = β_m + γ_m × (lead_hours / 24).
         """
+        lh = self._snap_lead(lead_hours)
+        if self.use_per_lead and lh in self.per_lead_beta:
+            return dict(self.per_lead_beta[lh])
         L = lead_hours / 24.0
         return {m: self.beta[m] + self.gamma[m] * L for m in self.models_used}
 
@@ -538,6 +841,19 @@ class BayesianTempModel:
         self, forecasts: dict[str, float], lead_hours: int
     ) -> float:
         """Apply fitted regression for specific forecasts and lead time."""
+        lh = self._snap_lead(lead_hours)
+
+        # Use per-lead model if available AND all its models have forecasts
+        if self.use_per_lead and lh in self.per_lead_beta:
+            plm = self.per_lead_models[lh]
+            if all(m in forecasts for m in plm):
+                result = self.per_lead_intercept[lh]
+                for m in plm:
+                    result += self.per_lead_beta[lh][m] * forecasts[m]
+                return float(result)
+            # else: fall through to global model
+
+        # Fall back to global interaction model
         L = lead_hours / 24.0
         result = self.intercept
         for m in self.models_used:
@@ -587,12 +903,28 @@ class BayesianTempModel:
         if not self.is_fitted:
             raise RuntimeError("Model must be fit() before predict().")
 
-        missing = [m for m in self.models_used if m not in forecasts]
+        # Determine which models are needed for this lead
+        lh = self._snap_lead(lead_hours)
+        required = (self.per_lead_models.get(lh, self.models_used)
+                     if self.use_per_lead else self.models_used)
+        missing = [m for m in required if m not in forecasts]
         if missing:
-            raise ValueError(
-                f"Missing forecasts for: {missing}. "
-                f"Required: {self.models_used}"
-            )
+            # Fall back to global model if per-lead models aren't all present
+            if self.use_per_lead and lh in self.per_lead_models:
+                global_missing = [m for m in self.models_used
+                                  if m not in forecasts]
+                if not global_missing:
+                    missing = []  # can use global model as fallback
+                else:
+                    raise ValueError(
+                        f"Missing forecasts for: {missing}. "
+                        f"Required: {required}"
+                    )
+            else:
+                raise ValueError(
+                    f"Missing forecasts for: {missing}. "
+                    f"Required: {required}"
+                )
 
         # --- Likelihood from lead-aware regression ---
         reg_mean = self._regression_predict(forecasts, lead_hours)
@@ -749,6 +1081,25 @@ class BayesianTempModel:
 
         lines.append(f"\nR²: {self.r_squared:.4f}")
 
+        # Per-lead models
+        if self.use_per_lead:
+            lines.extend(["", "--- Per-lead model fitting ---"])
+            for lh in LEAD_HOURS:
+                if lh in self.per_lead_beta:
+                    plm = self.per_lead_models[lh]
+                    extra = set(plm) - set(self.models_used)
+                    extra_str = f" (+{', '.join(extra)})" if extra else ""
+                    lines.append(
+                        f"  D-{lh//24}: {', '.join(plm)}{extra_str}  "
+                        f"n={self.per_lead_n.get(lh, '?')}  "
+                        f"R²={self.per_lead_r2.get(lh, 0):.4f}"
+                    )
+                    weights = self.per_lead_beta[lh]
+                    for m in plm:
+                        lines.append(f"    {m:25s}  β={weights[m]:+.4f}")
+                else:
+                    lines.append(f"  D-{lh//24}: (global model)")
+
         lines.extend([
             "",
             "--- Stage 2: Ensemble spread → dynamic σ ---",
@@ -812,7 +1163,8 @@ class BayesianTempModel:
                 WHERE valid_date = ?
                   AND high_spread_f IS NOT NULL
                   AND member_count > 0
-            """, [target_date]).fetchone()
+                  AND city = ?
+            """, [target_date, self.city]).fetchone()
         finally:
             conn.close()
         return row[0] if row and row[0] is not None else None
@@ -827,9 +1179,16 @@ class BayesianTempModel:
         Load the best available forecasts and ensemble spread for
         target_date and run predict().
         """
+        # Determine which models to fetch — per-lead set if available
+        lh = self._snap_lead(lead_hours)
+        required = (self.per_lead_models.get(lh, self.models_used)
+                     if self.use_per_lead else self.models_used)
+        # Also fetch global models as fallback
+        all_needed = list(set(required) | set(self.models_used))
+
         conn = sqlite3.connect(self.db_path)
         try:
-            placeholders = ",".join("?" * len(self.models_used))
+            placeholders = ",".join("?" * len(all_needed))
             rows = conn.execute(f"""
                 WITH ranked AS (
                     SELECT model, high_f, lead_hours,
@@ -842,18 +1201,23 @@ class BayesianTempModel:
                     WHERE valid_date = ?
                       AND high_f IS NOT NULL
                       AND model IN ({placeholders})
+                      AND city = ?
                 )
                 SELECT model, high_f, lead_hours FROM ranked WHERE rn = 1
-            """, [lead_hours, target_date] + self.models_used).fetchall()
+            """, [lead_hours, target_date] + all_needed + [self.city]).fetchall()
         finally:
             conn.close()
 
         forecasts = {m: h for m, h, _ in rows}
-        missing = [m for m in self.models_used if m not in forecasts]
-        if missing:
+
+        # Check if we have all required models (per-lead or global)
+        missing_per_lead = [m for m in required if m not in forecasts]
+        missing_global = [m for m in self.models_used if m not in forecasts]
+
+        if missing_per_lead and missing_global:
             raise ValueError(
                 f"No forecasts in DB for {target_date} near lead={lead_hours}h: "
-                f"missing {missing}"
+                f"missing {missing_per_lead}"
             )
 
         spread = self._load_ensemble_spread(target_date)

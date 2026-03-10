@@ -132,7 +132,8 @@ def _get_clob_client():
     return client
 
 
-def _log_order(target_date, bucket, side, price, size, order_id, status):
+def _log_order(target_date, bucket, side, price, size, order_id, status,
+               city="NYC", edge=None, lead_hours=None):
     """Log order to database for tracking."""
     with open_db() as conn:
         conn.execute("""
@@ -148,10 +149,20 @@ def _log_order(target_date, bucket, side, price, size, order_id, status):
                 status TEXT
             )
         """)
+        # Ensure city, edge, lead_hours columns exist
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}
+        if "city" not in cols:
+            conn.execute("ALTER TABLE order_log ADD COLUMN city TEXT DEFAULT 'NYC'")
+        if "edge" not in cols:
+            conn.execute("ALTER TABLE order_log ADD COLUMN edge REAL")
+        if "lead_hours" not in cols:
+            conn.execute("ALTER TABLE order_log ADD COLUMN lead_hours INTEGER")
         conn.execute(
             "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
-            "order_id, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [target_date, bucket, side, price, size, order_id, status],
+            "order_id, status, city, edge, lead_hours) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [target_date, bucket, side, price, size, order_id, status,
+             city, edge, lead_hours],
         )
         conn.commit()
 
@@ -215,7 +226,8 @@ def check_spread(client, token_id, price, side, label=""):
 
 
 def execute_signal(client, signal, target_date, dry_run=True,
-                   position_mgr=None):
+                   position_mgr=None, min_edge=None, city="NYC",
+                   lead_hours=None):
     """
     Place a single order based on a signal.
 
@@ -240,8 +252,9 @@ def execute_signal(client, signal, target_date, dry_run=True,
         print(f"  SKIP {side} {bucket}: size ${size_usd:.2f} below minimum")
         return None
 
-    if abs(edge) < MIN_EDGE:
-        print(f"  SKIP {side} {bucket}: edge {edge:+.1%} below {MIN_EDGE:.0%} threshold")
+    threshold = min_edge if min_edge is not None else MIN_EDGE
+    if abs(edge) < threshold:
+        print(f"  SKIP {side} {bucket}: edge {edge:+.1%} below {threshold:.0%} threshold")
         return None
 
     # Deduplication: check if we already have a position on this bucket.
@@ -317,7 +330,8 @@ def execute_signal(client, signal, target_date, dry_run=True,
         if not ok:
             print(f"  BLOCKED {side} {bucket}: {reason}")
             _log_order(target_date, bucket, side, price, size_usd, None,
-                       f"blocked: {reason}")
+                       f"blocked: {reason}", city=city, edge=edge,
+                       lead_hours=lead_hours)
             return {"status": "blocked", "reason": reason}
         if book:
             print(f"  Book: bid=${book['best_bid']:.3f} ask=${book['best_ask']:.3f} "
@@ -328,7 +342,8 @@ def execute_signal(client, signal, target_date, dry_run=True,
           f"(${size_usd:.2f}, edge={edge:+.1%})")
 
     if dry_run:
-        _log_order(target_date, bucket, side, price, size_usd, "DRY_RUN", "dry_run")
+        _log_order(target_date, bucket, side, price, size_usd, "DRY_RUN",
+                   "dry_run", city=city, edge=edge, lead_hours=lead_hours)
         return {"status": "dry_run", "side": side, "bucket": bucket,
                 "shares": shares, "price": price}
 
@@ -348,7 +363,8 @@ def execute_signal(client, signal, target_date, dry_run=True,
         resp = client.post_order(order, OrderType.GTC)
         order_id = resp.get("orderID", resp.get("id", str(resp)))
         print(f"         → Order placed: {order_id}")
-        _log_order(target_date, bucket, side, price, size_usd, order_id, "placed")
+        _log_order(target_date, bucket, side, price, size_usd, order_id,
+                   "placed", city=city, edge=edge, lead_hours=lead_hours)
 
         # Create position with TP/SL.
         model_fv = signal.get("our_prob", price)
@@ -376,22 +392,23 @@ def execute_signal(client, signal, target_date, dry_run=True,
                 "bucket": bucket, "shares": shares, "price": price}
     except Exception as e:
         print(f"         → FAILED: {e}")
-        _log_order(target_date, bucket, side, price, size_usd, None, f"error: {e}")
+        _log_order(target_date, bucket, side, price, size_usd, None,
+                   f"error: {e}", city=city, edge=edge, lead_hours=lead_hours)
         return {"status": "error", "error": str(e)}
 
 
 def run_model_signals(dry_run=True, target_date=None, lead_hours=0,
-                      bankroll=None):
+                      bankroll=None, city="NYC"):
     """Execute trades based on model signals."""
     bankroll = bankroll or DEFAULT_BANKROLL
     target_date = target_date or datetime.now().strftime("%Y-%m-%d")
     pm = PositionManager()
 
-    print(f"=== Execute Model Signals: {target_date} D-{lead_hours // 24} "
+    print(f"=== Execute Model Signals: {city} {target_date} D-{lead_hours // 24} "
           f"{'[DRY RUN]' if dry_run else '[LIVE]'} "
           f"(bankroll=${bankroll:.0f}) ===\n")
 
-    result = generate_signals(target_date, lead_hours, bankroll=bankroll)
+    result = generate_signals(target_date, lead_hours, city=city, bankroll=bankroll)
     if "error" in result:
         print(f"Error: {result['error']}")
         return
@@ -421,7 +438,8 @@ def run_model_signals(dry_run=True, target_date=None, lead_hours=0,
     for s in result["signals"]:
         if s["side"] in ("YES", "NO"):
             order = execute_signal(client, s, target_date, dry_run,
-                                   position_mgr=pm)
+                                   position_mgr=pm, city=city,
+                                   lead_hours=lead_hours)
             if order:
                 orders.append(order)
 
@@ -631,14 +649,14 @@ def main():
             row = conn.execute("""
                 SELECT clob_token_yes, clob_token_no, condition_id, bucket_label
                 FROM market_snapshots
-                WHERE city = 'NYC' AND market_date = ?
+                WHERE city = ? AND market_date = ?
                 AND bucket_label LIKE ?
                 AND fetch_ts = (
                     SELECT MAX(fetch_ts) FROM market_snapshots
-                    WHERE market_date = ? AND city = 'NYC'
+                    WHERE market_date = ? AND city = ?
                 )
                 LIMIT 1
-            """, [target_date, f"%{bucket_pat}%", target_date]).fetchone()
+            """, ["NYC", target_date, f"%{bucket_pat}%", target_date, "NYC"]).fetchone()
 
         if not row:
             print(f"No market found for {target_date} bucket matching '{bucket_pat}'")

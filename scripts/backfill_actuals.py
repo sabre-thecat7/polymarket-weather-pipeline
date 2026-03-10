@@ -1,8 +1,10 @@
 """
-Backfill historical daily highs/lows from IEM for all stations.
-Covers Jan 1 2025 to present. Run once.
+Backfill historical daily highs/lows from IEM for all US city stations.
+Covers Jan 1 2025 to present.
 
-Usage: python -m scripts.backfill_actuals
+Usage:
+    python -m scripts.backfill_actuals                # All US stations
+    python -m scripts.backfill_actuals --city Chicago  # Single city
 """
 
 import csv
@@ -14,7 +16,7 @@ from datetime import datetime, timezone
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import STATIONS, USER_AGENT
+from config import CITIES, STATIONS, USER_AGENT
 from collectors.db import get_db, init_db, log_collection
 
 IEM_DAILY_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/daily.py"
@@ -23,18 +25,13 @@ START_YEAR = 2025
 START_MONTH = 1
 START_DAY = 1
 
-# IEM network codes per station
-STATION_NETWORKS = {
-    "KLGA": "NY_ASOS", "KEWR": "NJ_ASOS", "KJFK": "NY_ASOS",
-    "KNYC": "NY_ASOS", "KTEB": "NJ_ASOS", "KPHL": "PA_ASOS",
-    "KALB": "NY_ASOS", "KISP": "NY_ASOS",
-}
+# US cities with IEM stations
+US_CITIES = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
 
 
-def backfill_station_daily(station_icao, iem_id):
+def backfill_station_daily(station_icao, iem_id, network):
     """Fetch daily summaries from IEM daily.py for one station."""
     now = datetime.now(timezone.utc)
-    network = STATION_NETWORKS.get(station_icao, "NY_ASOS")
 
     params = {
         "station": iem_id,
@@ -81,14 +78,47 @@ def backfill_station_daily(station_icao, iem_id):
 
 def main():
     init_db()
-    total = 0
 
-    for icao, info in STATIONS.items():
-        print(f"Backfilling {icao}...")
+    # Parse --city flag
+    cities = US_CITIES
+    if "--city" in sys.argv:
+        idx = sys.argv.index("--city")
+        if idx + 1 < len(sys.argv):
+            city = sys.argv[idx + 1]
+            if city not in CITIES:
+                print(f"Unknown city: {city}")
+                return
+            cities = [city]
+
+    # Build station list from selected cities
+    stations_to_fetch = []
+    for city_name in cities:
+        cfg = CITIES[city_name]
+        network = cfg.get("iem_network")
+        if not network:
+            print(f"  {city_name}: no IEM network configured, skipping")
+            continue
+        for icao, info in cfg["stations"].items():
+            stn_network = info.get("iem_network", network)
+            stations_to_fetch.append((icao, info["iem_id"], stn_network, city_name))
+
+    # Also include NYC upstream stations
+    if "NYC" in cities:
+        for icao, info in STATIONS.items():
+            if info.get("city") == "NYC" and icao not in [s[0] for s in stations_to_fetch]:
+                stations_to_fetch.append(
+                    (icao, info["iem_id"], info["iem_network"], "NYC")
+                )
+
+    print(f"Backfilling {len(stations_to_fetch)} stations from {len(cities)} cities\n")
+
+    total = 0
+    for icao, iem_id, network, city_name in stations_to_fetch:
+        print(f"  {icao} ({city_name})...")
         try:
-            rows = backfill_station_daily(icao, info["iem_id"])
+            rows = backfill_station_daily(icao, iem_id, network)
             if not rows:
-                print(f"  {icao}: no data returned")
+                print(f"    no data returned")
                 continue
 
             conn = get_db()
@@ -103,14 +133,15 @@ def main():
                 conn.commit()
                 inserted = cur.rowcount
                 total += inserted
-                print(f"  {icao}: {inserted} days inserted ({len(rows)} fetched)")
+                print(f"    {inserted} days inserted ({len(rows)} fetched)")
             finally:
                 conn.close()
         except Exception as e:
-            print(f"  {icao}: ERROR — {e}")
+            print(f"    ERROR — {e}")
 
     log_collection("backfill_actuals", "ok",
-                   f"all stations from {START_YEAR}-{START_MONTH:02d}-{START_DAY:02d}", total)
+                   f"{len(cities)} cities from {START_YEAR}-{START_MONTH:02d}-{START_DAY:02d}",
+                   total)
     print(f"\nBackfill complete: {total} total daily rows inserted")
 
 

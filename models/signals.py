@@ -205,7 +205,7 @@ def generate_signals(
     ]
 
     # Fit model and predict.
-    model = BayesianTempModel(db_path)
+    model = BayesianTempModel(db_path, city=city)
     model.fit()
     try:
         prediction = model.predict_from_db(

@@ -70,11 +70,11 @@ def main():
     scheduler.add_job(collect_forecasts, "interval", minutes=60, id="forecasts")
     scheduler.add_job(collect_ensembles, "interval", hours=6, id="ensembles")
     scheduler.add_job(collect_stations, "interval", minutes=60, id="stations")
-    scheduler.add_job(collect_markets, "interval", minutes=30, id="markets")
+    scheduler.add_job(collect_markets, "interval", minutes=10, id="markets")
     scheduler.add_job(run_auto_execute, "interval", minutes=30, id="autoexec")
 
     log.info("Scheduler started. Ctrl+C to stop.")
-    log.info("  forecasts: every 60m | ensembles: every 6h | stations: every 60m | markets: every 30m")
+    log.info("  forecasts: every 60m | ensembles: every 6h | stations: every 60m | markets: every 10m")
     log.info("  autoexec: every 30m (mode=%s)", autoexec_mode)
 
     try:

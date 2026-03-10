@@ -31,10 +31,19 @@ from trading.fills import FillTracker
 
 log = logging.getLogger(__name__)
 
+# Tiered MIN_EDGE by lead day. D-2 is primary entry (loose),
+# tightens as resolution approaches and edge compresses.
+EDGE_BY_LEAD = {
+    48: 0.03,   # D-2: 3% — primary entry point, max mispricing
+    24: 0.05,   # D-1: 5% — only strong edge remaining
+    0:  0.08,   # D-0: 8% — day-of, need large mispricing
+}
 
-def get_tradeable_dates(db_path: Optional[str] = None) -> list[dict]:
+
+def get_tradeable_dates(city: str = "NYC",
+                        db_path: Optional[str] = None) -> list[dict]:
     """
-    Find market dates that are open for trading.
+    Find market dates that are open for trading for a given city.
 
     Returns dates where:
         - Market snapshots exist
@@ -46,17 +55,18 @@ def get_tradeable_dates(db_path: Optional[str] = None) -> list[dict]:
     try:
         today = datetime.now().strftime("%Y-%m-%d")
         tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+        day_after = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
 
         rows = conn.execute("""
             SELECT market_date,
                    MAX(fetch_ts) as latest_fetch,
                    COUNT(DISTINCT bucket_label) as n_buckets
             FROM market_snapshots
-            WHERE city = 'NYC'
-              AND market_date IN (?, ?)
+            WHERE city = ?
+              AND market_date IN (?, ?, ?)
             GROUP BY market_date
             ORDER BY market_date
-        """, [today, tomorrow]).fetchall()
+        """, [city, today, tomorrow, day_after]).fetchall()
 
         dates = []
         for r in rows:
@@ -73,11 +83,40 @@ def get_tradeable_dates(db_path: Optional[str] = None) -> list[dict]:
                 "lead_hours": lead_hours,
                 "n_buckets": r[2],
                 "latest_fetch": r[1],
+                "city": city,
             })
 
         return dates
     finally:
         conn.close()
+
+
+def _get_trade_enabled_cities() -> list[str]:
+    """
+    Get cities with trading enabled.
+
+    Checks calibration_state.trade_enabled (DB) first — if a row exists,
+    its value overrides config. Falls back to config.trade_enabled for
+    cities without a calibration_state row.
+    """
+    conn = sqlite3.connect(config.DB_PATH)
+    try:
+        rows = conn.execute(
+            "SELECT city, trade_enabled FROM calibration_state"
+        ).fetchall()
+        db_overrides = {r[0]: bool(r[1]) for r in rows}
+    finally:
+        conn.close()
+
+    cities = []
+    for name, cfg in config.CITIES.items():
+        if name in db_overrides:
+            enabled = db_overrides[name]
+        else:
+            enabled = cfg.get("trade_enabled", False)
+        if enabled:
+            cities.append(name)
+    return cities
 
 
 def auto_execute(mode: str = "dry") -> dict:
@@ -156,9 +195,20 @@ def auto_execute(mode: str = "dry") -> dict:
         _log_autoexec(run_id, mode, summary)
         return summary
 
-    # Step 5: Find tradeable dates and generate signals
-    dates = get_tradeable_dates()
-    if not dates:
+    # Step 5: Find tradeable dates across all trade_enabled cities
+    # DB override (calibration_state.trade_enabled) takes precedence over config
+    trade_cities = _get_trade_enabled_cities()
+    if not trade_cities:
+        log.info("No cities with trade_enabled=True")
+        summary["no_cities"] = True
+        _log_autoexec(run_id, mode, summary)
+        return summary
+
+    all_dates = []
+    for city in trade_cities:
+        all_dates.extend(get_tradeable_dates(city=city))
+
+    if not all_dates:
         log.info("No tradeable dates found")
         summary["no_dates"] = True
         _log_autoexec(run_id, mode, summary)
@@ -179,23 +229,28 @@ def auto_execute(mode: str = "dry") -> dict:
             _log_autoexec(run_id, mode, summary)
             return summary
 
-    for date_info in dates:
+    for date_info in all_dates:
         target_date = date_info["market_date"]
         lead_hours = date_info["lead_hours"]
+        city = date_info["city"]
 
-        log.info("Signals for %s (%s, lead=%dh)",
-                 target_date, date_info["lead_label"], lead_hours)
+        min_edge = EDGE_BY_LEAD.get(lead_hours, 0.08)
+        log.info("Signals for %s %s (%s, lead=%dh, min_edge=%.0f%%)",
+                 city, target_date, date_info["lead_label"], lead_hours,
+                 min_edge * 100)
 
         try:
             result = generate_signals(
-                target_date, lead_hours, bankroll=DEFAULT_BANKROLL
+                target_date, lead_hours, city=city, bankroll=DEFAULT_BANKROLL
             )
         except Exception as e:
-            log.error("Signal generation failed for %s: %s", target_date, e)
+            log.error("Signal generation failed for %s %s: %s",
+                      city, target_date, e)
             continue
 
         if "error" in result:
-            log.warning("Signals error for %s: %s", target_date, result["error"])
+            log.warning("Signals error for %s %s: %s",
+                        city, target_date, result["error"])
             continue
 
         # Re-check risk gate (may have changed after earlier orders)
@@ -210,6 +265,7 @@ def auto_execute(mode: str = "dry") -> dict:
         for signal in actionable:
             signal_info = {
                 "date": target_date,
+                "city": city,
                 "bucket": signal["bucket"],
                 "side": signal["side"],
                 "edge": signal["edge"],
@@ -220,7 +276,9 @@ def auto_execute(mode: str = "dry") -> dict:
 
             try:
                 order = execute_signal(
-                    client, signal, target_date, dry_run, position_mgr=pm
+                    client, signal, target_date, dry_run,
+                    position_mgr=pm, min_edge=min_edge,
+                    city=city, lead_hours=lead_hours,
                 )
                 if order and order.get("status") in ("placed", "dry_run"):
                     summary["orders"].append({
@@ -229,8 +287,9 @@ def auto_execute(mode: str = "dry") -> dict:
                         "order_id": order.get("order_id"),
                     })
             except Exception as e:
-                log.error("Order failed for %s %s %s: %s",
-                          signal["side"], signal["bucket"], target_date, e)
+                log.error("Order failed for %s %s %s %s: %s",
+                          city, signal["side"], signal["bucket"],
+                          target_date, e)
 
     n_orders = len(summary["orders"])
     log.info("Autoexec complete: %d signals, %d orders (%s)",
