@@ -1,5 +1,5 @@
 """
-Collect NWP point forecasts from Open-Meteo for KLGA coordinates.
+Collect NWP point forecasts from Open-Meteo for all configured cities.
 Models: GFS, ECMWF, HRRR, NBM — all fetched hourly.
 """
 
@@ -12,39 +12,37 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-ET = ZoneInfo("America/New_York")
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import KLGA, NWP_MODELS, OPEN_METEO_BASE, USER_AGENT
+from config import CITIES, NWP_MODELS, OPEN_METEO_BASE, USER_AGENT
 from collectors.db import open_db, log_collection, store_raw_response, fetch_with_retry
 
 log = logging.getLogger(__name__)
 
 FORECAST_URL = f"{OPEN_METEO_BASE}/forecast"
 
-COMMON_PARAMS = {
-    "latitude": KLGA["lat"],
-    "longitude": KLGA["lon"],
-    "daily": "temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant,precipitation_sum",
-    "temperature_unit": "fahrenheit",
-    "wind_speed_unit": "mph",
-    "timezone": "America/New_York",
-    "forecast_days": 3,
-}
 
-
-def _compute_lead_hours(fetch_dt, valid_date_str):
-    """Compute lead hours from fetch time to noon ET of the valid date."""
+def _compute_lead_hours(fetch_dt, valid_date_str, tz_name):
+    """Compute lead hours from fetch time to noon local of the valid date."""
+    tz = ZoneInfo(tz_name)
     valid_noon = datetime.strptime(valid_date_str, "%Y-%m-%d").replace(
-        hour=12, tzinfo=ET
+        hour=12, tzinfo=tz
     )
-    delta_hours = (valid_noon - fetch_dt.astimezone(ET)).total_seconds() / 3600
+    delta_hours = (valid_noon - fetch_dt.astimezone(tz)).total_seconds() / 3600
     return max(0, round(delta_hours))
 
 
-def fetch_model(client, model, fetch_dt):
-    """Fetch forecast for a single model. Returns (data_dict, rows)."""
-    params = {**COMMON_PARAMS, "models": model}
+def fetch_model(client, model, city_cfg, fetch_dt):
+    """Fetch forecast for a single model + city. Returns (data_dict, rows)."""
+    params = {
+        "latitude": city_cfg["lat"],
+        "longitude": city_cfg["lon"],
+        "daily": "temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant,precipitation_sum",
+        "temperature_unit": "fahrenheit",
+        "wind_speed_unit": "mph",
+        "timezone": city_cfg["tz"],
+        "forecast_days": 3,
+        "models": model,
+    }
 
     resp = fetch_with_retry(client, FORECAST_URL, params=params, timeout=30)
     data = resp.json()
@@ -61,7 +59,7 @@ def fetch_model(client, model, fetch_dt):
     for i, date in enumerate(dates):
         rows.append({
             "valid_date": date,
-            "lead_hours": _compute_lead_hours(fetch_dt, date),
+            "lead_hours": _compute_lead_hours(fetch_dt, date, city_cfg["tz"]),
             "high_f": highs[i] if i < len(highs) else None,
             "low_f": lows[i] if i < len(lows) else None,
             "wind_max_mph": winds[i] if i < len(winds) else None,
@@ -73,46 +71,57 @@ def fetch_model(client, model, fetch_dt):
 
 
 def collect_forecasts():
-    """Fetch all NWP models and insert into nwp_forecasts."""
+    """Fetch all NWP models for all cities and insert into nwp_forecasts."""
     total_inserted = 0
     errors = []
     fetch_dt = datetime.now(timezone.utc)
     fetch_ts = fetch_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    # NBM is US/Canada only — skip for international cities
+    US_MODELS = set(NWP_MODELS)
+    INTL_MODELS = [m for m in NWP_MODELS if m != "ncep_nbm_conus"]
+
     with httpx.Client(headers={"User-Agent": USER_AGENT}) as client:
-        for model in NWP_MODELS:
-            try:
-                data, rows = fetch_model(client, model, fetch_dt)
+        for city_name, city_cfg in CITIES.items():
+            models = NWP_MODELS if city_cfg.get("iem_network") else INTL_MODELS
+            for model in models:
+                try:
+                    data, rows = fetch_model(client, model, city_cfg, fetch_dt)
 
-                with open_db() as conn:
-                    raw_id = store_raw_response(
-                        conn, fetch_ts, "open_meteo_forecast", model, json.dumps(data)
-                    )
-                    cur = conn.executemany(
-                        "INSERT OR IGNORE INTO nwp_forecasts "
-                        "(fetch_ts, model, valid_date, lead_hours, high_f, low_f, "
-                        "wind_max_mph, wind_dir_dominant, precip_sum_in, raw_response_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [
-                            (fetch_ts, model, r["valid_date"], r["lead_hours"],
-                             r["high_f"], r["low_f"], r["wind_max_mph"],
-                             r["wind_dir_dominant"], r["precip_sum_in"], raw_id)
-                            for r in rows
-                        ],
-                    )
-                    inserted = cur.rowcount
-                    conn.commit()
-                    total_inserted += inserted
-                    log.info("%s: %d rows inserted", model, inserted)
+                    with open_db() as conn:
+                        raw_id = store_raw_response(
+                            conn, fetch_ts, "open_meteo_forecast",
+                            f"{model}_{city_name}", json.dumps(data)
+                        )
+                        cur = conn.executemany(
+                            "INSERT OR IGNORE INTO nwp_forecasts "
+                            "(fetch_ts, model, valid_date, lead_hours, high_f, low_f, "
+                            "wind_max_mph, wind_dir_dominant, precip_sum_in, "
+                            "raw_response_id, city) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            [
+                                (fetch_ts, model, r["valid_date"], r["lead_hours"],
+                                 r["high_f"], r["low_f"], r["wind_max_mph"],
+                                 r["wind_dir_dominant"], r["precip_sum_in"],
+                                 raw_id, city_name)
+                                for r in rows
+                            ],
+                        )
+                        inserted = cur.rowcount
+                        conn.commit()
+                        total_inserted += inserted
+                        if inserted:
+                            log.info("%s/%s: %d rows", city_name, model, inserted)
 
-            except (httpx.HTTPError, ValueError, KeyError) as e:
-                errors.append(f"{model}: {e}")
-                log.error("%s: %s", model, e)
+                except (httpx.HTTPError, ValueError, KeyError) as e:
+                    errors.append(f"{city_name}/{model}: {e}")
+                    log.error("%s/%s: %s", city_name, model, e)
 
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
     log_collection("forecast", status, msg, total_inserted)
-    log.info("Forecast collection done: %d rows, status=%s", total_inserted, status)
+    log.info("Forecast collection done: %d rows (%d cities), status=%s",
+             total_inserted, len(CITIES), status)
     return total_inserted
 
 

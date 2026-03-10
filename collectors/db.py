@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS nwp_forecasts (
     wind_dir_dominant INTEGER,
     precip_sum_in REAL,
     raw_response_id INTEGER REFERENCES raw_responses(id),
-    UNIQUE(fetch_ts, model, valid_date)
+    city TEXT DEFAULT 'NYC',
+    UNIQUE(fetch_ts, model, valid_date, city)
 );
 
 CREATE TABLE IF NOT EXISTS ensemble_forecasts (
@@ -45,7 +46,8 @@ CREATE TABLE IF NOT EXISTS ensemble_forecasts (
     high_spread_f REAL,
     high_std_f REAL,
     raw_response_id INTEGER REFERENCES raw_responses(id),
-    UNIQUE(fetch_ts, model, valid_date)
+    city TEXT DEFAULT 'NYC',
+    UNIQUE(fetch_ts, model, valid_date, city)
 );
 
 CREATE TABLE IF NOT EXISTS station_obs_hourly (
@@ -104,6 +106,44 @@ CREATE TABLE IF NOT EXISTS collector_log (
     message TEXT,
     rows_inserted INTEGER DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_ts TEXT DEFAULT (datetime('now')),
+    market_date TEXT NOT NULL,
+    city TEXT NOT NULL DEFAULT 'NYC',
+    bucket TEXT NOT NULL,
+    condition_id TEXT NOT NULL,
+    token_id TEXT NOT NULL,
+    side TEXT NOT NULL,
+    entry_price REAL NOT NULL,
+    shares REAL NOT NULL DEFAULT 0,
+    cost_basis REAL NOT NULL DEFAULT 0,
+    order_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    model_fair_value REAL,
+    tp_price REAL,
+    sl_price REAL,
+    trail_high REAL,
+    runner_pct REAL DEFAULT 0.25,
+    updated_ts TEXT DEFAULT (datetime('now')),
+    UNIQUE(market_date, city, bucket, side)
+);
+
+CREATE TABLE IF NOT EXISTS exits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT DEFAULT (datetime('now')),
+    position_id INTEGER REFERENCES positions(id),
+    exit_type TEXT NOT NULL,
+    exit_price REAL NOT NULL,
+    shares_exited REAL NOT NULL,
+    pnl REAL NOT NULL,
+    order_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);
+CREATE INDEX IF NOT EXISTS idx_positions_market ON positions(market_date);
+CREATE INDEX IF NOT EXISTS idx_exits_position ON exits(position_id);
 
 CREATE TABLE IF NOT EXISTS model_calibration (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -164,6 +204,60 @@ def _migrate(conn):
     if "clob_token_no" not in cols:
         conn.execute("ALTER TABLE market_snapshots ADD COLUMN clob_token_no TEXT")
         conn.commit()
+
+    # Multi-city support: ensure nwp_forecasts and ensemble_forecasts have city column
+    # and UNIQUE constraint includes city.
+    for table, rebuild_sql in [
+        ("nwp_forecasts", """
+            CREATE TABLE {t}_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fetch_ts TEXT NOT NULL, model TEXT NOT NULL, valid_date TEXT NOT NULL,
+                lead_hours INTEGER, high_f REAL, low_f REAL, wind_max_mph REAL,
+                wind_dir_dominant INTEGER, precip_sum_in REAL,
+                raw_response_id INTEGER REFERENCES raw_responses(id),
+                city TEXT DEFAULT 'NYC',
+                UNIQUE(fetch_ts, model, valid_date, city)
+            );
+            INSERT INTO {t}_new SELECT id, fetch_ts, model, valid_date, lead_hours,
+                high_f, low_f, wind_max_mph, wind_dir_dominant, precip_sum_in,
+                raw_response_id, COALESCE(city, 'NYC') FROM {t};
+            DROP TABLE {t};
+            ALTER TABLE {t}_new RENAME TO {t};
+            CREATE INDEX idx_nwp_valid ON {t}(valid_date, model, city);
+            CREATE INDEX idx_nwp_fetch ON {t}(fetch_ts);
+        """),
+        ("ensemble_forecasts", """
+            CREATE TABLE {t}_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fetch_ts TEXT NOT NULL, model TEXT NOT NULL, valid_date TEXT NOT NULL,
+                member_count INTEGER, high_mean_f REAL, high_min_f REAL,
+                high_max_f REAL, high_spread_f REAL, high_std_f REAL,
+                raw_response_id INTEGER REFERENCES raw_responses(id),
+                city TEXT DEFAULT 'NYC',
+                UNIQUE(fetch_ts, model, valid_date, city)
+            );
+            INSERT INTO {t}_new SELECT id, fetch_ts, model, valid_date, member_count,
+                high_mean_f, high_min_f, high_max_f, high_spread_f, high_std_f,
+                raw_response_id, COALESCE(city, 'NYC') FROM {t};
+            DROP TABLE {t};
+            ALTER TABLE {t}_new RENAME TO {t};
+        """),
+    ]:
+        table_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", [table]
+        ).fetchone()
+        if not table_sql:
+            continue
+        ddl = table_sql[0]
+        # Rebuild if: no city column, or UNIQUE doesn't include city
+        has_city_col = "city" in ddl
+        has_city_unique = "valid_date, city" in ddl or "valid_date,city" in ddl
+        if not has_city_col or not has_city_unique:
+            if not has_city_col:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN city TEXT DEFAULT 'NYC'")
+                conn.commit()
+            log.info("Rebuilding %s for multi-city UNIQUE constraint", table)
+            conn.executescript(rebuild_sql.replace("{t}", table))
 
 
 def store_raw_response(conn, fetch_ts, source, model, raw_json):

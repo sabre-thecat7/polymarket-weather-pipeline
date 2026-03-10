@@ -1,5 +1,5 @@
 """
-Collect ensemble forecast spreads from Open-Meteo for KLGA coordinates.
+Collect ensemble forecast spreads from Open-Meteo for all configured cities.
 Models: GEFS (31 members), ECMWF ENS (51 members) — fetched every 6 hours.
 """
 
@@ -13,21 +13,12 @@ from datetime import datetime, timezone
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import KLGA, ENSEMBLE_MODELS, USER_AGENT
+from config import CITIES, ENSEMBLE_MODELS, USER_AGENT
 from collectors.db import open_db, log_collection, store_raw_response, fetch_with_retry
 
 log = logging.getLogger(__name__)
 
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
-
-COMMON_PARAMS = {
-    "latitude": KLGA["lat"],
-    "longitude": KLGA["lon"],
-    "daily": "temperature_2m_max",
-    "temperature_unit": "fahrenheit",
-    "timezone": "America/New_York",
-    "forecast_days": 3,
-}
 
 MEMBER_COUNTS = {
     "gfs_seamless": 31,
@@ -35,9 +26,17 @@ MEMBER_COUNTS = {
 }
 
 
-def fetch_ensemble(client, model):
-    """Fetch ensemble spread for a single model. Returns (data_dict, rows)."""
-    params = {**COMMON_PARAMS, "models": model}
+def fetch_ensemble(client, model, city_cfg):
+    """Fetch ensemble spread for a single model + city. Returns (data_dict, rows)."""
+    params = {
+        "latitude": city_cfg["lat"],
+        "longitude": city_cfg["lon"],
+        "daily": "temperature_2m_max",
+        "temperature_unit": "fahrenheit",
+        "timezone": city_cfg["tz"],
+        "forecast_days": 3,
+        "models": model,
+    }
 
     resp = fetch_with_retry(client, ENSEMBLE_URL, params=params, timeout=30)
     data = resp.json()
@@ -85,45 +84,51 @@ def fetch_ensemble(client, model):
 
 
 def collect_ensembles():
-    """Fetch all ensemble models and insert into ensemble_forecasts."""
+    """Fetch all ensemble models for all cities and insert into ensemble_forecasts."""
     total_inserted = 0
     errors = []
     fetch_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     with httpx.Client(headers={"User-Agent": USER_AGENT}) as client:
-        for model in ENSEMBLE_MODELS:
-            try:
-                data, rows = fetch_ensemble(client, model)
+        for city_name, city_cfg in CITIES.items():
+            for model in ENSEMBLE_MODELS:
+                try:
+                    data, rows = fetch_ensemble(client, model, city_cfg)
 
-                with open_db() as conn:
-                    raw_id = store_raw_response(
-                        conn, fetch_ts, "open_meteo_ensemble", model, json.dumps(data)
-                    )
-                    cur = conn.executemany(
-                        "INSERT OR IGNORE INTO ensemble_forecasts "
-                        "(fetch_ts, model, valid_date, member_count, high_mean_f, "
-                        "high_min_f, high_max_f, high_spread_f, high_std_f, raw_response_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [
-                            (fetch_ts, model, r["valid_date"], r["member_count"],
-                             r["high_mean_f"], r["high_min_f"], r["high_max_f"],
-                             r["high_spread_f"], r["high_std_f"], raw_id)
-                            for r in rows
-                        ],
-                    )
-                    inserted = cur.rowcount
-                    conn.commit()
-                    total_inserted += inserted
-                    log.info("%s: %d rows inserted", model, inserted)
+                    with open_db() as conn:
+                        raw_id = store_raw_response(
+                            conn, fetch_ts, "open_meteo_ensemble",
+                            f"{model}_{city_name}", json.dumps(data)
+                        )
+                        cur = conn.executemany(
+                            "INSERT OR IGNORE INTO ensemble_forecasts "
+                            "(fetch_ts, model, valid_date, member_count, high_mean_f, "
+                            "high_min_f, high_max_f, high_spread_f, high_std_f, "
+                            "raw_response_id, city) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            [
+                                (fetch_ts, model, r["valid_date"], r["member_count"],
+                                 r["high_mean_f"], r["high_min_f"], r["high_max_f"],
+                                 r["high_spread_f"], r["high_std_f"], raw_id,
+                                 city_name)
+                                for r in rows
+                            ],
+                        )
+                        inserted = cur.rowcount
+                        conn.commit()
+                        total_inserted += inserted
+                        if inserted:
+                            log.info("%s/%s: %d rows", city_name, model, inserted)
 
-            except (httpx.HTTPError, ValueError, KeyError) as e:
-                errors.append(f"{model}: {e}")
-                log.error("%s: %s", model, e)
+                except (httpx.HTTPError, ValueError, KeyError) as e:
+                    errors.append(f"{city_name}/{model}: {e}")
+                    log.error("%s/%s: %s", city_name, model, e)
 
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
     log_collection("ensemble", status, msg, total_inserted)
-    log.info("Ensemble collection done: %d rows, status=%s", total_inserted, status)
+    log.info("Ensemble collection done: %d rows (%d cities), status=%s",
+             total_inserted, len(CITIES), status)
     return total_inserted
 
 

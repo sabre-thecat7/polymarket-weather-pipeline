@@ -24,6 +24,20 @@ from collectors.market_collector import collect_markets
 log = logging.getLogger(__name__)
 
 
+def run_auto_execute():
+    """Auto-execution loop: fills + risk monitor + signal generation + orders."""
+    try:
+        from trading.autoexec import auto_execute
+        mode = os.environ.get("AUTOEXEC_MODE", "dry").lower()
+        result = auto_execute(mode)
+        n_orders = len(result.get("orders", []))
+        if n_orders or result.get("risk_blocked"):
+            log.info("Autoexec [%s]: %d orders, blocked=%s",
+                     mode, n_orders, result.get("risk_blocked", "no"))
+    except Exception as e:
+        log.error("Auto-execute failed: %s", e)
+
+
 def run_all_once():
     """Run every collector once immediately."""
     log.info("=== Running all collectors ===")
@@ -51,13 +65,17 @@ def main():
         }
     )
 
+    autoexec_mode = os.environ.get("AUTOEXEC_MODE", "dry").lower()
+
     scheduler.add_job(collect_forecasts, "interval", minutes=60, id="forecasts")
     scheduler.add_job(collect_ensembles, "interval", hours=6, id="ensembles")
     scheduler.add_job(collect_stations, "interval", minutes=60, id="stations")
     scheduler.add_job(collect_markets, "interval", minutes=30, id="markets")
+    scheduler.add_job(run_auto_execute, "interval", minutes=30, id="autoexec")
 
     log.info("Scheduler started. Ctrl+C to stop.")
-    log.info("  forecasts: every 60 min | ensembles: every 6h | stations: every 60 min | markets: every 30 min")
+    log.info("  forecasts: every 60m | ensembles: every 6h | stations: every 60m | markets: every 30m")
+    log.info("  autoexec: every 30m (mode=%s)", autoexec_mode)
 
     try:
         scheduler.start()

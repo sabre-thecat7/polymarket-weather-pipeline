@@ -24,6 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import open_db
 from models.signals import generate_signals
 from models.live_tracker import live_signals
+from trading.positions import PositionManager
+from trading.risk import compute_initial_tp_sl, RiskLimits
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +34,9 @@ MIN_EDGE = 0.03  # 3%
 
 # Minimum size to bother placing.
 MIN_SIZE_USD = 1.0
+
+# Default bankroll for live trading ($100 portfolio limit).
+DEFAULT_BANKROLL = 100.0
 
 
 _dotenv_cache: dict | None = None
@@ -209,13 +214,16 @@ def check_spread(client, token_id, price, side, label=""):
     return True, "ok", info
 
 
-def execute_signal(client, signal, target_date, dry_run=True):
+def execute_signal(client, signal, target_date, dry_run=True,
+                   position_mgr=None):
     """
     Place a single order based on a signal.
 
     For YES signals: buy YES tokens at the current market price.
     For NO signals: buy NO tokens at (1 - yes_price).
     Uses limit orders (GTC) at the signal's market price.
+    Checks for existing positions to prevent duplicates.
+    On fill, creates a position with TP/SL levels.
     """
     from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
     from py_clob_client.order_builder.constants import BUY
@@ -234,6 +242,12 @@ def execute_signal(client, signal, target_date, dry_run=True):
 
     if abs(edge) < MIN_EDGE:
         print(f"  SKIP {side} {bucket}: edge {edge:+.1%} below {MIN_EDGE:.0%} threshold")
+        return None
+
+    # Deduplication: check if we already have a position on this bucket.
+    pm = position_mgr or PositionManager()
+    if pm.has_position(target_date, bucket, side):
+        print(f"  DEDUP {side} {bucket}: position already exists")
         return None
 
     # Look up token IDs.
@@ -335,6 +349,29 @@ def execute_signal(client, signal, target_date, dry_run=True):
         order_id = resp.get("orderID", resp.get("id", str(resp)))
         print(f"         → Order placed: {order_id}")
         _log_order(target_date, bucket, side, price, size_usd, order_id, "placed")
+
+        # Create position with TP/SL.
+        model_fv = signal.get("our_prob", price)
+        tp, sl = compute_initial_tp_sl(price, model_fv, side)
+        try:
+            pm.create_position(
+                market_date=target_date,
+                bucket=bucket,
+                condition_id=condition_id,
+                token_id=token_id,
+                side=side,
+                entry_price=price,
+                shares=shares,
+                cost_basis=size_usd,
+                order_id=order_id,
+                model_fair_value=model_fv,
+                tp_price=tp,
+                sl_price=sl,
+            )
+            print(f"         → Position: TP=${tp:.3f} SL=${sl:.3f}")
+        except Exception as e:
+            log.warning("Position creation failed: %s", e)
+
         return {"status": "placed", "order_id": order_id, "side": side,
                 "bucket": bucket, "shares": shares, "price": price}
     except Exception as e:
@@ -343,12 +380,16 @@ def execute_signal(client, signal, target_date, dry_run=True):
         return {"status": "error", "error": str(e)}
 
 
-def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=1000.0):
+def run_model_signals(dry_run=True, target_date=None, lead_hours=0,
+                      bankroll=None):
     """Execute trades based on model signals."""
+    bankroll = bankroll or DEFAULT_BANKROLL
     target_date = target_date or datetime.now().strftime("%Y-%m-%d")
+    pm = PositionManager()
 
     print(f"=== Execute Model Signals: {target_date} D-{lead_hours // 24} "
-          f"{'[DRY RUN]' if dry_run else '[LIVE]'} ===\n")
+          f"{'[DRY RUN]' if dry_run else '[LIVE]'} "
+          f"(bankroll=${bankroll:.0f}) ===\n")
 
     result = generate_signals(target_date, lead_hours, bankroll=bankroll)
     if "error" in result:
@@ -361,6 +402,17 @@ def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=100
     print(f"Portfolio: ${pf['deployed']:.0f} deployed, "
           f"${pf['remaining']:.0f} remaining\n")
 
+    # Risk limit gate check
+    risk = RiskLimits(position_mgr=pm)
+    can_trade, reason = risk.can_trade()
+    if not can_trade:
+        print(f"RISK BLOCKED: {reason}")
+        risk.print_status()
+        return []
+    if not dry_run:
+        risk.print_status()
+        print()
+
     client = None
     if not dry_run:
         client = _get_clob_client()
@@ -368,7 +420,8 @@ def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=100
     orders = []
     for s in result["signals"]:
         if s["side"] in ("YES", "NO"):
-            order = execute_signal(client, s, target_date, dry_run)
+            order = execute_signal(client, s, target_date, dry_run,
+                                   position_mgr=pm)
             if order:
                 orders.append(order)
 
@@ -377,9 +430,11 @@ def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=100
     return orders
 
 
-def run_tracker_signals(dry_run=True, target_date=None, bankroll=1000.0):
+def run_tracker_signals(dry_run=True, target_date=None, bankroll=None):
     """Execute trades based on live tracker confirmed outcomes."""
+    bankroll = bankroll or DEFAULT_BANKROLL
     target_date = target_date or datetime.now().strftime("%Y-%m-%d")
+    pm = PositionManager()
 
     print(f"=== Execute Live Tracker: {target_date} "
           f"{'[DRY RUN]' if dry_run else '[LIVE]'} ===\n")
@@ -393,13 +448,22 @@ def run_tracker_signals(dry_run=True, target_date=None, bankroll=1000.0):
     print(f"Max so far: {obs['max_so_far']:.1f}°F  |  "
           f"Latest: {obs['latest_temp']:.1f}°F\n")
 
+    # Risk limit gate check
+    risk = RiskLimits(position_mgr=pm)
+    can_trade, reason = risk.can_trade()
+    if not can_trade:
+        print(f"RISK BLOCKED: {reason}")
+        risk.print_status()
+        return []
+
     client = None
     if not dry_run:
         client = _get_clob_client()
 
     orders = []
     for s in result["actionable"]:
-        order = execute_signal(client, s, target_date, dry_run)
+        order = execute_signal(client, s, target_date, dry_run,
+                               position_mgr=pm)
         if order:
             orders.append(order)
 
@@ -509,6 +573,35 @@ def main():
         return
 
     if "--positions" in args:
+        pm = PositionManager()
+        pm.print_positions()
+        print()
+        pm.print_pnl()
+        return
+
+    if "--monitor" in args:
+        from trading.risk import RiskMonitor
+        dry_run = "--live" not in args
+        monitor = RiskMonitor()
+        print(f"=== Risk Monitor {'[DRY RUN]' if dry_run else '[LIVE]'} ===\n")
+        monitor.pm.print_positions()
+        print()
+        monitor.monitor_all(dry_run=dry_run)
+        return
+
+    if "--fills" in args:
+        from trading.fills import FillTracker
+        dry_run = "--live" not in args
+        tracker = FillTracker()
+        tracker.run_all(dry_run)
+        return
+
+    if "--risk" in args:
+        risk = RiskLimits()
+        risk.print_status()
+        return
+
+    if "--old-positions" in args:
         show_positions()
         return
 
@@ -562,7 +655,7 @@ def main():
     use_tracker = "--tracker" in args
 
     target_date = None
-    bankroll = 1000.0
+    bankroll = DEFAULT_BANKROLL
     skip_next = False
     for i, arg in enumerate(args):
         if skip_next:

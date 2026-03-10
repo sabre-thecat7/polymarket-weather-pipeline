@@ -1,0 +1,348 @@
+"""
+Fill tracking and market resolution for Polymarket positions.
+
+Phase 3: Monitors pending orders for fills, detects resolved markets,
+and auto-settles positions with realized P&L.
+
+Usage:
+    python -m trading.fills              # Check fills + resolutions (dry run)
+    python -m trading.fills --live       # Execute settlements
+"""
+
+import logging
+import os
+import sqlite3
+import sys
+from datetime import datetime
+from typing import Optional
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import config
+from trading.positions import PositionManager
+
+log = logging.getLogger(__name__)
+
+
+class FillTracker:
+    """
+    Tracks order fills and market resolutions.
+
+    Responsibilities:
+        1. Poll CLOB API for order status → update pending positions to open/cancelled
+        2. Detect resolved markets → settle positions at final price
+    """
+
+    def __init__(self, position_mgr: Optional[PositionManager] = None):
+        self.pm = position_mgr or PositionManager()
+
+    # ------------------------------------------------------------------
+    # 1. Order fill checking
+    # ------------------------------------------------------------------
+
+    def check_fills(self, dry_run: bool = True) -> list[dict]:
+        """
+        Check pending positions for order fills via CLOB API.
+
+        For each pending position:
+            - Query CLOB get_orders() to see if order is still open
+            - Query CLOB get_trades() to see if it was filled
+            - Update position: pending → open (filled) or cancelled
+
+        Returns list of {position_id, action, details}.
+        """
+        pending = self._get_pending_positions()
+        if not pending:
+            return []
+
+        results = []
+
+        if dry_run:
+            # In dry run, just report pending positions
+            for pos in pending:
+                print(f"  [DRY] Pending #{pos['id']} {pos['side']} {pos['bucket']} "
+                      f"{pos['market_date']} order={pos['order_id'] or 'none'}")
+                results.append({
+                    "position_id": pos["id"],
+                    "action": "pending",
+                    "details": "dry run — not checking CLOB",
+                })
+            return results
+
+        # Live: check CLOB API
+        try:
+            from trading.executor import _get_clob_client
+            client = _get_clob_client()
+        except Exception as e:
+            log.error("Failed to init CLOB client: %s", e)
+            return []
+
+        # Get all open orders and recent trades from CLOB
+        try:
+            open_orders = client.get_orders()
+            open_order_ids = {
+                o.get("id", o.get("orderID", "")): o for o in open_orders
+            }
+        except Exception as e:
+            log.error("Failed to fetch orders: %s", e)
+            open_order_ids = {}
+
+        try:
+            recent_trades = client.get_trades()
+        except Exception as e:
+            log.error("Failed to fetch trades: %s", e)
+            recent_trades = []
+
+        # Build set of filled order IDs from trades
+        filled_order_ids = set()
+        for t in recent_trades:
+            oid = t.get("order_id", t.get("orderID", ""))
+            if oid and t.get("status") in ("MATCHED", "FILLED", "matched", "filled"):
+                filled_order_ids.add(oid)
+
+        for pos in pending:
+            order_id = pos.get("order_id")
+            if not order_id or order_id == "DRY_RUN":
+                # No real order — mark as cancelled
+                self.pm.update_status(pos["id"], "cancelled")
+                print(f"  Cancelled #{pos['id']} (no real order)")
+                results.append({
+                    "position_id": pos["id"],
+                    "action": "cancelled",
+                    "details": "no order ID",
+                })
+                continue
+
+            if order_id in filled_order_ids:
+                # Order was filled
+                self.pm.update_status(pos["id"], "open")
+                print(f"  Filled #{pos['id']} {pos['side']} {pos['bucket']} "
+                      f"{pos['market_date']}")
+                results.append({
+                    "position_id": pos["id"],
+                    "action": "filled",
+                    "details": f"order {order_id[:16]}... matched",
+                })
+            elif order_id in open_order_ids:
+                # Order still open — keep pending
+                print(f"  Still pending #{pos['id']} {pos['side']} {pos['bucket']}")
+                results.append({
+                    "position_id": pos["id"],
+                    "action": "still_pending",
+                    "details": "order still in book",
+                })
+            else:
+                # Order not in open or trades — likely expired/cancelled
+                self.pm.update_status(pos["id"], "cancelled")
+                print(f"  Cancelled #{pos['id']} (order not found in CLOB)")
+                results.append({
+                    "position_id": pos["id"],
+                    "action": "cancelled",
+                    "details": "order not found — expired or cancelled",
+                })
+
+        return results
+
+    def _get_pending_positions(self) -> list[dict]:
+        """Get positions with status = 'pending'."""
+        conn = self.pm._conn()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM positions WHERE status = 'pending' "
+                "ORDER BY created_ts",
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # 2. Market resolution detection
+    # ------------------------------------------------------------------
+
+    def check_resolutions(self, dry_run: bool = True) -> list[dict]:
+        """
+        Check if any open positions are in resolved markets.
+
+        Detection methods (in order):
+            1. Market date is in the past → market should be resolved
+            2. Latest snapshot price at extremes (≥0.95 or ≤0.05) → likely resolved
+            3. Gamma API shows market as closed (if available)
+
+        Returns list of {position_id, action, resolution_price, pnl}.
+        """
+        positions = self.pm.get_open_positions()
+        if not positions:
+            return []
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        results = []
+
+        for pos in positions:
+            if pos["status"] == "pending":
+                continue  # Skip pending — handled by check_fills
+
+            market_date = pos["market_date"]
+            # Only check markets that are past their date
+            if market_date >= today:
+                continue
+
+            # Get the final price from snapshots
+            resolution = self._detect_resolution(pos, today)
+            if not resolution:
+                continue
+
+            final_price = resolution["final_price"]
+            pnl = (final_price - pos["entry_price"]) * pos["shares"]
+
+            prefix = "[DRY] " if dry_run else ""
+            print(f"  {prefix}RESOLVED #{pos['id']} {pos['side']} {pos['bucket']} "
+                  f"{pos['market_date']}  "
+                  f"entry=${pos['entry_price']:.3f} final=${final_price:.3f}  "
+                  f"pnl=${pnl:+.2f}  ({resolution['method']})")
+
+            if not dry_run:
+                self.pm.record_exit(
+                    pos["id"],
+                    exit_type="resolved",
+                    exit_price=final_price,
+                    shares_exited=pos["shares"],
+                    pnl=pnl,
+                )
+
+            results.append({
+                "position_id": pos["id"],
+                "action": "resolved",
+                "resolution_price": final_price,
+                "pnl": round(pnl, 2),
+                "method": resolution["method"],
+            })
+
+        return results
+
+    def _detect_resolution(self, pos: dict, today: str) -> Optional[dict]:
+        """
+        Detect if a position's market has resolved.
+
+        Returns dict with final_price and method, or None if not resolved.
+        """
+        conn = sqlite3.connect(self.pm.db_path)
+        try:
+            # Method 1: Check latest snapshot price
+            row = conn.execute("""
+                SELECT yes_price, lifecycle, fetch_ts
+                FROM market_snapshots
+                WHERE condition_id = ?
+                ORDER BY fetch_ts DESC LIMIT 1
+            """, [pos["condition_id"]]).fetchone()
+
+            if not row:
+                return None
+
+            yes_price = row[0]
+            lifecycle = row[1]
+
+            # Get price relevant to our position side
+            if pos["side"] == "YES":
+                final_price = yes_price
+            else:
+                final_price = 1.0 - yes_price if yes_price is not None else None
+
+            if final_price is None:
+                return None
+
+            # Check if price is at resolution extremes
+            if yes_price >= 0.95 or yes_price <= 0.05:
+                # Snap to 0 or 1 for clean resolution
+                if yes_price >= 0.95:
+                    resolved_yes = 1.0
+                else:
+                    resolved_yes = 0.0
+
+                if pos["side"] == "YES":
+                    final_price = resolved_yes
+                else:
+                    final_price = 1.0 - resolved_yes
+
+                return {"final_price": final_price, "method": "price_extreme"}
+
+            # Method 2: Check if lifecycle is RESOLVED in snapshot
+            if lifecycle and lifecycle.upper() == "RESOLVED":
+                return {"final_price": final_price, "method": "lifecycle_resolved"}
+
+            # Method 3: Market date is >1 day past and price is decisive (>0.85 or <0.15)
+            if pos["market_date"] < today and (yes_price > 0.85 or yes_price < 0.15):
+                if yes_price > 0.85:
+                    resolved_yes = 1.0
+                else:
+                    resolved_yes = 0.0
+
+                if pos["side"] == "YES":
+                    final_price = resolved_yes
+                else:
+                    final_price = 1.0 - resolved_yes
+
+                return {"final_price": final_price, "method": "past_date_decisive"}
+
+            # If market date is >2 days past, force resolve at current price
+            from datetime import timedelta
+            market_dt = datetime.strptime(pos["market_date"], "%Y-%m-%d")
+            if (datetime.now() - market_dt).days >= 2:
+                return {"final_price": final_price, "method": "past_date_forced"}
+
+            return None
+
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # 3. Combined check
+    # ------------------------------------------------------------------
+
+    def run_all(self, dry_run: bool = True) -> dict:
+        """Run fill checks and resolution checks."""
+        print(f"--- Fill Check {'[DRY]' if dry_run else '[LIVE]'} ---")
+        fills = self.check_fills(dry_run)
+        if not fills:
+            print("  No pending orders.")
+
+        print(f"\n--- Resolution Check {'[DRY]' if dry_run else '[LIVE]'} ---")
+        resolutions = self.check_resolutions(dry_run)
+        if not resolutions:
+            print("  No resolved markets.")
+
+        return {
+            "fills": fills,
+            "resolutions": resolutions,
+            "n_filled": sum(1 for f in fills if f["action"] == "filled"),
+            "n_cancelled": sum(1 for f in fills if f["action"] == "cancelled"),
+            "n_resolved": len(resolutions),
+            "total_resolution_pnl": sum(r.get("pnl", 0) for r in resolutions),
+        }
+
+
+# ----------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------
+
+def main():
+    dry_run = "--live" not in sys.argv
+
+    print(f"=== Fill & Resolution Tracker {'[DRY RUN]' if dry_run else '[LIVE]'} ===\n")
+
+    tracker = FillTracker()
+    result = tracker.run_all(dry_run)
+
+    print(f"\nSummary: {result['n_filled']} filled, "
+          f"{result['n_cancelled']} cancelled, "
+          f"{result['n_resolved']} resolved")
+    if result["n_resolved"]:
+        print(f"Resolution P&L: ${result['total_resolution_pnl']:+.2f}")
+
+    # Show current positions
+    print()
+    tracker.pm.print_positions()
+    print()
+    tracker.pm.print_pnl()
+
+
+if __name__ == "__main__":
+    main()

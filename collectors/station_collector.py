@@ -350,12 +350,13 @@ def retry_iem_daily(client):
             max_date = max(dates)
 
             try:
+                network = info.get("iem_network", "NY_ASOS")
                 resp = fetch_with_retry(
                     client,
                     IEM_DAILY_API,
                     params={
                         "station": iem_id,
-                        "network": "NY_ASOS",
+                        "network": network,
                         "year1": min_date[:4],
                         "month1": str(int(min_date[5:7])),
                         "day1": str(int(min_date[8:10])),

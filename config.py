@@ -14,18 +14,173 @@ def setup_logging(level=logging.INFO):
 
 DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 
-KLGA = {"lat": 40.7731, "lon": -73.8712}
+# ── City configurations ──────────────────────────────────────────────
+# Each city has a primary station (for model verification), coordinates
+# (for NWP point forecasts), timezone, IEM network, and crosscheck stations.
 
-STATIONS = {
-    "KLGA": {"lat": 40.7731, "lon": -73.8712, "iem_id": "LGA", "role": "primary"},
-    "KEWR": {"lat": 40.6895, "lon": -74.1745, "iem_id": "EWR", "role": "crosscheck"},
-    "KJFK": {"lat": 40.6413, "lon": -73.7781, "iem_id": "JFK", "role": "crosscheck"},
-    "KNYC": {"lat": 40.7789, "lon": -73.9692, "iem_id": "NYC", "role": "urban_heat"},
-    "KTEB": {"lat": 40.8501, "lon": -74.0608, "iem_id": "TEB", "role": "crosscheck"},
-    "KPHL": {"lat": 39.8721, "lon": -75.2411, "iem_id": "PHL", "role": "upstream_warm"},
-    "KALB": {"lat": 42.7483, "lon": -73.8014, "iem_id": "ALB", "role": "upstream_cold"},
-    "KISP": {"lat": 40.7952, "lon": -73.1002, "iem_id": "ISP", "role": "coastal"},
+CITIES = {
+    "NYC": {
+        "lat": 40.7731, "lon": -73.8712,
+        "tz": "America/New_York",
+        "primary_station": "KLGA",
+        "iem_network": "NY_ASOS",
+        "stations": {
+            "KLGA": {"iem_id": "LGA", "role": "primary"},
+            "KEWR": {"iem_id": "EWR", "role": "crosscheck"},
+            "KJFK": {"iem_id": "JFK", "role": "crosscheck"},
+            "KNYC": {"iem_id": "NYC", "role": "urban_heat"},
+            "KTEB": {"iem_id": "TEB", "role": "crosscheck"},
+        },
+    },
+    "Chicago": {
+        "lat": 41.9742, "lon": -87.9073,
+        "tz": "America/Chicago",
+        "primary_station": "KORD",
+        "iem_network": "IL_ASOS",
+        "stations": {
+            "KORD": {"iem_id": "ORD", "role": "primary"},
+            "KMDW": {"iem_id": "MDW", "role": "crosscheck"},
+        },
+    },
+    "Dallas": {
+        "lat": 32.8998, "lon": -97.0403,
+        "tz": "America/Chicago",
+        "primary_station": "KDFW",
+        "iem_network": "TX_ASOS",
+        "stations": {
+            "KDFW": {"iem_id": "DFW", "role": "primary"},
+            "KDAL": {"iem_id": "DAL", "role": "crosscheck"},
+        },
+    },
+    "Miami": {
+        "lat": 25.7959, "lon": -80.2870,
+        "tz": "America/New_York",
+        "primary_station": "KMIA",
+        "iem_network": "FL_ASOS",
+        "stations": {
+            "KMIA": {"iem_id": "MIA", "role": "primary"},
+            "KFLL": {"iem_id": "FLL", "role": "crosscheck"},
+        },
+    },
+    "Atlanta": {
+        "lat": 33.6407, "lon": -84.4277,
+        "tz": "America/New_York",
+        "primary_station": "KATL",
+        "iem_network": "GA_ASOS",
+        "stations": {
+            "KATL": {"iem_id": "ATL", "role": "primary"},
+            "KPDK": {"iem_id": "PDK", "role": "crosscheck"},
+        },
+    },
+    "Seattle": {
+        "lat": 47.4502, "lon": -122.3088,
+        "tz": "America/Los_Angeles",
+        "primary_station": "KSEA",
+        "iem_network": "WA_ASOS",
+        "stations": {
+            "KSEA": {"iem_id": "SEA", "role": "primary"},
+            "KBFI": {"iem_id": "BFI", "role": "crosscheck"},
+        },
+    },
+    # ── International cities (Open-Meteo forecasts only, no IEM stations) ──
+    "Toronto": {
+        "lat": 43.6777, "lon": -79.6248,
+        "tz": "America/Toronto",
+        "primary_station": "CYYZ",
+        "stations": {},
+    },
+    "London": {
+        "lat": 51.4700, "lon": -0.4543,
+        "tz": "Europe/London",
+        "primary_station": "EGLL",
+        "stations": {},
+    },
+    "Paris": {
+        "lat": 49.0097, "lon": 2.5479,
+        "tz": "Europe/Paris",
+        "primary_station": "LFPG",
+        "stations": {},
+    },
+    "Munich": {
+        "lat": 48.3537, "lon": 11.7750,
+        "tz": "Europe/Berlin",
+        "primary_station": "EDDM",
+        "stations": {},
+    },
+    "Seoul": {
+        "lat": 37.5600, "lon": 126.7942,
+        "tz": "Asia/Seoul",
+        "primary_station": "RKSS",
+        "stations": {},
+    },
+    "Tokyo": {
+        "lat": 35.5523, "lon": 139.7798,
+        "tz": "Asia/Tokyo",
+        "primary_station": "RJTT",
+        "stations": {},
+    },
+    "Tel Aviv": {
+        "lat": 32.0114, "lon": 34.8867,
+        "tz": "Asia/Jerusalem",
+        "primary_station": "LLBG",
+        "stations": {},
+    },
+    "Ankara": {
+        "lat": 40.1281, "lon": 32.9951,
+        "tz": "Europe/Istanbul",
+        "primary_station": "LTAC",
+        "stations": {},
+    },
+    "Lucknow": {
+        "lat": 26.7606, "lon": 80.8893,
+        "tz": "Asia/Kolkata",
+        "primary_station": "VILK",
+        "stations": {},
+    },
+    "Buenos Aires": {
+        "lat": -34.8222, "lon": -58.5358,
+        "tz": "America/Argentina/Buenos_Aires",
+        "primary_station": "SAEZ",
+        "stations": {},
+    },
+    "Sao Paulo": {
+        "lat": -23.4356, "lon": -46.4731,
+        "tz": "America/Sao_Paulo",
+        "primary_station": "SBGR",
+        "stations": {},
+    },
+    "Wellington": {
+        "lat": -41.3272, "lon": 174.8046,
+        "tz": "Pacific/Auckland",
+        "primary_station": "NZWN",
+        "stations": {},
+    },
 }
+
+# Backward-compatible: KLGA coordinates and flat STATIONS dict
+KLGA = {"lat": CITIES["NYC"]["lat"], "lon": CITIES["NYC"]["lon"]}
+
+# Build flat STATIONS dict from all cities (used by station_collector)
+STATIONS = {}
+for _city_name, _city_cfg in CITIES.items():
+    for _icao, _info in _city_cfg["stations"].items():
+        if _icao not in STATIONS:
+            STATIONS[_icao] = {
+                "lat": _city_cfg["lat"], "lon": _city_cfg["lon"],
+                "iem_id": _info["iem_id"], "role": _info["role"],
+                "city": _city_name, "iem_network": _city_cfg["iem_network"],
+            }
+
+# Keep NYC upstream stations that aren't tied to a specific city
+for _icao, _info in {
+    "KPHL": {"lat": 39.8721, "lon": -75.2411, "iem_id": "PHL", "role": "upstream_warm",
+             "city": "NYC", "iem_network": "PA_ASOS"},
+    "KALB": {"lat": 42.7483, "lon": -73.8014, "iem_id": "ALB", "role": "upstream_cold",
+             "city": "NYC", "iem_network": "NY_ASOS"},
+    "KISP": {"lat": 40.7952, "lon": -73.1002, "iem_id": "ISP", "role": "coastal",
+             "city": "NYC", "iem_network": "NY_ASOS"},
+}.items():
+    STATIONS[_icao] = _info
 
 NWP_MODELS = ["gfs_seamless", "ecmwf_ifs025", "ncep_nbm_conus"]
 ENSEMBLE_MODELS = ["gfs_seamless", "ecmwf_ifs025"]
