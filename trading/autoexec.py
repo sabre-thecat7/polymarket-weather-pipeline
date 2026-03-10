@@ -277,7 +277,8 @@ def auto_execute(mode: str = "dry") -> dict:
             try:
                 order = execute_signal(
                     client, signal, target_date, dry_run,
-                    position_mgr=pm, min_edge=min_edge
+                    position_mgr=pm, min_edge=min_edge,
+                    city=city, lead_hours=lead_hours,
                 )
                 if order and order.get("status") in ("placed", "dry_run"):
                     summary["orders"].append({
