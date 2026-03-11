@@ -19,21 +19,43 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 
 
-def _bucket_contains_temp(bucket, temp):
-    """Check if a temperature falls within a bucket label."""
-    # "42-43" → 42 <= temp < 44
-    m = re.match(r"(\d+)-(\d+)", bucket)
+def _f_to_c(f):
+    return (f - 32) * 5 / 9
+
+
+def _bucket_contains_temp(bucket, temp_f):
+    """
+    Check if a temperature falls within a bucket label.
+
+    temp_f is always in °F (from station_daily.max_temp_f).
+    Bucket labels may be °F (US) or °C (international).
+    """
+    is_celsius = "°C" in bucket
+
+    if is_celsius:
+        temp = _f_to_c(temp_f)
+    else:
+        temp = temp_f
+
+    # "42-43" or "42-43°F" → 42 <= temp < 44
+    m = re.match(r"(-?\d+)-(-?\d+)", bucket)
     if m:
         lo, hi = int(m.group(1)), int(m.group(2))
         return lo <= temp < hi + 1
 
-    # "≤35" → temp <= 35
-    m = re.match(r"[≤<=]+(\d+)", bucket)
+    # Single degree °C: "27°C" → 26.5 <= temp < 27.5
+    m = re.match(r"(-?\d+)°C$", bucket)
+    if m:
+        val = int(m.group(1))
+        return val - 0.5 <= temp < val + 0.5
+
+    # "≤35" or "≤9°C" → temp <= value
+    m = re.match(r"[≤<=]+(-?\d+)", bucket)
     if m:
         return temp <= int(m.group(1))
 
-    # "≥50" → temp >= 50
-    m = re.match(r"[≥>=]+(\d+)", bucket)
+    # "≥50" or "≥17°C" → temp >= value
+    m = re.match(r"[≥>=]+(-?\d+)", bucket)
     if m:
         return temp >= int(m.group(1))
 
@@ -109,15 +131,25 @@ def resolve_dry_orders():
             won = not bucket_hit
 
         # Compute P&L
+        # YES bet: pay `price` per share, win $1/share if bucket hits
+        # NO bet: pay `1-price` per share, win $1/share if bucket misses
         price = o["price"]
         size = o["size_usd"]
-        if price >= 0.01:
-            shares = size / price
-            payout = shares * 1.0 if won else 0
-            pnl = payout - size
-        else:
-            # Sub-penny price: treat as lost bet (no realistic fill)
-            pnl = -size if not won else size
+        if o["side"] == "YES":
+            if price >= 0.01:
+                shares = size / price
+                payout = shares * 1.0 if won else 0
+                pnl = payout - size
+            else:
+                pnl = -size if not won else size
+        else:  # NO
+            no_price = 1.0 - price
+            if no_price >= 0.01:
+                shares = size / no_price
+                payout = shares * 1.0 if won else 0
+                pnl = payout - size
+            else:
+                pnl = -size if not won else size
 
         # Find actual bucket label
         actual_bucket = _temp_to_bucket_label(actual_temp, o["market_date"],

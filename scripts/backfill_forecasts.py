@@ -97,9 +97,13 @@ def fetch_model_previous_runs(client, model, city_cfg):
 def main():
     init_db()
 
-    # Parse --city flag
+    # Parse flags
     cities = US_CITIES
-    if "--city" in sys.argv:
+    if "--all" in sys.argv:
+        cities = list(CITIES.keys())
+    elif "--intl" in sys.argv:
+        cities = [c for c in CITIES if not CITIES[c].get("stations")]
+    elif "--city" in sys.argv:
         idx = sys.argv.index("--city")
         if idx + 1 < len(sys.argv):
             city = sys.argv[idx + 1]

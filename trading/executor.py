@@ -16,6 +16,7 @@ Usage:
 
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime
@@ -35,8 +36,8 @@ MIN_EDGE = 0.03  # 3%
 # Minimum size to bother placing.
 MIN_SIZE_USD = 1.0
 
-# Default bankroll for live trading ($100 portfolio limit).
-DEFAULT_BANKROLL = 100.0
+# Default bankroll for live trading ($10,000 portfolio).
+DEFAULT_BANKROLL = 10_000.0
 
 
 _dotenv_cache: dict | None = None
@@ -157,6 +158,18 @@ def _log_order(target_date, bucket, side, price, size, order_id, status,
             conn.execute("ALTER TABLE order_log ADD COLUMN edge REAL")
         if "lead_hours" not in cols:
             conn.execute("ALTER TABLE order_log ADD COLUMN lead_hours INTEGER")
+
+        # Dedup: skip if same dry-run order already exists for this date/city/bucket/side
+        if status == "dry_run":
+            existing = conn.execute(
+                "SELECT id FROM order_log "
+                "WHERE market_date = ? AND city = ? AND bucket = ? AND side = ? "
+                "AND status = 'dry_run' LIMIT 1",
+                [target_date, city, bucket, side],
+            ).fetchone()
+            if existing:
+                return  # Already logged this signal
+
         conn.execute(
             "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
             "order_id, status, city, edge, lead_hours) "
@@ -259,8 +272,8 @@ def execute_signal(client, signal, target_date, dry_run=True,
 
     # Deduplication: check if we already have a position on this bucket.
     pm = position_mgr or PositionManager()
-    if pm.has_position(target_date, bucket, side):
-        print(f"  DEDUP {side} {bucket}: position already exists")
+    if pm.has_position(target_date, bucket, side, city=city):
+        print(f"  DEDUP {side} {bucket}: position already exists for {city}")
         return None
 
     # Look up token IDs.
@@ -337,7 +350,7 @@ def execute_signal(client, signal, target_date, dry_run=True,
             print(f"  Book: bid=${book['best_bid']:.3f} ask=${book['best_ask']:.3f} "
                   f"spread=${book['spread']:.3f}")
 
-    print(f"  {'[DRY] ' if dry_run else ''}ORDER: {side} {bucket}  "
+    print(f"  {'[DRY] ' if dry_run else ''}ORDER: {city:<10} {side} {bucket}  "
           f"{shares:.0f} shares @ ${price:.2f}  "
           f"(${size_usd:.2f}, edge={edge:+.1%})")
 
@@ -381,12 +394,18 @@ def execute_signal(client, signal, target_date, dry_run=True,
                 cost_basis=size_usd,
                 order_id=order_id,
                 model_fair_value=model_fv,
+                city=city,
                 tp_price=tp,
                 sl_price=sl,
             )
             print(f"         → Position: TP=${tp:.3f} SL=${sl:.3f}")
+        except sqlite3.IntegrityError:
+            # Duplicate position — order was placed but position already
+            # exists from a previous cycle. Not an error, just dedup.
+            log.info("Position already exists for %s %s %s %s — skipping",
+                     city, side, bucket, target_date)
         except Exception as e:
-            log.warning("Position creation failed: %s", e)
+            log.error("Position creation failed (order already placed!): %s", e)
 
         return {"status": "placed", "order_id": order_id, "side": side,
                 "bucket": bucket, "shares": shares, "price": price}
@@ -457,15 +476,6 @@ def run_tracker_signals(dry_run=True, target_date=None, bankroll=None):
     print(f"=== Execute Live Tracker: {target_date} "
           f"{'[DRY RUN]' if dry_run else '[LIVE]'} ===\n")
 
-    result = live_signals(target_date, bankroll=bankroll)
-    if "error" in result:
-        print(f"Error: {result['error']}")
-        return
-
-    obs = result["obs"]
-    print(f"Max so far: {obs['max_so_far']:.1f}°F  |  "
-          f"Latest: {obs['latest_temp']:.1f}°F\n")
-
     # Risk limit gate check
     risk = RiskLimits(position_mgr=pm)
     can_trade, reason = risk.can_trade()
@@ -479,14 +489,28 @@ def run_tracker_signals(dry_run=True, target_date=None, bankroll=None):
         client = _get_clob_client()
 
     orders = []
-    for s in result["actionable"]:
-        order = execute_signal(client, s, target_date, dry_run,
-                               position_mgr=pm)
-        if order:
-            orders.append(order)
+    # Loop all cities with station observations
+    trade_cities = [name for name, cfg in config.CITIES.items()
+                    if cfg.get("stations")]
+
+    for city in trade_cities:
+        result = live_signals(target_date, city=city, bankroll=bankroll)
+        if "error" in result:
+            continue
+
+        if result["actionable"]:
+            obs = result["obs"]
+            print(f"{city}: max={obs['max_so_far']:.1f}°F, "
+                  f"{result['n_actionable']} actionable")
+
+        for s in result["actionable"]:
+            order = execute_signal(client, s, target_date, dry_run,
+                                   position_mgr=pm, city=city)
+            if order:
+                orders.append(order)
 
     if not orders:
-        print("No actionable confirmed outcomes.")
+        print("No actionable confirmed outcomes across any city.")
     else:
         print(f"\nOrders: {len(orders)} "
               f"({'dry run' if dry_run else 'placed'})")

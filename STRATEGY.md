@@ -1,79 +1,76 @@
-# Trading Strategy Plan — March 2026
+# Trading Strategy Plan — March 2026 (Updated)
 
-## Current Stage: Online Validation (Dry-Run)
+## Current Stage: Online Validation (Dry-Run) — 18 Cities Active
 
-All 6 US cities enabled for dry-run signal generation. AUTOEXEC_MODE=dry.
-Collecting live market snapshots every 30 minutes for future real-price backtesting.
-
----
-
-## Phase 1: Data Collection & Validation (Now → Late March)
-
-**Goal**: Accumulate 2-3 weeks of market snapshot data for real-price backtesting.
-
-**Actions**:
-- Scheduler running: NWP forecasts (every 90 min), ensembles (every 6 hr), station obs (every 90 min), market snapshots (every 30 min)
-- Monitor dry-run signals daily via Streamlit dashboard (`streamlit run dashboard.py`)
-- Run `python -m scripts.backfill_market_history` weekly to capture newly resolved events before Gamma API purges them
-- Review backtest dashboard (`streamlit run dashboard_backtest.py`) for model degradation
-
-**Key metrics to watch**:
-- D-0 hit rate should stay >50%
-- MAE should stay <1.5°F on D-0
-- Bias should stay within ±0.5°F
-
-## Phase 2: Real-Price Backtest (Late March)
-
-**Goal**: Validate model edge against actual Polymarket prices, not climatological proxy.
-
-**Actions**:
-- Build price-path backtest using accumulated market_snapshots data
-- Compute real edge: model probability vs market-implied probability at time of signal
-- Simulate TP/SL exits using actual intraday price movements
-- Validate that simulated P&L is positive after accounting for bid-ask spread
-
-**Go/No-Go criteria**:
-- Model probability beats market price on >55% of trades
-- Simulated ROI >20% after spreads
-- Max drawdown <30% of bankroll
-
-## Phase 3: Paper Trading → Live (Early April)
-
-**Goal**: Transition from dry-run to live execution.
-
-**Actions**:
-- AUTOEXEC_MODE=live with $100 initial bankroll
-- Start with D-0 signals only (highest accuracy)
-- Add D-1 after 1 week if D-0 performance confirmed
-- Keep D-2/D-3 off until late April
+All 18 cities enabled for dry-run signal generation. AUTOEXEC_MODE=dry.
+$10,000 bankroll. Collecting live market snapshots every 3 minutes.
+HRRR morning play integrated into autoexec (8am-1pm ET, D-0 only).
+D-0 fast loop runs every 5 min (live tracker confirmed outcomes).
+Regional NWP models added for 6 international cities.
 
 ---
+
+## Portfolio Configuration
+
+| Parameter | Value |
+|-----------|-------|
+| Bankroll | $10,000 |
+| Max exposure (40%) | $4,000 deployed at once |
+| Max positions | 20 concurrent |
+| Max signals/city/date | 5 |
+| Daily loss cap | -$500 → stop trading |
+| SL cooldown | 3 consecutive SLs → 1hr pause |
 
 ## Signal Prioritization
 
 | Priority | Lead | Min Edge | Entry Condition |
 |----------|------|----------|----------------|
-| 1 (Primary) | D-0 | 8% | Always trade if edge met |
-| 2 (Secondary) | D-1 | 8% | Trade if spread < 8°F |
-| 3 (Selective) | D-2 | 10% | Only high-confidence (top_prob > 40%) |
-| 4 (Rare) | D-3 | 15% | Only extreme mispricing |
+| 1 (Live Tracker) | D-0 | 1%+ | Confirmed by station obs, every 5 min, all cities with obs |
+| 2 (HRRR Morning) | D-0 | 3% | 8am-1pm ET, tiered confidence, all cities |
+| 3 (Primary) | D-0 | 8% | Always trade if edge met |
+| 4 (Secondary) | D-1 | 5% | Trade if spread < 8°F |
+| 5 (Selective) | D-2 | 3% | Primary entry point, max mispricing |
+| 6 (Rare) | D-3 | — | Not currently traded |
 
-## City Allocation
+## HRRR Morning Play (D-0 Alpha Strategy)
 
-Based on backtest ROI and model accuracy:
+Exploits HRRR 12z model release (~10am ET) before markets adjust.
 
-| Tier | Cities | Bankroll Weight | Rationale |
-|------|--------|----------------|-----------|
-| Heavy | Dallas, Seattle | 25% each | Highest ROI, strong model fit |
-| Standard | Chicago, NYC, Atlanta | 15% each | Good edge, higher volume |
-| Light | Miami | 5% | Tight buckets, low edge |
+| Tier | Min Confidence | Max Entry Price | Max Size |
+|------|---------------|----------------|----------|
+| ULTRA | ≥90% | 60¢ | $500 |
+| HIGH | 70-90% | 40¢ | $400 |
+| MEDIUM | 60-70% | 30¢ | $300 |
+| LOW | 50-60% | 20¢ | $200 |
+
+**Risk limits**: $1,500/day total, $500/city, 12 concurrent positions, no entries after 1pm ET.
+**Skip signal** if top two buckets within 10% probability (unclear).
 
 ## Position Sizing
 
-- **Quarter-Kelly** with tier caps (unchanged)
+- **Half-Kelly** with tier caps (based on entry cost, not yes_price):
+  - Lotto (cost < 10¢): max 3% bankroll ($300)
+  - Core (cost 10-50¢): max 8% bankroll ($800)
+  - Expensive (cost > 50¢): max 6% bankroll ($600)
+- **Global budget cap**: 40% of bankroll ($4,000) per autoexec cycle across all cities
 - **Spread adjustment**: When ensemble spread > 8°F, cut size by 50%
-- **Streak protection**: 3 consecutive SLs → 1 hour pause (existing)
-- **Daily loss cap**: -$10 → stop for the day (existing)
+
+## City Allocation
+
+### US Cities (HRRR + NBM advantage)
+| Tier | Cities | D-0 MAE | D-0 R² | Edge Source |
+|------|--------|---------|--------|-------------|
+| Alpha | Dallas, Chicago | 0.69-0.86°F | 0.99+ | HRRR morning play |
+| Strong | Miami, Atlanta, Seattle | 0.96-1.16°F | 0.93-0.97 | HRRR + ensemble |
+| Standard | NYC | 1.64°F | 0.93 | Ensemble, higher vol |
+
+### International Cities (9-10 model ensemble)
+| Tier | Cities | D-0 MAE | Edge Source |
+|------|--------|---------|-------------|
+| Alpha | London, Paris, Lucknow | 0.35-0.47°F | Deep ensemble |
+| Strong | Tel Aviv, Wellington, Ankara | 0.58-0.79°F | Stable climate |
+| Standard | Toronto, Munich, Seoul, Tokyo | 0.78-0.92°F | Moderate edge |
+| Monitor | Buenos Aires, Sao Paulo | 0.75-1.04°F | Higher variance |
 
 ## Exit Strategy
 
@@ -90,29 +87,62 @@ Core design is NOT hold-to-resolution. Active management:
 
 | Type | Expected Win Rate | Expected ROI | Role |
 |------|------------------|-------------|------|
-| YES | ~27% | High (+200%+) | Alpha generator, asymmetric payoff |
-| NO | ~95%+ | Low (+5-10%) | Portfolio stabilizer, steady grind |
+| NO (main) | ~87% | +90% ROI | Portfolio backbone, steady grind |
+| YES (HRRR) | ~50-70% | High (+200%+) | D-0 alpha, high conviction |
+| YES (other) | ~27% | Variable | Asymmetric payoff, smaller size |
 
-Target mix: ~35% YES / ~65% NO by trade count, roughly equal by dollar exposure.
+NO side dominates total P&L through volume. HRRR morning YES targets the winning bucket at D-0 with near-perfect model confidence. Non-HRRR YES trades are smaller lotto-style bets.
+
+---
+
+## Phases
+
+### Phase 1: Dry-Run Validation (Now → Late March)
+- All 18 cities in dry-run
+- Monitor model accuracy per city, flag degradation
+- Accumulate market snapshots at 3-min intervals for real-price backtest
+- HRRR morning play generating dry-run orders daily (8am-1pm ET)
+- D-0 fast loop (live tracker) running every 5 min for confirmed outcomes
+- International hourly obs collected via Open-Meteo for live tracker
+- Key metrics: D-0 MAE < 1.5°F, Brier < 0.55, bias within ±0.5°F
+
+### Phase 2: Real-Price Backtest (Late March)
+- Build price-path backtest using accumulated snapshots
+- Simulate TP/SL exits with actual intraday prices
+- Validate edge after bid-ask spread
+- Go/No-Go: model beats market on >55% of trades, ROI >20% after spreads
+
+### Phase 3: Go Live (Early April)
+- AUTOEXEC_MODE=live with $10,000 bankroll
+- Start with D-0 signals + HRRR morning play only
+- US cities first (HRRR advantage), international after 1 week
+- Add D-1 after 2 weeks if D-0 confirmed
+
+### Phase 4: Scale (Mid April+)
+- Add D-1/D-2 signals for cities with proven edge
+- Consider websocket price monitor for real-time HRRR triggers
+- Evaluate increasing bankroll based on realized Sharpe ratio
 
 ---
 
 ## Risk Monitoring Checklist (Daily)
 
-- [ ] Check pipeline health: `python -m scripts.health_check`
-- [ ] Review dashboard for stale collectors
-- [ ] Check model bias drift (rolling 7-day bias per city)
-- [ ] Review open positions and P&L
-- [ ] Check if ensemble spread is elevated (>8°F for any city)
-- [ ] Run `python -m trading.executor --monitor` for TP/SL/trailing checks
+- [ ] Pipeline health: `python -m scripts.health_check`
+- [ ] Dashboard for stale collectors: `streamlit run dashboard.py`
+- [ ] Model bias drift (rolling 7-day per city, flag if |bias| > 0.5°F)
+- [ ] Open positions and P&L: `python -m trading.executor --positions`
+- [ ] Risk status: `python -m trading.executor --risk`
+- [ ] Ensemble spread check (>8°F → reduce sizing)
+- [ ] TP/SL monitor: `python -m trading.executor --monitor`
+- [ ] Dry-run P&L: `python -m trading.dry_pnl --resolve`
 
 ## Key Dates
 
 | Date | Milestone |
 |------|-----------|
-| Mar 10 | Dry-run enabled for all US cities |
+| Mar 10 | All 18 cities enabled, $10k bankroll, HRRR morning play active |
 | ~Mar 25 | Enough snapshot data for real-price backtest |
-| ~Mar 28 | δ calibration reaches N≥30 (ensemble spread tuning) |
-| ~Apr 1 | Go-live decision based on real-price backtest results |
-| ~Apr 15 | Add D-1 signals if D-0 validated |
-| ~May 1 | Consider international city expansion |
+| ~Mar 28 | δ calibration reaches N≥30 |
+| ~Apr 1 | Go-live decision |
+| ~Apr 15 | Add D-1 signals, international cities live |
+| ~May 1 | Websocket price monitor, scale assessment |

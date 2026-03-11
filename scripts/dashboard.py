@@ -182,7 +182,7 @@ def show_data_coverage(conn):
 
         actuals = conn.execute(
             "SELECT COUNT(*) FROM station_daily WHERE station = ? "
-            "AND source IN ('iem', 'obs_rollup')",
+            "AND source IN ('iem', 'obs_rollup', 'open_meteo')",
             [station]
         ).fetchone()[0]
 

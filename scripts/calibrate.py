@@ -55,7 +55,7 @@ def raw_model_bias_report(db_path=None):
                     JOIN station_daily s
                       ON n.valid_date = s.date
                      AND s.station = 'KLGA'
-                     AND s.source IN ('iem', 'obs_rollup')
+                     AND s.source IN ('iem', 'obs_rollup', 'open_meteo')
                     WHERE n.model = ?
                       AND n.high_f IS NOT NULL
                       AND s.max_temp_f IS NOT NULL
@@ -104,7 +104,7 @@ def rolling_model_report(db_path=None, window_days=30):
                 JOIN station_daily s
                   ON n.valid_date = s.date
                  AND s.station = 'KLGA'
-                 AND s.source IN ('iem', 'obs_rollup')
+                 AND s.source IN ('iem', 'obs_rollup', 'open_meteo')
                 WHERE n.model = ?
                   AND n.high_f IS NOT NULL
                   AND s.max_temp_f IS NOT NULL

@@ -1,18 +1,22 @@
 """
 D-0 live observation tracker for Polymarket weather markets.
 
-Monitors real-time KLGA temperatures against market bucket boundaries.
+Monitors real-time station temperatures against market bucket boundaries.
 When the observed high has already exceeded a bucket threshold, that
 bucket is a confirmed outcome — compare to market price for free edge.
 
+Supports all cities with station observations configured in config.CITIES.
+
 Usage:
-    python -m models.live_tracker                # Today
-    python -m models.live_tracker 2026-03-09     # Specific date
+    python -m models.live_tracker                # Today, all cities
+    python -m models.live_tracker 2026-03-09     # Specific date, all cities
+    python -m models.live_tracker --city NYC     # Specific city
 """
 
 import sqlite3
 import sys
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
@@ -22,9 +26,20 @@ from models.signals import (
 )
 
 
-def get_live_obs(target_date: str, db_path: str = None) -> dict:
+def _utc_offset_hours(tz_name: str) -> int:
+    """Get current UTC offset for timezone, accounting for DST."""
+    try:
+        tz = ZoneInfo(tz_name)
+        now = datetime.now(tz)
+        offset_seconds = now.utcoffset().total_seconds()
+        return int(offset_seconds // 3600)
+    except Exception:
+        return 0
+
+
+def get_live_obs(target_date: str, city: str = "NYC", db_path: str = None) -> dict:
     """
-    Get current KLGA observations for target_date.
+    Get current station observations for target_date in the given city.
 
     Returns dict with:
         max_so_far: highest temp observed today
@@ -33,19 +48,29 @@ def get_live_obs(target_date: str, db_path: str = None) -> dict:
         obs_count: number of temp readings today
     """
     db_path = db_path or config.DB_PATH
+    city_cfg = config.CITIES.get(city)
+    if not city_cfg:
+        return None
+
+    station = city_cfg["primary_station"]
+    if not station:
+        return None
+
+    utc_off = _utc_offset_hours(city_cfg["tz"])
+    offset_str = f"{utc_off:+d} hours"
+
     conn = sqlite3.connect(db_path)
     try:
-        # IEM obs are local ET, NWS are UTC.
-        # Query both with appropriate date logic.
         rows = conn.execute("""
             SELECT temp_f, obs_time, source FROM station_obs_hourly
-            WHERE station = 'KLGA' AND temp_f IS NOT NULL
+            WHERE station = ? AND temp_f IS NOT NULL
             AND (
                 (source = 'iem' AND date(obs_time) = ?)
-                OR (source = 'nws' AND date(obs_time, '-5 hours') = ?)
+                OR (source = 'nws' AND date(obs_time, ?) = ?)
+                OR (source = 'open_meteo' AND date(obs_time) = ?)
             )
             ORDER BY obs_time DESC
-        """, [target_date, target_date]).fetchall()
+        """, [station, target_date, offset_str, target_date, target_date]).fetchall()
     finally:
         conn.close()
 
@@ -63,29 +88,28 @@ def get_live_obs(target_date: str, db_path: str = None) -> dict:
 
 def live_signals(
     target_date: str = None,
+    city: str = "NYC",
     db_path: str = None,
     bankroll: float = 1000.0,
 ) -> dict:
     """
-    Generate D-0 live signals based on observed temps.
+    Generate D-0 live signals based on observed temps for a given city.
 
     For each market bucket:
     - If max_so_far >= bucket threshold: bucket is CONFIRMED
     - Compare confirmed probability (100%) to market price
     - If market hasn't fully priced it in, signal a trade
-
-    Also provides probability update using current obs as constraint.
     """
     target_date = target_date or datetime.now().strftime("%Y-%m-%d")
     db_path = db_path or config.DB_PATH
 
-    obs = get_live_obs(target_date, db_path)
+    obs = get_live_obs(target_date, city=city, db_path=db_path)
     if not obs:
-        return {"error": f"No observations for {target_date}"}
+        return {"error": f"No observations for {city} on {target_date}"}
 
-    buckets = load_market_buckets(target_date, db_path=db_path)
+    buckets = load_market_buckets(target_date, city=city, db_path=db_path)
     if not buckets:
-        return {"error": f"No market data for {target_date}"}
+        return {"error": f"No market data for {city} on {target_date}"}
 
     max_so_far = obs["max_so_far"]
 
@@ -133,6 +157,7 @@ def live_signals(
                 "side": "WAIT",
                 "size_usd": 0,
                 "condition_id": b["condition_id"],
+                "city": city,
             })
             continue
 
@@ -144,7 +169,7 @@ def live_signals(
             # Market hasn't fully priced in the confirmed YES.
             kelly = kelly_fraction(0.999, mkt_prob)
             raw_size = abs(kelly) * bankroll
-            size = tier_cap("YES", mkt_prob, raw_size, bankroll)
+            size = tier_cap("YES", mkt_prob, raw_size, bankroll)  # YES cost = mkt_prob
             signals.append({
                 "bucket": short,
                 "mkt_prob": round(mkt_prob, 4),
@@ -153,12 +178,14 @@ def live_signals(
                 "side": "YES",
                 "size_usd": round(size, 2),
                 "condition_id": b["condition_id"],
+                "city": city,
+                "our_prob": 0.999,
             })
         elif not confirmed_yes and mkt_prob > 0.01:
             # Market hasn't fully priced in the confirmed NO.
             kelly = kelly_fraction(0.001, mkt_prob)
             raw_size = abs(kelly) * bankroll
-            size = tier_cap("NO", mkt_prob, raw_size, bankroll)
+            size = tier_cap("NO", 1.0 - mkt_prob, raw_size, bankroll)  # NO cost = 1 - yes_price
             signals.append({
                 "bucket": short,
                 "mkt_prob": round(mkt_prob, 4),
@@ -167,6 +194,8 @@ def live_signals(
                 "side": "NO",
                 "size_usd": round(size, 2),
                 "condition_id": b["condition_id"],
+                "city": city,
+                "our_prob": 0.001,
             })
         else:
             signals.append({
@@ -177,12 +206,14 @@ def live_signals(
                 "side": "PRICED IN",
                 "size_usd": 0,
                 "condition_id": b["condition_id"],
+                "city": city,
             })
 
     actionable = [s for s in signals if s["side"] in ("YES", "NO")]
 
     return {
         "target_date": target_date,
+        "city": city,
         "obs": obs,
         "signals": signals,
         "actionable": actionable,
@@ -190,19 +221,8 @@ def live_signals(
     }
 
 
-def main():
-    target_date = datetime.now().strftime("%Y-%m-%d")
-    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
-        target_date = sys.argv[1]
-
-    print(f"=== D-0 Live Tracker: NYC {target_date} ===\n")
-
-    result = live_signals(target_date)
-
-    if "error" in result:
-        print(f"Error: {result['error']}")
-        return
-
+def _print_city_result(result):
+    """Print live tracker output for one city."""
     obs = result["obs"]
     print(f"Max so far: {obs['max_so_far']:.1f}°F  |  "
           f"Latest: {obs['latest_temp']:.1f}°F at {obs['latest_time']}  |  "
@@ -233,6 +253,37 @@ def main():
                   f"(edge={s['edge']:+.1%}, ${s['size_usd']:.0f})")
     else:
         print("No confirmed outcomes with mispriced markets.")
+
+
+def main():
+    target_date = datetime.now().strftime("%Y-%m-%d")
+    city_filter = None
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--city" and i + 1 < len(args):
+            city_filter = args[i + 1]
+            i += 2
+        elif not args[i].startswith("-"):
+            target_date = args[i]
+            i += 1
+        else:
+            i += 1
+
+    # Determine which cities to run
+    if city_filter:
+        cities = [city_filter]
+    else:
+        cities = [name for name, cfg in config.CITIES.items()
+                  if cfg.get("stations")]
+
+    for city in cities:
+        print(f"\n=== D-0 Live Tracker: {city} {target_date} ===\n")
+        result = live_signals(target_date, city=city)
+        if "error" in result:
+            print(f"  {result['error']}")
+            continue
+        _print_city_result(result)
 
 
 if __name__ == "__main__":

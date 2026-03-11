@@ -23,32 +23,61 @@ import config
 from models.bayesian_temp import BayesianTempModel
 
 
+def _c_to_f(c: float) -> float:
+    """Convert Celsius to Fahrenheit."""
+    return c * 9 / 5 + 32
+
+
 def parse_bucket_boundaries(label: str, mid_f: float) -> tuple[float, float]:
     """
-    Parse a Polymarket bucket label into (lo, hi) boundaries.
+    Parse a Polymarket bucket label into (lo, hi) boundaries in °F.
+
+    Handles both °F (US cities) and °C (international cities).
+    °C values are converted to °F for model compatibility.
 
     Examples:
         "...51°F or below..." → (-inf, 52)
         "...between 52-53°F..." → (52, 54)
         "...66°F or higher..." → (66, inf)
+        "...10°C or below..." → (-inf, _c_to_f(11))
+        "...be 11°C..." → (_c_to_f(10.5), _c_to_f(11.5))
+        "...18°C or higher..." → (_c_to_f(18), inf)
     """
-    # "N°F or below" / "N°F or lower"
-    m = re.search(r"(\d+)°F or (?:below|lower)", label)
-    if m:
-        return -np.inf, float(m.group(1)) + 1  # "51 or below" means < 52
+    is_celsius = "°C" in label
 
-    # "N°F or higher" / "N°F or above"
-    m = re.search(r"(\d+)°F or (?:higher|above)", label)
+    # "N°F/°C or below" / "N°F/°C or lower"
+    m = re.search(r"(\d+)°[FC] or (?:below|lower)", label)
     if m:
-        return float(m.group(1)), np.inf
+        val = float(m.group(1)) + 1
+        return -np.inf, _c_to_f(val) if is_celsius else val
+
+    # "N°F/°C or higher" / "N°F/°C or above"
+    m = re.search(r"(\d+)°[FC] or (?:higher|above)", label)
+    if m:
+        val = float(m.group(1))
+        return (_c_to_f(val), np.inf) if is_celsius else (val, np.inf)
 
     # "between N-M°F"
     m = re.search(r"between (\d+)-(\d+)°F", label)
     if m:
         return float(m.group(1)), float(m.group(2)) + 1  # "52-53" means [52, 54)
 
-    # Fallback: use mid_f ± 1
-    return mid_f - 1, mid_f + 1
+    # "be N°C" (exact degree — international single-degree buckets)
+    m = re.search(r"be (-?\d+)°C", label)
+    if m:
+        c = float(m.group(1))
+        return _c_to_f(c - 0.5), _c_to_f(c + 0.5)
+
+    # "between N-M°C" (international range buckets)
+    m = re.search(r"between (-?\d+)-(-?\d+)°C", label)
+    if m:
+        lo_c, hi_c = float(m.group(1)), float(m.group(2))
+        return _c_to_f(lo_c), _c_to_f(hi_c + 1)
+
+    # Fallback: use mid_f ± 1 (if available)
+    if mid_f is not None:
+        return mid_f - 1, mid_f + 1
+    return 0, 0  # safe fallback, will produce no signal
 
 
 def load_market_buckets(
@@ -76,7 +105,7 @@ def load_market_buckets(
                 WHERE market_date = ? AND city = ?
             )
             SELECT * FROM latest WHERE rn = 1
-            ORDER BY bucket_mid_f
+            ORDER BY COALESCE(bucket_mid_f, 0)
         """, [target_date, city]).fetchall()
     finally:
         conn.close()
@@ -106,7 +135,7 @@ def kelly_fraction(our_prob: float, market_prob: float) -> float:
 
     where p = our probability, q = market price (implied prob).
     Returns fraction of bankroll to bet. Negative means bet NO.
-    Capped at ±0.25 (quarter-Kelly for safety).
+    Capped at ±0.50 (half-Kelly).
     """
     if market_prob <= 0.001 or market_prob >= 0.999:
         return 0.0
@@ -120,60 +149,86 @@ def kelly_fraction(our_prob: float, market_prob: float) -> float:
     # f = (p * odds - 1) / (odds - 1)
     f_yes = (our_prob * odds - 1) / (odds - 1)
 
-    # Cap at quarter-Kelly for practical sizing
-    return max(-0.25, min(0.25, f_yes))
+    # Cap at half-Kelly
+    return max(-0.50, min(0.50, f_yes))
 
 
-def tier_cap(side: str, yes_price: float, kelly_size: float,
+def tier_cap(side: str, entry_cost: float, kelly_size: float,
              bankroll: float) -> float:
     """
     Apply tier-based position caps.
 
+    entry_cost = yes_price for YES, (1 - yes_price) for NO.
+
     Tiers (based on cost to enter the position):
-        Lotto:     YES < $0.10              → max $2
-        Core:      YES $0.10-$0.50          → max 5% bankroll
-        Expensive: YES > $0.50 or any NO    → max 4% bankroll
+        Lotto:     cost < $0.10     → max 3% bankroll
+        Core:      cost $0.10-$0.50 → max 8% bankroll
+        Expensive: cost > $0.50     → max 6% bankroll
 
     Returns capped size in USD.
     """
-    if side == "YES" and yes_price < 0.10:
-        # Lotto tier — cheap longshots
-        return min(kelly_size, 2.0)
-    elif side == "YES" and yes_price <= 0.50:
-        # Core tier — bread and butter
-        return min(kelly_size, bankroll * 0.05)
+    if entry_cost < 0.10:
+        return min(kelly_size, bankroll * 0.03)
+    elif entry_cost <= 0.50:
+        return min(kelly_size, bankroll * 0.08)
     else:
-        # Expensive YES (>50¢) or any NO position
-        return min(kelly_size, bankroll * 0.04)
+        return min(kelly_size, bankroll * 0.06)
 
 
 def _load_deployed_capital(db_path: str, exclude_date: Optional[str] = None) -> float:
     """
-    Sum capital deployed in unresolved markets from the positions table.
-    Returns 0.0 if no positions table exists yet.
+    Sum capital deployed across live positions AND unresolved dry-run orders.
+
+    Both count toward the portfolio exposure limit to prevent the dry-run
+    from sizing as if the portfolio is empty on every autoexec cycle.
     """
     conn = sqlite3.connect(db_path)
     try:
-        # Check if positions table exists
+        total = 0.0
+
+        # Live positions
         exists = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
         ).fetchone()
-        if not exists:
-            return 0.0
+        if exists:
+            query = "SELECT COALESCE(SUM(cost_basis), 0) FROM positions WHERE status = 'open'"
+            params = []
+            if exclude_date:
+                query += " AND market_date != ?"
+                params.append(exclude_date)
+            total += float(conn.execute(query, params).fetchone()[0])
 
-        query = "SELECT COALESCE(SUM(cost_basis), 0) FROM positions WHERE status = 'open'"
-        params = []
-        if exclude_date:
-            query += " AND market_date != ?"
-            params.append(exclude_date)
-        row = conn.execute(query, params).fetchone()
-        return float(row[0])
+        # Unresolved dry-run orders also count as deployed capital,
+        # but exclude any that already have a matching open position
+        # to avoid double-counting.
+        exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
+        ).fetchone()
+        if exists:
+            query = ("SELECT COALESCE(SUM(o.size_usd), 0) FROM order_log o "
+                     "WHERE o.status = 'dry_run' AND (o.resolved IS NULL OR o.resolved = 0)")
+            # Exclude dry-run orders that have matching open positions
+            has_positions = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
+            ).fetchone()
+            if has_positions:
+                query += (" AND NOT EXISTS (SELECT 1 FROM positions p "
+                          "WHERE p.market_date = o.market_date "
+                          "AND p.city = o.city AND p.bucket = o.bucket "
+                          "AND p.status = 'open')")
+            params = []
+            if exclude_date:
+                query += " AND o.market_date != ?"
+                params.append(exclude_date)
+            total += float(conn.execute(query, params).fetchone()[0])
+
+        return total
     finally:
         conn.close()
 
 
 # Maximum fraction of bankroll deployed across all active positions.
-MAX_PORTFOLIO_EXPOSURE = 0.25
+MAX_PORTFOLIO_EXPOSURE = 0.40
 
 
 def generate_signals(
@@ -182,6 +237,8 @@ def generate_signals(
     city: str = "NYC",
     db_path: Optional[str] = None,
     bankroll: float = 1000.0,
+    extra_deployed: float = 0.0,
+    model: Optional["BayesianTempModel"] = None,
 ) -> dict:
     """
     Generate trade signals for a target date.
@@ -191,6 +248,8 @@ def generate_signals(
         - summary: overall recommendation
         - model_info: posterior mean/std, lead, etc.
         - portfolio: deployed capital, remaining budget
+
+    Pass a pre-fitted `model` to avoid re-fitting for the same city.
     """
     db_path = db_path or config.DB_PATH
 
@@ -204,9 +263,10 @@ def generate_signals(
         (b["label"], b["lo"], b["hi"]) for b in market_buckets
     ]
 
-    # Fit model and predict.
-    model = BayesianTempModel(db_path, city=city)
-    model.fit()
+    # Fit model and predict (reuse pre-fitted model if provided).
+    if model is None:
+        model = BayesianTempModel(db_path, city=city)
+        model.fit()
     try:
         prediction = model.predict_from_db(
             target_date, lead_hours=lead_hours, buckets=model_buckets
@@ -215,7 +275,8 @@ def generate_signals(
         return {"error": str(e)}
 
     # Portfolio-level constraint: how much capital is already deployed?
-    deployed = _load_deployed_capital(db_path, exclude_date=target_date)
+    # extra_deployed accounts for orders placed earlier in the same autoexec loop
+    deployed = _load_deployed_capital(db_path) + extra_deployed
     max_budget = bankroll * MAX_PORTFOLIO_EXPOSURE
     remaining_budget = max(0.0, max_budget - deployed)
 
@@ -223,19 +284,21 @@ def generate_signals(
     signals = []
     for b in market_buckets:
         our_prob = prediction["bucket_probs"].get(b["label"], 0.0)
-        mkt_prob = b["yes_price"]
+        mkt_prob = b["yes_price"] or 0.0
         edge = our_prob - mkt_prob
         kelly = kelly_fraction(our_prob, mkt_prob)
         raw_size = round(abs(kelly) * bankroll, 2)
         side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 
         # Apply tier cap.
+        # For NO positions, the actual cost is 1 - yes_price
         if side != "PASS":
-            capped_size = tier_cap(side, mkt_prob, raw_size, bankroll)
-            # Determine tier label.
-            if side == "YES" and mkt_prob < 0.10:
+            entry_cost = mkt_prob if side == "YES" else (1.0 - mkt_prob)
+            capped_size = tier_cap(side, entry_cost, raw_size, bankroll)
+            # Determine tier label based on entry cost.
+            if entry_cost < 0.10:
                 tier = "lotto"
-            elif side == "YES" and mkt_prob <= 0.50:
+            elif entry_cost <= 0.50:
                 tier = "core"
             else:
                 tier = "expensive"
@@ -255,12 +318,25 @@ def generate_signals(
             "tier": tier,
             "raw_size": raw_size,
             "size_usd": round(capped_size, 2),
-            "volume": round(b["volume"], 0),
+            "volume": round(b["volume"] or 0, 0),
             "condition_id": b["condition_id"],
         })
 
     # Sort by absolute edge descending.
     signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
+
+    # Limit to top 5 actionable signals per city-date.
+    # Trading every bucket wastes capital on weak signals.
+    MAX_SIGNALS_PER_CITY_DATE = 5
+    actionable_count = 0
+    for s in signals:
+        if s["side"] == "PASS":
+            continue
+        actionable_count += 1
+        if actionable_count > MAX_SIGNALS_PER_CITY_DATE:
+            s["side"] = "PASS"
+            s["size_usd"] = 0.0
+            s["tier"] = "-"
 
     # Portfolio-level cap: trim sizes to fit remaining budget.
     day_total = 0.0
@@ -302,16 +378,30 @@ def generate_signals(
 
 
 def _short_label(label: str) -> str:
-    """Shorten bucket label for display."""
-    m = re.search(r"(\d+)°F or (?:below|lower)", label)
+    """Shorten bucket label for display.
+
+    Must produce labels matching the model's bucket labels:
+    - US (°F): "60-61", "≤35", "≥68" (no °F suffix)
+    - International (°C): "15°C", "≤9°C", "≥21°C" (keep °C suffix)
+    """
+    is_celsius = "°C" in label
+
+    # "N°F/°C or below"
+    m = re.search(r"(-?\d+)°[FC] or (?:below|lower)", label)
     if m:
-        return f"≤{m.group(1)}"
-    m = re.search(r"(\d+)°F or (?:higher|above)", label)
+        return f"≤{m.group(1)}°C" if is_celsius else f"≤{m.group(1)}"
+    # "N°F/°C or higher"
+    m = re.search(r"(-?\d+)°[FC] or (?:higher|above)", label)
     if m:
-        return f"≥{m.group(1)}"
-    m = re.search(r"between (\d+)-(\d+)°F", label)
+        return f"≥{m.group(1)}°C" if is_celsius else f"≥{m.group(1)}"
+    # "between N-M°F"
+    m = re.search(r"between (-?\d+)-(-?\d+)°[FC]", label)
     if m:
-        return f"{m.group(1)}-{m.group(2)}"
+        return f"{m.group(1)}-{m.group(2)}°C" if is_celsius else f"{m.group(1)}-{m.group(2)}"
+    # "be N°C" (single degree)
+    m = re.search(r"be (-?\d+)°C", label)
+    if m:
+        return f"{m.group(1)}°C"
     return label[:20]
 
 

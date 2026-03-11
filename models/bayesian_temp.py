@@ -60,8 +60,8 @@ DEFAULT_BUCKETS = [
     ("80+", 80, np.inf),
 ]
 
-# All NWP models that might have data — auto-filtered during fit().
-CANDIDATE_MODELS = config.NWP_MODELS
+# Global fallback NWP models — overridden per-city in __init__.
+_DEFAULT_CANDIDATE_MODELS = config.NWP_MODELS
 
 # Canonical lead hours we train on.
 LEAD_HOURS = [0, 24, 48, 72]
@@ -105,6 +105,10 @@ class BayesianTempModel:
         if not city_cfg:
             raise ValueError(f"Unknown city: {city}")
         self.station = city_cfg["primary_station"]
+        # Use per-city model list (includes regional models), deduplicated
+        self.candidate_models = list(dict.fromkeys(
+            city_cfg.get("nwp_models", _DEFAULT_CANDIDATE_MODELS)
+        ))
         self.models_used: list[str] = []
         # β_m: base weight per model (at lead=0)
         self.beta: dict[str, float] = {}
@@ -166,7 +170,7 @@ class BayesianTempModel:
 
             actuals = conn.execute(
                 "SELECT COUNT(*) FROM station_daily "
-                "WHERE station = ? AND source IN ('iem', 'obs_rollup') "
+                "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
                 "AND max_temp_f IS NOT NULL",
                 [self.station],
             ).fetchone()
@@ -233,7 +237,7 @@ class BayesianTempModel:
                 JOIN station_daily s
                   ON n.valid_date = s.date
                  AND s.station = ?
-                 AND s.source IN ('iem', 'obs_rollup')
+                 AND s.source IN ('iem', 'obs_rollup', 'open_meteo')
                 WHERE n.high_f IS NOT NULL
                   AND s.max_temp_f IS NOT NULL
                   AND n.lead_hours IN (0, 24, 48, 72)
@@ -301,7 +305,7 @@ class BayesianTempModel:
         # --- Per-model per-lead bias (computed on all raw data) ---
         all_models_seen = set()
         for obs in raw_data:
-            for m in CANDIDATE_MODELS:
+            for m in self.candidate_models:
                 if m in obs:
                     all_models_seen.add(m)
         for m in all_models_seen:
@@ -322,12 +326,12 @@ class BayesianTempModel:
         n_obs = len(raw_data)
         model_counts = {}
         for obs in raw_data:
-            for m in CANDIDATE_MODELS:
+            for m in self.candidate_models:
                 if m in obs:
                     model_counts[m] = model_counts.get(m, 0) + 1
 
         self.models_used = [
-            m for m in CANDIDATE_MODELS
+            m for m in self.candidate_models
             if model_counts.get(m, 0) >= 0.75 * n_obs
         ]
         if not self.models_used:
@@ -412,12 +416,12 @@ class BayesianTempModel:
             # Count model coverage at this specific lead
             lead_model_counts = {}
             for obs in lead_obs:
-                for m in CANDIDATE_MODELS:
+                for m in self.candidate_models:
                     if m in obs:
                         lead_model_counts[m] = lead_model_counts.get(m, 0) + 1
 
             lead_models = [
-                m for m in CANDIDATE_MODELS
+                m for m in self.candidate_models
                 if lead_model_counts.get(m, 0) >= 0.50 * n_lead
             ]
             if not lead_models:

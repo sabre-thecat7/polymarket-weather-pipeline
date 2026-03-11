@@ -106,11 +106,11 @@ class RiskMonitor:
         trail_high = position["trail_high"] or entry
         status = position["status"]
 
-        # Check for resolution (price at extremes)
-        if current_price >= 0.99:
-            return {"action": "resolved", "reason": "price hit $0.99+ (YES resolved)"}
-        if current_price <= 0.01:
-            return {"action": "resolved", "reason": "price hit $0.01 (NO resolved)"}
+        # Check for resolution (price at extremes — matches fills.py threshold)
+        if current_price >= 0.95:
+            return {"action": "resolved", "reason": f"price ${current_price:.3f} ≥ $0.95 (resolved)"}
+        if current_price <= 0.05:
+            return {"action": "resolved", "reason": f"price ${current_price:.3f} ≤ $0.05 (resolved)"}
 
         # Check stop loss
         if sl and current_price <= sl:
@@ -328,8 +328,8 @@ class RiskLimits:
     """
 
     # Configurable limits
-    MAX_DAILY_LOSS = -10.0       # Stop trading after -$10 realized loss in a day
-    MAX_OPEN_POSITIONS = 8       # Max concurrent open positions
+    MAX_DAILY_LOSS = -500.0      # Stop trading after -$500 realized loss in a day
+    MAX_OPEN_POSITIONS = 20      # Max concurrent open positions
     CONSECUTIVE_SL_LIMIT = 3     # Pause after 3 consecutive SL exits
     COOLDOWN_HOURS = 1           # Hours to pause after hitting SL limit
 

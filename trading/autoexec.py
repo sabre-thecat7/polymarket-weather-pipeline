@@ -101,10 +101,17 @@ def _get_trade_enabled_cities() -> list[str]:
     """
     conn = sqlite3.connect(config.DB_PATH)
     try:
-        rows = conn.execute(
-            "SELECT city, trade_enabled FROM calibration_state"
-        ).fetchall()
-        db_overrides = {r[0]: bool(r[1]) for r in rows}
+        # Check if calibration_state table exists
+        has_table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='calibration_state'"
+        ).fetchone()
+        if has_table:
+            rows = conn.execute(
+                "SELECT city, trade_enabled FROM calibration_state"
+            ).fetchall()
+            db_overrides = {r[0]: bool(r[1]) for r in rows}
+        else:
+            db_overrides = {}
     finally:
         conn.close()
 
@@ -185,6 +192,46 @@ def auto_execute(mode: str = "dry") -> dict:
     except Exception as e:
         log.error("Risk monitor failed: %s", e)
 
+    # Step 3b: HRRR Morning Play (D-0 high-confidence)
+    try:
+        from trading.hrrr_morning import run_hrrr_morning
+        hrrr_result = run_hrrr_morning(mode)
+        summary["hrrr_signals"] = hrrr_result.get("signals", [])
+        summary["hrrr_orders"] = hrrr_result.get("orders", [])
+        if hrrr_result.get("orders"):
+            log.info("HRRR morning: %d orders placed",
+                     len(hrrr_result["orders"]))
+    except Exception as e:
+        log.error("HRRR morning play failed: %s", e)
+
+    # Step 3c: Live tracker — confirmed D-0 outcomes from station obs
+    try:
+        from models.live_tracker import live_signals as live_tracker_signals
+        from trading.executor import execute_signal, _get_clob_client
+        tracker_orders = []
+        # Only cities with station data
+        tracker_cities = [name for name, cfg in config.CITIES.items()
+                          if cfg.get("stations")]
+        dry_run = (mode != "live")
+        client = None if dry_run else _get_clob_client()
+        pm_tracker = PositionManager()
+        for city in tracker_cities:
+            today = datetime.now().strftime("%Y-%m-%d")
+            result = live_tracker_signals(today, city=city)
+            if "error" in result or not result.get("actionable"):
+                continue
+            for s in result["actionable"]:
+                order = execute_signal(client, s, today, dry_run,
+                                       position_mgr=pm_tracker, city=city)
+                if order:
+                    tracker_orders.append(order)
+        summary["tracker_orders"] = tracker_orders
+        if tracker_orders:
+            log.info("Live tracker: %d orders across %d cities",
+                     len(tracker_orders), len(tracker_cities))
+    except Exception as e:
+        log.error("Live tracker failed: %s", e)
+
     # Step 4: Risk gate check before new orders
     pm = PositionManager()
     risk = RiskLimits(position_mgr=pm)
@@ -214,10 +261,15 @@ def auto_execute(mode: str = "dry") -> dict:
         _log_autoexec(run_id, mode, summary)
         return summary
 
+    # Sort by lead_hours ascending so D-0 (highest conviction) gets budget
+    # priority across all cities before D-1/D-2 signals.
+    all_dates.sort(key=lambda d: (d["lead_hours"], d["city"]))
+
     from trading.executor import (
         execute_signal, _get_clob_client, DEFAULT_BANKROLL
     )
     from models.signals import generate_signals
+    from models.bayesian_temp import BayesianTempModel
 
     client = None
     if not dry_run:
@@ -229,10 +281,35 @@ def auto_execute(mode: str = "dry") -> dict:
             _log_autoexec(run_id, mode, summary)
             return summary
 
+    # Cache fitted models per city — fit once, reuse for all dates.
+    model_cache = {}
+
+    loop_deployed = 0.0  # Track cumulative spend across the loop
+
     for date_info in all_dates:
         target_date = date_info["market_date"]
         lead_hours = date_info["lead_hours"]
         city = date_info["city"]
+
+        # Global budget gate: stop if we've deployed 25% of bankroll this loop
+        max_loop_budget = DEFAULT_BANKROLL * 0.25
+        if loop_deployed >= max_loop_budget:
+            log.info("Loop budget exhausted: $%.2f / $%.2f deployed",
+                     loop_deployed, max_loop_budget)
+            break
+
+        # Fit model once per city, cache for reuse
+        if city not in model_cache:
+            try:
+                m = BayesianTempModel(city=city)
+                m.fit()
+                model_cache[city] = m
+                log.info("Fitted model for %s (cached)", city)
+            except Exception as e:
+                log.error("Model fit failed for %s: %s", city, e)
+                model_cache[city] = None
+
+        cached_model = model_cache.get(city)
 
         min_edge = EDGE_BY_LEAD.get(lead_hours, 0.08)
         log.info("Signals for %s %s (%s, lead=%dh, min_edge=%.0f%%)",
@@ -241,7 +318,8 @@ def auto_execute(mode: str = "dry") -> dict:
 
         try:
             result = generate_signals(
-                target_date, lead_hours, city=city, bankroll=DEFAULT_BANKROLL
+                target_date, lead_hours, city=city, bankroll=DEFAULT_BANKROLL,
+                extra_deployed=loop_deployed, model=cached_model,
             )
         except Exception as e:
             log.error("Signal generation failed for %s %s: %s",
@@ -286,6 +364,7 @@ def auto_execute(mode: str = "dry") -> dict:
                         "status": order["status"],
                         "order_id": order.get("order_id"),
                     })
+                    loop_deployed += signal["size_usd"]
             except Exception as e:
                 log.error("Order failed for %s %s %s %s: %s",
                           city, signal["side"], signal["bucket"],

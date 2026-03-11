@@ -5,9 +5,13 @@ Runs the model on every historical date where we have NWP forecasts + actuals.
 Produces per-date predictions, bucket hit rates, calibration data, and
 simulated edge estimates.
 
+Supports both US cities (°F 2-degree buckets) and international cities
+(°C single-degree buckets).
+
 Usage:
-    python -m scripts.backtester                # All US cities
+    python -m scripts.backtester                # All 18 cities
     python -m scripts.backtester --city NYC      # Single city
+    python -m scripts.backtester --us            # US cities only
 """
 
 import json
@@ -22,8 +26,61 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from models.bayesian_temp import BayesianTempModel, DEFAULT_BUCKETS
 
+ALL_CITIES = list(config.CITIES.keys())
 US_CITIES = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
+INTL_CITIES = [c for c in ALL_CITIES if c not in US_CITIES]
 LEAD_HOURS = [0, 24, 48, 72]
+
+
+def _f_to_c(f: float) -> float:
+    return (f - 32) * 5 / 9
+
+
+def _c_to_f(c: float) -> float:
+    return c * 9 / 5 + 32
+
+
+def _make_celsius_buckets(center_c: int, n_inner: int = 7) -> list[tuple]:
+    """
+    Generate Polymarket-style °C single-degree buckets centered on center_c.
+
+    Returns list of (label, lo_f, hi_f) tuples — boundaries in °F for
+    model compatibility.
+
+    Example for center_c=13:
+        ≤9°C, 10°C, 11°C, 12°C, 13°C, 14°C, 15°C, 16°C, ≥17°C
+    """
+    half = n_inner // 2
+    lo_c = center_c - half
+    hi_c = center_c + half
+
+    buckets = []
+    # Lower tail: "≤X°C"
+    buckets.append((f"≤{lo_c - 1}°C", -np.inf, _c_to_f(lo_c - 0.5)))
+
+    # Inner single-degree buckets
+    for c in range(lo_c, hi_c + 1):
+        buckets.append((f"{c}°C", _c_to_f(c - 0.5), _c_to_f(c + 0.5)))
+
+    # Upper tail: "≥X°C"
+    buckets.append((f"≥{hi_c + 1}°C", _c_to_f(hi_c + 0.5), np.inf))
+
+    return buckets
+
+
+def _get_buckets_for_city(city: str, clim_mean_f: float) -> list[tuple]:
+    """
+    Get appropriate buckets for a city.
+
+    US cities use DEFAULT_BUCKETS (°F, 2-degree wide).
+    International cities use synthetic °C single-degree buckets
+    centered on the climatological mean.
+    """
+    if city in US_CITIES:
+        return DEFAULT_BUCKETS
+
+    center_c = round(_f_to_c(clim_mean_f))
+    return _make_celsius_buckets(center_c)
 
 
 def _bucket_for_temp(temp, buckets=None):
@@ -60,7 +117,7 @@ def run_backtest(city="NYC"):
         actuals = {}
         for r in conn.execute(
             "SELECT date, max_temp_f FROM station_daily "
-            "WHERE station = ? AND source IN ('iem', 'obs_rollup') "
+            "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
             "AND max_temp_f IS NOT NULL",
             [station],
         ).fetchall():
@@ -115,20 +172,7 @@ def run_backtest(city="NYC"):
         actual = actuals[date]
         spread = spreads.get(date)
 
-        try:
-            # Pass all available forecasts so per-lead models can use
-            # extra models (e.g. HRRR at D-0/D-1) when present
-            pred = model.predict(
-                fc,
-                date, lead_hours, spread,
-            )
-        except Exception:
-            continue
-
-        actual_bucket = _bucket_for_temp(actual)
-        model_prob_actual = pred["bucket_probs"].get(actual_bucket, 0)
-
-        # Climatological baseline probability for this bucket
+        # Get climatological prior for bucket generation
         dt = datetime.strptime(date, "%Y-%m-%d")
         try:
             clim_mean, clim_std = model.climatological_prior(
@@ -137,9 +181,25 @@ def run_backtest(city="NYC"):
         except RuntimeError:
             continue
 
+        # Get appropriate buckets for this city
+        buckets = _get_buckets_for_city(city, clim_mean)
+
+        try:
+            pred = model.predict(
+                fc,
+                date, lead_hours, spread,
+                buckets=buckets,
+            )
+        except Exception:
+            continue
+
+        actual_bucket = _bucket_for_temp(actual, buckets)
+        model_prob_actual = pred["bucket_probs"].get(actual_bucket, 0)
+
+        # Climatological baseline probability for each bucket
         from scipy.stats import norm
         clim_probs = {}
-        for label, lo, hi in DEFAULT_BUCKETS:
+        for label, lo, hi in buckets:
             p = norm.cdf(hi, clim_mean, clim_std) - norm.cdf(
                 lo, clim_mean, clim_std
             )
@@ -193,7 +253,7 @@ def run_backtest(city="NYC"):
 def run_all_cities(cities=None):
     """Run backtest across multiple cities."""
     if cities is None:
-        cities = US_CITIES
+        cities = ALL_CITIES
     all_results = []
     for city in cities:
         print(f"Backtesting {city}...")
@@ -206,9 +266,14 @@ def run_all_cities(cities=None):
                 np.mean([r["abs_error"] for r in results])
                 if results else 0
             )
+            unit = "°C" if city in INTL_CITIES else "°F"
+            if city in INTL_CITIES:
+                mae_display = mae * 5 / 9  # Convert °F error to °C for display
+            else:
+                mae_display = mae
             print(
                 f"  {n} predictions, {hits}/{n} top-bucket hits "
-                f"({hits/n:.0%}), MAE={mae:.2f}°F"
+                f"({hits/n:.0%}), MAE={mae_display:.2f}{unit}"
             )
         except Exception as e:
             print(f"  ERROR: {e}")
@@ -291,11 +356,15 @@ def get_last_run_ts():
 
 
 if __name__ == "__main__":
-    cities = US_CITIES
+    cities = ALL_CITIES
     if "--city" in sys.argv:
         idx = sys.argv.index("--city")
         if idx + 1 < len(sys.argv):
             cities = [sys.argv[idx + 1]]
+    elif "--us" in sys.argv:
+        cities = US_CITIES
+    elif "--intl" in sys.argv:
+        cities = INTL_CITIES
 
     results = run_all_cities(cities)
     save_results(results)

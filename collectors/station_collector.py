@@ -14,8 +14,8 @@ from zoneinfo import ZoneInfo
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import STATIONS, IEM_BASE, NWS_BASE, USER_AGENT
-from collectors.db import open_db, log_collection, fetch_with_retry
+from config import STATIONS, CITIES, IEM_BASE, NWS_BASE, USER_AGENT
+from collectors.db import open_db, get_db, log_collection, fetch_with_retry
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +167,22 @@ def collect_stations():
         except (httpx.HTTPError, ValueError, KeyError) as e:
             errors.append(f"iem_daily_retry: {e}")
             log.error("IEM daily retry: %s", e)
+
+        # Collect international city hourly obs from Open-Meteo
+        try:
+            intl_hourly_count = collect_international_hourly()
+            total_inserted += intl_hourly_count
+        except Exception as e:
+            errors.append(f"intl_hourly: {e}")
+            log.error("International hourly obs: %s", e)
+
+        # Collect international city daily actuals from Open-Meteo
+        try:
+            intl_count = collect_international_actuals()
+            total_inserted += intl_count
+        except Exception as e:
+            errors.append(f"intl_actuals: {e}")
+            log.error("International actuals: %s", e)
 
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
@@ -350,7 +366,10 @@ def retry_iem_daily(client):
             max_date = max(dates)
 
             try:
-                network = info.get("iem_network", "NY_ASOS")
+                network = info.get("iem_network")
+                if not network:
+                    log.warning("No iem_network for station %s, skipping retry", station)
+                    continue
                 resp = fetch_with_retry(
                     client,
                     IEM_DAILY_API,
@@ -397,6 +416,158 @@ def retry_iem_daily(client):
         if updated:
             log.info("IEM daily retry: %d rows upgraded from obs_rollup → iem", updated)
         return updated
+
+
+def collect_international_hourly():
+    """
+    Fetch recent hourly temperature observations for international cities
+    from Open-Meteo and insert into station_obs_hourly.
+
+    Uses the forecast API with past_days=2 to get hourly temperature_2m
+    (observation-quality reanalysis for past hours). This enables the
+    live tracker to work for international cities the same way it works
+    for US cities via IEM/NWS.
+    """
+    FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+    intl_cities = {
+        name: cfg for name, cfg in CITIES.items()
+        if not cfg.get("stations")  # no IEM stations = international
+    }
+
+    if not intl_cities:
+        return 0
+
+    total = 0
+    client = httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=60)
+    try:
+        for city_name, cfg in intl_cities.items():
+            station = cfg["primary_station"]
+            try:
+                resp = fetch_with_retry(client, FORECAST_URL, params={
+                    "latitude": cfg["lat"],
+                    "longitude": cfg["lon"],
+                    "hourly": "temperature_2m",
+                    "temperature_unit": "fahrenheit",
+                    "timezone": cfg["tz"],
+                    "past_days": 2,
+                    "forecast_days": 0,
+                }, timeout=30)
+                data = resp.json()
+            except (httpx.HTTPError, ValueError) as e:
+                log.warning("Intl hourly %s: %s", city_name, e)
+                continue
+
+            hourly = data.get("hourly", {})
+            times = hourly.get("time", [])
+            temps = hourly.get("temperature_2m", [])
+
+            rows = []
+            for i, obs_time in enumerate(times):
+                temp_f = temps[i] if i < len(temps) else None
+                if temp_f is None:
+                    continue
+                rows.append((
+                    station,
+                    obs_time,       # local ISO string like '2026-03-08T14:00'
+                    temp_f,
+                    None,           # dewpoint_f
+                    None,           # wind_dir
+                    None,           # wind_speed_kt
+                    None,           # wind_gust_kt
+                    None,           # pressure_mb
+                    None,           # visibility_mi
+                    None,           # sky_condition
+                    None,           # precip_1hr_in
+                    "open_meteo",
+                ))
+
+            if rows:
+                inserted = _insert_obs(rows)
+                total += inserted
+                if inserted:
+                    log.info("%s: %d intl hourly obs inserted", city_name, inserted)
+    finally:
+        client.close()
+
+    if total:
+        log.info("International hourly obs: %d total rows inserted", total)
+    return total
+
+
+def collect_international_actuals():
+    """
+    Fetch recent daily actuals for international cities from Open-Meteo.
+
+    Uses the forecast API with past_days=7 to get observation-quality
+    daily max/min temperatures. Runs as part of the scheduled station
+    collection cycle.
+    """
+    FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+    intl_cities = {
+        name: cfg for name, cfg in CITIES.items()
+        if not cfg.get("stations")  # no IEM stations = international
+    }
+
+    if not intl_cities:
+        return 0
+
+    total = 0
+    client = httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=60)
+    try:
+        for city_name, cfg in intl_cities.items():
+            station = cfg["primary_station"]
+            try:
+                resp = client.get(FORECAST_URL, params={
+                    "latitude": cfg["lat"],
+                    "longitude": cfg["lon"],
+                    "daily": "temperature_2m_max,temperature_2m_min",
+                    "temperature_unit": "fahrenheit",
+                    "timezone": cfg["tz"],
+                    "past_days": 7,
+                    "forecast_days": 0,
+                })
+                resp.raise_for_status()
+                data = resp.json()
+            except (httpx.HTTPError, ValueError) as e:
+                log.warning("Intl actuals %s: %s", city_name, e)
+                continue
+
+            daily = data.get("daily", {})
+            dates = daily.get("time", [])
+            highs = daily.get("temperature_2m_max", [])
+            lows = daily.get("temperature_2m_min", [])
+
+            rows = []
+            for i, date in enumerate(dates):
+                high = highs[i] if i < len(highs) else None
+                low = lows[i] if i < len(lows) else None
+                if high is None:
+                    continue
+                rows.append((station, date, high, low, None, None, None, "open_meteo"))
+
+            if rows:
+                conn = get_db()
+                try:
+                    cur = conn.executemany(
+                        "INSERT OR IGNORE INTO station_daily "
+                        "(station, date, max_temp_f, min_temp_f, max_wind_kt, "
+                        "dominant_wind_dir, total_precip_in, source) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        rows,
+                    )
+                    conn.commit()
+                    inserted = cur.rowcount
+                    total += inserted
+                    if inserted:
+                        log.info("%s: %d intl actuals inserted", city_name, inserted)
+                finally:
+                    conn.close()
+    finally:
+        client.close()
+
+    if total:
+        log.info("International actuals: %d total rows inserted", total)
+    return total
 
 
 def _insert_obs(rows):
