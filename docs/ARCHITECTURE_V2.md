@@ -8,22 +8,96 @@
 
 ## Table of Contents
 
-1. [Design Principles](#1-design-principles)
-2. [Migration Strategy](#2-migration-strategy)
-3. [System Architecture Overview](#3-system-architecture-overview)
-4. [Layer 1: Data Ingestion](#4-layer-1-data-ingestion)
-5. [Layer 2: Data Storage](#5-layer-2-data-storage)
-6. [Layer 3: Model Serving](#6-layer-3-model-serving)
-7. [Layer 4: Signal Engine](#7-layer-4-signal-engine)
-8. [Layer 5: Execution Layer](#8-layer-5-execution-layer)
-9. [Layer 6: Risk & Position Management](#9-layer-6-risk--position-management)
-10. [Layer 7: Observability](#10-layer-7-observability)
-11. [NWP Model Inventory](#11-nwp-model-inventory)
-12. [Open Questions](#12-open-questions)
+1. [Architecture Patterns](#1-architecture-patterns)
+2. [Design Principles](#2-design-principles)
+3. [Current Architecture (V1)](#3-current-architecture-v1)
+4. [Migration Strategy](#4-migration-strategy)
+5. [System Architecture Overview (V2)](#5-system-architecture-overview-v2)
+6. [Layer 1: Data Ingestion](#6-layer-1-data-ingestion)
+7. [Layer 2: Data Storage](#7-layer-2-data-storage)
+8. [Layer 3: Model Serving](#8-layer-3-model-serving)
+9. [Layer 4: Signal Engine](#9-layer-4-signal-engine)
+10. [Layer 5: Execution Layer](#10-layer-5-execution-layer)
+11. [Layer 6: Risk & Position Management](#11-layer-6-risk--position-management)
+12. [Layer 7: Observability](#12-layer-7-observability)
+13. [NWP Model Inventory](#13-nwp-model-inventory)
+14. [Data Lifecycle & Cleanup](#14-data-lifecycle--cleanup)
+15. [Open Questions](#15-open-questions)
 
 ---
 
-## 1. Design Principles
+## 1. Architecture Patterns
+
+Three named patterns combine to form this system:
+
+### Event-Driven Architecture (EDA)
+
+The overall system pattern. Components don't call each other directly. Instead:
+- **Producers** emit events: "new forecast for NYC", "price changed on token 0xabc"
+- **Consumers** subscribe and react: signal engine wakes up, recomputes edge
+- **Event bus** (Redis Streams) decouples producers from consumers
+
+This replaces V1's batch loop (`sleep 30 min → run everything → sleep`) with immediate reactions.
+
+### CQRS (Command Query Responsibility Segregation)
+
+The storage pattern. Writes and reads use different stores optimized for different jobs:
+
+```
+WRITE PATH (Command):
+  Collector gets data → writes to SQLite (durable, on disk)
+                      → sets in Redis (cache, in memory)
+                      → publishes event to Redis Stream
+
+READ PATH (Query) — hot:
+  Signal engine needs latest price → reads from Redis (<1ms)
+  Risk gate needs position count   → reads from Redis (<1ms)
+
+READ PATH (Query) — cold:
+  Backtester needs 3 months of forecasts → reads from SQLite (5-10ms, fine)
+  Dashboard needs historical chart        → reads from SQLite
+```
+
+The write path always goes to SQLite first. Redis is populated as a side-effect.
+If Redis dies, nothing is lost. It's rebuilt from SQLite on restart.
+
+### Write-Through Cache
+
+The specific Redis pattern. Every data write follows this exact order:
+
+```
+1. INSERT INTO sqlite_table (...)    ← durable, source of truth
+2. HSET redis:key field value        ← cache, overwritten on each update
+3. XADD stream:channel * data ...    ← event notification
+```
+
+Redis only holds the **latest value** per key. Not history. One price per token.
+One observation per city. One set of coefficients per model.
+
+```
+REDIS (thin snapshot of "right now"):      SQLITE (complete history):
+
+  obs:NYC → {max: 67.2, ts: 14:30}          67°F at 14:30
+                                              65°F at 13:30
+                                              64°F at 12:30
+                                              62°F at 11:30
+                                              ... every reading ever
+
+  prices:0xabc → {yes: 0.72, ts: 14:31}     0.72 at 14:31
+                                              0.70 at 14:28
+                                              0.68 at 14:25
+                                              ... every 3-min snapshot
+
+  model:NYC:coefs → {beta_gfs: 0.39, ...}   Full calibration_state row
+                                              with fit history
+```
+
+If Redis crashes: restart, load latest values from SQLite (1-2 seconds). No data loss.
+If SQLite crashes: real problem, but same problem we have today. WAL mode is durable.
+
+---
+
+## 2. Design Principles
 
 - **Event-driven, not batch**: React to data as it arrives. No fixed 30-minute sleep cycles.
 - **Separate hot path from cold path**: Model fitting is background work. Trading is real-time.
@@ -33,7 +107,99 @@
 
 ---
 
-## 2. Migration Strategy
+## 3. Current Architecture (V1)
+
+### Pattern: Batch Polling Loop
+
+V1 is a single-process batch system. `scheduler.py` runs APScheduler with fixed intervals:
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│  scheduler.py (single process, APScheduler, blocking)               │
+│                                                                      │
+│  Every 60 min ──→ forecast_collector ──→ SQLite (nwp_forecasts)     │
+│  Every 6 hr   ──→ ensemble_collector ──→ SQLite (ensemble_forecasts)│
+│  Every 15 min ──→ station_collector  ──→ SQLite (station_obs_hourly)│
+│  Every 3 min  ──→ market_collector   ──→ SQLite (market_snapshots)  │
+│  Every 30 min ──→ autoexec           ──→ SQLite (order_log)         │
+│  Every 5 min  ──→ d0_fast (live tracker) ──→ SQLite (order_log)    │
+│  Cron 8-12 ET ──→ hrrr_morning       ──→ SQLite (order_log)        │
+│                                                                      │
+│  All collectors are synchronous (httpx sync client).                │
+│  All writes go to a single SQLite DB (WAL mode).                    │
+│  All reads come from the same SQLite DB.                            │
+│                                                                      │
+│  Model fitting happens inside the autoexec loop (blocking).          │
+│  Signal generation reads market_snapshots from SQLite.               │
+│  Order execution creates a new ClobClient per cycle.                 │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### V1 Data Flow: Signal → Order
+
+```
+autoexec loop fires (every 30 min)
+  │
+  ├─→ FillTracker: poll CLOB REST for fills ──→ update positions table
+  ├─→ RiskMonitor: read positions from SQLite ──→ check TP/SL
+  ├─→ For each city:
+  │     ├─→ BayesianTempModel.fit()          ← 5-10 sec, queries SQLite
+  │     ├─→ model.predict_from_db()          ← queries nwp_forecasts
+  │     ├─→ load_market_buckets()            ← queries market_snapshots
+  │     ├─→ generate_signals()               ← compute edge, Kelly sizing
+  │     └─→ execute_signal()                 ← create ClobClient, place order
+  │
+  └─→ Total cycle time: 50-90 seconds for 6 cities
+      Then sleeps until next 30-min trigger.
+```
+
+### V1 Latency Budget
+
+| Step | Time | Bottleneck |
+|------|------|-----------|
+| Data arrival → DB | 3-60 min | Fixed poll interval |
+| DB → signal generation | 0-30 min | Waiting for next autoexec cycle |
+| Model fit (per city) | 5-10 sec | OLS regression + SQLite queries |
+| Signal → order placed | 3-4 sec | CLOB REST API |
+| **Total: data event → order** | **3-60+ min** | **Dominated by poll intervals + cycle wait** |
+
+### V1 Database: Current Size (as of 2026-03-10)
+
+| Table | Rows | Notes |
+|-------|------|-------|
+| `nwp_forecasts` | 61,063 | Since Dec 2025. ~600/day growing. |
+| `station_daily` | 440,382 | **427k are ERA5** (65 years of climatology). Only ~13k are real obs. |
+| `market_snapshots` | 127,935 | Since Mar 6. **~25k/day** and accelerating. Biggest grower. |
+| `station_obs_hourly` | 15,168 | ~700/day. Manageable. |
+| `raw_responses` | 4,187 | **22 MB of JSON**. Debug-only. |
+| `ensemble_forecasts` | 1,696 | Slow growth (4x/day × cities). |
+| `backtest_results` | 6,200 | Written on manual backtest runs. |
+| `order_log` | 503 | Dry-run orders. Slow growth. |
+| `collector_log` | 817 | Audit trail. |
+| `calibration_state` | 6 | 1 row per fitted city. Overwritten. |
+| `model_calibration` | 48 | Small. |
+| **Total DB size** | | **191 MB** (mostly ERA5 + raw_responses) |
+
+### V1 Strengths (Keep These)
+
+- Bayesian model math is sound (OLS + conjugate update + ensemble spread + bias correction)
+- 226 tests with snapshot regression tests
+- Multi-city support (18 cities, per-city model lists)
+- Risk management (TP/SL, trailing, position limits, daily loss cap)
+- Dry-run validation framework
+
+### V1 Weaknesses (Fix These)
+
+- **Batch loop**: 30-min cycle means we can miss time-sensitive D-0 opportunities
+- **Sync HTTP**: Collectors run sequentially (18 cities × 11 models = 198 serial API calls)
+- **Model fitting in hot path**: 5-10 sec per city blocks everything
+- **No order book awareness**: Place limit orders blind, hope they fill
+- **No websocket**: 3-min price polling means we're always behind the market
+- **Monolithic process**: Everything in one `scheduler.py` — can't scale or isolate failures
+
+---
+
+## 4. Migration Strategy
 
 ### The Core Constraint
 
@@ -192,7 +358,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 3. System Architecture Overview
+## 5. System Architecture Overview (V2)
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -445,7 +611,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 4. Layer 1: Data Ingestion
+## 6. Layer 1: Data Ingestion
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Async collector design (aiohttp vs httpx async)
@@ -457,7 +623,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 5. Layer 2: Data Storage
+## 7. Layer 2: Data Storage
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Redis schema design (key naming, hash structures, TTLs, persistence config)
@@ -469,7 +635,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 6. Layer 3: Model Serving
+## 8. Layer 3: Model Serving
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Background trainer scheduling (when to refit)
@@ -480,7 +646,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 7. Layer 4: Signal Engine
+## 9. Layer 4: Signal Engine
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Event subscription and handler dispatch
@@ -491,7 +657,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 8. Layer 5: Execution Layer
+## 10. Layer 5: Execution Layer
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Pre-trade risk gate (all checks, all in-memory)
@@ -503,7 +669,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 9. Layer 6: Risk & Position Management
+## 11. Layer 6: Risk & Position Management
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Real-time P&L calculation
@@ -514,7 +680,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 10. Layer 7: Observability
+## 12. Layer 7: Observability
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Structured logging format
@@ -525,7 +691,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 11. NWP Model Inventory
+## 13. NWP Model Inventory
 
 ### Currently Collecting (V1)
 
@@ -646,7 +812,134 @@ The Bayesian model's 75% coverage filter automatically drops models that don't h
 
 ---
 
-## 12. Open Questions
+## 14. Data Lifecycle & Cleanup
+
+### The Growth Problem
+
+At current rates (V1):
+
+| Table | Daily Growth | Monthly | Yearly | What Drives It |
+|-------|-------------|---------|--------|----------------|
+| `market_snapshots` | **~25,000 rows** | 750k | 9M | 18 cities × ~20 buckets × every 3 min |
+| `nwp_forecasts` | ~600 rows | 18k | 216k | 18 cities × 11 models × 3 days × hourly |
+| `station_obs_hourly` | ~700 rows | 21k | 252k | ~30 stations × 24 hours |
+| `raw_responses` | ~140 rows (**~750 KB**) | 4.2k (22 MB) | 50k (264 MB) | Full JSON API responses |
+| `collector_log` | ~50 rows | 1.5k | 18k | Audit trail per collection run |
+| `station_daily` | ~30 rows | 900 | 11k | 1 per station per day (real obs only) |
+| `ensemble_forecasts` | ~30 rows | 900 | 11k | 3 models × 18 cities × 4/day |
+
+With V2 (more models, more frequent polling):
+
+| Table | V2 Daily Growth | Reason |
+|-------|----------------|--------|
+| `market_snapshots` | ~25,000 (same) | Still 3-min REST poll as fallback |
+| `nwp_forecasts` | **~900 rows** (+50%) | 15-17 models per city vs 11 |
+| `station_obs_hourly` | ~1,000 (+43%) | More frequent polling (60s vs 15min for hot cities) |
+
+**Projected DB size at 1 year: ~2-3 GB** (dominated by `market_snapshots` and `raw_responses`).
+
+Not catastrophic, but worth managing.
+
+### What We Need to Keep (and For How Long)
+
+| Data | Needed For | Retention |
+|------|-----------|-----------|
+| `nwp_forecasts` (latest per date/model) | Model fitting, backtesting | **Forever** (deduplicated) |
+| `nwp_forecasts` (duplicate fetch_ts rows) | Nothing after model picks best | **7 days**, then keep only latest per (valid_date, model, city) |
+| `station_daily` (era5 source) | Climatological prior | **Forever** (static, 427k rows, doesn't grow) |
+| `station_daily` (iem/obs_rollup/open_meteo) | Model fitting, backtesting | **Forever** (slow growth, ~11k/year) |
+| `station_obs_hourly` | Live tracker (D-0 only) | **7 days** live, then delete. Daily rollup preserves the max. |
+| `market_snapshots` (latest per market_date) | Signal generation, edge analysis | **Forever** (deduplicated) |
+| `market_snapshots` (intraday history) | Market speed analysis, intraday patterns | **30 days**, then keep only latest per (market_date, city, bucket) |
+| `ensemble_forecasts` (latest per date) | Model fitting (delta calibration) | **Forever** (deduplicated) |
+| `ensemble_forecasts` (older fetch_ts) | Nothing | **7 days** |
+| `raw_responses` | Debugging only | **3 days**, then delete |
+| `collector_log` | Audit/debugging | **30 days** |
+| `order_log` | Performance tracking, dry-run validation | **Forever** (small, ~500 rows/month) |
+| `positions` / `exits` | P&L tracking | **Forever** (small) |
+| `backtest_results` | Dashboard | **Keep last 3 runs** per city |
+| `calibration_state` | Model serving | **Current only** (overwritten per city) |
+
+### Cleanup Strategy
+
+A scheduled job runs daily (or weekly) and does:
+
+```sql
+-- 1. raw_responses: delete after 3 days (biggest space saver)
+DELETE FROM raw_responses
+WHERE fetch_ts < datetime('now', '-3 days');
+
+-- 2. market_snapshots: keep only latest snapshot per market for dates > 30 days ago
+DELETE FROM market_snapshots
+WHERE fetch_ts NOT IN (
+    SELECT MAX(fetch_ts)
+    FROM market_snapshots
+    WHERE market_date < date('now', '-30 days')
+    GROUP BY market_date, city, bucket_label
+)
+AND market_date < date('now', '-30 days');
+
+-- 3. nwp_forecasts: keep only latest fetch per (valid_date, model, city) for dates > 7 days ago
+DELETE FROM nwp_forecasts
+WHERE id NOT IN (
+    SELECT MAX(id)
+    FROM nwp_forecasts
+    WHERE valid_date < date('now', '-7 days')
+    GROUP BY valid_date, model, city
+)
+AND valid_date < date('now', '-7 days');
+
+-- 4. ensemble_forecasts: same pattern
+DELETE FROM ensemble_forecasts
+WHERE id NOT IN (
+    SELECT MAX(id)
+    FROM ensemble_forecasts
+    WHERE valid_date < date('now', '-7 days')
+    GROUP BY valid_date, model, city
+)
+AND valid_date < date('now', '-7 days');
+
+-- 5. station_obs_hourly: delete after 7 days (daily rollup preserves max)
+DELETE FROM station_obs_hourly
+WHERE obs_time < datetime('now', '-7 days');
+
+-- 6. collector_log: delete after 30 days
+DELETE FROM collector_log
+WHERE ts < datetime('now', '-30 days');
+
+-- 7. backtest_results: keep only last 3 runs
+DELETE FROM backtest_results
+WHERE run_ts NOT IN (
+    SELECT DISTINCT run_ts FROM backtest_results
+    ORDER BY run_ts DESC LIMIT 3
+);
+
+-- 8. VACUUM to reclaim space
+VACUUM;
+```
+
+### Projected Size With Cleanup
+
+| Table | Without Cleanup (1yr) | With Cleanup (1yr) |
+|-------|----------------------|-------------------|
+| `market_snapshots` | 9M rows (~500 MB) | ~50k rows (~3 MB) |
+| `nwp_forecasts` | 216k rows (~15 MB) | ~40k rows (~3 MB) |
+| `raw_responses` | 264 MB | **~2 MB** (3 days only) |
+| `station_obs_hourly` | 252k rows (~15 MB) | ~5k rows (~300 KB) |
+| `station_daily` | 440k rows (mostly ERA5, static) | Same (no cleanup needed) |
+| **Total DB** | **~2-3 GB** | **~200 MB** (stable) |
+
+The DB stays roughly the same size it is today (~191 MB). Growth is bounded.
+
+### Test Data Preservation
+
+Snapshot tests (`test_snapshot_nyc.py`) use specific dates (2026-03-05, 2026-03-08). The cleanup strategy preserves the latest forecast per (valid_date, model, city), so these test dates retain their data. The tests call `generate_signals()` which calls `model.predict_from_db()` which reads the latest forecast — the deduplicated row.
+
+If we ever need to preserve specific raw rows for test fixtures, we can extract them into a `tests/fixtures/` SQLite file that the tests read from instead of the production DB.
+
+---
+
+## 15. Open Questions
 
 - [ ] **Redis deployment**: Local Redis on Mac Mini, or cloud (Upstash/Redis Cloud)?
 - [x] ~~**DuckDB vs keeping SQLite**~~: **Decision: Keep SQLite.** Our data volume (~50k rows) and concurrency (1 writer, short ops) are well within SQLite WAL limits. DuckDB adds migration complexity for zero practical gain. Redis handles the hot-path latency problem.
