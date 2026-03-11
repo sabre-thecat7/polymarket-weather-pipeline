@@ -9,11 +9,10 @@ Usage:
     python -m trading.dry_pnl --resolve  # resolve pending, then show
 """
 
+import os
 import re
 import sqlite3
 import sys
-import os
-from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -105,8 +104,7 @@ def resolve_dry_orders():
     # Get all station daily data
     actuals = {}
     for row in conn.execute(
-        "SELECT station, date, max_temp_f FROM station_daily "
-        "WHERE max_temp_f IS NOT NULL"
+        "SELECT station, date, max_temp_f FROM station_daily WHERE max_temp_f IS NOT NULL"
     ).fetchall():
         actuals[(row["station"], row["date"])] = row["max_temp_f"]
 
@@ -152,15 +150,16 @@ def resolve_dry_orders():
                 pnl = -size if not won else size
 
         # Find actual bucket label
-        actual_bucket = _temp_to_bucket_label(actual_temp, o["market_date"],
-                                               city, conn)
+        actual_bucket = _temp_to_bucket_label(actual_temp, o["market_date"], city, conn)
 
-        conn.execute("""
+        conn.execute(
+            """
             UPDATE order_log
             SET resolved = 1, won = ?, pnl = ?, actual_temp = ?, actual_bucket = ?
             WHERE id = ?
-        """, [1 if won else 0, round(pnl, 2), actual_temp, actual_bucket,
-              o["id"]])
+        """,
+            [1 if won else 0, round(pnl, 2), actual_temp, actual_bucket, o["id"]],
+        )
         resolved_count += 1
 
     conn.commit()
@@ -170,17 +169,20 @@ def resolve_dry_orders():
 
 def _temp_to_bucket_label(temp, market_date, city, conn):
     """Find the winning bucket label from market snapshots."""
-    row = conn.execute("""
+    row = conn.execute(
+        """
         SELECT bucket_label FROM market_snapshots
         WHERE city = ? AND market_date = ? AND yes_price = 1.0
         LIMIT 1
-    """, [city, market_date]).fetchone()
+    """,
+        [city, market_date],
+    ).fetchone()
     if row:
         return row["bucket_label"]
 
     # Fallback: construct from temp
     lo = int(temp) if int(temp) % 2 == 0 else int(temp) - 1
-    return f"{lo}-{lo+1}"
+    return f"{lo}-{lo + 1}"
 
 
 def print_dry_pnl():
@@ -196,9 +198,7 @@ def print_dry_pnl():
         return
 
     # All dry-run orders
-    total = conn.execute(
-        "SELECT COUNT(*) FROM order_log WHERE status = 'dry_run'"
-    ).fetchone()[0]
+    total = conn.execute("SELECT COUNT(*) FROM order_log WHERE status = 'dry_run'").fetchone()[0]
     resolved = conn.execute(
         "SELECT COUNT(*) FROM order_log WHERE status = 'dry_run' AND resolved = 1"
     ).fetchone()[0]
@@ -223,18 +223,17 @@ def print_dry_pnl():
     """).fetchall()
 
     wins = sum(1 for r in rows if r["won"])
-    losses = resolved - wins
     total_pnl = sum(r["pnl"] for r in rows)
     total_wagered = sum(r["size_usd"] for r in rows)
     roi = (total_pnl / total_wagered * 100) if total_wagered > 0 else 0
 
-    print(f"Win Rate:  {wins}/{resolved} ({wins/resolved:.0%})")
+    print(f"Win Rate:  {wins}/{resolved} ({wins / resolved:.0%})")
     print(f"Wagered:   ${total_wagered:.2f}")
     print(f"P&L:       ${total_pnl:+.2f}")
     print(f"ROI:       {roi:+.1f}%")
 
     # By city
-    print(f"\n--- By City ---")
+    print("\n--- By City ---")
     print(f"{'City':<10} {'W':>3} {'L':>3} {'Win%':>6} {'P&L':>10} {'ROI':>7}")
     print("-" * 43)
 
@@ -246,10 +245,10 @@ def print_dry_pnl():
         cpnl = sum(r["pnl"] for r in cr)
         cwag = sum(r["size_usd"] for r in cr)
         croi = cpnl / cwag * 100 if cwag > 0 else 0
-        print(f"{city:<10} {cw:>3} {cl:>3} {cw/len(cr):>6.0%} ${cpnl:>+9.2f} {croi:>+6.1f}%")
+        print(f"{city:<10} {cw:>3} {cl:>3} {cw / len(cr):>6.0%} ${cpnl:>+9.2f} {croi:>+6.1f}%")
 
     # By side
-    print(f"\n--- By Side ---")
+    print("\n--- By Side ---")
     for side in ["YES", "NO"]:
         sr = [r for r in rows if r["side"] == side]
         if not sr:
@@ -258,11 +257,13 @@ def print_dry_pnl():
         spnl = sum(r["pnl"] for r in sr)
         swag = sum(r["size_usd"] for r in sr)
         sroi = spnl / swag * 100 if swag > 0 else 0
-        print(f"  {side}: {len(sr)} trades, win={sw/len(sr):.0%}, "
-              f"P&L=${spnl:+.2f}, ROI={sroi:+.1f}%")
+        print(
+            f"  {side}: {len(sr)} trades, win={sw / len(sr):.0%}, "
+            f"P&L=${spnl:+.2f}, ROI={sroi:+.1f}%"
+        )
 
     # By date
-    print(f"\n--- By Date ---")
+    print("\n--- By Date ---")
     print(f"{'Date':<12} {'Trades':>6} {'W':>3} {'L':>3} {'P&L':>10}")
     print("-" * 38)
 
@@ -277,18 +278,22 @@ def print_dry_pnl():
         print(f"{date:<12} {len(dr):>6} {dw:>3} {dl:>3} ${dpnl:>+9.2f}  (cum: ${cum_pnl:+.2f})")
 
     # Recent trades detail
-    print(f"\n--- Recent Orders (last 20) ---")
-    print(f"{'Date':<12} {'City':<8} {'Side':<4} {'Bucket':<8} "
-          f"{'Price':>6} {'Size':>6} {'Won':>4} {'P&L':>8}")
+    print("\n--- Recent Orders (last 20) ---")
+    print(
+        f"{'Date':<12} {'City':<8} {'Side':<4} {'Bucket':<8} "
+        f"{'Price':>6} {'Size':>6} {'Won':>4} {'P&L':>8}"
+    )
     print("-" * 62)
 
     recent = rows[-20:] if len(rows) > 20 else rows
     for r in recent:
         won_str = "W" if r["won"] else "L"
         city = r["city"] or "NYC"
-        print(f"{r['market_date']:<12} {city:<8} {r['side']:<4} {r['bucket']:<8} "
-              f"${r['price']:>5.2f} ${r['size_usd']:>5.2f} {won_str:>4} "
-              f"${r['pnl']:>+7.2f}")
+        print(
+            f"{r['market_date']:<12} {city:<8} {r['side']:<4} {r['bucket']:<8} "
+            f"${r['price']:>5.2f} ${r['size_usd']:>5.2f} {won_str:>4} "
+            f"${r['pnl']:>+7.2f}"
+        )
 
     conn.close()
 

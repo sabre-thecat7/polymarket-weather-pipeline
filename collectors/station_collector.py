@@ -6,16 +6,16 @@ Primary: KLGA. Cross-checks: KEWR, KJFK, KNYC, KTEB, KPHL, KALB, KISP.
 import csv
 import io
 import logging
-import sys
 import os
-from datetime import datetime, timezone, timedelta
+import sys
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import STATIONS, CITIES, IEM_BASE, NWS_BASE, USER_AGENT
-from collectors.db import open_db, get_db, log_collection, fetch_with_retry
+from collectors.db import fetch_with_retry, get_db, log_collection, open_db
+from config import CITIES, IEM_BASE, NWS_BASE, STATIONS, USER_AGENT
 
 log = logging.getLogger(__name__)
 
@@ -44,28 +44,28 @@ def fetch_iem_hourly(client, station_icao, iem_id):
 
     rows = []
     # IEM prefixes responses with #DEBUG comment lines — strip them
-    cleaned = "\n".join(
-        line for line in resp.text.splitlines() if not line.startswith("#")
-    )
+    cleaned = "\n".join(line for line in resp.text.splitlines() if not line.startswith("#"))
     reader = csv.DictReader(io.StringIO(cleaned))
     for rec in reader:
         obs_time = rec.get("valid")
         if not obs_time:
             continue
-        rows.append((
-            station_icao,
-            obs_time,
-            _float(rec.get("tmpf")),
-            _float(rec.get("dwpf")),
-            _int(rec.get("drct")),
-            _float(rec.get("sknt")),
-            _float(rec.get("gust")),
-            _float(rec.get("mslp")),
-            _float(rec.get("vsby")),
-            rec.get("skyc1"),
-            _float(rec.get("p01i")),
-            "iem",
-        ))
+        rows.append(
+            (
+                station_icao,
+                obs_time,
+                _float(rec.get("tmpf")),
+                _float(rec.get("dwpf")),
+                _int(rec.get("drct")),
+                _float(rec.get("sknt")),
+                _float(rec.get("gust")),
+                _float(rec.get("mslp")),
+                _float(rec.get("vsby")),
+                rec.get("skyc1"),
+                _float(rec.get("p01i")),
+                "iem",
+            )
+        )
 
     return rows
 
@@ -106,20 +106,22 @@ def fetch_nws_latest(client, station_icao):
     precip_mm = _nested_val(props, "precipitationLastHour")
     precip_in = round(precip_mm / 25.4, 2) if precip_mm is not None else None
 
-    return [(
-        station_icao,
-        obs_time,
-        temp_f,
-        dewpoint_f,
-        _int(wind_dir),
-        wind_speed_kt,
-        wind_gust_kt,
-        pressure_mb,
-        visibility_mi,
-        sky,
-        precip_in,
-        "nws",
-    )]
+    return [
+        (
+            station_icao,
+            obs_time,
+            temp_f,
+            dewpoint_f,
+            _int(wind_dir),
+            wind_speed_kt,
+            wind_gust_kt,
+            pressure_mb,
+            visibility_mi,
+            sky,
+            precip_in,
+            "nws",
+        )
+    ]
 
 
 def collect_stations():
@@ -218,7 +220,8 @@ def rollup_daily():
     """
     et_offset = _et_offset_hours()
     with open_db() as conn:
-        rows = conn.execute("""
+        rows = conn.execute(
+            """
             WITH obs_local AS (
                 SELECT station, temp_f, wind_speed_kt,
                        CASE
@@ -255,7 +258,9 @@ def rollup_daily():
             WHERE d.id IS NULL
               AND iem.id IS NULL
             ORDER BY h.station, h.local_date
-        """, [et_offset, et_offset]).fetchall()
+        """,
+            [et_offset, et_offset],
+        ).fetchall()
 
         if not rows:
             updated = _update_stale_rollups(conn, et_offset)
@@ -282,7 +287,8 @@ def _update_stale_rollups(conn, et_offset):
     Update obs_rollup rows where the hourly max has changed
     (e.g., rollup ran on a partial day that's now complete).
     """
-    rows = conn.execute("""
+    rows = conn.execute(
+        """
         WITH obs_local AS (
             SELECT station, temp_f,
                    CASE
@@ -305,7 +311,9 @@ def _update_stale_rollups(conn, et_offset):
           ON d.station = h.station AND d.date = h.local_date
         WHERE d.source = 'obs_rollup'
           AND ABS(d.max_temp_f - h.hourly_max_f) > 0.1
-    """, [et_offset, et_offset]).fetchall()
+    """,
+        [et_offset, et_offset],
+    ).fetchall()
 
     if not rows:
         return 0
@@ -403,13 +411,13 @@ def retry_iem_daily(client):
                 if date in iem_by_date:
                     new_max = iem_by_date[date]
                     conn.execute(
-                        "UPDATE station_daily SET max_temp_f = ?, source = 'iem' "
-                        "WHERE id = ?",
+                        "UPDATE station_daily SET max_temp_f = ?, source = 'iem' WHERE id = ?",
                         [new_max, row_id],
                     )
                     if abs(new_max - old_max) > 0.1:
-                        log.info("IEM daily retry: %s %s %.1f→%.1f°F",
-                                 station, date, old_max, new_max)
+                        log.info(
+                            "IEM daily retry: %s %s %.1f→%.1f°F", station, date, old_max, new_max
+                        )
                     updated += 1
 
         conn.commit()
@@ -430,7 +438,8 @@ def collect_international_hourly():
     """
     FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
     intl_cities = {
-        name: cfg for name, cfg in CITIES.items()
+        name: cfg
+        for name, cfg in CITIES.items()
         if not cfg.get("stations")  # no IEM stations = international
     }
 
@@ -443,15 +452,20 @@ def collect_international_hourly():
         for city_name, cfg in intl_cities.items():
             station = cfg["primary_station"]
             try:
-                resp = fetch_with_retry(client, FORECAST_URL, params={
-                    "latitude": cfg["lat"],
-                    "longitude": cfg["lon"],
-                    "hourly": "temperature_2m",
-                    "temperature_unit": "fahrenheit",
-                    "timezone": cfg["tz"],
-                    "past_days": 2,
-                    "forecast_days": 0,
-                }, timeout=30)
+                resp = fetch_with_retry(
+                    client,
+                    FORECAST_URL,
+                    params={
+                        "latitude": cfg["lat"],
+                        "longitude": cfg["lon"],
+                        "hourly": "temperature_2m",
+                        "temperature_unit": "fahrenheit",
+                        "timezone": cfg["tz"],
+                        "past_days": 2,
+                        "forecast_days": 0,
+                    },
+                    timeout=30,
+                )
                 data = resp.json()
             except (httpx.HTTPError, ValueError) as e:
                 log.warning("Intl hourly %s: %s", city_name, e)
@@ -466,20 +480,22 @@ def collect_international_hourly():
                 temp_f = temps[i] if i < len(temps) else None
                 if temp_f is None:
                     continue
-                rows.append((
-                    station,
-                    obs_time,       # local ISO string like '2026-03-08T14:00'
-                    temp_f,
-                    None,           # dewpoint_f
-                    None,           # wind_dir
-                    None,           # wind_speed_kt
-                    None,           # wind_gust_kt
-                    None,           # pressure_mb
-                    None,           # visibility_mi
-                    None,           # sky_condition
-                    None,           # precip_1hr_in
-                    "open_meteo",
-                ))
+                rows.append(
+                    (
+                        station,
+                        obs_time,  # local ISO string like '2026-03-08T14:00'
+                        temp_f,
+                        None,  # dewpoint_f
+                        None,  # wind_dir
+                        None,  # wind_speed_kt
+                        None,  # wind_gust_kt
+                        None,  # pressure_mb
+                        None,  # visibility_mi
+                        None,  # sky_condition
+                        None,  # precip_1hr_in
+                        "open_meteo",
+                    )
+                )
 
             if rows:
                 inserted = _insert_obs(rows)
@@ -504,7 +520,8 @@ def collect_international_actuals():
     """
     FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
     intl_cities = {
-        name: cfg for name, cfg in CITIES.items()
+        name: cfg
+        for name, cfg in CITIES.items()
         if not cfg.get("stations")  # no IEM stations = international
     }
 
@@ -517,15 +534,18 @@ def collect_international_actuals():
         for city_name, cfg in intl_cities.items():
             station = cfg["primary_station"]
             try:
-                resp = client.get(FORECAST_URL, params={
-                    "latitude": cfg["lat"],
-                    "longitude": cfg["lon"],
-                    "daily": "temperature_2m_max,temperature_2m_min",
-                    "temperature_unit": "fahrenheit",
-                    "timezone": cfg["tz"],
-                    "past_days": 7,
-                    "forecast_days": 0,
-                })
+                resp = client.get(
+                    FORECAST_URL,
+                    params={
+                        "latitude": cfg["lat"],
+                        "longitude": cfg["lon"],
+                        "daily": "temperature_2m_max,temperature_2m_min",
+                        "temperature_unit": "fahrenheit",
+                        "timezone": cfg["tz"],
+                        "past_days": 7,
+                        "forecast_days": 0,
+                    },
+                )
                 resp.raise_for_status()
                 data = resp.json()
             except (httpx.HTTPError, ValueError) as e:
@@ -622,5 +642,6 @@ def _int(val):
 
 if __name__ == "__main__":
     from config import setup_logging
+
     setup_logging()
     collect_stations()

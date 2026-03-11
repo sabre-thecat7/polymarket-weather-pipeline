@@ -29,7 +29,8 @@ from config import GAMMA_API, USER_AGENT
 log = logging.getLogger(__name__)
 
 TITLE_PATTERN = re.compile(
-    r"highest temperature in (.+?) on (.+)\?", re.IGNORECASE,
+    r"highest temperature in (.+?) on (.+)\?",
+    re.IGNORECASE,
 )
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +59,7 @@ def fetch_all_temperature_events(client):
 
 
 WEATHER_TAG_ID = 84
+
 
 def _paginate_events(client, *, active=None, closed=None):
     """Paginate through Gamma events endpoint using weather tag."""
@@ -164,9 +166,18 @@ def parse_event_meta(event):
     m = re.search(r"on-(\w+)-(\d+)", slug)
     if m:
         month_map = {
-            "january": 1, "february": 2, "march": 3, "april": 4,
-            "may": 5, "june": 6, "july": 7, "august": 8,
-            "september": 9, "october": 10, "november": 11, "december": 12,
+            "january": 1,
+            "february": 2,
+            "march": 3,
+            "april": 4,
+            "may": 5,
+            "june": 6,
+            "july": 7,
+            "august": 8,
+            "september": 9,
+            "october": 10,
+            "november": 11,
+            "december": 12,
         }
         mo = month_map.get(m.group(1).lower())
         day = int(m.group(2))
@@ -196,29 +207,31 @@ def flatten_event_to_rows(event):
         if isinstance(outcome_prices, list):
             outcome_prices = json.dumps(outcome_prices)
 
-        rows.append({
-            "event_id": event.get("id"),
-            "event_slug": slug,
-            "event_title": title,
-            "event_closed": closed,
-            "event_closed_time": closed_time,
-            "event_volume": volume,
-            "city": city,
-            "market_date": market_date,
-            "market_id": mkt.get("id"),
-            "condition_id": mkt.get("conditionId"),
-            "question": question,
-            "outcome_prices": outcome_prices,
-            "last_trade_price": mkt.get("lastTradePrice"),
-            "volume": mkt.get("volume", 0),
-            "volume_num": mkt.get("volumeNum", mkt.get("volume", 0)),
-            "best_bid": mkt.get("bestBid"),
-            "best_ask": mkt.get("bestAsk"),
-            "clob_token_ids": mkt.get("clobTokenIds", ""),
-            "closed": mkt.get("closed", False),
-            "closed_time": mkt.get("closedTime", ""),
-            "active": mkt.get("active", False),
-        })
+        rows.append(
+            {
+                "event_id": event.get("id"),
+                "event_slug": slug,
+                "event_title": title,
+                "event_closed": closed,
+                "event_closed_time": closed_time,
+                "event_volume": volume,
+                "city": city,
+                "market_date": market_date,
+                "market_id": mkt.get("id"),
+                "condition_id": mkt.get("conditionId"),
+                "question": question,
+                "outcome_prices": outcome_prices,
+                "last_trade_price": mkt.get("lastTradePrice"),
+                "volume": mkt.get("volume", 0),
+                "volume_num": mkt.get("volumeNum", mkt.get("volume", 0)),
+                "best_bid": mkt.get("bestBid"),
+                "best_ask": mkt.get("bestAsk"),
+                "clob_token_ids": mkt.get("clobTokenIds", ""),
+                "closed": mkt.get("closed", False),
+                "closed_time": mkt.get("closedTime", ""),
+                "active": mkt.get("active", False),
+            }
+        )
 
     return rows
 
@@ -240,6 +253,7 @@ def save_to_csv(all_rows, path):
 def save_to_db(all_rows):
     """Save resolved market data to the market_history table."""
     import sqlite3
+
     import config
 
     conn = sqlite3.connect(config.DB_PATH)
@@ -288,7 +302,8 @@ def save_to_db(all_rows):
                 pass
 
             try:
-                conn.execute("""
+                conn.execute(
+                    """
                     INSERT OR REPLACE INTO market_history
                     (event_id, event_slug, city, market_date, question,
                      bucket, bucket_mid, outcome_prices, last_trade_price,
@@ -296,20 +311,28 @@ def save_to_db(all_rows):
                      event_closed, event_closed_time,
                      market_closed, market_closed_time, yes_resolved)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """, [
-                    row["event_id"], row["event_slug"], row["city"],
-                    row["market_date"], row["question"],
-                    bucket, bucket_mid, row["outcome_prices"],
-                    row.get("last_trade_price"),
-                    row.get("volume_num", row.get("volume")),
-                    row.get("best_bid"), row.get("best_ask"),
-                    row.get("condition_id"),
-                    1 if row.get("event_closed") else 0,
-                    row.get("event_closed_time"),
-                    1 if row.get("closed") else 0,
-                    row.get("closed_time"),
-                    yes_resolved,
-                ])
+                """,
+                    [
+                        row["event_id"],
+                        row["event_slug"],
+                        row["city"],
+                        row["market_date"],
+                        row["question"],
+                        bucket,
+                        bucket_mid,
+                        row["outcome_prices"],
+                        row.get("last_trade_price"),
+                        row.get("volume_num", row.get("volume")),
+                        row.get("best_bid"),
+                        row.get("best_ask"),
+                        row.get("condition_id"),
+                        1 if row.get("event_closed") else 0,
+                        row.get("event_closed_time"),
+                        1 if row.get("closed") else 0,
+                        row.get("closed_time"),
+                        yes_resolved,
+                    ],
+                )
                 inserted += 1
             except sqlite3.Error as e:
                 log.warning("DB insert error for %s: %s", row["question"][:50], e)
@@ -403,7 +426,6 @@ def run():
         # Flatten all markets
         all_rows = []
         for i, ev in enumerate(events):
-            title = ev.get("title", "?")
             rows = flatten_event_to_rows(ev)
             all_rows.extend(rows)
             if (i + 1) % 20 == 0:
@@ -431,7 +453,7 @@ def run():
 
         print("\nPer-city summary:")
         print(f"  {'City':<15} {'Events':>7} {'Markets':>8} {'Volume':>12}")
-        print(f"  {'-'*15} {'-'*7} {'-'*8} {'-'*12}")
+        print(f"  {'-' * 15} {'-' * 7} {'-' * 8} {'-' * 12}")
         for city in sorted(city_summary):
             s = city_summary[city]
             print(f"  {city:<15} {len(s['events']):>7} {s['markets']:>8} ${s['volume']:>11,.0f}")

@@ -9,15 +9,15 @@ Usage:
 
 import csv
 import io
-import sys
 import os
+import sys
 from datetime import datetime, timezone
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import CITIES, STATIONS, USER_AGENT
 from collectors.db import get_db, init_db, log_collection
+from config import CITIES, STATIONS, USER_AGENT
 
 IEM_DAILY_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/daily.py"
 
@@ -52,9 +52,7 @@ def backfill_station_daily(station_icao, iem_id, network):
     finally:
         client.close()
 
-    cleaned = "\n".join(
-        line for line in resp.text.splitlines() if not line.startswith("#")
-    )
+    cleaned = "\n".join(line for line in resp.text.splitlines() if not line.startswith("#"))
     reader = csv.DictReader(io.StringIO(cleaned))
 
     rows = []
@@ -62,16 +60,18 @@ def backfill_station_daily(station_icao, iem_id, network):
         date = rec.get("day")
         if not date:
             continue
-        rows.append((
-            station_icao,
-            date,
-            _float(rec.get("max_temp_f")),
-            _float(rec.get("min_temp_f")),
-            _float(rec.get("max_wind_speed_kts")),
-            _int(rec.get("avg_wind_drct")),
-            _float(rec.get("precip_in")),
-            "iem",
-        ))
+        rows.append(
+            (
+                station_icao,
+                date,
+                _float(rec.get("max_temp_f")),
+                _float(rec.get("min_temp_f")),
+                _float(rec.get("max_wind_speed_kts")),
+                _int(rec.get("avg_wind_drct")),
+                _float(rec.get("precip_in")),
+                "iem",
+            )
+        )
 
     return rows
 
@@ -106,9 +106,7 @@ def main():
     if "NYC" in cities:
         for icao, info in STATIONS.items():
             if info.get("city") == "NYC" and icao not in [s[0] for s in stations_to_fetch]:
-                stations_to_fetch.append(
-                    (icao, info["iem_id"], info["iem_network"], "NYC")
-                )
+                stations_to_fetch.append((icao, info["iem_id"], info["iem_network"], "NYC"))
 
     print(f"Backfilling {len(stations_to_fetch)} stations from {len(cities)} cities\n")
 
@@ -118,7 +116,7 @@ def main():
         try:
             rows = backfill_station_daily(icao, iem_id, network)
             if not rows:
-                print(f"    no data returned")
+                print("    no data returned")
                 continue
 
             conn = get_db()
@@ -139,9 +137,12 @@ def main():
         except Exception as e:
             print(f"    ERROR — {e}")
 
-    log_collection("backfill_actuals", "ok",
-                   f"{len(cities)} cities from {START_YEAR}-{START_MONTH:02d}-{START_DAY:02d}",
-                   total)
+    log_collection(
+        "backfill_actuals",
+        "ok",
+        f"{len(cities)} cities from {START_YEAR}-{START_MONTH:02d}-{START_DAY:02d}",
+        total,
+    )
     print(f"\nBackfill complete: {total} total daily rows inserted")
 
 

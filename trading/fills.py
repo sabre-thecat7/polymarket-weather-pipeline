@@ -17,7 +17,6 @@ from datetime import datetime
 from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config
 from trading.positions import PositionManager
 
 log = logging.getLogger(__name__)
@@ -59,18 +58,23 @@ class FillTracker:
         if dry_run:
             # In dry run, just report pending positions
             for pos in pending:
-                print(f"  [DRY] Pending #{pos['id']} {pos['side']} {pos['bucket']} "
-                      f"{pos['market_date']} order={pos['order_id'] or 'none'}")
-                results.append({
-                    "position_id": pos["id"],
-                    "action": "pending",
-                    "details": "dry run — not checking CLOB",
-                })
+                print(
+                    f"  [DRY] Pending #{pos['id']} {pos['side']} {pos['bucket']} "
+                    f"{pos['market_date']} order={pos['order_id'] or 'none'}"
+                )
+                results.append(
+                    {
+                        "position_id": pos["id"],
+                        "action": "pending",
+                        "details": "dry run — not checking CLOB",
+                    }
+                )
             return results
 
         # Live: check CLOB API
         try:
             from trading.executor import _get_clob_client
+
             client = _get_clob_client()
         except Exception as e:
             log.error("Failed to init CLOB client: %s", e)
@@ -79,9 +83,7 @@ class FillTracker:
         # Get all open orders and recent trades from CLOB
         try:
             open_orders = client.get_orders()
-            open_order_ids = {
-                o.get("id", o.get("orderID", "")): o for o in open_orders
-            }
+            open_order_ids = {o.get("id", o.get("orderID", "")): o for o in open_orders}
         except Exception as e:
             log.error("Failed to fetch orders: %s", e)
             open_order_ids = {}
@@ -105,40 +107,47 @@ class FillTracker:
                 # No real order — mark as cancelled
                 self.pm.update_status(pos["id"], "cancelled")
                 print(f"  Cancelled #{pos['id']} (no real order)")
-                results.append({
-                    "position_id": pos["id"],
-                    "action": "cancelled",
-                    "details": "no order ID",
-                })
+                results.append(
+                    {
+                        "position_id": pos["id"],
+                        "action": "cancelled",
+                        "details": "no order ID",
+                    }
+                )
                 continue
 
             if order_id in filled_order_ids:
                 # Order was filled
                 self.pm.update_status(pos["id"], "open")
-                print(f"  Filled #{pos['id']} {pos['side']} {pos['bucket']} "
-                      f"{pos['market_date']}")
-                results.append({
-                    "position_id": pos["id"],
-                    "action": "filled",
-                    "details": f"order {order_id[:16]}... matched",
-                })
+                print(f"  Filled #{pos['id']} {pos['side']} {pos['bucket']} {pos['market_date']}")
+                results.append(
+                    {
+                        "position_id": pos["id"],
+                        "action": "filled",
+                        "details": f"order {order_id[:16]}... matched",
+                    }
+                )
             elif order_id in open_order_ids:
                 # Order still open — keep pending
                 print(f"  Still pending #{pos['id']} {pos['side']} {pos['bucket']}")
-                results.append({
-                    "position_id": pos["id"],
-                    "action": "still_pending",
-                    "details": "order still in book",
-                })
+                results.append(
+                    {
+                        "position_id": pos["id"],
+                        "action": "still_pending",
+                        "details": "order still in book",
+                    }
+                )
             else:
                 # Order not in open or trades — likely expired/cancelled
                 self.pm.update_status(pos["id"], "cancelled")
                 print(f"  Cancelled #{pos['id']} (order not found in CLOB)")
-                results.append({
-                    "position_id": pos["id"],
-                    "action": "cancelled",
-                    "details": "order not found — expired or cancelled",
-                })
+                results.append(
+                    {
+                        "position_id": pos["id"],
+                        "action": "cancelled",
+                        "details": "order not found — expired or cancelled",
+                    }
+                )
 
         return results
 
@@ -147,8 +156,7 @@ class FillTracker:
         conn = self.pm._conn()
         try:
             rows = conn.execute(
-                "SELECT * FROM positions WHERE status = 'pending' "
-                "ORDER BY created_ts",
+                "SELECT * FROM positions WHERE status = 'pending' ORDER BY created_ts",
             ).fetchall()
             return [dict(r) for r in rows]
         finally:
@@ -194,10 +202,12 @@ class FillTracker:
             pnl = (final_price - pos["entry_price"]) * pos["shares"]
 
             prefix = "[DRY] " if dry_run else ""
-            print(f"  {prefix}RESOLVED #{pos['id']} {pos['side']} {pos['bucket']} "
-                  f"{pos['market_date']}  "
-                  f"entry=${pos['entry_price']:.3f} final=${final_price:.3f}  "
-                  f"pnl=${pnl:+.2f}  ({resolution['method']})")
+            print(
+                f"  {prefix}RESOLVED #{pos['id']} {pos['side']} {pos['bucket']} "
+                f"{pos['market_date']}  "
+                f"entry=${pos['entry_price']:.3f} final=${final_price:.3f}  "
+                f"pnl=${pnl:+.2f}  ({resolution['method']})"
+            )
 
             if not dry_run:
                 self.pm.record_exit(
@@ -208,13 +218,15 @@ class FillTracker:
                     pnl=pnl,
                 )
 
-            results.append({
-                "position_id": pos["id"],
-                "action": "resolved",
-                "resolution_price": final_price,
-                "pnl": round(pnl, 2),
-                "method": resolution["method"],
-            })
+            results.append(
+                {
+                    "position_id": pos["id"],
+                    "action": "resolved",
+                    "resolution_price": final_price,
+                    "pnl": round(pnl, 2),
+                    "method": resolution["method"],
+                }
+            )
 
         return results
 
@@ -227,12 +239,15 @@ class FillTracker:
         conn = sqlite3.connect(self.pm.db_path)
         try:
             # Method 1: Check latest snapshot price
-            row = conn.execute("""
+            row = conn.execute(
+                """
                 SELECT yes_price, lifecycle, fetch_ts
                 FROM market_snapshots
                 WHERE condition_id = ?
                 ORDER BY fetch_ts DESC LIMIT 1
-            """, [pos["condition_id"]]).fetchone()
+            """,
+                [pos["condition_id"]],
+            ).fetchone()
 
             if not row:
                 return None
@@ -283,7 +298,6 @@ class FillTracker:
                 return {"final_price": final_price, "method": "past_date_decisive"}
 
             # If market date is >2 days past, force resolve at current price
-            from datetime import timedelta
             market_dt = datetime.strptime(pos["market_date"], "%Y-%m-%d")
             if (datetime.now() - market_dt).days >= 2:
                 return {"final_price": final_price, "method": "past_date_forced"}
@@ -323,6 +337,7 @@ class FillTracker:
 # CLI
 # ----------------------------------------------------------------------
 
+
 def main():
     dry_run = "--live" not in sys.argv
 
@@ -331,9 +346,11 @@ def main():
     tracker = FillTracker()
     result = tracker.run_all(dry_run)
 
-    print(f"\nSummary: {result['n_filled']} filled, "
-          f"{result['n_cancelled']} cancelled, "
-          f"{result['n_resolved']} resolved")
+    print(
+        f"\nSummary: {result['n_filled']} filled, "
+        f"{result['n_cancelled']} cancelled, "
+        f"{result['n_resolved']} resolved"
+    )
     if result["n_resolved"]:
         print(f"Resolution P&L: ${result['total_resolution_pnl']:+.2f}")
 

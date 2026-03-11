@@ -21,35 +21,35 @@ import logging
 import os
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from collectors.db import log_collection
 from models.bayesian_temp import BayesianTempModel
-from models.signals import load_market_buckets, _short_label
-from trading.executor import execute_signal, _get_clob_client, DEFAULT_BANKROLL
+from models.signals import _short_label, load_market_buckets
+from trading.executor import _get_clob_client, execute_signal
 from trading.positions import PositionManager
 from trading.risk import RiskLimits
-from collectors.db import log_collection
 
 log = logging.getLogger(__name__)
 
 # ── Confidence tiers ────────────────────────────────────────────────
 # Each tier defines: min model confidence, max entry price, max bet size
 TIERS = {
-    "ULTRA":  {"min_conf": 0.90, "max_entry": 0.60, "max_size": 500.0},
-    "HIGH":   {"min_conf": 0.70, "max_entry": 0.40, "max_size": 400.0},
+    "ULTRA": {"min_conf": 0.90, "max_entry": 0.60, "max_size": 500.0},
+    "HIGH": {"min_conf": 0.70, "max_entry": 0.40, "max_size": 400.0},
     "MEDIUM": {"min_conf": 0.60, "max_entry": 0.30, "max_size": 300.0},
-    "LOW":    {"min_conf": 0.50, "max_entry": 0.20, "max_size": 200.0},
+    "LOW": {"min_conf": 0.50, "max_entry": 0.20, "max_size": 200.0},
 }
 
 # ── Risk limits ─────────────────────────────────────────────────────
-MAX_DAILY_EXPOSURE = 1500.0   # $1500 max across all HRRR morning plays
-MAX_PER_CITY = 500.0          # $500 max per city per day
-MAX_CONCURRENT = 12           # Max open D-0 morning positions
-CUTOFF_HOUR_ET = 13           # No entries after 1pm ET
-MIN_BUCKET_GAP = 0.10         # Skip if top 2 buckets within 10%
+MAX_DAILY_EXPOSURE = 1500.0  # $1500 max across all HRRR morning plays
+MAX_PER_CITY = 500.0  # $500 max per city per day
+MAX_CONCURRENT = 12  # Max open D-0 morning positions
+CUTOFF_HOUR_ET = 13  # No entries after 1pm ET
+MIN_BUCKET_GAP = 0.10  # Skip if top 2 buckets within 10%
 
 
 def _get_et_hour() -> int:
@@ -71,12 +71,15 @@ def _daily_hrrr_exposure(db_path: str = None) -> float:
     conn = sqlite3.connect(db_path)
     try:
         today = datetime.now().strftime("%Y-%m-%d")
-        row = conn.execute("""
+        row = conn.execute(
+            """
             SELECT COALESCE(SUM(size_usd), 0) FROM order_log
             WHERE market_date = ? AND lead_hours = 0
               AND status IN ('dry_run', 'placed')
               AND ts >= ?
-        """, [today, today]).fetchone()
+        """,
+            [today, today],
+        ).fetchone()
         return float(row[0])
     except Exception:
         return 0.0
@@ -90,12 +93,15 @@ def _city_hrrr_exposure(city: str, db_path: str = None) -> float:
     conn = sqlite3.connect(db_path)
     try:
         today = datetime.now().strftime("%Y-%m-%d")
-        row = conn.execute("""
+        row = conn.execute(
+            """
             SELECT COALESCE(SUM(size_usd), 0) FROM order_log
             WHERE market_date = ? AND city = ? AND lead_hours = 0
               AND status IN ('dry_run', 'placed')
               AND ts >= ?
-        """, [today, city, today]).fetchone()
+        """,
+            [today, city, today],
+        ).fetchone()
         return float(row[0])
     except Exception:
         return 0.0
@@ -127,9 +133,7 @@ def generate_hrrr_signals(city: str = "NYC") -> dict:
     model.fit()
 
     try:
-        prediction = model.predict_from_db(
-            today, lead_hours=0, buckets=model_buckets
-        )
+        prediction = model.predict_from_db(today, lead_hours=0, buckets=model_buckets)
     except (ValueError, RuntimeError) as e:
         return {"error": str(e)}
 
@@ -144,8 +148,8 @@ def generate_hrrr_signals(city: str = "NYC") -> dict:
         if gap < MIN_BUCKET_GAP:
             return {
                 "skipped": f"Unclear signal: top two buckets within {gap:.1%} "
-                           f"({sorted_probs[0][0]}={sorted_probs[0][1]:.1%}, "
-                           f"{sorted_probs[1][0]}={sorted_probs[1][1]:.1%})",
+                f"({sorted_probs[0][0]}={sorted_probs[0][1]:.1%}, "
+                f"{sorted_probs[1][0]}={sorted_probs[1][1]:.1%})",
                 "model_info": {
                     "posterior_mean": prediction["posterior_mean"],
                     "posterior_std": prediction["posterior_std"],
@@ -181,7 +185,7 @@ def generate_hrrr_signals(city: str = "NYC") -> dict:
     if entry_price > tier_cfg["max_entry"]:
         return {
             "skipped": f"{tier_name} tier: entry {entry_price:.0%} > "
-                       f"max {tier_cfg['max_entry']:.0%}",
+            f"max {tier_cfg['max_entry']:.0%}",
             "model_info": {
                 "posterior_mean": prediction["posterior_mean"],
                 "posterior_std": prediction["posterior_std"],
@@ -271,7 +275,8 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
     daily_exp = _daily_hrrr_exposure()
     if daily_exp >= MAX_DAILY_EXPOSURE:
         summary["skipped"].append(
-            f"Daily HRRR exposure ${daily_exp:.2f} >= ${MAX_DAILY_EXPOSURE:.2f}")
+            f"Daily HRRR exposure ${daily_exp:.2f} >= ${MAX_DAILY_EXPOSURE:.2f}"
+        )
         log.info("HRRR morning: daily cap reached ($%.2f)", daily_exp)
         return summary
 
@@ -288,9 +293,7 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
     trade_cities = []
     conn = sqlite3.connect(config.DB_PATH)
     try:
-        rows = conn.execute(
-            "SELECT city, trade_enabled FROM calibration_state"
-        ).fetchall()
+        rows = conn.execute("SELECT city, trade_enabled FROM calibration_state").fetchall()
         db_overrides = {r[0]: bool(r[1]) for r in rows}
     except Exception:
         db_overrides = {}
@@ -359,8 +362,7 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
             # Cap size to remaining limits
             max_size = min(signal["size_usd"], remaining_daily, remaining_city)
             if max_size < 1.0:
-                summary["skipped"].append(
-                    f"{city}: size ${max_size:.2f} below $1 minimum")
+                summary["skipped"].append(f"{city}: size ${max_size:.2f} below $1 minimum")
                 continue
             signal["size_usd"] = round(max_size, 2)
 
@@ -376,28 +378,40 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
             }
             summary["signals"].append(signal_info)
 
-            log.info("HRRR %s: %s %s conf=%.0f%% edge=%+.1f%% $%.2f [%s]",
-                     city, signal["side"], signal["bucket"],
-                     signal["confidence"] * 100, signal["edge"] * 100,
-                     signal["size_usd"], signal["hrrr_tier"])
+            log.info(
+                "HRRR %s: %s %s conf=%.0f%% edge=%+.1f%% $%.2f [%s]",
+                city,
+                signal["side"],
+                signal["bucket"],
+                signal["confidence"] * 100,
+                signal["edge"] * 100,
+                signal["size_usd"],
+                signal["hrrr_tier"],
+            )
 
             try:
                 order = execute_signal(
-                    client, signal, today, dry_run,
-                    position_mgr=pm, min_edge=0.03,
-                    city=city, lead_hours=0,
+                    client,
+                    signal,
+                    today,
+                    dry_run,
+                    position_mgr=pm,
+                    min_edge=0.03,
+                    city=city,
+                    lead_hours=0,
                 )
                 if order and order.get("status") in ("placed", "dry_run"):
-                    summary["orders"].append({
-                        **signal_info,
-                        "status": order["status"],
-                        "order_id": order.get("order_id"),
-                    })
+                    summary["orders"].append(
+                        {
+                            **signal_info,
+                            "status": order["status"],
+                            "order_id": order.get("order_id"),
+                        }
+                    )
                     daily_exp += signal["size_usd"]
                     n_positions += 1
             except Exception as e:
-                log.error("HRRR order error %s %s: %s",
-                          city, signal["bucket"], e)
+                log.error("HRRR order error %s %s: %s", city, signal["bucket"], e)
 
     # Log to collector_log
     n_orders = len(summary["orders"])
@@ -409,13 +423,19 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
         rows=n_orders,
     )
 
-    log.info("HRRR morning [%s]: %d signals, %d orders, $%.2f exposure",
-             mode, n_signals, n_orders, daily_exp)
+    log.info(
+        "HRRR morning [%s]: %d signals, %d orders, $%.2f exposure",
+        mode,
+        n_signals,
+        n_orders,
+        daily_exp,
+    )
 
     return summary
 
 
 # ── CLI ─────────────────────────────────────────────────────────────
+
 
 def main():
     if "--live" in sys.argv:
@@ -446,9 +466,11 @@ def main():
     if signals:
         print(f"\nSignals: {len(signals)}")
         for s in signals:
-            print(f"  {s['city']:<10} YES {s['bucket']:<8} "
-                  f"conf={s['confidence']:.0%} edge={s['edge']:+.1%} "
-                  f"entry={s['entry']:.0%} ${s['size']:.2f} [{s['tier']}]")
+            print(
+                f"  {s['city']:<10} YES {s['bucket']:<8} "
+                f"conf={s['confidence']:.0%} edge={s['edge']:+.1%} "
+                f"entry={s['entry']:.0%} ${s['size']:.2f} [{s['tier']}]"
+            )
 
     if orders:
         print(f"\nOrders: {len(orders)}")

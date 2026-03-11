@@ -8,16 +8,16 @@ Usage: python -m scripts.backfill_ensembles
 
 import json
 import math
-import sys
 import os
+import sys
 import time
 from datetime import datetime, timezone
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import KLGA, ENSEMBLE_MODELS, USER_AGENT
 from collectors.db import get_db, init_db, log_collection, store_raw_response
+from config import ENSEMBLE_MODELS, KLGA, USER_AGENT
 
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 
@@ -58,29 +58,33 @@ def fetch_ensemble_history(client, model):
     for i, date in enumerate(dates):
         members = member_values_by_day[i]
         if not members:
-            rows.append({
-                "valid_date": date,
-                "member_count": 0,
-                "high_mean_f": None,
-                "high_min_f": None,
-                "high_max_f": None,
-                "high_spread_f": None,
-                "high_std_f": None,
-            })
+            rows.append(
+                {
+                    "valid_date": date,
+                    "member_count": 0,
+                    "high_mean_f": None,
+                    "high_min_f": None,
+                    "high_max_f": None,
+                    "high_spread_f": None,
+                    "high_std_f": None,
+                }
+            )
             continue
 
         mean_val = sum(members) / len(members)
         variance = sum((x - mean_val) ** 2 for x in members) / len(members)
 
-        rows.append({
-            "valid_date": date,
-            "member_count": len(members),
-            "high_mean_f": round(mean_val, 2),
-            "high_min_f": round(min(members), 2),
-            "high_max_f": round(max(members), 2),
-            "high_spread_f": round(max(members) - min(members), 2),
-            "high_std_f": round(math.sqrt(variance), 2),
-        })
+        rows.append(
+            {
+                "valid_date": date,
+                "member_count": len(members),
+                "high_mean_f": round(mean_val, 2),
+                "high_min_f": round(min(members), 2),
+                "high_max_f": round(max(members), 2),
+                "high_spread_f": round(max(members) - min(members), 2),
+                "high_std_f": round(math.sqrt(variance), 2),
+            }
+        )
 
     return data, rows
 
@@ -102,8 +106,7 @@ def main():
                 conn = get_db()
                 try:
                     raw_id = store_raw_response(
-                        conn, fetch_ts, "open_meteo_ensemble_backfill", model,
-                        json.dumps(data)
+                        conn, fetch_ts, "open_meteo_ensemble_backfill", model, json.dumps(data)
                     )
 
                     cur = conn.executemany(
@@ -113,17 +116,25 @@ def main():
                         "raw_response_id) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         [
-                            (fetch_ts, model, r["valid_date"], r["member_count"],
-                             r["high_mean_f"], r["high_min_f"], r["high_max_f"],
-                             r["high_spread_f"], r["high_std_f"], raw_id)
+                            (
+                                fetch_ts,
+                                model,
+                                r["valid_date"],
+                                r["member_count"],
+                                r["high_mean_f"],
+                                r["high_min_f"],
+                                r["high_max_f"],
+                                r["high_spread_f"],
+                                r["high_std_f"],
+                                raw_id,
+                            )
                             for r in rows
                         ],
                     )
                     inserted = cur.rowcount
                     conn.commit()
                     total += inserted
-                    print(f"  {model}: {inserted} rows inserted "
-                          f"({len(rows)} dates fetched)")
+                    print(f"  {model}: {inserted} rows inserted ({len(rows)} dates fetched)")
                 finally:
                     conn.close()
 
@@ -140,8 +151,7 @@ def main():
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else "past_days=92 forecast_days=3"
     log_collection("backfill_ensembles", status, msg, total)
-    print(f"\nEnsemble backfill complete: {total} total rows inserted, "
-          f"status={status}")
+    print(f"\nEnsemble backfill complete: {total} total rows inserted, status={status}")
 
 
 if __name__ == "__main__":

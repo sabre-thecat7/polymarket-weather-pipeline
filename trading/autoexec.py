@@ -25,23 +25,22 @@ from typing import Optional
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from collectors.db import log_collection
+from trading.fills import FillTracker
 from trading.positions import PositionManager
 from trading.risk import RiskLimits
-from trading.fills import FillTracker
 
 log = logging.getLogger(__name__)
 
 # Tiered MIN_EDGE by lead day. D-2 is primary entry (loose),
 # tightens as resolution approaches and edge compresses.
 EDGE_BY_LEAD = {
-    48: 0.03,   # D-2: 3% — primary entry point, max mispricing
-    24: 0.05,   # D-1: 5% — only strong edge remaining
-    0:  0.08,   # D-0: 8% — day-of, need large mispricing
+    48: 0.03,  # D-2: 3% — primary entry point, max mispricing
+    24: 0.05,  # D-1: 5% — only strong edge remaining
+    0: 0.08,  # D-0: 8% — day-of, need large mispricing
 }
 
 
-def get_tradeable_dates(city: str = "NYC",
-                        db_path: Optional[str] = None) -> list[dict]:
+def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> list[dict]:
     """
     Find market dates that are open for trading for a given city.
 
@@ -57,7 +56,8 @@ def get_tradeable_dates(city: str = "NYC",
         tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
         day_after = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
 
-        rows = conn.execute("""
+        rows = conn.execute(
+            """
             SELECT market_date,
                    MAX(fetch_ts) as latest_fetch,
                    COUNT(DISTINCT bucket_label) as n_buckets
@@ -66,25 +66,28 @@ def get_tradeable_dates(city: str = "NYC",
               AND market_date IN (?, ?, ?)
             GROUP BY market_date
             ORDER BY market_date
-        """, [city, today, tomorrow, day_after]).fetchall()
+        """,
+            [city, today, tomorrow, day_after],
+        ).fetchall()
 
         dates = []
         for r in rows:
             market_date = r[0]
-            delta = (datetime.strptime(market_date, "%Y-%m-%d").date()
-                     - datetime.now().date()).days
+            delta = (datetime.strptime(market_date, "%Y-%m-%d").date() - datetime.now().date()).days
             lead_label = f"D-{delta}" if delta >= 0 else "PAST"
             # Compute appropriate lead_hours for the model
             lead_hours = max(0, delta * 24)
 
-            dates.append({
-                "market_date": market_date,
-                "lead_label": lead_label,
-                "lead_hours": lead_hours,
-                "n_buckets": r[2],
-                "latest_fetch": r[1],
-                "city": city,
-            })
+            dates.append(
+                {
+                    "market_date": market_date,
+                    "lead_label": lead_label,
+                    "lead_hours": lead_hours,
+                    "n_buckets": r[2],
+                    "latest_fetch": r[1],
+                    "city": city,
+                }
+            )
 
         return dates
     finally:
@@ -106,9 +109,7 @@ def _get_trade_enabled_cities() -> list[str]:
             "SELECT name FROM sqlite_master WHERE type='table' AND name='calibration_state'"
         ).fetchone()
         if has_table:
-            rows = conn.execute(
-                "SELECT city, trade_enabled FROM calibration_state"
-            ).fetchall()
+            rows = conn.execute("SELECT city, trade_enabled FROM calibration_state").fetchall()
             db_overrides = {r[0]: bool(r[1]) for r in rows}
         else:
             db_overrides = {}
@@ -171,9 +172,12 @@ def auto_execute(mode: str = "dry") -> dict:
             "resolution_pnl": fill_result["total_resolution_pnl"],
         }
         if fill_result["n_filled"] or fill_result["n_resolved"]:
-            log.info("Fills: %d filled, %d resolved (pnl=$%.2f)",
-                     fill_result["n_filled"], fill_result["n_resolved"],
-                     fill_result["total_resolution_pnl"])
+            log.info(
+                "Fills: %d filled, %d resolved (pnl=$%.2f)",
+                fill_result["n_filled"],
+                fill_result["n_resolved"],
+                fill_result["total_resolution_pnl"],
+            )
     except Exception as e:
         log.error("Fill check failed: %s", e)
         summary["fills"] = {"error": str(e)}
@@ -181,6 +185,7 @@ def auto_execute(mode: str = "dry") -> dict:
     # Step 3: Risk monitor — TP/SL/trailing on open positions
     try:
         from trading.risk import RiskMonitor
+
         monitor = RiskMonitor()
         # Risk monitor executes exits even in dry autoexec mode,
         # because TP/SL should always be enforced once positions exist
@@ -195,24 +200,24 @@ def auto_execute(mode: str = "dry") -> dict:
     # Step 3b: HRRR Morning Play (D-0 high-confidence)
     try:
         from trading.hrrr_morning import run_hrrr_morning
+
         hrrr_result = run_hrrr_morning(mode)
         summary["hrrr_signals"] = hrrr_result.get("signals", [])
         summary["hrrr_orders"] = hrrr_result.get("orders", [])
         if hrrr_result.get("orders"):
-            log.info("HRRR morning: %d orders placed",
-                     len(hrrr_result["orders"]))
+            log.info("HRRR morning: %d orders placed", len(hrrr_result["orders"]))
     except Exception as e:
         log.error("HRRR morning play failed: %s", e)
 
     # Step 3c: Live tracker — confirmed D-0 outcomes from station obs
     try:
         from models.live_tracker import live_signals as live_tracker_signals
-        from trading.executor import execute_signal, _get_clob_client
+        from trading.executor import _get_clob_client, execute_signal
+
         tracker_orders = []
         # Only cities with station data
-        tracker_cities = [name for name, cfg in config.CITIES.items()
-                          if cfg.get("stations")]
-        dry_run = (mode != "live")
+        tracker_cities = [name for name, cfg in config.CITIES.items() if cfg.get("stations")]
+        dry_run = mode != "live"
         client = None if dry_run else _get_clob_client()
         pm_tracker = PositionManager()
         for city in tracker_cities:
@@ -221,14 +226,16 @@ def auto_execute(mode: str = "dry") -> dict:
             if "error" in result or not result.get("actionable"):
                 continue
             for s in result["actionable"]:
-                order = execute_signal(client, s, today, dry_run,
-                                       position_mgr=pm_tracker, city=city)
+                order = execute_signal(
+                    client, s, today, dry_run, position_mgr=pm_tracker, city=city
+                )
                 if order:
                     tracker_orders.append(order)
         summary["tracker_orders"] = tracker_orders
         if tracker_orders:
-            log.info("Live tracker: %d orders across %d cities",
-                     len(tracker_orders), len(tracker_cities))
+            log.info(
+                "Live tracker: %d orders across %d cities", len(tracker_orders), len(tracker_cities)
+            )
     except Exception as e:
         log.error("Live tracker failed: %s", e)
 
@@ -265,11 +272,9 @@ def auto_execute(mode: str = "dry") -> dict:
     # priority across all cities before D-1/D-2 signals.
     all_dates.sort(key=lambda d: (d["lead_hours"], d["city"]))
 
-    from trading.executor import (
-        execute_signal, _get_clob_client, DEFAULT_BANKROLL
-    )
-    from models.signals import generate_signals
     from models.bayesian_temp import BayesianTempModel
+    from models.signals import generate_signals
+    from trading.executor import DEFAULT_BANKROLL, _get_clob_client, execute_signal
 
     client = None
     if not dry_run:
@@ -294,8 +299,9 @@ def auto_execute(mode: str = "dry") -> dict:
         # Global budget gate: stop if we've deployed 25% of bankroll this loop
         max_loop_budget = DEFAULT_BANKROLL * 0.25
         if loop_deployed >= max_loop_budget:
-            log.info("Loop budget exhausted: $%.2f / $%.2f deployed",
-                     loop_deployed, max_loop_budget)
+            log.info(
+                "Loop budget exhausted: $%.2f / $%.2f deployed", loop_deployed, max_loop_budget
+            )
             break
 
         # Fit model once per city, cache for reuse
@@ -312,23 +318,30 @@ def auto_execute(mode: str = "dry") -> dict:
         cached_model = model_cache.get(city)
 
         min_edge = EDGE_BY_LEAD.get(lead_hours, 0.08)
-        log.info("Signals for %s %s (%s, lead=%dh, min_edge=%.0f%%)",
-                 city, target_date, date_info["lead_label"], lead_hours,
-                 min_edge * 100)
+        log.info(
+            "Signals for %s %s (%s, lead=%dh, min_edge=%.0f%%)",
+            city,
+            target_date,
+            date_info["lead_label"],
+            lead_hours,
+            min_edge * 100,
+        )
 
         try:
             result = generate_signals(
-                target_date, lead_hours, city=city, bankroll=DEFAULT_BANKROLL,
-                extra_deployed=loop_deployed, model=cached_model,
+                target_date,
+                lead_hours,
+                city=city,
+                bankroll=DEFAULT_BANKROLL,
+                extra_deployed=loop_deployed,
+                model=cached_model,
             )
         except Exception as e:
-            log.error("Signal generation failed for %s %s: %s",
-                      city, target_date, e)
+            log.error("Signal generation failed for %s %s: %s", city, target_date, e)
             continue
 
         if "error" in result:
-            log.warning("Signals error for %s %s: %s",
-                        city, target_date, result["error"])
+            log.warning("Signals error for %s %s: %s", city, target_date, result["error"])
             continue
 
         # Re-check risk gate (may have changed after earlier orders)
@@ -337,8 +350,7 @@ def auto_execute(mode: str = "dry") -> dict:
             log.info("Risk gate blocked mid-loop: %s", reason)
             break
 
-        actionable = [s for s in result["signals"]
-                      if s["side"] in ("YES", "NO")]
+        actionable = [s for s in result["signals"] if s["side"] in ("YES", "NO")]
 
         for signal in actionable:
             signal_info = {
@@ -354,33 +366,47 @@ def auto_execute(mode: str = "dry") -> dict:
 
             try:
                 order = execute_signal(
-                    client, signal, target_date, dry_run,
-                    position_mgr=pm, min_edge=min_edge,
-                    city=city, lead_hours=lead_hours,
+                    client,
+                    signal,
+                    target_date,
+                    dry_run,
+                    position_mgr=pm,
+                    min_edge=min_edge,
+                    city=city,
+                    lead_hours=lead_hours,
                 )
                 if order and order.get("status") in ("placed", "dry_run"):
-                    summary["orders"].append({
-                        **signal_info,
-                        "status": order["status"],
-                        "order_id": order.get("order_id"),
-                    })
+                    summary["orders"].append(
+                        {
+                            **signal_info,
+                            "status": order["status"],
+                            "order_id": order.get("order_id"),
+                        }
+                    )
                     loop_deployed += signal["size_usd"]
             except Exception as e:
-                log.error("Order failed for %s %s %s %s: %s",
-                          city, signal["side"], signal["bucket"],
-                          target_date, e)
+                log.error(
+                    "Order failed for %s %s %s %s: %s",
+                    city,
+                    signal["side"],
+                    signal["bucket"],
+                    target_date,
+                    e,
+                )
 
     # Step 6: Resolve dry-run orders against actual temperatures
     if dry_run:
         try:
             from trading.dry_pnl import resolve_dry_orders
+
             resolve_dry_orders()
         except Exception as e:
             log.error("Dry-run resolution failed: %s", e)
 
     n_orders = len(summary["orders"])
-    log.info("Autoexec complete: %d signals, %d orders (%s)",
-             len(summary["signals"]), n_orders, mode)
+    log.info(
+        "Autoexec complete: %d signals, %d orders (%s)", len(summary["signals"]), n_orders, mode
+    )
 
     _log_autoexec(run_id, mode, summary)
     return summary
@@ -412,6 +438,7 @@ def _log_autoexec(run_id: str, mode: str, summary: dict):
 # CLI
 # ----------------------------------------------------------------------
 
+
 def main():
     # Determine mode: CLI flag > env var > default (dry)
     if "--live" in sys.argv:
@@ -430,14 +457,16 @@ def main():
     result = auto_execute(mode)
 
     # Print summary
-    print(f"\n{'='*50}")
+    print(f"\n{'=' * 50}")
     print(f"Run: {result.get('run_id', '?')}  Mode: {result['mode']}")
 
     fills = result.get("fills", {})
     if fills and not fills.get("error"):
-        print(f"Fills: {fills.get('n_filled', 0)} filled, "
-              f"{fills.get('n_cancelled', 0)} cancelled, "
-              f"{fills.get('n_resolved', 0)} resolved")
+        print(
+            f"Fills: {fills.get('n_filled', 0)} filled, "
+            f"{fills.get('n_cancelled', 0)} cancelled, "
+            f"{fills.get('n_resolved', 0)} resolved"
+        )
 
     if result.get("risk_blocked"):
         print(f"Risk: BLOCKED — {result['risk_blocked']}")
@@ -450,8 +479,10 @@ def main():
     print(f"Signals: {len(signals)}  Orders: {len(orders)}")
 
     for o in orders:
-        print(f"  {o['side']:>3} {o['bucket']:<8} ${o['size_usd']:.2f} "
-              f"(edge={o['edge']:+.1%}) → {o['status']}")
+        print(
+            f"  {o['side']:>3} {o['bucket']:<8} ${o['size_usd']:.2f} "
+            f"(edge={o['edge']:+.1%}) → {o['status']}"
+        )
 
     # Show positions
     print()

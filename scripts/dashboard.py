@@ -11,10 +11,9 @@ Usage:
 """
 
 import json
-import sqlite3
-import sys
 import os
-from datetime import datetime, timedelta
+import sys
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -40,15 +39,16 @@ def show_city_overview(conn):
 
     # Load calibration state
     cal_rows = conn.execute(
-        "SELECT city, tier, n_samples, delta, delta_calibrated, last_updated "
-        "FROM calibration_state"
+        "SELECT city, tier, n_samples, delta, delta_calibrated, last_updated FROM calibration_state"
     ).fetchall()
     cal = {r[0]: r for r in cal_rows}
 
     # Header
-    print(f"  {'City':15s} {'Trade':>6s} {'Tier':>5s} {'N':>5s} "
-          f"{'Models':>7s} {'Bias':>8s} {'Status':>12s}")
-    print(f"  {'─'*15} {'─'*6} {'─'*5} {'─'*5} {'─'*7} {'─'*8} {'─'*12}")
+    print(
+        f"  {'City':15s} {'Trade':>6s} {'Tier':>5s} {'N':>5s} "
+        f"{'Models':>7s} {'Bias':>8s} {'Status':>12s}"
+    )
+    print(f"  {'─' * 15} {'─' * 6} {'─' * 5} {'─' * 5} {'─' * 7} {'─' * 8} {'─' * 12}")
 
     for city_name, city_cfg in config.CITIES.items():
         trade = "ON" if city_cfg.get("trade_enabled") else "off"
@@ -62,15 +62,17 @@ def show_city_overview(conn):
             # Check if can_fit from DB
             nwp_count = conn.execute(
                 "SELECT COUNT(*) FROM nwp_forecasts WHERE city = ? AND high_f IS NOT NULL",
-                [city_name]
+                [city_name],
             ).fetchone()[0]
-            status = f"no model" if nwp_count > 0 else "no data"
+            status = "no model" if nwp_count > 0 else "no data"
             tier = "-"
             n = 0
 
         trade_fmt = f"{'  ' if trade == 'ON' else '  '}{trade}"
-        print(f"  {city_name:15s} {trade_fmt:>6s} {str(tier):>5s} {n:>5d} "
-              f"{n_models:>7d} {bias:>8s} {status:>12s}")
+        print(
+            f"  {city_name:15s} {trade_fmt:>6s} {str(tier):>5s} {n:>5d} "
+            f"{n_models:>7d} {bias:>8s} {status:>12s}"
+        )
 
 
 def show_model_quality(conn):
@@ -90,9 +92,11 @@ def show_model_quality(conn):
         return
 
     # Summary table
-    print(f"  {'City':12s} {'R²':>7s} {'MAE':>6s} {'σ(D0)':>7s} {'σ(D2)':>7s} "
-          f"{'δ':>6s} {'δ cal':>6s} {'Updated':>12s}")
-    print(f"  {'─'*12} {'─'*7} {'─'*6} {'─'*7} {'─'*7} {'─'*6} {'─'*6} {'─'*12}")
+    print(
+        f"  {'City':12s} {'R²':>7s} {'MAE':>6s} {'σ(D0)':>7s} {'σ(D2)':>7s} "
+        f"{'δ':>6s} {'δ cal':>6s} {'Updated':>12s}"
+    )
+    print(f"  {'─' * 12} {'─' * 7} {'─' * 6} {'─' * 7} {'─' * 7} {'─' * 6} {'─' * 6} {'─' * 12}")
 
     for row in cal_rows:
         city = row[0]
@@ -114,6 +118,7 @@ def show_model_quality(conn):
         # Try to compute from model if we have training data
         try:
             from models.bayesian_temp import BayesianTempModel
+
             model = BayesianTempModel(city=city)
             if model.load_state():
                 # Quick R² from calibration — we don't re-fit here
@@ -122,8 +127,10 @@ def show_model_quality(conn):
         except Exception:
             pass
 
-        print(f"  {city:12s} {r2_str:>7s} {mae_str:>6s} {sigma_d0:>7.2f} {sigma_d2:>7.2f} "
-              f"{delta:>6.3f} {delta_cal:>6s} {updated:>12s}")
+        print(
+            f"  {city:12s} {r2_str:>7s} {mae_str:>6s} {sigma_d0:>7.2f} {sigma_d2:>7.2f} "
+            f"{delta:>6.3f} {delta_cal:>6s} {updated:>12s}"
+        )
 
     # Detailed per-city info
     if "--models" in sys.argv:
@@ -136,15 +143,13 @@ def show_model_quality(conn):
             print(f"\n  --- {city} ---")
             beta = coefs.get("beta", {})
             gamma = coefs.get("gamma", {})
-            print(f"  {'Model':25s} {'β':>8s} {'γ':>10s} "
-                  f"{'w(D0)':>7s} {'w(D1)':>7s} {'w(D2)':>7s}")
+            print(f"  {'Model':25s} {'β':>8s} {'γ':>10s} {'w(D0)':>7s} {'w(D1)':>7s} {'w(D2)':>7s}")
             for m in beta:
                 b, g = beta[m], gamma.get(m, 0)
                 w0 = b
                 w1 = b + g
                 w2 = b + 2 * g
-                print(f"  {m:25s} {b:>+8.4f} {g:>+10.6f} "
-                      f"{w0:>+7.3f} {w1:>+7.3f} {w2:>+7.3f}")
+                print(f"  {m:25s} {b:>+8.4f} {g:>+10.6f} {w0:>+7.3f} {w1:>+7.3f} {w2:>+7.3f}")
             print(f"  intercept: {row[3]:+.3f}")
 
             # Rolling bias
@@ -154,7 +159,7 @@ def show_model_quality(conn):
                     b = rolling_bias.get(lh, 0)
                     n = rolling_n.get(lh, 0)
                     if n > 0:
-                        parts.append(f"D-{int(lh)//24}={b:+.2f}(n={n})")
+                        parts.append(f"D-{int(lh) // 24}={b:+.2f}(n={n})")
                 if parts:
                     print(f"  rolling bias: {', '.join(parts)}")
 
@@ -163,47 +168,48 @@ def show_data_coverage(conn):
     """Show data coverage per city."""
     _section("DATA COVERAGE")
 
-    print(f"  {'City':12s} {'NWP':>8s} {'Ensemble':>9s} {'Actuals':>8s} "
-          f"{'ERA5':>8s} {'Hourly':>8s} {'Markets':>8s}")
-    print(f"  {'─'*12} {'─'*8} {'─'*9} {'─'*8} {'─'*8} {'─'*8} {'─'*8}")
+    print(
+        f"  {'City':12s} {'NWP':>8s} {'Ensemble':>9s} {'Actuals':>8s} "
+        f"{'ERA5':>8s} {'Hourly':>8s} {'Markets':>8s}"
+    )
+    print(f"  {'─' * 12} {'─' * 8} {'─' * 9} {'─' * 8} {'─' * 8} {'─' * 8} {'─' * 8}")
 
     for city_name, city_cfg in config.CITIES.items():
         station = city_cfg["primary_station"]
 
         nwp = conn.execute(
-            "SELECT COUNT(*) FROM nwp_forecasts WHERE city = ? AND high_f IS NOT NULL",
-            [city_name]
+            "SELECT COUNT(*) FROM nwp_forecasts WHERE city = ? AND high_f IS NOT NULL", [city_name]
         ).fetchone()[0]
 
         ensemble = conn.execute(
-            "SELECT COUNT(*) FROM ensemble_forecasts WHERE city = ?",
-            [city_name]
+            "SELECT COUNT(*) FROM ensemble_forecasts WHERE city = ?", [city_name]
         ).fetchone()[0]
 
         actuals = conn.execute(
             "SELECT COUNT(*) FROM station_daily WHERE station = ? "
             "AND source IN ('iem', 'obs_rollup', 'open_meteo')",
-            [station]
+            [station],
         ).fetchone()[0]
 
         era5 = conn.execute(
             "SELECT COUNT(*) FROM station_daily WHERE station = ? AND source = 'era5'",
-            [f"{station}_ERA5"]
+            [f"{station}_ERA5"],
         ).fetchone()[0]
 
         hourly = conn.execute(
-            "SELECT COUNT(*) FROM station_obs_hourly WHERE station = ?",
-            [station]
+            "SELECT COUNT(*) FROM station_obs_hourly WHERE station = ?", [station]
         ).fetchone()[0]
 
         markets = conn.execute(
             "SELECT COUNT(DISTINCT market_date) FROM market_snapshots WHERE city = ? "
             "AND market_date >= date('now')",
-            [city_name]
+            [city_name],
         ).fetchone()[0]
 
-        print(f"  {city_name:12s} {nwp:>8,d} {ensemble:>9,d} {actuals:>8,d} "
-              f"{era5:>8,d} {hourly:>8,d} {markets:>8,d}")
+        print(
+            f"  {city_name:12s} {nwp:>8,d} {ensemble:>9,d} {actuals:>8,d} "
+            f"{era5:>8,d} {hourly:>8,d} {markets:>8,d}"
+        )
 
 
 def show_positions(conn):
@@ -235,11 +241,15 @@ def show_positions(conn):
 
         cost = cost or 0
         total_deployed += cost
-        print(f"    {side:>3} {bucket:<8} {date}  "
-              f"@{price:.2f}  {shares:.0f}sh  ${cost:.2f}  [{status}]")
+        print(
+            f"    {side:>3} {bucket:<8} {date}  "
+            f"@{price:.2f}  {shares:.0f}sh  ${cost:.2f}  [{status}]"
+        )
 
-    print(f"\n  Total deployed: ${total_deployed:.2f} / "
-          f"${config.CITIES.get('NYC', {}).get('bankroll', 100) if False else 100:.2f}")
+    print(
+        f"\n  Total deployed: ${total_deployed:.2f} / "
+        f"${config.CITIES.get('NYC', {}).get('bankroll', 100) if False else 100:.2f}"
+    )
 
 
 def show_recent_autoexec(conn):
@@ -272,10 +282,7 @@ def show_signals(conn):
     from models.signals import generate_signals
     from trading.autoexec import EDGE_BY_LEAD, get_tradeable_dates
 
-    trade_cities = [
-        name for name, cfg in config.CITIES.items()
-        if cfg.get("trade_enabled", False)
-    ]
+    trade_cities = [name for name, cfg in config.CITIES.items() if cfg.get("trade_enabled", False)]
 
     if not trade_cities:
         print("  No trade-enabled cities.")
@@ -305,19 +312,25 @@ def show_signals(conn):
             mi = result.get("model_info", {})
             mean = mi.get("posterior_mean", "?")
             std = mi.get("posterior_std", "?")
-            print(f"\n  {city} {target} ({d['lead_label']}, "
-                  f"min_edge={min_edge:.0%}): "
-                  f"μ={mean}°F ± {std}°F")
+            print(
+                f"\n  {city} {target} ({d['lead_label']}, "
+                f"min_edge={min_edge:.0%}): "
+                f"μ={mean}°F ± {std}°F"
+            )
 
-            actionable = [s for s in result.get("signals", [])
-                          if s["side"] in ("YES", "NO")
-                          and abs(s["edge"]) >= min_edge]
+            actionable = [
+                s
+                for s in result.get("signals", [])
+                if s["side"] in ("YES", "NO") and abs(s["edge"]) >= min_edge
+            ]
             if not actionable:
                 print(f"    No signals above {min_edge:.0%} threshold")
             for s in actionable:
-                print(f"    {s['side']:>3} {s['bucket']:<8} "
-                      f"edge={s['edge']:+.1%} "
-                      f"${s['size_usd']:.2f} [{s['tier']}]")
+                print(
+                    f"    {s['side']:>3} {s['bucket']:<8} "
+                    f"edge={s['edge']:+.1%} "
+                    f"${s['size_usd']:.2f} [{s['tier']}]"
+                )
 
 
 def show_pipeline_status(conn):
@@ -329,14 +342,13 @@ def show_pipeline_status(conn):
         row = conn.execute(
             "SELECT ts, status, rows_inserted FROM collector_log "
             "WHERE collector = ? ORDER BY ts DESC LIMIT 1",
-            [c]
+            [c],
         ).fetchone()
 
         if row:
             ts, status, rows = row
             minutes = conn.execute(
-                "SELECT CAST((julianday('now') - julianday(?)) * 1440 AS INTEGER)",
-                [ts]
+                "SELECT CAST((julianday('now') - julianday(?)) * 1440 AS INTEGER)", [ts]
             ).fetchone()[0]
             icon = "ok" if status == "ok" else "!!"
             age = f"{minutes}m" if minutes < 120 else f"{minutes // 60}h"
@@ -346,8 +358,8 @@ def show_pipeline_status(conn):
 
     # Scheduler check
     import subprocess
-    result = subprocess.run(["pgrep", "-f", "scheduler.py"],
-                            capture_output=True, text=True)
+
+    result = subprocess.run(["pgrep", "-f", "scheduler.py"], capture_output=True, text=True)
     pids = [p for p in result.stdout.strip().split("\n") if p]
     sched = f"running (PID {pids[0]})" if pids else "NOT RUNNING"
     print(f"  {'scheduler':>10}: {sched}")
@@ -360,7 +372,7 @@ def show_pipeline_status(conn):
 def main():
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     print(f"{'=' * 60}")
-    print(f"  POLYMARKET WEATHER TRADING DASHBOARD")
+    print("  POLYMARKET WEATHER TRADING DASHBOARD")
     print(f"  {now}")
     print(f"{'=' * 60}")
 

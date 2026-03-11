@@ -5,16 +5,16 @@ Models: GFS, ECMWF, HRRR, NBM — all fetched hourly.
 
 import json
 import logging
-import sys
 import os
+import sys
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from collectors.db import fetch_with_retry, log_collection, open_db, store_raw_response
 from config import CITIES, NWP_MODELS, OPEN_METEO_BASE, USER_AGENT
-from collectors.db import open_db, log_collection, store_raw_response, fetch_with_retry
 
 log = logging.getLogger(__name__)
 
@@ -24,9 +24,7 @@ FORECAST_URL = f"{OPEN_METEO_BASE}/forecast"
 def _compute_lead_hours(fetch_dt, valid_date_str, tz_name):
     """Compute lead hours from fetch time to noon local of the valid date."""
     tz = ZoneInfo(tz_name)
-    valid_noon = datetime.strptime(valid_date_str, "%Y-%m-%d").replace(
-        hour=12, tzinfo=tz
-    )
+    valid_noon = datetime.strptime(valid_date_str, "%Y-%m-%d").replace(hour=12, tzinfo=tz)
     delta_hours = (valid_noon - fetch_dt.astimezone(tz)).total_seconds() / 3600
     return max(0, round(delta_hours))
 
@@ -57,15 +55,17 @@ def fetch_model(client, model, city_cfg, fetch_dt):
 
     rows = []
     for i, date in enumerate(dates):
-        rows.append({
-            "valid_date": date,
-            "lead_hours": _compute_lead_hours(fetch_dt, date, city_cfg["tz"]),
-            "high_f": highs[i] if i < len(highs) else None,
-            "low_f": lows[i] if i < len(lows) else None,
-            "wind_max_mph": winds[i] if i < len(winds) else None,
-            "wind_dir_dominant": wind_dirs[i] if i < len(wind_dirs) else None,
-            "precip_sum_in": precips[i] if i < len(precips) else None,
-        })
+        rows.append(
+            {
+                "valid_date": date,
+                "lead_hours": _compute_lead_hours(fetch_dt, date, city_cfg["tz"]),
+                "high_f": highs[i] if i < len(highs) else None,
+                "low_f": lows[i] if i < len(lows) else None,
+                "wind_max_mph": winds[i] if i < len(winds) else None,
+                "wind_dir_dominant": wind_dirs[i] if i < len(wind_dirs) else None,
+                "precip_sum_in": precips[i] if i < len(precips) else None,
+            }
+        )
 
     return data, rows
 
@@ -86,8 +86,11 @@ def collect_forecasts():
 
                     with open_db() as conn:
                         raw_id = store_raw_response(
-                            conn, fetch_ts, "open_meteo_forecast",
-                            f"{model}_{city_name}", json.dumps(data)
+                            conn,
+                            fetch_ts,
+                            "open_meteo_forecast",
+                            f"{model}_{city_name}",
+                            json.dumps(data),
                         )
                         cur = conn.executemany(
                             "INSERT OR IGNORE INTO nwp_forecasts "
@@ -96,10 +99,19 @@ def collect_forecasts():
                             "raw_response_id, city) "
                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             [
-                                (fetch_ts, model, r["valid_date"], r["lead_hours"],
-                                 r["high_f"], r["low_f"], r["wind_max_mph"],
-                                 r["wind_dir_dominant"], r["precip_sum_in"],
-                                 raw_id, city_name)
+                                (
+                                    fetch_ts,
+                                    model,
+                                    r["valid_date"],
+                                    r["lead_hours"],
+                                    r["high_f"],
+                                    r["low_f"],
+                                    r["wind_max_mph"],
+                                    r["wind_dir_dominant"],
+                                    r["precip_sum_in"],
+                                    raw_id,
+                                    city_name,
+                                )
                                 for r in rows
                             ],
                         )
@@ -116,12 +128,17 @@ def collect_forecasts():
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
     log_collection("forecast", status, msg, total_inserted)
-    log.info("Forecast collection done: %d rows (%d cities), status=%s",
-             total_inserted, len(CITIES), status)
+    log.info(
+        "Forecast collection done: %d rows (%d cities), status=%s",
+        total_inserted,
+        len(CITIES),
+        status,
+    )
     return total_inserted
 
 
 if __name__ == "__main__":
     from config import setup_logging
+
     setup_logging()
     collect_forecasts()

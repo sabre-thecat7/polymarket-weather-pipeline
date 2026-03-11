@@ -7,7 +7,6 @@ No production database access.
 
 import sqlite3
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -15,14 +14,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from collectors.db import SCHEMA_SQL
-from trading.risk import compute_initial_tp_sl, RiskMonitor, RiskLimits
 from trading.positions import PositionManager
-from trading.fills import FillTracker
-
+from trading.risk import RiskLimits, RiskMonitor, compute_initial_tp_sl
 
 # ------------------------------------------------------------------
 # Fixtures
 # ------------------------------------------------------------------
+
 
 @pytest.fixture
 def tmp_db(tmp_path):
@@ -71,8 +69,8 @@ def _create_test_position(pm, **overrides):
 # 1. compute_initial_tp_sl
 # ==================================================================
 
-class TestComputeInitialTpSl:
 
+class TestComputeInitialTpSl:
     def test_yes_position_basic(self):
         """YES entry=0.30, model_fv=0.60 -> TP above entry, SL below entry."""
         tp, sl = compute_initial_tp_sl(0.30, 0.60, "YES")
@@ -129,8 +127,8 @@ class TestComputeInitialTpSl:
 # 2. PositionManager
 # ==================================================================
 
-class TestPositionManager:
 
+class TestPositionManager:
     def test_create_and_has_position(self, pm):
         """Create a position and verify it exists via has_position()."""
         assert not pm.has_position("2026-03-10", "52-53", "YES", city="NYC")
@@ -146,10 +144,8 @@ class TestPositionManager:
     def test_get_open_positions(self, pm):
         """get_open_positions returns only open/partial_exit/pending positions."""
         pid1 = _create_test_position(pm, bucket="52-53")
-        pid2 = _create_test_position(pm, bucket="54-55", condition_id="cond_2",
-                                      token_id="tok_2")
-        pid3 = _create_test_position(pm, bucket=">=60", condition_id="cond_3",
-                                      token_id="tok_3")
+        pid2 = _create_test_position(pm, bucket="54-55", condition_id="cond_2", token_id="tok_2")
+        pid3 = _create_test_position(pm, bucket=">=60", condition_id="cond_3", token_id="tok_3")
 
         # Close one position
         pm.update_status(pid3, "closed")
@@ -198,8 +194,8 @@ class TestPositionManager:
 # 3. RiskLimits
 # ==================================================================
 
-class TestRiskLimits:
 
+class TestRiskLimits:
     def test_fresh_state_can_trade(self, risk_limits):
         """With no positions or exits, can_trade() returns True."""
         allowed, reason = risk_limits.can_trade()
@@ -239,8 +235,8 @@ class TestRiskLimits:
 # 4. P&L calculation
 # ==================================================================
 
-class TestPnLCalculation:
 
+class TestPnLCalculation:
     def test_yes_buy_resolves_yes(self, pm):
         """YES buy at 0.30, resolves to 1.0 -> profit = 0.70 * shares."""
         pid = _create_test_position(pm, entry_price=0.30, shares=100, cost_basis=30.0)
@@ -267,7 +263,11 @@ class TestPnLCalculation:
         """NO buy at 0.30 (yes_price=0.70), resolves YES -> NO token worth 0 -> loss."""
         # NO token entry = 0.30, if YES resolves, NO token -> 0.0
         pid = _create_test_position(
-            pm, side="NO", entry_price=0.30, shares=100, cost_basis=30.0,
+            pm,
+            side="NO",
+            entry_price=0.30,
+            shares=100,
+            cost_basis=30.0,
         )
         pm.update_status(pid, "open")
 
@@ -280,8 +280,14 @@ class TestPnLCalculation:
     def test_no_buy_resolves_no(self, pm):
         """NO buy at 0.30, resolves NO -> NO token worth 1.0 -> profit."""
         pid = _create_test_position(
-            pm, side="NO", entry_price=0.30, shares=100, cost_basis=30.0,
-            bucket="54-55", condition_id="cond_no", token_id="tok_no",
+            pm,
+            side="NO",
+            entry_price=0.30,
+            shares=100,
+            cost_basis=30.0,
+            bucket="54-55",
+            condition_id="cond_no",
+            token_id="tok_no",
         )
         pm.update_status(pid, "open")
 
@@ -295,6 +301,7 @@ class TestPnLCalculation:
 # ==================================================================
 # 5. Live tracker bucket confirmation logic (unit tests, no DB)
 # ==================================================================
+
 
 class TestLiveTrackerBucketLogic:
     """
@@ -385,6 +392,7 @@ class TestLiveTrackerBucketLogic:
 # ==================================================================
 # 6. RiskMonitor.check_position (bonus integration)
 # ==================================================================
+
 
 class TestRiskMonitorCheckPosition:
     """Test check_position action decisions."""

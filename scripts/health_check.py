@@ -7,8 +7,8 @@ Exit code 0 = healthy, 1 = warnings, 2 = critical.
 Usage: uv run python -m scripts.health_check [--verbose]
 """
 
-import sys
 import os
+import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -18,18 +18,18 @@ VERBOSE = "--verbose" in sys.argv or "-v" in sys.argv
 
 # Max minutes since last successful collection before alerting.
 COLLECTOR_THRESHOLDS = {
-    "forecast": 90,     # runs every 60 min
-    "ensemble": 420,    # runs every 6h
-    "station": 90,      # runs every 60 min
-    "market": 45,       # runs every 30 min
+    "forecast": 90,  # runs every 60 min
+    "ensemble": 420,  # runs every 6h
+    "station": 90,  # runs every 60 min
+    "market": 45,  # runs every 30 min
 }
 
 # Minimum expected rows per collection cycle.
 MIN_ROWS_PER_RUN = {
-    "forecast": 3,      # 3 models × N dates
-    "ensemble": 2,      # 2 models
-    "station": 1,       # at least 1 station
-    "market": 9,        # at least 1 event × 9 buckets
+    "forecast": 3,  # 3 models × N dates
+    "ensemble": 2,  # 2 models
+    "station": 1,  # at least 1 station
+    "market": 9,  # at least 1 event × 9 buckets
 }
 
 
@@ -79,10 +79,12 @@ def check_collector_freshness(conn, issues):
         row_flag = ""
         if rows < min_rows:
             issues.append(("WARN", f"{collector}: only {rows} rows (expected ≥{min_rows})"))
-            row_flag = f" ⚠ low"
+            row_flag = " ⚠ low"
 
         if minutes_ago > max_minutes:
-            issues.append(("CRIT", f"{collector}: stale — {minutes_ago}m ago (limit {max_minutes}m)"))
+            issues.append(
+                ("CRIT", f"{collector}: stale — {minutes_ago}m ago (limit {max_minutes}m)")
+            )
             print(f"  {collector:>10}  ✗ STALE  {minutes_ago}m ago  ({rows} rows{row_flag})")
         else:
             print(f"  {collector:>10}  ✓  {minutes_ago}m ago  ({rows} rows{row_flag})")
@@ -94,8 +96,7 @@ def check_collector_freshness(conn, issues):
     ).fetchone()[0]
     if error_count > 0:
         total = conn.execute(
-            "SELECT COUNT(*) FROM collector_log "
-            "WHERE ts > datetime('now', '-24 hours')"
+            "SELECT COUNT(*) FROM collector_log WHERE ts > datetime('now', '-24 hours')"
         ).fetchone()[0]
         pct = error_count / total * 100 if total else 0
         print(f"\n  Errors (24h): {error_count}/{total} ({pct:.0f}%)")
@@ -108,11 +109,18 @@ def check_table_sizes(conn, issues):
     _section("TABLE SIZES")
 
     # Table names are hardcoded constants — validated against known set.
-    KNOWN_TABLES = frozenset({
-        "nwp_forecasts", "ensemble_forecasts", "station_obs_hourly",
-        "station_daily", "market_snapshots", "order_log",
-        "collector_log", "raw_responses",
-    })
+    KNOWN_TABLES = frozenset(
+        {
+            "nwp_forecasts",
+            "ensemble_forecasts",
+            "station_obs_hourly",
+            "station_daily",
+            "market_snapshots",
+            "order_log",
+            "collector_log",
+            "raw_responses",
+        }
+    )
     tables = [
         ("nwp_forecasts", 100),
         ("ensemble_forecasts", 50),
@@ -170,7 +178,9 @@ def check_data_freshness(conn, issues):
                     (latest,),
                 ).fetchone()[0]
                 if minutes_ago >= 0:
-                    age = f"{minutes_ago}m ago" if minutes_ago < 120 else f"{minutes_ago // 60}h ago"
+                    age = (
+                        f"{minutes_ago}m ago" if minutes_ago < 120 else f"{minutes_ago // 60}h ago"
+                    )
                 else:
                     age = f"+{-minutes_ago // 60}h ahead"
                 print(f"  {label:>25}: {latest}  ({age})")
@@ -204,7 +214,7 @@ def check_coverage_gaps(conn, issues):
         print(f"  KLGA daily missing: {gap_dates}")
         issues.append(("WARN", f"KLGA daily gaps (7d): {gap_dates}"))
     else:
-        print(f"  KLGA daily: complete (last 7 days)")
+        print("  KLGA daily: complete (last 7 days)")
 
     # NWP forecast gaps (last 3 days, should have all 3 models).
     model_gaps = conn.execute("""
@@ -226,9 +236,9 @@ def check_coverage_gaps(conn, issues):
         for d, models, n in model_gaps:
             present = models or "none"
             print(f"  NWP {d}: only {n}/3 models ({present})")
-        issues.append(("WARN", f"NWP model gaps in last 3 days"))
+        issues.append(("WARN", "NWP model gaps in last 3 days"))
     else:
-        print(f"  NWP forecasts: all 3 models present (last 3 days)")
+        print("  NWP forecasts: all 3 models present (last 3 days)")
 
     # Market snapshot gaps (should have NYC for upcoming dates).
     nyc_dates = conn.execute("""
@@ -241,7 +251,7 @@ def check_coverage_gaps(conn, issues):
         dates_str = ", ".join(r[0] for r in nyc_dates)
         print(f"  NYC markets active: {dates_str}")
     else:
-        print(f"  NYC markets: NO UPCOMING DATES")
+        print("  NYC markets: NO UPCOMING DATES")
         issues.append(("WARN", "No upcoming NYC market data"))
 
 
@@ -268,7 +278,7 @@ def check_data_quality(conn, issues):
         print(f"  KLGA {source} (24h): {valid}/{total} temps")
 
     if not source_check:
-        print(f"  KLGA obs (24h): NO DATA")
+        print("  KLGA obs (24h): NO DATA")
         issues.append(("CRIT", "No KLGA obs in last 24h"))
     elif total_valid < 12:
         issues.append(("WARN", f"KLGA: only {total_valid} valid temp readings in 24h"))
@@ -285,7 +295,7 @@ def check_data_quality(conn, issues):
         print(f"  Stale obs_rollups (KLGA, >3d old): {stale_rollups} ⚠")
         issues.append(("WARN", f"{stale_rollups} stale obs_rollup entries not upgraded to IEM"))
     else:
-        print(f"  obs_rollup→iem upgrades: all current")
+        print("  obs_rollup→iem upgrades: all current")
 
     # Temperature outlier check (KLGA readings outside -20 to 120°F).
     outliers = conn.execute("""
@@ -298,7 +308,7 @@ def check_data_quality(conn, issues):
         print(f"  KLGA temp outliers: {outliers} readings outside [-20, 120]°F ⚠")
         issues.append(("WARN", f"{outliers} KLGA temp outliers"))
     else:
-        print(f"  KLGA temp range: all within bounds")
+        print("  KLGA temp range: all within bounds")
 
     # Market snapshot: check for missing clob_token_no.
     missing_tokens = conn.execute("""
@@ -311,7 +321,7 @@ def check_data_quality(conn, issues):
         print(f"  Latest snapshot missing clob_token_no: {missing_tokens} rows ⚠")
         issues.append(("WARN", f"{missing_tokens} market rows missing NO token"))
     else:
-        print(f"  Market tokens: YES and NO both populated")
+        print("  Market tokens: YES and NO both populated")
 
 
 def check_db_integrity(conn, issues):
@@ -320,13 +330,14 @@ def check_db_integrity(conn, issues):
 
     result = conn.execute("PRAGMA integrity_check").fetchone()[0]
     if result == "ok":
-        print(f"  SQLite integrity: ok")
+        print("  SQLite integrity: ok")
     else:
         print(f"  SQLite integrity: FAILED — {result}")
         issues.append(("CRIT", f"DB integrity check failed: {result}"))
 
     # DB file size.
     from config import DB_PATH
+
     size_mb = os.path.getsize(DB_PATH) / (1024 * 1024)
     print(f"  DB size: {size_mb:.1f} MB")
     if size_mb > 500:
@@ -346,9 +357,11 @@ def check_scheduler(issues):
     _section("SCHEDULER")
 
     import subprocess
+
     result = subprocess.run(
         ["pgrep", "-f", "scheduler.py"],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
     )
     pids = result.stdout.strip().split("\n") if result.stdout.strip() else []
     # Filter out our own process.
@@ -359,7 +372,7 @@ def check_scheduler(issues):
     elif len(pids) == 1:
         print(f"  Scheduler: running (PID: {pids[0]})")
     else:
-        print(f"  Scheduler: NOT RUNNING ✗")
+        print("  Scheduler: NOT RUNNING ✗")
         issues.append(("CRIT", "Scheduler process not found"))
 
 
@@ -400,7 +413,7 @@ def check_health():
             print(f"    ⚠ {msg}")
 
     if not issues:
-        print(f"\n  All checks passed. Pipeline is healthy.")
+        print("\n  All checks passed. Pipeline is healthy.")
         return 0
     elif crits:
         return 2

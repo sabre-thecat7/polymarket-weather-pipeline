@@ -108,9 +108,15 @@ class RiskMonitor:
 
         # Check for resolution (price at extremes — matches fills.py threshold)
         if current_price >= 0.95:
-            return {"action": "resolved", "reason": f"price ${current_price:.3f} ≥ $0.95 (resolved)"}
+            return {
+                "action": "resolved",
+                "reason": f"price ${current_price:.3f} ≥ $0.95 (resolved)",
+            }
         if current_price <= 0.05:
-            return {"action": "resolved", "reason": f"price ${current_price:.3f} ≤ $0.05 (resolved)"}
+            return {
+                "action": "resolved",
+                "reason": f"price ${current_price:.3f} ≤ $0.05 (resolved)",
+            }
 
         # Check stop loss
         if sl and current_price <= sl:
@@ -120,12 +126,16 @@ class RiskMonitor:
         if tp and current_price >= tp:
             if status == "partial_exit":
                 # Runner hit TP — close fully
-                return {"action": "tp_full",
-                        "reason": f"runner TP: ${current_price:.3f} ≥ ${tp:.3f}"}
+                return {
+                    "action": "tp_full",
+                    "reason": f"runner TP: ${current_price:.3f} ≥ ${tp:.3f}",
+                }
             else:
                 # First TP — partial exit (75%)
-                return {"action": "tp_partial",
-                        "reason": f"TP hit: ${current_price:.3f} ≥ ${tp:.3f}"}
+                return {
+                    "action": "tp_partial",
+                    "reason": f"TP hit: ${current_price:.3f} ≥ ${tp:.3f}",
+                }
 
         # Check for trailing updates
         if current_price > trail_high:
@@ -192,10 +202,12 @@ class RiskMonitor:
             # Format output
             pnl_pct = (current_price - pos["entry_price"]) / pos["entry_price"] * 100
             prefix = "[DRY] " if dry_run else ""
-            print(f"  {prefix}#{pos['id']} {pos['side']} {pos['bucket']} "
-                  f"{pos['market_date']}  "
-                  f"entry=${pos['entry_price']:.3f} now=${current_price:.3f} "
-                  f"({pnl_pct:+.0f}%)  → {action}: {check['reason']}")
+            print(
+                f"  {prefix}#{pos['id']} {pos['side']} {pos['bucket']} "
+                f"{pos['market_date']}  "
+                f"entry=${pos['entry_price']:.3f} now=${current_price:.3f} "
+                f"({pnl_pct:+.0f}%)  → {action}: {check['reason']}"
+            )
 
             if action == "hold":
                 results.append({"position": pos, "action": action})
@@ -218,8 +230,7 @@ class RiskMonitor:
 
         return results
 
-    def _execute_exit(self, pos: dict, action: str, current_price: float,
-                      dry_run: bool) -> dict:
+    def _execute_exit(self, pos: dict, action: str, current_price: float, dry_run: bool) -> dict:
         """Execute an exit action on a position."""
         shares = pos["shares"]
         entry = pos["entry_price"]
@@ -245,17 +256,22 @@ class RiskMonitor:
         pnl = (current_price - entry) * exit_shares
 
         if dry_run:
-            print(f"         [DRY] Would {exit_type}: {exit_shares:.0f} shares "
-                  f"@ ${current_price:.3f}  pnl=${pnl:+.2f}")
+            print(
+                f"         [DRY] Would {exit_type}: {exit_shares:.0f} shares "
+                f"@ ${current_price:.3f}  pnl=${pnl:+.2f}"
+            )
             return {"status": "dry_run", "pnl": pnl}
 
         # Place market sell order
         order_id = None
         try:
             from trading.executor import market_order
+
             sell_usd = exit_shares * current_price
             resp = market_order(
-                pos["token_id"], sell_usd, "sell",
+                pos["token_id"],
+                sell_usd,
+                "sell",
                 condition_id=pos["condition_id"],
             )
             if resp:
@@ -266,8 +282,12 @@ class RiskMonitor:
 
         # Record exit
         self.pm.record_exit(
-            pos["id"], exit_type, current_price,
-            exit_shares, pnl, order_id,
+            pos["id"],
+            exit_type,
+            current_price,
+            exit_shares,
+            pnl,
+            order_id,
         )
 
         # For partial TP, update runner SL to breakeven
@@ -284,13 +304,17 @@ class RiskMonitor:
     def _price_from_snapshots(self, pos: dict) -> Optional[float]:
         """Get latest price from market_snapshots as fallback."""
         import sqlite3
+
         conn = sqlite3.connect(self.pm.db_path)
         try:
-            row = conn.execute("""
+            row = conn.execute(
+                """
                 SELECT yes_price FROM market_snapshots
                 WHERE condition_id = ?
                 ORDER BY fetch_ts DESC LIMIT 1
-            """, [pos["condition_id"]]).fetchone()
+            """,
+                [pos["condition_id"]],
+            ).fetchone()
 
             if not row:
                 return None
@@ -316,6 +340,7 @@ class RiskMonitor:
 # Risk Limits (Phase 4)
 # ----------------------------------------------------------------------
 
+
 class RiskLimits:
     """
     Pre-trade risk checks. Call can_trade() before placing any order.
@@ -328,13 +353,14 @@ class RiskLimits:
     """
 
     # Configurable limits
-    MAX_DAILY_LOSS = -500.0      # Stop trading after -$500 realized loss in a day
-    MAX_OPEN_POSITIONS = 20      # Max concurrent open positions
-    CONSECUTIVE_SL_LIMIT = 3     # Pause after 3 consecutive SL exits
-    COOLDOWN_HOURS = 1           # Hours to pause after hitting SL limit
+    MAX_DAILY_LOSS = -500.0  # Stop trading after -$500 realized loss in a day
+    MAX_OPEN_POSITIONS = 20  # Max concurrent open positions
+    CONSECUTIVE_SL_LIMIT = 3  # Pause after 3 consecutive SL exits
+    COOLDOWN_HOURS = 1  # Hours to pause after hitting SL limit
 
-    def __init__(self, position_mgr: Optional[PositionManager] = None,
-                 db_path: Optional[str] = None):
+    def __init__(
+        self, position_mgr: Optional[PositionManager] = None, db_path: Optional[str] = None
+    ):
         self.pm = position_mgr or PositionManager(db_path)
         self.db_path = self.pm.db_path
 
@@ -365,18 +391,23 @@ class RiskLimits:
         today = datetime.now().strftime("%Y-%m-%d")
         conn = sqlite3.connect(self.db_path)
         try:
-            row = conn.execute("""
+            row = conn.execute(
+                """
                 SELECT COALESCE(SUM(pnl), 0), COUNT(*)
                 FROM exits
                 WHERE date(ts) = ? AND pnl < 0
-            """, [today]).fetchone()
+            """,
+                [today],
+            ).fetchone()
 
             daily_loss = float(row[0])
             n_losses = row[1]
 
             if daily_loss < self.MAX_DAILY_LOSS:
-                return False, (f"daily loss ${daily_loss:.2f} exceeds limit "
-                              f"${self.MAX_DAILY_LOSS:.2f} ({n_losses} losing trades)")
+                return False, (
+                    f"daily loss ${daily_loss:.2f} exceeds limit "
+                    f"${self.MAX_DAILY_LOSS:.2f} ({n_losses} losing trades)"
+                )
             return True, "ok"
         finally:
             conn.close()
@@ -394,11 +425,14 @@ class RiskLimits:
         conn = sqlite3.connect(self.db_path)
         try:
             # Get the last N exits ordered by time
-            rows = conn.execute("""
+            rows = conn.execute(
+                """
                 SELECT exit_type, ts FROM exits
                 ORDER BY ts DESC
                 LIMIT ?
-            """, [self.CONSECUTIVE_SL_LIMIT]).fetchall()
+            """,
+                [self.CONSECUTIVE_SL_LIMIT],
+            ).fetchall()
 
             if len(rows) < self.CONSECUTIVE_SL_LIMIT:
                 return True, "ok"
@@ -412,6 +446,7 @@ class RiskLimits:
             last_sl_ts = rows[0][1]
             if last_sl_ts:
                 from datetime import timedelta
+
                 try:
                     last_sl = datetime.strptime(last_sl_ts, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
@@ -420,8 +455,10 @@ class RiskLimits:
                 cooldown_end = last_sl + timedelta(hours=self.COOLDOWN_HOURS)
                 if datetime.now() < cooldown_end:
                     remaining = (cooldown_end - datetime.now()).total_seconds() / 60
-                    return False, (f"{self.CONSECUTIVE_SL_LIMIT} consecutive SLs — "
-                                  f"cooldown {remaining:.0f} min remaining")
+                    return False, (
+                        f"{self.CONSECUTIVE_SL_LIMIT} consecutive SLs — "
+                        f"cooldown {remaining:.0f} min remaining"
+                    )
 
             return True, "ok"
         finally:
@@ -432,7 +469,8 @@ class RiskLimits:
         today = datetime.now().strftime("%Y-%m-%d")
         conn = sqlite3.connect(self.db_path)
         try:
-            row = conn.execute("""
+            row = conn.execute(
+                """
                 SELECT
                     COALESCE(SUM(pnl), 0) as total_pnl,
                     COALESCE(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0) as wins,
@@ -442,7 +480,9 @@ class RiskLimits:
                     SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) as n_losses
                 FROM exits
                 WHERE date(ts) = ?
-            """, [today]).fetchone()
+            """,
+                [today],
+            ).fetchone()
 
             positions = self.pm.get_open_positions()
 
@@ -456,9 +496,7 @@ class RiskLimits:
                 "n_losses": row[5] or 0,
                 "n_open": len(positions),
                 "deployed": round(sum(p["cost_basis"] for p in positions), 2),
-                "daily_loss_remaining": round(
-                    self.MAX_DAILY_LOSS - float(row[2] or 0), 2
-                ),
+                "daily_loss_remaining": round(self.MAX_DAILY_LOSS - float(row[2] or 0), 2),
             }
         finally:
             conn.close()
@@ -472,14 +510,17 @@ class RiskLimits:
         print(f"Risk Status: {status}")
         print(f"  Open positions: {stats['n_open']}/{self.MAX_OPEN_POSITIONS}")
         print(f"  Deployed: ${stats['deployed']:.2f}")
-        print(f"  Today's P&L: ${stats['realized_pnl']:+.2f} "
-              f"({stats['n_wins']}W / {stats['n_losses']}L)")
+        print(
+            f"  Today's P&L: ${stats['realized_pnl']:+.2f} "
+            f"({stats['n_wins']}W / {stats['n_losses']}L)"
+        )
         print(f"  Daily loss budget: ${stats['daily_loss_remaining']:.2f} remaining")
 
 
 # ----------------------------------------------------------------------
 # CLI
 # ----------------------------------------------------------------------
+
 
 def main():
     dry_run = "--live" not in sys.argv
@@ -496,6 +537,7 @@ def main():
     def price_from_clob(token_id):
         """Fetch live price from CLOB API."""
         from trading.executor import _get_clob_client
+
         client = _get_clob_client()
         resp = client.get_price(token_id, "sell")
         return float(resp["price"])

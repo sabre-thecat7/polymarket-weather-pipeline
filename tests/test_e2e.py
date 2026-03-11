@@ -12,8 +12,6 @@ from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import numpy as np
-import pytest
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -68,13 +66,18 @@ def _seed_era5(conn: sqlite3.Connection):
             # Realistic seasonal cycle: cold in winter, warm in summer
             seasonal = 30.0 * np.sin(2 * np.pi * (doy - 80) / 365)
             temp = 55.0 + seasonal + np.random.default_rng(year * 1000 + d).normal(0, 3)
-            rows.append((
-                f"{STATION}_ERA5",
-                dt.strftime("%Y-%m-%d"),
-                round(temp, 1),
-                None, None, None, None,
-                "era5",
-            ))
+            rows.append(
+                (
+                    f"{STATION}_ERA5",
+                    dt.strftime("%Y-%m-%d"),
+                    round(temp, 1),
+                    None,
+                    None,
+                    None,
+                    None,
+                    "era5",
+                )
+            )
     conn.executemany(
         "INSERT INTO station_daily "
         "(station, date, max_temp_f, min_temp_f, max_wind_kt, "
@@ -103,26 +106,41 @@ def _seed_training_data(conn: sqlite3.Connection):
         # Actual temperature with some noise
         actual = BASE_TEMP + rng.normal(0, 5)
 
-        actual_rows.append((
-            STATION, date_str, round(actual, 1), round(actual - 15, 1),
-            None, None, None, "iem",
-        ))
+        actual_rows.append(
+            (
+                STATION,
+                date_str,
+                round(actual, 1),
+                round(actual - 15, 1),
+                None,
+                None,
+                None,
+                "iem",
+            )
+        )
 
         for lead_hours in [0, 48]:
             # Distinct fetch_ts per lead to satisfy UNIQUE(fetch_ts, model, valid_date, city)
-            fetch_ts = (dt - timedelta(hours=lead_hours + 6)).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
+            fetch_ts = (dt - timedelta(hours=lead_hours + 6)).strftime("%Y-%m-%dT%H:%M:%SZ")
             for model in MODELS:
                 # Forecast = actual + model-specific bias + noise
-                bias = {"gfs_seamless": -1.0, "ecmwf_ifs025": -0.5,
-                        "ncep_nbm_conus": 0.3}[model]
+                bias = {"gfs_seamless": -1.0, "ecmwf_ifs025": -0.5, "ncep_nbm_conus": 0.3}[model]
                 forecast = actual + bias + rng.normal(0, 2)
-                nwp_rows.append((
-                    fetch_ts, model, date_str, lead_hours,
-                    round(forecast, 1), round(forecast - 15, 1),
-                    None, None, None, None, CITY,
-                ))
+                nwp_rows.append(
+                    (
+                        fetch_ts,
+                        model,
+                        date_str,
+                        lead_hours,
+                        round(forecast, 1),
+                        round(forecast - 15, 1),
+                        None,
+                        None,
+                        None,
+                        None,
+                        CITY,
+                    )
+                )
 
     conn.executemany(
         "INSERT INTO station_daily "
@@ -150,13 +168,22 @@ def _seed_test_day_forecasts(conn: sqlite3.Connection):
         fetch_ts = f"{TEST_DATE}T{6 + lead_hours:02d}:00:00Z"
         for model in MODELS:
             # Forecast around 57°F for test date
-            forecast = {"gfs_seamless": 56.5, "ecmwf_ifs025": 57.0,
-                        "ncep_nbm_conus": 57.8}[model]
-            rows.append((
-                fetch_ts, model, TEST_DATE, lead_hours,
-                forecast, forecast - 15,
-                None, None, None, None, CITY,
-            ))
+            forecast = {"gfs_seamless": 56.5, "ecmwf_ifs025": 57.0, "ncep_nbm_conus": 57.8}[model]
+            rows.append(
+                (
+                    fetch_ts,
+                    model,
+                    TEST_DATE,
+                    lead_hours,
+                    forecast,
+                    forecast - 15,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CITY,
+                )
+            )
     conn.executemany(
         "INSERT INTO nwp_forecasts "
         "(fetch_ts, model, valid_date, lead_hours, high_f, low_f, "
@@ -171,29 +198,88 @@ def _seed_market_snapshots(conn: sqlite3.Connection):
     """Seed market snapshot rows for TEST_DATE with realistic bucket labels."""
     fetch_ts = f"{TEST_DATE}T08:00:00Z"
     buckets = [
-        ("Will the high temperature in New York be 51°F or below on March 15?",
-         50.0, 0.05, 0.95, "cond_51below", "tok_yes_51below", "tok_no_51below"),
-        ("Will the high temperature in New York be between 52-53°F on March 15?",
-         52.5, 0.08, 0.92, "cond_5253", "tok_yes_5253", "tok_no_5253"),
-        ("Will the high temperature in New York be between 54-55°F on March 15?",
-         54.5, 0.15, 0.85, "cond_5455", "tok_yes_5455", "tok_no_5455"),
-        ("Will the high temperature in New York be between 56-57°F on March 15?",
-         56.5, 0.25, 0.75, "cond_5657", "tok_yes_5657", "tok_no_5657"),
-        ("Will the high temperature in New York be between 58-59°F on March 15?",
-         58.5, 0.20, 0.80, "cond_5859", "tok_yes_5859", "tok_no_5859"),
-        ("Will the high temperature in New York be between 60-61°F on March 15?",
-         60.5, 0.12, 0.88, "cond_6061", "tok_yes_6061", "tok_no_6061"),
-        ("Will the high temperature in New York be 62°F or higher on March 15?",
-         63.0, 0.08, 0.92, "cond_62above", "tok_yes_62above", "tok_no_62above"),
+        (
+            "Will the high temperature in New York be 51°F or below on March 15?",
+            50.0,
+            0.05,
+            0.95,
+            "cond_51below",
+            "tok_yes_51below",
+            "tok_no_51below",
+        ),
+        (
+            "Will the high temperature in New York be between 52-53°F on March 15?",
+            52.5,
+            0.08,
+            0.92,
+            "cond_5253",
+            "tok_yes_5253",
+            "tok_no_5253",
+        ),
+        (
+            "Will the high temperature in New York be between 54-55°F on March 15?",
+            54.5,
+            0.15,
+            0.85,
+            "cond_5455",
+            "tok_yes_5455",
+            "tok_no_5455",
+        ),
+        (
+            "Will the high temperature in New York be between 56-57°F on March 15?",
+            56.5,
+            0.25,
+            0.75,
+            "cond_5657",
+            "tok_yes_5657",
+            "tok_no_5657",
+        ),
+        (
+            "Will the high temperature in New York be between 58-59°F on March 15?",
+            58.5,
+            0.20,
+            0.80,
+            "cond_5859",
+            "tok_yes_5859",
+            "tok_no_5859",
+        ),
+        (
+            "Will the high temperature in New York be between 60-61°F on March 15?",
+            60.5,
+            0.12,
+            0.88,
+            "cond_6061",
+            "tok_yes_6061",
+            "tok_no_6061",
+        ),
+        (
+            "Will the high temperature in New York be 62°F or higher on March 15?",
+            63.0,
+            0.08,
+            0.92,
+            "cond_62above",
+            "tok_yes_62above",
+            "tok_no_62above",
+        ),
     ]
 
     rows = []
     for label, mid_f, yes_price, no_price, cond_id, tok_yes, tok_no in buckets:
-        rows.append((
-            fetch_ts, CITY, TEST_DATE, label, mid_f,
-            yes_price, no_price, 1000.0,
-            cond_id, tok_yes, tok_no,
-        ))
+        rows.append(
+            (
+                fetch_ts,
+                CITY,
+                TEST_DATE,
+                label,
+                mid_f,
+                yes_price,
+                no_price,
+                1000.0,
+                cond_id,
+                tok_yes,
+                tok_no,
+            )
+        )
 
     conn.executemany(
         "INSERT INTO market_snapshots "
@@ -217,8 +303,22 @@ def _seed_hourly_obs(conn: sqlite3.Connection):
             temp = 54.0 + (hour - 8) * 1.5
         else:
             temp = 63.0 - (hour - 14) * 0.5
-        rows.append((STATION, obs_time, round(temp, 1), None, None, None,
-                      None, None, None, None, None, "iem"))
+        rows.append(
+            (
+                STATION,
+                obs_time,
+                round(temp, 1),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "iem",
+            )
+        )
 
     conn.executemany(
         "INSERT INTO station_obs_hourly "
@@ -233,6 +333,7 @@ def _seed_hourly_obs(conn: sqlite3.Connection):
 # ---------------------------------------------------------------------------
 # Test
 # ---------------------------------------------------------------------------
+
 
 def test_e2e_pipeline():
     """
@@ -250,8 +351,7 @@ def test_e2e_pipeline():
 
     try:
         # Patch config.DB_PATH globally so all modules use the temp DB
-        with patch("config.DB_PATH", db_path), \
-             patch("collectors.db.DB_PATH", db_path):
+        with patch("config.DB_PATH", db_path), patch("collectors.db.DB_PATH", db_path):
             # ── Step 1: Create schema ──────────────────────────────────
             _create_db(db_path)
 
@@ -267,15 +367,11 @@ def test_e2e_pipeline():
             conn.commit()
 
             # Verify seeding
-            nwp_count = conn.execute(
-                "SELECT COUNT(*) FROM nwp_forecasts"
-            ).fetchone()[0]
+            nwp_count = conn.execute("SELECT COUNT(*) FROM nwp_forecasts").fetchone()[0]
             actual_count = conn.execute(
                 "SELECT COUNT(*) FROM station_daily WHERE source = 'iem'"
             ).fetchone()[0]
-            market_count = conn.execute(
-                "SELECT COUNT(*) FROM market_snapshots"
-            ).fetchone()[0]
+            market_count = conn.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()[0]
             era5_count = conn.execute(
                 "SELECT COUNT(*) FROM station_daily WHERE source = 'era5'"
             ).fetchone()[0]
@@ -306,31 +402,37 @@ def test_e2e_pipeline():
             buckets = load_market_buckets(TEST_DATE, city=CITY, db_path=db_path)
             assert len(buckets) == 7, f"Expected 7 buckets, got {len(buckets)}"
             assert all(
-                k in buckets[0]
-                for k in ("label", "lo", "hi", "yes_price", "condition_id")
+                k in buckets[0] for k in ("label", "lo", "hi", "yes_price", "condition_id")
             ), "Bucket missing expected keys"
 
             # Generate signals with the pre-fitted model
             result = generate_signals(
-                TEST_DATE, lead_hours=0, city=CITY,
-                db_path=db_path, bankroll=1000.0, model=model,
+                TEST_DATE,
+                lead_hours=0,
+                city=CITY,
+                db_path=db_path,
+                bankroll=1000.0,
+                model=model,
             )
 
             assert "error" not in result, f"Signal generation error: {result.get('error')}"
             assert "signals" in result, "Result should have 'signals' key"
-            assert len(result["signals"]) == 7, (
-                f"Expected 7 signals, got {len(result['signals'])}"
-            )
+            assert len(result["signals"]) == 7, f"Expected 7 signals, got {len(result['signals'])}"
 
             # Verify signal structure
             for sig in result["signals"]:
-                for key in ("bucket", "our_prob", "mkt_prob", "edge",
-                            "side", "size_usd", "condition_id"):
+                for key in (
+                    "bucket",
+                    "our_prob",
+                    "mkt_prob",
+                    "edge",
+                    "side",
+                    "size_usd",
+                    "condition_id",
+                ):
                     assert key in sig, f"Signal missing key: {key}"
                 assert 0 <= sig["our_prob"] <= 1, "our_prob out of range"
-                assert sig["side"] in ("YES", "NO", "PASS"), (
-                    f"Unexpected side: {sig['side']}"
-                )
+                assert sig["side"] in ("YES", "NO", "PASS"), f"Unexpected side: {sig['side']}"
 
             # Model info should be populated
             mi = result["model_info"]
@@ -349,8 +451,7 @@ def test_e2e_pipeline():
             pm = PositionManager(db_path=db_path)
 
             actionable = [
-                s for s in result["signals"]
-                if s["side"] in ("YES", "NO") and s["size_usd"] >= 1.0
+                s for s in result["signals"] if s["side"] in ("YES", "NO") and s["size_usd"] >= 1.0
             ]
             assert len(actionable) > 0, "Should have at least 1 actionable signal"
 
@@ -370,9 +471,7 @@ def test_e2e_pipeline():
                     orders.append(order)
 
             assert len(orders) > 0, "Should have placed at least 1 dry-run order"
-            assert all(o["status"] == "dry_run" for o in orders), (
-                "All orders should be dry_run"
-            )
+            assert all(o["status"] == "dry_run" for o in orders), "All orders should be dry_run"
 
             # Verify order_log entries were created
             conn = sqlite3.connect(db_path)
@@ -386,9 +485,7 @@ def test_e2e_pipeline():
             # Execute the same signals again — dedup in executor should
             # prevent new order_log entries (dry_run dedup in _log_order).
             conn = sqlite3.connect(db_path)
-            count_before = conn.execute(
-                "SELECT COUNT(*) FROM order_log"
-            ).fetchone()[0]
+            count_before = conn.execute("SELECT COUNT(*) FROM order_log").fetchone()[0]
             conn.close()
 
             for sig in actionable:
@@ -404,39 +501,31 @@ def test_e2e_pipeline():
                 )
 
             conn = sqlite3.connect(db_path)
-            count_after = conn.execute(
-                "SELECT COUNT(*) FROM order_log"
-            ).fetchone()[0]
+            count_after = conn.execute("SELECT COUNT(*) FROM order_log").fetchone()[0]
             conn.close()
             assert count_after == count_before, (
-                f"Dedup failed: {count_after} > {count_before} order_log rows "
-                f"after re-execution"
+                f"Dedup failed: {count_after} > {count_before} order_log rows after re-execution"
             )
 
             # ── Step 7: Live tracker ───────────────────────────────────
             from models.live_tracker import live_signals
 
             live_result = live_signals(
-                target_date=TEST_DATE, city=CITY, db_path=db_path,
+                target_date=TEST_DATE,
+                city=CITY,
+                db_path=db_path,
             )
-            assert "error" not in live_result, (
-                f"Live tracker error: {live_result.get('error')}"
-            )
+            assert "error" not in live_result, f"Live tracker error: {live_result.get('error')}"
             assert "signals" in live_result
-            assert live_result["obs"]["max_so_far"] > 0, (
-                "Should have observed a max temp"
-            )
+            assert live_result["obs"]["max_so_far"] > 0, "Should have observed a max temp"
             assert live_result["obs"]["obs_count"] > 0
 
             # With max_so_far around 63°F, the ">=62" bucket should be
             # CONFIRMED YES, and lower buckets should be CONFIRMED NO.
             confirmed = [
-                s for s in live_result["signals"]
-                if s.get("status", "").startswith("CONFIRMED")
+                s for s in live_result["signals"] if s.get("status", "").startswith("CONFIRMED")
             ]
-            assert len(confirmed) > 0, (
-                "Live tracker should have confirmed outcomes with 63°F max"
-            )
+            assert len(confirmed) > 0, "Live tracker should have confirmed outcomes with 63°F max"
 
             # ── Step 8: Risk limits ────────────────────────────────────
             from trading.risk import RiskLimits, compute_initial_tp_sl
@@ -453,9 +542,7 @@ def test_e2e_pipeline():
 
             # ── Step 9: Position creation + TP/SL ──────────────────────
             # Simulate creating a real position to verify lifecycle
-            tp, sl = compute_initial_tp_sl(
-                entry_price=0.25, model_fair_value=0.40, side="YES"
-            )
+            tp, sl = compute_initial_tp_sl(entry_price=0.25, model_fair_value=0.40, side="YES")
             assert tp > 0.25, "TP should be above entry for YES"
             assert sl < 0.25, "SL should be below entry for YES"
             assert sl > 0, "SL should be positive"
@@ -524,12 +611,12 @@ def test_e2e_pipeline():
             assert can_trade
 
             print("\n=== E2E Pipeline Test PASSED ===")
-            print(f"  Model: {len(model.models_used)} NWP models, "
-                  f"{model.n_samples} samples, R²={model.r_squared:.3f}")
-            print(f"  Posterior: {mi['posterior_mean']:.1f} ± "
-                  f"{mi['posterior_std']:.1f}°F")
-            print(f"  Signals: {len(result['signals'])} total, "
-                  f"{len(actionable)} actionable")
+            print(
+                f"  Model: {len(model.models_used)} NWP models, "
+                f"{model.n_samples} samples, R²={model.r_squared:.3f}"
+            )
+            print(f"  Posterior: {mi['posterior_mean']:.1f} ± {mi['posterior_std']:.1f}°F")
+            print(f"  Signals: {len(result['signals'])} total, {len(actionable)} actionable")
             print(f"  Orders: {len(orders)} dry-run")
             print(f"  Live tracker: {len(confirmed)} confirmed outcomes")
             print(f"  Risk: {'CLEAR' if can_trade else 'BLOCKED'}")

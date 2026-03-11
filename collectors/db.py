@@ -1,10 +1,11 @@
 """Database connection, schema init, logging helpers, and shared utilities."""
 
 import logging
-import sqlite3
 import os
+import sqlite3
 import time
 from contextlib import contextmanager
+
 from config import DB_PATH
 
 log = logging.getLogger(__name__)
@@ -208,7 +209,9 @@ def _migrate(conn):
     # Multi-city support: ensure nwp_forecasts and ensemble_forecasts have city column
     # and UNIQUE constraint includes city.
     for table, rebuild_sql in [
-        ("nwp_forecasts", """
+        (
+            "nwp_forecasts",
+            """
             CREATE TABLE {t}_new (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 fetch_ts TEXT NOT NULL, model TEXT NOT NULL, valid_date TEXT NOT NULL,
@@ -225,8 +228,11 @@ def _migrate(conn):
             ALTER TABLE {t}_new RENAME TO {t};
             CREATE INDEX idx_nwp_valid ON {t}(valid_date, model, city);
             CREATE INDEX idx_nwp_fetch ON {t}(fetch_ts);
-        """),
-        ("ensemble_forecasts", """
+        """,
+        ),
+        (
+            "ensemble_forecasts",
+            """
             CREATE TABLE {t}_new (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 fetch_ts TEXT NOT NULL, model TEXT NOT NULL, valid_date TEXT NOT NULL,
@@ -241,7 +247,8 @@ def _migrate(conn):
                 raw_response_id, COALESCE(city, 'NYC') FROM {t};
             DROP TABLE {t};
             ALTER TABLE {t}_new RENAME TO {t};
-        """),
+        """,
+        ),
     ]:
         table_sql = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", [table]
@@ -263,8 +270,7 @@ def _migrate(conn):
 def store_raw_response(conn, fetch_ts, source, model, raw_json):
     """Insert a raw API response and return its row ID."""
     cur = conn.execute(
-        "INSERT INTO raw_responses (fetch_ts, source, model, raw_json) "
-        "VALUES (?, ?, ?, ?)",
+        "INSERT INTO raw_responses (fetch_ts, source, model, raw_json) VALUES (?, ?, ?, ?)",
         (fetch_ts, source, model, raw_json),
     )
     return cur.lastrowid
@@ -283,20 +289,21 @@ def log_collection(collector, status, message="", rows=0):
 def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
     """HTTP GET with exponential backoff on 429/5xx errors."""
     import httpx
+
     for attempt in range(max_retries):
         resp = client.get(url, params=params, timeout=timeout)
         if resp.status_code == 429 or resp.status_code >= 500:
             if attempt < max_retries - 1:
-                wait = 2 ** attempt
-                log.warning("HTTP %d from %s, retrying in %ds...",
-                            resp.status_code, url, wait)
+                wait = 2**attempt
+                log.warning("HTTP %d from %s, retrying in %ds...", resp.status_code, url, wait)
                 time.sleep(wait)
                 continue
         resp.raise_for_status()
         return resp
     raise httpx.HTTPStatusError(
         f"Failed after {max_retries} retries",
-        request=resp.request, response=resp,
+        request=resp.request,
+        response=resp,
     )
 
 

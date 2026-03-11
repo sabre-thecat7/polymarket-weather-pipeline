@@ -6,12 +6,10 @@ Provides deduplication, deployed capital tracking, and P&L computation.
 """
 
 import logging
-import sqlite3
-from datetime import datetime
-from typing import Optional
-
-import sys
 import os
+import sqlite3
+import sys
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -33,8 +31,7 @@ class PositionManager:
     # Deduplication
     # ------------------------------------------------------------------
 
-    def has_position(self, market_date: str, bucket: str, side: str,
-                     city: str = "NYC") -> bool:
+    def has_position(self, market_date: str, bucket: str, side: str, city: str = "NYC") -> bool:
         """Check if we already have an active position on this bucket."""
         conn = self._conn()
         try:
@@ -80,15 +77,35 @@ class PositionManager:
                 "entry_price, shares, cost_basis, order_id, status, "
                 "model_fair_value, tp_price, sl_price, trail_high) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)",
-                [market_date, city, bucket, condition_id, token_id, side,
-                 entry_price, shares, cost_basis, order_id,
-                 model_fair_value, tp_price, sl_price, entry_price],
+                [
+                    market_date,
+                    city,
+                    bucket,
+                    condition_id,
+                    token_id,
+                    side,
+                    entry_price,
+                    shares,
+                    cost_basis,
+                    order_id,
+                    model_fair_value,
+                    tp_price,
+                    sl_price,
+                    entry_price,
+                ],
             )
             conn.commit()
             pos_id = cur.lastrowid
-            log.info("Position created: #%d %s %s %s @ %.3f (%d shares, $%.2f)",
-                     pos_id, side, bucket, market_date, entry_price, shares,
-                     cost_basis)
+            log.info(
+                "Position created: #%d %s %s %s @ %.3f (%d shares, $%.2f)",
+                pos_id,
+                side,
+                bucket,
+                market_date,
+                entry_price,
+                shares,
+                cost_basis,
+            )
             return pos_id
         finally:
             conn.close()
@@ -98,16 +115,16 @@ class PositionManager:
         conn = self._conn()
         try:
             conn.execute(
-                "UPDATE positions SET status = ?, updated_ts = datetime('now') "
-                "WHERE id = ?",
+                "UPDATE positions SET status = ?, updated_ts = datetime('now') WHERE id = ?",
                 [status, position_id],
             )
             conn.commit()
         finally:
             conn.close()
 
-    def update_trail(self, position_id: int, current_price: float,
-                     tp_price: float, sl_price: float):
+    def update_trail(
+        self, position_id: int, current_price: float, tp_price: float, sl_price: float
+    ):
         """Update trailing high and TP/SL prices."""
         conn = self._conn()
         try:
@@ -169,8 +186,14 @@ class PositionManager:
                 )
 
             conn.commit()
-            log.info("Exit recorded: position #%d %s %.0f shares @ %.3f pnl=$%.2f",
-                     position_id, exit_type, shares_exited, exit_price, pnl)
+            log.info(
+                "Exit recorded: position #%d %s %.0f shares @ %.3f pnl=$%.2f",
+                position_id,
+                exit_type,
+                shares_exited,
+                exit_price,
+                pnl,
+            )
         finally:
             conn.close()
 
@@ -191,15 +214,12 @@ class PositionManager:
         finally:
             conn.close()
 
-    def get_positions_for_date(self, market_date: str,
-                               city: str = "NYC") -> list[dict]:
+    def get_positions_for_date(self, market_date: str, city: str = "NYC") -> list[dict]:
         """All positions for a specific market date."""
         conn = self._conn()
         try:
             rows = conn.execute(
-                "SELECT * FROM positions "
-                "WHERE market_date = ? AND city = ? "
-                "ORDER BY bucket",
+                "SELECT * FROM positions WHERE market_date = ? AND city = ? ORDER BY bucket",
                 [market_date, city],
             ).fetchall()
             return [dict(r) for r in rows]
@@ -210,8 +230,10 @@ class PositionManager:
         """Sum of cost_basis for active positions."""
         conn = self._conn()
         try:
-            query = ("SELECT COALESCE(SUM(cost_basis), 0) FROM positions "
-                     "WHERE status IN ('open', 'partial_exit', 'pending')")
+            query = (
+                "SELECT COALESCE(SUM(cost_basis), 0) FROM positions "
+                "WHERE status IN ('open', 'partial_exit', 'pending')"
+            )
             params = []
             if exclude_date:
                 query += " AND market_date != ?"
@@ -225,9 +247,7 @@ class PositionManager:
         """Compute realized P&L from exits table."""
         conn = self._conn()
         try:
-            row = conn.execute(
-                "SELECT COALESCE(SUM(pnl), 0), COUNT(*) FROM exits"
-            ).fetchone()
+            row = conn.execute("SELECT COALESCE(SUM(pnl), 0), COUNT(*) FROM exits").fetchone()
             total_pnl = float(row[0])
             n_exits = row[1]
 
@@ -240,8 +260,7 @@ class PositionManager:
             return {
                 "total_pnl": round(total_pnl, 2),
                 "n_exits": n_exits,
-                "by_type": {r[0]: {"pnl": round(r[1], 2), "count": r[2]}
-                            for r in by_type},
+                "by_type": {r[0]: {"pnl": round(r[1], 2), "count": r[2]} for r in by_type},
             }
         finally:
             conn.close()
@@ -250,9 +269,7 @@ class PositionManager:
         """Get full position detail with exits."""
         conn = self._conn()
         try:
-            pos = conn.execute(
-                "SELECT * FROM positions WHERE id = ?", [position_id]
-            ).fetchone()
+            pos = conn.execute("SELECT * FROM positions WHERE id = ?", [position_id]).fetchone()
             if not pos:
                 return None
             result = dict(pos)
@@ -276,20 +293,24 @@ class PositionManager:
             print("No open positions.")
             return
 
-        print(f"{'ID':>4}  {'Date':<12} {'Side':>4}  {'Bucket':<10} "
-              f"{'Entry':>6} {'Shares':>7} {'Cost':>7} {'TP':>6} {'SL':>6} "
-              f"{'Trail':>6} {'Status':<14}")
+        print(
+            f"{'ID':>4}  {'Date':<12} {'Side':>4}  {'Bucket':<10} "
+            f"{'Entry':>6} {'Shares':>7} {'Cost':>7} {'TP':>6} {'SL':>6} "
+            f"{'Trail':>6} {'Status':<14}"
+        )
         print("-" * 95)
 
         total_cost = 0
         for p in positions:
-            tp = f"{p['tp_price']:.2f}" if p['tp_price'] else "  --"
-            sl = f"{p['sl_price']:.2f}" if p['sl_price'] else "  --"
-            th = f"{p['trail_high']:.2f}" if p['trail_high'] else "  --"
-            print(f"{p['id']:>4}  {p['market_date']:<12} {p['side']:>4}  "
-                  f"{p['bucket']:<10} {p['entry_price']:>5.3f} "
-                  f"{p['shares']:>7.0f} ${p['cost_basis']:>6.2f} "
-                  f"{tp:>6} {sl:>6} {th:>6} {p['status']:<14}")
+            tp = f"{p['tp_price']:.2f}" if p["tp_price"] else "  --"
+            sl = f"{p['sl_price']:.2f}" if p["sl_price"] else "  --"
+            th = f"{p['trail_high']:.2f}" if p["trail_high"] else "  --"
+            print(
+                f"{p['id']:>4}  {p['market_date']:<12} {p['side']:>4}  "
+                f"{p['bucket']:<10} {p['entry_price']:>5.3f} "
+                f"{p['shares']:>7.0f} ${p['cost_basis']:>6.2f} "
+                f"{tp:>6} {sl:>6} {th:>6} {p['status']:<14}"
+            )
             total_cost += p["cost_basis"]
 
         print(f"\nTotal deployed: ${total_cost:.2f}")

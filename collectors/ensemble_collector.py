@@ -6,15 +6,15 @@ Models: GEFS (31 members), ECMWF ENS (51 members) — fetched every 6 hours.
 import json
 import logging
 import math
-import sys
 import os
+import sys
 from datetime import datetime, timezone
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from collectors.db import fetch_with_retry, log_collection, open_db, store_raw_response
 from config import CITIES, ENSEMBLE_MODELS, USER_AGENT
-from collectors.db import open_db, log_collection, store_raw_response, fetch_with_retry
 
 log = logging.getLogger(__name__)
 
@@ -56,29 +56,33 @@ def fetch_ensemble(client, model, city_cfg):
     for i, date in enumerate(dates):
         members = member_values_by_day[i]
         if not members:
-            rows.append({
-                "valid_date": date,
-                "member_count": 0,
-                "high_mean_f": None,
-                "high_min_f": None,
-                "high_max_f": None,
-                "high_spread_f": None,
-                "high_std_f": None,
-            })
+            rows.append(
+                {
+                    "valid_date": date,
+                    "member_count": 0,
+                    "high_mean_f": None,
+                    "high_min_f": None,
+                    "high_max_f": None,
+                    "high_spread_f": None,
+                    "high_std_f": None,
+                }
+            )
             continue
 
         mean_val = sum(members) / len(members)
         variance = sum((x - mean_val) ** 2 for x in members) / len(members)
 
-        rows.append({
-            "valid_date": date,
-            "member_count": len(members),
-            "high_mean_f": round(mean_val, 2),
-            "high_min_f": round(min(members), 2),
-            "high_max_f": round(max(members), 2),
-            "high_spread_f": round(max(members) - min(members), 2),
-            "high_std_f": round(math.sqrt(variance), 2),
-        })
+        rows.append(
+            {
+                "valid_date": date,
+                "member_count": len(members),
+                "high_mean_f": round(mean_val, 2),
+                "high_min_f": round(min(members), 2),
+                "high_max_f": round(max(members), 2),
+                "high_spread_f": round(max(members) - min(members), 2),
+                "high_std_f": round(math.sqrt(variance), 2),
+            }
+        )
 
     return data, rows
 
@@ -97,8 +101,11 @@ def collect_ensembles():
 
                     with open_db() as conn:
                         raw_id = store_raw_response(
-                            conn, fetch_ts, "open_meteo_ensemble",
-                            f"{model}_{city_name}", json.dumps(data)
+                            conn,
+                            fetch_ts,
+                            "open_meteo_ensemble",
+                            f"{model}_{city_name}",
+                            json.dumps(data),
                         )
                         cur = conn.executemany(
                             "INSERT OR IGNORE INTO ensemble_forecasts "
@@ -107,10 +114,19 @@ def collect_ensembles():
                             "raw_response_id, city) "
                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             [
-                                (fetch_ts, model, r["valid_date"], r["member_count"],
-                                 r["high_mean_f"], r["high_min_f"], r["high_max_f"],
-                                 r["high_spread_f"], r["high_std_f"], raw_id,
-                                 city_name)
+                                (
+                                    fetch_ts,
+                                    model,
+                                    r["valid_date"],
+                                    r["member_count"],
+                                    r["high_mean_f"],
+                                    r["high_min_f"],
+                                    r["high_max_f"],
+                                    r["high_spread_f"],
+                                    r["high_std_f"],
+                                    raw_id,
+                                    city_name,
+                                )
                                 for r in rows
                             ],
                         )
@@ -127,12 +143,17 @@ def collect_ensembles():
     status = "ok" if not errors else "error"
     msg = "; ".join(errors) if errors else ""
     log_collection("ensemble", status, msg, total_inserted)
-    log.info("Ensemble collection done: %d rows (%d cities), status=%s",
-             total_inserted, len(CITIES), status)
+    log.info(
+        "Ensemble collection done: %d rows (%d cities), status=%s",
+        total_inserted,
+        len(CITIES),
+        status,
+    )
     return total_inserted
 
 
 if __name__ == "__main__":
     from config import setup_logging
+
     setup_logging()
     collect_ensembles()

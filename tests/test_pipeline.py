@@ -6,8 +6,8 @@ Uses in-memory/temp DB and mocks — no real network requests or production data
 
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -19,16 +19,13 @@ import config
 from collectors.db import SCHEMA_SQL
 from collectors.market_collector import (
     TITLE_PATTERN,
-    BUCKET_RANGE,
-    BUCKET_BELOW,
-    BUCKET_ABOVE,
-    parse_event_meta,
-    parse_bucket_mid,
     determine_lifecycle,
+    parse_bucket_mid,
+    parse_event_meta,
 )
 
-
 # ── Helpers ──────────────────────────────────────────────────────────
+
 
 def _make_in_memory_db():
     """Create an in-memory SQLite DB with the full schema applied."""
@@ -48,6 +45,7 @@ REQUIRED_KEYS = {"lat", "lon", "tz", "primary_station", "nwp_models", "trade_ena
 # 1. Config integrity
 # =====================================================================
 
+
 class TestConfigIntegrity:
     """Verify CITIES config is complete and consistent."""
 
@@ -56,9 +54,23 @@ class TestConfigIntegrity:
 
     def test_expected_city_names(self):
         expected = {
-            "NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle",
-            "Toronto", "London", "Paris", "Munich", "Seoul", "Tokyo",
-            "Tel Aviv", "Ankara", "Lucknow", "Buenos Aires", "Sao Paulo",
+            "NYC",
+            "Chicago",
+            "Dallas",
+            "Miami",
+            "Atlanta",
+            "Seattle",
+            "Toronto",
+            "London",
+            "Paris",
+            "Munich",
+            "Seoul",
+            "Tokyo",
+            "Tel Aviv",
+            "Ankara",
+            "Lucknow",
+            "Buenos Aires",
+            "Sao Paulo",
             "Wellington",
         }
         assert set(config.CITIES.keys()) == expected
@@ -83,9 +95,7 @@ class TestConfigIntegrity:
         seen = {}
         for name, cfg in config.CITIES.items():
             ps = cfg["primary_station"]
-            assert ps not in seen, (
-                f"Duplicate primary_station {ps}: {seen[ps]} and {name}"
-            )
+            assert ps not in seen, f"Duplicate primary_station {ps}: {seen[ps]} and {name}"
             seen[ps] = name
 
     @pytest.mark.parametrize("city", config.CITIES.keys())
@@ -113,26 +123,21 @@ class TestConfigIntegrity:
 # 2. Market title parsing
 # =====================================================================
 
+
 class TestMarketTitleParsing:
     """Test regex patterns and parse functions from market_collector."""
 
     def test_parse_fahrenheit_title_nyc(self):
         # The regex (.+?) on (.+)\? captures city and everything after "on "
-        title = (
-            "Will the highest temperature in New York City on March 10?"
-        )
+        title = "Will the highest temperature in New York City on March 10?"
         match = TITLE_PATTERN.search(title)
         assert match is not None
         assert match.group(1).strip() == "New York City"
         assert match.group(2).strip() == "March 10"
 
     def test_parse_event_meta_nyc(self):
-        event = {
-            "title": "Will the highest temperature in New York City on March 10?"
-        }
-        with patch(
-            "collectors.market_collector.datetime"
-        ) as mock_dt:
+        event = {"title": "Will the highest temperature in New York City on March 10?"}
+        with patch("collectors.market_collector.datetime") as mock_dt:
             mock_now = datetime(2026, 3, 10, 12, 0, 0, tzinfo=timezone.utc)
             mock_dt.now.return_value = mock_now
             mock_dt.strptime = datetime.strptime
@@ -141,19 +146,13 @@ class TestMarketTitleParsing:
         assert market_date == "2026-03-10"
 
     def test_parse_celsius_title_london(self):
-        title = (
-            "Will the highest temperature in London "
-            "on March 12 be between 10-11°C...?"
-        )
+        title = "Will the highest temperature in London on March 12 be between 10-11°C...?"
         match = TITLE_PATTERN.search(title)
         assert match is not None
         assert match.group(1).strip() == "London"
 
     def test_parse_celsius_title_tokyo(self):
-        title = (
-            "Will the highest temperature in Tokyo "
-            "on April 1 be between 18-19°C...?"
-        )
+        title = "Will the highest temperature in Tokyo on April 1 be between 18-19°C...?"
         match = TITLE_PATTERN.search(title)
         assert match is not None
         assert match.group(1).strip() == "Tokyo"
@@ -181,12 +180,8 @@ class TestMarketTitleParsing:
         assert result is None
 
     def test_unknown_city_graceful(self):
-        event = {
-            "title": "Will the highest temperature in Atlantis on March 10?"
-        }
-        with patch(
-            "collectors.market_collector.datetime"
-        ) as mock_dt:
+        event = {"title": "Will the highest temperature in Atlantis on March 10?"}
+        with patch("collectors.market_collector.datetime") as mock_dt:
             mock_now = datetime(2026, 3, 10, 12, 0, 0, tzinfo=timezone.utc)
             mock_dt.now.return_value = mock_now
             mock_dt.strptime = datetime.strptime
@@ -206,8 +201,8 @@ class TestMarketTitleParsing:
 # 3. Lifecycle determination
 # =====================================================================
 
-class TestLifecycleDetermination:
 
+class TestLifecycleDetermination:
     def test_d0(self):
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         assert determine_lifecycle(today) == "D-0"
@@ -235,6 +230,7 @@ class TestLifecycleDetermination:
 # 4. DB schema
 # =====================================================================
 
+
 class TestDBSchema:
     """Verify schema creates all expected tables and constraints."""
 
@@ -255,9 +251,7 @@ class TestDBSchema:
         conn = _make_in_memory_db()
         tables = {
             row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         missing = self.EXPECTED_TABLES - tables
         assert not missing, f"Missing tables: {missing}"
@@ -283,8 +277,19 @@ class TestDBSchema:
 
     def test_nwp_unique_constraint_prevents_duplicates(self):
         conn = _make_in_memory_db()
-        row = ("2026-03-10T12:00:00Z", "gfs_seamless", "2026-03-11", 24, 55.0,
-               35.0, 15.0, 270, 0.0, None, "NYC")
+        row = (
+            "2026-03-10T12:00:00Z",
+            "gfs_seamless",
+            "2026-03-11",
+            24,
+            55.0,
+            35.0,
+            15.0,
+            270,
+            0.0,
+            None,
+            "NYC",
+        )
         conn.execute(
             "INSERT INTO nwp_forecasts "
             "(fetch_ts, model, valid_date, lead_hours, high_f, low_f, "
@@ -309,9 +314,21 @@ class TestDBSchema:
 
     def test_market_snapshots_unique_constraint(self):
         conn = _make_in_memory_db()
-        row = ("2026-03-10T12:00:00Z", "NYC", "2026-03-11", "42-43°F",
-               42.5, 0.15, 0.85, 1000.0, "cond123", "tok_yes", "tok_no",
-               "D-1", 0)
+        row = (
+            "2026-03-10T12:00:00Z",
+            "NYC",
+            "2026-03-11",
+            "42-43°F",
+            42.5,
+            0.15,
+            0.85,
+            1000.0,
+            "cond123",
+            "tok_yes",
+            "tok_no",
+            "D-1",
+            0,
+        )
         conn.execute(
             "INSERT INTO market_snapshots "
             "(fetch_ts, city, market_date, bucket_label, bucket_mid_f, yes_price, "
@@ -338,8 +355,20 @@ class TestDBSchema:
 
     def test_station_obs_hourly_unique_constraint(self):
         conn = _make_in_memory_db()
-        row = ("KLGA", "2026-03-10T14:00:00", 55.0, 40.0, 270, 10.0,
-               None, 1013.0, 10.0, "CLR", None, "iem")
+        row = (
+            "KLGA",
+            "2026-03-10T14:00:00",
+            55.0,
+            40.0,
+            270,
+            10.0,
+            None,
+            1013.0,
+            10.0,
+            "CLR",
+            None,
+            "iem",
+        )
         conn.execute(
             "INSERT INTO station_obs_hourly "
             "(station, obs_time, temp_f, dewpoint_f, wind_dir, wind_speed_kt, "
@@ -364,8 +393,18 @@ class TestDBSchema:
     def test_nwp_allows_different_cities_same_key(self):
         """Same (fetch_ts, model, valid_date) but different city should both insert."""
         conn = _make_in_memory_db()
-        base = ("2026-03-10T12:00:00Z", "gfs_seamless", "2026-03-11", 24,
-                55.0, 35.0, 15.0, 270, 0.0, None)
+        base = (
+            "2026-03-10T12:00:00Z",
+            "gfs_seamless",
+            "2026-03-11",
+            24,
+            55.0,
+            35.0,
+            15.0,
+            270,
+            0.0,
+            None,
+        )
         conn.execute(
             "INSERT INTO nwp_forecasts "
             "(fetch_ts, model, valid_date, lead_hours, high_f, low_f, "
@@ -389,6 +428,7 @@ class TestDBSchema:
 # =====================================================================
 # 5. Scheduler job configuration
 # =====================================================================
+
 
 class TestSchedulerConfig:
     """Verify scheduler defines all expected jobs with reasonable intervals."""
@@ -464,67 +504,80 @@ class TestSchedulerConfig:
 # 6. Multi-city model initialization
 # =====================================================================
 
+
 class TestBayesianModelInit:
     """Test BayesianTempModel city-specific initialization (no fitting)."""
 
     def test_nyc_includes_hrrr(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="NYC")
         assert "ncep_hrrr_conus" in m.candidate_models
 
     def test_nyc_includes_nbm(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="NYC")
         assert "ncep_nbm_conus" in m.candidate_models
 
     def test_london_includes_ukmo_ukv(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="London")
         assert "ukmo_ukv" in m.candidate_models
 
     def test_london_includes_icon_eu(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="London")
         assert "icon_eu" in m.candidate_models
 
     def test_seoul_includes_kma_ldps(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="Seoul")
         assert "kma_ldps" in m.candidate_models
 
     def test_seoul_includes_jma_msm(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="Seoul")
         assert "jma_msm" in m.candidate_models
 
     def test_tokyo_includes_jma_msm(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="Tokyo")
         assert "jma_msm" in m.candidate_models
 
     def test_munich_includes_icon_d2(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="Munich")
         assert "icon_d2" in m.candidate_models
 
     def test_paris_includes_arome(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="Paris")
         assert "arome_seamless" in m.candidate_models
 
     def test_toronto_includes_gem_regional(self):
         from models.bayesian_temp import BayesianTempModel
+
         m = BayesianTempModel(city="Toronto")
         assert "gem_regional" in m.candidate_models
 
     def test_invalid_city_raises_valueerror(self):
         from models.bayesian_temp import BayesianTempModel
+
         with pytest.raises(ValueError, match="Unknown city"):
             BayesianTempModel(city="invalid")
 
     def test_all_cities_can_init(self):
         """Every configured city should initialize without error."""
         from models.bayesian_temp import BayesianTempModel
+
         for city in config.CITIES:
             m = BayesianTempModel(city=city)
             assert m.city == city
@@ -532,6 +585,7 @@ class TestBayesianModelInit:
 
     def test_candidate_models_no_duplicates(self):
         from models.bayesian_temp import BayesianTempModel
+
         for city in config.CITIES:
             m = BayesianTempModel(city=city)
             assert len(m.candidate_models) == len(set(m.candidate_models)), (
@@ -540,6 +594,7 @@ class TestBayesianModelInit:
 
     def test_station_matches_config(self):
         from models.bayesian_temp import BayesianTempModel
+
         for city in config.CITIES:
             m = BayesianTempModel(city=city)
             assert m.station == config.CITIES[city]["primary_station"]

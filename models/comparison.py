@@ -22,20 +22,37 @@ from scipy.stats import norm
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
-from models.bayesian_temp import BayesianTempModel, LEAD_HOURS
+from models.bayesian_temp import BayesianTempModel
 
 # Standard 2-deg-F evaluation buckets.
 EVAL_BUCKETS = [
     ("<30", -np.inf, 30),
-    ("30-31", 30, 32), ("32-33", 32, 34), ("34-35", 34, 36),
-    ("36-37", 36, 38), ("38-39", 38, 40), ("40-41", 40, 42),
-    ("42-43", 42, 44), ("44-45", 44, 46), ("46-47", 46, 48),
-    ("48-49", 48, 50), ("50-51", 50, 52), ("52-53", 52, 54),
-    ("54-55", 54, 56), ("56-57", 56, 58), ("58-59", 58, 60),
-    ("60-61", 60, 62), ("62-63", 62, 64), ("64-65", 64, 66),
-    ("66-67", 66, 68), ("68-69", 68, 70), ("70-71", 70, 72),
-    ("72-73", 72, 74), ("74-75", 74, 76), ("76-77", 76, 78),
-    ("78-79", 78, 80), ("80+", 80, np.inf),
+    ("30-31", 30, 32),
+    ("32-33", 32, 34),
+    ("34-35", 34, 36),
+    ("36-37", 36, 38),
+    ("38-39", 38, 40),
+    ("40-41", 40, 42),
+    ("42-43", 42, 44),
+    ("44-45", 44, 46),
+    ("46-47", 46, 48),
+    ("48-49", 48, 50),
+    ("50-51", 50, 52),
+    ("52-53", 52, 54),
+    ("54-55", 54, 56),
+    ("56-57", 56, 58),
+    ("58-59", 58, 60),
+    ("60-61", 60, 62),
+    ("62-63", 62, 64),
+    ("64-65", 64, 66),
+    ("66-67", 66, 68),
+    ("68-69", 68, 70),
+    ("70-71", 70, 72),
+    ("72-73", 72, 74),
+    ("74-75", 74, 76),
+    ("76-77", 76, 78),
+    ("78-79", 78, 80),
+    ("80+", 80, np.inf),
 ]
 
 MIN_OBS_FOR_CITY = 8  # need at least this many observations to include a city
@@ -49,7 +66,8 @@ def load_comparison_data(city, db_path=None):
 
     conn = sqlite3.connect(db_path)
     try:
-        rows = conn.execute("""
+        rows = conn.execute(
+            """
             SELECT f.valid_date, f.lead_hours, f.model, f.high_f, s.max_temp_f
             FROM nwp_forecasts f
             JOIN station_daily s
@@ -60,7 +78,9 @@ def load_comparison_data(city, db_path=None):
               AND f.lead_hours IS NOT NULL
               AND f.city = ?
             ORDER BY f.valid_date, f.lead_hours, f.model
-        """, [station, city]).fetchall()
+        """,
+            [station, city],
+        ).fetchall()
     finally:
         conn.close()
 
@@ -129,12 +149,14 @@ def _run_city(city, out):
     for (date, lead), forecasts in grouped.items():
         if len(forecasts) < 2:
             continue
-        obs_list.append({
-            "date": date,
-            "lead": lead,
-            "forecasts": forecasts,
-            "actual": actuals[(date, lead)],
-        })
+        obs_list.append(
+            {
+                "date": date,
+                "lead": lead,
+                "forecasts": forecasts,
+                "actual": actuals[(date, lead)],
+            }
+        )
     obs_list.sort(key=lambda o: (o["date"], o["lead"]))
 
     if len(obs_list) < MIN_OBS_FOR_CITY:
@@ -243,8 +265,7 @@ def run_comparison():
         print(msg)
         return
 
-    out.write(f"Cities with data: {', '.join(city_results.keys())} "
-              f"({len(city_results)} total)\n\n")
+    out.write(f"Cities with data: {', '.join(city_results.keys())} ({len(city_results)} total)\n\n")
 
     method_order = ["Climatology", "Equal-wt NWP", "Stage2 Bayesian"]
 
@@ -256,8 +277,9 @@ def run_comparison():
     out.write("-" * 90 + "\n\n")
 
     # Per-city summary
-    out.write(f"{'City':>16s}  {'Method':>18s}  {'MAE':>6s}  {'RMSE':>6s}  "
-              f"{'Bias':>6s}  {'N':>5s}\n")
+    out.write(
+        f"{'City':>16s}  {'Method':>18s}  {'MAE':>6s}  {'RMSE':>6s}  {'Bias':>6s}  {'N':>5s}\n"
+    )
     out.write("-" * 62 + "\n")
 
     # Aggregate across all cities
@@ -272,9 +294,11 @@ def run_comparison():
             if not all_errors:
                 continue
             e = np.array(all_errors)
-            out.write(f"{city_name:>16s}  {method:>18s}  {np.mean(np.abs(e)):>5.2f}"
-                      f"  {np.sqrt(np.mean(e**2)):>5.2f}"
-                      f"  {np.mean(e):>+5.2f}  {len(e):>5d}\n")
+            out.write(
+                f"{city_name:>16s}  {method:>18s}  {np.mean(np.abs(e)):>5.2f}"
+                f"  {np.sqrt(np.mean(e**2)):>5.2f}"
+                f"  {np.mean(e):>+5.2f}  {len(e):>5d}\n"
+            )
         out.write("\n")
 
     # Aggregate totals
@@ -286,29 +310,33 @@ def run_comparison():
         if not all_errors:
             continue
         e = np.array(all_errors)
-        out.write(f"{'':>16s}  {method:>18s}  {np.mean(np.abs(e)):>5.2f}"
-                  f"  {np.sqrt(np.mean(e**2)):>5.2f}"
-                  f"  {np.mean(e):>+5.2f}  {len(e):>5d}\n")
+        out.write(
+            f"{'':>16s}  {method:>18s}  {np.mean(np.abs(e)):>5.2f}"
+            f"  {np.sqrt(np.mean(e**2)):>5.2f}"
+            f"  {np.mean(e):>+5.2f}  {len(e):>5d}\n"
+        )
 
     # Per-lead breakdown (aggregate)
-    all_leads = sorted(set(
-        lead for res in city_results.values() for lead in res["leads"]
-    ))
+    all_leads = sorted(set(lead for res in city_results.values() for lead in res["leads"]))
     for lead in all_leads:
         out.write(f"\n  D-{lead // 24} (lead={lead}h):\n")
-        out.write(f"  {'City':>16s}  {'Method':>18s}  {'MAE':>6s}  {'RMSE':>6s}  "
-                  f"{'Bias':>6s}  {'N':>5s}\n")
-        out.write(f"  {'-'*60}\n")
+        out.write(
+            f"  {'City':>16s}  {'Method':>18s}  {'MAE':>6s}  {'RMSE':>6s}  "
+            f"{'Bias':>6s}  {'N':>5s}\n"
+        )
+        out.write(f"  {'-' * 60}\n")
         for city_name, res in city_results.items():
             for method in method_order:
                 errors = res["point_errors"][method][lead]
                 if not errors:
                     continue
                 e = np.array(errors)
-                out.write(f"  {city_name:>16s}  {method:>18s}  "
-                          f"{np.mean(np.abs(e)):>5.2f}"
-                          f"  {np.sqrt(np.mean(e**2)):>5.2f}"
-                          f"  {np.mean(e):>+5.2f}  {len(e):>5d}\n")
+                out.write(
+                    f"  {city_name:>16s}  {method:>18s}  "
+                    f"{np.mean(np.abs(e)):>5.2f}"
+                    f"  {np.sqrt(np.mean(e**2)):>5.2f}"
+                    f"  {np.mean(e):>+5.2f}  {len(e):>5d}\n"
+                )
 
         # Aggregate for this lead
         out.write(f"  {'--- ALL ---':>16s}\n")
@@ -317,9 +345,11 @@ def run_comparison():
             if not errors:
                 continue
             e = np.array(errors)
-            out.write(f"  {'':>16s}  {method:>18s}  {np.mean(np.abs(e)):>5.2f}"
-                      f"  {np.sqrt(np.mean(e**2)):>5.2f}"
-                      f"  {np.mean(e):>+5.2f}  {len(e):>5d}\n")
+            out.write(
+                f"  {'':>16s}  {method:>18s}  {np.mean(np.abs(e)):>5.2f}"
+                f"  {np.sqrt(np.mean(e**2)):>5.2f}"
+                f"  {np.mean(e):>+5.2f}  {len(e):>5d}\n"
+            )
 
     # ==================================================================
     # SECTION 2: PROBABILITY CALIBRATION SCORES
@@ -329,8 +359,7 @@ def run_comparison():
     out.write("-" * 90 + "\n\n")
 
     prob_methods = ["Climatology", "Stage2 Bayesian"]
-    out.write(f"{'City':>16s}  {'Method':>18s}  {'Brier':>7s}  {'LogScr':>7s}  "
-              f"{'N':>5s}\n")
+    out.write(f"{'City':>16s}  {'Method':>18s}  {'Brier':>7s}  {'LogScr':>7s}  {'N':>5s}\n")
     out.write("-" * 60 + "\n")
 
     agg_prob = defaultdict(lambda: defaultdict(list))
@@ -345,8 +374,10 @@ def run_comparison():
                 continue
             briers = [s[0] for s in all_scores]
             logs = [s[1] for s in all_scores]
-            out.write(f"{city_name:>16s}  {method:>18s}  {np.mean(briers):>6.4f}  "
-                      f"{np.mean(logs):>6.3f}  {len(all_scores):>5d}\n")
+            out.write(
+                f"{city_name:>16s}  {method:>18s}  {np.mean(briers):>6.4f}  "
+                f"{np.mean(logs):>6.3f}  {len(all_scores):>5d}\n"
+            )
         out.write("\n")
 
     # Aggregate
@@ -359,22 +390,26 @@ def run_comparison():
             continue
         briers = [s[0] for s in all_scores]
         logs = [s[1] for s in all_scores]
-        out.write(f"{'':>16s}  {method:>18s}  {np.mean(briers):>6.4f}  "
-                  f"{np.mean(logs):>6.3f}  {len(all_scores):>5d}\n")
+        out.write(
+            f"{'':>16s}  {method:>18s}  {np.mean(briers):>6.4f}  "
+            f"{np.mean(logs):>6.3f}  {len(all_scores):>5d}\n"
+        )
 
     # Per-lead aggregate
     for lead in all_leads:
         out.write(f"\n  D-{lead // 24} (lead={lead}h):\n")
         out.write(f"  {'Method':>18s}  {'Brier':>7s}  {'LogScr':>7s}  {'N':>5s}\n")
-        out.write(f"  {'-'*40}\n")
+        out.write(f"  {'-' * 40}\n")
         for method in prob_methods:
             scores = agg_prob[method].get(lead, [])
             if not scores:
                 continue
             briers = [s[0] for s in scores]
             logs = [s[1] for s in scores]
-            out.write(f"  {method:>18s}  {np.mean(briers):>6.4f}  "
-                      f"{np.mean(logs):>6.3f}  {len(scores):>5d}\n")
+            out.write(
+                f"  {method:>18s}  {np.mean(briers):>6.4f}  "
+                f"{np.mean(logs):>6.3f}  {len(scores):>5d}\n"
+            )
 
     # ==================================================================
     # SECTION 3: CALIBRATION RELIABILITY
@@ -397,9 +432,8 @@ def run_comparison():
             continue
         data = agg_cal[method]
         out.write(f"\n  {method} (all cities combined):\n")
-        out.write(f"  {'Bin':>10s}  {'Pred':>7s}  {'Actual':>7s}  "
-                  f"{'Diff':>7s}  {'N':>6s}\n")
-        out.write(f"  {'-'*44}\n")
+        out.write(f"  {'Bin':>10s}  {'Pred':>7s}  {'Actual':>7s}  {'Diff':>7s}  {'N':>6s}\n")
+        out.write(f"  {'-' * 44}\n")
 
         for (lo, hi), label in zip(cal_bins, cal_labels):
             in_bin = [(p, h) for p, h in data if lo <= p < hi]
@@ -410,8 +444,10 @@ def run_comparison():
             diff = pred_avg - actual_freq
             n = len(in_bin)
             overunder = "OVER" if diff > 0.03 else "UNDER" if diff < -0.03 else "ok"
-            out.write(f"  {label:>10s}  {pred_avg:>6.1%}  {actual_freq:>6.1%}  "
-                      f"{diff:>+6.1%}  {n:>6d}  {overunder}\n")
+            out.write(
+                f"  {label:>10s}  {pred_avg:>6.1%}  {actual_freq:>6.1%}  "
+                f"{diff:>+6.1%}  {n:>6d}  {overunder}\n"
+            )
 
     # ==================================================================
     # SECTION 4: LOO CROSS-VALIDATION
@@ -427,13 +463,17 @@ def run_comparison():
             continue
         ov = cv["overall"]
         out.write(f"\n  {city_name} (models: {', '.join(res['models_used'])}):\n")
-        out.write(f"    Overall: MAE={ov['mae']:.2f}  RMSE={ov['rmse']:.2f}  "
-                  f"Bias={ov['bias']:+.2f}  N={ov['n']}\n")
+        out.write(
+            f"    Overall: MAE={ov['mae']:.2f}  RMSE={ov['rmse']:.2f}  "
+            f"Bias={ov['bias']:+.2f}  N={ov['n']}\n"
+        )
         for lh in sorted(cv["by_lead"]):
             bl = cv["by_lead"][lh]
-            out.write(f"    D-{lh // 24}:     MAE={bl['mae']:.2f}  "
-                      f"RMSE={bl['rmse']:.2f}  Bias={bl['bias']:+.2f}  "
-                      f"N={bl['n']}\n")
+            out.write(
+                f"    D-{lh // 24}:     MAE={bl['mae']:.2f}  "
+                f"RMSE={bl['rmse']:.2f}  Bias={bl['bias']:+.2f}  "
+                f"N={bl['n']}\n"
+            )
 
     # ==================================================================
     # SECTION 5: SUMMARY
@@ -442,9 +482,11 @@ def run_comparison():
     out.write("SECTION 5: OVERALL SUMMARY\n")
     out.write("-" * 90 + "\n\n")
 
-    out.write(f"  {'Method':>18s}  {'MAE':>6s}  {'RMSE':>6s}  {'Bias':>6s}  "
-              f"{'Brier':>7s}  {'LogScr':>7s}\n")
-    out.write(f"  {'-'*60}\n")
+    out.write(
+        f"  {'Method':>18s}  {'MAE':>6s}  {'RMSE':>6s}  {'Bias':>6s}  "
+        f"{'Brier':>7s}  {'LogScr':>7s}\n"
+    )
+    out.write(f"  {'-' * 60}\n")
 
     for method in method_order:
         all_errors = []
@@ -459,17 +501,21 @@ def run_comparison():
             continue
         e = np.array(all_errors)
         mae = np.mean(np.abs(e))
-        rmse = np.sqrt(np.mean(e ** 2))
+        rmse = np.sqrt(np.mean(e**2))
         bias = np.mean(e)
 
         if all_prob:
             brier = np.mean([s[0] for s in all_prob])
             logscore = np.mean([s[1] for s in all_prob])
-            out.write(f"  {method:>18s}  {mae:>5.2f}  {rmse:>5.2f}  "
-                      f"{bias:>+5.2f}  {brier:>6.4f}  {logscore:>6.3f}\n")
+            out.write(
+                f"  {method:>18s}  {mae:>5.2f}  {rmse:>5.2f}  "
+                f"{bias:>+5.2f}  {brier:>6.4f}  {logscore:>6.3f}\n"
+            )
         else:
-            out.write(f"  {method:>18s}  {mae:>5.2f}  {rmse:>5.2f}  "
-                      f"{bias:>+5.2f}  {'n/a':>7s}  {'n/a':>7s}\n")
+            out.write(
+                f"  {method:>18s}  {mae:>5.2f}  {rmse:>5.2f}  "
+                f"{bias:>+5.2f}  {'n/a':>7s}  {'n/a':>7s}\n"
+            )
 
     # Improvement of Stage2 over Climatology
     clim_errors = []
@@ -483,11 +529,12 @@ def run_comparison():
         clim_mae = np.mean(np.abs(clim_errors))
         s2_mae = np.mean(np.abs(s2_errors))
         improvement = (clim_mae - s2_mae) / clim_mae * 100
-        out.write(f"\n  Stage2 Bayesian vs Climatology: "
-                  f"{improvement:+.1f}% MAE improvement\n")
+        out.write(f"\n  Stage2 Bayesian vs Climatology: {improvement:+.1f}% MAE improvement\n")
 
-    out.write(f"\n  Total observations across {len(city_results)} cities: "
-              f"{sum(r['n_obs'] for r in city_results.values())}\n")
+    out.write(
+        f"\n  Total observations across {len(city_results)} cities: "
+        f"{sum(r['n_obs'] for r in city_results.values())}\n"
+    )
     out.write("\n")
 
     # Print to stdout

@@ -13,12 +13,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from models.signals import kelly_fraction, tier_cap, parse_bucket_boundaries, _short_label
-
+from models.signals import _short_label, kelly_fraction, parse_bucket_boundaries, tier_cap
 
 # ------------------------------------------------------------------
 # kelly_fraction
 # ------------------------------------------------------------------
+
 
 class TestKellyFraction:
     """Kelly criterion for binary bets."""
@@ -57,10 +57,19 @@ class TestKellyFraction:
         f = kelly_fraction(0.01, 0.95)
         assert f == pytest.approx(-0.50), "Should cap at -0.50"
 
-    @pytest.mark.parametrize("our,mkt", [
-        (0.1, 0.5), (0.9, 0.5), (0.5, 0.1), (0.5, 0.9),
-        (0.01, 0.99), (0.99, 0.01), (0.3, 0.7), (0.7, 0.3),
-    ])
+    @pytest.mark.parametrize(
+        "our,mkt",
+        [
+            (0.1, 0.5),
+            (0.9, 0.5),
+            (0.5, 0.1),
+            (0.5, 0.9),
+            (0.01, 0.99),
+            (0.99, 0.01),
+            (0.3, 0.7),
+            (0.7, 0.3),
+        ],
+    )
     def test_always_within_bounds(self, our, mkt):
         f = kelly_fraction(our, mkt)
         assert -0.50 <= f <= 0.50, f"kelly={f} out of [-0.50, 0.50]"
@@ -69,6 +78,7 @@ class TestKellyFraction:
 # ------------------------------------------------------------------
 # tier_cap
 # ------------------------------------------------------------------
+
 
 class TestTierCap:
     """Tier-based position sizing caps."""
@@ -110,6 +120,7 @@ class TestTierCap:
 # ------------------------------------------------------------------
 # parse_bucket_boundaries
 # ------------------------------------------------------------------
+
 
 class TestParseBucketBoundaries:
     """Parse Polymarket bucket labels into (lo, hi) in Fahrenheit."""
@@ -160,6 +171,7 @@ class TestParseBucketBoundaries:
 # ------------------------------------------------------------------
 # _short_label
 # ------------------------------------------------------------------
+
 
 class TestShortLabel:
     """Shorten bucket labels for display."""

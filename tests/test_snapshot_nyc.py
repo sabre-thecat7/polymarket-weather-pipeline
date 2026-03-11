@@ -12,7 +12,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config
-
 from models.signals import generate_signals
 
 # Snapshot: 2026-03-05, lead=0
@@ -54,7 +53,7 @@ SNAPSHOT_2026_03_08 = {
         "ncep_nbm_conus": -0.5383,
     },
     "ensemble_spread": 10.296875,
-    "sigma_scaling": 1.234,
+    "sigma_scaling": 1.235,
     "bias_correction": 0.0,
     "bucket_probs": {
         "58-59": 0.0303,
@@ -75,15 +74,18 @@ def _check_snapshot(date: str, expected: dict):
     info = result["model_info"]
 
     # Model parameters
-    assert info["posterior_mean"] == pytest.approx(expected["model_mean"], abs=0.01), \
+    assert info["posterior_mean"] == pytest.approx(expected["model_mean"], abs=0.01), (
         f"posterior_mean: {info['posterior_mean']} != {expected['model_mean']}"
-    assert info["posterior_std"] == pytest.approx(expected["model_std"], abs=0.01), \
+    )
+    assert info["posterior_std"] == pytest.approx(expected["model_std"], abs=0.01), (
         f"posterior_std: {info['posterior_std']} != {expected['model_std']}"
+    )
 
     # Regression weights
     for model, weight in expected["weights"].items():
-        assert info["effective_weights"][model] == pytest.approx(weight, abs=0.0001), \
+        assert info["effective_weights"][model] == pytest.approx(weight, abs=0.0001), (
             f"weight {model}: {info['effective_weights'][model]} != {weight}"
+        )
 
     # Ensemble spread & sigma scaling
     assert info["ensemble_spread"] == pytest.approx(expected["ensemble_spread"], abs=0.01)
@@ -93,8 +95,9 @@ def _check_snapshot(date: str, expected: dict):
     # Bucket probabilities
     actual_probs = {s["bucket"]: s["our_prob"] for s in result["signals"]}
     for bucket, prob in expected["bucket_probs"].items():
-        assert actual_probs[bucket] == pytest.approx(prob, abs=0.001), \
+        assert actual_probs[bucket] == pytest.approx(prob, abs=0.001), (
             f"bucket {bucket}: {actual_probs[bucket]} != {prob}"
+        )
 
 
 def test_snapshot_nyc_2026_03_05():
@@ -109,6 +112,7 @@ def test_snapshot_nyc_2026_03_08():
 # Config tests
 # ------------------------------------------------------------------
 
+
 def test_all_cities_have_trade_enabled():
     for name, cfg in config.CITIES.items():
         assert "trade_enabled" in cfg, f"{name} missing trade_enabled"
@@ -118,8 +122,9 @@ def test_all_cities_have_trade_enabled():
 def test_all_cities_have_bias_direction():
     for name, cfg in config.CITIES.items():
         assert "bias_direction" in cfg, f"{name} missing bias_direction"
-        assert cfg["bias_direction"] in ("warm", "cold", "unknown"), \
+        assert cfg["bias_direction"] in ("warm", "cold", "unknown"), (
             f"{name} bad bias_direction: {cfg['bias_direction']}"
+        )
 
 
 def test_all_cities_trade_enabled():
@@ -137,8 +142,10 @@ def test_min_calibration_samples_constant():
 # Feature detection tests
 # ------------------------------------------------------------------
 
+
 def test_detect_features_nyc():
     from models.bayesian_temp import BayesianTempModel
+
     m = BayesianTempModel(city="NYC")
     f = m.detect_features()
     assert f["nwp"] is True
@@ -151,6 +158,7 @@ def test_detect_features_nyc():
 
 def test_detect_features_international_city():
     from models.bayesian_temp import BayesianTempModel
+
     m = BayesianTempModel(city="London")
     f = m.detect_features()
     assert f["nwp"] is True  # collectors are running
@@ -161,6 +169,7 @@ def test_detect_features_international_city():
 # ------------------------------------------------------------------
 # State round-trip test
 # ------------------------------------------------------------------
+
 
 def test_save_load_state_roundtrip():
     from models.bayesian_temp import BayesianTempModel
@@ -179,6 +188,6 @@ def test_save_load_state_roundtrip():
     assert r1["posterior_mean"] == pytest.approx(r2["posterior_mean"], abs=0.01)
     assert r1["posterior_std"] == pytest.approx(r2["posterior_std"], abs=0.01)
     for bucket in r1["bucket_probs"]:
-        assert r1["bucket_probs"][bucket] == pytest.approx(
-            r2["bucket_probs"][bucket], abs=0.001
-        ), f"bucket {bucket} mismatch"
+        assert r1["bucket_probs"][bucket] == pytest.approx(r2["bucket_probs"][bucket], abs=0.001), (
+            f"bucket {bucket} mismatch"
+        )

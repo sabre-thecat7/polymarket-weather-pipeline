@@ -10,7 +10,6 @@ Output: ~/polymarket/temperature_events.csv
 """
 
 import csv
-import os
 import re
 from pathlib import Path
 
@@ -88,6 +87,6 @@ if __name__ == "__main__":
     event_ids = extract_events()
     extract_markets(event_ids)
 
-    print(f"\nSaved to:")
+    print("\nSaved to:")
     print(f"  {EVENTS_OUT}")
     print(f"  {MARKETS_OUT}")

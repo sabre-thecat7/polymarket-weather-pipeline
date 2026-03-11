@@ -8,15 +8,15 @@ Usage:
 """
 
 import json
-import sys
 import os
+import sys
 from datetime import datetime, timezone
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import CITIES, USER_AGENT
 from collectors.db import get_db, init_db, log_collection, store_raw_response
+from config import CITIES, USER_AGENT
 
 ERA5_URL = "https://archive-api.open-meteo.com/v1/era5"
 
@@ -73,23 +73,22 @@ def backfill_city(city_name: str):
 
     rows = []
     for i, date in enumerate(dates):
-        rows.append((
-            era5_station,
-            date,
-            highs[i] if i < len(highs) else None,
-            lows[i] if i < len(lows) else None,
-            None,  # max_wind_kt
-            None,  # dominant_wind_dir
-            None,  # total_precip_in
-            "era5",
-        ))
+        rows.append(
+            (
+                era5_station,
+                date,
+                highs[i] if i < len(highs) else None,
+                lows[i] if i < len(lows) else None,
+                None,  # max_wind_kt
+                None,  # dominant_wind_dir
+                None,  # total_precip_in
+                "era5",
+            )
+        )
 
     conn = get_db()
     try:
-        store_raw_response(
-            conn, fetch_ts, "open_meteo_era5",
-            f"era5_{city_name}", json.dumps(data)
-        )
+        store_raw_response(conn, fetch_ts, "open_meteo_era5", f"era5_{city_name}", json.dumps(data))
         cur = conn.executemany(
             "INSERT OR IGNORE INTO station_daily "
             "(station, date, max_temp_f, min_temp_f, max_wind_kt, "
@@ -130,8 +129,7 @@ def main():
         except Exception as e:
             print(f"  {city}: ERROR — {e}")
 
-    log_collection("backfill_era5", "ok",
-                   f"{len(cities)} cities, 1960-2024", total)
+    log_collection("backfill_era5", "ok", f"{len(cities)} cities, 1960-2024", total)
     print(f"\nERA5 backfill complete: {total} total rows inserted")
 
 

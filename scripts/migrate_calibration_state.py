@@ -69,33 +69,38 @@ def _seed_nyc(conn: sqlite3.Connection):
     rolling_bias = json.dumps({str(k): v for k, v in model.rolling_bias.items()})
     rolling_n = json.dumps({str(k): v for k, v in model.rolling_n.items()})
 
-    conn.execute("""
+    conn.execute(
+        """
         INSERT OR REPLACE INTO calibration_state
         (city, tier, n_samples, models_used, intercept, regression_coefs,
          residual_std, residual_std_by_lead, delta, delta_n, delta_calibrated,
          mean_spread, rolling_bias, rolling_n, bias_direction, last_updated)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, [
-        "NYC",
-        2,  # Stage 2 (has ensemble spread calibration)
-        model.n_samples,
-        json.dumps(model.models_used),
-        model.intercept,
-        coefs,
-        model.residual_std,
-        std_by_lead,
-        model.delta,
-        model.ensemble_cal_samples,
-        1 if model.delta_calibrated else 0,
-        model.mean_spread,
-        rolling_bias,
-        rolling_n,
-        "warm",
-        datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-    ])
+    """,
+        [
+            "NYC",
+            2,  # Stage 2 (has ensemble spread calibration)
+            model.n_samples,
+            json.dumps(model.models_used),
+            model.intercept,
+            coefs,
+            model.residual_std,
+            std_by_lead,
+            model.delta,
+            model.ensemble_cal_samples,
+            1 if model.delta_calibrated else 0,
+            model.mean_spread,
+            rolling_bias,
+            rolling_n,
+            "warm",
+            datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ],
+    )
     conn.commit()
-    print(f"Seeded NYC: {model.n_samples} samples, δ={model.delta:.4f}, "
-          f"tier=2, models={model.models_used}")
+    print(
+        f"Seeded NYC: {model.n_samples} samples, δ={model.delta:.4f}, "
+        f"tier=2, models={model.models_used}"
+    )
 
 
 if __name__ == "__main__":

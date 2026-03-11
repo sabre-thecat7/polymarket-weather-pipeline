@@ -15,14 +15,16 @@ Usage:
 
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
 from models.signals import (
-    load_market_buckets, parse_bucket_boundaries, kelly_fraction,
-    tier_cap, _short_label,
+    _short_label,
+    kelly_fraction,
+    load_market_buckets,
+    tier_cap,
 )
 
 
@@ -61,7 +63,8 @@ def get_live_obs(target_date: str, city: str = "NYC", db_path: str = None) -> di
 
     conn = sqlite3.connect(db_path)
     try:
-        rows = conn.execute("""
+        rows = conn.execute(
+            """
             SELECT temp_f, obs_time, source FROM station_obs_hourly
             WHERE station = ? AND temp_f IS NOT NULL
             AND (
@@ -70,7 +73,9 @@ def get_live_obs(target_date: str, city: str = "NYC", db_path: str = None) -> di
                 OR (source = 'open_meteo' AND date(obs_time) = ?)
             )
             ORDER BY obs_time DESC
-        """, [station, target_date, offset_str, target_date, target_date]).fetchall()
+        """,
+            [station, target_date, offset_str, target_date, target_date],
+        ).fetchall()
     finally:
         conn.close()
 
@@ -148,17 +153,19 @@ def live_signals(
             # Can't confirm YES for range buckets until day is over.
 
         if not confirmed:
-            signals.append({
-                "bucket": short,
-                "mkt_prob": round(mkt_prob, 4),
-                "status": "LIVE",
-                "max_so_far": max_so_far,
-                "edge": None,
-                "side": "WAIT",
-                "size_usd": 0,
-                "condition_id": b["condition_id"],
-                "city": city,
-            })
+            signals.append(
+                {
+                    "bucket": short,
+                    "mkt_prob": round(mkt_prob, 4),
+                    "status": "LIVE",
+                    "max_so_far": max_so_far,
+                    "edge": None,
+                    "side": "WAIT",
+                    "size_usd": 0,
+                    "condition_id": b["condition_id"],
+                    "city": city,
+                }
+            )
             continue
 
         # We know the outcome. Compute edge.
@@ -170,44 +177,50 @@ def live_signals(
             kelly = kelly_fraction(0.999, mkt_prob)
             raw_size = abs(kelly) * bankroll
             size = tier_cap("YES", mkt_prob, raw_size, bankroll)  # YES cost = mkt_prob
-            signals.append({
-                "bucket": short,
-                "mkt_prob": round(mkt_prob, 4),
-                "status": "CONFIRMED YES",
-                "edge": round(edge, 4),
-                "side": "YES",
-                "size_usd": round(size, 2),
-                "condition_id": b["condition_id"],
-                "city": city,
-                "our_prob": 0.999,
-            })
+            signals.append(
+                {
+                    "bucket": short,
+                    "mkt_prob": round(mkt_prob, 4),
+                    "status": "CONFIRMED YES",
+                    "edge": round(edge, 4),
+                    "side": "YES",
+                    "size_usd": round(size, 2),
+                    "condition_id": b["condition_id"],
+                    "city": city,
+                    "our_prob": 0.999,
+                }
+            )
         elif not confirmed_yes and mkt_prob > 0.01:
             # Market hasn't fully priced in the confirmed NO.
             kelly = kelly_fraction(0.001, mkt_prob)
             raw_size = abs(kelly) * bankroll
             size = tier_cap("NO", 1.0 - mkt_prob, raw_size, bankroll)  # NO cost = 1 - yes_price
-            signals.append({
-                "bucket": short,
-                "mkt_prob": round(mkt_prob, 4),
-                "status": "CONFIRMED NO",
-                "edge": round(-mkt_prob, 4),
-                "side": "NO",
-                "size_usd": round(size, 2),
-                "condition_id": b["condition_id"],
-                "city": city,
-                "our_prob": 0.001,
-            })
+            signals.append(
+                {
+                    "bucket": short,
+                    "mkt_prob": round(mkt_prob, 4),
+                    "status": "CONFIRMED NO",
+                    "edge": round(-mkt_prob, 4),
+                    "side": "NO",
+                    "size_usd": round(size, 2),
+                    "condition_id": b["condition_id"],
+                    "city": city,
+                    "our_prob": 0.001,
+                }
+            )
         else:
-            signals.append({
-                "bucket": short,
-                "mkt_prob": round(mkt_prob, 4),
-                "status": "CONFIRMED " + ("YES" if confirmed_yes else "NO"),
-                "edge": round(edge, 4),
-                "side": "PRICED IN",
-                "size_usd": 0,
-                "condition_id": b["condition_id"],
-                "city": city,
-            })
+            signals.append(
+                {
+                    "bucket": short,
+                    "mkt_prob": round(mkt_prob, 4),
+                    "status": "CONFIRMED " + ("YES" if confirmed_yes else "NO"),
+                    "edge": round(edge, 4),
+                    "side": "PRICED IN",
+                    "size_usd": 0,
+                    "condition_id": b["condition_id"],
+                    "city": city,
+                }
+            )
 
     actionable = [s for s in signals if s["side"] in ("YES", "NO")]
 
@@ -224,13 +237,14 @@ def live_signals(
 def _print_city_result(result):
     """Print live tracker output for one city."""
     obs = result["obs"]
-    print(f"Max so far: {obs['max_so_far']:.1f}°F  |  "
-          f"Latest: {obs['latest_temp']:.1f}°F at {obs['latest_time']}  |  "
-          f"Obs: {obs['obs_count']}")
+    print(
+        f"Max so far: {obs['max_so_far']:.1f}°F  |  "
+        f"Latest: {obs['latest_temp']:.1f}°F at {obs['latest_time']}  |  "
+        f"Obs: {obs['obs_count']}"
+    )
     print()
 
-    print(f"{'Bucket':>8}  {'Mkt':>6}  {'Status':>15}  {'Side':>9}  "
-          f"{'Edge':>7}  {'$Size':>7}")
+    print(f"{'Bucket':>8}  {'Mkt':>6}  {'Status':>15}  {'Side':>9}  {'Edge':>7}  {'$Size':>7}")
     print("-" * 65)
 
     for s in result["signals"]:
@@ -246,11 +260,12 @@ def _print_city_result(result):
 
     print()
     if result["actionable"]:
-        print(f"ACTIONABLE: {result['n_actionable']} confirmed outcomes "
-              f"not fully priced in!")
+        print(f"ACTIONABLE: {result['n_actionable']} confirmed outcomes not fully priced in!")
         for s in result["actionable"]:
-            print(f"  → {s['side']} {s['bucket']} at {s['mkt_prob']:.1%} "
-                  f"(edge={s['edge']:+.1%}, ${s['size_usd']:.0f})")
+            print(
+                f"  → {s['side']} {s['bucket']} at {s['mkt_prob']:.1%} "
+                f"(edge={s['edge']:+.1%}, ${s['size_usd']:.0f})"
+            )
     else:
         print("No confirmed outcomes with mispriced markets.")
 
@@ -274,8 +289,7 @@ def main():
     if city_filter:
         cities = [city_filter]
     else:
-        cities = [name for name, cfg in config.CITIES.items()
-                  if cfg.get("stations")]
+        cities = [name for name, cfg in config.CITIES.items() if cfg.get("stations")]
 
     for city in cities:
         print(f"\n=== D-0 Live Tracker: {city} {target_date} ===\n")

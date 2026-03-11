@@ -5,16 +5,16 @@ Runs every 30 minutes. Captures all active "Highest Temperature in <City>" marke
 
 import json
 import logging
+import os
 import re
 import sys
-import os
 from datetime import datetime, timezone
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from collectors.db import fetch_with_retry, log_collection, open_db
 from config import GAMMA_API, USER_AGENT
-from collectors.db import open_db, log_collection, fetch_with_retry
 
 log = logging.getLogger(__name__)
 
@@ -176,21 +176,23 @@ def collect_markets():
                     clob_token_yes = clob_tokens[0] if clob_tokens else None
                     clob_token_no = clob_tokens[1] if len(clob_tokens) > 1 else None
 
-                    rows.append([
-                        fetch_ts,
-                        city,
-                        market_date,
-                        question,
-                        bucket_mid,
-                        yes_price,
-                        no_price,
-                        volume,
-                        condition_id,
-                        clob_token_yes,
-                        lifecycle,
-                        0,  # is_favorite
-                        clob_token_no,
-                    ])
+                    rows.append(
+                        [
+                            fetch_ts,
+                            city,
+                            market_date,
+                            question,
+                            bucket_mid,
+                            yes_price,
+                            no_price,
+                            volume,
+                            condition_id,
+                            clob_token_yes,
+                            lifecycle,
+                            0,  # is_favorite
+                            clob_token_no,
+                        ]
+                    )
 
                 # Mark the highest-priced bucket as favorite
                 if rows:
@@ -254,5 +256,6 @@ def _float(val):
 
 if __name__ == "__main__":
     from config import setup_logging
+
     setup_logging()
     collect_markets()

@@ -12,16 +12,16 @@ Usage:
 """
 
 import json
-import sys
 import os
+import sys
 import time
 from datetime import datetime, timezone
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import CITIES, USER_AGENT
 from collectors.db import get_db, init_db, log_collection, store_raw_response
+from config import CITIES, USER_AGENT
 
 ERA5_URL = "https://archive-api.open-meteo.com/v1/era5"
 HISTORICAL_URL = "https://archive-api.open-meteo.com/v1/era5"
@@ -30,8 +30,18 @@ FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 
 # International cities (no IEM stations)
 INTL_CITIES = [
-    "Toronto", "London", "Paris", "Munich", "Seoul", "Tokyo",
-    "Tel Aviv", "Ankara", "Lucknow", "Buenos Aires", "Sao Paulo", "Wellington",
+    "Toronto",
+    "London",
+    "Paris",
+    "Munich",
+    "Seoul",
+    "Tokyo",
+    "Tel Aviv",
+    "Ankara",
+    "Lucknow",
+    "Buenos Aires",
+    "Sao Paulo",
+    "Wellington",
 ]
 
 ALL_CITIES = list(CITIES.keys())
@@ -80,20 +90,27 @@ def backfill_era5(city_name: str, client: httpx.Client) -> int:
 
     rows = []
     for i, date in enumerate(dates):
-        rows.append((
-            era5_station,
-            date,
-            highs[i] if i < len(highs) else None,
-            lows[i] if i < len(lows) else None,
-            None, None, None,
-            "era5",
-        ))
+        rows.append(
+            (
+                era5_station,
+                date,
+                highs[i] if i < len(highs) else None,
+                lows[i] if i < len(lows) else None,
+                None,
+                None,
+                None,
+                "era5",
+            )
+        )
 
     conn = get_db()
     try:
         store_raw_response(
-            conn, fetch_ts, "open_meteo_era5",
-            f"era5_{city_name}", json.dumps(data)[:50000],  # truncate large responses
+            conn,
+            fetch_ts,
+            "open_meteo_era5",
+            f"era5_{city_name}",
+            json.dumps(data)[:50000],  # truncate large responses
         )
         cur = conn.executemany(
             "INSERT OR IGNORE INTO station_daily "
@@ -110,13 +127,14 @@ def backfill_era5(city_name: str, client: httpx.Client) -> int:
         conn.close()
 
 
-def _fetch_with_retry(client: httpx.Client, url: str, params: dict,
-                      max_retries: int = 3) -> httpx.Response:
+def _fetch_with_retry(
+    client: httpx.Client, url: str, params: dict, max_retries: int = 3
+) -> httpx.Response:
     """Fetch with exponential backoff on 429."""
     for attempt in range(max_retries):
         resp = client.get(url, params=params)
         if resp.status_code == 429:
-            wait = 30 * (2 ** attempt)  # 30s, 60s, 120s
+            wait = 30 * (2**attempt)  # 30s, 60s, 120s
             print(f"    Rate limited, waiting {wait}s...")
             time.sleep(wait)
             continue
@@ -126,8 +144,7 @@ def _fetch_with_retry(client: httpx.Client, url: str, params: dict,
     return resp
 
 
-def backfill_actuals(city_name: str, client: httpx.Client,
-                     start_date: str = "2025-01-01") -> int:
+def backfill_actuals(city_name: str, client: httpx.Client, start_date: str = "2025-01-01") -> int:
     """
     Fetch recent daily actuals from Open-Meteo.
 
@@ -192,14 +209,18 @@ def backfill_actuals(city_name: str, client: httpx.Client,
         low = lows[i] if i < len(lows) else None
         if high is None:
             continue
-        rows.append((
-            station,
-            date,
-            high,
-            low,
-            None, None, None,
-            "open_meteo",
-        ))
+        rows.append(
+            (
+                station,
+                date,
+                high,
+                low,
+                None,
+                None,
+                None,
+                "open_meteo",
+            )
+        )
 
     conn = get_db()
     try:
@@ -253,14 +274,18 @@ def backfill_recent_actuals(city_name: str, client: httpx.Client) -> int:
         low = lows[i] if i < len(lows) else None
         if high is None:
             continue
-        rows.append((
-            station,
-            date,
-            high,
-            low,
-            None, None, None,
-            "open_meteo",
-        ))
+        rows.append(
+            (
+                station,
+                date,
+                high,
+                low,
+                None,
+                None,
+                None,
+                "open_meteo",
+            )
+        )
 
     conn = get_db()
     try:
@@ -328,9 +353,12 @@ def main():
     finally:
         client.close()
 
-    log_collection("backfill_international", "ok",
-                   f"{len(cities)} cities, era5={total_era5} actuals={total_actuals}",
-                   total_era5 + total_actuals)
+    log_collection(
+        "backfill_international",
+        "ok",
+        f"{len(cities)} cities, era5={total_era5} actuals={total_actuals}",
+        total_era5 + total_actuals,
+    )
     print(f"\nBackfill complete: ERA5={total_era5}, Actuals={total_actuals}")
 
 

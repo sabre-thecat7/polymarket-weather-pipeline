@@ -13,8 +13,8 @@ Usage:
 """
 
 import json
-import sys
 import os
+import sys
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -22,17 +22,17 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import CITIES, NWP_MODELS, USER_AGENT
 from collectors.db import get_db, init_db, log_collection, store_raw_response
+from config import CITIES, NWP_MODELS, USER_AGENT
 
 PREVIOUS_RUNS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
 
 # Lead-time suffixes: D-0 = latest run, D-1 = run from 1 day ago, etc.
 LEAD_CONFIGS = [
-    (0, ""),                  # D-0: latest model run
-    (24, "_previous_day1"),   # D-1: run from 1 day earlier
-    (48, "_previous_day2"),   # D-2: run from 2 days earlier
-    (72, "_previous_day3"),   # D-3: run from 3 days earlier
+    (0, ""),  # D-0: latest model run
+    (24, "_previous_day1"),  # D-1: run from 1 day earlier
+    (48, "_previous_day2"),  # D-2: run from 2 days earlier
+    (72, "_previous_day3"),  # D-3: run from 3 days earlier
 ]
 
 HOURLY_VARS = ["temperature_2m"]
@@ -125,12 +125,10 @@ def main():
             for idx, model in enumerate(models):
                 print(f"  {model}...")
                 try:
-                    data, daily = fetch_model_previous_runs(
-                        client, model, city_cfg
-                    )
+                    data, daily = fetch_model_previous_runs(client, model, city_cfg)
 
                     if not daily:
-                        print(f"    no data returned")
+                        print("    no data returned")
                         continue
 
                     rows = []
@@ -138,19 +136,31 @@ def main():
                         for lead_hours, high_f in daily[date].items():
                             run_day_offset = lead_hours // 24
                             dt = datetime.strptime(date, "%Y-%m-%d")
-                            run_date = (
-                                dt - timedelta(days=run_day_offset)
-                            ).strftime("%Y-%m-%dT00:00:00Z")
-                            rows.append((
-                                run_date, model, date, lead_hours, high_f,
-                                None, None, None, None,  # low, wind, wind_dir, precip
-                            ))
+                            run_date = (dt - timedelta(days=run_day_offset)).strftime(
+                                "%Y-%m-%dT00:00:00Z"
+                            )
+                            rows.append(
+                                (
+                                    run_date,
+                                    model,
+                                    date,
+                                    lead_hours,
+                                    high_f,
+                                    None,
+                                    None,
+                                    None,
+                                    None,  # low, wind, wind_dir, precip
+                                )
+                            )
 
                     conn = get_db()
                     try:
                         raw_id = store_raw_response(
-                            conn, fetch_ts, "open_meteo_previous_runs",
-                            f"{model}_{city_name}", json.dumps(data),
+                            conn,
+                            fetch_ts,
+                            "open_meteo_previous_runs",
+                            f"{model}_{city_name}",
+                            json.dumps(data),
                         )
 
                         cur = conn.executemany(
@@ -169,11 +179,9 @@ def main():
                         for r in rows:
                             lead_counts[r[3]] += 1
                         summary = ", ".join(
-                            f"D-{lh//24}({c})"
-                            for lh, c in sorted(lead_counts.items())
+                            f"D-{lh // 24}({c})" for lh, c in sorted(lead_counts.items())
                         )
-                        print(f"    {inserted} rows inserted "
-                              f"({len(rows)} fetched — {summary})")
+                        print(f"    {inserted} rows inserted ({len(rows)} fetched — {summary})")
                     finally:
                         conn.close()
 
@@ -188,9 +196,9 @@ def main():
     finally:
         client.close()
 
-    log_collection("backfill_forecasts", "ok",
-                   f"{len(cities)} cities, previous_runs D-0/D-1/D-2/D-3",
-                   total)
+    log_collection(
+        "backfill_forecasts", "ok", f"{len(cities)} cities, previous_runs D-0/D-1/D-2/D-3", total
+    )
     print(f"\nBackfill complete: {total} total forecast rows inserted")
 
 

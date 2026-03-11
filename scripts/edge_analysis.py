@@ -11,10 +11,10 @@ Usage:
 """
 
 import json
+import os
 import re
 import sqlite3
 import sys
-import os
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -161,16 +161,18 @@ def load_comparison_data():
                 continue
 
             matched += 1
-            results.append({
-                "city": r["city"],
-                "date": r["date"],
-                "lead_hours": r["lead_hours"],
-                "bucket": norm_label,
-                "market_price": market_price,
-                "model_prob": model_prob,
-                "clim_prob": clim_prob,
-                "is_actual": (model_label == actual),
-            })
+            results.append(
+                {
+                    "city": r["city"],
+                    "date": r["date"],
+                    "lead_hours": r["lead_hours"],
+                    "bucket": norm_label,
+                    "market_price": market_price,
+                    "model_prob": model_prob,
+                    "clim_prob": clim_prob,
+                    "is_actual": (model_label == actual),
+                }
+            )
 
     print(f"Matched {matched} bucket prices, {unmatched} unmatched")
     return results
@@ -187,7 +189,6 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
         print("No data after filters.")
         return
 
-    n = len(data)
     n_dates = len(set((d["city"], d["date"]) for d in data))
 
     # ── 1. Model vs Market on the ACTUAL winning bucket ──
@@ -277,11 +278,11 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
 
     if trades > 0:
         print(f"  Trades:     {trades} ({wins}W / {losses}L)")
-        print(f"  Win Rate:   {wins/trades:.1%}")
+        print(f"  Win Rate:   {wins / trades:.1%}")
         print(f"  Wagered:    ${total_wagered:,.0f}")
         print(f"  P&L:        ${total_pnl:+,.2f}")
-        print(f"  ROI:        {total_pnl/total_wagered*100:+.1f}%")
-        print(f"  Avg P&L:    ${total_pnl/trades:+.2f} per trade")
+        print(f"  ROI:        {total_pnl / total_wagered * 100:+.1f}%")
+        print(f"  Avg P&L:    ${total_pnl / trades:+.2f} per trade")
     else:
         print("  No trades above 5% edge threshold.")
 
@@ -294,15 +295,14 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
     edges = [d["model_prob"] - d["market_price"] for d in data]
     abs_edges = [abs(e) for e in edges]
 
-    print(f"  Mean edge:     {sum(edges)/len(edges):+.4f}")
-    print(f"  Mean |edge|:   {sum(abs_edges)/len(abs_edges):.4f}")
-    print(f"  Median edge:   {sorted(edges)[len(edges)//2]:+.4f}")
+    print(f"  Mean edge:     {sum(edges) / len(edges):+.4f}")
+    print(f"  Mean |edge|:   {sum(abs_edges) / len(abs_edges):.4f}")
+    print(f"  Median edge:   {sorted(edges)[len(edges) // 2]:+.4f}")
 
     # Breakdown by edge size
-    brackets = [(0.00, 0.02), (0.02, 0.05), (0.05, 0.10),
-                (0.10, 0.20), (0.20, 1.00)]
+    brackets = [(0.00, 0.02), (0.02, 0.05), (0.05, 0.10), (0.10, 0.20), (0.20, 1.00)]
     print(f"\n  {'Edge Range':<15} {'Count':>7} {'% of Total':>10}")
-    print(f"  {'-'*35}")
+    print(f"  {'-' * 35}")
     for lo, hi in brackets:
         count = sum(1 for e in abs_edges if lo <= e < hi)
         pct = count / len(abs_edges) * 100
@@ -319,7 +319,7 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
         by_city[d["city"]].append(d)
 
     print(f"  {'City':<15} {'N':>5} {'Model':>7} {'Market':>7} {'Edge':>7} {'Mkt>Clim':>8}")
-    print(f"  {'-'*52}")
+    print(f"  {'-' * 52}")
     city_edges = []
     for city in sorted(by_city):
         cd = by_city[city]
@@ -329,8 +329,10 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
         edge = m_model - m_market
         mkt_edge = m_market - m_clim
         city_edges.append((city, edge))
-        print(f"  {city:<15} {len(cd):>5} {m_model:>7.3f} {m_market:>7.3f} "
-              f"{edge:>+7.3f} {mkt_edge:>+7.3f}")
+        print(
+            f"  {city:<15} {len(cd):>5} {m_model:>7.3f} {m_market:>7.3f} "
+            f"{edge:>+7.3f} {mkt_edge:>+7.3f}"
+        )
 
     # ── 5. By lead breakdown ──
     print()
@@ -343,13 +345,13 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
         by_lead[d["lead_hours"]].append(d)
 
     print(f"  {'Lead':>6} {'N':>5} {'Model':>7} {'Market':>7} {'Edge':>7}")
-    print(f"  {'-'*38}")
+    print(f"  {'-' * 38}")
     for lead in sorted(by_lead):
         ld = by_lead[lead]
         m_model = sum(d["model_prob"] for d in ld) / len(ld)
         m_market = sum(d["market_price"] for d in ld) / len(ld)
         edge = m_model - m_market
-        print(f"  D-{lead//24:<3} {len(ld):>5} {m_model:>7.3f} {m_market:>7.3f} {edge:>+7.3f}")
+        print(f"  D-{lead // 24:<3} {len(ld):>5} {m_model:>7.3f} {m_market:>7.3f} {edge:>+7.3f}")
 
     # ── 6. Verdict ──
     print()
@@ -359,14 +361,20 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
         if overall_edge > 0.05:
             print(f"VERDICT: Model has {overall_edge:.1%} edge over market. Worth trading.")
         elif overall_edge > 0.02:
-            print(f"VERDICT: Model has {overall_edge:.1%} edge over market. Marginal — "
-                  f"may not survive fees/spread.")
+            print(
+                f"VERDICT: Model has {overall_edge:.1%} edge over market. Marginal — "
+                f"may not survive fees/spread."
+            )
         elif overall_edge > 0:
-            print(f"VERDICT: Model has {overall_edge:.1%} edge over market. Too thin — "
-                  f"fees will eat profits.")
+            print(
+                f"VERDICT: Model has {overall_edge:.1%} edge over market. Too thin — "
+                f"fees will eat profits."
+            )
         else:
-            print(f"VERDICT: Model has {overall_edge:.1%} edge (NEGATIVE). "
-                  f"Market is better than our model.")
+            print(
+                f"VERDICT: Model has {overall_edge:.1%} edge (NEGATIVE). "
+                f"Market is better than our model."
+            )
     print("=" * 70)
 
 

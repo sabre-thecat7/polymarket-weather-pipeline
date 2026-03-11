@@ -12,7 +12,6 @@ Usage:
 """
 
 import csv
-import json
 import os
 import re
 import sqlite3
@@ -21,10 +20,10 @@ from collections import defaultdict
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config
-from models.bayesian_temp import BayesianTempModel, LEAD_HOURS
-
 import numpy as np
+
+import config
+from models.bayesian_temp import LEAD_HOURS, BayesianTempModel
 
 
 def raw_model_bias_report(db_path=None):
@@ -40,10 +39,11 @@ def raw_model_bias_report(db_path=None):
     for model in models:
         print(f"\n  {model}")
         print(f"  {'Lead':>6}  {'N':>4}  {'Bias':>7}  {'MAE':>6}  {'RMSE':>6}  {'Cold%':>6}")
-        print(f"  {'-'*42}")
+        print(f"  {'-' * 42}")
 
         for lh in LEAD_HOURS:
-            rows = conn.execute("""
+            rows = conn.execute(
+                """
                 WITH best AS (
                     SELECT n.valid_date, n.high_f, s.max_temp_f,
                            ROW_NUMBER() OVER (
@@ -61,20 +61,24 @@ def raw_model_bias_report(db_path=None):
                       AND s.max_temp_f IS NOT NULL
                 )
                 SELECT high_f, max_temp_f FROM best WHERE rn = 1
-            """, [lh, model]).fetchall()
+            """,
+                [lh, model],
+            ).fetchall()
 
             if not rows:
-                print(f"  D-{lh//24:>2}:    0     --      --      --      --")
+                print(f"  D-{lh // 24:>2}:    0     --      --      --      --")
                 continue
 
             errors = np.array([r[0] - r[1] for r in rows])
             n = len(errors)
             bias = float(np.mean(errors))
             mae = float(np.mean(np.abs(errors)))
-            rmse = float(np.sqrt(np.mean(errors ** 2)))
+            rmse = float(np.sqrt(np.mean(errors**2)))
             cold_pct = float(np.sum(errors < 0)) / n
 
-            print(f"  D-{lh//24:>2}:  {n:>4}  {bias:>+6.2f}  {mae:>5.2f}  {rmse:>5.2f}  {cold_pct:>5.1%}")
+            print(
+                f"  D-{lh // 24:>2}:  {n:>4}  {bias:>+6.2f}  {mae:>5.2f}  {rmse:>5.2f}  {cold_pct:>5.1%}"
+            )
 
     conn.close()
 
@@ -84,7 +88,9 @@ def rolling_model_report(db_path=None, window_days=30):
     db_path = db_path or config.DB_PATH
     conn = sqlite3.connect(db_path)
 
-    cutoff = (datetime.now() - __import__("datetime").timedelta(days=window_days)).strftime("%Y-%m-%d")
+    cutoff = (datetime.now() - __import__("datetime").timedelta(days=window_days)).strftime(
+        "%Y-%m-%d"
+    )
 
     print(f"\n{'=' * 70}")
     print(f"ROLLING BIAS DRIFT: last {window_days} days vs all-time")
@@ -92,7 +98,8 @@ def rolling_model_report(db_path=None, window_days=30):
 
     models = config.NWP_MODELS
     for model in models:
-        rows = conn.execute("""
+        rows = conn.execute(
+            """
             WITH best AS (
                 SELECT n.valid_date, n.high_f, s.max_temp_f,
                        n.lead_hours,
@@ -112,14 +119,18 @@ def rolling_model_report(db_path=None, window_days=30):
             )
             SELECT valid_date, lead_hours, high_f, max_temp_f
             FROM best WHERE rn = 1
-        """, [model]).fetchall()
+        """,
+            [model],
+        ).fetchall()
 
         if not rows:
             continue
 
         print(f"\n  {model}")
-        print(f"  {'Lead':>6}  {'All Bias':>8}  {'All N':>5}  {'Recent Bias':>11}  {'Recent N':>8}  {'Drift':>7}")
-        print(f"  {'-'*55}")
+        print(
+            f"  {'Lead':>6}  {'All Bias':>8}  {'All N':>5}  {'Recent Bias':>11}  {'Recent N':>8}  {'Drift':>7}"
+        )
+        print(f"  {'-' * 55}")
 
         for lh in LEAD_HOURS:
             all_errs = [r[2] - r[3] for r in rows if r[1] == lh]
@@ -130,9 +141,11 @@ def rolling_model_report(db_path=None, window_days=30):
             drift = recent_bias - all_bias if recent_errs else 0
             drift_flag = " !" if abs(drift) > 1.0 else ""
 
-            print(f"  D-{lh//24:>2}:  {all_bias:>+7.2f}  {len(all_errs):>5}  "
-                  f"{recent_bias:>+10.2f}  {len(recent_errs):>8}  "
-                  f"{drift:>+6.2f}{drift_flag}")
+            print(
+                f"  D-{lh // 24:>2}:  {all_bias:>+7.2f}  {len(all_errs):>5}  "
+                f"{recent_bias:>+10.2f}  {len(recent_errs):>8}  "
+                f"{drift:>+6.2f}{drift_flag}"
+            )
 
     conn.close()
 
@@ -155,9 +168,12 @@ def polymarket_backtest():
 
     # Filter NYC resolved
     nyc_resolved = [
-        m for m in markets
-        if ("new-york" in m.get("event_slug", "").lower()
-            or "nyc" in m.get("event_slug", "").lower())
+        m
+        for m in markets
+        if (
+            "new-york" in m.get("event_slug", "").lower()
+            or "nyc" in m.get("event_slug", "").lower()
+        )
         and m.get("closed") == "True"
     ]
 
@@ -193,8 +209,13 @@ def polymarket_backtest():
             ltp = float(b.get("lastTradePrice", 0) or 0)
             label = b.get("groupItemTitle", b.get("question", ""))
             volume = float(b.get("volume", 0) or 0)
-            info = {"label": label, "volume": volume, "ltp": ltp,
-                    "is_tail": bucket_is_tail(label), "mid": bucket_mid(label)}
+            info = {
+                "label": label,
+                "volume": volume,
+                "ltp": ltp,
+                "is_tail": bucket_is_tail(label),
+                "mid": bucket_mid(label),
+            }
             all_info.append(info)
             if ltp >= 0.99:
                 winner = info
@@ -230,10 +251,22 @@ def polymarket_backtest():
     print(f"\n{'=' * 70}")
     print(f"POLYMARKET BACKTEST: {total} resolved NYC temperature events")
     print(f"{'=' * 70}")
-    print(f"\n  Favorite (by volume) won:      {fav_wins}/{total} = {fav_wins/total:.1%}" if total else "")
-    print(f"  Narrow-bucket favorite won:    {fav_narrow_wins}/{fav_narrow_total} = {fav_narrow_wins/fav_narrow_total:.1%}" if fav_narrow_total else "")
-    print(f"  Tail-bucket favorite won:      {fav_tail_wins}/{fav_tail_total} = {fav_tail_wins/fav_tail_total:.1%}" if fav_tail_total else "")
-    print(f"\n  Directional misses:")
+    print(
+        f"\n  Favorite (by volume) won:      {fav_wins}/{total} = {fav_wins / total:.1%}"
+        if total
+        else ""
+    )
+    print(
+        f"  Narrow-bucket favorite won:    {fav_narrow_wins}/{fav_narrow_total} = {fav_narrow_wins / fav_narrow_total:.1%}"
+        if fav_narrow_total
+        else ""
+    )
+    print(
+        f"  Tail-bucket favorite won:      {fav_tail_wins}/{fav_tail_total} = {fav_tail_wins / fav_tail_total:.1%}"
+        if fav_tail_total
+        else ""
+    )
+    print("\n  Directional misses:")
     print(f"    Actual WARMER than favorite:  {warm_misses}")
     print(f"    Actual COLDER than favorite:  {cold_misses}")
     if miss_gaps:
@@ -275,6 +308,7 @@ def main():
     # Store calibration if requested
     if store:
         from collectors.db import init_db
+
         init_db()
         model.store_calibration()
         print("\nCalibration stored to database.")

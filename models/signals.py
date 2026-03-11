@@ -93,7 +93,8 @@ def load_market_buckets(
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        rows = conn.execute("""
+        rows = conn.execute(
+            """
             WITH latest AS (
                 SELECT bucket_label, bucket_mid_f, yes_price, volume,
                        condition_id, clob_token_yes,
@@ -106,23 +107,27 @@ def load_market_buckets(
             )
             SELECT * FROM latest WHERE rn = 1
             ORDER BY COALESCE(bucket_mid_f, 0)
-        """, [target_date, city]).fetchall()
+        """,
+            [target_date, city],
+        ).fetchall()
     finally:
         conn.close()
 
     buckets = []
     for r in rows:
         lo, hi = parse_bucket_boundaries(r["bucket_label"], r["bucket_mid_f"])
-        buckets.append({
-            "label": r["bucket_label"],
-            "mid_f": r["bucket_mid_f"],
-            "lo": lo,
-            "hi": hi,
-            "yes_price": r["yes_price"],
-            "volume": r["volume"],
-            "condition_id": r["condition_id"],
-            "clob_token_yes": r["clob_token_yes"],
-        })
+        buckets.append(
+            {
+                "label": r["bucket_label"],
+                "mid_f": r["bucket_mid_f"],
+                "lo": lo,
+                "hi": hi,
+                "yes_price": r["yes_price"],
+                "volume": r["volume"],
+                "condition_id": r["condition_id"],
+                "clob_token_yes": r["clob_token_yes"],
+            }
+        )
 
     return buckets
 
@@ -153,8 +158,7 @@ def kelly_fraction(our_prob: float, market_prob: float) -> float:
     return max(-0.50, min(0.50, f_yes))
 
 
-def tier_cap(side: str, entry_cost: float, kelly_size: float,
-             bankroll: float) -> float:
+def tier_cap(side: str, entry_cost: float, kelly_size: float, bankroll: float) -> float:
     """
     Apply tier-based position caps.
 
@@ -205,17 +209,21 @@ def _load_deployed_capital(db_path: str, exclude_date: Optional[str] = None) -> 
             "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
         ).fetchone()
         if exists:
-            query = ("SELECT COALESCE(SUM(o.size_usd), 0) FROM order_log o "
-                     "WHERE o.status = 'dry_run' AND (o.resolved IS NULL OR o.resolved = 0)")
+            query = (
+                "SELECT COALESCE(SUM(o.size_usd), 0) FROM order_log o "
+                "WHERE o.status = 'dry_run' AND (o.resolved IS NULL OR o.resolved = 0)"
+            )
             # Exclude dry-run orders that have matching open positions
             has_positions = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
             ).fetchone()
             if has_positions:
-                query += (" AND NOT EXISTS (SELECT 1 FROM positions p "
-                          "WHERE p.market_date = o.market_date "
-                          "AND p.city = o.city AND p.bucket = o.bucket "
-                          "AND p.status = 'open')")
+                query += (
+                    " AND NOT EXISTS (SELECT 1 FROM positions p "
+                    "WHERE p.market_date = o.market_date "
+                    "AND p.city = o.city AND p.bucket = o.bucket "
+                    "AND p.status = 'open')"
+                )
             params = []
             if exclude_date:
                 query += " AND o.market_date != ?"
@@ -259,9 +267,7 @@ def generate_signals(
         return {"error": f"No market data for {city} {target_date}"}
 
     # Build bucket list for the model.
-    model_buckets = [
-        (b["label"], b["lo"], b["hi"]) for b in market_buckets
-    ]
+    model_buckets = [(b["label"], b["lo"], b["hi"]) for b in market_buckets]
 
     # Fit model and predict (reuse pre-fitted model if provided).
     if model is None:
@@ -306,21 +312,23 @@ def generate_signals(
             capped_size = 0.0
             tier = "-"
 
-        signals.append({
-            "bucket": _short_label(b["label"]),
-            "lo": b["lo"],
-            "hi": b["hi"],
-            "our_prob": round(our_prob, 4),
-            "mkt_prob": round(mkt_prob, 4),
-            "edge": round(edge, 4),
-            "kelly": round(kelly, 4),
-            "side": side,
-            "tier": tier,
-            "raw_size": raw_size,
-            "size_usd": round(capped_size, 2),
-            "volume": round(b["volume"] or 0, 0),
-            "condition_id": b["condition_id"],
-        })
+        signals.append(
+            {
+                "bucket": _short_label(b["label"]),
+                "lo": b["lo"],
+                "hi": b["hi"],
+                "our_prob": round(our_prob, 4),
+                "mkt_prob": round(mkt_prob, 4),
+                "edge": round(edge, 4),
+                "kelly": round(kelly, 4),
+                "side": side,
+                "tier": tier,
+                "raw_size": raw_size,
+                "size_usd": round(capped_size, 2),
+                "volume": round(b["volume"] or 0, 0),
+                "condition_id": b["condition_id"],
+            }
+        )
 
     # Sort by absolute edge descending.
     signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
@@ -409,6 +417,7 @@ def _short_label(label: str) -> str:
 # CLI
 # ----------------------------------------------------------------------
 
+
 def main():
     target_date = datetime.now().strftime("%Y-%m-%d")
     lead_hours = 0
@@ -420,7 +429,7 @@ def main():
         if idx + 1 < len(sys.argv):
             lead_hours = int(sys.argv[idx + 1])
 
-    print(f"=== Trade Signals: NYC {target_date} at D-{lead_hours//24} ===\n")
+    print(f"=== Trade Signals: NYC {target_date} at D-{lead_hours // 24} ===\n")
 
     result = generate_signals(target_date, lead_hours)
 
@@ -433,19 +442,25 @@ def main():
     spread_str = f"{spread:.1f}°F" if spread else "N/A"
     bias_corr = mi.get("bias_correction", 0.0)
     bias_str = f"  |  Bias correction: {bias_corr:+.1f}°F" if bias_corr else ""
-    print(f"Model: {mi['posterior_mean']:.1f} ± {mi['posterior_std']:.1f} °F"
-          f"  |  Ensemble spread: {spread_str}{bias_str}")
+    print(
+        f"Model: {mi['posterior_mean']:.1f} ± {mi['posterior_std']:.1f} °F"
+        f"  |  Ensemble spread: {spread_str}{bias_str}"
+    )
     print()
 
     # Portfolio status.
     pf = result["portfolio"]
-    print(f"Portfolio: ${pf['deployed']:.0f} deployed  |  "
-          f"${pf['remaining']:.0f} of ${pf['max_budget']:.0f} remaining")
+    print(
+        f"Portfolio: ${pf['deployed']:.0f} deployed  |  "
+        f"${pf['remaining']:.0f} of ${pf['max_budget']:.0f} remaining"
+    )
     print()
 
     # Signal table.
-    print(f"{'Bucket':>8}  {'Ours':>6}  {'Mkt':>6}  {'Edge':>7}  "
-          f"{'Side':>4}  {'Tier':>9}  {'Kelly':>7}  {'$Size':>7}  {'Volume':>8}")
+    print(
+        f"{'Bucket':>8}  {'Ours':>6}  {'Mkt':>6}  {'Edge':>7}  "
+        f"{'Side':>4}  {'Tier':>9}  {'Kelly':>7}  {'$Size':>7}  {'Volume':>8}"
+    )
     print("-" * 82)
 
     for s in result["signals"]:
@@ -465,15 +480,19 @@ def main():
     print()
     best = result["best_trade"]
     if best:
-        print(f"Best trade: {best['side']} {best['bucket']}  "
-              f"(edge={best['edge']:+.1%}, kelly={best['kelly']:+.2%}, "
-              f"${best['size_usd']:.0f}, tier={best['tier']})")
+        print(
+            f"Best trade: {best['side']} {best['bucket']}  "
+            f"(edge={best['edge']:+.1%}, kelly={best['kelly']:+.2%}, "
+            f"${best['size_usd']:.0f}, tier={best['tier']})"
+        )
     else:
         print("No actionable trades (all edges too small).")
 
-    print(f"\nActionable signals: {result['n_actionable']} / "
-          f"{len(result['signals'])}  |  "
-          f"Day allocation: ${pf['day_allocated']:.0f}")
+    print(
+        f"\nActionable signals: {result['n_actionable']} / "
+        f"{len(result['signals'])}  |  "
+        f"Day allocation: ${pf['day_allocated']:.0f}"
+    )
     print("(* = capped by portfolio limit)")
 
 
