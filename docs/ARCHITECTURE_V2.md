@@ -120,8 +120,8 @@ Phase 4: FULL V2
   │
   │  V1 scheduler.py shut down entirely.
   │  V2 async event loop is the single process.
-  │  SQLite becomes a backup/export target only.
-  │  Redis + DuckDB are primary stores.
+  │  SQLite remains the canonical durable store (no migration needed).
+  │  Redis is the hot-state cache for the trading path.
   │
   │  What gets built:
   │  ├── Grafana + Prometheus monitoring
@@ -144,7 +144,7 @@ Phase 5: LIVE TRADING
 | `collectors/station_collector.py` | Same as above. | Replaced. |
 | `collectors/market_collector.py` | Same as above. Websocket supplements (not replaces) REST polling in Phase 1. | REST polling kept as fallback. Websocket is primary. |
 | `collectors/ensemble_collector.py` | Same as above. | Replaced by V2 async collector. |
-| `collectors/db.py` | SQLite remains write target through Phase 3. | SQLite becomes backup. DuckDB + Redis primary. |
+| `collectors/db.py` | SQLite remains the durable store throughout. Redis added as hot-state cache. | SQLite stays as canonical store. Redis is cache layer. |
 | `models/bayesian_temp.py` | Model math unchanged. `fit()` moves to background trainer. `predict()` served from memory. | Same model, split into trainer + server. |
 | `models/signals.py` | V1 signal generation runs through Phase 2. V2 signal engine runs in parallel. | Replaced by V2 signal engine. |
 | `models/live_tracker.py` | Runs in V1 through Phase 2. V2 event-driven tracker replaces it. | Replaced. Core logic preserved. |
@@ -154,14 +154,14 @@ Phase 5: LIVE TRADING
 | `trading/risk.py` | V1 RiskLimits/RiskMonitor run through Phase 2. | Replaced by V2 pre-trade gate + real-time risk. |
 | `trading/fills.py` | V1 fill tracking runs through Phase 2. | Replaced by V2 OMS (websocket fill notifications). |
 | `trading/hrrr_morning.py` | Runs in V1 through Phase 2. Logic absorbed into V2 signal engine. | Absorbed. Separate strategy becomes a signal source. |
-| `scripts/backtester.py` | Untouched. Reads from DB (works with SQLite or DuckDB). | Migrated to read from DuckDB. Gains speed. |
+| `scripts/backtester.py` | Untouched. Reads from SQLite. | Same. SQLite is fast enough for analytics at our scale. |
 | `scripts/calibrate.py` | Untouched. | Same. |
-| `dashboard.py` | Untouched. Reads from DB. | Migrated to read from Redis (live) + DuckDB (historical). |
+| `dashboard.py` | Untouched. Reads from SQLite. | Live widgets read from Redis. Historical charts read SQLite. |
 | `tests/` | All 226 tests continue passing throughout migration. | Extended with V2 integration tests. |
-| SQLite DB | Primary store through Phase 3. | Backup/export only. |
+| SQLite DB | Primary durable store throughout. | **Stays as canonical store.** Never demoted. |
 | `order_log` table | V1 writes dry-run orders. V2 writes to separate `order_log_v2` during parallel phase. | Merged after validation. |
-| `calibration_state` table | V1 writes fitted model state. V2 model server reads it. | Migrated to Redis. SQLite kept as durable backup. |
-| `backtest_results` table | Read-only by dashboard. | Migrated to DuckDB. |
+| `calibration_state` table | V1 writes fitted model state. V2 model server reads it. | Coefficients cached in Redis for fast reads. SQLite is source of truth. |
+| `backtest_results` table | Read-only by dashboard. | Stays in SQLite. |
 
 ### Data Continuity Guarantee
 
@@ -232,26 +232,39 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 │  ┌─────────────────────────────────────────────────────────────────────────┐ │
 │  │                    LAYER 2: DATA STORAGE                                │ │
 │  │                                                                         │ │
-│  │  ┌───────────────────────┐     ┌───────────────────────────────────┐    │ │
-│  │  │    Redis (hot state)  │     │     SQLite → DuckDB (cold)       │    │ │
-│  │  │                       │     │                                   │    │ │
-│  │  │  prices:{token_id}    │     │  nwp_forecasts (all historical)  │    │ │
-│  │  │  obs:{city}           │     │  ensemble_forecasts              │    │ │
-│  │  │  model:{city}:coefs   │     │  station_obs_hourly              │    │ │
-│  │  │  book:{token_id}      │     │  station_daily                   │    │ │
-│  │  │  positions:open       │     │  market_snapshots                │    │ │
-│  │  │  risk:state           │     │  backtest_results                │    │ │
-│  │  │  signals:active       │     │  order_log                       │    │ │
-│  │  │                       │     │  positions (durable)             │    │ │
-│  │  │  TTL: prices 60s      │     │  exits (durable)                 │    │ │
-│  │  │  TTL: obs 15min       │     │                                  │    │ │
-│  │  │  TTL: model none      │     │  Backtest & analytics queries    │    │ │
-│  │  │  (persist to disk)    │     │  go here. Not in hot path.       │    │ │
-│  │  └───────────────────────┘     └───────────────────────────────────┘    │ │
+│  │  ┌───────────────────────────┐    ┌─────────────────────────────────┐   │ │
+│  │  │  Redis (hot-state cache)  │    │  SQLite (canonical durable      │   │ │
+│  │  │                           │    │          store — unchanged)      │   │ │
+│  │  │  prices:{token_id}        │    │                                 │   │ │
+│  │  │  obs:{city}               │    │  nwp_forecasts                  │   │ │
+│  │  │  model:{city}:coefs       │    │  ensemble_forecasts             │   │ │
+│  │  │  book:{token_id}          │    │  station_obs_hourly             │   │ │
+│  │  │  positions:open           │    │  station_daily                  │   │ │
+│  │  │  risk:state               │    │  market_snapshots               │   │ │
+│  │  │  signals:active           │    │  order_log                      │   │ │
+│  │  │                           │    │  positions / exits              │   │ │
+│  │  │  TTL: prices 60s          │    │  calibration_state              │   │ │
+│  │  │  TTL: obs 15min           │    │  backtest_results               │   │ │
+│  │  │  TTL: model none          │    │                                 │   │ │
+│  │  │                           │    │  All collectors write here.     │   │ │
+│  │  │  Fed by: write-through    │    │  Backtester, dashboard,         │   │ │
+│  │  │  from collectors.         │    │  calibration read from here.    │   │ │
+│  │  │  Read by: signal engine,  │    │                                 │   │ │
+│  │  │  risk gate, position mgr. │    │  WAL mode. ~50k rows total.    │   │ │
+│  │  └───────────────────────────┘    │  Handles our load easily.      │   │ │
+│  │                                   └─────────────────────────────────┘   │ │
 │  │                                                                         │ │
-│  │  During migration: SQLite is the canonical store.                       │ │
-│  │  Redis is a read-through cache populated from SQLite.                   │ │
-│  │  DuckDB is populated by a one-time migration + ongoing sync.            │ │
+│  │  Why NOT DuckDB/Postgres:                                               │ │
+│  │  - SQLite WAL handles our concurrency (1 writer at a time, short ops)  │ │
+│  │  - ~50k rows total — SQLite does analytical queries in milliseconds    │ │
+│  │  - No concurrent writer contention (collectors don't overlap)          │ │
+│  │  - DuckDB adds migration complexity for zero practical gain            │ │
+│  │                                                                         │ │
+│  │  Why Redis:                                                             │ │
+│  │  - Hot-path reads need <1ms (SQLite disk I/O is 1-10ms)               │ │
+│  │  - Websocket price updates arrive 10-100x/sec — Redis handles this    │ │
+│  │  - In-memory state for the signal engine and risk gate                 │ │
+│  │  - NOT a replacement for SQLite. A cache in front of it.              │ │
 │  │                                                                         │ │
 │  └───────┬────────────────────────────────────────────────────────┬────────┘ │
 │          │                                                        │          │
@@ -447,11 +460,12 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 ## 5. Layer 2: Data Storage
 
 > TODO: Flesh out in next iteration. Key topics:
-> - Redis schema design (key naming, TTLs, persistence)
-> - DuckDB migration from SQLite (one-time + incremental sync)
-> - Which queries hit Redis vs DuckDB
-> - Write-ahead log for durability
-> - Backup strategy
+> - Redis schema design (key naming, hash structures, TTLs, persistence config)
+> - Write-through pattern: collector writes to SQLite first, then publishes to Redis
+> - Which reads hit Redis (hot path: signal engine, risk gate, position mgr)
+> - Which reads hit SQLite (cold path: backtester, dashboard historical, calibration)
+> - Redis persistence (RDB snapshots + AOF) for crash recovery
+> - SQLite backup strategy (daily copy, or rely on WAL durability)
 
 ---
 
@@ -635,10 +649,10 @@ The Bayesian model's 75% coverage filter automatically drops models that don't h
 ## 12. Open Questions
 
 - [ ] **Redis deployment**: Local Redis on Mac Mini, or cloud (Upstash/Redis Cloud)?
-- [ ] **DuckDB vs keeping SQLite**: Is the analytical query speedup worth the migration complexity? SQLite may be sufficient if we only use Redis for hot-path.
+- [x] ~~**DuckDB vs keeping SQLite**~~: **Decision: Keep SQLite.** Our data volume (~50k rows) and concurrency (1 writer, short ops) are well within SQLite WAL limits. DuckDB adds migration complexity for zero practical gain. Redis handles the hot-path latency problem.
 - [ ] **Websocket API specifics**: Need to confirm exact Polymarket CLOB websocket URL, subscription format, and message schema.
 - [ ] **Open-Meteo rate limits**: Adding ~80 more API calls/hour. Are we within free tier? Need to check.
 - [ ] **Model refit trigger**: Timer-based (every 6-12h) or event-based (new actuals arrive)?
-- [ ] **Backtesting on V2**: Should backtester use the same model server, or remain standalone?
+- [ ] **Backtesting on V2**: Should backtester use the same model server, or remain standalone? (Likely standalone — backtesting needs to refit per historical date.)
 - [ ] **Docker vs bare metal**: Is Docker Compose worth it for a single-machine deployment?
 - [ ] **Bankroll scaling**: Current $100. At what bankroll does infrastructure investment pay for itself?
