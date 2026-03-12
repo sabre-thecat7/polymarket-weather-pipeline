@@ -41,6 +41,9 @@ MIN_SIZE_USD = 1.0
 # Default bankroll for live trading ($10,000 portfolio).
 DEFAULT_BANKROLL = 10_000.0
 
+# Max position size as fraction of bankroll (3%). Prevents single-bet blowups.
+MAX_POSITION_PCT = 0.03
+
 
 _dotenv_cache: dict | None = None
 
@@ -272,6 +275,20 @@ def execute_signal(
     size_usd = signal.get("size_usd", 0)
     edge = signal.get("edge", 0)
 
+    # Per-position size cap: no single bet exceeds MAX_POSITION_PCT of bankroll
+    max_position_size = DEFAULT_BANKROLL * MAX_POSITION_PCT
+    if size_usd > max_position_size:
+        log.info(
+            "Position cap: %s %s capped $%.2f → $%.2f (%.0f%% of $%.0f)",
+            side,
+            bucket,
+            size_usd,
+            max_position_size,
+            MAX_POSITION_PCT * 100,
+            DEFAULT_BANKROLL,
+        )
+        size_usd = max_position_size
+
     if size_usd < MIN_SIZE_USD:
         print(f"  SKIP {side} {bucket}: size ${size_usd:.2f} below minimum")
         return None
@@ -352,28 +369,42 @@ def execute_signal(
         return None
 
     # Check bid/ask spread before placing order.
-    if client and not dry_run:
+    # In dry-run: try to check spread for logging (non-blocking).
+    # In live: block on bad spread.
+    if client:
         ok, reason, book = check_spread(client, token_id, price, side, bucket)
-        if not ok:
-            print(f"  BLOCKED {side} {bucket}: {reason}")
-            _log_order(
-                target_date,
-                bucket,
-                side,
-                price,
-                size_usd,
-                None,
-                f"blocked: {reason}",
-                city=city,
-                edge=edge,
-                lead_hours=lead_hours,
-            )
-            return {"status": "blocked", "reason": reason}
-        if book:
-            print(
-                f"  Book: bid=${book['best_bid']:.3f} ask=${book['best_ask']:.3f} "
-                f"spread=${book['spread']:.3f}"
-            )
+        if dry_run:
+            # Log spread check results but don't block
+            spread_status = "ok" if ok else f"would_block: {reason}"
+            log.info("Spread check [DRY] %s %s: %s", side, bucket, spread_status)
+            if book:
+                log.info(
+                    "  Book: bid=$%.3f ask=$%.3f spread=$%.3f",
+                    book.get("best_bid", 0),
+                    book.get("best_ask", 0),
+                    book.get("spread", 0),
+                )
+        else:
+            if not ok:
+                print(f"  BLOCKED {side} {bucket}: {reason}")
+                _log_order(
+                    target_date,
+                    bucket,
+                    side,
+                    price,
+                    size_usd,
+                    None,
+                    f"blocked: {reason}",
+                    city=city,
+                    edge=edge,
+                    lead_hours=lead_hours,
+                )
+                return {"status": "blocked", "reason": reason}
+            if book:
+                print(
+                    f"  Book: bid=${book['best_bid']:.3f} ask=${book['best_ask']:.3f} "
+                    f"spread=${book['spread']:.3f}"
+                )
 
     print(
         f"  {'[DRY] ' if dry_run else ''}ORDER: {city:<10} {side} {bucket}  "

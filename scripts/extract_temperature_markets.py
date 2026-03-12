@@ -19,8 +19,8 @@ OUT_DIR = Path.home() / "polymarket"
 EVENTS_SRC = SRC_DIR / "polymarket_events.csv"
 MARKETS_SRC = SRC_DIR / "polymarket_markets.csv"
 
-EVENTS_OUT = OUT_DIR / "temperature_events.csv"
-MARKETS_OUT = OUT_DIR / "temperature_markets.csv"
+EVENTS_OUT = OUT_DIR / "data" / "temperature_events.csv"
+MARKETS_OUT = OUT_DIR / "data" / "temperature_markets.csv"
 
 PATTERN = re.compile(r"highest temperature in", re.IGNORECASE)
 

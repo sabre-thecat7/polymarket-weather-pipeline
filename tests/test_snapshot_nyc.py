@@ -15,56 +15,58 @@ import config
 from models.signals import generate_signals
 
 # Snapshot: 2026-03-05, lead=0
-# Model mean=43.54, std=1.68, no actionable trades
+# Model mean=43.07, std=3.12 (post walk-forward + staleness changes)
 # Actual high was ~44°F
 SNAPSHOT_2026_03_05 = {
-    "model_mean": 42.87,
-    "model_std": 2.45,
+    "model_mean": 43.07,
+    "model_std": 3.12,
     "weights": {
-        "gfs_seamless": 0.3896,
-        "ecmwf_ifs025": 0.6243,
-        "ncep_nbm_conus": -0.5383,
+        "gfs_seamless": 0.2982,
+        "ecmwf_ifs025": 0.2295,
+        "ncep_nbm_conus": 0.085,
+        "ncep_hrrr_conus": 0.2982,
     },
     "ensemble_spread": 3.0,
-    "sigma_scaling": 1.068,
+    "sigma_scaling": 1.208,
     "bias_correction": 0.0,
     "bucket_probs": {
-        "42-43": 0.3158,
-        "44-45": 0.2216,
-        "40-41": 0.2403,
-        "46-47": 0.0829,
-        "38-39": 0.0975,
-        "48-49": 0.0165,
-        "36-37": 0.0211,
-        "≥50": 0.0018,
-        "≤35": 0.0026,
+        "42-43": 0.2514,
+        "44-45": 0.209,
+        "40-41": 0.2033,
+        "46-47": 0.1168,
+        "38-39": 0.1105,
+        "48-49": 0.0439,
+        "36-37": 0.0403,
+        "≥50": 0.0132,
+        "≤35": 0.0117,
     },
 }
 
 # Snapshot: 2026-03-08, lead=0
-# Model mean=66.44, std=1.96, no actionable trades
+# Model mean=62.22, std=4.20 (post walk-forward + staleness changes)
 # Actual high was 69°F
 SNAPSHOT_2026_03_08 = {
-    "model_mean": 65.03,
-    "model_std": 2.81,
+    "model_mean": 62.22,
+    "model_std": 4.2,
     "weights": {
-        "gfs_seamless": 0.3896,
-        "ecmwf_ifs025": 0.6243,
-        "ncep_nbm_conus": -0.5383,
+        "gfs_seamless": 0.2982,
+        "ecmwf_ifs025": 0.2295,
+        "ncep_nbm_conus": 0.085,
+        "ncep_hrrr_conus": 0.2982,
     },
     "ensemble_spread": 10.296875,
-    "sigma_scaling": 1.235,
+    "sigma_scaling": 1.713,
     "bias_correction": 0.0,
     "bucket_probs": {
-        "58-59": 0.0303,
-        "≥60": 0.9637,
-        "≤45": 0.0000,
-        "46-47": 0.0000,
-        "48-49": 0.0000,
-        "50-51": 0.0000,
-        "52-53": 0.0000,
-        "54-55": 0.0006,
-        "56-57": 0.0054,
+        "58-59": 0.1411,
+        "≥60": 0.7011,
+        "≤45": 0.0001,
+        "46-47": 0.0003,
+        "48-49": 0.0015,
+        "50-51": 0.0057,
+        "52-53": 0.0178,
+        "54-55": 0.0442,
+        "56-57": 0.0883,
     },
 }
 

@@ -40,4 +40,13 @@ quote-style = "double"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+# Coverage target: 80% on core modules. Currently 42% → raising with each wave.
+addopts = "-q --cov=trading --cov=models --cov-report=term-missing --cov-fail-under=49"
+
+[tool.coverage.run]
+# Exclude one-off scripts, CLI tools, and backfill utilities from coverage
+omit = [
+    "trading/dry_pnl.py",
+    "trading/hrrr_morning.py",
+    "models/comparison.py",
+]

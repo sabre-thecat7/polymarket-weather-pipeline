@@ -25,6 +25,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from models.bayesian_temp import DEFAULT_BUCKETS, BayesianTempModel
+from models.signals import parse_bucket_boundaries
+
+DEFAULT_SLIPPAGE_PCT = 0.02  # 2% slippage (half a typical 4% spread)
 
 ALL_CITIES = list(config.CITIES.keys())
 US_CITIES = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
@@ -93,7 +96,54 @@ def _bucket_for_temp(temp, buckets=None):
     return buckets[-1][0]
 
 
-def run_backtest(city="NYC"):
+def _load_real_buckets_map(city: str, db_path: str = None) -> dict[str, list[tuple]]:
+    """
+    Load real market bucket definitions for all dates with snapshots.
+
+    Returns {date_str: [(label, lo_f, hi_f), ...]} mapping.
+    Falls back to empty dict if no snapshots exist.
+    """
+    db_path = db_path or config.DB_PATH
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """
+            WITH latest AS (
+                SELECT market_date, bucket_label, bucket_mid_f,
+                       yes_price,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY market_date, bucket_label
+                           ORDER BY fetch_ts DESC
+                       ) AS rn
+                FROM market_snapshots
+                WHERE city = ?
+            )
+            SELECT market_date, bucket_label, bucket_mid_f, yes_price
+            FROM latest WHERE rn = 1
+            ORDER BY market_date, COALESCE(bucket_mid_f, 0)
+        """,
+            [city],
+        ).fetchall()
+    finally:
+        conn.close()
+
+    buckets_map: dict[str, list[tuple]] = {}
+    prices_map: dict[str, dict[str, float]] = {}
+    for r in rows:
+        date = r["market_date"]
+        lo, hi = parse_bucket_boundaries(r["bucket_label"], r["bucket_mid_f"])
+        if date not in buckets_map:
+            buckets_map[date] = []
+            prices_map[date] = {}
+        buckets_map[date].append((r["bucket_label"], lo, hi))
+        if r["yes_price"] is not None:
+            prices_map[date][r["bucket_label"]] = r["yes_price"]
+
+    return buckets_map, prices_map
+
+
+def run_backtest(city="NYC", walk_forward=False):
     """
     Run backtest for one city.
 
@@ -103,10 +153,15 @@ def run_backtest(city="NYC"):
     - Record which bucket the actual landed in
     - Compute simulated edge vs climatological prior
 
+    If walk_forward=True, re-fits the model before each date using only
+    data strictly before that date. This prevents data leakage but is
+    significantly slower.
+
     Returns list of result dicts, one per (date, lead).
     """
     model = BayesianTempModel(city=city)
-    model.fit()
+    if not walk_forward:
+        model.fit()
 
     station = config.CITIES[city]["primary_station"]
     conn = sqlite3.connect(config.DB_PATH)
@@ -162,10 +217,24 @@ def run_backtest(city="NYC"):
     finally:
         conn.close()
 
+    # Load real market bucket definitions (if available)
+    real_buckets_map, market_prices_map = _load_real_buckets_map(city)
+    n_real_used = 0
+
     results = []
+    _last_wf_date = None  # Track last walk-forward fit date to avoid redundant refits
     for (date, lead_hours), fc in sorted(forecast_map.items()):
         if date not in actuals:
             continue
+
+        # Walk-forward: re-fit model using only data before this date
+        if walk_forward and date != _last_wf_date:
+            _last_wf_date = date
+            try:
+                model.fit(as_of_date=date)
+            except RuntimeError:
+                # Not enough training data before this date — skip
+                continue
 
         # Check that at least the global models are present
         missing = [m for m in model.models_used if m not in fc]
@@ -185,8 +254,12 @@ def run_backtest(city="NYC"):
         except RuntimeError:
             continue
 
-        # Get appropriate buckets for this city
-        buckets = _get_buckets_for_city(city, clim_mean)
+        # Use real market buckets when available, else fall back to synthetic
+        if date in real_buckets_map and len(real_buckets_map[date]) >= 3:
+            buckets = real_buckets_map[date]
+            n_real_used += 1
+        else:
+            buckets = _get_buckets_for_city(city, clim_mean)
 
         try:
             pred = model.predict(
@@ -229,6 +302,14 @@ def run_backtest(city="NYC"):
             if clim_p > 0.01:
                 edges[label] = model_p - clim_p
 
+        # Market edge: model prob vs market YES price (when real snapshots available)
+        mkt_prices = market_prices_map.get(date, {})
+        market_edges = {}
+        for label in pred["bucket_probs"]:
+            if label in mkt_prices and mkt_prices[label] > 0.01:
+                market_edges[label] = pred["bucket_probs"][label] - mkt_prices[label]
+        mkt_price_actual = mkt_prices.get(actual_bucket)
+
         results.append(
             {
                 "city": city,
@@ -249,24 +330,29 @@ def run_backtest(city="NYC"):
                 "bucket_probs": pred["bucket_probs"],
                 "clim_probs": clim_probs,
                 "edges": edges,
+                "market_edges": market_edges,
+                "market_prices": mkt_prices if mkt_prices else None,
+                "mkt_price_actual": mkt_price_actual,
                 "ensemble_spread": spread,
                 "sigma_scaling": pred.get("sigma_scaling", 1.0),
                 "bias_correction": pred.get("bias_correction", 0.0),
+                "used_real_buckets": date in real_buckets_map,
             }
         )
 
     return results
 
 
-def run_all_cities(cities=None):
+def run_all_cities(cities=None, walk_forward=False):
     """Run backtest across multiple cities."""
     if cities is None:
         cities = ALL_CITIES
     all_results = []
     for city in cities:
-        print(f"Backtesting {city}...")
+        mode = " (walk-forward)" if walk_forward else ""
+        print(f"Backtesting {city}{mode}...")
         try:
-            results = run_backtest(city)
+            results = run_backtest(city, walk_forward=walk_forward)
             all_results.extend(results)
             hits = sum(1 for r in results if r["hit"])
             n = len(results)
@@ -276,9 +362,11 @@ def run_all_cities(cities=None):
                 mae_display = mae * 5 / 9  # Convert °F error to °C for display
             else:
                 mae_display = mae
+            real_ct = sum(1 for r in results if r.get("used_real_buckets"))
+            real_info = f", {real_ct} with real buckets" if real_ct else ""
             print(
                 f"  {n} predictions, {hits}/{n} top-bucket hits "
-                f"({hits / n:.0%}), MAE={mae_display:.2f}{unit}"
+                f"({hits / n:.0%}), MAE={mae_display:.2f}{unit}{real_info}"
             )
         except Exception as e:
             print(f"  ERROR: {e}")
@@ -293,8 +381,22 @@ def save_results(results):
     run_ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
     conn = sqlite3.connect(config.DB_PATH)
     try:
-        # Clear previous results
-        conn.execute("DELETE FROM backtest_results")
+        # Add new columns if missing (safe migration for existing DBs)
+        for col, dtype in [
+            ("market_edges", "TEXT"),
+            ("market_prices", "TEXT"),
+            ("mkt_price_actual", "REAL"),
+            ("used_real_buckets", "INTEGER"),
+        ]:
+            try:
+                conn.execute(f"ALTER TABLE backtest_results ADD COLUMN {col} {dtype}")
+            except sqlite3.OperationalError:
+                pass  # Column already exists
+
+        # Clear previous results for the cities being tested (not all cities)
+        cities_in_run = list({r["city"] for r in results})
+        placeholders = ",".join("?" for _ in cities_in_run)
+        conn.execute(f"DELETE FROM backtest_results WHERE city IN ({placeholders})", cities_in_run)
 
         conn.executemany(
             "INSERT INTO backtest_results "
@@ -302,8 +404,9 @@ def save_results(results):
             "posterior_mean, posterior_std, error, abs_error, "
             "top_bucket, top_prob, hit, model_prob_actual, "
             "clim_prob_actual, prob_lift, bucket_probs, clim_probs, "
-            "edges, ensemble_spread, sigma_scaling, bias_correction) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "edges, market_edges, market_prices, mkt_price_actual, "
+            "ensemble_spread, sigma_scaling, bias_correction, used_real_buckets) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     run_ts,
@@ -325,9 +428,13 @@ def save_results(results):
                     json.dumps(r["bucket_probs"]),
                     json.dumps(r["clim_probs"]),
                     json.dumps(r["edges"]),
+                    json.dumps(r.get("market_edges")) if r.get("market_edges") else None,
+                    json.dumps(r.get("market_prices")) if r.get("market_prices") else None,
+                    r.get("mkt_price_actual"),
                     r["ensemble_spread"],
                     r["sigma_scaling"],
                     r["bias_correction"],
+                    1 if r.get("used_real_buckets") else 0,
                 )
                 for r in results
             ],
@@ -369,6 +476,270 @@ def get_last_run_ts():
         conn.close()
 
 
+def backtest_market_price(results=None, cities=None, min_edge=0.05):
+    """
+    Simulate trading using real market prices from snapshots.
+
+    For each D-0/D-1/D-2 prediction with real market data:
+    - Compute edge = model_prob - market_price per bucket
+    - Enter YES trades where edge > min_edge
+    - P&L = (resolution - effective_entry) × size
+    - Apply slippage to entry
+
+    Returns list of simulated trade dicts.
+    """
+
+    if results is None:
+        results = load_results()
+    if cities:
+        results = [r for r in results if r["city"] in cities]
+
+    # Filter to results with real market prices
+    priced_results = [r for r in results if r.get("market_prices")]
+
+    trades = []
+    for r in priced_results:
+        bucket_probs = r["bucket_probs"]
+        mkt_prices = r["market_prices"]
+
+        for label, model_prob in bucket_probs.items():
+            if label not in mkt_prices:
+                continue
+            mkt_price = mkt_prices[label]
+            if mkt_price < 0.01 or mkt_price > 0.95:
+                continue  # Skip near-certain outcomes
+
+            edge = model_prob - mkt_price
+            if edge < min_edge:
+                continue
+
+            # Apply slippage
+            effective_entry = mkt_price * (1.0 + DEFAULT_SLIPPAGE_PCT)
+
+            # Resolution: did this bucket win?
+            won = r["actual_bucket"] == label
+            payout = (1.0 - effective_entry) if won else -effective_entry
+
+            # Size: proportional to edge, capped by tier logic
+            kelly = min(edge / (1.0 - mkt_price), 0.25) if mkt_price < 1.0 else 0
+            size_usd = min(kelly * 10000 * 0.5, 300)  # Half-Kelly, $300 cap
+            if size_usd < 5:
+                continue  # Below Polymarket minimum
+
+            pnl = payout * size_usd
+
+            trades.append(
+                {
+                    "city": r["city"],
+                    "date": r["date"],
+                    "lead_hours": r["lead_hours"],
+                    "bucket": label,
+                    "model_prob": round(model_prob, 4),
+                    "mkt_price": round(mkt_price, 4),
+                    "edge": round(edge, 4),
+                    "effective_entry": round(effective_entry, 4),
+                    "slippage": round(effective_entry - mkt_price, 4),
+                    "size_usd": round(size_usd, 2),
+                    "won": won,
+                    "pnl": round(pnl, 2),
+                    "actual_bucket": r["actual_bucket"],
+                }
+            )
+
+    # Report
+    print(f"\n{'=' * 70}")
+    print(
+        f"MARKET-PRICE BACKTEST: {len(trades)} trades from {len(priced_results)} priced predictions"
+    )
+    print(f"  (min edge: {min_edge:.0%}, slippage: {DEFAULT_SLIPPAGE_PCT:.0%})")
+    print(f"{'=' * 70}")
+
+    if not trades:
+        print("  No qualifying trades (need predictions with real market prices)")
+        return trades
+
+    wins = sum(1 for t in trades if t["won"])
+    total_pnl = sum(t["pnl"] for t in trades)
+    total_risked = sum(t["effective_entry"] * t["size_usd"] for t in trades)
+    avg_edge = np.mean([t["edge"] for t in trades])
+    avg_size = np.mean([t["size_usd"] for t in trades])
+    total_slippage = sum(t["slippage"] * t["size_usd"] for t in trades)
+
+    print(f"\n  Win rate:         {wins}/{len(trades)} ({wins / len(trades):.0%})")
+    print(f"  Total P&L:        ${total_pnl:+,.2f}")
+    print(f"  Total risked:     ${total_risked:,.2f}")
+    print(f"  ROI:              {total_pnl / total_risked:.1%}" if total_risked > 0 else "")
+    print(f"  Avg edge:         {avg_edge:.1%}")
+    print(f"  Avg size:         ${avg_size:.2f}")
+    print(f"  Total slippage:   ${total_slippage:.2f}")
+
+    # Per-lead breakdown
+    print(f"\n  {'Lead':>6} {'N':>5} {'Wins':>5} {'Win%':>6} {'P&L':>10} {'Avg Edge':>9}")
+    print(f"  {'-' * 46}")
+    for lh in sorted(set(t["lead_hours"] for t in trades)):
+        lead_trades = [t for t in trades if t["lead_hours"] == lh]
+        lw = sum(1 for t in lead_trades if t["won"])
+        lp = sum(t["pnl"] for t in lead_trades)
+        le = np.mean([t["edge"] for t in lead_trades])
+        print(
+            f"  D-{lh // 24:>2}  {len(lead_trades):>5} {lw:>5} {lw / len(lead_trades):>5.0%} ${lp:>9,.2f} {le:>8.1%}"
+        )
+
+    # Per-city breakdown
+    city_set = sorted({t["city"] for t in trades})
+    if len(city_set) > 1:
+        print(f"\n  {'City':<12} {'N':>4} {'Wins':>5} {'Win%':>6} {'P&L':>10}")
+        print(f"  {'-' * 40}")
+        for c in city_set:
+            ct = [t for t in trades if t["city"] == c]
+            cw = sum(1 for t in ct if t["won"])
+            cp = sum(t["pnl"] for t in ct)
+            print(f"  {c:<12} {len(ct):>4} {cw:>5} {cw / len(ct):>5.0%} ${cp:>9,.2f}")
+
+    return trades
+
+
+def backtest_hrrr_morning(results=None, cities=None):
+    """
+    Simulate HRRR morning play on backtest results.
+
+    Filters for D-0 predictions (lead_hours=0) that have real market prices,
+    applies the HRRR tier classification, and simulates P&L.
+
+    Uses the same tier definitions and risk parameters as trading/hrrr_morning.py.
+    """
+    from trading.hrrr_morning import MIN_BUCKET_GAP, _classify_tier
+
+    if results is None:
+        results = load_results()
+
+    if cities:
+        results = [r for r in results if r["city"] in cities]
+
+    # Filter to D-0 only
+    d0_results = [r for r in results if r["lead_hours"] == 0]
+
+    signals = []
+    for r in d0_results:
+        bucket_probs = r["bucket_probs"]
+        if not bucket_probs:
+            continue
+
+        # Sort buckets by model probability
+        sorted_probs = sorted(bucket_probs.items(), key=lambda x: -x[1])
+        if len(sorted_probs) < 2:
+            continue
+
+        top_label, top_prob = sorted_probs[0]
+        gap = top_prob - sorted_probs[1][1]
+
+        # Signal clarity check
+        if gap < MIN_BUCKET_GAP:
+            continue
+
+        # Tier classification
+        tier_name, tier_cfg = _classify_tier(top_prob)
+        if tier_name is None:
+            continue
+
+        # Check market price (need real market data for entry price)
+        mkt_prices = r.get("market_prices")
+        if not mkt_prices or top_label not in mkt_prices:
+            continue
+
+        entry_price = mkt_prices[top_label]
+
+        # Entry price cap per tier
+        if entry_price > tier_cfg["max_entry"]:
+            continue
+
+        # 50¢ absolute cap
+        if entry_price > 0.50:
+            continue
+
+        edge = top_prob - entry_price
+        if edge <= 0:
+            continue
+
+        # Determine if this trade would have won
+        won = r["actual_bucket"] == top_label
+        # Apply slippage: entry is worse by DEFAULT_SLIPPAGE_PCT
+        effective_entry = entry_price * (1.0 + DEFAULT_SLIPPAGE_PCT)
+        payout = (1.0 - effective_entry) if won else -effective_entry
+        size_usd = tier_cfg["max_size"]
+        pnl = payout * size_usd
+
+        signals.append(
+            {
+                "city": r["city"],
+                "date": r["date"],
+                "bucket": top_label,
+                "tier": tier_name,
+                "confidence": top_prob,
+                "gap": gap,
+                "entry_price": entry_price,
+                "effective_entry": effective_entry,
+                "slippage": effective_entry - entry_price,
+                "edge": edge,
+                "size_usd": size_usd,
+                "won": won,
+                "pnl": pnl,
+                "actual_bucket": r["actual_bucket"],
+            }
+        )
+
+    # Report
+    print(f"\n{'=' * 70}")
+    print(
+        f"HRRR MORNING PLAY BACKTEST: {len(signals)} qualifying signals from {len(d0_results)} D-0 predictions"
+    )
+    print(f"{'=' * 70}")
+
+    if not signals:
+        print("  No qualifying signals found (need D-0 predictions with real market prices)")
+        return signals
+
+    wins = sum(1 for s in signals if s["won"])
+    total_pnl = sum(s["pnl"] for s in signals)
+    total_risked = sum(s["entry_price"] * s["size_usd"] for s in signals)
+    avg_edge = np.mean([s["edge"] for s in signals])
+    avg_conf = np.mean([s["confidence"] for s in signals])
+
+    print(f"\n  Win rate:         {wins}/{len(signals)} ({wins / len(signals):.0%})")
+    print(f"  Total P&L:        ${total_pnl:+,.2f}")
+    print(f"  Total risked:     ${total_risked:,.2f}")
+    print(f"  ROI:              {total_pnl / total_risked:.1%}" if total_risked > 0 else "")
+    print(f"  Avg confidence:   {avg_conf:.1%}")
+    print(f"  Avg edge:         {avg_edge:.1%}")
+
+    # Per-tier breakdown
+    print(f"\n  {'Tier':<8} {'N':>4} {'Wins':>5} {'Win%':>6} {'P&L':>10} {'Avg Edge':>9}")
+    print(f"  {'-' * 46}")
+    for tier in ["ULTRA", "HIGH", "MEDIUM", "LOW"]:
+        tier_sigs = [s for s in signals if s["tier"] == tier]
+        if not tier_sigs:
+            continue
+        tw = sum(1 for s in tier_sigs if s["won"])
+        tp = sum(s["pnl"] for s in tier_sigs)
+        te = np.mean([s["edge"] for s in tier_sigs])
+        print(
+            f"  {tier:<8} {len(tier_sigs):>4} {tw:>5} {tw / len(tier_sigs):>5.0%} ${tp:>9,.2f} {te:>8.1%}"
+        )
+
+    # Per-city breakdown
+    city_set = sorted({s["city"] for s in signals})
+    if len(city_set) > 1:
+        print(f"\n  {'City':<12} {'N':>4} {'Wins':>5} {'Win%':>6} {'P&L':>10}")
+        print(f"  {'-' * 40}")
+        for c in city_set:
+            cs = [s for s in signals if s["city"] == c]
+            cw = sum(1 for s in cs if s["won"])
+            cp = sum(s["pnl"] for s in cs)
+            print(f"  {c:<12} {len(cs):>4} {cw:>5} {cw / len(cs):>5.0%} ${cp:>9,.2f}")
+
+    return signals
+
+
 if __name__ == "__main__":
     cities = ALL_CITIES
     if "--city" in sys.argv:
@@ -380,6 +751,17 @@ if __name__ == "__main__":
     elif "--intl" in sys.argv:
         cities = INTL_CITIES
 
-    results = run_all_cities(cities)
+    wf = "--walk-forward" in sys.argv
+    hrrr = "--hrrr" in sys.argv
+    mkt_price = "--market-price" in sys.argv
+    if wf:
+        print("Walk-forward mode: model re-fits for each date (slower, no data leakage)")
+
+    results = run_all_cities(cities, walk_forward=wf)
     save_results(results)
     print(f"Total: {len(results)} predictions across {len(cities)} cities")
+
+    if hrrr:
+        backtest_hrrr_morning(results, cities)
+    if mkt_price:
+        backtest_market_price(results, cities)

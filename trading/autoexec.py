@@ -21,6 +21,7 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -33,11 +34,13 @@ log = logging.getLogger(__name__)
 
 # Tiered MIN_EDGE by lead day. D-2 is primary entry (loose),
 # tightens as resolution approaches and edge compresses.
+# D-3 disabled — confirmed zero edge (-0.2%), Polymarket only has D-0/D-1/D-2.
 EDGE_BY_LEAD = {
     48: 0.03,  # D-2: 3% — primary entry point, max mispricing
     24: 0.05,  # D-1: 5% — only strong edge remaining
     0: 0.08,  # D-0: 8% — day-of, need large mispricing
 }
+MAX_LEAD_HOURS = 48  # Don't trade beyond D-2
 
 
 def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> list[dict]:
@@ -52,9 +55,15 @@ def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> lis
     db_path = db_path or config.DB_PATH
     conn = sqlite3.connect(db_path)
     try:
-        today = datetime.now().strftime("%Y-%m-%d")
-        tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-        day_after = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+        # Use the city's local timezone to determine "today", not NYC server time.
+        # This fixes lead-time mislabeling for international cities:
+        # e.g., Seoul D-0 was labeled D-1 when computed from NYC's date.
+        tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+        city_now = datetime.now(ZoneInfo(tz_name))
+
+        today = city_now.strftime("%Y-%m-%d")
+        tomorrow = (city_now + timedelta(days=1)).strftime("%Y-%m-%d")
+        day_after = (city_now + timedelta(days=2)).strftime("%Y-%m-%d")
 
         rows = conn.execute(
             """
@@ -73,10 +82,14 @@ def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> lis
         dates = []
         for r in rows:
             market_date = r[0]
-            delta = (datetime.strptime(market_date, "%Y-%m-%d").date() - datetime.now().date()).days
+            delta = (datetime.strptime(market_date, "%Y-%m-%d").date() - city_now.date()).days
             lead_label = f"D-{delta}" if delta >= 0 else "PAST"
             # Compute appropriate lead_hours for the model
             lead_hours = max(0, delta * 24)
+
+            # Skip D-3+ (confirmed zero edge, Polymarket only has D-0/D-1/D-2)
+            if lead_hours > MAX_LEAD_HOURS:
+                continue
 
             dates.append(
                 {
@@ -277,14 +290,16 @@ def auto_execute(mode: str = "dry") -> dict:
     from trading.executor import DEFAULT_BANKROLL, _get_clob_client, execute_signal
 
     client = None
-    if not dry_run:
-        try:
-            client = _get_clob_client()
-        except Exception as e:
+    try:
+        client = _get_clob_client()
+    except Exception as e:
+        if not dry_run:
             log.error("CLOB client init failed: %s", e)
             summary["clob_error"] = str(e)
             _log_autoexec(run_id, mode, summary)
             return summary
+        else:
+            log.info("CLOB client unavailable in dry-run (spread checks skipped): %s", e)
 
     # Cache fitted models per city — fit once, reuse for all dates.
     model_cache = {}

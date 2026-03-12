@@ -66,37 +66,76 @@ def normalize_market_label(bucket_label: str) -> str | None:
     return None
 
 
-def normalize_model_label(label: str) -> str:
+def parse_bucket_range(label: str) -> tuple[float, float] | None:
     """
-    Normalize model bucket labels to match market format.
+    Parse any bucket label (model or market) into a [lo, hi) numeric range.
 
-    Inner buckets match directly: "36-37" = "36-37", "5°C" = "5°C".
-    Tail labels differ per event, so we skip tail matching — tails are
-    near-zero probability and don't affect edge analysis.
+    °F inner:  "48-49"  → (48, 50)
+    °F tails:  "<30"    → (-inf, 30)    "80+"    → (80, inf)
+               "≤53"    → (-inf, 54)    "≥68"    → (68, inf)
+    °C inner:  "5°C"    → (5, 6)
+    °C tails:  "≤4°C"   → (-inf, 5)     "≥12°C"  → (12, inf)
     """
-    # Skip US tails — format mismatch (<30 vs ≤35, 80+ vs ≥50)
-    if label.startswith("<") or label.endswith("+"):
-        return f"__TAIL_{label}"  # won't match market, intentionally
-
-    # °C tails vary per event too, skip them
-    m = re.match(r"[≤<=]+\d+°C$", label)
+    # °F range: "48-49"
+    m = re.match(r"^(\d+)-(\d+)$", label)
     if m:
-        return f"__TAIL_{label}"
-    m = re.match(r"[≥>=]+\d+°C$", label)
-    if m:
-        return f"__TAIL_{label}"
+        return (int(m.group(1)), int(m.group(2)) + 1)
 
-    # Everything else passes through (inner buckets match directly)
-    return label
+    # °F lower tail: "<30"
+    m = re.match(r"^<(\d+)$", label)
+    if m:
+        return (float("-inf"), int(m.group(1)))
+
+    # °F upper tail: "80+"
+    m = re.match(r"^(\d+)\+$", label)
+    if m:
+        return (int(m.group(1)), float("inf"))
+
+    # °F tail: "≤53"
+    m = re.match(r"^[≤<=]+(\d+)$", label)
+    if m:
+        return (float("-inf"), int(m.group(1)) + 1)
+
+    # °F tail: "≥68"
+    m = re.match(r"^[≥>=]+(\d+)$", label)
+    if m:
+        return (int(m.group(1)), float("inf"))
+
+    # °C single: "5°C"
+    m = re.match(r"^(-?\d+)°C$", label)
+    if m:
+        v = int(m.group(1))
+        return (v, v + 1)
+
+    # °C tail: "≤4°C"
+    m = re.match(r"^[≤<=]+(-?\d+)°C$", label)
+    if m:
+        return (float("-inf"), int(m.group(1)) + 1)
+
+    # °C tail: "≥12°C"
+    m = re.match(r"^[≥>=]+(-?\d+)°C$", label)
+    if m:
+        return (int(m.group(1)), float("inf"))
+
+    return None
+
+
+def _bucket_contained(inner: tuple[float, float], outer: tuple[float, float]) -> bool:
+    """True if [inner_lo, inner_hi) is fully contained in [outer_lo, outer_hi)."""
+    return inner[0] >= outer[0] and inner[1] <= outer[1]
 
 
 def load_comparison_data():
     """
     Load and join market prices with model predictions.
 
+    For each market bucket, aggregates model probabilities from all model
+    buckets whose range falls within the market bucket's range. This correctly
+    handles tail buckets (e.g., market "≥48" sums model "48-49" + "50-51" + ... + "80+").
+
     Returns list of dicts with:
         city, date, lead_hours, bucket, market_price, model_prob, clim_prob,
-        is_actual (whether this bucket was the actual outcome)
+        is_actual (whether the actual outcome falls within this market bucket)
     """
     conn = sqlite3.connect(config.DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -116,8 +155,9 @@ def load_comparison_data():
           AND fetch_ts < market_date  -- only pre-event snapshots
     """).fetchall()
 
-    # Build market map: (city, date, normalized_label) -> market_price
-    market = {}
+    # Build market map: (city, date) -> list of {label, range, price}
+    market_by_event = defaultdict(list)
+    seen = set()
     for r in market_raw:
         if r["rn"] != 1:
             continue
@@ -125,9 +165,20 @@ def load_comparison_data():
         if norm is None:
             continue
         key = (r["city"], r["market_date"], norm)
-        market[key] = r["yes_price"]
+        if key in seen:
+            continue
+        seen.add(key)
+        rng = parse_bucket_range(norm)
+        if rng is None:
+            continue
+        market_by_event[(r["city"], r["market_date"])].append(
+            {"label": norm, "lo": rng[0], "hi": rng[1], "price": r["yes_price"]}
+        )
 
-    print(f"Pre-event market prices loaded: {len(market)}")
+    n_market = sum(len(v) for v in market_by_event.values())
+    print(
+        f"Pre-event market prices loaded: {n_market} buckets across {len(market_by_event)} city-dates"
+    )
 
     # Load backtest results
     bt_rows = conn.execute("""
@@ -139,42 +190,66 @@ def load_comparison_data():
 
     conn.close()
 
-    # Join
+    # Join: iterate market buckets, aggregate model probs via range containment
     results = []
-    matched = 0
-    unmatched = 0
+    matched_events = 0
+    skipped_events = 0
 
     for r in bt_rows:
         bp = json.loads(r["bucket_probs"])
         cp = json.loads(r["clim_probs"])
         actual = r["actual_bucket"]
+        actual_range = parse_bucket_range(actual)
 
-        for model_label, model_prob in bp.items():
-            norm_label = normalize_model_label(model_label)
-            clim_prob = cp.get(model_label, 0)
+        event_key = (r["city"], r["date"])
+        market_buckets = market_by_event.get(event_key, [])
 
-            key = (r["city"], r["date"], norm_label)
-            market_price = market.get(key)
+        if not market_buckets:
+            skipped_events += 1
+            continue
 
-            if market_price is None:
-                unmatched += 1
-                continue
+        matched_events += 1
 
-            matched += 1
+        # Pre-parse all model bucket ranges
+        model_parsed = []
+        for label in bp:
+            rng = parse_bucket_range(label)
+            if rng:
+                model_parsed.append((label, rng))
+
+        # For each market bucket, aggregate model probs for contained model buckets
+        for mkt in market_buckets:
+            mkt_range = (mkt["lo"], mkt["hi"])
+
+            agg_model = 0.0
+            agg_clim = 0.0
+            for m_label, m_range in model_parsed:
+                if _bucket_contained(m_range, mkt_range):
+                    agg_model += bp[m_label]
+                    agg_clim += cp.get(m_label, 0)
+
+            # Check if actual outcome falls within this market bucket
+            is_actual = False
+            if actual_range:
+                is_actual = _bucket_contained(actual_range, mkt_range)
+
             results.append(
                 {
                     "city": r["city"],
                     "date": r["date"],
                     "lead_hours": r["lead_hours"],
-                    "bucket": norm_label,
-                    "market_price": market_price,
-                    "model_prob": model_prob,
-                    "clim_prob": clim_prob,
-                    "is_actual": (model_label == actual),
+                    "bucket": mkt["label"],
+                    "market_price": mkt["price"],
+                    "model_prob": agg_model,
+                    "clim_prob": agg_clim,
+                    "is_actual": is_actual,
                 }
             )
 
-    print(f"Matched {matched} bucket prices, {unmatched} unmatched")
+    print(
+        f"Matched {matched_events} backtest rows to market data, {skipped_events} had no market prices"
+    )
+    print(f"Total comparison rows: {len(results)}")
     return results
 
 
@@ -210,81 +285,137 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
         print(f"  Model - Clim:    {avg_model - avg_clim:+.3f}  (irrelevant for trading)")
         print(f"  Market - Clim:   {avg_market - avg_clim:+.3f}  (market's info edge over clim)")
 
-    # ── 2. Simulated trading: model vs market prices ──
+    # ── 2. Brier score: model vs market ──
     print()
     print("=" * 70)
-    print("SIMULATED TRADING (model edge vs MARKET prices)")
+    print("BRIER SCORE: MODEL vs MARKET (lower = better)")
     print("=" * 70)
 
-    wins = 0
-    losses = 0
-    total_pnl = 0
-    total_wagered = 0
-    trades = 0
-
-    # For each prediction, find best edge bucket vs market
-    by_pred = defaultdict(list)
+    # Brier score: mean of (prob - outcome)^2 across all buckets
+    model_brier_sum = 0.0
+    market_brier_sum = 0.0
+    clim_brier_sum = 0.0
+    brier_n = 0
     for d in data:
-        by_pred[(d["city"], d["date"], d["lead_hours"])].append(d)
+        outcome = 1.0 if d["is_actual"] else 0.0
+        model_brier_sum += (d["model_prob"] - outcome) ** 2
+        market_brier_sum += (d["market_price"] - outcome) ** 2
+        clim_brier_sum += (d["clim_prob"] - outcome) ** 2
+        brier_n += 1
 
-    for pred_key, buckets in sorted(by_pred.items()):
-        # Find best edge: model_prob - market_price
-        best = None
-        best_edge = 0
+    if brier_n > 0:
+        m_brier = model_brier_sum / brier_n
+        mkt_brier = market_brier_sum / brier_n
+        clim_brier = clim_brier_sum / brier_n
+        print(f"  N buckets:    {brier_n}")
+        print(f"  Model:        {m_brier:.4f}")
+        print(f"  Market:       {mkt_brier:.4f}")
+        print(f"  Climatology:  {clim_brier:.4f}")
+        print()
+        if m_brier < mkt_brier:
+            pct = (mkt_brier - m_brier) / mkt_brier * 100
+            print(f"  Model beats market by {pct:.1f}% (Brier Skill Score)")
+        else:
+            pct = (m_brier - mkt_brier) / mkt_brier * 100
+            print(f"  Market beats model by {pct:.1f}% (Brier Skill Score)")
 
-        for b in buckets:
-            # YES edge: model thinks higher than market
-            yes_edge = b["model_prob"] - b["market_price"]
-            # NO edge: model thinks lower than market
-            no_edge = b["market_price"] - b["model_prob"]
+    # ── 3. YES vs NO trade decomposition ──
+    print()
+    print("=" * 70)
+    print("YES vs NO TRADE ANALYSIS (separate edge sources)")
+    print("=" * 70)
 
-            if yes_edge > best_edge and b["market_price"] > 0.02:
-                best = b
-                best_edge = yes_edge
-                best_side = "YES"
-            if no_edge > best_edge and b["market_price"] < 0.98:
-                best = b
-                best_edge = no_edge
-                best_side = "NO"
+    # Collect all trade opportunities above min edge
+    min_edge = 0.05
+    yes_trades = []
+    no_trades = []
 
-        if best is None or best_edge < 0.05:
+    for d in data:
+        yes_edge = d["model_prob"] - d["market_price"]
+        no_edge = d["market_price"] - d["model_prob"]
+
+        if yes_edge >= min_edge and d["market_price"] > 0.02:
+            entry = d["market_price"]
+            won = d["is_actual"]
+            if 0.02 < entry < 0.98:
+                bet = 100
+                pnl = ((bet / entry - bet) * 0.98) if won else -bet
+                yes_trades.append(
+                    {
+                        **d,
+                        "side": "YES",
+                        "entry": entry,
+                        "won": won,
+                        "pnl": pnl,
+                        "edge": yes_edge,
+                    }
+                )
+
+        if no_edge >= min_edge and d["market_price"] < 0.98:
+            entry = 1 - d["market_price"]
+            won = not d["is_actual"]
+            if 0.02 < entry < 0.98:
+                bet = 100
+                pnl = ((bet / entry - bet) * 0.98) if won else -bet
+                no_trades.append(
+                    {
+                        **d,
+                        "side": "NO",
+                        "entry": entry,
+                        "won": won,
+                        "pnl": pnl,
+                        "edge": no_edge,
+                    }
+                )
+
+    for label, trades_list in [("YES", yes_trades), ("NO", no_trades)]:
+        if not trades_list:
+            print(f"\n  {label} trades: none above {min_edge:.0%} edge")
             continue
 
-        # Simulate trade
-        if best_side == "YES":
-            entry = best["market_price"]
-            won = best["is_actual"]
-        else:
-            entry = 1 - best["market_price"]
-            won = not best["is_actual"]
+        tw = sum(1 for t in trades_list if t["won"])
+        tl = len(trades_list) - tw
+        tp = sum(t["pnl"] for t in trades_list)
+        twag = len(trades_list) * 100
+        avg_edge = sum(t["edge"] for t in trades_list) / len(trades_list)
+        avg_entry = sum(t["entry"] for t in trades_list) / len(trades_list)
 
-        if entry <= 0.02 or entry >= 0.98:
-            continue
+        print(f"\n  {label} TRADES (model_prob {'>' if label == 'YES' else '<'} market_price)")
+        print(f"  {'-' * 50}")
+        print(f"  Trades:     {len(trades_list)} ({tw}W / {tl}L)")
+        print(f"  Win Rate:   {tw / len(trades_list):.1%}")
+        print(f"  Avg Edge:   {avg_edge:.1%}")
+        print(f"  Avg Entry:  {avg_entry:.2f}")
+        print(f"  P&L:        ${tp:+,.2f}")
+        print(f"  ROI:        {tp / twag * 100:+.1f}%")
 
-        bet = 100  # flat $100
-        if won:
-            payout = bet / entry
-            pnl = (payout - bet) * 0.98  # 2% fee on profits
-        else:
-            pnl = -bet
+        # Breakdown by entry price tier
+        tiers = [
+            ("Lotto (<10¢)", 0.0, 0.10),
+            ("Core (10-50¢)", 0.10, 0.50),
+            ("Expensive (>50¢)", 0.50, 1.00),
+        ]
+        print(f"\n  {'Tier':<22} {'N':>5} {'Win%':>6} {'P&L':>10} {'ROI':>7}")
+        print(f"  {'-' * 55}")
+        for tier_name, tier_lo, tier_hi in tiers:
+            tier_t = [t for t in trades_list if tier_lo <= t["entry"] < tier_hi]
+            if not tier_t:
+                continue
+            tw2 = sum(1 for t in tier_t if t["won"])
+            tp2 = sum(t["pnl"] for t in tier_t)
+            wr2 = tw2 / len(tier_t) if tier_t else 0
+            roi2 = tp2 / (len(tier_t) * 100) * 100
+            print(f"  {tier_name:<22} {len(tier_t):>5} {wr2:>5.0%} ${tp2:>+9.2f} {roi2:>+6.1f}%")
 
-        total_pnl += pnl
-        total_wagered += bet
-        trades += 1
-        if won:
-            wins += 1
-        else:
-            losses += 1
-
-    if trades > 0:
-        print(f"  Trades:     {trades} ({wins}W / {losses}L)")
-        print(f"  Win Rate:   {wins / trades:.1%}")
-        print(f"  Wagered:    ${total_wagered:,.0f}")
-        print(f"  P&L:        ${total_pnl:+,.2f}")
-        print(f"  ROI:        {total_pnl / total_wagered * 100:+.1f}%")
-        print(f"  Avg P&L:    ${total_pnl / trades:+.2f} per trade")
-    else:
-        print("  No trades above 5% edge threshold.")
+    # Combined
+    all_trades = yes_trades + no_trades
+    if all_trades:
+        tw = sum(1 for t in all_trades if t["won"])
+        tp = sum(t["pnl"] for t in all_trades)
+        print(f"\n  COMBINED: {len(all_trades)} trades ({tw}W / {len(all_trades) - tw}L)")
+        print(f"  Win Rate:   {tw / len(all_trades):.1%}")
+        print(f"  P&L:        ${tp:+,.2f}")
+        print(f"  ROI:        {tp / (len(all_trades) * 100) * 100:+.1f}%")
 
     # ── 3. Edge distribution ──
     print()
@@ -353,28 +484,77 @@ def analyze_edge(data, lead_filter=None, city_filter=None):
         edge = m_model - m_market
         print(f"  D-{lead // 24:<3} {len(ld):>5} {m_model:>7.3f} {m_market:>7.3f} {edge:>+7.3f}")
 
-    # ── 6. Verdict ──
+    # ── 6. Brier score by city ──
     print()
     print("=" * 70)
-    if actuals:
+    print("BRIER SCORE BY CITY (model vs market, lower = better)")
+    print("=" * 70)
+
+    by_city_all = defaultdict(list)
+    for d in data:
+        by_city_all[d["city"]].append(d)
+
+    print(f"  {'City':<15} {'N':>5} {'Model':>7} {'Market':>7} {'Winner':>8}")
+    print(f"  {'-' * 48}")
+    for city in sorted(by_city_all):
+        cd = by_city_all[city]
+        mb = sum((d["model_prob"] - (1.0 if d["is_actual"] else 0.0)) ** 2 for d in cd) / len(cd)
+        mkb = sum((d["market_price"] - (1.0 if d["is_actual"] else 0.0)) ** 2 for d in cd) / len(cd)
+        winner = "Model" if mb < mkb else "Market"
+        print(f"  {city:<15} {len(cd):>5} {mb:>7.4f} {mkb:>7.4f} {winner:>8}")
+
+    # ── 7. Brier score by lead ──
+    print()
+    print("=" * 70)
+    print("BRIER SCORE BY LEAD TIME")
+    print("=" * 70)
+
+    by_lead_all = defaultdict(list)
+    for d in data:
+        by_lead_all[d["lead_hours"]].append(d)
+
+    print(f"  {'Lead':>6} {'N':>5} {'Model':>7} {'Market':>7} {'Winner':>8}")
+    print(f"  {'-' * 40}")
+    for lead in sorted(by_lead_all):
+        ld = by_lead_all[lead]
+        mb = sum((d["model_prob"] - (1.0 if d["is_actual"] else 0.0)) ** 2 for d in ld) / len(ld)
+        mkb = sum((d["market_price"] - (1.0 if d["is_actual"] else 0.0)) ** 2 for d in ld) / len(ld)
+        winner = "Model" if mb < mkb else "Market"
+        print(f"  D-{lead // 24:<3} {len(ld):>5} {mb:>7.4f} {mkb:>7.4f} {winner:>8}")
+
+    # ── 8. Verdict ──
+    print()
+    print("=" * 70)
+    if actuals and brier_n > 0:
         overall_edge = avg_model - avg_market
-        if overall_edge > 0.05:
-            print(f"VERDICT: Model has {overall_edge:.1%} edge over market. Worth trading.")
-        elif overall_edge > 0.02:
-            print(
-                f"VERDICT: Model has {overall_edge:.1%} edge over market. Marginal — "
-                f"may not survive fees/spread."
-            )
+        brier_winner = "MODEL" if m_brier < mkt_brier else "MARKET"
+        print("VERDICT")
+        print("-" * 70)
+        print(
+            f"  Winner bucket edge:  {overall_edge:+.1%} ({'model' if overall_edge > 0 else 'market'})"
+        )
+        print(f"  Brier score winner:  {brier_winner} ({m_brier:.4f} vs {mkt_brier:.4f})")
+        if yes_trades or no_trades:
+            yes_pnl = sum(t["pnl"] for t in yes_trades) if yes_trades else 0
+            no_pnl = sum(t["pnl"] for t in no_trades) if no_trades else 0
+            print(f"  YES trade P&L:       ${yes_pnl:+,.2f} ({len(yes_trades)} trades)")
+            print(f"  NO trade P&L:        ${no_pnl:+,.2f} ({len(no_trades)} trades)")
+        print()
+        if m_brier < mkt_brier and overall_edge > 0:
+            print("  Both metrics positive — model has genuine edge over market.")
+        elif m_brier < mkt_brier:
+            print("  Brier positive but winner-bucket negative — edge is in")
+            print("  probability calibration (NO trades), not winner identification (YES trades).")
         elif overall_edge > 0:
-            print(
-                f"VERDICT: Model has {overall_edge:.1%} edge over market. Too thin — "
-                f"fees will eat profits."
-            )
+            print("  Winner-bucket positive but Brier negative — model overconfident")
+            print("  on losing buckets. Edge may not survive in practice.")
         else:
-            print(
-                f"VERDICT: Model has {overall_edge:.1%} edge (NEGATIVE). "
-                f"Market is better than our model."
-            )
+            print("  Both metrics negative — no demonstrated edge over market.")
+        print()
+        print(
+            f"  Sample: {n_dates} city-dates, {len(actuals)} actuals, {brier_n} bucket comparisons"
+        )
+        print(f"  CAUTION: {n_dates} city-dates is small. Need 100+ for reliable conclusions.")
     print("=" * 70)
 
 
@@ -403,3 +583,9 @@ if __name__ == "__main__":
         print("# D-0 ONLY (most relevant for trading)")
         print("#" * 70)
         analyze_edge(data, lead_filter=0)
+
+        # D-1 only
+        print("\n\n" + "#" * 70)
+        print("# D-1 ONLY")
+        print("#" * 70)
+        analyze_edge(data, lead_filter=24)

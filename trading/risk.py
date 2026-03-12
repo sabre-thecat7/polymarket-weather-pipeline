@@ -464,6 +464,48 @@ class RiskLimits:
         finally:
             conn.close()
 
+    def check_city_budget(self, city: str, order_size: float = 0.0) -> tuple[bool, str]:
+        """Check if a city has budget remaining based on CITY_ALLOCATIONS.
+
+        Uses config.CITY_ALLOCATIONS (walk-forward derived) to set per-city
+        max exposure as a fraction of BANKROLL.
+        """
+        from config import CITY_ALLOCATIONS
+
+        BANKROLL = 10_000.0
+        alloc = CITY_ALLOCATIONS.get(city, 0.03)  # default 3% for unknown cities
+        city_budget = BANKROLL * alloc
+
+        positions = self.pm.get_open_positions()
+        city_exposure = sum(p.get("cost_basis", 0) for p in positions if p.get("city") == city)
+
+        if city_exposure + order_size > city_budget:
+            return False, (
+                f"{city} exposure ${city_exposure + order_size:.2f} "
+                f"exceeds budget ${city_budget:.2f} ({alloc:.0%} of bankroll)"
+            )
+        return True, "ok"
+
+    def correlation_discount(self, city: str, market_date: str) -> float:
+        """
+        Compute sizing discount for correlated positions.
+
+        Multiple positions on the same city-date are correlated — if the
+        model is wrong about the temperature, all lose. Discount factor:
+            1 / (1 + 0.15 × n_correlated)
+
+        Returns a multiplier in (0, 1] to apply to position size.
+        """
+        CORRELATION_DECAY = 0.15
+        positions = self.pm.get_open_positions()
+        n_correlated = sum(
+            1 for p in positions if p.get("city") == city and p.get("market_date") == market_date
+        )
+        if n_correlated == 0:
+            return 1.0
+        discount = 1.0 / (1.0 + CORRELATION_DECAY * n_correlated)
+        return round(discount, 3)
+
     def get_daily_stats(self) -> dict:
         """Get today's trading statistics."""
         today = datetime.now().strftime("%Y-%m-%d")

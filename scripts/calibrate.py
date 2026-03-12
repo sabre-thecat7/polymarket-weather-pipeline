@@ -153,7 +153,8 @@ def rolling_model_report(db_path=None, window_days=30):
 def polymarket_backtest():
     """Backtest favorite-vs-actual from historical Polymarket CSV data."""
     markets_path = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "data",
         "temperature_markets.csv",
     )
     if not os.path.exists(markets_path):

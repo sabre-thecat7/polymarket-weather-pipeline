@@ -505,4 +505,32 @@ IEM_BASE = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 NWS_BASE = "https://api.weather.gov"
 GAMMA_API = "https://gamma-api.polymarket.com"
 
+# ── City allocation weights (% of bankroll per city) ──────────────────
+# Derived from walk-forward D-0 backtest (2026-03-12, 1603 predictions).
+# Tiers based on hit rate + MAE. Sum = 1.00.
+CITY_ALLOCATIONS = {
+    # Tier 1 — High conviction (D-0 hit ≥70% + MAE <1.0)
+    "London": 0.10,  # 86% hit, 0.41 MAE
+    "Paris": 0.10,  # 78% hit, 0.59 MAE
+    "Buenos Aires": 0.10,  # 75% hit, 0.91 MAE
+    "Dallas": 0.10,  # 70% hit, 0.83 MAE
+    # Tier 2 — Standard (D-0 hit 65-75%)
+    "Toronto": 0.07,  # 75% hit, 1.08 MAE
+    "Chicago": 0.07,  # 70% hit, 1.08 MAE
+    "Munich": 0.07,  # 69% hit, 0.98 MAE
+    "Tel Aviv": 0.07,  # 69% hit, 0.75 MAE
+    "Miami": 0.06,  # 67% hit, 0.98 MAE
+    # Tier 3 — Light (D-0 hit 60-65%)
+    "Lucknow": 0.03,  # 65% hit, 0.81 MAE
+    "Ankara": 0.03,  # 63% hit, 0.97 MAE
+    "Tokyo": 0.03,  # 63% hit, 1.18 MAE
+    "Seoul": 0.03,  # 61% hit, 1.23 MAE
+    "Sao Paulo": 0.03,  # 61% hit, 1.24 MAE
+    "Wellington": 0.03,  # 60% hit, 0.79 MAE
+    # Tier 4 — Minimal (D-0 hit <60%)
+    "NYC": 0.03,  # 60% hit, 1.48 MAE
+    "Atlanta": 0.03,  # 58% hit, 1.25 MAE
+    "Seattle": 0.02,  # 51% hit, 1.13 MAE
+}
+
 USER_AGENT = "PolymarketWeatherBot/3.0"

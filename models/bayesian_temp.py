@@ -218,18 +218,27 @@ class BayesianTempModel:
     # Data loading
     # ------------------------------------------------------------------
 
-    def _load_training_data(self) -> list[dict]:
+    def _load_training_data(self, as_of_date: Optional[str] = None) -> list[dict]:
         """
         Load (valid_date, lead_hours, model→high_f, actual) rows.
 
         Each row is one observation: a specific date at a specific lead time,
         with forecasts from all available models at that (date, lead).
+
+        If as_of_date is provided, only loads data BEFORE that date (exclusive)
+        to support walk-forward validation without data leakage.
         """
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
+            date_filter = ""
+            params = [self.station, self.city]
+            if as_of_date:
+                date_filter = "AND n.valid_date < ?"
+                params.append(as_of_date)
+
             rows = conn.execute(
-                """
+                f"""
                 SELECT n.valid_date, n.lead_hours, n.model, n.high_f,
                        s.max_temp_f AS actual
                 FROM nwp_forecasts n
@@ -241,9 +250,10 @@ class BayesianTempModel:
                   AND s.max_temp_f IS NOT NULL
                   AND n.lead_hours IN (0, 24, 48, 72)
                   AND n.city = ?
+                  {date_filter}
                 ORDER BY n.valid_date, n.lead_hours, n.model
             """,
-                [self.station, self.city],
+                params,
             ).fetchall()
         finally:
             conn.close()
@@ -284,7 +294,7 @@ class BayesianTempModel:
     # Fitting
     # ------------------------------------------------------------------
 
-    def fit(self) -> "BayesianTempModel":
+    def fit(self, as_of_date: Optional[str] = None) -> "BayesianTempModel":
         """
         Fit lead-time interaction regression with per-lead model selection.
 
@@ -298,8 +308,13 @@ class BayesianTempModel:
 
         If any lead gains extra models from per-lead fitting, predictions
         at that lead use the per-lead regression instead of the global one.
+
+        Args:
+            as_of_date: If provided, only train on data BEFORE this date
+                        (exclusive). Used for walk-forward backtesting to
+                        prevent data leakage.
         """
-        raw_data = self._load_training_data()
+        raw_data = self._load_training_data(as_of_date=as_of_date)
         if not raw_data:
             raise RuntimeError("No forecast-actual pairs found in database.")
 
@@ -478,33 +493,41 @@ class BayesianTempModel:
             )
 
         # --- Stage 2: calibrate δ from ensemble spread vs |residual| ---
-        self._calibrate_ensemble_delta(residuals, dates_leads)
+        self._calibrate_ensemble_delta(residuals, dates_leads, as_of_date=as_of_date)
 
         # --- Stage 3: rolling bias correction ---
-        self._compute_rolling_bias(residuals, dates_leads, leads)
+        self._compute_rolling_bias(residuals, dates_leads, leads, as_of_date=as_of_date)
 
         self.is_fitted = True
         return self
 
-    def _calibrate_ensemble_delta(self, residuals, dates_leads):
+    def _calibrate_ensemble_delta(self, residuals, dates_leads, *, as_of_date=None):
         """
         Fit δ in: σ = σ_base × (1 + δ × spread/mean_spread)
 
         Uses the regression residuals paired with ensemble spread data.
         If < MIN_ENSEMBLE_CAL_SAMPLES pairs exist, uses DEFAULT_DELTA.
+
+        If as_of_date is provided, only uses ensemble data before that date.
         """
         conn = sqlite3.connect(self.db_path)
         try:
-            # Load average ensemble spread per valid_date (avg across models)
+            date_filter = ""
+            params = [self.city]
+            if as_of_date:
+                date_filter = "AND valid_date < ?"
+                params.append(as_of_date)
+
             rows = conn.execute(
-                """
+                f"""
                 SELECT valid_date, AVG(high_spread_f) as avg_spread
                 FROM ensemble_forecasts
                 WHERE high_spread_f IS NOT NULL AND member_count > 0
                   AND city = ?
+                  {date_filter}
                 GROUP BY valid_date
             """,
-                [self.city],
+                params,
             ).fetchall()
         finally:
             conn.close()
@@ -556,7 +579,7 @@ class BayesianTempModel:
         self.delta = min(raw_delta, self.MAX_DELTA)
         self.delta_calibrated = True
 
-    def _compute_rolling_bias(self, residuals, dates_leads, leads):
+    def _compute_rolling_bias(self, residuals, dates_leads, leads, *, as_of_date=None):
         """
         Compute rolling bias from the most recent rolling_window_days of
         training data. If the rolling bias diverges significantly from
@@ -564,8 +587,12 @@ class BayesianTempModel:
         should be corrected in predictions.
 
         residuals = actual - predicted (positive = model was too cold)
+
+        If as_of_date is provided, the rolling window ends at that date
+        instead of today. This prevents forward-looking bias in backtests.
         """
-        cutoff = (datetime.now() - timedelta(days=self.rolling_window_days)).strftime("%Y-%m-%d")
+        ref_date = datetime.strptime(as_of_date, "%Y-%m-%d") if as_of_date else datetime.now()
+        cutoff = (ref_date - timedelta(days=self.rolling_window_days)).strftime("%Y-%m-%d")
 
         for lh in LEAD_HOURS:
             recent_residuals = []
@@ -794,6 +821,59 @@ class BayesianTempModel:
         """Snap arbitrary lead hours to nearest canonical lead."""
         return min(LEAD_HOURS, key=lambda lh: abs(lh - lead_hours))
 
+    def check_staleness(self, forecasts: dict[str, float]) -> dict[str, float]:
+        """
+        Check NWP forecast freshness. Returns deweight factors per model.
+
+        Models with no forecast in the last STALE_THRESHOLD_HOURS are deweighted.
+        Returns {model_name: weight_factor} where 1.0 = fresh, <1.0 = stale.
+        """
+        STALE_THRESHOLD_HOURS = 12
+        DEWEIGHT_FACTOR = 0.3  # Stale models contribute 30% of normal weight
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            factors = {}
+            for model in forecasts:
+                row = conn.execute(
+                    """
+                    SELECT fetch_ts FROM nwp_forecasts
+                    WHERE model = ? AND city = ?
+                    ORDER BY fetch_ts DESC LIMIT 1
+                """,
+                    [model, self.city],
+                ).fetchone()
+
+                if not row:
+                    factors[model] = DEWEIGHT_FACTOR
+                    log.warning("NWP staleness: %s has no forecasts for %s", model, self.city)
+                    continue
+
+                try:
+                    try:
+                        last_fetch = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        last_fetch = datetime.fromisoformat(row[0])
+
+                    age_hours = (datetime.now() - last_fetch).total_seconds() / 3600
+                    if age_hours > STALE_THRESHOLD_HOURS:
+                        factors[model] = DEWEIGHT_FACTOR
+                        log.warning(
+                            "NWP staleness: %s is %.1fh old (threshold %dh) — deweighting to %.0f%%",
+                            model,
+                            age_hours,
+                            STALE_THRESHOLD_HOURS,
+                            DEWEIGHT_FACTOR * 100,
+                        )
+                    else:
+                        factors[model] = 1.0
+                except (ValueError, TypeError, OSError):
+                    # Can't parse timestamp — assume fresh to avoid false positives
+                    factors[model] = 1.0
+            return factors
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------------
     # Climatological prior
     # ------------------------------------------------------------------
@@ -930,9 +1010,18 @@ class BayesianTempModel:
             else:
                 raise ValueError(f"Missing forecasts for: {missing}. Required: {required}")
 
+        # --- Staleness check: inflate uncertainty for stale models ---
+        staleness = self.check_staleness(forecasts)
+        stale_count = sum(1 for f in staleness.values() if f < 1.0)
+
         # --- Likelihood from lead-aware regression ---
         reg_mean = self._regression_predict(forecasts, lead_hours)
         reg_std = self._dynamic_sigma(lead_hours, ensemble_spread)
+
+        # Inflate σ when stale models are contributing
+        if stale_count > 0:
+            inflation = 1.0 + 0.25 * (stale_count / max(len(staleness), 1))
+            reg_std *= inflation
 
         # --- Stage 3: rolling bias correction ---
         bias_correction = self.get_bias_correction(lead_hours)
@@ -976,6 +1065,7 @@ class BayesianTempModel:
             if ensemble_spread
             else 1.0,
             "bias_correction": round(bias_correction, 2),
+            "stale_models": stale_count,
         }
 
     # ------------------------------------------------------------------

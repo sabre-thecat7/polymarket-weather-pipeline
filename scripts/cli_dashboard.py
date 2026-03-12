@@ -5,9 +5,9 @@ Shows at a glance: city readiness, model quality, data coverage,
 positions, and recent autoexec activity.
 
 Usage:
-    python -m scripts.dashboard              # Full dashboard
-    python -m scripts.dashboard --models     # Model diagnostics only
-    python -m scripts.dashboard --signals    # Current signals only
+    python -m scripts.cli_dashboard              # Full dashboard
+    python -m scripts.cli_dashboard --models     # Model diagnostics only
+    python -m scripts.cli_dashboard --signals    # Current signals only
 """
 
 import json

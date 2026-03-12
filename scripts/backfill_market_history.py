@@ -34,8 +34,9 @@ TITLE_PATTERN = re.compile(
 )
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-EVENTS_CSV = os.path.join(SCRIPTS_DIR, "temperature_events.csv")
-MARKETS_CSV = os.path.join(SCRIPTS_DIR, "temperature_markets.csv")
+DATA_DIR = os.path.join(os.path.dirname(SCRIPTS_DIR), "data")
+EVENTS_CSV = os.path.join(DATA_DIR, "temperature_events.csv")
+MARKETS_CSV = os.path.join(DATA_DIR, "temperature_markets.csv")
 
 MAX_PAGES = 30
 
