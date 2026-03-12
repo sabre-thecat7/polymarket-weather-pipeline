@@ -287,11 +287,29 @@ def log_collection(collector, status, message="", rows=0):
 
 
 def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
-    """HTTP GET with exponential backoff on 429/5xx errors."""
+    """HTTP GET with exponential backoff on 429/5xx/connection errors."""
     import httpx
 
+    last_exc = None
     for attempt in range(max_retries):
-        resp = client.get(url, params=params, timeout=timeout)
+        try:
+            resp = client.get(url, params=params, timeout=timeout)
+        except (httpx.TimeoutException, httpx.ConnectError, OSError) as e:
+            # SSL handshake timeouts, connection refused, DNS failures
+            last_exc = e
+            if attempt < max_retries - 1:
+                wait = 2 ** (attempt + 1)
+                log.warning(
+                    "Connection error on %s (attempt %d): %s, retrying in %ds...",
+                    url,
+                    attempt + 1,
+                    type(e).__name__,
+                    wait,
+                )
+                time.sleep(wait)
+                continue
+            raise
+
         if resp.status_code == 429 or resp.status_code >= 500:
             if attempt < max_retries - 1:
                 wait = 2**attempt
@@ -300,6 +318,8 @@ def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
                 continue
         resp.raise_for_status()
         return resp
+    if last_exc:
+        raise last_exc
     raise httpx.HTTPStatusError(
         f"Failed after {max_retries} retries",
         request=resp.request,

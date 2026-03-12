@@ -29,12 +29,26 @@ def _compute_lead_hours(fetch_dt, valid_date_str, tz_name):
     return max(0, round(delta_hours))
 
 
+_FULL_DAILY = "temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant,precipitation_sum"
+_TEMP_ONLY_DAILY = "temperature_2m_max,temperature_2m_min"
+
+# Regional models that don't support full daily parameter set
+_TEMP_ONLY_MODELS = {
+    "ukmo_uk_deterministic_2km",
+    "icon_d2",
+    "arome_seamless",
+    "arome_france",
+    "knmi_harmonie_arome_europe",
+}
+
+
 def fetch_model(client, model, city_cfg, fetch_dt):
     """Fetch forecast for a single model + city. Returns (data_dict, rows)."""
+    daily_params = _TEMP_ONLY_DAILY if model in _TEMP_ONLY_MODELS else _FULL_DAILY
     params = {
         "latitude": city_cfg["lat"],
         "longitude": city_cfg["lon"],
-        "daily": "temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant,precipitation_sum",
+        "daily": daily_params,
         "temperature_unit": "fahrenheit",
         "wind_speed_unit": "mph",
         "timezone": city_cfg["tz"],
@@ -121,7 +135,7 @@ def collect_forecasts():
                         if inserted:
                             log.info("%s/%s: %d rows", city_name, model, inserted)
 
-                except (httpx.HTTPError, ValueError, KeyError) as e:
+                except Exception as e:
                     errors.append(f"{city_name}/{model}: {e}")
                     log.error("%s/%s: %s", city_name, model, e)
 

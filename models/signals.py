@@ -238,6 +238,30 @@ def _load_deployed_capital(db_path: str, exclude_date: Optional[str] = None) -> 
 # Maximum fraction of bankroll deployed across all active positions.
 MAX_PORTFOLIO_EXPOSURE = 0.40
 
+# Per-tier side policy.
+# Tiers derived from CITY_ALLOCATIONS: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
+#   yes_factor: multiplier on YES trade sizing (0.0 = block, 0.5 = half size, 1.0 = full)
+#   no_factor:  multiplier on NO trade sizing
+#   yes_min_edge: minimum edge override for YES trades (None = use default)
+TIER_SIDE_POLICY = {
+    "T1": {"yes_factor": 1.0, "no_factor": 1.0, "yes_min_edge": None},
+    "T2": {"yes_factor": 1.0, "no_factor": 1.0, "yes_min_edge": None},
+    "T3": {"yes_factor": 0.5, "no_factor": 1.0, "yes_min_edge": 0.12},
+    "T4": {"yes_factor": 0.0, "no_factor": 1.0, "yes_min_edge": None},  # NO only
+}
+
+
+def _get_city_tier(city: str) -> str:
+    """Determine allocation tier for a city."""
+    alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+    if alloc >= 0.08:
+        return "T1"
+    if alloc >= 0.05:
+        return "T2"
+    if alloc >= 0.03:
+        return "T3"
+    return "T4"
+
 
 def generate_signals(
     target_date: str,
@@ -329,6 +353,34 @@ def generate_signals(
                 "condition_id": b["condition_id"],
             }
         )
+
+    # Apply per-tier side policy: T4 = NO only, T3 = YES at half size.
+    city_tier = _get_city_tier(city)
+    policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
+
+    for s in signals:
+        if s["side"] == "YES":
+            factor = policy["yes_factor"]
+            min_edge = policy.get("yes_min_edge")
+            if factor == 0.0:
+                # T4: block YES trades entirely
+                s["side"] = "PASS"
+                s["size_usd"] = 0.0
+                s["tier"] = "-"
+            elif min_edge and abs(s["edge"]) < min_edge:
+                # T3: require higher edge for YES
+                s["side"] = "PASS"
+                s["size_usd"] = 0.0
+                s["tier"] = "-"
+            elif factor < 1.0:
+                # T3: reduce YES sizing
+                s["size_usd"] = round(s["size_usd"] * factor, 2)
+                s["raw_size"] = round(s["raw_size"] * factor, 2)
+        elif s["side"] == "NO":
+            factor = policy["no_factor"]
+            if factor != 1.0:
+                s["size_usd"] = round(s["size_usd"] * factor, 2)
+                s["raw_size"] = round(s["raw_size"] * factor, 2)
 
     # Sort by absolute edge descending.
     signals.sort(key=lambda s: abs(s["edge"]), reverse=True)

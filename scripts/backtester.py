@@ -460,6 +460,10 @@ def load_results():
             d["bucket_probs"] = json.loads(d["bucket_probs"])
             d["clim_probs"] = json.loads(d["clim_probs"])
             d["edges"] = json.loads(d["edges"])
+            if d.get("market_prices"):
+                d["market_prices"] = json.loads(d["market_prices"])
+            if d.get("market_edges"):
+                d["market_edges"] = json.loads(d["market_edges"])
             results.append(d)
         return results
     finally:
@@ -740,6 +744,297 @@ def backtest_hrrr_morning(results=None, cities=None):
     return signals
 
 
+def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
+    """
+    Simulate TP/SL exits using real intraday price paths from market_snapshots.
+
+    For each backtest result:
+    1. Load the full snapshot time series for each bucket
+    2. Use earliest snapshot as entry price (not stored market_prices which are post-resolution)
+    3. Compute edge using early prices, enter if edge > min_edge
+    4. Walk through subsequent snapshots checking for TP/SL triggers
+    5. Compare: hold-to-resolution vs active exit management
+
+    Returns list of trade dicts with exit details.
+    """
+    from trading.risk import compute_initial_tp_sl, trailing_distance
+
+    if results is None:
+        results = load_results()
+    if cities:
+        results = [r for r in results if r["city"] in cities]
+
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.row_factory = sqlite3.Row
+
+    # Pre-load all snapshot data grouped by (city, market_date, bucket_label)
+    # Use earliest non-extreme prices as entry prices
+    print("  Loading snapshot price paths...")
+    snapshot_cache = {}
+    for row in conn.execute(
+        """
+        SELECT city, market_date, bucket_label, fetch_ts, yes_price
+        FROM market_snapshots
+        WHERE yes_price IS NOT NULL
+        ORDER BY city, market_date, bucket_label, fetch_ts
+        """
+    ).fetchall():
+        key = (row["city"], row["market_date"], row["bucket_label"])
+        if key not in snapshot_cache:
+            snapshot_cache[key] = []
+        snapshot_cache[key].append({"ts": row["fetch_ts"], "yes_price": row["yes_price"]})
+
+    print(f"  Loaded {len(snapshot_cache)} bucket price paths")
+
+    trades = []
+    city_date_counts = {}  # Track signals per city-date (max 5)
+
+    for r in results:
+        city = r["city"]
+        market_date = r["date"]
+        bucket_probs = r["bucket_probs"]
+
+        cd_key = (city, market_date)
+
+        # Build edge list from earliest snapshot prices (not stored market_prices)
+        bucket_edges = []
+        for label, model_prob in bucket_probs.items():
+            snap_key = (city, market_date, label)
+            snaps = snapshot_cache.get(snap_key, [])
+            if len(snaps) < 5:
+                continue
+            # Use the first non-extreme snapshot as entry price
+            entry_yp = None
+            for s in snaps[: len(snaps) // 3 + 1]:  # First third of path
+                yp = s["yes_price"]
+                if 0.01 < yp < 0.99:
+                    entry_yp = yp
+                    break
+            if entry_yp is None:
+                continue
+            bucket_edges.append((label, model_prob, entry_yp, abs(model_prob - entry_yp)))
+        bucket_edges.sort(key=lambda x: -x[3])
+
+        for label, model_prob, entry_yp, _ in bucket_edges:
+            # Check edge for both YES and NO side
+            yes_edge = model_prob - entry_yp
+
+            if yes_edge >= min_edge:
+                side = "YES"
+                entry_price = entry_yp * (1 + DEFAULT_SLIPPAGE_PCT)
+                fair_value = model_prob
+            elif -yes_edge >= min_edge:
+                side = "NO"
+                entry_price = (1 - entry_yp) * (1 + DEFAULT_SLIPPAGE_PCT)
+                fair_value = 1 - model_prob
+            else:
+                continue
+
+            if entry_price < 0.03:
+                continue  # Can't realistically fill at sub-3¢
+
+            # Max 5 signals per city-date
+            if city_date_counts.get(cd_key, 0) >= 5:
+                continue
+
+            # Load the full price path for this bucket
+            snap_key = (city, market_date, label)
+            snapshots = snapshot_cache.get(snap_key, [])
+
+            if len(snapshots) < 5:
+                continue
+
+            # Convert to token price series (YES or NO token)
+            price_path = []
+            for s in snapshots:
+                yp = s["yes_price"]
+                token_price = yp if side == "YES" else (1.0 - yp)
+                price_path.append({"ts": s["ts"], "price": token_price})
+
+            if len(price_path) < 5:
+                continue
+
+            # Resolution outcome
+            won = r["actual_bucket"] == label
+            if side == "NO":
+                won = not won
+            resolution_price = 1.0 if won else 0.0
+
+            # --- Simulate TP/SL exits ---
+            tp, sl = compute_initial_tp_sl(entry_price, fair_value, side)
+            trail_high = entry_price
+
+            # Realistic sizing: tier caps (lotto/core/expensive)
+            if entry_price < 0.10:
+                max_size = 300  # Lotto: 3% of $10k
+            elif entry_price <= 0.50:
+                max_size = 800  # Core: 8%
+            else:
+                max_size = 600  # Expensive: 6%
+            # Half-Kelly capped
+            edge_pct = abs(fair_value - entry_price) / entry_price if entry_price > 0 else 0
+            kelly_size = min(edge_pct * 0.5 * 10000, max_size)
+            kelly_size = max(kelly_size, 5)  # Polymarket minimum
+            shares = kelly_size / entry_price
+            remaining_shares = shares
+            exit_pnl = 0.0
+            exit_type = "hold_to_resolution"
+            exit_ts = None
+            partial_exits = 0
+
+            for pt in price_path:
+                p = pt["price"]
+
+                # Check SL
+                if sl and p <= sl and remaining_shares > 0:
+                    exit_pnl += (p - entry_price) * remaining_shares
+                    exit_type = "sl"
+                    exit_ts = pt["ts"]
+                    remaining_shares = 0
+                    break
+
+                # Check TP (partial: sell 75%, keep 25% runners)
+                if tp and p >= tp and remaining_shares > 0:
+                    if partial_exits == 0:
+                        # First TP: sell 75%
+                        exit_shares = remaining_shares * 0.75
+                        exit_pnl += (p - entry_price) * exit_shares
+                        remaining_shares -= exit_shares
+                        partial_exits += 1
+                        exit_type = "tp_partial"
+                        exit_ts = pt["ts"]
+                        # Set new TP for runners (higher target)
+                        tp = min(p + 0.10, 0.95)
+                        sl = max(entry_price, sl or 0)  # Move SL to breakeven
+                    else:
+                        # Runner TP
+                        exit_pnl += (p - entry_price) * remaining_shares
+                        remaining_shares = 0
+                        exit_type = "tp_full"
+                        exit_ts = pt["ts"]
+                        break
+
+                # Trailing stop logic
+                if p > trail_high:
+                    trail_high = p
+                    dist = trailing_distance(p)
+                    # Move SL to breakeven once 5¢ in profit
+                    if p >= entry_price + 0.05:
+                        sl = max(sl or 0, entry_price)
+                    # Trailing SL ratchet
+                    trail_sl = trail_high - dist - 0.05
+                    if trail_sl > (sl or 0):
+                        sl = trail_sl
+
+            # Add remaining shares at resolution
+            if remaining_shares > 0:
+                exit_pnl += (resolution_price - entry_price) * remaining_shares
+
+            # Compare with pure hold-to-resolution
+            hold_pnl = (resolution_price - entry_price) * shares
+
+            # Already sized realistically via Kelly + tier caps
+            size_usd = round(shares * entry_price, 2)
+            scaled_exit_pnl = exit_pnl
+            scaled_hold_pnl = hold_pnl
+
+            city_date_counts[cd_key] = city_date_counts.get(cd_key, 0) + 1
+
+            trades.append(
+                {
+                    "city": city,
+                    "date": market_date,
+                    "lead_hours": r["lead_hours"],
+                    "bucket": label,
+                    "side": side,
+                    "entry_price": round(entry_price, 4),
+                    "fair_value": round(fair_value, 4),
+                    "tp": round(tp or 0, 4),
+                    "sl_initial": round(sl or 0, 4),
+                    "snapshots": len(price_path),
+                    "won": won,
+                    "exit_type": exit_type,
+                    "exit_ts": exit_ts,
+                    "size_usd": round(size_usd, 2),
+                    "exit_pnl": round(scaled_exit_pnl, 2),
+                    "hold_pnl": round(scaled_hold_pnl, 2),
+                    "pnl_diff": round(scaled_exit_pnl - scaled_hold_pnl, 2),
+                    "partial_exits": partial_exits,
+                }
+            )
+
+    conn.close()
+
+    # --- Report ---
+    print(f"\n{'=' * 70}")
+    print(f"PRICE-PATH EXIT BACKTEST: {len(trades)} trades with intraday TP/SL simulation")
+    print(f"  (min edge: {min_edge:.0%}, slippage: {DEFAULT_SLIPPAGE_PCT:.0%})")
+    print(f"{'=' * 70}")
+
+    if not trades:
+        print("  No qualifying trades (need predictions with snapshot price paths)")
+        return trades
+
+    # Overall comparison
+    total_exit_pnl = sum(t["exit_pnl"] for t in trades)
+    total_hold_pnl = sum(t["hold_pnl"] for t in trades)
+    total_diff = total_exit_pnl - total_hold_pnl
+    exit_wins = sum(1 for t in trades if t["exit_pnl"] > 0)
+    hold_wins = sum(1 for t in trades if t["hold_pnl"] > 0)
+
+    print(f"\n  {'Strategy':<20} {'P&L':>10} {'Win Rate':>10} {'Avg P&L':>10}")
+    print(f"  {'-' * 50}")
+    print(
+        f"  {'TP/SL Exits':<20} ${total_exit_pnl:>9,.2f} "
+        f"{exit_wins / len(trades):>9.0%} ${total_exit_pnl / len(trades):>9.2f}"
+    )
+    print(
+        f"  {'Hold to Resolution':<20} ${total_hold_pnl:>9,.2f} "
+        f"{hold_wins / len(trades):>9.0%} ${total_hold_pnl / len(trades):>9.2f}"
+    )
+    better = "TP/SL" if total_exit_pnl > total_hold_pnl else "Hold"
+    print(f"\n  Difference: ${total_diff:+,.2f} ({better} wins)")
+
+    # By exit type
+    exit_types = {}
+    for t in trades:
+        et = t["exit_type"]
+        if et not in exit_types:
+            exit_types[et] = {"n": 0, "pnl": 0}
+        exit_types[et]["n"] += 1
+        exit_types[et]["pnl"] += t["exit_pnl"]
+
+    print(f"\n  {'Exit Type':<22} {'N':>5} {'P&L':>10} {'Avg':>8}")
+    print(f"  {'-' * 48}")
+    for et in ["tp_partial", "tp_full", "sl", "hold_to_resolution"]:
+        if et in exit_types:
+            d = exit_types[et]
+            print(f"  {et:<22} {d['n']:>5} ${d['pnl']:>9,.2f} ${d['pnl'] / d['n']:>7.2f}")
+
+    # By side
+    print(f"\n  {'Side':<6} {'N':>5} {'Exit P&L':>10} {'Hold P&L':>10} {'Diff':>10}")
+    print(f"  {'-' * 44}")
+    for side in ["YES", "NO"]:
+        st = [t for t in trades if t["side"] == side]
+        if st:
+            se = sum(t["exit_pnl"] for t in st)
+            sh = sum(t["hold_pnl"] for t in st)
+            print(f"  {side:<6} {len(st):>5} ${se:>9,.2f} ${sh:>9,.2f} ${se - sh:>+9,.2f}")
+
+    # By city
+    city_set = sorted({t["city"] for t in trades})
+    if len(city_set) > 1:
+        print(f"\n  {'City':<12} {'N':>4} {'Exit P&L':>10} {'Hold P&L':>10} {'Diff':>10}")
+        print(f"  {'-' * 50}")
+        for c in city_set:
+            ct = [t for t in trades if t["city"] == c]
+            ce = sum(t["exit_pnl"] for t in ct)
+            ch = sum(t["hold_pnl"] for t in ct)
+            print(f"  {c:<12} {len(ct):>4} ${ce:>9,.2f} ${ch:>9,.2f} ${ce - ch:>+9,.2f}")
+
+    return trades
+
+
 if __name__ == "__main__":
     cities = ALL_CITIES
     if "--city" in sys.argv:
@@ -754,6 +1049,17 @@ if __name__ == "__main__":
     wf = "--walk-forward" in sys.argv
     hrrr = "--hrrr" in sys.argv
     mkt_price = "--market-price" in sys.argv
+    price_path = "--price-path" in sys.argv
+
+    if price_path:
+        # Price-path mode: use cached results, no need to re-run backtest
+        print("Price-path exit backtest: simulating TP/SL on intraday snapshots")
+        cached = load_results()
+        if cities != ALL_CITIES:
+            cached = [r for r in cached if r["city"] in cities]
+        backtest_price_path_exits(cached, cities)
+        sys.exit(0)
+
     if wf:
         print("Walk-forward mode: model re-fits for each date (slower, no data leakage)")
 

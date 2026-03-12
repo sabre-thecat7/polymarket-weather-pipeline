@@ -46,14 +46,15 @@ def show_city_overview(conn):
     # Header
     print(
         f"  {'City':15s} {'Trade':>6s} {'Tier':>5s} {'N':>5s} "
-        f"{'Models':>7s} {'Bias':>8s} {'Status':>12s}"
+        f"{'Models':>7s} {'Alloc':>7s} {'Budget':>8s} {'Status':>12s}"
     )
-    print(f"  {'─' * 15} {'─' * 6} {'─' * 5} {'─' * 5} {'─' * 7} {'─' * 8} {'─' * 12}")
+    print(f"  {'─' * 15} {'─' * 6} {'─' * 5} {'─' * 5} {'─' * 7} {'─' * 7} {'─' * 8} {'─' * 12}")
 
     for city_name, city_cfg in config.CITIES.items():
         trade = "ON" if city_cfg.get("trade_enabled") else "off"
         n_models = len(city_cfg.get("nwp_models", config.NWP_MODELS))
-        bias = city_cfg.get("bias_direction", "?")
+        alloc = config.CITY_ALLOCATIONS.get(city_name, 0.02)
+        budget = 10_000.0 * alloc
 
         if city_name in cal:
             _, tier, n, delta, delta_cal, updated = cal[city_name]
@@ -71,7 +72,7 @@ def show_city_overview(conn):
         trade_fmt = f"{'  ' if trade == 'ON' else '  '}{trade}"
         print(
             f"  {city_name:15s} {trade_fmt:>6s} {str(tier):>5s} {n:>5d} "
-            f"{n_models:>7d} {bias:>8s} {status:>12s}"
+            f"{n_models:>7d} {alloc:>6.0%} ${budget:>6.0f} {status:>12s}"
         )
 
 

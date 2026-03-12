@@ -1,14 +1,23 @@
 """
-Backtest dashboard for Polymarket weather trading.
+Backtest & Analysis Dashboard — Polymarket Weather Trading.
 
-Visualizes model accuracy, calibration, simulated edge,
-and market volume intelligence across all 18 cities.
+Sections:
+  1. Performance Summary (top-line metrics, Brier skill score)
+  2. City Leaderboard (ranked by D-0 hit rate, allocation tiers)
+  3. Hit Rate x Lead Matrix
+  4. Walk-Forward Edge Analysis
+  5. Market Intelligence (crowd vs model, volume data)
+  6. Simulated P&L (with slippage, portfolio constraints)
+  7. Probability Calibration (reliability diagram)
+  8. Error Analysis (distribution, bias by city)
+  9. Day-by-Day Detail
 
 Usage:
     streamlit run dashboard_backtest.py
 """
 
 import os
+import sqlite3
 import sys
 
 import numpy as np
@@ -28,51 +37,101 @@ ALL_CITIES = list(config.CITIES.keys())
 US_CITIES = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
 INTL_CITIES = [c for c in ALL_CITIES if c not in US_CITIES]
 
+BANKROLL = config.BANKROLL
+SIM_BET_SIZE = 25.0
+SIM_SLIPPAGE_PCT = 0.02
+SIM_MAX_DAILY = BANKROLL * 0.25
+SIM_MAX_PER_DATE = 2
+
 
 def _is_intl(city):
     return city in INTL_CITIES
 
 
-def _mae_display(mae_f, city):
-    """Format MAE with correct unit for city."""
-    if _is_intl(city):
-        return f"{mae_f * 5 / 9:.2f}°C"
-    return f"{mae_f:.2f}°F"
+def _unit(city):
+    return "°C" if _is_intl(city) else "°F"
 
 
-def _error_display(err_f, city):
-    """Format error/bias with correct unit for city."""
-    if _is_intl(city):
-        return f"{err_f * 5 / 9:+.2f}°C"
-    return f"{err_f:+.2f}°F"
+def _scale(city):
+    return 5 / 9 if _is_intl(city) else 1
+
+
+def _fmt_temp(val_f, city):
+    return f"{val_f * _scale(city):.2f}{_unit(city)}"
+
+
+def _fmt_bias(val_f, city):
+    return f"{val_f * _scale(city):+.2f}{_unit(city)}"
+
+
+def _alloc_tier(city):
+    alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+    if alloc >= 0.08:
+        return "T1"
+    if alloc >= 0.05:
+        return "T2"
+    if alloc >= 0.03:
+        return "T3"
+    return "T4"
+
+
+def _alloc_pct(city):
+    return config.CITY_ALLOCATIONS.get(city, 0.02)
+
+
+def _hr_color(hr):
+    if hr >= 0.65:
+        return "#22c55e"
+    if hr >= 0.45:
+        return "#eab308"
+    return "#ef4444"
+
+
+def _mae_color(mae, is_intl):
+    good = 0.6 if is_intl else 1.0
+    warn = 1.0 if is_intl else 2.0
+    if mae <= good:
+        return "#22c55e"
+    if mae <= warn:
+        return "#eab308"
+    return "#ef4444"
+
+
+def _pnl_color(val):
+    if val > 0:
+        return "#22c55e"
+    if val < 0:
+        return "#ef4444"
+    return "#3b82f6"
+
+
+# ── Data Loaders ─────────────────────────────────────────────────────
 
 
 @st.cache_data(ttl=60)
 def load_backtest_results():
-    """Load pre-computed backtest results from DB."""
     from scripts.backtester import get_last_run_ts, load_results
 
     return load_results(), get_last_run_ts()
 
 
 @st.cache_data(ttl=3600)
-def load_market_volume_data():
-    """Load historical Polymarket volume data from market_history table."""
+def load_market_volume():
     import sqlite3
+    from collections import defaultdict
 
     conn = sqlite3.connect(config.DB_PATH)
     conn.row_factory = sqlite3.Row
     try:
         check = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='market_history'",
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='market_history'"
         ).fetchone()
         if not check:
             return None
 
         rows = conn.execute("""
-            SELECT event_slug, city, market_date, question,
-                   bucket, bucket_mid, volume, yes_resolved,
-                   event_closed, market_closed
+            SELECT event_slug, city, market_date, bucket, bucket_mid,
+                   volume, yes_resolved
             FROM market_history
             WHERE event_closed = 1 AND bucket IS NOT NULL
             ORDER BY city, market_date
@@ -82,8 +141,6 @@ def load_market_volume_data():
 
     if not rows:
         return None
-
-    from collections import defaultdict
 
     event_groups = defaultdict(list)
     for r in rows:
@@ -101,7 +158,6 @@ def load_market_volume_data():
             continue
 
         vol_fav = max(markets, key=lambda m: m["volume"] or 0)
-
         vol_wtd_temp = sum((m["bucket_mid"] or 0) * (m["volume"] or 0) for m in markets) / total_vol
 
         winners = [m for m in markets if m["yes_resolved"] == 1.0]
@@ -109,26 +165,17 @@ def load_market_volume_data():
             continue
         actual = winners[0]
 
-        vol_share_top = (vol_fav["volume"] or 0) / total_vol
-        vol_share_actual = (actual["volume"] or 0) / total_vol
-
         events.append(
             {
                 "city": city,
                 "date": date,
                 "vol_favorite": vol_fav["bucket"],
                 "vol_fav_mid": vol_fav["bucket_mid"],
-                "vol_fav_volume": vol_fav["volume"],
-                "vol_share_top": vol_share_top,
                 "actual_bucket": actual["bucket"],
                 "actual_mid": actual["bucket_mid"],
-                "actual_volume": actual["volume"],
-                "vol_share_actual": vol_share_actual,
-                "vol_wtd_temp": vol_wtd_temp,
-                "total_volume": total_vol,
-                "n_buckets": len(markets),
                 "vol_fav_correct": vol_fav["bucket"] == actual["bucket"],
                 "vol_wtd_bias": vol_wtd_temp - (actual["bucket_mid"] or 0),
+                "total_volume": total_vol,
             }
         )
 
@@ -136,7 +183,6 @@ def load_market_volume_data():
 
 
 def rerun_backtest(cities):
-    """Re-run backtest for selected cities, save to DB, clear cache."""
     from scripts.backtester import run_all_cities, save_results
 
     results = run_all_cities(cities)
@@ -144,55 +190,53 @@ def rerun_backtest(cities):
     st.cache_data.clear()
 
 
-# ── Sidebar controls ────────────────────────────────────────────────
+# ── Sidebar ──────────────────────────────────────────────────────────
 
 with st.sidebar:
-    st.header("Backtest Settings")
+    st.header("Settings")
 
+    n_cities = len(ALL_CITIES)
     city_preset = st.radio(
         "City Group",
-        ["All 18", "US Only", "International Only", "Custom"],
+        [f"All {n_cities}", "US Only", "International", "Custom"],
         horizontal=True,
     )
-    if city_preset == "All 18":
+    if city_preset == f"All {n_cities}":
         selected_cities = ALL_CITIES
     elif city_preset == "US Only":
         selected_cities = US_CITIES
-    elif city_preset == "International Only":
+    elif city_preset == "International":
         selected_cities = INTL_CITIES
     else:
-        selected_cities = st.multiselect(
-            "Cities",
-            ALL_CITIES,
-            default=ALL_CITIES,
-        )
+        selected_cities = st.multiselect("Cities", ALL_CITIES, default=ALL_CITIES)
 
     selected_leads = st.multiselect(
         "Lead Times",
-        [0, 24, 48, 72],
-        default=[0, 24, 48, 72],
+        [0, 24, 48],
+        default=[0, 24, 48],
         format_func=lambda x: f"D-{x // 24}",
     )
+
     st.divider()
-    if st.button("🔄 Re-run Backtest", help="Re-fits models and re-runs all predictions"):
-        with st.spinner(f"Running backtest across {len(selected_cities)} cities..."):
+    if st.button("Re-run Backtest"):
+        with st.spinner(f"Running on {len(selected_cities)} cities..."):
             rerun_backtest(selected_cities)
         st.rerun()
-    st.caption("Or run from CLI: `python -m scripts.backtester`")
+    st.caption("`python -m scripts.backtester`")
 
 if not selected_cities:
     st.warning("Select at least one city.")
     st.stop()
 
-# Load from DB
+# ── Load Data ────────────────────────────────────────────────────────
+
 results, last_run = load_backtest_results()
 if not results:
     st.warning(
-        "No backtest results in DB. Click 'Re-run Backtest' or run: `python -m scripts.backtester`"
+        "No backtest results. Click 'Re-run Backtest' or run: `python -m scripts.backtester`"
     )
     st.stop()
 
-# Filter by selected cities and leads
 results = [r for r in results if r["city"] in selected_cities and r["lead_hours"] in selected_leads]
 if not results:
     st.warning("No results for selected filters.")
@@ -202,108 +246,142 @@ df = pd.DataFrame(results)
 
 # ── Header ───────────────────────────────────────────────────────────
 
-st.title("📊 Model Backtest")
+st.title("Model Backtest & Analysis")
 n_us = sum(1 for c in df["city"].unique() if c in US_CITIES)
 n_intl = sum(1 for c in df["city"].unique() if c in INTL_CITIES)
-run_info = f"Last run: {last_run[:16]}" if last_run else "Never run"
+run_info = f"Last run: {last_run[:16]}" if last_run else "Never"
 st.caption(
-    f"{len(results)} predictions | "
-    f"{df['date'].nunique()} dates | "
+    f"{len(results):,} predictions | {df['date'].nunique()} dates | "
     f"{n_us} US + {n_intl} intl cities | "
-    f"Leads: {', '.join(f'D-{lead // 24}' for lead in sorted(selected_leads))} | "
-    f"{run_info}"
+    f"Leads: {', '.join(f'D-{lh // 24}' for lh in sorted(selected_leads))} | {run_info}"
 )
 
-# ── Section 1: Summary metrics ──────────────────────────────────────
+# ── Section 1: Performance Summary ──────────────────────────────────
 
 st.header("Performance Summary")
 
-# Lead filter for summary
-summary_lead = st.radio(
-    "Show performance at:",
-    ["All Leads", "D-0 Only", "D-1 Only", "D-2 Only"],
+lead_filter = st.radio(
+    "Lead filter:",
+    ["All", "D-0", "D-1", "D-2", "D-3"],
     horizontal=True,
-    key="summary_lead_filter",
+    key="summary_lead",
 )
-lead_filter_map = {"All Leads": None, "D-0 Only": 0, "D-1 Only": 24, "D-2 Only": 48}
-lead_filter = lead_filter_map[summary_lead]
+lead_map = {"All": None, "D-0": 0, "D-1": 24, "D-2": 48, "D-3": 72}
+lf = lead_map[lead_filter]
+sdf = df if lf is None else df[df["lead_hours"] == lf]
 
-summary_df = df if lead_filter is None else df[df["lead_hours"] == lead_filter]
+if not sdf.empty:
+    c1, c2, c3, c4, c5 = st.columns(5)
 
-# Build summary table with color coding
-summary_rows = []
+    with c1:
+        hit = sdf["hit"].mean()
+        st.metric("Hit Rate", f"{hit:.0%}", delta=f"{int(sdf['hit'].sum())}/{len(sdf)}")
+    with c2:
+        mae = sdf["abs_error"].mean()
+        st.metric("MAE", f"{mae:.2f}°F")
+    with c3:
+        bias = sdf["error"].mean()
+        st.metric("Bias", f"{bias:+.2f}°F")
+    with c4:
+        lift = sdf["prob_lift"].mean()
+        st.metric("Prob Lift vs Clim", f"{lift:+.1%}")
+    with c5:
+        # Brier Skill Score vs climatology
+        model_brier = []
+        clim_brier = []
+        for r in results:
+            if lf is not None and r["lead_hours"] != lf:
+                continue
+            actual = r["actual_bucket"]
+            for label, mp in r["bucket_probs"].items():
+                cp = r["clim_probs"].get(label, 0)
+                is_hit = 1 if label == actual else 0
+                model_brier.append((mp - is_hit) ** 2)
+                clim_brier.append((cp - is_hit) ** 2)
+        if clim_brier:
+            bss = 1 - (np.mean(model_brier) / np.mean(clim_brier))
+            st.metric("Brier Skill Score", f"{bss:+.1%}")
+
+# ── Section 2: City Leaderboard ─────────────────────────────────────
+
+st.header("City Leaderboard")
+st.caption("Ranked by D-0 hit rate. Allocation tiers based on walk-forward validation.")
+
+city_stats = []
 for city in selected_cities:
-    city_df = summary_df[summary_df["city"] == city]
+    city_df = sdf[sdf["city"] == city]
     if city_df.empty:
         continue
-    mae = city_df["abs_error"].mean()
-    hit_rate = city_df["hit"].mean()
-    avg_lift = city_df["prob_lift"].mean()
-    bias = city_df["error"].mean()
-    n = len(city_df)
-    summary_rows.append(
+    d0 = city_df[city_df["lead_hours"] == 0] if lf is None else city_df
+    d0_hr = d0["hit"].mean() if not d0.empty else 0
+    city_stats.append(
         {
             "city": city,
-            "mae": mae,
-            "hit_rate": hit_rate,
-            "lift": avg_lift,
-            "bias": bias,
-            "n": n,
+            "hit_rate": city_df["hit"].mean(),
+            "d0_hit": d0_hr,
+            "mae": city_df["abs_error"].mean(),
+            "bias": city_df["error"].mean(),
+            "lift": city_df["prob_lift"].mean(),
+            "n": len(city_df),
         }
     )
 
-if summary_rows:
-    # HTML table with color coding
+city_stats.sort(key=lambda x: x["d0_hit"], reverse=True)
+
+if city_stats:
     html = '<table style="width:100%; border-collapse:collapse; font-size:14px;">'
     html += '<tr style="border-bottom:2px solid #444;">'
-    for hdr in ["City", "Hit Rate", "MAE", "Bias", "Prob Lift", "N"]:
+    for hdr in ["#", "City", "Tier", "D-0 Hit", "Hit Rate", "MAE", "Bias", "Lift", "N"]:
         html += f'<th style="text-align:left; padding:6px 8px;">{hdr}</th>'
     html += "</tr>"
 
-    # Sort by hit rate descending
-    summary_rows.sort(key=lambda x: x["hit_rate"], reverse=True)
-
-    for i, row in enumerate(summary_rows):
-        is_intl = _is_intl(row["city"])
-        # Separator
-        if i > 0 and _is_intl(row["city"]) != _is_intl(summary_rows[i - 1]["city"]):
-            html += '<tr><td colspan="6" style="padding:2px; border-top:2px solid #555;"></td></tr>'
-
-        hr = row["hit_rate"]
-        hr_color = "#22c55e" if hr >= 0.65 else "#eab308" if hr >= 0.45 else "#ef4444"
+    for i, s in enumerate(city_stats):
+        c = s["city"]
+        intl = _is_intl(c)
+        region = "🌍" if intl else "🇺🇸"
+        hr_c = _hr_color(s["hit_rate"])
+        d0_c = _hr_color(s["d0_hit"])
+        mae_c = _mae_color(s["mae"] * _scale(c), intl)
 
         html += '<tr style="border-bottom:1px solid #333;">'
-        html += f'<td style="padding:4px 8px; font-weight:bold;">{row["city"]}</td>'
-        html += f'<td style="padding:4px 8px; color:{hr_color}; font-weight:bold;">{hr:.0%}</td>'
-        html += f'<td style="padding:4px 8px;">{_mae_display(row["mae"], row["city"])}</td>'
-        html += f'<td style="padding:4px 8px;">{_error_display(row["bias"], row["city"])}</td>'
-        html += f'<td style="padding:4px 8px;">{row["lift"]:+.1%}</td>'
-        html += f'<td style="padding:4px 8px; color:#888;">{row["n"]}</td>'
+        html += f'<td style="padding:4px 8px; color:#888;">{i + 1}</td>'
+        html += f'<td style="padding:4px 8px; font-weight:bold;">{region} {c}</td>'
+        html += f'<td style="padding:4px 8px; color:#94a3b8;">{_alloc_tier(c)} ({_alloc_pct(c):.0%})</td>'
+        html += (
+            f'<td style="padding:4px 8px; color:{d0_c}; font-weight:bold;">{s["d0_hit"]:.0%}</td>'
+        )
+        html += f'<td style="padding:4px 8px; color:{hr_c};">{s["hit_rate"]:.0%}</td>'
+        html += f'<td style="padding:4px 8px; color:{mae_c};">{_fmt_temp(s["mae"], c)}</td>'
+        html += f'<td style="padding:4px 8px;">{_fmt_bias(s["bias"], c)}</td>'
+        html += f'<td style="padding:4px 8px;">{s["lift"]:+.1%}</td>'
+        html += f'<td style="padding:4px 8px; color:#888;">{s["n"]}</td>'
         html += "</tr>"
 
     html += "</table>"
     st.markdown(html, unsafe_allow_html=True)
 
-# ── Section 2: Hit Rate by Lead (all cities) ─────────────────────────
+# ── Section 3: Hit Rate x Lead Matrix ────────────────────────────────
 
 st.header("Hit Rate by Lead Time")
+
+ordered = [c for c in US_CITIES if c in df["city"].unique()] + [
+    c for c in INTL_CITIES if c in df["city"].unique()
+]
 
 hit_html = '<table style="width:100%; border-collapse:collapse; font-size:14px;">'
 hit_html += '<tr style="border-bottom:2px solid #444;">'
 hit_html += '<th style="text-align:left; padding:6px 8px;">City</th>'
-for lh in [0, 24, 48, 72]:
+for lh in sorted(selected_leads):
     hit_html += f'<th style="text-align:center; padding:6px 8px;">D-{lh // 24}</th>'
-hit_html += '<th style="text-align:center; padding:6px 8px; font-weight:bold;">Overall</th>'
-hit_html += "</tr>"
+n_cols = len(selected_leads) + 2
+hit_html += '<th style="text-align:center; padding:6px 8px; font-weight:bold;">Overall</th></tr>'
 
-ordered_cities = [c for c in US_CITIES if c in df["city"].unique()] + [
-    c for c in INTL_CITIES if c in df["city"].unique()
-]
-
-for i, city in enumerate(ordered_cities):
-    # Separator between US and intl
-    if i > 0 and _is_intl(city) and not _is_intl(ordered_cities[i - 1]):
-        hit_html += '<tr><td colspan="6" style="padding:2px; border-top:2px solid #555;"></td></tr>'
+for i, city in enumerate(ordered):
+    # Separator between US/intl
+    if i > 0 and _is_intl(city) and not _is_intl(ordered[i - 1]):
+        hit_html += (
+            f'<tr><td colspan="{n_cols}" style="padding:2px; border-top:2px solid #555;"></td></tr>'
+        )
 
     city_df = df[df["city"] == city]
     total_hr = city_df["hit"].mean() if not city_df.empty else 0
@@ -311,153 +389,139 @@ for i, city in enumerate(ordered_cities):
     hit_html += '<tr style="border-bottom:1px solid #333;">'
     hit_html += f'<td style="padding:4px 8px; font-weight:bold;">{city}</td>'
 
-    for lh in [0, 24, 48, 72]:
+    for lh in sorted(selected_leads):
         lead_df = city_df[city_df["lead_hours"] == lh]
         if not lead_df.empty:
             hr = lead_df["hit"].mean()
             n = len(lead_df)
-            color = "#22c55e" if hr >= 0.65 else "#eab308" if hr >= 0.45 else "#ef4444"
+            color = _hr_color(hr)
             hit_html += (
-                f'<td style="text-align:center; padding:4px 8px; '
-                f'color:{color}; font-weight:bold;">'
-                f'{hr:.0%} <span style="font-weight:normal; '
-                f'font-size:11px; color:#888;">({n})</span></td>'
+                f'<td style="text-align:center; padding:4px 8px; color:{color}; font-weight:bold;">'
+                f'{hr:.0%} <span style="font-weight:normal; font-size:11px; color:#888;">({n})</span></td>'
             )
         else:
             hit_html += '<td style="text-align:center; color:#666;">—</td>'
 
-    ov_color = "#22c55e" if total_hr >= 0.65 else "#eab308" if total_hr >= 0.45 else "#ef4444"
-    hit_html += (
-        f'<td style="text-align:center; padding:4px 8px; '
-        f'color:{ov_color}; font-weight:bold;">{total_hr:.0%}</td>'
-    )
+    ov_color = _hr_color(total_hr)
+    hit_html += f'<td style="text-align:center; padding:4px 8px; color:{ov_color}; font-weight:bold;">{total_hr:.0%}</td>'
     hit_html += "</tr>"
 
 hit_html += "</table>"
 st.markdown(hit_html, unsafe_allow_html=True)
 st.caption("Green ≥65% | Yellow ≥45% | Red <45%")
 
-# ── Section 3: Market Volume Intelligence ─────────────────────────────
+# ── Section 4: Walk-Forward Edge Analysis ────────────────────────────
 
-st.header("Market Intelligence (Polymarket Volume)")
+st.header("Walk-Forward Edge Analysis")
+st.caption(
+    "Edge = model probability − climatological probability for the actual outcome. "
+    "Positive = model was more confident in the right answer than climatology."
+)
 
-mkt_df = load_market_volume_data()
+c1, c2 = st.columns(2)
+
+with c1:
+    st.subheader("Edge by City")
+    lift_by_city = (
+        df.groupby("city")["prob_lift"].agg(["mean", "median", "std", "count"]).reset_index()
+    )
+    lift_by_city.columns = ["City", "Mean Lift", "Median Lift", "Std", "N"]
+    lift_by_city = lift_by_city.sort_values("Mean Lift", ascending=False)
+    lift_by_city["Mean Lift"] = lift_by_city["Mean Lift"].map(lambda x: f"{x:+.1%}")
+    lift_by_city["Median Lift"] = lift_by_city["Median Lift"].map(lambda x: f"{x:+.1%}")
+    lift_by_city["Std"] = lift_by_city["Std"].map(lambda x: f"{x:.1%}")
+    st.dataframe(lift_by_city, use_container_width=True, hide_index=True)
+
+with c2:
+    st.subheader("Edge by Lead")
+    lift_by_lead = (
+        df.groupby(df["lead_hours"].map(lambda x: f"D-{x // 24}"))["prob_lift"]
+        .agg(["mean", "count"])
+        .reset_index()
+    )
+    lift_by_lead.columns = ["Lead", "Mean Lift", "N"]
+    st.bar_chart(lift_by_lead, x="Lead", y="Mean Lift")
+
+    # Per-lead summary
+    for lh in sorted(selected_leads):
+        lead_df = df[df["lead_hours"] == lh]
+        if lead_df.empty:
+            continue
+        mean_lift = lead_df["prob_lift"].mean()
+        pct_positive = (lead_df["prob_lift"] > 0).mean()
+        st.caption(
+            f"D-{lh // 24}: mean edge {mean_lift:+.1%}, "
+            f"{pct_positive:.0%} positive ({len(lead_df)} predictions)"
+        )
+
+# ── Section 5: Market Intelligence ──────────────────────────────────
+
+st.header("Market Intelligence")
+
+mkt_df = load_market_volume()
 if mkt_df is not None and not mkt_df.empty:
     mkt_cities = sorted(mkt_df["city"].unique())
     n_events = len(mkt_df)
-    n_cities = len(mkt_cities)
     total_vol = mkt_df["total_volume"].sum()
 
     st.caption(
-        f"{n_events} resolved events across {n_cities} cities | "
-        f"${total_vol:,.0f} total volume | "
-        "Volume favorite = bucket with most money wagered."
+        f"{n_events:,} resolved events | {len(mkt_cities)} cities | ${total_vol:,.0f} total volume"
     )
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        st.metric(
-            "Market Fav Hit Rate (all)",
-            f"{mkt_df['vol_fav_correct'].mean():.0%}",
-            help="How often the highest-volume bucket was correct",
-        )
+        st.metric("Crowd Hit Rate", f"{mkt_df['vol_fav_correct'].mean():.0%}")
     with c2:
-        st.metric(
-            "Volume-Wtd Bias (all)",
-            f"{mkt_df['vol_wtd_bias'].mean():+.1f}°F",
-            help="Neg = market consensus runs cold vs actual",
-        )
+        st.metric("Crowd Bias", f"{mkt_df['vol_wtd_bias'].mean():+.1f}°F")
     with c3:
         bt_cities = set(selected_cities) & set(mkt_cities)
         if bt_cities:
             model_hit = df[df["city"].isin(bt_cities)]["hit"].mean()
-            st.metric("Our Model Hit Rate", f"{model_hit:.0%}")
-        else:
-            st.metric("Our Model Hit Rate", "N/A")
+            st.metric("Our Model Hit", f"{model_hit:.0%}")
     with c4:
-        st.metric("Avg Volume / Event", f"${mkt_df['total_volume'].mean():,.0f}")
+        st.metric("Avg Volume/Event", f"${mkt_df['total_volume'].mean():,.0f}")
 
     c1, c2 = st.columns(2)
 
     with c1:
-        st.subheader("Model vs Market: Who Picks Better?")
-
+        st.subheader("Model vs Market by City")
         compare_rows = []
-        for city_label in mkt_cities:
-            city_mkt = mkt_df[mkt_df["city"] == city_label]
-            if city_mkt.empty:
-                continue
+        for city in mkt_cities:
+            city_mkt = mkt_df[mkt_df["city"] == city]
             n = len(city_mkt)
             vol_hit = int(city_mkt["vol_fav_correct"].sum())
             vol_bias = city_mkt["vol_wtd_bias"].mean()
-            vol_mae = city_mkt["vol_wtd_bias"].abs().mean()
 
             row = {
-                "City": city_label,
+                "City": city,
                 "Events": n,
-                "Vol Fav Hit": f"{vol_hit}/{n} ({vol_hit / n:.0%})",
-                "Vol MAE": f"{vol_mae:.1f}°F",
-                "Vol Bias": f"{vol_bias:+.1f}°F",
+                "Crowd Hit": f"{vol_hit}/{n} ({vol_hit / n:.0%})",
+                "Crowd Bias": f"{vol_bias:+.1f}°F",
                 "Model Hit": "",
                 "Model MAE": "",
-                "Model Bias": "",
             }
 
-            if city_label in selected_cities:
-                city_bt = df[df["city"] == city_label]
+            if city in selected_cities:
+                city_bt = df[df["city"] == city]
                 if not city_bt.empty:
                     row["Model Hit"] = f"{city_bt['hit'].mean():.0%}"
-                    row["Model MAE"] = _mae_display(city_bt["abs_error"].mean(), city_label)
-                    row["Model Bias"] = _error_display(city_bt["error"].mean(), city_label)
+                    row["Model MAE"] = _fmt_temp(city_bt["abs_error"].mean(), city)
 
             compare_rows.append(row)
 
         if compare_rows:
-            st.dataframe(
-                pd.DataFrame(compare_rows),
-                use_container_width=True,
-                hide_index=True,
-            )
-            st.caption(
-                "Vol Fav Hit = market's most-bet bucket was correct. "
-                "Model Hit = our Bayesian model's top-bucket accuracy."
-            )
+            st.dataframe(pd.DataFrame(compare_rows), use_container_width=True, hide_index=True)
 
     with c2:
-        st.subheader("Volume Favorite Hit Rate by City")
-        city_hit_data = (
-            mkt_df.groupby("city")["vol_fav_correct"].agg(["mean", "count"]).reset_index()
-        )
-        city_hit_data.columns = ["City", "Hit Rate", "Events"]
-        city_hit_data = city_hit_data.sort_values("Hit Rate", ascending=True)
-        st.bar_chart(city_hit_data, x="City", y="Hit Rate")
+        st.subheader("Crowd Hit Rate by City")
+        city_hit = mkt_df.groupby("city")["vol_fav_correct"].agg(["mean", "count"]).reset_index()
+        city_hit.columns = ["City", "Hit Rate", "Events"]
+        city_hit = city_hit.sort_values("Hit Rate", ascending=True)
+        st.bar_chart(city_hit, x="City", y="Hit Rate")
 
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("Where the Money Goes vs Reality")
-        chart_city = st.selectbox(
-            "City",
-            mkt_cities,
-            index=mkt_cities.index("NYC") if "NYC" in mkt_cities else 0,
-            key="vol_chart_city",
-        )
-        city_mkt = mkt_df[mkt_df["city"] == chart_city].sort_values("date")
-        if not city_mkt.empty:
-            share_data = city_mkt[["date", "vol_share_top", "vol_share_actual"]].copy()
-            share_data = share_data.set_index("date")
-            share_data.columns = ["Top Bucket Share", "Actual Bucket Share"]
-            st.line_chart(share_data)
-
-    with c2:
-        st.subheader("Volume-Weighted Bias Over Time")
-        if not city_mkt.empty:
-            bias_data = city_mkt[["date", "vol_wtd_bias"]].copy()
-            bias_data = bias_data.set_index("date")
-            bias_data.columns = ["Bias (°F)"]
-            st.line_chart(bias_data)
-
-    with st.expander(f"Event-by-Event Volume Analysis ({n_events} events)"):
-        display_mkt = mkt_df[
+    # Volume detail
+    with st.expander(f"Event-by-Event ({n_events:,} events)"):
+        display = mkt_df[
             [
                 "date",
                 "city",
@@ -468,264 +532,33 @@ if mkt_df is not None and not mkt_df.empty:
                 "total_volume",
             ]
         ].copy()
-        display_mkt["total_volume"] = display_mkt["total_volume"].map(
-            lambda x: f"${x:,.0f}",
-        )
-        display_mkt["vol_wtd_bias"] = display_mkt["vol_wtd_bias"].map(
-            lambda x: f"{x:+.1f}°F",
-        )
-        display_mkt = display_mkt.rename(
-            columns={
-                "vol_favorite": "Vol Favorite",
-                "actual_bucket": "Actual",
-                "vol_fav_correct": "Hit?",
-                "vol_wtd_bias": "Vol Bias",
-                "total_volume": "Volume",
-            }
-        )
+        display["total_volume"] = display["total_volume"].map(lambda x: f"${x:,.0f}")
+        display["vol_wtd_bias"] = display["vol_wtd_bias"].map(lambda x: f"{x:+.1f}°F")
+        display.columns = ["Date", "City", "Vol Fav", "Actual", "Hit?", "Bias", "Volume"]
         st.dataframe(
-            display_mkt.sort_values("date", ascending=False),
-            use_container_width=True,
-            hide_index=True,
+            display.sort_values("Date", ascending=False), use_container_width=True, hide_index=True
         )
 else:
-    st.info(
-        "No market volume data. Run: `python -m scripts.backfill_market_history`",
-    )
+    st.info("No market volume data. Run: `python -m scripts.backfill_market_history`")
 
-# ── Section 4: Accuracy by lead ─────────────────────────────────────
-
-st.header("Accuracy by Lead Time")
-
-lead_stats = []
-for city in selected_cities:
-    for lh in sorted(selected_leads):
-        subset = df[(df["city"] == city) & (df["lead_hours"] == lh)]
-        if subset.empty:
-            continue
-        lead_stats.append(
-            {
-                "City": city,
-                "Lead": f"D-{lh // 24}",
-                "MAE": _mae_display(subset["abs_error"].mean(), city),
-                "Hit Rate": f"{subset['hit'].mean():.0%}",
-                "Bias": _error_display(subset["error"].mean(), city),
-                "Prob Lift": f"{subset['prob_lift'].mean():+.1%}",
-                "N": len(subset),
-            }
-        )
-
-if lead_stats:
-    c1, c2 = st.columns(2)
-    with c1:
-        stats_df = pd.DataFrame(lead_stats)
-        st.dataframe(stats_df, use_container_width=True, hide_index=True)
-
-    with c2:
-        chart_data = (
-            df.groupby([df["lead_hours"].map(lambda x: f"D-{x // 24}"), "city"])["abs_error"]
-            .mean()
-            .reset_index()
-        )
-        chart_data.columns = ["Lead", "City", "MAE (°F)"]
-        pivot = chart_data.pivot(
-            index="Lead",
-            columns="City",
-            values="MAE (°F)",
-        )
-        st.bar_chart(pivot)
-
-# ── Section 5: Reliability diagram ──────────────────────────────────
-
-st.header("Probability Calibration (Reliability Diagram)")
-st.caption(
-    "If model says 30% chance for a bucket, does it hit ~30% of the time? "
-    "Points near the diagonal = well calibrated."
-)
-
-cal_rows = []
-for r in results:
-    actual_bucket = r["actual_bucket"]
-    for label, prob in r["bucket_probs"].items():
-        cal_rows.append(
-            {
-                "prob": prob,
-                "hit": 1 if label == actual_bucket else 0,
-                "city": r["city"],
-                "lead": r["lead_hours"],
-            }
-        )
-
-cal_df = pd.DataFrame(cal_rows)
-
-bins = [0, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.70, 1.01]
-bin_labels = [
-    "0-5%",
-    "5-10%",
-    "10-15%",
-    "15-20%",
-    "20-30%",
-    "30-40%",
-    "40-50%",
-    "50-70%",
-    "70-100%",
-]
-cal_df["bin"] = pd.cut(
-    cal_df["prob"],
-    bins=bins,
-    labels=bin_labels,
-    right=False,
-)
-
-rel_data = (
-    cal_df.groupby("bin", observed=True)
-    .agg(predicted=("prob", "mean"), actual=("hit", "mean"), n=("hit", "count"))
-    .reset_index()
-)
-rel_data = rel_data[rel_data["n"] >= 20]
-
-c1, c2 = st.columns(2)
-with c1:
-    chart_df = rel_data[["bin", "predicted", "actual"]].copy()
-    chart_df = chart_df.set_index("bin")
-    chart_df.columns = ["Predicted", "Actual"]
-    st.line_chart(chart_df)
-    st.caption("Diagonal = perfect calibration")
-
-with c2:
-    rel_display = rel_data.copy()
-    rel_display["predicted"] = rel_display["predicted"].map(
-        lambda x: f"{x:.1%}",
-    )
-    rel_display["actual"] = rel_display["actual"].map(
-        lambda x: f"{x:.1%}",
-    )
-    st.dataframe(
-        rel_display.rename(
-            columns={
-                "bin": "Prob Bin",
-                "predicted": "Avg Predicted",
-                "actual": "Actual Hit Rate",
-                "n": "Samples",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-with st.expander("Per-City Calibration"):
-    for city in selected_cities:
-        city_cal = cal_df[cal_df["city"] == city]
-        city_rel = (
-            city_cal.groupby("bin", observed=True)
-            .agg(
-                predicted=("prob", "mean"),
-                actual=("hit", "mean"),
-                n=("hit", "count"),
-            )
-            .reset_index()
-        )
-        city_rel = city_rel[city_rel["n"] >= 10]
-        if city_rel.empty:
-            continue
-        st.subheader(city)
-        chart = city_rel[["bin", "predicted", "actual"]].set_index("bin")
-        chart.columns = ["Predicted", "Actual"]
-        st.line_chart(chart)
-
-# ── Section 6: Simulated edge distribution ──────────────────────────
-
-st.header("Simulated Edge vs Climatology")
-st.caption(
-    "Edge = model probability − climatological probability for the "
-    "actual outcome bucket. Positive = model was more confident in "
-    "the right answer than climatology."
-)
-
-c1, c2 = st.columns(2)
-
-with c1:
-    lift_by_city = (
-        df.groupby("city")["prob_lift"]
-        .agg(
-            ["mean", "median", "std", "count"],
-        )
-        .reset_index()
-    )
-    lift_by_city.columns = [
-        "City",
-        "Mean Lift",
-        "Median Lift",
-        "Std",
-        "N",
-    ]
-    lift_by_city["Mean Lift"] = lift_by_city["Mean Lift"].map(
-        lambda x: f"{x:+.1%}",
-    )
-    lift_by_city["Median Lift"] = lift_by_city["Median Lift"].map(
-        lambda x: f"{x:+.1%}",
-    )
-    lift_by_city["Std"] = lift_by_city["Std"].map(
-        lambda x: f"{x:.1%}",
-    )
-    st.dataframe(lift_by_city, use_container_width=True, hide_index=True)
-
-with c2:
-    lift_by_lead = (
-        df.groupby(df["lead_hours"].map(lambda x: f"D-{x // 24}"))["prob_lift"].mean().reset_index()
-    )
-    lift_by_lead.columns = ["Lead", "Mean Prob Lift"]
-    st.bar_chart(lift_by_lead, x="Lead", y="Mean Prob Lift")
-
-# ── Section 7: Error distribution ───────────────────────────────────
-
-st.header("Prediction Error Analysis")
-
-c1, c2 = st.columns(2)
-
-with c1:
-    st.subheader("Error Distribution (all cities)")
-    hist_data = df[["error", "city"]].copy()
-    error_bins = pd.cut(
-        hist_data["error"],
-        bins=np.arange(-12, 13, 1),
-    )
-    error_counts = hist_data.groupby(error_bins, observed=True).size().reset_index(name="count")
-    error_counts["error"] = error_counts["error"].astype(str)
-    st.bar_chart(error_counts, x="error", y="count")
-    st.caption("Error = predicted − actual in °F (positive = too warm)")
-
-with c2:
-    st.subheader("Mean Bias by City")
-    bias_data = df.groupby("city")["error"].mean().reset_index()
-    bias_data.columns = ["City", "Bias (°F)"]
-    st.bar_chart(bias_data, x="City", y="Bias (°F)")
-
-# ── Section 8: Simulated P&L ────────────────────────────────────────
-
-SIM_BANKROLL = 10_000
-SIM_MAX_DAILY_DEPLOYED = SIM_BANKROLL * 0.25  # 25% max exposure
-SIM_MAX_POSITIONS_PER_DATE = 2  # max trades per (city, market_date)
-SIM_BET_SIZE = 25.0  # flat bet size (realistic for this bankroll)
+# ── Section 6: Simulated P&L ────────────────────────────────────────
 
 st.header("Simulated Trading Performance")
 st.warning(
-    "⚠️ **Simulated only** — uses estimated market prices (not real Polymarket prices). "
-    "Actual edge depends on market efficiency. See edge_analysis.py for model-vs-market comparison. "
-    "Dry-run P&L on the main dashboard is the real validation."
+    "**Simulated only** — uses estimated market prices (not real Polymarket prices). "
+    "Actual edge depends on market efficiency. Dry-run P&L is the real validation."
 )
 st.caption(
-    f"Flat ${SIM_BET_SIZE:.0f} bets, ${SIM_BANKROLL:,} bankroll, "
-    f"{SIM_MAX_DAILY_DEPLOYED / SIM_BANKROLL:.0%} max daily exposure, "
-    f"best-edge per prediction, {SIM_MAX_POSITIONS_PER_DATE} max per city/date, "
-    f"D-0 priority. Market price estimated as clim + 70% of model edge."
+    f"${SIM_BET_SIZE:.0f} flat bets, ${BANKROLL:,.0f} bankroll, "
+    f"{SIM_MAX_DAILY / BANKROLL:.0%} max daily, "
+    f"{SIM_SLIPPAGE_PCT:.0%} slippage, {SIM_MAX_PER_DATE} per city-date, "
+    f"market ≈ clim + 70% model edge"
 )
 
 sim_rows = []
-daily_deployed = {}  # date -> total $ deployed
-date_city_positions = {}  # (date, city) -> count
+daily_deployed = {}
+date_city_counts = {}
 
-# D-0 first so highest-conviction signals get budget priority
 sorted_results = sorted(results, key=lambda r: (r["date"], r["lead_hours"], r["city"]))
 
 for r in sorted_results:
@@ -733,30 +566,18 @@ for r in sorted_results:
     date = r["date"]
     city = r["city"]
 
-    # Find the single best-edge bucket for this prediction
     best = None
     best_abs_edge = 0
 
     for label, model_p in r["bucket_probs"].items():
         clim_p = r["clim_probs"].get(label, 0)
         edge = model_p - clim_p
+        min_edge = {0: 0.08, 24: 0.05, 48: 0.03, 72: 0.03}.get(r["lead_hours"], 0.05)
 
-        min_edge = {0: 0.08, 24: 0.05, 48: 0.03, 72: 0.03}.get(
-            r["lead_hours"],
-            0.05,
-        )
         if abs(edge) < min_edge:
             continue
 
-        # Entry price = model probability (our best estimate of fair value).
-        # Our EDGE is model_p - market_p. Since we don't have historical
-        # market prices, we assume market ≈ model - edge/2 (market captures
-        # some but not all of the info our model has).
-        # This means profit per trade = edge/2 * shares, not the full
-        # (1 - entry) * shares payout that inflates backtests.
         if edge > 0:
-            # YES bet: market_price ≈ model_p - edge_captured
-            # Conservative: assume market captures 70% of model-clim gap
             market_est = clim_p + 0.7 * (model_p - clim_p)
             entry_price = market_est
             won = label == actual_bucket
@@ -770,34 +591,27 @@ for r in sorted_results:
 
         if abs(edge) > best_abs_edge:
             best_abs_edge = abs(edge)
-            best = {
-                "label": label,
-                "edge": edge,
-                "entry_price": entry_price,
-                "won": won,
-            }
+            best = {"label": label, "edge": edge, "entry_price": entry_price, "won": won}
 
     if best is None:
         continue
 
-    # Portfolio constraints
-    deployed_today = daily_deployed.get(date, 0)
-    if deployed_today + SIM_BET_SIZE > SIM_MAX_DAILY_DEPLOYED:
+    if daily_deployed.get(date, 0) + SIM_BET_SIZE > SIM_MAX_DAILY:
         continue
-
     pos_key = (date, city)
-    if date_city_positions.get(pos_key, 0) >= SIM_MAX_POSITIONS_PER_DATE:
+    if date_city_counts.get(pos_key, 0) >= SIM_MAX_PER_DATE:
         continue
 
-    # P&L: binary option, $1/share resolution
-    shares = SIM_BET_SIZE / best["entry_price"]
+    eff_entry = min(best["entry_price"] * (1 + SIM_SLIPPAGE_PCT), 0.99)
+    slippage = (eff_entry - best["entry_price"]) * (SIM_BET_SIZE / eff_entry)
+    shares = SIM_BET_SIZE / eff_entry
     payout = shares if best["won"] else 0
     pnl = payout - SIM_BET_SIZE
     if pnl > 0:
-        pnl *= 0.98  # 2% fee on profits
+        pnl *= 0.98  # 2% fee
 
-    daily_deployed[date] = deployed_today + SIM_BET_SIZE
-    date_city_positions[pos_key] = date_city_positions.get(pos_key, 0) + 1
+    daily_deployed[date] = daily_deployed.get(date, 0) + SIM_BET_SIZE
+    date_city_counts[pos_key] = date_city_counts.get(pos_key, 0) + 1
 
     sim_rows.append(
         {
@@ -808,6 +622,8 @@ for r in sorted_results:
             "side": "YES" if best["edge"] > 0 else "NO",
             "edge": round(best["edge"], 4),
             "entry": round(best["entry_price"], 3),
+            "eff_entry": round(eff_entry, 3),
+            "slippage": round(slippage, 2),
             "bet": SIM_BET_SIZE,
             "won": best["won"],
             "pnl": round(pnl, 2),
@@ -816,121 +632,382 @@ for r in sorted_results:
 
 if sim_rows:
     sim_df = pd.DataFrame(sim_rows)
-
-    c1, c2, c3, c4 = st.columns(4)
     total_pnl = sim_df["pnl"].sum()
     total_bet = sim_df["bet"].sum()
+    total_slippage = sim_df["slippage"].sum()
     win_rate = sim_df["won"].mean()
     n_trades = len(sim_df)
 
+    c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
-        pnl_color = "normal" if total_pnl >= 0 else "inverse"
-        st.metric("Simulated P&L", f"${total_pnl:+,.2f}")
+        st.metric("Sim P&L", f"${total_pnl:+,.2f}")
     with c2:
-        st.metric("Total Wagered", f"${total_bet:,.2f}")
+        st.metric("Wagered", f"${total_bet:,.0f}")
     with c3:
-        roi = total_pnl / total_bet * 100 if total_bet > 0 else 0
+        roi = total_pnl / total_bet * 100 if total_bet else 0
         st.metric("ROI", f"{roi:+.1f}%")
     with c4:
-        st.metric("Win Rate", f"{win_rate:.0%} ({n_trades} trades)")
+        st.metric("Win Rate", f"{win_rate:.0%} ({n_trades})")
+    with c5:
+        st.metric("Slippage", f"-${total_slippage:,.2f}")
 
     c1, c2 = st.columns(2)
     with c1:
         st.subheader("P&L by City")
-        city_pnl = (
+        cpnl = (
             sim_df.groupby("city")
-            .agg(
-                pnl=("pnl", "sum"),
-                trades=("pnl", "count"),
-                win_rate=("won", "mean"),
-            )
+            .agg(pnl=("pnl", "sum"), trades=("pnl", "count"), wr=("won", "mean"))
             .reset_index()
+            .sort_values("pnl", ascending=False)
         )
-        city_pnl["pnl"] = city_pnl["pnl"].map(lambda x: f"${x:+,.2f}")
-        city_pnl["win_rate"] = city_pnl["win_rate"].map(
-            lambda x: f"{x:.0%}",
-        )
-        city_pnl.columns = ["City", "P&L", "Trades", "Win Rate"]
+        cpnl["Tier"] = cpnl["city"].map(_alloc_tier)
+        cpnl_display = cpnl.copy()
+        cpnl_display["pnl"] = cpnl_display["pnl"].map(lambda x: f"${x:+,.2f}")
+        cpnl_display["wr"] = cpnl_display["wr"].map(lambda x: f"{x:.0%}")
+        cpnl_display.columns = ["City", "P&L", "Trades", "Win Rate", "Tier"]
         st.dataframe(
-            city_pnl,
+            cpnl_display[["City", "Tier", "Trades", "Win Rate", "P&L"]],
             use_container_width=True,
             hide_index=True,
         )
 
     with c2:
         st.subheader("P&L by Lead")
-        lead_pnl = (
+        lpnl = (
             sim_df.groupby("lead")
-            .agg(
-                pnl=("pnl", "sum"),
-                trades=("pnl", "count"),
-                win_rate=("won", "mean"),
-            )
+            .agg(pnl=("pnl", "sum"), trades=("pnl", "count"), wr=("won", "mean"))
             .reset_index()
         )
-        lead_pnl["pnl"] = lead_pnl["pnl"].map(lambda x: f"${x:+,.2f}")
-        lead_pnl["win_rate"] = lead_pnl["win_rate"].map(
-            lambda x: f"{x:.0%}",
-        )
-        lead_pnl.columns = ["Lead", "P&L", "Trades", "Win Rate"]
-        st.dataframe(
-            lead_pnl,
-            use_container_width=True,
-            hide_index=True,
-        )
+        lpnl["pnl"] = lpnl["pnl"].map(lambda x: f"${x:+,.2f}")
+        lpnl["wr"] = lpnl["wr"].map(lambda x: f"{x:.0%}")
+        lpnl.columns = ["Lead", "P&L", "Trades", "Win Rate"]
+        st.dataframe(lpnl, use_container_width=True, hide_index=True)
 
-    # YES vs NO breakdown
+    # YES vs NO
     st.subheader("P&L by Side")
-    side_pnl = (
+    side_data = (
         sim_df.groupby("side")
         .agg(
-            pnl=("pnl", "sum"),
-            trades=("pnl", "count"),
-            win_rate=("won", "mean"),
-            avg_bet=("bet", "mean"),
+            pnl=("pnl", "sum"), trades=("pnl", "count"), wr=("won", "mean"), wagered=("bet", "sum")
         )
         .reset_index()
     )
-    side_pnl["roi"] = (
-        sim_df.groupby("side")
-        .apply(lambda g: g["pnl"].sum() / g["bet"].sum() * 100 if g["bet"].sum() > 0 else 0)
-        .values
+    side_data["roi"] = side_data.apply(
+        lambda r: r["pnl"] / r["wagered"] * 100 if r["wagered"] > 0 else 0, axis=1
     )
-    side_pnl["pnl"] = side_pnl["pnl"].map(lambda x: f"${x:+,.2f}")
-    side_pnl["win_rate"] = side_pnl["win_rate"].map(lambda x: f"{x:.0%}")
-    side_pnl["avg_bet"] = side_pnl["avg_bet"].map(lambda x: f"${x:.2f}")
-    side_pnl["roi"] = side_pnl["roi"].map(lambda x: f"{x:+.1f}%")
-    side_pnl.columns = ["Side", "P&L", "Trades", "Win Rate", "Avg Bet", "ROI"]
-    st.dataframe(side_pnl, use_container_width=True, hide_index=True)
+    side_data["pnl"] = side_data["pnl"].map(lambda x: f"${x:+,.2f}")
+    side_data["wr"] = side_data["wr"].map(lambda x: f"{x:.0%}")
+    side_data["wagered"] = side_data["wagered"].map(lambda x: f"${x:,.0f}")
+    side_data["roi"] = side_data["roi"].map(lambda x: f"{x:+.1f}%")
+    side_data.columns = ["Side", "P&L", "Trades", "Win Rate", "Wagered", "ROI"]
+    st.dataframe(side_data, use_container_width=True, hide_index=True)
 
-    # Cumulative P&L chart
-    st.subheader("Cumulative P&L Over Time")
-    sim_df_sorted = sim_df.sort_values("date")
-    cum_pnl = sim_df_sorted.groupby("date")["pnl"].sum().cumsum()
-    st.line_chart(cum_pnl)
+    # Cumulative chart
+    st.subheader("Cumulative P&L")
+    cum = sim_df.sort_values("date").groupby("date")["pnl"].sum().cumsum()
+    st.line_chart(cum)
 
     with st.expander("Trade Log (last 50)"):
-        display_cols = [
-            "date",
-            "city",
-            "lead",
-            "bucket",
-            "side",
-            "edge",
-            "entry",
-            "bet",
-            "won",
-            "pnl",
-        ]
+        cols = ["date", "city", "lead", "bucket", "side", "edge", "entry", "bet", "won", "pnl"]
         st.dataframe(
-            sim_df.sort_values("date", ascending=False).head(50)[display_cols],
+            sim_df.sort_values("date", ascending=False).head(50)[cols],
             use_container_width=True,
             hide_index=True,
         )
 else:
     st.info("No simulated trades above edge threshold.")
 
-# ── Section 9: Day-by-day detail ────────────────────────────────────
+# ── Section 6b: Price-Path Exit Strategy Comparison ────────────────
+
+st.header("Exit Strategy: TP/SL vs Hold-to-Resolution")
+st.caption(
+    "Uses real 10-min market snapshots to simulate intraday TP/SL exits. "
+    "Compares active management vs holding to binary resolution. "
+    "Data accumulates daily — rerun backtest to refresh."
+)
+
+_pp_conn = sqlite3.connect(config.DB_PATH)
+_pp_conn.row_factory = sqlite3.Row
+
+# Check how many resolved city-dates have snapshot data
+_pp_check = _pp_conn.execute(
+    """
+    SELECT ms.city, ms.market_date, COUNT(DISTINCT ms.fetch_ts) as snaps
+    FROM market_snapshots ms
+    JOIN station_daily sd ON sd.date = ms.market_date
+    WHERE sd.max_temp_f IS NOT NULL
+    GROUP BY ms.city, ms.market_date
+    HAVING snaps >= 10
+    """
+).fetchall()
+_pp_conn.close()
+
+n_pp_dates = len(_pp_check)
+pp_cities = sorted(set(r["city"] for r in _pp_check)) if _pp_check else []
+
+if n_pp_dates >= 3:
+    try:
+        from scripts.backtester import backtest_price_path_exits
+        from scripts.backtester import load_results as _load_bt
+
+        _bt_results = _load_bt()
+        if selected_cities:
+            _bt_results = [r for r in _bt_results if r["city"] in selected_cities]
+
+        with st.spinner("Simulating TP/SL exits on price paths..."):
+            pp_trades = backtest_price_path_exits(_bt_results, min_edge=0.05)
+
+        if pp_trades:
+            pp_df = pd.DataFrame(pp_trades)
+
+            # Top-line comparison
+            c1, c2, c3, c4, c5 = st.columns(5)
+            total_exit = pp_df["exit_pnl"].sum()
+            total_hold = pp_df["hold_pnl"].sum()
+            exit_wr = (pp_df["exit_pnl"] > 0).mean()
+            hold_wr = (pp_df["hold_pnl"] > 0).mean()
+
+            with c1:
+                st.metric("Trades", len(pp_df))
+            with c2:
+                st.metric("TP/SL P&L", f"${total_exit:+,.0f}")
+            with c3:
+                st.metric("Hold P&L", f"${total_hold:+,.0f}")
+            with c4:
+                diff = total_exit - total_hold
+                st.metric(
+                    "Difference", f"${diff:+,.0f}", delta=f"{'TP/SL' if diff > 0 else 'Hold'} wins"
+                )
+            with c5:
+                st.metric("TP/SL Win%", f"{exit_wr:.0%}", delta=f"Hold: {hold_wr:.0%}")
+
+            c1, c2 = st.columns(2)
+
+            with c1:
+                st.subheader("By Exit Type")
+                et_data = (
+                    pp_df.groupby("exit_type")
+                    .agg(n=("exit_pnl", "count"), pnl=("exit_pnl", "sum"))
+                    .reset_index()
+                    .sort_values("pnl", ascending=False)
+                )
+                et_data["avg"] = et_data["pnl"] / et_data["n"]
+                et_data["pnl"] = et_data["pnl"].map(lambda x: f"${x:+,.0f}")
+                et_data["avg"] = et_data["avg"].map(lambda x: f"${x:+,.0f}")
+                et_data.columns = ["Exit Type", "Trades", "P&L", "Avg"]
+                st.dataframe(et_data, use_container_width=True, hide_index=True)
+
+            with c2:
+                st.subheader("By Side")
+                side_pp = (
+                    pp_df.groupby("side")
+                    .agg(
+                        n=("exit_pnl", "count"),
+                        exit_pnl=("exit_pnl", "sum"),
+                        hold_pnl=("hold_pnl", "sum"),
+                    )
+                    .reset_index()
+                )
+                side_pp["diff"] = side_pp["exit_pnl"] - side_pp["hold_pnl"]
+                side_pp["exit_pnl"] = side_pp["exit_pnl"].map(lambda x: f"${x:+,.0f}")
+                side_pp["hold_pnl"] = side_pp["hold_pnl"].map(lambda x: f"${x:+,.0f}")
+                side_pp["diff"] = side_pp["diff"].map(lambda x: f"${x:+,.0f}")
+                side_pp.columns = ["Side", "Trades", "TP/SL P&L", "Hold P&L", "Diff"]
+                st.dataframe(side_pp, use_container_width=True, hide_index=True)
+
+            # By city
+            st.subheader("By City: Which Strategy Wins?")
+            city_pp = (
+                pp_df.groupby("city")
+                .agg(
+                    n=("exit_pnl", "count"),
+                    exit_pnl=("exit_pnl", "sum"),
+                    hold_pnl=("hold_pnl", "sum"),
+                )
+                .reset_index()
+            )
+            city_pp["diff"] = city_pp["exit_pnl"] - city_pp["hold_pnl"]
+            city_pp["winner"] = city_pp["diff"].map(lambda x: "TP/SL" if x > 0 else "Hold")
+            city_pp = city_pp.sort_values("diff", ascending=False)
+            city_pp["exit_pnl"] = city_pp["exit_pnl"].map(lambda x: f"${x:+,.0f}")
+            city_pp["hold_pnl"] = city_pp["hold_pnl"].map(lambda x: f"${x:+,.0f}")
+            city_pp["diff"] = city_pp["diff"].map(lambda x: f"${x:+,.0f}")
+            city_pp.columns = ["City", "Trades", "TP/SL P&L", "Hold P&L", "Diff", "Winner"]
+            st.dataframe(city_pp, use_container_width=True, hide_index=True)
+
+            # Cumulative comparison
+            st.subheader("Cumulative P&L: TP/SL vs Hold")
+            cum_df = pp_df.sort_values("date").copy()
+            cum_df["TP/SL Cumulative"] = cum_df["exit_pnl"].cumsum()
+            cum_df["Hold Cumulative"] = cum_df["hold_pnl"].cumsum()
+            chart_data = (
+                cum_df[["date", "TP/SL Cumulative", "Hold Cumulative"]].groupby("date").last()
+            )
+            st.line_chart(chart_data)
+
+            with st.expander(f"Trade Detail ({len(pp_df)} trades)"):
+                detail_cols = [
+                    "city",
+                    "date",
+                    "side",
+                    "bucket",
+                    "entry_price",
+                    "fair_value",
+                    "exit_type",
+                    "size_usd",
+                    "exit_pnl",
+                    "hold_pnl",
+                    "pnl_diff",
+                ]
+                detail = pp_df[detail_cols].copy()
+                detail["entry_price"] = detail["entry_price"].map(lambda x: f"${x:.2f}")
+                detail["fair_value"] = detail["fair_value"].map(lambda x: f"${x:.2f}")
+                detail["exit_pnl"] = detail["exit_pnl"].map(lambda x: f"${x:+,.0f}")
+                detail["hold_pnl"] = detail["hold_pnl"].map(lambda x: f"${x:+,.0f}")
+                detail["pnl_diff"] = detail["pnl_diff"].map(lambda x: f"${x:+,.0f}")
+                detail.columns = [
+                    "City",
+                    "Date",
+                    "Side",
+                    "Bucket",
+                    "Entry",
+                    "Fair Value",
+                    "Exit Type",
+                    "Size",
+                    "TP/SL P&L",
+                    "Hold P&L",
+                    "Diff",
+                ]
+                st.dataframe(
+                    detail.sort_values("Date", ascending=False),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+        else:
+            st.info("No qualifying trades found. Need more snapshot data with model edge.")
+    except Exception as e:
+        st.error(f"Price-path backtest error: {e}")
+else:
+    st.info(
+        f"Need more data: {n_pp_dates} resolved city-dates with snapshots "
+        f"(minimum 3). Accumulating at ~6 city-dates/day."
+    )
+
+# ── Section 7: Probability Calibration ──────────────────────────────
+
+st.header("Probability Calibration")
+st.caption(
+    "If model says 30% for a bucket, does it hit ~30%? Points near the diagonal = well calibrated."
+)
+
+cal_rows = []
+for r in results:
+    actual = r["actual_bucket"]
+    for label, prob in r["bucket_probs"].items():
+        cal_rows.append({"prob": prob, "hit": 1 if label == actual else 0, "city": r["city"]})
+
+cal_df = pd.DataFrame(cal_rows)
+bins = [0, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.70, 1.01]
+bin_labels = [
+    "0-5%",
+    "5-10%",
+    "10-15%",
+    "15-20%",
+    "20-30%",
+    "30-40%",
+    "40-50%",
+    "50-70%",
+    "70-100%",
+]
+cal_df["bin"] = pd.cut(cal_df["prob"], bins=bins, labels=bin_labels, right=False)
+
+rel = (
+    cal_df.groupby("bin", observed=True)
+    .agg(predicted=("prob", "mean"), actual=("hit", "mean"), n=("hit", "count"))
+    .reset_index()
+)
+rel = rel[rel["n"] >= 20]
+
+c1, c2 = st.columns(2)
+with c1:
+    chart = rel[["bin", "predicted", "actual"]].set_index("bin")
+    chart.columns = ["Predicted", "Actual"]
+    st.line_chart(chart)
+    st.caption("Diagonal = perfect calibration")
+
+with c2:
+    rel_display = rel.copy()
+    rel_display["predicted"] = rel_display["predicted"].map(lambda x: f"{x:.1%}")
+    rel_display["actual"] = rel_display["actual"].map(lambda x: f"{x:.1%}")
+    st.dataframe(
+        rel_display.rename(
+            columns={"bin": "Bin", "predicted": "Predicted", "actual": "Actual", "n": "N"}
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+with st.expander("Per-City Calibration"):
+    for city in selected_cities:
+        city_cal = cal_df[cal_df["city"] == city]
+        city_rel = (
+            city_cal.groupby("bin", observed=True)
+            .agg(predicted=("prob", "mean"), actual=("hit", "mean"), n=("hit", "count"))
+            .reset_index()
+        )
+        city_rel = city_rel[city_rel["n"] >= 10]
+        if city_rel.empty:
+            continue
+        st.subheader(city)
+        chart = city_rel[["bin", "predicted", "actual"]].set_index("bin")
+        chart.columns = ["Predicted", "Actual"]
+        st.line_chart(chart)
+
+# ── Section 8: Error Analysis ────────────────────────────────────────
+
+st.header("Error Analysis")
+
+c1, c2 = st.columns(2)
+
+with c1:
+    st.subheader("Error Distribution")
+    error_bins = pd.cut(df["error"], bins=np.arange(-12, 13, 1))
+    error_counts = df.groupby(error_bins, observed=True).size().reset_index(name="count")
+    error_counts["error"] = error_counts["error"].astype(str)
+    st.bar_chart(error_counts, x="error", y="count")
+    st.caption("Error = predicted − actual (°F). Positive = too warm.")
+
+with c2:
+    st.subheader("Bias by City")
+    bias_data = df.groupby("city")["error"].mean().reset_index()
+    bias_data.columns = ["City", "Bias (°F)"]
+    bias_data = bias_data.sort_values("Bias (°F)")
+    st.bar_chart(bias_data, x="City", y="Bias (°F)")
+
+# MAE by lead
+st.subheader("Accuracy by Lead")
+lead_acc = []
+for city in selected_cities:
+    for lh in sorted(selected_leads):
+        subset = df[(df["city"] == city) & (df["lead_hours"] == lh)]
+        if subset.empty:
+            continue
+        lead_acc.append(
+            {
+                "City": city,
+                "Lead": f"D-{lh // 24}",
+                "MAE": _fmt_temp(subset["abs_error"].mean(), city),
+                "Hit": f"{subset['hit'].mean():.0%}",
+                "Bias": _fmt_bias(subset["error"].mean(), city),
+                "Lift": f"{subset['prob_lift'].mean():+.1%}",
+                "N": len(subset),
+            }
+        )
+
+if lead_acc:
+    st.dataframe(pd.DataFrame(lead_acc), use_container_width=True, hide_index=True)
+
+# ── Section 9: Day-by-Day ───────────────────────────────────────────
 
 with st.expander("Day-by-Day Predictions"):
     detail_cols = [
@@ -947,24 +1024,20 @@ with st.expander("Day-by-Day Predictions"):
         "clim_prob_actual",
         "prob_lift",
     ]
-    detail_df = df[detail_cols].copy()
-    detail_df["lead_hours"] = detail_df["lead_hours"].map(
-        lambda x: f"D-{x // 24}",
-    )
-    detail_df = detail_df.rename(
+    detail = df[detail_cols].copy()
+    detail["lead_hours"] = detail["lead_hours"].map(lambda x: f"D-{x // 24}")
+    detail = detail.rename(
         columns={
             "lead_hours": "Lead",
             "posterior_mean": "Predicted",
             "actual": "Actual",
             "actual_bucket": "Actual Bkt",
             "top_bucket": "Top Bkt",
-            "model_prob_actual": "Model P(actual)",
-            "clim_prob_actual": "Clim P(actual)",
+            "model_prob_actual": "Model P",
+            "clim_prob_actual": "Clim P",
             "prob_lift": "Lift",
         }
     )
     st.dataframe(
-        detail_df.sort_values("date", ascending=False),
-        use_container_width=True,
-        hide_index=True,
+        detail.sort_values("date", ascending=False), use_container_width=True, hide_index=True
     )

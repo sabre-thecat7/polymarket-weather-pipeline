@@ -131,7 +131,7 @@ def test_all_cities_have_bias_direction():
 
 def test_all_cities_trade_enabled():
     enabled = {n for n, c in config.CITIES.items() if c["trade_enabled"]}
-    assert len(enabled) == 18, f"Expected 18 trade-enabled cities, got {len(enabled)}"
+    assert len(enabled) == 21, f"Expected 21 trade-enabled cities, got {len(enabled)}"
     us = {"NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"}
     assert us.issubset(enabled), f"Missing US cities: {us - enabled}"
 

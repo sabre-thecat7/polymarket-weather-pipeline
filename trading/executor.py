@@ -38,8 +38,8 @@ MIN_EDGE = 0.03  # 3%
 # Minimum size to bother placing.
 MIN_SIZE_USD = 1.0
 
-# Default bankroll for live trading ($10,000 portfolio).
-DEFAULT_BANKROLL = 10_000.0
+# Default bankroll for live trading.
+DEFAULT_BANKROLL = config.BANKROLL
 
 # Max position size as fraction of bankroll (3%). Prevents single-bet blowups.
 MAX_POSITION_PCT = 0.03

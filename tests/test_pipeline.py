@@ -49,8 +49,8 @@ REQUIRED_KEYS = {"lat", "lon", "tz", "primary_station", "nwp_models", "trade_ena
 class TestConfigIntegrity:
     """Verify CITIES config is complete and consistent."""
 
-    def test_all_18_cities_present(self):
-        assert len(config.CITIES) == 18
+    def test_all_cities_present(self):
+        assert len(config.CITIES) == 21
 
     def test_expected_city_names(self):
         expected = {
@@ -72,6 +72,9 @@ class TestConfigIntegrity:
             "Buenos Aires",
             "Sao Paulo",
             "Wellington",
+            "Singapore",
+            "Shanghai",
+            "Hong Kong",
         }
         assert set(config.CITIES.keys()) == expected
 
@@ -520,11 +523,11 @@ class TestBayesianModelInit:
         m = BayesianTempModel(city="NYC")
         assert "ncep_nbm_conus" in m.candidate_models
 
-    def test_london_includes_ukmo_ukv(self):
+    def test_london_includes_ukmo_uk(self):
         from models.bayesian_temp import BayesianTempModel
 
         m = BayesianTempModel(city="London")
-        assert "ukmo_ukv" in m.candidate_models
+        assert "ukmo_uk_deterministic_2km" in m.candidate_models
 
     def test_london_includes_icon_eu(self):
         from models.bayesian_temp import BayesianTempModel

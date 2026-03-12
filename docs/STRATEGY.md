@@ -1,12 +1,13 @@
-# Trading Strategy Plan — March 2026 (Updated)
+# Trading Strategy Plan — March 2026 (Updated March 12)
 
-## Current Stage: Online Validation (Dry-Run) — 18 Cities Active
+## Current Stage: Online Validation (Dry-Run) — 21 Cities Active
 
-All 18 cities enabled for dry-run signal generation. AUTOEXEC_MODE=dry.
-$10,000 bankroll. Collecting live market snapshots every 3 minutes.
+All 21 cities enabled for dry-run signal generation. AUTOEXEC_MODE=dry.
+$10,000 bankroll. Collecting live market snapshots every 10 minutes.
 HRRR morning play integrated into autoexec (8am-1pm ET, D-0 only).
 D-0 fast loop runs every 5 min (live tracker confirmed outcomes).
-Regional NWP models added for 6 international cities.
+Regional NWP models added for 7 international cities.
+Per-tier side policy active: T4 NO-only, T3 YES at half size.
 
 ---
 
@@ -21,16 +22,28 @@ Regional NWP models added for 6 international cities.
 | Daily loss cap | -$500 → stop trading |
 | SL cooldown | 3 consecutive SLs → 1hr pause |
 
+## Per-Tier Side Policy
+
+Tiers derived from CITY_ALLOCATIONS: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
+
+| Tier | YES Factor | NO Factor | YES Min Edge | Cities |
+|------|-----------|-----------|-------------|--------|
+| T1 | 1.0 (full) | 1.0 | Default | Shanghai, London, Paris |
+| T2 | 1.0 (full) | 1.0 | Default | Dallas, Buenos Aires, Hong Kong, Toronto, Chicago, Munich, Tel Aviv, Miami |
+| T3 | 0.5 (half) | 1.0 | 12% | Lucknow, Ankara, Tokyo, Seoul, Sao Paulo, Wellington |
+| T4 | 0.0 (blocked) | 1.0 | N/A | NYC, Atlanta, Seattle, Singapore |
+
+**Rationale**: T4 cities have <60% D-0 hit rate — model can't reliably pick the winning bucket. But it CAN reliably identify overpriced buckets (NO side wins 73-98%). T3 cities get smaller YES exposure with a higher edge bar.
+
 ## Signal Prioritization
 
 | Priority | Lead | Min Edge | Entry Condition |
 |----------|------|----------|----------------|
 | 1 (Live Tracker) | D-0 | 1%+ | Confirmed by station obs, every 5 min, all cities with obs |
-| 2 (HRRR Morning) | D-0 | 3% | 8am-1pm ET, tiered confidence, all cities |
+| 2 (HRRR Morning) | D-0 | 3% | 8am-1pm ET, tiered confidence, US cities |
 | 3 (Primary) | D-0 | 8% | Always trade if edge met |
 | 4 (Secondary) | D-1 | 5% | Trade if spread < 8°F |
 | 5 (Selective) | D-2 | 3% | Primary entry point, max mispricing |
-| 6 (Rare) | D-3 | — | Not currently traded |
 
 ## HRRR Morning Play (D-0 Alpha Strategy)
 
@@ -44,7 +57,6 @@ Exploits HRRR 12z model release (~10am ET) before markets adjust.
 | LOW | 50-60% | 20¢ | $200 |
 
 **Risk limits**: $1,500/day total, $500/city, 12 concurrent positions, no entries after 1pm ET.
-**Skip signal** if top two buckets within 10% probability (unclear).
 
 ## Position Sizing
 
@@ -53,24 +65,17 @@ Exploits HRRR 12z model release (~10am ET) before markets adjust.
   - Core (cost 10-50¢): max 8% bankroll ($800)
   - Expensive (cost > 50¢): max 6% bankroll ($600)
 - **Global budget cap**: 40% of bankroll ($4,000) per autoexec cycle across all cities
+- **Per-tier YES adjustment**: T3 at 50% size, T4 blocked
 - **Spread adjustment**: When ensemble spread > 8°F, cut size by 50%
 
-## City Allocation
+## City Allocation (Sum = 1.00)
 
-### US Cities (HRRR + NBM advantage)
-| Tier | Cities | D-0 MAE | D-0 R² | Edge Source |
-|------|--------|---------|--------|-------------|
-| Alpha | Dallas, Chicago | 0.69-0.86°F | 0.99+ | HRRR morning play |
-| Strong | Miami, Atlanta, Seattle | 0.96-1.16°F | 0.93-0.97 | HRRR + ensemble |
-| Standard | NYC | 1.64°F | 0.93 | Ensemble, higher vol |
-
-### International Cities (9-10 model ensemble)
-| Tier | Cities | D-0 MAE | Edge Source |
-|------|--------|---------|-------------|
-| Alpha | London, Paris, Lucknow | 0.35-0.47°F | Deep ensemble |
-| Strong | Tel Aviv, Wellington, Ankara | 0.58-0.79°F | Stable climate |
-| Standard | Toronto, Munich, Seoul, Tokyo | 0.78-0.92°F | Moderate edge |
-| Monitor | Buenos Aires, Sao Paulo | 0.75-1.04°F | Higher variance |
+| Tier | Cities | Allocation | Edge Source |
+|------|--------|-----------|-------------|
+| T1 | Shanghai (8%), London (9%), Paris (9%) | 26% | Deep ensemble, highest D-0 hit |
+| T2 | Dallas (7%), Buenos Aires (6%), Hong Kong (6%), Toronto (6%), Chicago (6%), Munich (6%), Tel Aviv (6%), Miami (5%) | 48% | Strong edge, both sides |
+| T3 | Lucknow, Ankara, Tokyo, Seoul, Sao Paulo, Wellington (3% each) | 18% | Selective YES at half size, full NO |
+| T4 | NYC, Atlanta, Seattle, Singapore (2% each) | 8% | NO only |
 
 ## Exit Strategy
 
@@ -87,23 +92,22 @@ Core design is NOT hold-to-resolution. Active management:
 
 | Type | Expected Win Rate | Expected ROI | Role |
 |------|------------------|-------------|------|
-| NO (main) | ~87% | +90% ROI | Portfolio backbone, steady grind |
-| YES (HRRR) | ~50-70% | High (+200%+) | D-0 alpha, high conviction |
-| YES (other) | ~27% | Variable | Asymmetric payoff, smaller size |
-
-NO side dominates total P&L through volume. HRRR morning YES targets the winning bucket at D-0 with near-perfect model confidence. Non-HRRR YES trades are smaller lotto-style bets.
+| NO (main) | ~73-87% | +90% ROI | Portfolio backbone, steady grind |
+| YES (HRRR D-0) | ~50-70% | High (+200%+) | D-0 alpha, high conviction |
+| YES (T1/T2) | ~27% | Variable | Asymmetric payoff, smaller size |
+| YES (T3) | ~20% | Variable | Half size, 12% min edge, selective |
+| YES (T4) | Blocked | — | Eliminated — not profitable |
 
 ---
 
 ## Phases
 
 ### Phase 1: Dry-Run Validation (Now → Late March)
-- All 18 cities in dry-run
+- All 21 cities in dry-run with tier policy active
 - Monitor model accuracy per city, flag degradation
-- Accumulate market snapshots at 3-min intervals for real-price backtest
-- HRRR morning play generating dry-run orders daily (8am-1pm ET)
-- D-0 fast loop (live tracker) running every 5 min for confirmed outcomes
-- International hourly obs collected via Open-Meteo for live tracker
+- Accumulate market snapshots at 10-min intervals for real-price backtest
+- Auto-resolve dry orders each autoexec cycle
+- δ calibration converging (NYC done, US cities ~2 weeks)
 - Key metrics: D-0 MAE < 1.5°F, Brier < 0.55, bias within ±0.5°F
 
 ### Phase 2: Real-Price Backtest (Late March)
@@ -116,12 +120,14 @@ NO side dominates total P&L through volume. HRRR morning YES targets the winning
 - AUTOEXEC_MODE=live with $10,000 bankroll
 - Start with D-0 signals + HRRR morning play only
 - US cities first (HRRR advantage), international after 1 week
+- T4 cities NO-only from day 1
 - Add D-1 after 2 weeks if D-0 confirmed
 
 ### Phase 4: Scale (Mid April+)
 - Add D-1/D-2 signals for cities with proven edge
-- Consider websocket price monitor for real-time HRRR triggers
+- Websocket price monitor for real-time HRRR triggers
 - Evaluate increasing bankroll based on realized Sharpe ratio
+- Promote T3→T2 or T4→T3 cities if data supports it
 
 ---
 
@@ -140,9 +146,9 @@ NO side dominates total P&L through volume. HRRR morning YES targets the winning
 
 | Date | Milestone |
 |------|-----------|
-| Mar 10 | All 18 cities enabled, $10k bankroll, HRRR morning play active |
+| Mar 12 | 21 cities enabled, tier policy active, δ calibrated for NYC |
 | ~Mar 25 | Enough snapshot data for real-price backtest |
-| ~Mar 28 | δ calibration reaches N≥30 |
+| ~Mar 28 | δ calibration reaches N≥30 for remaining US cities |
 | ~Apr 1 | Go-live decision |
 | ~Apr 15 | Add D-1 signals, international cities live |
 | ~May 1 | Websocket price monitor, scale assessment |

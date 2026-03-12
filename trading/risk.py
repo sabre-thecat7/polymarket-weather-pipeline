@@ -470,9 +470,8 @@ class RiskLimits:
         Uses config.CITY_ALLOCATIONS (walk-forward derived) to set per-city
         max exposure as a fraction of BANKROLL.
         """
-        from config import CITY_ALLOCATIONS
+        from config import BANKROLL, CITY_ALLOCATIONS
 
-        BANKROLL = 10_000.0
         alloc = CITY_ALLOCATIONS.get(city, 0.03)  # default 3% for unknown cities
         city_budget = BANKROLL * alloc
 

@@ -16,6 +16,7 @@ def setup_logging(level=logging.INFO):
 DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 
 MIN_CALIBRATION_SAMPLES = 30
+BANKROLL = 10_000.0
 
 # ── City configurations ──────────────────────────────────────────────
 # Each city has a primary station (for model verification), coordinates
@@ -221,7 +222,7 @@ CITIES = {
             "cma_grapes_global",
             "arpege_seamless",
             "icon_eu",
-            "ukmo_ukv",
+            "ukmo_uk_deterministic_2km",
             "knmi_harmonie_arome_europe",
         ],
         "bias_direction": "unknown",
@@ -437,6 +438,67 @@ CITIES = {
         "trade_enabled": True,
         "stations": {},
     },
+    "Singapore": {
+        "lat": 1.3502,
+        "lon": 103.9945,
+        "tz": "Asia/Singapore",
+        "primary_station": "WSSS",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,
+        "stations": {},
+    },
+    "Shanghai": {
+        "lat": 31.1434,
+        "lon": 121.8052,
+        "tz": "Asia/Shanghai",
+        "primary_station": "ZSPD",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+            "jma_msm",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,
+        "stations": {},
+    },
+    "Hong Kong": {
+        "lat": 22.3080,
+        "lon": 113.9185,
+        "tz": "Asia/Hong_Kong",
+        "primary_station": "VHHH",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,
+        "stations": {},
+    },
 }
 
 # Backward-compatible: KLGA coordinates and flat STATIONS dict
@@ -506,20 +568,22 @@ NWS_BASE = "https://api.weather.gov"
 GAMMA_API = "https://gamma-api.polymarket.com"
 
 # ── City allocation weights (% of bankroll per city) ──────────────────
-# Derived from walk-forward D-0 backtest (2026-03-12, 1603 predictions).
+# Derived from walk-forward D-0 backtest (2026-03-12, 7113 predictions).
 # Tiers based on hit rate + MAE. Sum = 1.00.
 CITY_ALLOCATIONS = {
-    # Tier 1 — High conviction (D-0 hit ≥70% + MAE <1.0)
-    "London": 0.10,  # 86% hit, 0.41 MAE
-    "Paris": 0.10,  # 78% hit, 0.59 MAE
-    "Buenos Aires": 0.10,  # 75% hit, 0.91 MAE
-    "Dallas": 0.10,  # 70% hit, 0.83 MAE
+    # Tier 1 — High conviction (D-0 hit ≥70% + MAE <1.0°C)
+    "Shanghai": 0.08,  # 84% hit, 0.28°C MAE (limited history)
+    "London": 0.09,  # 86% hit, 0.41 MAE
+    "Paris": 0.09,  # 78% hit, 0.59 MAE
+    "Buenos Aires": 0.06,  # 75% hit, 0.91 MAE (higher variance)
+    "Dallas": 0.07,  # 70% hit, 0.83 MAE
     # Tier 2 — Standard (D-0 hit 65-75%)
-    "Toronto": 0.07,  # 75% hit, 1.08 MAE
-    "Chicago": 0.07,  # 70% hit, 1.08 MAE
-    "Munich": 0.07,  # 69% hit, 0.98 MAE
-    "Tel Aviv": 0.07,  # 69% hit, 0.75 MAE
-    "Miami": 0.06,  # 67% hit, 0.98 MAE
+    "Hong Kong": 0.06,  # 70% D-0 hit, 0.32°C MAE
+    "Toronto": 0.06,  # 75% hit, 1.08 MAE
+    "Chicago": 0.06,  # 70% hit, 1.08 MAE
+    "Munich": 0.06,  # 69% hit, 0.98 MAE
+    "Tel Aviv": 0.06,  # 69% hit, 0.75 MAE
+    "Miami": 0.05,  # 67% hit, 0.98 MAE
     # Tier 3 — Light (D-0 hit 60-65%)
     "Lucknow": 0.03,  # 65% hit, 0.81 MAE
     "Ankara": 0.03,  # 63% hit, 0.97 MAE
@@ -528,9 +592,10 @@ CITY_ALLOCATIONS = {
     "Sao Paulo": 0.03,  # 61% hit, 1.24 MAE
     "Wellington": 0.03,  # 60% hit, 0.79 MAE
     # Tier 4 — Minimal (D-0 hit <60%)
-    "NYC": 0.03,  # 60% hit, 1.48 MAE
-    "Atlanta": 0.03,  # 58% hit, 1.25 MAE
+    "NYC": 0.02,  # 60% hit, 1.48 MAE
+    "Atlanta": 0.02,  # 58% hit, 1.25 MAE
     "Seattle": 0.02,  # 51% hit, 1.13 MAE
+    "Singapore": 0.02,  # 49% D-0 hit, tropical narrow range
 }
 
 USER_AGENT = "PolymarketWeatherBot/3.0"
