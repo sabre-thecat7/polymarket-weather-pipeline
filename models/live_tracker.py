@@ -61,11 +61,15 @@ def get_live_obs(target_date: str, city: str = "NYC", db_path: str = None) -> di
     utc_off = _utc_offset_hours(city_cfg["tz"])
     offset_str = f"{utc_off:+d} hours"
 
+    is_celsius = city_cfg.get("temperature_unit") == "celsius"
+    temp_col = "COALESCE(temp_c, ROUND((temp_f - 32) * 5.0 / 9.0, 2))" if is_celsius else "temp_f"
+
     conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA busy_timeout=5000")
     try:
         rows = conn.execute(
-            """
-            SELECT temp_f, obs_time, source FROM station_obs_hourly
+            f"""
+            SELECT {temp_col}, obs_time, source FROM station_obs_hourly
             WHERE station = ? AND temp_f IS NOT NULL
             AND (
                 (source = 'iem' AND date(obs_time) = ?)
@@ -82,7 +86,9 @@ def get_live_obs(target_date: str, city: str = "NYC", db_path: str = None) -> di
     if not rows:
         return None
 
-    temps = [r[0] for r in rows]
+    temps = [r[0] for r in rows if r[0] is not None]
+    if not temps:
+        return None
     return {
         "max_so_far": max(temps),
         "latest_temp": rows[0][0],

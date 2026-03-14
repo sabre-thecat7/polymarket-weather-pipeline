@@ -15,7 +15,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import fetch_with_retry, get_db, log_collection, open_db
-from config import CITIES, IEM_BASE, NWS_BASE, STATIONS, USER_AGENT
+from config import CITIES, IEM_BASE, NWS_BASE, STATIONS, USER_AGENT, _c_to_f
 
 log = logging.getLogger(__name__)
 
@@ -435,6 +435,9 @@ def collect_international_hourly():
     (observation-quality reanalysis for past hours). This enables the
     live tracker to work for international cities the same way it works
     for US cities via IEM/NWS.
+
+    Fetches in native °C for international cities, stores both temp_f
+    (backward compat) and temp_c (native) columns.
     """
     FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
     intl_cities = {
@@ -451,6 +454,7 @@ def collect_international_hourly():
     try:
         for city_name, cfg in intl_cities.items():
             station = cfg["primary_station"]
+            native_unit = cfg.get("temperature_unit", "fahrenheit")
             try:
                 resp = fetch_with_retry(
                     client,
@@ -459,7 +463,7 @@ def collect_international_hourly():
                         "latitude": cfg["lat"],
                         "longitude": cfg["lon"],
                         "hourly": "temperature_2m",
-                        "temperature_unit": "fahrenheit",
+                        "temperature_unit": native_unit,
                         "timezone": cfg["tz"],
                         "past_days": 2,
                         "forecast_days": 0,
@@ -475,11 +479,14 @@ def collect_international_hourly():
             times = hourly.get("time", [])
             temps = hourly.get("temperature_2m", [])
 
+            is_celsius = native_unit == "celsius"
             rows = []
             for i, obs_time in enumerate(times):
-                temp_f = temps[i] if i < len(temps) else None
-                if temp_f is None:
+                raw_temp = temps[i] if i < len(temps) else None
+                if raw_temp is None:
                     continue
+                temp_f = _c_to_f(raw_temp) if is_celsius else raw_temp
+                temp_c = raw_temp if is_celsius else None
                 rows.append(
                     (
                         station,
@@ -494,11 +501,12 @@ def collect_international_hourly():
                         None,  # sky_condition
                         None,  # precip_1hr_in
                         "open_meteo",
+                        temp_c,
                     )
                 )
 
             if rows:
-                inserted = _insert_obs(rows)
+                inserted = _insert_obs_with_celsius(rows)
                 total += inserted
                 if inserted:
                     log.info("%s: %d intl hourly obs inserted", city_name, inserted)
@@ -515,8 +523,8 @@ def collect_international_actuals():
     Fetch recent daily actuals for international cities from Open-Meteo.
 
     Uses the forecast API with past_days=7 to get observation-quality
-    daily max/min temperatures. Runs as part of the scheduled station
-    collection cycle.
+    daily max/min temperatures. Fetches in native °C, stores both _f
+    (backward compat) and _c (native) columns.
     """
     FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
     intl_cities = {
@@ -533,6 +541,8 @@ def collect_international_actuals():
     try:
         for city_name, cfg in intl_cities.items():
             station = cfg["primary_station"]
+            native_unit = cfg.get("temperature_unit", "fahrenheit")
+            is_celsius = native_unit == "celsius"
             try:
                 resp = client.get(
                     FORECAST_URL,
@@ -540,7 +550,7 @@ def collect_international_actuals():
                         "latitude": cfg["lat"],
                         "longitude": cfg["lon"],
                         "daily": "temperature_2m_max,temperature_2m_min",
-                        "temperature_unit": "fahrenheit",
+                        "temperature_unit": native_unit,
                         "timezone": cfg["tz"],
                         "past_days": 7,
                         "forecast_days": 0,
@@ -559,11 +569,17 @@ def collect_international_actuals():
 
             rows = []
             for i, date in enumerate(dates):
-                high = highs[i] if i < len(highs) else None
-                low = lows[i] if i < len(lows) else None
-                if high is None:
+                raw_high = highs[i] if i < len(highs) else None
+                raw_low = lows[i] if i < len(lows) else None
+                if raw_high is None:
                     continue
-                rows.append((station, date, high, low, None, None, None, "open_meteo"))
+                high_f = _c_to_f(raw_high) if is_celsius else raw_high
+                low_f = _c_to_f(raw_low) if is_celsius and raw_low is not None else raw_low
+                high_c = raw_high if is_celsius else None
+                low_c = raw_low if is_celsius else None
+                rows.append(
+                    (station, date, high_f, low_f, None, None, None, "open_meteo", high_c, low_c)
+                )
 
             if rows:
                 conn = get_db()
@@ -571,8 +587,9 @@ def collect_international_actuals():
                     cur = conn.executemany(
                         "INSERT OR IGNORE INTO station_daily "
                         "(station, date, max_temp_f, min_temp_f, max_wind_kt, "
-                        "dominant_wind_dir, total_precip_in, source) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        "dominant_wind_dir, total_precip_in, source, "
+                        "max_temp_c, min_temp_c) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         rows,
                     )
                     conn.commit()
@@ -606,16 +623,29 @@ def _insert_obs(rows):
         return cur.rowcount
 
 
+def _insert_obs_with_celsius(rows):
+    """Insert hourly obs with temp_c column (13 values per row)."""
+    if not rows:
+        return 0
+    with open_db() as conn:
+        cur = conn.executemany(
+            "INSERT OR IGNORE INTO station_obs_hourly "
+            "(station, obs_time, temp_f, dewpoint_f, wind_dir, wind_speed_kt, "
+            "wind_gust_kt, pressure_mb, visibility_mi, sky_condition, "
+            "precip_1hr_in, source, temp_c) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+        return cur.rowcount
+
+
 def _nested_val(props, key):
     """Extract value from NWS {'value': X, 'unitCode': ...} fields."""
     obj = props.get(key)
     if isinstance(obj, dict):
         return obj.get("value")
     return obj
-
-
-def _c_to_f(c):
-    return round(c * 9 / 5 + 32, 1) if c is not None else None
 
 
 def _kmh_to_kt(kmh):

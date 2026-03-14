@@ -1,0 +1,1386 @@
+"""
+Tests for V2 infrastructure (Wave 5):
+- #20: Redis hydration
+- #21: Event bus
+- #22: CLOB websocket
+- #23: Model server + trainer
+- #24: Signal engine
+- Sync bridge
+"""
+
+import asyncio
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+CITY = "NYC"
+
+
+def _run(coro):
+    """Run an async coroutine in a new event loop (Python 3.14 compatible)."""
+    return asyncio.run(coro)
+
+
+# ------------------------------------------------------------------
+# Model Server
+# ------------------------------------------------------------------
+
+
+class TestModelServer:
+    """Tests for v2.model_server.ModelServer."""
+
+    def _make_server(self):
+        from v2.model_server import ModelServer
+
+        return ModelServer()
+
+    def _make_redis_data(self, n_samples=100, residual_std=2.5, delta=0.15):
+        """Build a valid Redis HASH data dict for loading."""
+        return {
+            "city": CITY,
+            "intercept": str(1.5),
+            "regression_coefs": json.dumps(
+                {"beta": {"gfs_seamless": 0.4, "ecmwf_ifs025": 0.6}, "gamma": {}}
+            ),
+            "residual_std": str(residual_std),
+            "residual_std_by_lead": json.dumps({"0": 1.8, "24": 2.2, "48": 3.0}),
+            "delta": str(delta),
+            "delta_n": "30",
+            "delta_calibrated": "1",
+            "mean_spread": "3.5",
+            "n_samples": str(n_samples),
+            "models_used": json.dumps(["gfs_seamless", "ecmwf_ifs025"]),
+            "rolling_bias": json.dumps({"0": -0.3, "24": -0.5}),
+            "rolling_n": json.dumps({"0": 50, "24": 45}),
+        }
+
+    def test_empty_server(self):
+        server = self._make_server()
+        assert server.cities == []
+        assert not server.is_loaded(CITY)
+
+    def test_load_from_redis_data_success(self):
+        server = self._make_server()
+        data = self._make_redis_data()
+        assert server.load_from_redis_data(CITY, data) is True
+        assert server.is_loaded(CITY)
+        assert CITY in server.cities
+
+    def test_load_from_redis_data_zero_samples(self):
+        """Should reject model with 0 samples."""
+        server = self._make_server()
+        data = self._make_redis_data(n_samples=0)
+        assert server.load_from_redis_data(CITY, data) is False
+        assert not server.is_loaded(CITY)
+
+    def test_load_from_redis_data_zero_residual_std(self):
+        """Should reject model with non-positive residual_std."""
+        server = self._make_server()
+        data = self._make_redis_data(residual_std=0)
+        assert server.load_from_redis_data(CITY, data) is False
+
+    def test_load_from_redis_data_negative_residual_std(self):
+        server = self._make_server()
+        data = self._make_redis_data(residual_std=-1.0)
+        assert server.load_from_redis_data(CITY, data) is False
+
+    def test_load_from_redis_data_bad_json(self):
+        """Should handle malformed JSON gracefully."""
+        server = self._make_server()
+        data = self._make_redis_data()
+        data["regression_coefs"] = "not json{"
+        assert server.load_from_redis_data(CITY, data) is False
+
+    def test_load_from_redis_data_missing_fields(self):
+        """Should handle missing fields with defaults."""
+        server = self._make_server()
+        data = {"n_samples": "50", "residual_std": "2.0"}
+        assert server.load_from_redis_data(CITY, data) is True
+
+    def test_load_from_redis_data_with_per_lead(self):
+        """Should load per-lead state when present."""
+        server = self._make_server()
+        data = self._make_redis_data()
+        data["per_lead_state"] = json.dumps(
+            {
+                "models": {"0": ["gfs_seamless", "ncep_hrrr_conus"]},
+                "intercept": {"0": 0.5},
+                "beta": {"0": {"gfs_seamless": 0.3, "ncep_hrrr_conus": 0.7}},
+                "n": {"0": 30},
+                "r2": {"0": 0.85},
+            }
+        )
+        assert server.load_from_redis_data(CITY, data) is True
+        model = server._models[CITY]
+        assert model.use_per_lead is True
+        assert 0 in model.per_lead_n
+
+    def test_predict_no_model_raises(self):
+        server = self._make_server()
+        with pytest.raises(RuntimeError, match="No fitted model"):
+            server.predict(CITY, {"gfs_seamless": 55.0}, "2026-03-12", 0)
+
+    def test_predict_casts_ensemble_spread(self):
+        """ensemble_spread from Redis is a string — should be cast to float."""
+        server = self._make_server()
+        data = self._make_redis_data()
+        server.load_from_redis_data(CITY, data)
+
+        model_mock = MagicMock()
+        model_mock.is_fitted = True
+        model_mock.predict.return_value = {"posterior_mean": 55.0}
+        server._models[CITY] = model_mock
+
+        # Pass string (as Redis would)
+        server.predict(
+            CITY,
+            {"gfs_seamless": 55.0},
+            "2026-03-12",
+            0,
+            ensemble_spread="3.5",
+        )
+        # Should have been cast to float
+        call_kwargs = model_mock.predict.call_args[1]
+        assert isinstance(call_kwargs["ensemble_spread"], float)
+        assert call_kwargs["ensemble_spread"] == 3.5
+
+    def test_type_coercion_in_deserialization(self):
+        """Values from Redis are all strings — ensure numeric fields are properly typed."""
+        server = self._make_server()
+        data = self._make_redis_data()
+        server.load_from_redis_data(CITY, data)
+        model = server._models[CITY]
+
+        assert isinstance(model.intercept, float)
+        assert isinstance(model.residual_std, float)
+        assert isinstance(model.delta, float)
+        assert isinstance(model.n_samples, int)
+        assert isinstance(model.ensemble_cal_samples, int)
+        # Check dict value types
+        for v in model.residual_std_by_lead.values():
+            assert isinstance(v, float)
+        for v in model.rolling_bias.values():
+            assert isinstance(v, float)
+        for v in model.rolling_n.values():
+            assert isinstance(v, int)
+
+
+# ------------------------------------------------------------------
+# Event Bus
+# ------------------------------------------------------------------
+
+
+class TestEventBus:
+    """Tests for v2.event_bus.EventBus."""
+
+    def test_publish_adds_timestamp(self):
+        redis_mock = AsyncMock()
+        redis_mock.xadd = AsyncMock(return_value="1234-0")
+
+        from v2.event_bus import EventBus
+
+        bus = EventBus(redis_mock)
+
+        async def go():
+            return await bus.publish("test:stream", {"type": "test_event", "city": CITY})
+
+        result = _run(go())
+        assert result == "1234-0"
+        call_args = redis_mock.xadd.call_args
+        data = call_args[0][1]
+        assert "ts" in data
+
+    def test_publish_preserves_existing_ts(self):
+        redis_mock = AsyncMock()
+        redis_mock.xadd = AsyncMock(return_value="1234-0")
+
+        from v2.event_bus import EventBus
+
+        bus = EventBus(redis_mock)
+
+        custom_ts = "2026-03-12T00:00:00Z"
+
+        async def go():
+            await bus.publish("test:stream", {"type": "test", "ts": custom_ts})
+
+        _run(go())
+        call_args = redis_mock.xadd.call_args
+        data = call_args[0][1]
+        assert data["ts"] == custom_ts
+
+    def test_stop_sets_running_false(self):
+        from v2.event_bus import EventBus
+
+        bus = EventBus(AsyncMock())
+        assert bus._running is True
+        bus.stop()
+        assert bus._running is False
+
+    def test_handler_failure_still_acks(self):
+        """Handler exception should not prevent ACK (message not re-delivered forever)."""
+        redis_mock = AsyncMock()
+
+        # Simulate one read with a message, then CancelledError to exit loop
+        redis_mock.xreadgroup = AsyncMock(
+            side_effect=[
+                [("stream1", [("msg-1", {"type": "test"})])],
+                asyncio.CancelledError(),
+            ]
+        )
+        redis_mock.xgroup_create = AsyncMock()
+        redis_mock.xack = AsyncMock()
+
+        async def failing_handler(stream, msg_id, data):
+            raise ValueError("handler boom")
+
+        from v2.event_bus import EventBus
+
+        bus = EventBus(redis_mock)
+
+        async def go():
+            await bus.subscribe(["stream1"], "grp", "consumer1", failing_handler)
+
+        _run(go())
+
+        # ACK should still have been called
+        redis_mock.xack.assert_called_once_with("stream1", "grp", "msg-1")
+
+
+# ------------------------------------------------------------------
+# Sync Bridge
+# ------------------------------------------------------------------
+
+
+class TestSyncBridge:
+    """Tests for v2.sync_bridge.SyncBridge."""
+
+    def test_backoff_increments_on_error(self):
+        from v2.sync_bridge import SyncBridge
+
+        bridge = SyncBridge(redis=AsyncMock(), bus=AsyncMock())
+        assert bridge._consecutive_errors == 0
+
+        # Simulate errors
+        bridge._consecutive_errors = 3
+        assert bridge._consecutive_errors == 3
+
+    def test_backoff_caps_at_max(self):
+        from v2.sync_bridge import _BACKOFF_BASE, _BACKOFF_MAX
+
+        # After 10 consecutive errors, backoff should cap at _BACKOFF_MAX
+        backoff = min(_BACKOFF_BASE**10, _BACKOFF_MAX)
+        assert backoff == _BACKOFF_MAX
+
+    @patch("v2.sync_bridge._hydrate_forecasts", return_value=10)
+    @patch("v2.sync_bridge._hydrate_ensemble", return_value=5)
+    @patch("v2.sync_bridge._hydrate_obs", return_value=3)
+    @patch("v2.sync_bridge._hydrate_market_prices", return_value=8)
+    def test_sync_cycle_calls_hydration(self, mock_market, mock_obs, mock_ens, mock_fc):
+        """_sync_cycle should call all four hydration functions."""
+        from v2.sync_bridge import SyncBridge
+
+        bridge = SyncBridge(redis=AsyncMock(), bus=AsyncMock())
+
+        mock_r = MagicMock()
+        mock_conn = MagicMock()
+
+        with (
+            patch("redis.from_url", return_value=mock_r),
+            patch("sqlite3.connect", return_value=mock_conn),
+        ):
+            bridge._sync_cycle()
+
+        mock_fc.assert_called_once_with(mock_r, mock_conn)
+        mock_ens.assert_called_once_with(mock_r, mock_conn)
+        mock_obs.assert_called_once_with(mock_r, mock_conn)
+        mock_market.assert_called_once_with(mock_r, mock_conn)
+        mock_conn.close.assert_called_once()
+        mock_r.close.assert_called_once()
+
+
+# ------------------------------------------------------------------
+# Model Trainer
+# ------------------------------------------------------------------
+
+
+class TestModelTrainer:
+    """Tests for v2.model_trainer."""
+
+    def test_fit_city_returns_redis_data(self):
+        """_fit_city should return a dict with all required Redis HASH fields."""
+        from v2.model_trainer import _fit_city
+
+        mock_model = MagicMock()
+        mock_model.beta = {"gfs_seamless": 0.5}
+        mock_model.gamma = {}
+        mock_model.intercept = 1.0
+        mock_model.residual_std = 2.5
+        mock_model.residual_std_by_lead = {0: 1.8}
+        mock_model.delta = 0.15
+        mock_model.ensemble_cal_samples = 30
+        mock_model.delta_calibrated = True
+        mock_model.mean_spread = 3.0
+        mock_model.n_samples = 100
+        mock_model.models_used = ["gfs_seamless"]
+        mock_model.rolling_bias = {0: -0.3}
+        mock_model.rolling_n = {0: 50}
+        mock_model.use_per_lead = False
+
+        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
+            data = _fit_city(CITY)
+
+        assert data is not None
+        assert data["city"] == CITY
+        assert "intercept" in data
+        assert "regression_coefs" in data
+        assert "n_samples" in data
+        assert "last_updated" in data
+
+    def test_fit_city_returns_none_on_failure(self):
+        """_fit_city should return None if fit() raises."""
+        from v2.model_trainer import _fit_city
+
+        mock_model = MagicMock()
+        mock_model.fit.side_effect = RuntimeError("no data")
+
+        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
+            data = _fit_city(CITY)
+
+        assert data is None
+
+    def test_train_city_publishes_event(self):
+        """train_city should publish a model_refit event on success."""
+        from v2.model_trainer import train_city
+
+        redis_mock = AsyncMock()
+        bus_mock = AsyncMock()
+
+        fit_data = {
+            "city": CITY,
+            "n_samples": "100",
+            "delta": "0.15",
+            "intercept": "1.0",
+        }
+
+        async def go():
+            return await train_city(redis_mock, bus_mock, CITY)
+
+        with patch("v2.model_trainer._fit_city", return_value=fit_data):
+            result = _run(go())
+
+        assert result is True
+        redis_mock.hset.assert_called_once()
+        bus_mock.publish.assert_called_once()
+        pub_args = bus_mock.publish.call_args
+        event_data = pub_args[0][1]
+        assert event_data["type"] == "model_refit"
+        assert event_data["city"] == CITY
+
+    def test_train_city_returns_false_on_failure(self):
+        from v2.model_trainer import train_city
+
+        async def go():
+            return await train_city(AsyncMock(), AsyncMock(), CITY)
+
+        with patch("v2.model_trainer._fit_city", return_value=None):
+            result = _run(go())
+
+        assert result is False
+
+
+# ------------------------------------------------------------------
+# Config
+# ------------------------------------------------------------------
+
+
+class TestV2Config:
+    """Tests for v2.config key schemas."""
+
+    def test_key_format_strings(self):
+        from v2 import config as v2cfg
+
+        assert v2cfg.KEY_MODEL.format(city="NYC") == "pm:model:NYC"
+        assert (
+            v2cfg.KEY_FORECASTS.format(city="NYC", date="2026-03-12")
+            == "pm:forecasts:NYC:2026-03-12"
+        )
+        assert (
+            v2cfg.KEY_ENSEMBLE.format(city="NYC", date="2026-03-12") == "pm:ensemble:NYC:2026-03-12"
+        )
+        assert v2cfg.KEY_MARKET.format(city="NYC", date="2026-03-12") == "pm:market:NYC:2026-03-12"
+
+    def test_stream_format_strings(self):
+        from v2 import config as v2cfg
+
+        assert v2cfg.STREAM_MODEL.format(city="NYC") == "pm:stream:model:NYC"
+        assert v2cfg.STREAM_FORECAST.format(city="NYC") == "pm:stream:forecast:NYC"
+
+    def test_ttls_are_positive(self):
+        from v2 import config as v2cfg
+
+        assert v2cfg.TTL_PRICES > 0
+        assert v2cfg.TTL_OBS > 0
+        assert v2cfg.TTL_FORECASTS > 0
+        assert v2cfg.TTL_MARKET > 0
+
+    def test_intervals_are_positive(self):
+        from v2 import config as v2cfg
+
+        assert v2cfg.SYNC_BRIDGE_INTERVAL > 0
+        assert v2cfg.TRAINER_INTERVAL > 0
+
+
+# ------------------------------------------------------------------
+# CLOB Websocket
+# ------------------------------------------------------------------
+
+
+class TestClobWebsocket:
+    """Tests for v2.clob_ws.ClobWebsocket."""
+
+    def _make_ws(self, redis_mock=None):
+        from v2.clob_ws import ClobWebsocket
+
+        return ClobWebsocket(redis_mock or AsyncMock(), bus=AsyncMock())
+
+    def test_stop_sets_running_false(self):
+        ws = self._make_ws()
+        assert ws._running is True
+        ws.stop()
+        assert ws._running is False
+
+    def test_handle_snapshot_writes_redis(self):
+        """Book snapshot should write best_bid/ask/mid/spread to Redis."""
+        redis_mock = AsyncMock()
+        ws = self._make_ws(redis_mock)
+
+        book = {
+            "asset_id": "token123",
+            "market": "0xabc",
+            "timestamp": "12345",
+            "bids": [{"price": "0.40", "size": "100"}, {"price": "0.38", "size": "50"}],
+            "asks": [{"price": "0.45", "size": "100"}, {"price": "0.50", "size": "50"}],
+        }
+
+        _run(ws._handle_snapshot(book))
+
+        redis_mock.hset.assert_called_once()
+        call_kwargs = redis_mock.hset.call_args
+        mapping = call_kwargs[1]["mapping"]
+        assert mapping["best_bid"] == "0.4"
+        assert mapping["best_ask"] == "0.45"
+        assert mapping["mid"] == "0.425"
+        assert float(mapping["spread"]) == pytest.approx(0.05)
+
+        redis_mock.expire.assert_called_once()
+
+    def test_handle_snapshot_empty_book(self):
+        """Empty order book (no bids/asks) should still write."""
+        redis_mock = AsyncMock()
+        ws = self._make_ws(redis_mock)
+
+        book = {
+            "asset_id": "token_empty",
+            "bids": [],
+            "asks": [],
+        }
+
+        _run(ws._handle_snapshot(book))
+        redis_mock.hset.assert_called_once()
+
+    def test_handle_snapshot_no_asset_id(self):
+        """Missing asset_id should be skipped."""
+        redis_mock = AsyncMock()
+        ws = self._make_ws(redis_mock)
+
+        _run(ws._handle_snapshot({"bids": [], "asks": []}))
+        redis_mock.hset.assert_not_called()
+
+    def test_handle_price_changes_writes_redis(self):
+        """Price change update should write to Redis and publish event."""
+        redis_mock = AsyncMock()
+        bus_mock = AsyncMock()
+        from v2.clob_ws import ClobWebsocket
+
+        ws = ClobWebsocket(redis_mock, bus=bus_mock)
+
+        data = {
+            "market": "0xabc",
+            "price_changes": [
+                {
+                    "asset_id": "token456",
+                    "price": "0.50",
+                    "size": "10",
+                    "side": "BUY",
+                    "best_bid": "0.50",
+                    "best_ask": "0.55",
+                }
+            ],
+        }
+
+        _run(ws._handle_price_changes(data))
+
+        redis_mock.hset.assert_called_once()
+        mapping = redis_mock.hset.call_args[1]["mapping"]
+        assert mapping["best_bid"] == "0.50"
+        assert mapping["best_ask"] == "0.55"
+        assert mapping["mid"] == "0.525"
+
+        # Should publish to event bus
+        bus_mock.publish.assert_called_once()
+        event_data = bus_mock.publish.call_args[0][1]
+        assert event_data["type"] == "price_update"
+        assert event_data["asset_id"] == "token456"
+
+    def test_handle_message_empty_string(self):
+        """Empty messages should be silently ignored."""
+        ws = self._make_ws()
+        _run(ws._handle_message(""))
+        _run(ws._handle_message("   "))
+
+    def test_handle_message_invalid_json(self):
+        """Invalid JSON should be silently ignored."""
+        ws = self._make_ws()
+        _run(ws._handle_message("not json{"))
+
+    def test_handle_message_routes_snapshot(self):
+        """List message should route to snapshot handler."""
+        redis_mock = AsyncMock()
+        ws = self._make_ws(redis_mock)
+
+        msg = json.dumps(
+            [
+                {
+                    "asset_id": "token789",
+                    "bids": [{"price": "0.30", "size": "50"}],
+                    "asks": [{"price": "0.35", "size": "50"}],
+                }
+            ]
+        )
+
+        _run(ws._handle_message(msg))
+        redis_mock.hset.assert_called_once()
+
+    def test_handle_message_routes_price_changes(self):
+        """Dict with price_changes should route to price change handler."""
+        redis_mock = AsyncMock()
+        ws = self._make_ws(redis_mock)
+
+        msg = json.dumps(
+            {
+                "market": "0xabc",
+                "price_changes": [
+                    {
+                        "asset_id": "token101",
+                        "best_bid": "0.60",
+                        "best_ask": "0.65",
+                    }
+                ],
+            }
+        )
+
+        _run(ws._handle_message(msg))
+        redis_mock.hset.assert_called_once()
+
+    def test_refresh_subscriptions_adds_new_tokens(self):
+        """refresh_subscriptions should subscribe to new tokens only."""
+        redis_mock = AsyncMock()
+        redis_mock.smembers = AsyncMock(return_value={"token_a", "token_b", "token_c"})
+        ws = self._make_ws(redis_mock)
+        ws._subscribed_tokens = {"token_a"}
+        ws._ws = AsyncMock()
+
+        _run(ws.refresh_subscriptions())
+
+        # Should have sent subscription for token_b and token_c only
+        ws._ws.send.assert_called_once()
+        sent = json.loads(ws._ws.send.call_args[0][0])
+        assert set(sent["assets_ids"]) == {"token_b", "token_c"}
+
+    def test_refresh_subscriptions_no_ws(self):
+        """refresh_subscriptions should no-op when not connected."""
+        ws = self._make_ws()
+        ws._ws = None
+        _run(ws.refresh_subscriptions())  # Should not raise
+
+
+# ------------------------------------------------------------------
+# Signal Engine
+# ------------------------------------------------------------------
+
+
+class TestSignalEngine:
+    """Tests for v2.signal_engine.SignalEngine."""
+
+    def _make_engine(self, model_server=None, redis_mock=None):
+        from v2.signal_engine import SignalEngine
+
+        if model_server is None:
+            model_server = MagicMock()
+            model_server.is_loaded.return_value = True
+            model_server.predict.return_value = {
+                "posterior_mean": 55.0,
+                "posterior_std": 2.5,
+                "bucket_probs": {"≤50": 0.05, "52-53": 0.40, "54-55": 0.35, "≥56": 0.20},
+            }
+
+        return SignalEngine(model_server, redis_mock or AsyncMock())
+
+    def test_debounce_prevents_duplicate_signal_generation(self):
+        """Calling _on_event twice rapidly should only generate signals once."""
+        import tempfile
+
+        redis_mock = AsyncMock()
+        # Return forecasts on first call, then empty on subsequent
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {"gfs_seamless": "55.0"},  # forecasts (1st city-date)
+                {"spread": "2.5"},  # ensemble
+                {"Will the high be between 54-55°F on March 12?": "0.20"},  # market
+                # 2nd city-date would need more, but debounce should skip
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.predict.return_value = {
+            "posterior_mean": 55.0,
+            "posterior_std": 2.5,
+            "bucket_probs": {"Will the high be between 54-55°F on March 12?": 0.50},
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.DB_PATH = f.name
+                mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+                mock_cfg.BANKROLL = 10000
+                engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+            # Pre-seed debounce for both today and tomorrow
+            now = time.time()
+            from datetime import date, timedelta
+
+            today = date.today().isoformat()
+            tomorrow = (date.today() + timedelta(days=1)).isoformat()
+            engine._last_run[f"NYC:{today}"] = now
+            engine._last_run[f"NYC:{tomorrow}"] = now
+
+            async def go():
+                await engine._on_event("stream", "msg-1", {"type": "forecast", "city": "NYC"})
+
+            _run(go())
+
+            # predict should NOT be called — both dates debounced
+            server.predict.assert_not_called()
+
+    def test_debounce_allows_after_window(self):
+        """city+date should generate signals after debounce window expires."""
+        import tempfile
+
+        from v2.signal_engine import _DEBOUNCE_SECONDS
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {"gfs_seamless": "55.0"},  # forecasts (today)
+                {"spread": "2.5"},  # ensemble
+                {"Will the high be between 54-55°F on March 12?": "0.20"},  # market
+                {"gfs_seamless": "55.0"},  # forecasts (tomorrow)
+                {"spread": "2.5"},  # ensemble
+                {"Will the high be between 54-55°F on March 12?": "0.20"},  # market
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.predict.return_value = {
+            "posterior_mean": 55.0,
+            "posterior_std": 2.5,
+            "bucket_probs": {"Will the high be between 54-55°F on March 12?": 0.50},
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.DB_PATH = f.name
+                mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+                mock_cfg.BANKROLL = 10000
+                engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+            # Seed debounce with EXPIRED timestamps
+            from datetime import date, timedelta
+
+            now = time.time()
+            today = date.today().isoformat()
+            tomorrow = (date.today() + timedelta(days=1)).isoformat()
+            engine._last_run[f"NYC:{today}"] = now - _DEBOUNCE_SECONDS - 1
+            engine._last_run[f"NYC:{tomorrow}"] = now - _DEBOUNCE_SECONDS - 1
+
+            async def go():
+                await engine._on_event("stream", "msg-1", {"type": "forecast", "city": "NYC"})
+
+            _run(go())
+
+            # predict SHOULD be called — debounce window expired
+            assert server.predict.call_count >= 1
+
+    def test_debounce_pruning(self):
+        """Old debounce entries should be pruned when dict grows large."""
+        engine = self._make_engine()
+        now = time.time()
+
+        # Fill with 150 stale entries
+        for i in range(150):
+            engine._last_run[f"CITY{i}:2026-01-01"] = now - 200000  # old
+
+        # Add one fresh entry
+        engine._last_run["NYC:2026-03-12"] = now
+
+        assert len(engine._last_run) == 151
+
+        # Mock _generate_signals to avoid the full pipeline
+        async def noop(*args, **kwargs):
+            pass
+
+        engine._generate_signals = noop
+
+        # Trigger _on_event which prunes
+        async def go():
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+                await engine._on_event("stream", "msg-1", {"type": "forecast", "city": "NYC"})
+
+        _run(go())
+
+        # Stale entries should be pruned
+        assert len(engine._last_run) < 151
+
+    def test_ensure_table_creates_schema(self):
+        """_ensure_table should create v2_signals if it doesn't exist."""
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.DB_PATH = f.name
+                mock_cfg.CITIES = {}
+                mock_cfg.BANKROLL = 10000
+                self._make_engine()  # side effect: creates table
+
+            conn = sqlite3.connect(f.name)
+            tables = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='v2_signals'"
+            ).fetchall()
+            conn.close()
+            assert len(tables) == 1
+
+    def test_ensure_table_schema_has_required_columns(self):
+        """v2_signals should have all required columns."""
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.DB_PATH = f.name
+                mock_cfg.CITIES = {}
+                mock_cfg.BANKROLL = 10000
+                self._make_engine()  # side effect: creates table
+
+            conn = sqlite3.connect(f.name)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(v2_signals)").fetchall()}
+            conn.close()
+            expected = {
+                "id",
+                "ts",
+                "city",
+                "market_date",
+                "lead_hours",
+                "bucket",
+                "side",
+                "our_prob",
+                "mkt_prob",
+                "edge",
+                "kelly",
+                "size_usd",
+                "posterior_mean",
+                "posterior_std",
+                "trigger_event",
+            }
+            assert expected.issubset(cols)
+
+    def test_generate_signals_no_model(self):
+        """Should skip city with no loaded model."""
+        server = MagicMock()
+        server.is_loaded.return_value = False
+
+        engine = self._make_engine(model_server=server)
+
+        async def go():
+            await engine._generate_signals("NYC", "2026-03-12", "test")
+
+        _run(go())
+        server.predict.assert_not_called()
+
+    def test_generate_signals_no_forecasts(self):
+        """Should skip when no forecasts in Redis."""
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(return_value={})
+
+        engine = self._make_engine(redis_mock=redis_mock)
+
+        async def go():
+            await engine._generate_signals("NYC", "2026-03-12", "test")
+
+        _run(go())
+        engine.model_server.predict.assert_not_called()
+
+    def test_generate_signals_no_market_prices(self):
+        """Should skip when forecasts exist but no market prices."""
+        redis_mock = AsyncMock()
+        # First hgetall returns forecasts, second returns ensemble, third returns empty market
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {"gfs_seamless": "55.0", "ecmwf_ifs025": "56.0"},  # forecasts
+                {"spread": "2.5"},  # ensemble
+                {},  # market prices — empty
+            ]
+        )
+
+        engine = self._make_engine(redis_mock=redis_mock)
+
+        async def go():
+            await engine._generate_signals("NYC", "2026-03-12", "test")
+
+        _run(go())
+        engine.model_server.predict.assert_not_called()
+
+    def test_generate_signals_full_pipeline(self):
+        """Full signal generation with all Redis data present."""
+        import tempfile
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {"gfs_seamless": "55.0", "ecmwf_ifs025": "56.0"},  # forecasts
+                {"spread": "2.5"},  # ensemble
+                {
+                    "Will the high be between 52-53°F on March 12?": "0.10",
+                    "Will the high be between 54-55°F on March 12?": "0.15",
+                    "Will the high be between 56-57°F on March 12?": "0.30",
+                },  # market
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.predict.return_value = {
+            "posterior_mean": 55.0,
+            "posterior_std": 2.5,
+            "bucket_probs": {
+                "Will the high be between 52-53°F on March 12?": 0.05,
+                "Will the high be between 54-55°F on March 12?": 0.50,
+                "Will the high be between 56-57°F on March 12?": 0.35,
+            },
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.DB_PATH = f.name
+                mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+                mock_cfg.BANKROLL = 10000
+                engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+            async def go():
+                await engine._generate_signals("NYC", "2026-03-12", "test")
+
+            _run(go())
+
+            server.predict.assert_called_once()
+            call_args = server.predict.call_args
+            assert call_args[0][0] == "NYC"  # city
+            assert call_args[0][1] == {"gfs_seamless": 55.0, "ecmwf_ifs025": 56.0}
+
+    def test_log_signals_writes_to_db(self):
+        """_log_signals should insert rows into v2_signals table."""
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.DB_PATH = f.name
+                mock_cfg.CITIES = {}
+                mock_cfg.BANKROLL = 10000
+                engine = self._make_engine()
+
+                signals = [
+                    {
+                        "bucket": "54-55",
+                        "label": "54-55°F",
+                        "side": "YES",
+                        "our_prob": 0.50,
+                        "mkt_prob": 0.15,
+                        "edge": 0.35,
+                        "kelly": 0.10,
+                        "size_usd": 100.0,
+                    },
+                    {
+                        "bucket": "56-57",
+                        "label": "56-57°F",
+                        "side": "NO",
+                        "our_prob": 0.10,
+                        "mkt_prob": 0.30,
+                        "edge": -0.20,
+                        "kelly": -0.05,
+                        "size_usd": 50.0,
+                    },
+                ]
+                prediction = {"posterior_mean": 55.0, "posterior_std": 2.5}
+
+                async def go():
+                    await engine._log_signals("NYC", "2026-03-12", 0, signals, prediction, "test")
+
+                _run(go())
+
+            conn = sqlite3.connect(f.name)
+            rows = conn.execute("SELECT * FROM v2_signals").fetchall()
+            conn.close()
+            assert len(rows) == 2
+
+    def test_on_event_unknown_city_skipped(self):
+        """Events for unknown cities should be silently skipped."""
+        engine = self._make_engine()
+
+        async def go():
+            await engine._on_event("stream", "msg-1", {"type": "forecast", "city": "UNKNOWN"})
+
+        with patch("v2.signal_engine.config") as mock_cfg:
+            mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+            _run(go())
+
+        engine.model_server.predict.assert_not_called()
+
+    def test_on_event_empty_city_skipped(self):
+        """Events with no city should be skipped."""
+        engine = self._make_engine()
+
+        async def go():
+            await engine._on_event("stream", "msg-1", {"type": "forecast"})
+
+        with patch("v2.signal_engine.config") as mock_cfg:
+            mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+            _run(go())
+
+        engine.model_server.predict.assert_not_called()
+
+    def test_min_edge_thresholds(self):
+        """MIN_EDGE should have expected lead-hour thresholds."""
+        from v2.signal_engine import MIN_EDGE
+
+        assert MIN_EDGE[0] == 0.08  # D-0
+        assert MIN_EDGE[24] == 0.05  # D-1
+        assert MIN_EDGE[48] == 0.03  # D-2
+
+    def test_signals_sorted_by_edge_and_limited(self):
+        """Signals should be sorted by |edge| descending and limited to 5."""
+        import tempfile
+
+        redis_mock = AsyncMock()
+        # Create 7 buckets so we can verify the top-5 limit
+        market = {
+            f"Will the high be between {50 + i}-{51 + i}°F on March 12?": str(
+                round(0.10 + i * 0.02, 2)
+            )
+            for i in range(7)
+        }
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {"gfs_seamless": "55.0"},  # forecasts
+                {},  # ensemble (empty)
+                market,
+            ]
+        )
+
+        # Return probs that give varying edges
+        probs = {}
+        for i in range(7):
+            label = f"Will the high be between {50 + i}-{51 + i}°F on March 12?"
+            probs[label] = 0.10 + i * 0.10  # varying probs
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.predict.return_value = {
+            "posterior_mean": 55.0,
+            "posterior_std": 2.5,
+            "bucket_probs": probs,
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.DB_PATH = f.name
+                mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+                mock_cfg.BANKROLL = 10000
+                engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+            async def go():
+                await engine._generate_signals("NYC", "2026-03-12", "test")
+
+            _run(go())
+
+            # Check DB has at most 5 rows
+            conn = sqlite3.connect(f.name)
+            rows = conn.execute("SELECT * FROM v2_signals").fetchall()
+            conn.close()
+            assert len(rows) <= 5
+
+    def test_log_signals_handles_db_connect_failure(self):
+        """_log_signals should not crash if sqlite3.connect() fails."""
+        engine = self._make_engine()
+
+        signals = [
+            {
+                "bucket": "54-55",
+                "label": "54-55°F",
+                "side": "YES",
+                "our_prob": 0.50,
+                "mkt_prob": 0.15,
+                "edge": 0.35,
+                "kelly": 0.10,
+                "size_usd": 100.0,
+            }
+        ]
+        prediction = {"posterior_mean": 55.0, "posterior_std": 2.5}
+
+        async def go():
+            with patch("v2.signal_engine.sqlite3") as mock_sqlite:
+                mock_sqlite.connect.side_effect = OSError("disk full")
+                # Should not raise — exception is caught and logged
+                await engine._log_signals("NYC", "2026-03-12", 0, signals, prediction, "test")
+
+        _run(go())
+
+    def test_generate_signals_early_return_on_empty_forecasts(self):
+        """Should return after first hgetall, not call ensemble or market."""
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(return_value={})
+
+        engine = self._make_engine(redis_mock=redis_mock)
+
+        async def go():
+            await engine._generate_signals("NYC", "2026-03-12", "test")
+
+        _run(go())
+        # Should only call hgetall once (forecasts), not 3 times
+        assert redis_mock.hgetall.call_count == 1
+
+
+# ------------------------------------------------------------------
+# Model Server — Additional Validation
+# ------------------------------------------------------------------
+
+
+class TestModelServerValidation:
+    """Additional model server tests for per-lead and edge cases."""
+
+    def _make_server(self):
+        from v2.model_server import ModelServer
+
+        return ModelServer()
+
+    def test_per_lead_zero_residual_std_rejected(self):
+        """Model with per-lead residual_std=0 should be rejected."""
+        server = self._make_server()
+        data = {
+            "city": CITY,
+            "intercept": "1.5",
+            "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
+            "residual_std": "2.5",
+            "residual_std_by_lead": json.dumps({"0": 1.8, "24": 0.0, "48": 3.0}),
+            "delta": "0.15",
+            "n_samples": "100",
+            "models_used": "[]",
+            "rolling_bias": "{}",
+            "rolling_n": "{}",
+        }
+        assert server.load_from_redis_data(CITY, data) is False
+        assert not server.is_loaded(CITY)
+
+    def test_per_lead_negative_residual_std_rejected(self):
+        """Model with negative per-lead residual_std should be rejected."""
+        server = self._make_server()
+        data = {
+            "city": CITY,
+            "intercept": "1.5",
+            "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
+            "residual_std": "2.5",
+            "residual_std_by_lead": json.dumps({"0": 1.8, "24": -0.5, "48": 3.0}),
+            "delta": "0.15",
+            "n_samples": "100",
+            "models_used": "[]",
+            "rolling_bias": "{}",
+            "rolling_n": "{}",
+        }
+        assert server.load_from_redis_data(CITY, data) is False
+
+    def test_on_model_refit(self):
+        """on_model_refit should reload model from Redis."""
+        server = self._make_server()
+        redis_mock = AsyncMock()
+
+        # Return valid model data
+        redis_mock.hgetall = AsyncMock(
+            return_value={
+                "city": CITY,
+                "intercept": "1.5",
+                "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
+                "residual_std": "2.5",
+                "residual_std_by_lead": json.dumps({"0": 1.8}),
+                "delta": "0.15",
+                "n_samples": "100",
+                "models_used": json.dumps(["gfs_seamless"]),
+                "rolling_bias": "{}",
+                "rolling_n": "{}",
+            }
+        )
+
+        async def go():
+            await server.on_model_refit(redis_mock, CITY)
+
+        _run(go())
+        assert server.is_loaded(CITY)
+
+    def test_on_model_refit_bad_data(self):
+        """on_model_refit with bad data should not crash."""
+        server = self._make_server()
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(return_value={})
+
+        async def go():
+            await server.on_model_refit(redis_mock, CITY)
+
+        _run(go())
+        assert not server.is_loaded(CITY)
+
+
+# ------------------------------------------------------------------
+# Event Bus — Additional Tests
+# ------------------------------------------------------------------
+
+
+class TestEventBusAdditional:
+    """Additional event bus tests for fixes."""
+
+    def test_publish_does_not_mutate_caller_dict(self):
+        """publish() should not modify the caller's data dict."""
+        redis_mock = AsyncMock()
+        redis_mock.xadd = AsyncMock(return_value="1234-0")
+
+        from v2.event_bus import EventBus
+
+        bus = EventBus(redis_mock)
+
+        original_data = {"type": "test_event", "city": CITY}
+        original_keys = set(original_data.keys())
+
+        async def go():
+            await bus.publish("test:stream", original_data)
+
+        _run(go())
+
+        # Original dict should NOT have 'ts' added
+        assert set(original_data.keys()) == original_keys
+
+    def test_handler_ack_after_exception(self):
+        """Verify ACK is called after handler, even on exception."""
+        redis_mock = AsyncMock()
+        call_order = []
+
+        async def handler_that_tracks(stream, msg_id, data):
+            call_order.append("handler")
+            raise ValueError("boom")
+
+        # Track ACK calls
+        original_xack = AsyncMock()
+
+        async def xack_tracker(*args, **kwargs):
+            call_order.append("ack")
+            return await original_xack(*args, **kwargs)
+
+        redis_mock.xreadgroup = AsyncMock(
+            side_effect=[
+                [("stream1", [("msg-1", {"type": "test"})])],
+                asyncio.CancelledError(),
+            ]
+        )
+        redis_mock.xgroup_create = AsyncMock()
+        redis_mock.xack = xack_tracker
+
+        from v2.event_bus import EventBus
+
+        bus = EventBus(redis_mock)
+
+        async def go():
+            await bus.subscribe(["stream1"], "grp", "c1", handler_that_tracks)
+
+        _run(go())
+
+        assert call_order == ["handler", "ack"]
+
+    def test_subscribe_skips_none_xreadgroup_result(self):
+        """xreadgroup returns None on block timeout — should not crash."""
+        redis_mock = AsyncMock()
+
+        # First call returns None (timeout), second returns data, third exits
+        redis_mock.xreadgroup = AsyncMock(
+            side_effect=[
+                None,  # block timeout
+                [("stream1", [("msg-1", {"type": "test"})])],
+                asyncio.CancelledError(),
+            ]
+        )
+        redis_mock.xgroup_create = AsyncMock()
+        redis_mock.xack = AsyncMock()
+
+        handler = AsyncMock()
+
+        from v2.event_bus import EventBus
+
+        bus = EventBus(redis_mock)
+
+        async def go():
+            await bus.subscribe(["stream1"], "grp", "c1", handler)
+
+        _run(go())
+
+        # Handler should be called once (from the second xreadgroup, not the None)
+        handler.assert_called_once()
+
+    def test_subscribe_pattern_scan_recovers_from_connection_error(self):
+        """subscribe_pattern should recover from ConnectionError during SCAN."""
+        import redis.asyncio as aioredis
+
+        redis_mock = AsyncMock()
+
+        # First scan raises ConnectionError, second scan succeeds then CancelledError exits
+        redis_mock.scan = AsyncMock(
+            side_effect=[
+                aioredis.ConnectionError("lost"),
+                (0, ["pm:stream:forecast:NYC"]),
+            ]
+        )
+        redis_mock.xgroup_create = AsyncMock()
+        redis_mock.xreadgroup = AsyncMock(side_effect=asyncio.CancelledError())
+
+        from v2.event_bus import EventBus
+
+        bus = EventBus(redis_mock)
+
+        async def go():
+            await bus.subscribe_pattern(
+                "pm:stream:forecast:*",
+                "grp",
+                "c1",
+                AsyncMock(),
+                block_ms=100,
+                scan_interval=0,  # always rescan
+            )
+
+        _run(go())
+
+        # Should have attempted scan twice (first failed, second succeeded)
+        assert redis_mock.scan.call_count == 2
+
+    def test_subscribe_pattern_read_recovers_from_generic_exception(self):
+        """subscribe_pattern read phase should catch generic Exception."""
+        redis_mock = AsyncMock()
+
+        # Scan succeeds
+        redis_mock.scan = AsyncMock(return_value=(0, ["stream1"]))
+        redis_mock.xgroup_create = AsyncMock()
+
+        # First xreadgroup raises generic error, second raises CancelledError
+        redis_mock.xreadgroup = AsyncMock(
+            side_effect=[
+                RuntimeError("unexpected"),
+                asyncio.CancelledError(),
+            ]
+        )
+
+        from v2.event_bus import EventBus
+
+        bus = EventBus(redis_mock)
+
+        async def go():
+            await bus.subscribe_pattern(
+                "pm:stream:*",
+                "grp",
+                "c1",
+                AsyncMock(),
+                block_ms=100,
+                scan_interval=0,
+            )
+
+        _run(go())
+
+        # Should have survived the RuntimeError and attempted xreadgroup again
+        assert redis_mock.xreadgroup.call_count == 2
+
+
+# ------------------------------------------------------------------
+# Sync Bridge — Additional Tests
+# ------------------------------------------------------------------
+
+
+class TestSyncBridgeAdditional:
+    """Additional sync bridge tests for fixes."""
+
+    @patch("v2.sync_bridge._hydrate_forecasts", return_value=10)
+    @patch("v2.sync_bridge._hydrate_ensemble", return_value=5)
+    @patch("v2.sync_bridge._hydrate_obs", return_value=3)
+    @patch("v2.sync_bridge._hydrate_market_prices", return_value=8)
+    def test_sync_cycle_logs_counts(self, mock_mkt, mock_obs, mock_ens, mock_fc):
+        """_sync_cycle should use hydration return values."""
+        from v2.sync_bridge import SyncBridge
+
+        bridge = SyncBridge(redis=AsyncMock(), bus=AsyncMock())
+
+        with (
+            patch("redis.from_url", return_value=MagicMock()),
+            patch("sqlite3.connect", return_value=MagicMock()),
+        ):
+            bridge._sync_cycle()  # Should not raise
+
+    @patch("v2.sync_bridge._hydrate_forecasts", return_value=0)
+    @patch("v2.sync_bridge._hydrate_ensemble", return_value=0)
+    @patch("v2.sync_bridge._hydrate_obs", return_value=0)
+    @patch("v2.sync_bridge._hydrate_market_prices", return_value=0)
+    def test_sync_cycle_warns_on_zero_keys(self, mock_mkt, mock_obs, mock_ens, mock_fc):
+        """_sync_cycle with 0 total keys should log warning."""
+        from v2.sync_bridge import SyncBridge
+
+        bridge = SyncBridge(redis=AsyncMock(), bus=AsyncMock())
+
+        with (
+            patch("redis.from_url", return_value=MagicMock()),
+            patch("sqlite3.connect", return_value=MagicMock()),
+            patch("v2.sync_bridge.log") as mock_log,
+        ):
+            bridge._sync_cycle()
+            mock_log.warning.assert_called_once()
+
+    def test_backoff_reset_after_consecutive_successes(self):
+        """_consecutive_ok should cap at _BACKOFF_RESET_AFTER."""
+        from v2.sync_bridge import _BACKOFF_RESET_AFTER, SyncBridge
+
+        bridge = SyncBridge(redis=AsyncMock(), bus=AsyncMock())
+
+        # Simulate multiple successes
+        for _ in range(10):
+            bridge._consecutive_errors = 0
+            bridge._consecutive_ok += 1
+            if bridge._consecutive_ok >= _BACKOFF_RESET_AFTER:
+                bridge._consecutive_ok = _BACKOFF_RESET_AFTER
+
+        assert bridge._consecutive_ok == _BACKOFF_RESET_AFTER

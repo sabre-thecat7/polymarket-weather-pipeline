@@ -41,8 +41,10 @@ MIN_SIZE_USD = 1.0
 # Default bankroll for live trading.
 DEFAULT_BANKROLL = config.BANKROLL
 
-# Max position size as fraction of bankroll (3%). Prevents single-bet blowups.
-MAX_POSITION_PCT = 0.03
+# Max position size as fraction of bankroll (8%). Aligned with tier_cap max
+# (core tier = 8% bankroll). The tier_cap system in signals.py is the
+# intended sizing control; this is just a safety ceiling.
+MAX_POSITION_PCT = 0.08
 
 
 _dotenv_cache: dict | None = None
@@ -304,6 +306,11 @@ def execute_signal(
         print(f"  DEDUP {side} {bucket}: position already exists for {city}")
         return None
 
+    # Opposing position check: don't open YES+NO on same bucket (hedge-to-zero).
+    if pm.has_opposing_position(target_date, bucket, side, city=city):
+        print(f"  HEDGE {side} {bucket}: opposing position exists for {city} — skipping")
+        return None
+
     # Look up token IDs.
     # For signal layer, bucket is a short label. Match against full label.
     mkt_prob = signal.get("mkt_prob", 0)
@@ -463,7 +470,9 @@ def execute_signal(
         )
 
         # Create position with TP/SL.
-        model_fv = signal.get("our_prob", price)
+        # our_prob is the YES probability. For NO positions, convert to NO fair value.
+        our_prob = signal.get("our_prob", price)
+        model_fv = (1.0 - our_prob) if side == "NO" else our_prob
         tp, sl = compute_initial_tp_sl(price, model_fv, side)
         try:
             pm.create_position(

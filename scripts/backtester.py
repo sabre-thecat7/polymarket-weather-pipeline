@@ -796,26 +796,48 @@ def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
 
         cd_key = (city, market_date)
 
-        # Build edge list from earliest snapshot prices (not stored market_prices)
+        # Determine signal generation time based on lead hours.
+        # D-0: signal generated morning of market date (~10:00 UTC)
+        # D-1: signal generated morning of day before
+        # D-2: signal generated morning of 2 days before
+        lead_hours = r.get("lead_hours", 0)
+        try:
+            from datetime import datetime, timedelta
+
+            mdt = datetime.strptime(market_date, "%Y-%m-%d")
+            signal_dt = mdt - timedelta(hours=lead_hours)
+            # Assume signal generated at 10:00 UTC on that day
+            signal_ts = signal_dt.strftime("%Y-%m-%d") + "T10:00:00Z"
+        except Exception:
+            signal_ts = market_date + "T10:00:00Z"
+
+        # Build edge list using snapshot price at signal time (not earliest)
         bucket_edges = []
         for label, model_prob in bucket_probs.items():
             snap_key = (city, market_date, label)
             snaps = snapshot_cache.get(snap_key, [])
             if len(snaps) < 5:
                 continue
-            # Use the first non-extreme snapshot as entry price
+
+            # Find the first snapshot AFTER signal generation time
             entry_yp = None
-            for s in snaps[: len(snaps) // 3 + 1]:  # First third of path
-                yp = s["yes_price"]
-                if 0.01 < yp < 0.99:
-                    entry_yp = yp
-                    break
+            entry_idx = None
+            for i, s in enumerate(snaps):
+                if s["ts"] >= signal_ts:
+                    yp = s["yes_price"]
+                    if 0.01 < yp < 0.99:
+                        entry_yp = yp
+                        entry_idx = i
+                        break
+
             if entry_yp is None:
                 continue
-            bucket_edges.append((label, model_prob, entry_yp, abs(model_prob - entry_yp)))
+            bucket_edges.append(
+                (label, model_prob, entry_yp, abs(model_prob - entry_yp), entry_idx)
+            )
         bucket_edges.sort(key=lambda x: -x[3])
 
-        for label, model_prob, entry_yp, _ in bucket_edges:
+        for label, model_prob, entry_yp, _, entry_idx in bucket_edges:
             # Check edge for both YES and NO side
             yes_edge = model_prob - entry_yp
 
@@ -837,16 +859,21 @@ def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
             if city_date_counts.get(cd_key, 0) >= 5:
                 continue
 
-            # Load the full price path for this bucket
+            # Load the full price path for this bucket — only AFTER entry
             snap_key = (city, market_date, label)
             snapshots = snapshot_cache.get(snap_key, [])
 
-            if len(snapshots) < 5:
+            if entry_idx is None or entry_idx >= len(snapshots):
+                continue
+
+            # Only use snapshots after the entry point
+            post_entry_snaps = snapshots[entry_idx + 1 :]
+            if len(post_entry_snaps) < 3:
                 continue
 
             # Convert to token price series (YES or NO token)
             price_path = []
-            for s in snapshots:
+            for s in post_entry_snaps:
                 yp = s["yes_price"]
                 token_price = yp if side == "YES" else (1.0 - yp)
                 price_path.append({"ts": s["ts"], "price": token_price})
@@ -881,13 +908,16 @@ def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
             exit_type = "hold_to_resolution"
             exit_ts = None
             partial_exits = 0
+            last_price = entry_price  # Track last valid price for no-expiry
 
             for pt in price_path:
                 p = pt["price"]
+                last_price = p
 
-                # Check SL
+                # Check SL (sl=0 means disabled for lotto tier)
                 if sl and p <= sl and remaining_shares > 0:
-                    exit_pnl += (p - entry_price) * remaining_shares
+                    exit_p = p * (1 - DEFAULT_SLIPPAGE_PCT)  # Exit slippage
+                    exit_pnl += (exit_p - entry_price) * remaining_shares
                     exit_type = "sl"
                     exit_ts = pt["ts"]
                     remaining_shares = 0
@@ -895,48 +925,51 @@ def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
 
                 # Check TP (partial: sell 75%, keep 25% runners)
                 if tp and p >= tp and remaining_shares > 0:
+                    exit_p = p * (1 - DEFAULT_SLIPPAGE_PCT)  # Exit slippage
                     if partial_exits == 0:
                         # First TP: sell 75%
                         exit_shares = remaining_shares * 0.75
-                        exit_pnl += (p - entry_price) * exit_shares
+                        exit_pnl += (exit_p - entry_price) * exit_shares
                         remaining_shares -= exit_shares
                         partial_exits += 1
                         exit_type = "tp_partial"
                         exit_ts = pt["ts"]
                         # Set new TP for runners (higher target)
                         tp = min(p + 0.10, 0.95)
-                        sl = max(entry_price, sl or 0)  # Move SL to breakeven
+                        sl = max(entry_price, sl) if sl else 0  # Move SL to breakeven (if enabled)
                     else:
                         # Runner TP
-                        exit_pnl += (p - entry_price) * remaining_shares
+                        exit_pnl += (exit_p - entry_price) * remaining_shares
                         remaining_shares = 0
                         exit_type = "tp_full"
                         exit_ts = pt["ts"]
                         break
 
-                # Trailing stop logic
-                if p > trail_high:
+                # Trailing stop logic (only if SL enabled)
+                if sl and p > trail_high:
                     trail_high = p
                     dist = trailing_distance(p)
                     # Move SL to breakeven once 5¢ in profit
                     if p >= entry_price + 0.05:
-                        sl = max(sl or 0, entry_price)
+                        sl = max(sl, entry_price)
                     # Trailing SL ratchet
                     trail_sl = trail_high - dist - 0.05
-                    if trail_sl > (sl or 0):
+                    if trail_sl > sl:
                         sl = trail_sl
 
             # Add remaining shares at resolution
+            no_expiry_pnl = exit_pnl  # Save pre-resolution state
             if remaining_shares > 0:
                 exit_pnl += (resolution_price - entry_price) * remaining_shares
+                # No-expiry: exit at last market price with slippage
+                last_exit_p = last_price * (1 - DEFAULT_SLIPPAGE_PCT)
+                no_expiry_pnl += (last_exit_p - entry_price) * remaining_shares
 
             # Compare with pure hold-to-resolution
             hold_pnl = (resolution_price - entry_price) * shares
 
             # Already sized realistically via Kelly + tier caps
             size_usd = round(shares * entry_price, 2)
-            scaled_exit_pnl = exit_pnl
-            scaled_hold_pnl = hold_pnl
 
             city_date_counts[cd_key] = city_date_counts.get(cd_key, 0) + 1
 
@@ -956,9 +989,10 @@ def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
                     "exit_type": exit_type,
                     "exit_ts": exit_ts,
                     "size_usd": round(size_usd, 2),
-                    "exit_pnl": round(scaled_exit_pnl, 2),
-                    "hold_pnl": round(scaled_hold_pnl, 2),
-                    "pnl_diff": round(scaled_exit_pnl - scaled_hold_pnl, 2),
+                    "exit_pnl": round(exit_pnl, 2),
+                    "hold_pnl": round(hold_pnl, 2),
+                    "pnl_diff": round(exit_pnl - hold_pnl, 2),
+                    "no_expiry_pnl": round(no_expiry_pnl, 2),
                     "partial_exits": partial_exits,
                 }
             )
@@ -975,25 +1009,33 @@ def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
         print("  No qualifying trades (need predictions with snapshot price paths)")
         return trades
 
-    # Overall comparison
+    # Overall comparison — 3 strategies
     total_exit_pnl = sum(t["exit_pnl"] for t in trades)
     total_hold_pnl = sum(t["hold_pnl"] for t in trades)
-    total_diff = total_exit_pnl - total_hold_pnl
+    total_no_expiry = sum(t["no_expiry_pnl"] for t in trades)
     exit_wins = sum(1 for t in trades if t["exit_pnl"] > 0)
     hold_wins = sum(1 for t in trades if t["hold_pnl"] > 0)
+    ne_wins = sum(1 for t in trades if t["no_expiry_pnl"] > 0)
 
-    print(f"\n  {'Strategy':<20} {'P&L':>10} {'Win Rate':>10} {'Avg P&L':>10}")
-    print(f"  {'-' * 50}")
+    print(f"\n  {'Strategy':<22} {'P&L':>10} {'Win Rate':>10} {'Avg P&L':>10}")
+    print(f"  {'-' * 55}")
     print(
-        f"  {'TP/SL Exits':<20} ${total_exit_pnl:>9,.2f} "
+        f"  {'TP/SL (resolve)':<22} ${total_exit_pnl:>9,.2f} "
         f"{exit_wins / len(trades):>9.0%} ${total_exit_pnl / len(trades):>9.2f}"
     )
     print(
-        f"  {'Hold to Resolution':<20} ${total_hold_pnl:>9,.2f} "
+        f"  {'TP/SL (no-expiry)':<22} ${total_no_expiry:>9,.2f} "
+        f"{ne_wins / len(trades):>9.0%} ${total_no_expiry / len(trades):>9.2f}"
+    )
+    print(
+        f"  {'Hold to Resolution':<22} ${total_hold_pnl:>9,.2f} "
         f"{hold_wins / len(trades):>9.0%} ${total_hold_pnl / len(trades):>9.2f}"
     )
-    better = "TP/SL" if total_exit_pnl > total_hold_pnl else "Hold"
-    print(f"\n  Difference: ${total_diff:+,.2f} ({better} wins)")
+    best = max(total_exit_pnl, total_no_expiry, total_hold_pnl)
+    best_name = (
+        "TP/SL" if best == total_exit_pnl else ("No-expiry" if best == total_no_expiry else "Hold")
+    )
+    print(f"\n  Best strategy: {best_name} (${best:+,.2f})")
 
     # By exit type
     exit_types = {}
@@ -1012,14 +1054,15 @@ def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
             print(f"  {et:<22} {d['n']:>5} ${d['pnl']:>9,.2f} ${d['pnl'] / d['n']:>7.2f}")
 
     # By side
-    print(f"\n  {'Side':<6} {'N':>5} {'Exit P&L':>10} {'Hold P&L':>10} {'Diff':>10}")
+    print(f"\n  {'Side':<6} {'N':>5} {'TP/SL':>10} {'No-expiry':>10} {'Hold':>10}")
     print(f"  {'-' * 44}")
-    for side in ["YES", "NO"]:
-        st = [t for t in trades if t["side"] == side]
-        if st:
-            se = sum(t["exit_pnl"] for t in st)
-            sh = sum(t["hold_pnl"] for t in st)
-            print(f"  {side:<6} {len(st):>5} ${se:>9,.2f} ${sh:>9,.2f} ${se - sh:>+9,.2f}")
+    for side_name in ["YES", "NO"]:
+        st_ = [t for t in trades if t["side"] == side_name]
+        if st_:
+            se = sum(t["exit_pnl"] for t in st_)
+            sne = sum(t["no_expiry_pnl"] for t in st_)
+            sh = sum(t["hold_pnl"] for t in st_)
+            print(f"  {side_name:<6} {len(st_):>5} ${se:>9,.2f} ${sne:>9,.2f} ${sh:>9,.2f}")
 
     # By city
     city_set = sorted({t["city"] for t in trades})

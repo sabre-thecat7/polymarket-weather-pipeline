@@ -1,8 +1,8 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: Design phase. No code changes yet.
+> **Status**: Phase 1 COMPLETE (#20-24 built). Redis, event bus, websocket, model server, signal engine all live. Phase 1 validation (#25) in progress — 48h parallel run started 2026-03-12T14:47Z. V1 continues running alongside.
 > **Branch**: `architecture_upgrade_v2`
-> **Last updated**: 2026-03-11
+> **Last updated**: 2026-03-13
 
 ---
 
@@ -28,6 +28,8 @@
 18. [Multi-Lead Trade Lifecycle & Position Scaling](#18-multi-lead-trade-lifecycle--position-scaling)
 19. [Risk Safeguards & Edge Cases](#19-risk-safeguards--edge-cases)
 20. [Open Questions](#20-open-questions)
+21. [Appendix A: V1 As-Built Implementation Record](#appendix-a-v1-as-built-implementation-record)
+22. [Appendix B: Phase 1 Implementation Record](#appendix-b-phase-1-implementation-record)
 
 ---
 
@@ -188,10 +190,10 @@ autoexec loop fires (every 30 min)
 ### V1 Strengths (Keep These)
 
 - Bayesian model math is sound (OLS + conjugate update + ensemble spread + bias correction)
-- 226 tests with snapshot regression tests
-- Multi-city support (18 cities, per-city model lists)
-- Risk management (TP/SL, trailing, position limits, daily loss cap)
-- Dry-run validation framework
+- 355 tests with snapshot regression tests (51% coverage)
+- Multi-city support (21 cities, per-city model lists, native °C for international)
+- Risk management (tiered TP/SL, trailing, position limits, daily loss cap)
+- Dry-run validation framework with auto-resolution
 
 ### V1 Weaknesses (Fix These)
 
@@ -2151,3 +2153,205 @@ Action: Schedule backfill for week of March 17-21 (buffer before deadline).
 - [ ] **Correlation groups validation**: Backtest correlated losses — how often do 3+ cities lose on the same date? Quantify the correlation discount factor.
 - [ ] **SQLite backup strategy**: Daily copy to external drive/cloud? WAL mode is durable but doesn't protect against disk failure.
 - [ ] **Polymarket account limits**: Any per-account position limits, daily order limits, or compliance requirements at $50k+ volume?
+
+---
+
+## Appendix A: V1 As-Built Implementation Record
+
+> Recorded 2026-03-13. V1 is the production system running since ~February 2026.
+
+### A.1 System Overview
+
+```
+┌───────────────────────────────────────────────────────────┐
+│  macOS LaunchAgent: com.polymarket.weather                │
+│  KeepAlive=true, PID managed by launchd                   │
+│                                                           │
+│  scheduler.py (APScheduler)                               │
+│  ├── Collectors (3-60 min intervals)                      │
+│  │   ├── forecast_collector  → nwp_forecasts              │
+│  │   ├── ensemble_collector  → ensemble_forecasts         │
+│  │   ├── station_collector   → station_obs_hourly/daily   │
+│  │   └── market_collector    → market_snapshots           │
+│  │                                                        │
+│  ├── autoexec loop (30 min)                               │
+│  │   ├── FillTracker → poll REST for fills                │
+│  │   ├── RiskMonitor → check TP/SL on positions           │
+│  │   ├── LiveTracker → D-0 station-confirmed signals      │
+│  │   └── For each city (allocation-weighted order):       │
+│  │       ├── BayesianTempModel.fit() → 5-10s              │
+│  │       ├── generate_signals() → edge, Kelly, tier       │
+│  │       └── execute_signal() → CLOB REST order           │
+│  │                                                        │
+│  └── dry_pnl.resolve_dry_orders() → auto-resolve          │
+│                                                           │
+│  Storage: SQLite (~/polymarket/data/weather_trading.db)   │
+│  Size: ~407 MB (512K station_daily, 394K snapshots)       │
+│  Secrets: env → .env → macOS Keychain                     │
+└───────────────────────────────────────────────────────────┘
+```
+
+### A.2 Key V1 Numbers (as of 2026-03-13)
+
+| Metric | Value |
+|--------|-------|
+| Cities | 21 (6 US °F, 15 international °C) |
+| NWP models | 11 global + 7 regional per-city |
+| DB size | 407 MB |
+| Table: nwp_forecasts | 102,607 rows |
+| Table: market_snapshots | 394,218 rows |
+| Table: station_daily | 512,987 rows (incl ERA5 climatology) |
+| Table: order_log | 182 orders (81 resolved, 101 pending) |
+| Tests | 355 passing, 51% coverage |
+| Walk-forward predictions | 7,113 across 21 cities |
+| D-0 hit rate | 70.1%, MAE 0.80°F |
+| Dry-run P&L | +$21,818 (+199.3% ROI) |
+
+### A.3 V1 Architecture Decisions (ADRs)
+
+**ADR-V1-001: SQLite as sole data store**
+- Decision: Single SQLite file with WAL mode for all data.
+- Rationale: Simple deployment, no external dependencies, sufficient for <1M rows and single-writer workload.
+- Outcome: Correct. DB at 407MB, no performance issues. busy_timeout handles occasional read contention.
+
+**ADR-V1-002: APScheduler in single process**
+- Decision: All collectors and trading logic in one `scheduler.py` process managed by launchd.
+- Rationale: Simplicity over availability. launchd KeepAlive handles crashes.
+- Outcome: Works but limits latency (30-min batch cycle) and creates monolithic failure domain. V2 addresses this.
+
+**ADR-V1-003: REST-only CLOB interaction**
+- Decision: Use Polymarket CLOB REST API for orders and market data.
+- Rationale: Simpler than websocket. Adequate for dry-run phase.
+- Outcome: 3-min polling interval means price data is always stale. Acceptable for dry-run, insufficient for live. V2 adds websocket.
+
+**ADR-V1-004: Dry-run first, live later**
+- Decision: Run entire system in dry-run mode (log orders, don't execute) for weeks before live.
+- Rationale: Validate model edge, signal logic, and risk controls with real market data before risking capital.
+- Outcome: Correct. Caught 8 critical bugs (P&L inversion, Kelly oversizing, premature resolution, etc.) that would have caused real losses.
+
+**ADR-V1-005: Per-city model fitting in hot path**
+- Decision: Call `BayesianTempModel.fit()` during autoexec for each city.
+- Rationale: Ensures model always uses latest data. Simple.
+- Outcome: 5-10s per city × 21 cities = 2-3 min just for fitting. Blocks signal generation. V2 separates into background trainer + in-memory server.
+
+**ADR-V1-006: Native °C for international cities**
+- Decision: Collect, store, model, and predict in native °C for non-US cities. Dual-write `_c` columns for backward compat.
+- Rationale: Eliminates °F→°C→°F roundtrip errors. Polymarket uses °C buckets for international markets.
+- Outcome: Correct. Caught 2 orders resolved with wrong units pre-migration (+$9.6K correction).
+
+**ADR-V1-007: Tiered TP/SL by entry price**
+- Decision: Lotto (<10¢) no TP/SL. Core (10-50¢) SL at 30%. Expensive (>50¢) SL at 50%.
+- Rationale: Backtest showed SL on lottos caused $31K in premature exits. TP was cutting 22x winners to 3-4x. Asymmetric payoffs must be allowed to play out.
+- Outcome: Implemented 2026-03-13. Needs more data to validate.
+
+**ADR-V1-008: Allocation-weighted city ordering**
+- Decision: Sort autoexec loop by `(lead_hours, -allocation)` instead of alphabetical.
+- Rationale: Alphabetical ordering + 25% budget cap meant T1 cities (London, Paris, Shanghai) were consistently starved while T4 cities (Atlanta, Buenos Aires) consumed budget first.
+- Outcome: Implemented 2026-03-13. Dry-run budget also raised to 50% ($5,000) to ensure all 21 cities get orders.
+
+### A.4 Bugs Found and Fixed (Audit Trail)
+
+| ID | Bug | Impact | Fix Date |
+|----|-----|--------|----------|
+| #38 | NO P&L double-inversion in dry_pnl.py | Hid +$11K in real P&L | 2026-03-12 |
+| #39 | model_fair_value for NO positions passed YES prob | TP never triggered on NO | 2026-03-12 |
+| #40 | Kelly NO oversizing (3-9x) | Cheap NO positions massively oversized | 2026-03-12 |
+| #41 | fills.py Method 3 premature resolution | Could wrongly settle live positions | 2026-03-12 |
+| #42 | Bucket boundary ≤N off-by-one | Could flip win/loss for fractional temps | 2026-03-12 |
+| #43 | SL applied to all tiers uniformly | Killed asymmetric lotto winners | 2026-03-12 |
+| — | Lotto P&L calc 100x error | Winners at <1¢ showed wrong payout | 2026-03-13 |
+| — | Per-lead residual index misalignment | Corrupted δ calibration | 2026-03-13 |
+| — | Sync bridge missing stream publish | V2 got 0 real signals for 12h | 2026-03-13 |
+| — | 2 intl orders resolved with °F temps | Buenos Aires, Sao Paulo losses were wins | 2026-03-13 |
+
+---
+
+## Appendix B: Phase 1 Implementation Record
+
+> V2 Phase 1 (#20-24) built 2026-03-12, validation (#25) started same day.
+
+### B.1 What Was Built
+
+| Task | Component | File(s) | Status |
+|------|-----------|---------|--------|
+| #20 | Redis instance + hydration | `v2/redis_client.py` | COMPLETE |
+| #21 | Async event loop + Redis Streams | `v2/event_bus.py`, `v2/main.py` | COMPLETE |
+| #22 | CLOB websocket price feed | `v2/clob_ws.py` | COMPLETE |
+| #23 | Model server (trainer + server) | `v2/model_server.py`, `v2/model_trainer.py` | COMPLETE |
+| #24 | Event-driven signal engine | `v2/signal_engine.py` | COMPLETE |
+| — | SQLite→Redis sync bridge | `v2/sync_bridge.py` | COMPLETE |
+| — | V1 vs V2 comparison script | `scripts/validate_v1_v2.py` | COMPLETE |
+
+### B.2 Divergences from Design
+
+| Design Spec | What Actually Happened | Decision |
+|-------------|----------------------|----------|
+| "V2 reads from same SQLite" | V2 reads from Redis (hydrated from SQLite by sync bridge every 60s) | Redis as hot cache is faster; sync bridge bridges the gap until Phase 2 async collectors |
+| Signal engine subscribes to streams | Streams were empty — sync bridge hydrated keys but never published events | Fixed 2026-03-13: added `_publish_sync_events()` to sync bridge |
+| "V2 does NOT write orders" | V2 writes to `v2_signals` table (separate from `order_log`) for comparison | Correct — separate table avoids contaminating V1 data |
+| Websocket for price feed only | Websocket also used for token discovery (refresh loop every 5min) | Natural extension, not in original spec |
+| Model server loads from Redis | Falls back to SQLite via `BayesianTempModel.fit()` if Redis miss | Defensive — ensures model always available even if Redis empty |
+| "Compare V2 signals vs V1" | Built `scripts/validate_v1_v2.py` with per-city-date matching, edge diff, Redis consistency checks | More thorough than spec required |
+
+### B.3 Phase 1 Architecture (As-Built)
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  V2 Process (python -m v2.main)                             │
+│                                                             │
+│  ┌─────────────┐    ┌──────────────┐    ┌───────────────┐  │
+│  │ SyncBridge   │───▶│ Redis        │◀───│ ClobWebsocket │  │
+│  │ (60s loop)   │    │ (448 keys)   │    │ (540 tokens)  │  │
+│  │ SQLite→Redis │    │              │    │ auto-reconnect│  │
+│  │ +publish     │    │ Streams ──────────▶│               │  │
+│  └─────────────┘    └──────────────┘    └───────────────┘  │
+│         │                  │                                 │
+│         │           ┌──────┴──────┐                         │
+│         │           │             │                         │
+│  ┌──────┴──────┐ ┌──┴───────┐ ┌──┴───────────┐            │
+│  │ModelTrainer │ │ModelServer│ │ SignalEngine  │            │
+│  │(6h refit)   │ │(21 cities│ │ (stream sub)  │            │
+│  │thread pool  │ │ in RAM)  │ │ 30s debounce  │            │
+│  │→Redis+event │ │ <10ms    │ │ →v2_signals   │            │
+│  └─────────────┘ └──────────┘ └──────────────┘            │
+│                                                             │
+│  Parallel with V1 scheduler.py (PID managed by launchd)    │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### B.4 Key Metrics
+
+| Metric | Value |
+|--------|-------|
+| Redis keys | 448 (21 models, 63 forecasts, 75 ensemble, 60 market, 540 tokens) |
+| Redis memory | 3.83 MB |
+| Hydration time | 0.15s for 531 keys |
+| Model predict latency | <10ms (pure math, no DB) |
+| Websocket tokens subscribed | 540 |
+| Signal debounce | 30s per city+date |
+| Sync bridge interval | 60s |
+| V2 signals generated | 135+ per sync cycle (21 cities × forecast + station) |
+| Test cases | 11 (websocket) + 26 (model server) + 14 (signal engine) = 51 V2 tests |
+
+### B.5 Validation Status (#25)
+
+```
+Started: 2026-03-12T14:47Z
+Expected end: 2026-03-14T15:00Z (~48h)
+V2 PID: 8195 (restarted 2026-03-13T03:23Z after sync bridge fix)
+
+Criteria:
+  [ ] V2 signals match V1 dry-run orders within ±1 per city-date
+  [ ] V2 signal latency < 5s from data event
+  [ ] Redis state matches SQLite state
+
+Check: python -m scripts.validate_v1_v2
+```
+
+### B.6 Open Questions Resolved
+
+| Question (from §20) | Resolution |
+|---------------------|-----------|
+| Redis deployment | Local Redis on Mac Mini. No cloud needed at this scale. |
+| Websocket API specifics | Confirmed: `wss://ws-subscriptions-clob.polymarket.com/ws/market`. JSON subscription with `assets_ids`. Events: `book` (snapshot) and `price_change`. |
+| Model refit trigger | Timer-based: every 6h via ModelTrainer. Event-based considered but adds complexity for minimal gain at current scale. |

@@ -294,8 +294,9 @@ def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
     for attempt in range(max_retries):
         try:
             resp = client.get(url, params=params, timeout=timeout)
-        except (httpx.TimeoutException, httpx.ConnectError, OSError) as e:
-            # SSL handshake timeouts, connection refused, DNS failures
+        except (httpx.TransportError, OSError) as e:
+            # Covers timeouts, connection refused, DNS failures,
+            # server disconnects (RemoteProtocolError), read errors
             last_exc = e
             if attempt < max_retries - 1:
                 wait = 2 ** (attempt + 1)

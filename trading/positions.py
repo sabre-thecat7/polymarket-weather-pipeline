@@ -45,6 +45,27 @@ class PositionManager:
         finally:
             conn.close()
 
+    def has_opposing_position(
+        self, market_date: str, bucket: str, side: str, city: str = "NYC"
+    ) -> bool:
+        """Check if there's an active position on the OTHER side of this bucket.
+
+        Prevents hedge-to-zero: holding both YES and NO on the same bucket
+        guarantees a net loss equal to the spread paid.
+        """
+        opposite = "NO" if side == "YES" else "YES"
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT id, status FROM positions "
+                "WHERE market_date = ? AND city = ? AND bucket = ? AND side = ? "
+                "AND status NOT IN ('closed', 'resolved', 'cancelled')",
+                [market_date, city, bucket, opposite],
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
     # ------------------------------------------------------------------
     # Create / Update
     # ------------------------------------------------------------------

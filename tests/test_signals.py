@@ -57,6 +57,22 @@ class TestKellyFraction:
         f = kelly_fraction(0.01, 0.95)
         assert f == pytest.approx(-0.50), "Should cap at -0.50"
 
+    def test_no_bet_uses_correct_denominator(self):
+        # Regression: old code used |f_yes| = edge / (1-mkt) for NO sizing.
+        # Correct NO Kelly = edge / mkt. These differ when mkt != 0.5.
+        # mkt=0.90 (cheap NO at $0.10), our=0.80 → edge=0.10
+        # WRONG: |f_yes| = 0.10/0.10 = 1.0 (capped 0.50) — 9x oversize
+        # RIGHT: f_no   = 0.10/0.90 = 0.111
+        f = kelly_fraction(0.80, 0.90)
+        expected_f_no = (0.90 - 0.80) / 0.90  # 0.111
+        assert f == pytest.approx(-expected_f_no, abs=1e-6)
+
+    def test_no_bet_cheap_no_token(self):
+        # mkt=0.05 (expensive NO at $0.95), our=0.02
+        # f_no = (0.05 - 0.02) / 0.05 = 0.60 → capped at 0.50
+        f = kelly_fraction(0.02, 0.05)
+        assert f == pytest.approx(-0.50)
+
     @pytest.mark.parametrize(
         "our,mkt",
         [
@@ -149,23 +165,39 @@ class TestParseBucketBoundaries:
         assert lo == -np.inf
         assert hi == 46.0  # val + 1
 
+    def test_or_below_celsius(self):
+        lo, hi = parse_bucket_boundaries(
+            "Will the highest temperature be 9°C or below?",
+            mid_f=48.0,
+        )
+        assert lo == -np.inf
+        assert hi == 10.0  # 9 + 1, in native °C
+
+    def test_or_higher_celsius(self):
+        lo, hi = parse_bucket_boundaries(
+            "Will the highest temperature be 21°C or higher?",
+            mid_f=70.0,
+        )
+        assert lo == 21.0
+        assert hi == np.inf
+
     def test_between_celsius(self):
         lo, hi = parse_bucket_boundaries(
             "Will the highest temperature in London be between 10-11°C?",
             mid_f=51.0,
         )
-        # 10°C = 50°F, (11+1)°C = 12°C = 53.6°F
-        assert lo == pytest.approx(10.0 * 9 / 5 + 32, abs=0.01)
-        assert hi == pytest.approx(12.0 * 9 / 5 + 32, abs=0.01)
+        # Native °C: [10, 12)
+        assert lo == 10.0
+        assert hi == 12.0
 
     def test_be_single_celsius(self):
         lo, hi = parse_bucket_boundaries(
             "Will the highest temperature in Paris be 15°C?",
             mid_f=59.0,
         )
-        # 14.5°C to 15.5°C in F
-        assert lo == pytest.approx(14.5 * 9 / 5 + 32, abs=0.01)
-        assert hi == pytest.approx(15.5 * 9 / 5 + 32, abs=0.01)
+        # Native °C: [14.5, 15.5)
+        assert lo == 14.5
+        assert hi == 15.5
 
 
 # ------------------------------------------------------------------

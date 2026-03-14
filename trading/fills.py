@@ -237,6 +237,7 @@ class FillTracker:
         Returns dict with final_price and method, or None if not resolved.
         """
         conn = sqlite3.connect(self.pm.db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             # Method 1: Check latest snapshot price
             row = conn.execute(
@@ -283,19 +284,9 @@ class FillTracker:
             if lifecycle and lifecycle.upper() == "RESOLVED":
                 return {"final_price": final_price, "method": "lifecycle_resolved"}
 
-            # Method 3: Market date is >1 day past and price is decisive (>0.85 or <0.15)
-            if pos["market_date"] < today and (yes_price > 0.85 or yes_price < 0.15):
-                if yes_price > 0.85:
-                    resolved_yes = 1.0
-                else:
-                    resolved_yes = 0.0
-
-                if pos["side"] == "YES":
-                    final_price = resolved_yes
-                else:
-                    final_price = 1.0 - resolved_yes
-
-                return {"final_price": final_price, "method": "past_date_decisive"}
+            # Method 3 removed: Previously snapped 0.85/0.15 to 0/1, which could
+            # prematurely resolve positions still trading. Method 1 (≥0.95/≤0.05)
+            # catches true extremes. Method 4 below handles stale markets.
 
             # If market date is >2 days past, force resolve at current price
             market_dt = datetime.strptime(pos["market_date"], "%Y-%m-%d")

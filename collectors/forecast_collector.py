@@ -14,7 +14,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import fetch_with_retry, log_collection, open_db, store_raw_response
-from config import CITIES, NWP_MODELS, OPEN_METEO_BASE, USER_AGENT
+from config import CITIES, NWP_MODELS, OPEN_METEO_BASE, USER_AGENT, _c_to_f
 
 log = logging.getLogger(__name__)
 
@@ -45,11 +45,12 @@ _TEMP_ONLY_MODELS = {
 def fetch_model(client, model, city_cfg, fetch_dt):
     """Fetch forecast for a single model + city. Returns (data_dict, rows)."""
     daily_params = _TEMP_ONLY_DAILY if model in _TEMP_ONLY_MODELS else _FULL_DAILY
+    native_unit = city_cfg.get("temperature_unit", "fahrenheit")
     params = {
         "latitude": city_cfg["lat"],
         "longitude": city_cfg["lon"],
         "daily": daily_params,
-        "temperature_unit": "fahrenheit",
+        "temperature_unit": native_unit,
         "wind_speed_unit": "mph",
         "timezone": city_cfg["tz"],
         "forecast_days": 3,
@@ -67,14 +68,21 @@ def fetch_model(client, model, city_cfg, fetch_dt):
     wind_dirs = daily.get("wind_direction_10m_dominant", [])
     precips = daily.get("precipitation_sum", [])
 
+    is_celsius = native_unit == "celsius"
     rows = []
     for i, date in enumerate(dates):
+        raw_high = highs[i] if i < len(highs) else None
+        raw_low = lows[i] if i < len(lows) else None
         rows.append(
             {
                 "valid_date": date,
                 "lead_hours": _compute_lead_hours(fetch_dt, date, city_cfg["tz"]),
-                "high_f": highs[i] if i < len(highs) else None,
-                "low_f": lows[i] if i < len(lows) else None,
+                # °F column: native for US, converted for international
+                "high_f": _c_to_f(raw_high) if is_celsius and raw_high is not None else raw_high,
+                "low_f": _c_to_f(raw_low) if is_celsius and raw_low is not None else raw_low,
+                # °C column: native for international, None for US
+                "high_c": raw_high if is_celsius else None,
+                "low_c": raw_low if is_celsius else None,
                 "wind_max_mph": winds[i] if i < len(winds) else None,
                 "wind_dir_dominant": wind_dirs[i] if i < len(wind_dirs) else None,
                 "precip_sum_in": precips[i] if i < len(precips) else None,
@@ -110,8 +118,8 @@ def collect_forecasts():
                             "INSERT OR IGNORE INTO nwp_forecasts "
                             "(fetch_ts, model, valid_date, lead_hours, high_f, low_f, "
                             "wind_max_mph, wind_dir_dominant, precip_sum_in, "
-                            "raw_response_id, city) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "raw_response_id, city, high_c, low_c) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             [
                                 (
                                     fetch_ts,
@@ -125,6 +133,8 @@ def collect_forecasts():
                                     r["precip_sum_in"],
                                     raw_id,
                                     city_name,
+                                    r["high_c"],
+                                    r["low_c"],
                                 )
                                 for r in rows
                             ],

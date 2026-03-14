@@ -281,12 +281,17 @@ def auto_execute(mode: str = "dry") -> dict:
         _log_autoexec(run_id, mode, summary)
         return summary
 
-    # Sort by lead_hours ascending so D-0 (highest conviction) gets budget
-    # priority across all cities before D-1/D-2 signals.
-    all_dates.sort(key=lambda d: (d["lead_hours"], d["city"]))
+    # Sort by lead_hours ascending (D-0 first), then by city allocation
+    # descending so highest-conviction cities get budget priority.
+    all_dates.sort(
+        key=lambda d: (
+            d["lead_hours"],
+            -config.CITY_ALLOCATIONS.get(d["city"], 0.02),
+        )
+    )
 
     from models.bayesian_temp import BayesianTempModel
-    from models.signals import generate_signals
+    from models.signals import _load_city_deployed_capital, generate_signals
     from trading.executor import DEFAULT_BANKROLL, _get_clob_client, execute_signal
 
     client = None
@@ -304,18 +309,25 @@ def auto_execute(mode: str = "dry") -> dict:
     # Cache fitted models per city — fit once, reuse for all dates.
     model_cache = {}
 
-    loop_deployed = 0.0  # Track cumulative spend across the loop
+    loop_deployed_by_date = {}  # Track portfolio spend per market_date within this loop
+    loop_deployed_by_city_date = {}  # Track per-city spend per market_date
+    loop_deployed_total = 0.0  # Track total spend across all dates
 
     for date_info in all_dates:
         target_date = date_info["market_date"]
         lead_hours = date_info["lead_hours"]
         city = date_info["city"]
 
-        # Global budget gate: stop if we've deployed 25% of bankroll this loop
-        max_loop_budget = DEFAULT_BANKROLL * 0.25
-        if loop_deployed >= max_loop_budget:
+        # Global budget gate: cap spend per loop.
+        # Dry-run uses 50% to ensure all 21 cities get signals for stress testing.
+        # Live uses 25% for risk control.
+        budget_pct = 0.50 if dry_run else 0.25
+        max_loop_budget = DEFAULT_BANKROLL * budget_pct
+        if loop_deployed_total >= max_loop_budget:
             log.info(
-                "Loop budget exhausted: $%.2f / $%.2f deployed", loop_deployed, max_loop_budget
+                "Loop budget exhausted: $%.2f / $%.2f deployed",
+                loop_deployed_total,
+                max_loop_budget,
             )
             break
 
@@ -342,13 +354,35 @@ def auto_execute(mode: str = "dry") -> dict:
             min_edge * 100,
         )
 
+        # Per-city allocation budget: scale allocation to fit within 40% cap.
+        # city_budget = alloc × bankroll × MAX_EXPOSURE so all cities sum to 40%.
+        from models.signals import MAX_PORTFOLIO_EXPOSURE
+
+        city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+        city_budget = DEFAULT_BANKROLL * city_alloc * MAX_PORTFOLIO_EXPOSURE
+        # Subtract what this city already has deployed (DB + this loop)
+        db_city_deployed = _load_city_deployed_capital(config.DB_PATH, city, target_date)
+        loop_city_spent = loop_deployed_by_city_date.get((city, target_date), 0.0)
+        city_remaining = max(0.0, city_budget - db_city_deployed - loop_city_spent)
+
+        if city_remaining <= 0:
+            log.info(
+                "City budget exhausted for %s %s: $%.2f / $%.2f",
+                city,
+                target_date,
+                db_city_deployed + loop_city_spent,
+                city_budget,
+            )
+            continue
+
         try:
             result = generate_signals(
                 target_date,
                 lead_hours,
                 city=city,
                 bankroll=DEFAULT_BANKROLL,
-                extra_deployed=loop_deployed,
+                extra_deployed=loop_deployed_by_date.get(target_date, 0.0),
+                max_city_spend=city_remaining,
                 model=cached_model,
             )
         except Exception as e:
@@ -398,7 +432,14 @@ def auto_execute(mode: str = "dry") -> dict:
                             "order_id": order.get("order_id"),
                         }
                     )
-                    loop_deployed += signal["size_usd"]
+                    spent = signal["size_usd"]
+                    loop_deployed_by_date[target_date] = (
+                        loop_deployed_by_date.get(target_date, 0.0) + spent
+                    )
+                    loop_deployed_by_city_date[(city, target_date)] = (
+                        loop_deployed_by_city_date.get((city, target_date), 0.0) + spent
+                    )
+                    loop_deployed_total += spent
             except Exception as e:
                 log.error(
                     "Order failed for %s %s %s %s: %s",

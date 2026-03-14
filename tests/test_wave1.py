@@ -220,9 +220,9 @@ class TestPositionSizeCap:
     def test_max_position_pct_constant(self):
         from trading.executor import DEFAULT_BANKROLL, MAX_POSITION_PCT
 
-        assert MAX_POSITION_PCT == 0.03
+        assert MAX_POSITION_PCT == 0.08
         max_size = DEFAULT_BANKROLL * MAX_POSITION_PCT
-        assert max_size == pytest.approx(300.0)
+        assert max_size == pytest.approx(800.0)
 
     def test_size_capped_in_execute_signal(self, tmp_db):
         """Orders exceeding MAX_POSITION_PCT should be capped."""

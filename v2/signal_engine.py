@@ -1,0 +1,388 @@
+"""V2 event-driven signal engine (#24).
+
+Subscribes to Redis Stream events (forecast updates, market price changes).
+On each trigger, recomputes signals using the in-memory ModelServer and
+current market prices from Redis. Logs signals to v2_signals table for
+Phase 1 validation (comparison against V1 dry-run orders).
+
+Does NOT execute orders in Phase 1 — signal logging only.
+"""
+
+import asyncio
+import logging
+import os
+import sqlite3
+import sys
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config
+from models.signals import (
+    TIER_SIDE_POLICY,
+    _get_city_tier,
+    _short_label,
+    kelly_fraction,
+    parse_bucket_boundaries,
+    tier_cap,
+)
+from v2 import config as v2cfg
+
+log = logging.getLogger(__name__)
+
+# Minimum edge thresholds by lead
+MIN_EDGE = {0: 0.08, 24: 0.05, 48: 0.03}
+
+# Debounce: don't re-run signals for same city+date within this window
+_DEBOUNCE_SECONDS = 30
+
+# Schema for v2_signals table
+_CREATE_V2_SIGNALS = """
+CREATE TABLE IF NOT EXISTS v2_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    city TEXT NOT NULL,
+    market_date TEXT NOT NULL,
+    lead_hours INTEGER NOT NULL,
+    bucket TEXT NOT NULL,
+    side TEXT NOT NULL,
+    our_prob REAL,
+    mkt_prob REAL,
+    edge REAL,
+    kelly REAL,
+    size_usd REAL,
+    posterior_mean REAL,
+    posterior_std REAL,
+    trigger_event TEXT
+)
+"""
+
+
+class SignalEngine:
+    """Event-driven signal generator using ModelServer + Redis state."""
+
+    def __init__(self, model_server, redis, bus=None):
+        self.model_server = model_server
+        self.redis = redis
+        self.bus = bus
+        self._last_run: dict[str, float] = {}  # "city:date" → timestamp
+        self._ensure_table()
+
+    def _ensure_table(self):
+        """Create v2_signals table if it doesn't exist."""
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute(_CREATE_V2_SIGNALS)
+            conn.commit()
+        except Exception:
+            log.exception("Failed to create v2_signals table")
+        finally:
+            if conn:
+                conn.close()
+
+    async def run(self, bus):
+        """Subscribe to events and generate signals on triggers."""
+        streams = [v2cfg.STREAM_FORECAST.format(city=city) for city in config.CITIES] + [
+            v2cfg.STREAM_STATION.format(city=city) for city in config.CITIES
+        ]
+
+        log.info("Signal engine subscribing to %d streams", len(streams))
+        await bus.subscribe(
+            streams,
+            group="signal_engine",
+            consumer="se_1",
+            handler=self._on_event,
+        )
+
+    async def _on_event(self, stream: str, msg_id: str, data: dict):
+        """Handle an incoming event — trigger signal generation."""
+        event_type = data.get("type", "")
+        city = data.get("city", "")
+
+        if not city or city not in config.CITIES:
+            return
+
+        # Determine target dates (today and tomorrow in city's local time)
+        tz = ZoneInfo(config.CITIES[city]["tz"])
+        now_local = datetime.now(tz)
+        target_dates = [
+            now_local.date().isoformat(),
+            (now_local.date() + timedelta(days=1)).isoformat(),
+        ]
+
+        now_ts = datetime.now(timezone.utc).timestamp()
+
+        # Prune stale debounce entries (older than 48h)
+        if len(self._last_run) > 100:
+            stale = [k for k, ts in self._last_run.items() if now_ts - ts > 172800]
+            for k in stale:
+                del self._last_run[k]
+
+        for target_date in target_dates:
+            debounce_key = f"{city}:{target_date}"
+
+            if debounce_key in self._last_run:
+                elapsed = now_ts - self._last_run[debounce_key]
+                if elapsed < _DEBOUNCE_SECONDS:
+                    continue
+
+            self._last_run[debounce_key] = now_ts
+
+            try:
+                await self._generate_signals(city, target_date, event_type)
+            except Exception:
+                log.exception("Signal generation failed: %s %s", city, target_date)
+
+    async def _generate_signals(self, city: str, target_date: str, trigger: str):
+        """Generate signals for one city+date using Redis state."""
+        if not self.model_server.is_loaded(city):
+            return
+
+        # Compute lead hours from city's local time
+        tz = ZoneInfo(config.CITIES[city]["tz"])
+        now_local = datetime.now(tz)
+        try:
+            target_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=tz)
+        except ValueError:
+            return
+        delta_days = (target_dt.date() - now_local.date()).days
+        lead_hours = max(0, delta_days * 24)
+
+        min_edge = MIN_EDGE.get(lead_hours, 0.03)
+
+        # Load forecasts from Redis
+        forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
+        forecasts = await self.redis.hgetall(forecast_key)
+        if not forecasts:
+            return
+
+        # Convert string values to float
+        forecasts_f = {}
+        for model_name, temp_str in forecasts.items():
+            try:
+                forecasts_f[model_name] = float(temp_str)
+            except (ValueError, TypeError):
+                continue
+
+        if not forecasts_f:
+            return
+
+        # Load ensemble spread from Redis
+        ensemble_key = v2cfg.KEY_ENSEMBLE.format(city=city, date=target_date)
+        ensemble_data = await self.redis.hgetall(ensemble_key)
+        ensemble_spread = None
+        if ensemble_data and ensemble_data.get("spread"):
+            try:
+                ensemble_spread = float(ensemble_data["spread"])
+            except (ValueError, TypeError):
+                pass
+
+        # Load market prices from Redis
+        market_key = v2cfg.KEY_MARKET.format(city=city, date=target_date)
+        market_prices = await self.redis.hgetall(market_key)
+        if not market_prices:
+            return
+
+        # Build bucket list from market data
+        # Market prices are stored as bucket_label → yes_price
+        buckets = []
+        for label, price_str in market_prices.items():
+            try:
+                yes_price = float(price_str)
+            except (ValueError, TypeError):
+                continue
+            mid_f = None  # We don't store mid_f in Redis market keys
+            lo, hi = parse_bucket_boundaries(label, mid_f)
+            if lo == 0 and hi == 0:
+                log.warning("Unparseable bucket label: %s (skipping)", label)
+                continue
+            short = _short_label(label)
+            buckets.append(
+                {
+                    "label": label,
+                    "short": short,
+                    "lo": lo,
+                    "hi": hi,
+                    "yes_price": yes_price,
+                }
+            )
+
+        if not buckets:
+            return
+
+        # Run model prediction
+        model_buckets = [(b["label"], b["lo"], b["hi"]) for b in buckets]
+        try:
+            prediction = self.model_server.predict(
+                city,
+                forecasts_f,
+                target_date,
+                lead_hours,
+                ensemble_spread=ensemble_spread,
+                buckets=model_buckets,
+            )
+        except Exception:
+            log.exception("Prediction failed: %s %s", city, target_date)
+            return
+
+        # Compute signals
+        bankroll = config.BANKROLL
+        city_tier = _get_city_tier(city)
+        policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
+
+        signals = []
+        for b in buckets:
+            our_prob = prediction["bucket_probs"].get(b["label"], 0.0)
+            mkt_prob = b["yes_price"]
+            edge = our_prob - mkt_prob
+            kelly = kelly_fraction(our_prob, mkt_prob)
+            side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
+
+            if side == "PASS" or abs(edge) < min_edge:
+                continue
+
+            # Apply tier side policy
+            if side == "YES":
+                if policy["yes_factor"] == 0.0:
+                    continue
+                yes_min = policy.get("yes_min_edge")
+                if yes_min and abs(edge) < yes_min:
+                    continue
+
+            # Size
+            raw_size = abs(kelly) * bankroll
+            entry_cost = mkt_prob if side == "YES" else (1.0 - mkt_prob)
+            size = tier_cap(side, entry_cost, raw_size, bankroll)
+
+            if side == "YES" and policy["yes_factor"] < 1.0:
+                size *= policy["yes_factor"]
+
+            signals.append(
+                {
+                    "bucket": b["short"],
+                    "label": b["label"],
+                    "side": side,
+                    "our_prob": round(our_prob, 4),
+                    "mkt_prob": round(mkt_prob, 4),
+                    "edge": round(edge, 4),
+                    "kelly": round(kelly, 4),
+                    "size_usd": round(size, 2),
+                }
+            )
+
+        # Sort by absolute edge, limit to top 5
+        signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
+        signals = signals[:5]
+
+        if signals:
+            log.info(
+                "V2 signals for %s %s (D-%d, trigger=%s): %d signals, best=%s %s edge=%.1f%%",
+                city,
+                target_date,
+                lead_hours // 24,
+                trigger,
+                len(signals),
+                signals[0]["side"],
+                signals[0]["bucket"],
+                signals[0]["edge"] * 100,
+            )
+            await self._log_signals(city, target_date, lead_hours, signals, prediction, trigger)
+
+    async def _log_signals(self, city, target_date, lead_hours, signals, prediction, trigger):
+        """Write signals to v2_signals table for Phase 1 validation."""
+        ts = datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                ts,
+                city,
+                target_date,
+                lead_hours,
+                s["bucket"],
+                s["side"],
+                s["our_prob"],
+                s["mkt_prob"],
+                s["edge"],
+                s["kelly"],
+                s["size_usd"],
+                prediction["posterior_mean"],
+                prediction["posterior_std"],
+                trigger,
+            )
+            for s in signals
+        ]
+
+        def _write():
+            conn = None
+            try:
+                conn = sqlite3.connect(config.DB_PATH)
+                conn.executemany(
+                    "INSERT INTO v2_signals "
+                    "(ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, "
+                    "edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                conn.commit()
+            except Exception:
+                log.exception("Failed to log V2 signals")
+            finally:
+                if conn:
+                    conn.close()
+
+        # Run blocking SQLite in thread pool to avoid blocking event loop
+        await asyncio.to_thread(_write)
+
+    async def generate_all_now(self):
+        """One-shot: generate signals for all cities and dates. For testing."""
+        today = date.today().isoformat()
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+
+        count = 0
+        for city_name in config.CITIES:
+            for target_date in [today, tomorrow]:
+                try:
+                    await self._generate_signals(city_name, target_date, "manual")
+                    count += 1
+                except Exception:
+                    log.exception("Manual signal gen failed: %s %s", city_name, target_date)
+
+        log.info("Manual signal generation: %d city-dates processed", count)
+
+
+# ── CLI ──────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    config.setup_logging()
+    logging.getLogger().setLevel(logging.INFO)
+
+    from v2.model_server import ModelServer
+    from v2.redis_client import get_async_redis
+
+    async def main():
+        redis = get_async_redis()
+        try:
+            # Load model server
+            server = ModelServer()
+            loaded = await server.load_all_from_redis(redis)
+            print(f"Models loaded: {loaded}")
+
+            engine = SignalEngine(server, redis)
+            await engine.generate_all_now()
+
+            # Show what was logged
+            conn = sqlite3.connect(config.DB_PATH)
+            rows = conn.execute(
+                "SELECT city, market_date, bucket, side, edge, size_usd "
+                "FROM v2_signals ORDER BY ts DESC LIMIT 20"
+            ).fetchall()
+            conn.close()
+
+            print(f"\nLatest V2 signals ({len(rows)}):")
+            for r in rows:
+                print(f"  {r[0]:>12} {r[1]} {r[2]:>8} {r[3]:>3} edge={r[4]:+.1%} ${r[5]:.0f}")
+        finally:
+            await redis.aclose()
+
+    asyncio.run(main())

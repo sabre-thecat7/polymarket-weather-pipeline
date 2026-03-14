@@ -14,7 +14,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import fetch_with_retry, log_collection, open_db, store_raw_response
-from config import CITIES, ENSEMBLE_MODELS, USER_AGENT
+from config import CITIES, ENSEMBLE_MODELS, USER_AGENT, _c_to_f
 
 log = logging.getLogger(__name__)
 
@@ -28,11 +28,12 @@ MEMBER_COUNTS = {
 
 def fetch_ensemble(client, model, city_cfg):
     """Fetch ensemble spread for a single model + city. Returns (data_dict, rows)."""
+    native_unit = city_cfg.get("temperature_unit", "fahrenheit")
     params = {
         "latitude": city_cfg["lat"],
         "longitude": city_cfg["lon"],
         "daily": "temperature_2m_max",
-        "temperature_unit": "fahrenheit",
+        "temperature_unit": native_unit,
         "timezone": city_cfg["tz"],
         "forecast_days": 3,
         "models": model,
@@ -52,6 +53,7 @@ def fetch_ensemble(client, model, city_cfg):
                 if val is not None:
                     member_values_by_day[i].append(val)
 
+    is_celsius = native_unit == "celsius"
     rows = []
     for i, date in enumerate(dates):
         members = member_values_by_day[i]
@@ -65,24 +67,57 @@ def fetch_ensemble(client, model, city_cfg):
                     "high_max_f": None,
                     "high_spread_f": None,
                     "high_std_f": None,
+                    "high_mean_c": None,
+                    "high_min_c": None,
+                    "high_max_c": None,
+                    "high_spread_c": None,
+                    "high_std_c": None,
                 }
             )
             continue
 
         mean_val = sum(members) / len(members)
         variance = sum((x - mean_val) ** 2 for x in members) / len(members)
+        std_val = math.sqrt(variance)
+        min_val = min(members)
+        max_val = max(members)
+        spread_val = max_val - min_val
 
-        rows.append(
-            {
-                "valid_date": date,
-                "member_count": len(members),
-                "high_mean_f": round(mean_val, 2),
-                "high_min_f": round(min(members), 2),
-                "high_max_f": round(max(members), 2),
-                "high_spread_f": round(max(members) - min(members), 2),
-                "high_std_f": round(math.sqrt(variance), 2),
-            }
-        )
+        if is_celsius:
+            # Native °C: store native in _c, convert for backward-compat _f
+            rows.append(
+                {
+                    "valid_date": date,
+                    "member_count": len(members),
+                    "high_mean_c": round(mean_val, 2),
+                    "high_min_c": round(min_val, 2),
+                    "high_max_c": round(max_val, 2),
+                    "high_spread_c": round(spread_val, 2),
+                    "high_std_c": round(std_val, 2),
+                    "high_mean_f": round(_c_to_f(mean_val), 2),
+                    "high_min_f": round(_c_to_f(min_val), 2),
+                    "high_max_f": round(_c_to_f(max_val), 2),
+                    "high_spread_f": round(spread_val * 9 / 5, 2),  # spread scales linearly
+                    "high_std_f": round(std_val * 9 / 5, 2),  # std scales linearly
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "valid_date": date,
+                    "member_count": len(members),
+                    "high_mean_f": round(mean_val, 2),
+                    "high_min_f": round(min_val, 2),
+                    "high_max_f": round(max_val, 2),
+                    "high_spread_f": round(spread_val, 2),
+                    "high_std_f": round(std_val, 2),
+                    "high_mean_c": None,
+                    "high_min_c": None,
+                    "high_max_c": None,
+                    "high_spread_c": None,
+                    "high_std_c": None,
+                }
+            )
 
     return data, rows
 
@@ -111,8 +146,9 @@ def collect_ensembles():
                             "INSERT OR IGNORE INTO ensemble_forecasts "
                             "(fetch_ts, model, valid_date, member_count, high_mean_f, "
                             "high_min_f, high_max_f, high_spread_f, high_std_f, "
-                            "raw_response_id, city) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "raw_response_id, city, high_mean_c, high_min_c, "
+                            "high_max_c, high_spread_c, high_std_c) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             [
                                 (
                                     fetch_ts,
@@ -126,6 +162,11 @@ def collect_ensembles():
                                     r["high_std_f"],
                                     raw_id,
                                     city_name,
+                                    r["high_mean_c"],
+                                    r["high_min_c"],
+                                    r["high_max_c"],
+                                    r["high_spread_c"],
+                                    r["high_std_c"],
                                 )
                                 for r in rows
                             ],

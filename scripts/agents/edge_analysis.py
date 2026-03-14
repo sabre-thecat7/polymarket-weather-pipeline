@@ -1,0 +1,279 @@
+"""
+Edge Analysis Agent — Backtest performance and P&L calibration.
+
+Compares model edge vs market crowd vs climatology, analyzes P&L
+concentration, edge calibration, and US vs international performance.
+
+Schedule: Weekly, or after model parameter changes.
+Exit codes: 0 = edge confirmed, 1 = edge degraded, 2 = no edge.
+
+Usage:
+    python -m scripts.agents.edge_analysis
+    python -m scripts.agents.edge_analysis --json
+"""
+
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+import config
+
+
+def backtest_by_city(conn):
+    rows = conn.execute("""
+        SELECT city, COUNT(*) as n, AVG(abs_error) as mae, AVG(hit) as hit_rate,
+               AVG(top_prob) as avg_top_prob
+        FROM backtest_results GROUP BY city ORDER BY mae
+    """).fetchall()
+    return {
+        r["city"]: {
+            "n": r["n"],
+            "mae": round(r["mae"], 2),
+            "hit_pct": round(r["hit_rate"] * 100, 1),
+            "avg_top_prob": round(r["avg_top_prob"] * 100, 1),
+            "unit": "°C"
+            if config.CITIES.get(r["city"], {}).get("temperature_unit") == "celsius"
+            else "°F",
+        }
+        for r in rows
+    }
+
+
+def backtest_by_lead(conn):
+    rows = conn.execute("""
+        SELECT lead_hours, COUNT(*) as n, AVG(abs_error) as mae, AVG(hit) as hit_rate,
+               AVG(top_prob) as avg_prob
+        FROM backtest_results GROUP BY lead_hours ORDER BY lead_hours
+    """).fetchall()
+    return {
+        f"D-{r['lead_hours'] // 24}": {
+            "n": r["n"],
+            "mae": round(r["mae"], 2),
+            "hit_pct": round(r["hit_rate"] * 100, 1),
+            "avg_prob": round(r["avg_prob"] * 100, 1),
+        }
+        for r in rows
+    }
+
+
+def us_vs_international(conn):
+    results = {}
+    for label, unit in [("US", "fahrenheit"), ("International", "celsius")]:
+        cities = [c for c, cfg in config.CITIES.items() if cfg.get("temperature_unit") == unit]
+        ph = ",".join("?" * len(cities))
+        row = conn.execute(
+            f"SELECT COUNT(*) as n, AVG(abs_error) as mae, AVG(hit) as hit_rate, AVG(top_prob) as avg_prob "
+            f"FROM backtest_results WHERE city IN ({ph})",
+            cities,
+        ).fetchone()
+        if row["n"] > 0:
+            results[label] = {
+                "n": row["n"],
+                "mae": round(row["mae"], 2),
+                "hit_pct": round(row["hit_rate"] * 100, 1),
+                "avg_prob": round(row["avg_prob"] * 100, 1),
+            }
+    return results
+
+
+def pnl_vs_backtest(conn):
+    dr = conn.execute("""
+        SELECT city, COUNT(*) as n, SUM(won) as wins, SUM(pnl) as pnl, SUM(size_usd) as wagered
+        FROM order_log WHERE status = 'dry_run' AND resolved = 1 GROUP BY city
+    """).fetchall()
+    bt = {
+        r["city"]: {"mae": round(r["mae"], 2), "hit_pct": round(r["hit_rate"] * 100, 1)}
+        for r in conn.execute(
+            "SELECT city, AVG(abs_error) as mae, AVG(hit) as hit_rate FROM backtest_results GROUP BY city"
+        ).fetchall()
+    }
+    results = {}
+    for r in dr:
+        city = r["city"] or "NYC"
+        w = r["wins"] or 0
+        roi = r["pnl"] / r["wagered"] * 100 if r["wagered"] else 0
+        b = bt.get(city, {})
+        results[city] = {
+            "trades": r["n"],
+            "wins": w,
+            "win_pct": round(w / r["n"] * 100, 1),
+            "pnl": round(r["pnl"], 2),
+            "roi": round(roi, 1),
+            "bt_mae": b.get("mae"),
+            "bt_hit_pct": b.get("hit_pct"),
+        }
+    return results
+
+
+def edge_calibration(conn):
+    bins = [
+        ("Tiny (<5%)", 0, 0.05),
+        ("Low (5-10%)", 0.05, 0.10),
+        ("Medium (10-20%)", 0.10, 0.20),
+        ("High (20-40%)", 0.20, 0.40),
+        ("Extreme (40%+)", 0.40, 1.0),
+    ]
+    results = {}
+    for label, lo, hi in bins:
+        r = conn.execute(
+            "SELECT COUNT(*) as n, SUM(won) as wins, SUM(pnl) as pnl, AVG(edge) as avg_edge "
+            "FROM order_log WHERE status = 'dry_run' AND resolved = 1 AND edge IS NOT NULL "
+            "AND ABS(edge) >= ? AND ABS(edge) < ?",
+            [lo, hi],
+        ).fetchone()
+        if r["n"] > 0:
+            w = r["wins"] or 0
+            results[label] = {
+                "trades": r["n"],
+                "win_pct": round(w / r["n"] * 100, 1),
+                "pnl": round(r["pnl"], 2),
+                "avg_edge": round(r["avg_edge"] * 100, 1),
+            }
+    return results
+
+
+def pnl_concentration(conn):
+    rows = conn.execute(
+        "SELECT city, market_date, bucket, side, price, pnl FROM order_log "
+        "WHERE status = 'dry_run' AND resolved = 1 ORDER BY pnl DESC"
+    ).fetchall()
+    if not rows:
+        return {"status": "NO_DATA"}
+    total_pnl = sum(r["pnl"] for r in rows)
+    top5 = rows[:5]
+    top5_pnl = sum(r["pnl"] for r in top5)
+    return {
+        "total_pnl": round(total_pnl, 2),
+        "top5_pnl": round(top5_pnl, 2),
+        "top5_pct": round(top5_pnl / total_pnl * 100, 1) if total_pnl else 0,
+        "top5": [
+            {
+                "city": r["city"],
+                "date": r["market_date"],
+                "bucket": r["bucket"],
+                "side": r["side"],
+                "price": r["price"],
+                "pnl": round(r["pnl"], 2),
+            }
+            for r in top5
+        ],
+        "bottom5_pnl": round(sum(r["pnl"] for r in rows[-5:]), 2),
+    }
+
+
+def side_analysis(conn):
+    results = {}
+    for side in ["YES", "NO"]:
+        r = conn.execute(
+            "SELECT COUNT(*) as n, SUM(won) as w, SUM(pnl) as pnl, SUM(size_usd) as wag, AVG(price) as avg_price "
+            "FROM order_log WHERE status = 'dry_run' AND resolved = 1 AND side = ?",
+            [side],
+        ).fetchone()
+        if r["n"] > 0:
+            results[side] = {
+                "trades": r["n"],
+                "wins": r["w"] or 0,
+                "win_pct": round((r["w"] or 0) / r["n"] * 100, 1),
+                "pnl": round(r["pnl"], 2),
+                "roi": round(r["pnl"] / r["wag"] * 100, 1) if r["wag"] else 0,
+                "avg_price": round(r["avg_price"], 2),
+            }
+    return results
+
+
+def run(as_json=False, city_filter=None):
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+    bt_count = conn.execute("SELECT COUNT(*) FROM backtest_results").fetchone()[0]
+    if bt_count == 0:
+        print("No backtest results. Run: python -m scripts.backtester")
+        return {"overall": "NO_DATA"}, 2
+    report = {
+        "agent": "edge_analysis",
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "backtest_count": bt_count,
+        "by_city": backtest_by_city(conn),
+        "by_lead": backtest_by_lead(conn),
+        "us_vs_intl": us_vs_international(conn),
+        "pnl_vs_backtest": pnl_vs_backtest(conn),
+        "edge_calibration": edge_calibration(conn),
+        "pnl_concentration": pnl_concentration(conn),
+        "side_analysis": side_analysis(conn),
+    }
+    conn.close()
+    us = report["us_vs_intl"].get("US", {})
+    intl = report["us_vs_intl"].get("International", {})
+    total_n = us.get("n", 0) + intl.get("n", 0)
+    avg_hit = (
+        (us.get("hit_pct", 0) * us.get("n", 0) + intl.get("hit_pct", 0) * intl.get("n", 0))
+        / total_n
+        if total_n
+        else 0
+    )
+    report["overall"] = (
+        "EDGE_CONFIRMED" if avg_hit >= 45 else ("EDGE_MARGINAL" if avg_hit >= 30 else "NO_EDGE")
+    )
+    exit_code = 0 if avg_hit >= 45 else (1 if avg_hit >= 30 else 2)
+    if as_json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        _print_report(report)
+    return report, exit_code
+
+
+def _print_report(r):
+    print("=" * 60)
+    print(f"  EDGE ANALYSIS — {r['timestamp']}")
+    print(f"  Status: {r['overall']}  ({r['backtest_count']:,} predictions)")
+    print("=" * 60)
+    print("\n--- US vs International ---")
+    for label, data in r["us_vs_intl"].items():
+        print(f"  {label}: N={data['n']}, MAE={data['mae']}, Hit={data['hit_pct']}%")
+    print("\n--- By Lead Time ---")
+    for lead, data in r["by_lead"].items():
+        print(f"  {lead}: N={data['n']}, MAE={data['mae']}, Hit={data['hit_pct']}%")
+    cities = sorted(r["by_city"].items(), key=lambda x: x[1]["mae"])
+    print("\n--- Top 5 Cities ---")
+    for city, data in cities[:5]:
+        print(f"  {city:<15} MAE={data['mae']:<5} Hit={data['hit_pct']}% {data['unit']}")
+    print("\n--- Bottom 5 Cities ---")
+    for city, data in cities[-5:]:
+        print(f"  {city:<15} MAE={data['mae']:<5} Hit={data['hit_pct']}% {data['unit']}")
+    if r["edge_calibration"]:
+        print("\n--- Edge Calibration ---")
+        for tier, data in r["edge_calibration"].items():
+            print(
+                f"  {tier:<20} {data['trades']} trades, {data['win_pct']}% win, ${data['pnl']:+,.2f}"
+            )
+    conc = r.get("pnl_concentration", {})
+    if conc.get("total_pnl"):
+        print("\n--- P&L Concentration ---")
+        print(
+            f"  Top 5 = ${conc['top5_pnl']:+,.2f} ({conc['top5_pct']}% of ${conc['total_pnl']:+,.2f})"
+        )
+    if r["side_analysis"]:
+        print("\n--- YES vs NO ---")
+        for side, data in r["side_analysis"].items():
+            print(
+                f"  {side}: {data['trades']} trades, {data['win_pct']}% win, ${data['pnl']:+,.2f}, ROI={data['roi']:+.1f}%"
+            )
+    pvb = r.get("pnl_vs_backtest", {})
+    if pvb:
+        print("\n--- Dry-Run P&L vs Backtest ---")
+        print(f"  {'City':<12} {'Trades':>6} {'Win%':>6} {'P&L':>10} {'BT_MAE':>7} {'BT_Hit':>7}")
+        print("  " + "-" * 52)
+        for city, d in sorted(pvb.items()):
+            bm = f"{d['bt_mae']:.2f}" if d.get("bt_mae") else "N/A"
+            bh = f"{d['bt_hit_pct']}%" if d.get("bt_hit_pct") else "N/A"
+            print(
+                f"  {city:<12} {d['trades']:>6} {d['win_pct']:>5.0f}% ${d['pnl']:>+9,.2f} {bm:>7} {bh:>7}"
+            )
+
+
+if __name__ == "__main__":
+    _, code = run(as_json="--json" in sys.argv)
+    sys.exit(code)

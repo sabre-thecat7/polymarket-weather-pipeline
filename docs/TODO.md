@@ -1,11 +1,14 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-12
+> Updated: 2026-03-13
 > Status: Stage 6 (Online Validation / Dry-Run) → V2 build → Stage 7 (Go-Live)
 > Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
-> **Progress**: Waves 1-4 COMPLETE (18/18 tasks). Per-tier side policy active. 21 cities. δ calibrated for NYC.
+> **Progress**: Waves 1-4b COMPLETE (24/24 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS (V2 running since 2026-03-12T14:47Z, 48h validation). #28 (native °C) COMPLETE early. 25/42 tasks done, 17 remaining.
+> **Audit fixes (2026-03-12)**: Fixed NO P&L double-inversion bug (+$11K hidden profit), Kelly NO oversizing (3-9x), fills.py premature resolution, bucket boundary mismatch. Corrected dry-run ROI: +199.3%.
+> **Ops agents (2026-03-13)**: Built 4 operational agents (health_ops, code_audit, edge_analysis, integration_test) + Claude slash commands (/audit, /health, /edge-analysis, /validate). Fixed °C migration bugs: live_tracker unit mismatch, std floor/bias threshold, re-resolved 2 intl orders (+$9.6K P&L correction). Edge cap at 40%, opposing position dedup, busy_timeout on all DB connections.
+> **Additional fixes (2026-03-13)**: TP/SL policy rework (lotto: no TP/SL, core: SL 30%, expensive: SL 50%), lotto P&L calculation fix (100x error on winners), per-lead residual index alignment in bayesian_temp.py, autoexec city ordering (allocation-weighted instead of alphabetical, dry-run budget 50%), pending orders tab on dashboard.
 
 ---
 
@@ -137,40 +140,81 @@
 
 ---
 
+## Wave 4b — Audit Bug Fixes ✅ COMPLETE (2026-03-12)
+
+Critical bugs found during comprehensive trading code audit. All fixed.
+
+### #38. Fix NO P&L double-inversion in `dry_pnl.py` ✅
+- **Priority**: CRITICAL — hid $11K in real P&L
+- **File**: `trading/dry_pnl.py`
+- **Problem**: `no_price = 1.0 - price` but `price` already stores the NO token cost (from executor.py). Double-inversion made winning NO P&L calculations wrong. Reported +$359 / +1.5% ROI when real was +$11,398 / +104.1% ROI.
+- **Fix**: Reverted to original simple formula: `shares = size / price` for both sides. Re-resolved all 81 orders.
+
+### #39. Fix model_fair_value for NO positions in `executor.py` ✅
+- **Priority**: HIGH — TP never triggered on NO positions
+- **File**: `trading/executor.py` (line 465-468)
+- **Problem**: Passed `our_prob` (YES probability) as model fair value for NO positions. For NO entry=$0.95, model_fv=$0.05 → TP defaulted to entry*1.5=$0.95 (same as entry).
+- **Fix**: `model_fv = (1.0 - our_prob) if side == "NO" else our_prob`
+
+### #40. Fix Kelly NO oversizing in `signals.py` ✅
+- **Priority**: CRITICAL — sized cheap NO positions 3-9x too large
+- **File**: `models/signals.py` — `kelly_fraction()`
+- **Problem**: Used `|f_yes|` for NO bet sizing, but YES Kelly = `edge/(1-mkt)` while NO Kelly = `edge/mkt`. At mkt=0.90 (cheap NO at $0.10), oversized by 9x.
+- **Fix**: Separate YES/NO Kelly computation with correct denominators. Added regression tests.
+
+### #41. Remove premature resolution in `fills.py` ✅
+- **Priority**: MODERATE — could wrongly settle live positions
+- **File**: `trading/fills.py` — `_detect_resolution()` Method 3
+- **Problem**: Snapped prices at 0.85/0.15 to 0/1 for past-date markets. A position with market price 0.86 (still trading) would be settled at 1.0.
+- **Fix**: Removed Method 3. Method 1 (≥0.95/≤0.05) catches true extremes; Method 4 (≥2 days) handles stale markets.
+
+### #42. Fix bucket boundary ≤N mismatch ✅
+- **Priority**: MINOR — could flip win/loss for fractional temps
+- **File**: `trading/dry_pnl.py` — `_bucket_contains_temp()`
+- **Problem**: "≤35" used `temp <= 35` but signals.py used `temp < 36`. For 35.5°F: dry_pnl says NOT in bucket, signals says IN bucket.
+- **Fix**: Changed to `temp < val + 1` (consistent with range bucket convention `[lo, hi+1)`).
+
+### #43. Add per-tier SL policy in `risk.py` ✅
+- **Priority**: HIGH — SL kills asymmetric lotto winners
+- **File**: `trading/risk.py` — `compute_initial_tp_sl()`
+- **Problem**: Stop-loss at 50% was applied to all tiers. For lotto entries (<10¢), any SL triggers immediately on normal volatility, killing the 10-30x asymmetric payoff.
+- **Fix**: Entries <10¢ get `sl=0.0` (no stop loss). All existing `if sl and ...` guards automatically skip SL check.
+
+---
+
 ## Wave 5 — V2 Phase 1: Parallel Infrastructure (blocked by #18 edge confirmation)
 
 V1 keeps running unchanged. V2 components stand up alongside, read-only.
 
-### #20. Stand up Redis instance and hydration script
-- **Priority**: CRITICAL — foundation for all V2 hot-path reads
-- **Action**: Install Redis on Mac Mini. Build hydration script: load latest state from SQLite into Redis on startup (latest price per token, latest obs per city, calibration coefficients, open positions, today's P&L). Verify key counts match expected.
+### #20. Stand up Redis instance and hydration script ✅
+- **Status**: COMPLETE (2026-03-12)
+- **Result**: Redis running, `hydrate_from_sqlite()` loads 531 keys in 0.15s (1.17MB). Covers models, forecasts, ensemble, obs, market prices, tokens, positions, risk state. Verification function confirms key counts. CLI: `python -m v2.redis_client --flush`.
 
-### #21. Build async event loop and Redis Streams event bus
-- **Priority**: CRITICAL
-- **Blocked by**: #20
-- **Action**: Create V2 async process (separate from scheduler.py). Set up Redis Streams channels: `forecast:{city}`, `station:{city}`, `ensemble:{city}`, `market:{city}:{date}`, `book:{token_id}`, `fill:{order_id}`, `model:{city}`. Implement producer/consumer pattern.
+### #21. Build async event loop and Redis Streams event bus ✅
+- **Status**: COMPLETE (2026-03-12)
+- **Result**: `EventBus` class with `publish()` (XADD + auto-timestamp + stream trimming), `subscribe()` (consumer groups, XREADGROUP), `subscribe_pattern()` (dynamic stream discovery). 6 stream channels defined. Handles ConnectionError with retry. Sync bridge runs SQLite→Redis every 60s with exponential backoff. Main entry point (`v2/main.py`) orchestrates all tasks with graceful shutdown.
 
-### #22. Build Polymarket CLOB websocket price feed
-- **Priority**: CRITICAL — single biggest latency improvement (3min → <1sec)
-- **Blocked by**: #20
-- **Action**: Persistent websocket to Polymarket CLOB. Subscribe to active temperature tokens. Write real-time prices to Redis. Auto-reconnect. Confirm websocket URL, subscription format, message schema.
+### #22. Build Polymarket CLOB websocket price feed ✅
+- **Status**: COMPLETE (2026-03-12)
+- **Result**: `ClobWebsocket` class with persistent connection, auto-reconnect (exponential backoff), batch token subscriptions (50/msg). Handles initial book snapshots and price_change updates. Writes `{best_bid, best_ask, mid, spread, ts}` to Redis with TTL. Publishes `price_update` events to stream. `ws_refresh_loop()` adds new tokens every 5min. 11 test cases passing. Tested live: 65 price keys written.
 
-### #23. Split model into background trainer + in-memory server
-- **Priority**: HIGH
-- **Action**: Background trainer runs every 6-12h or on new actuals: `fit()` → `save_state()` → publish coefficients to Redis. Model server holds fitted state for all 18 cities in RAM: `predict()` is pure math (<10ms, no DB queries). Model math is UNCHANGED.
+### #23. Split model into background trainer + in-memory server ✅
+- **Status**: COMPLETE (2026-03-12)
+- **Result**: `ModelServer` holds fitted state for all 21 cities in RAM. `predict()` is pure math (<10ms, no DB queries). Loads from Redis with SQLite fallback. Type coercion validated (Redis strings → numeric). `ModelTrainer` runs `fit()` in thread pool every 6h, publishes coefficients to Redis + event bus. Hot-reload via `on_model_refit()`. 26 test cases passing.
 
-### #24. Build V2 signal engine (event-driven)
-- **Priority**: CRITICAL
-- **Blocked by**: #20, #21, #23
-- **Action**: Subscribes to Redis Stream events. Replaces V1's batch autoexec signal generation. Logs signals to separate table for parallel comparison with V1. Does NOT execute orders in Phase 1.
+### #24. Build V2 signal engine (event-driven) ✅
+- **Status**: COMPLETE (2026-03-12)
+- **Result**: `SignalEngine` subscribes to forecast + station Redis Streams. On event: loads forecasts/ensemble/market from Redis, runs `ModelServer.predict()`, computes edge + Kelly sizing + tier side policy. Edge thresholds: D-0=8%, D-1=5%, D-2=3%. 30s debounce per city+date. Logs to `v2_signals` SQLite table for Phase 1 validation. `generate_all_now()` for manual testing. 14 test cases passing. Tested live: 21 models loaded, 42 city-dates processed.
 
-### #25. Validate V2 Phase 1
+### #25. Validate V2 Phase 1 — IN PROGRESS
 - **Priority**: CRITICAL — gates Phase 2
 - **Blocked by**: #22, #24
+- **Status**: V2 started 2026-03-12T14:47Z (PID 6479). Comparison script: `python -m scripts.validate_v1_v2`. Initial run: 88 signals (test/manual triggers). Awaiting real data-driven signals over 48h.
 - **Validation (48+ hours)**:
   - [ ] V2 signals match V1 dry-run orders within 1 signal
   - [ ] V2 signal latency < 5s from data event to signal
   - [ ] Redis state matches SQLite state
+- **ETA**: 48h window ends ~2026-03-14T15:00Z
 
 ---
 
@@ -193,15 +237,14 @@ V1 collectors keep running. V2 async collectors run in parallel (dual-write).
   - BACKGROUND (60min): AI models (AIFS, GraphCast)
 - Add availability windows per model. Reduces API calls from ~280/hr to ~80/hr.
 
-### #28. Migrate international cities to native °C
-- **Priority**: HIGH — has hard deadline
-- **DEADLINE**: ~April 25, 2026 (92-day API window closes)
-- **Schedule backfill**: Week of March 17-21 (buffer before deadline)
-- **Action**: Add `temperature_unit` to config per city. Collect in °C from Open-Meteo for international cities. Add `high_c` column to DB. Backfill historical °F→°C. Model predicts in native unit. Zero conversions in hot path.
+### #28. Migrate international cities to native °C ✅
+- **Priority**: HIGH
+- **Status**: COMPLETE (2026-03-12)
+- **Result**: All 15 international cities collect, store, model, and predict in native °C. DB has parallel `_c` columns (`max_temp_c`, `high_c`). Collectors dual-write (°C native + °F backward compat). Model reads via COALESCE. `parse_bucket_boundaries()` returns native units. Migration script: `scripts/migrate_celsius_columns.py`.
 
 ### #29. Validate V2 Phase 2
 - **Priority**: CRITICAL — gates Phase 3
-- **Blocked by**: #26, #28
+- **Blocked by**: #26 (✅ #28 done)
 - **Validation (48 hours)**:
   - [ ] V2 async collectors produce identical rows to V1 sync collectors
   - [ ] Redis state matches SQLite latest values
@@ -352,12 +395,12 @@ WAVE 9 — Go Live:             │                                             
 
 | Wave | Tasks | Target | Key Milestone |
 |------|-------|--------|---------------|
-| **1** | #1,2,5,9,10,11,12,13 | Week of Mar 11 | V1 bugs fixed, code cleanup |
-| **2** | #3,4,7,8 | Week of Mar 17 | Walk-forward backtest built |
-| **3** | #6,14,15,16 | Week of Mar 17 | Risk safeguards + market-price backtest |
-| **4** | #17,18 | Week of Mar 24 | **Edge validated or killed** |
-| **5** | #20-25 | Week of Mar 24 | V2 Phase 1: Redis + event bus + signal engine |
-| **6** | #26-29 | Week of Mar 31 | V2 Phase 2: async collectors + native °C |
+| **1** | #1,2,5,9,10,11,12,13 | ✅ Mar 10-11 | V1 bugs fixed, code cleanup |
+| **2** | #3,4,7,8 | ✅ Mar 10-11 | Walk-forward backtest built |
+| **3** | #6,14,15,16 | ✅ Mar 10-11 | Risk safeguards + market-price backtest |
+| **4** | #17,18 | ✅ Mar 12 | **Edge validated: +44% BSS, PROCEED** |
+| **5** | #20-25 | In progress (Mar 12→14) | V2 Phase 1: #20-24 done. #25 in 48h validation (ends ~Mar 14 15:00Z) |
+| **6** | #26,27,29 | Week of Mar 17 | V2 Phase 2: async collectors + smart polling (#28 °C done early) |
 | **7** | #30-34 | Week of Apr 7 | V2 Phase 3: execution + OMS + risk gate |
 | **8** | #35,36 | Week of Apr 14 | V2 Phase 4: observability + deployment |
 | **9** | #37 | Week of Apr 21 | **GO LIVE** |
@@ -367,7 +410,7 @@ WAVE 9 — Go Live:             │                                             
 ```
 #3 (walk-forward) → #18 (validate edge) → #37 (go live)
 #20 (Redis) → #21 (event bus) → #24 (signal engine) → #25 (validate) → #26 (collectors) → #29 (validate) → #34 (validate) → #36 (deploy) → #37
-#28 (°C migration) has hard deadline April 25 — must complete in Wave 6
+#28 (°C migration) ✅ COMPLETE — removed from critical path
 ```
 
 ### Parallel Tracks
@@ -379,7 +422,7 @@ Waves 2-4 (backtest overhaul) and Waves 5-6 (V2 infrastructure) can run **in par
 ## Hard Constraints
 
 1. **V1 scheduler.py keeps running** until V2 Phase 3 cutover. Data collection never stops.
-2. **°C backfill deadline: ~April 25** — 92-day API window closes. Schedule for week of Mar 17-21.
+2. **°C migration: ✅ COMPLETE** (2026-03-12) — all 15 international cities native °C.
 3. **Rollback at any phase**: Kill V2 process, restart V1 scheduler.py. SQLite has all data.
 4. **If walk-forward edge < 2%**: Stop. Rethink strategy before building V2. No point building infrastructure for a losing strategy.
 
@@ -389,13 +432,14 @@ Waves 2-4 (backtest overhaul) and Waves 5-6 (V2 infrastructure) can run **in par
 
 | Category | Count | Status |
 |----------|-------|--------|
-| V1 Bug Fixes | 8 | Wave 1 |
-| Backtest Overhaul | 4 | Wave 2 |
-| Risk & Advanced Backtest | 4 | Wave 3 |
-| Edge Validation | 2 | Wave 4 |
-| V2 Phase 1 (Infrastructure) | 6 | Wave 5 |
-| V2 Phase 2 (Data Layer) | 4 | Wave 6 |
+| V1 Bug Fixes | 8 | Wave 1 ✅ |
+| Backtest Overhaul | 4 | Wave 2 ✅ |
+| Risk & Advanced Backtest | 4 | Wave 3 ✅ |
+| Edge Validation | 2 | Wave 4 ✅ |
+| Audit Bug Fixes | 6 | Wave 4b ✅ |
+| V2 Phase 1 (Infrastructure) | 6 | Wave 5 (5/6 done, #25 in progress) |
+| V2 Phase 2 (Data Layer) | 4 | Wave 6 (#28 ✅ done early, 3 remaining) |
 | V2 Phase 3 (Execution) | 5 | Wave 7 |
 | V2 Phase 4 (Observability) | 2 | Wave 8 |
 | Go-Live | 1 | Wave 9 |
-| **Total** | **36** | |
+| **Total** | **42** | **25 done, 17 remaining** |

@@ -376,6 +376,98 @@ def check_scheduler(issues):
         issues.append(("CRIT", "Scheduler process not found"))
 
 
+def check_redis(issues):
+    """Check Redis connectivity, key counts, and memory."""
+    _section("REDIS (V2)")
+
+    try:
+        from v2 import config as v2cfg
+        from v2.redis_client import get_redis
+    except ImportError:
+        print("  Redis: v2 module not available, skipping")
+        return
+
+    try:
+        r = get_redis()
+        r.ping()
+    except Exception as e:
+        print(f"  Redis: NOT REACHABLE ✗ ({e})")
+        issues.append(("CRIT", f"Redis unreachable: {e}"))
+        return
+
+    try:
+        # Key counts by prefix
+        total_keys = r.dbsize()
+        model_keys = len(r.keys("pm:model:*"))
+        forecast_keys = len(r.keys("pm:forecasts:*"))
+        ensemble_keys = len(r.keys("pm:ensemble:*"))
+        obs_keys = len(r.keys("pm:obs:*"))
+        market_keys = len(r.keys("pm:market:*"))
+        active_tokens = r.scard(v2cfg.KEY_TOKENS_ACTIVE)
+        risk_exists = r.exists(v2cfg.KEY_RISK)
+
+        print(f"  Redis: connected ({v2cfg.REDIS_URL})")
+        print(f"  Total keys: {total_keys}")
+        print(f"  Models: {model_keys}  Forecasts: {forecast_keys}  Ensemble: {ensemble_keys}")
+        print(f"  Obs: {obs_keys}  Market: {market_keys}  Active tokens: {active_tokens}")
+        print(f"  Risk state: {'present' if risk_exists else 'MISSING'}")
+
+        # Memory
+        info = r.info("memory")
+        print(f"  Memory: {info['used_memory_human']}")
+
+        # Warnings
+        if total_keys == 0:
+            issues.append(("CRIT", "Redis has 0 keys — hydration may have failed"))
+        if model_keys == 0:
+            issues.append(("WARN", "Redis has 0 model keys — model server cannot load"))
+        if not risk_exists:
+            issues.append(("WARN", "Redis risk state missing"))
+        if active_tokens == 0:
+            issues.append(
+                ("WARN", "Redis has 0 active tokens — websocket will have nothing to subscribe")
+            )
+
+        # Check model data integrity (spot check one key)
+        if model_keys > 0:
+            sample_key = r.keys("pm:model:*")[0]
+            fields = r.hgetall(sample_key)
+            city = fields.get("city", "?")
+            n_samples = fields.get("n_samples", "0")
+            delta = fields.get("delta", "?")
+            print(f"  Sample model ({city}): N={n_samples}, δ={delta}")
+            if int(n_samples) == 0:
+                issues.append(("WARN", f"Model {city} has 0 samples"))
+
+        r.close()
+    except Exception as e:
+        print(f"  Redis checks failed: {e}")
+        issues.append(("WARN", f"Redis check error: {e}"))
+
+
+def check_new_markets(conn, issues):
+    """Detect new cities on Polymarket that aren't in our config."""
+    import config
+
+    _section("NEW MARKET DETECTION")
+
+    market_cities = conn.execute("SELECT DISTINCT city FROM market_snapshots").fetchall()
+    market_set = {r[0] for r in market_cities}
+    config_set = set(config.CITIES.keys())
+
+    unknown = sorted(market_set - config_set)
+    if unknown:
+        print(f"  NEW CITIES DETECTED: {unknown}")
+        issues.append(("WARN", f"New Polymarket cities not in config: {unknown}"))
+    else:
+        print(f"  All {len(market_set)} market cities are in config ✓")
+
+    # Also check for cities in config with no recent market data (disabled?)
+    stale_cities = sorted(config_set - market_set)
+    if stale_cities:
+        print(f"  Config cities with no market data: {stale_cities}")
+
+
 def check_health():
     issues = []
 
@@ -391,10 +483,12 @@ def check_health():
         check_coverage_gaps(conn, issues)
         check_data_quality(conn, issues)
         check_db_integrity(conn, issues)
+        check_new_markets(conn, issues)
     finally:
         conn.close()
 
     check_scheduler(issues)
+    check_redis(issues)
 
     # Summary.
     _section("SUMMARY")

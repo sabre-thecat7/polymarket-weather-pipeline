@@ -1,0 +1,308 @@
+"""
+Health & Operations Agent — Daily pipeline monitoring.
+
+Checks collector freshness, resolves dry-run orders, reports P&L,
+and validates data flow across all cities.
+
+Schedule: Every 30 minutes (via scheduler) or on-demand.
+Exit codes: 0 = healthy, 1 = warnings, 2 = critical.
+
+Usage:
+    python -m scripts.agents.health_ops
+    python -m scripts.agents.health_ops --resolve   # also resolve dry orders
+    python -m scripts.agents.health_ops --json       # structured output
+"""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+import config
+
+COLLECTOR_THRESHOLDS = {
+    "forecast": 90,
+    "ensemble": 420,
+    "station": 90,
+    "market": 45,
+}
+
+TABLE_MINIMUMS = {
+    "nwp_forecasts": 1000,
+    "ensemble_forecasts": 100,
+    "station_obs_hourly": 1000,
+    "station_daily": 1000,
+    "market_snapshots": 1000,
+    "order_log": 0,
+}
+
+
+def check_collectors(conn):
+    results = {}
+    for collector, max_min in COLLECTOR_THRESHOLDS.items():
+        row = conn.execute(
+            "SELECT ts, rows_inserted FROM collector_log "
+            "WHERE collector = ? AND status = 'ok' "
+            "ORDER BY ts DESC LIMIT 1",
+            [collector],
+        ).fetchone()
+        if not row:
+            results[collector] = {"status": "CRIT", "msg": "never ran"}
+            continue
+        ts = row["ts"]
+        mins_ago = (
+            datetime.utcnow() - datetime.fromisoformat(ts.replace("Z", ""))
+        ).total_seconds() / 60
+        status = "OK" if mins_ago <= max_min else ("WARN" if mins_ago <= max_min * 2 else "CRIT")
+        results[collector] = {
+            "status": status,
+            "last_run": ts,
+            "minutes_ago": round(mins_ago),
+            "rows": row["rows_inserted"],
+            "threshold": max_min,
+        }
+    return results
+
+
+def check_table_sizes(conn):
+    results = {}
+    for table, minimum in TABLE_MINIMUMS.items():
+        try:
+            cnt = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            results[table] = {"rows": cnt, "status": "OK" if cnt >= minimum else "WARN"}
+        except Exception as e:
+            results[table] = {"rows": 0, "status": "CRIT", "error": str(e)}
+    return results
+
+
+def check_data_freshness(conn):
+    checks = [
+        ("nwp_forecasts", "fetch_ts", "Latest NWP fetch"),
+        ("ensemble_forecasts", "fetch_ts", "Latest ensemble"),
+        ("station_obs_hourly", "obs_time", "Latest station obs"),
+        ("station_daily", "date", "Latest daily summary"),
+        ("market_snapshots", "fetch_ts", "Latest market snapshot"),
+    ]
+    results = {}
+    for table, col, label in checks:
+        try:
+            row = conn.execute(f"SELECT MAX({col}) FROM {table}").fetchone()
+            results[label] = row[0]
+        except Exception:
+            results[label] = None
+    return results
+
+
+def check_celsius_flow(conn):
+    intl_cities = [
+        c for c, cfg in config.CITIES.items() if cfg.get("temperature_unit") == "celsius"
+    ]
+    results = {"cities_checked": len(intl_cities), "issues": []}
+    for city in intl_cities:
+        row = conn.execute(
+            "SELECT COUNT(*) as n, COUNT(high_c) as with_c "
+            "FROM nwp_forecasts WHERE city = ? AND fetch_ts > datetime('now', '-24 hours')",
+            [city],
+        ).fetchone()
+        if row["n"] > 0 and row["with_c"] == 0:
+            results["issues"].append(f"{city}: {row['n']} forecasts but 0 have high_c")
+    for city in intl_cities:
+        station = config.CITIES[city].get("primary_station", "")
+        if not station:
+            continue
+        row = conn.execute(
+            "SELECT COUNT(*) as n, COUNT(temp_c) as with_c "
+            "FROM station_obs_hourly WHERE station = ? AND obs_time > datetime('now', '-24 hours')",
+            [station],
+        ).fetchone()
+        if row["n"] > 0 and row["with_c"] == 0:
+            results["issues"].append(f"{city} obs: {row['n']} hourly obs but 0 have temp_c")
+    results["status"] = "OK" if not results["issues"] else "WARN"
+    return results
+
+
+def check_scheduler():
+    try:
+        result = subprocess.run(["pgrep", "-f", "scheduler.py"], capture_output=True, text=True)
+        pids = result.stdout.strip().split("\n") if result.stdout.strip() else []
+        return {"status": "OK" if pids else "CRIT", "pids": pids}
+    except Exception:
+        return {"status": "UNKNOWN"}
+
+
+def check_redis():
+    try:
+        import redis
+
+        r = redis.from_url(config.REDIS_URL)
+        r.ping()
+        keys = r.keys("*")
+        prefixes = {}
+        for k in keys:
+            prefix = k.decode().split(":")[0] if isinstance(k, bytes) else k.split(":")[0]
+            prefixes[prefix] = prefixes.get(prefix, 0) + 1
+        info = r.info("memory")
+        return {
+            "status": "OK",
+            "total_keys": len(keys),
+            "by_prefix": prefixes,
+            "memory": info.get("used_memory_human", "?"),
+        }
+    except ImportError:
+        return {"status": "SKIP", "msg": "redis not installed"}
+    except Exception as e:
+        return {"status": "CRIT", "error": str(e)}
+
+
+def get_dry_pnl(conn):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}
+    if "resolved" not in cols or "pnl" not in cols:
+        return {"status": "NO_DATA"}
+    total = conn.execute("SELECT COUNT(*) FROM order_log WHERE status = 'dry_run'").fetchone()[0]
+    resolved = conn.execute(
+        "SELECT COUNT(*) FROM order_log WHERE status = 'dry_run' AND resolved = 1"
+    ).fetchone()[0]
+    if resolved == 0:
+        return {"total": total, "resolved": 0, "pending": total, "status": "NO_RESOLVED"}
+    rows = conn.execute(
+        "SELECT city, side, won, pnl, size_usd FROM order_log "
+        "WHERE status = 'dry_run' AND resolved = 1"
+    ).fetchall()
+    wins = sum(1 for r in rows if r["won"])
+    total_pnl = sum(r["pnl"] for r in rows)
+    total_wagered = sum(r["size_usd"] for r in rows)
+    roi = (total_pnl / total_wagered * 100) if total_wagered > 0 else 0
+    by_side = {}
+    for side in ["YES", "NO"]:
+        sr = [r for r in rows if r["side"] == side]
+        if sr:
+            sw = sum(1 for r in sr if r["won"])
+            spnl = sum(r["pnl"] for r in sr)
+            swag = sum(r["size_usd"] for r in sr)
+            by_side[side] = {
+                "trades": len(sr),
+                "wins": sw,
+                "win_pct": round(sw / len(sr) * 100, 1),
+                "pnl": round(spnl, 2),
+                "roi": round(spnl / swag * 100, 1) if swag > 0 else 0,
+            }
+    by_city = {}
+    cities = sorted(set(r["city"] or "NYC" for r in rows))
+    for city in cities:
+        cr = [r for r in rows if (r["city"] or "NYC") == city]
+        cw = sum(1 for r in cr if r["won"])
+        cpnl = sum(r["pnl"] for r in cr)
+        cwag = sum(r["size_usd"] for r in cr)
+        by_city[city] = {
+            "trades": len(cr),
+            "wins": cw,
+            "win_pct": round(cw / len(cr) * 100, 1),
+            "pnl": round(cpnl, 2),
+            "roi": round(cpnl / cwag * 100, 1) if cwag > 0 else 0,
+        }
+    return {
+        "status": "OK",
+        "total": total,
+        "resolved": resolved,
+        "pending": total - resolved,
+        "wins": wins,
+        "win_pct": round(wins / resolved * 100, 1),
+        "pnl": round(total_pnl, 2),
+        "wagered": round(total_wagered, 2),
+        "roi": round(roi, 1),
+        "by_side": by_side,
+        "by_city": by_city,
+    }
+
+
+def run(resolve=False, as_json=False):
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+    report = {
+        "agent": "health_ops",
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "collectors": check_collectors(conn),
+        "tables": check_table_sizes(conn),
+        "freshness": check_data_freshness(conn),
+        "celsius_flow": check_celsius_flow(conn),
+        "scheduler": check_scheduler(),
+        "redis": check_redis(),
+    }
+    if resolve:
+        from trading.dry_pnl import resolve_dry_orders
+
+        resolve_dry_orders()
+    report["dry_pnl"] = get_dry_pnl(conn)
+    conn.close()
+    statuses = []
+    for section in ["collectors", "tables"]:
+        for k, v in report[section].items():
+            if isinstance(v, dict) and "status" in v:
+                statuses.append(v["status"])
+    statuses.append(report["scheduler"].get("status", "OK"))
+    statuses.append(report["celsius_flow"].get("status", "OK"))
+    if "CRIT" in statuses:
+        report["overall"] = "CRITICAL"
+        exit_code = 2
+    elif "WARN" in statuses:
+        report["overall"] = "WARNING"
+        exit_code = 1
+    else:
+        report["overall"] = "HEALTHY"
+        exit_code = 0
+    if as_json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        _print_report(report)
+    return report, exit_code
+
+
+def _print_report(r):
+    print("=" * 60)
+    print(f"  HEALTH & OPS REPORT — {r['timestamp']}")
+    print(f"  Status: {r['overall']}")
+    print("=" * 60)
+    print("\n--- Collectors ---")
+    for name, c in r["collectors"].items():
+        print(
+            f"  {name:<12} {c.get('status', '?'):<5} {c.get('minutes_ago', '?')}m ago, {c.get('rows', '?')} rows"
+        )
+    print("\n--- Table Sizes ---")
+    for name, t in r["tables"].items():
+        print(f"  {name:<25} {t['rows']:>10,} rows  {t['status']}")
+    print("\n--- Data Freshness ---")
+    for label, ts in r["freshness"].items():
+        print(f"  {label:<28} {ts}")
+    print(f"\n--- Celsius Flow: {r['celsius_flow']['status']} ---")
+    for issue in r["celsius_flow"].get("issues", []):
+        print(f"  WARN: {issue}")
+    if not r["celsius_flow"].get("issues"):
+        print(f"  All {r['celsius_flow']['cities_checked']} international cities flowing °C data")
+    print(f"\n--- Scheduler: {r['scheduler']['status']} ---")
+    if r["scheduler"].get("pids"):
+        print(f"  PIDs: {', '.join(r['scheduler']['pids'])}")
+    ri = r["redis"]
+    print(f"\n--- Redis: {ri['status']} ---")
+    if ri["status"] == "OK":
+        print(f"  Keys: {ri['total_keys']}, Memory: {ri['memory']}")
+    pnl = r.get("dry_pnl", {})
+    if pnl.get("status") == "OK":
+        print("\n--- Dry-Run P&L ---")
+        print(f"  Total: {pnl['total']}  Resolved: {pnl['resolved']}  Pending: {pnl['pending']}")
+        print(f"  Win Rate: {pnl['wins']}/{pnl['resolved']} ({pnl['win_pct']}%)")
+        print(f"  P&L: ${pnl['pnl']:+,.2f}  ROI: {pnl['roi']:+.1f}%")
+        if pnl.get("by_side"):
+            print("  By Side:")
+            for side, s in pnl["by_side"].items():
+                print(f"    {side}: {s['trades']} trades, {s['win_pct']}% win, ${s['pnl']:+,.2f}")
+
+
+if __name__ == "__main__":
+    resolve = "--resolve" in sys.argv
+    as_json = "--json" in sys.argv
+    _, code = run(resolve=resolve, as_json=as_json)
+    sys.exit(code)

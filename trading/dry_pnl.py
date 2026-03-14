@@ -13,6 +13,7 @@ import os
 import re
 import sqlite3
 import sys
+from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
@@ -22,20 +23,14 @@ def _f_to_c(f):
     return (f - 32) * 5 / 9
 
 
-def _bucket_contains_temp(bucket, temp_f):
+def _bucket_contains_temp(bucket, temp):
     """
     Check if a temperature falls within a bucket label.
 
-    temp_f is always in °F (from station_daily.max_temp_f).
-    Bucket labels may be °F (US) or °C (international).
+    temp should be in the same unit as the bucket label:
+      - °F for US cities (bucket has °F)
+      - °C for international cities (bucket has °C)
     """
-    is_celsius = "°C" in bucket
-
-    if is_celsius:
-        temp = _f_to_c(temp_f)
-    else:
-        temp = temp_f
-
     # "42-43" or "42-43°F" → 42 <= temp < 44
     m = re.match(r"(-?\d+)-(-?\d+)", bucket)
     if m:
@@ -48,10 +43,11 @@ def _bucket_contains_temp(bucket, temp_f):
         val = int(m.group(1))
         return val - 0.5 <= temp < val + 0.5
 
-    # "≤35" or "≤9°C" → temp <= value
+    # "≤35" or "≤9°C" → temp < value + 1  (consistent with range bucket convention)
+    # Range "42-43" uses [42, 44), so "≤35" should be (-inf, 36) not (-inf, 35]
     m = re.match(r"[≤<=]+(-?\d+)", bucket)
     if m:
-        return temp <= int(m.group(1))
+        return temp < int(m.group(1)) + 1
 
     # "≥50" or "≥17°C" → temp >= value
     m = re.match(r"[≥>=]+(-?\d+)", bucket)
@@ -64,6 +60,7 @@ def _bucket_contains_temp(bucket, temp_f):
 def resolve_dry_orders():
     """Match dry-run orders against actual outcomes, compute P&L."""
     conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
 
     # Ensure result columns exist
@@ -95,18 +92,47 @@ def resolve_dry_orders():
         conn.close()
         return
 
-    # Get actuals from station_daily
+    # Get actuals from station_daily, with hourly obs fallback
     # Build station lookup from config
     city_stations = {}
+    city_celsius = {}
     for name, cfg in config.CITIES.items():
         city_stations[name] = cfg.get("primary_station")
+        city_celsius[name] = cfg.get("temperature_unit") == "celsius"
 
-    # Get all station daily data
+    # Get all station daily data — use native °C for international, °F for US
     actuals = {}
     for row in conn.execute(
-        "SELECT station, date, max_temp_f FROM station_daily WHERE max_temp_f IS NOT NULL"
+        "SELECT station, date, max_temp_f, max_temp_c FROM station_daily "
+        "WHERE max_temp_f IS NOT NULL"
     ).fetchall():
-        actuals[(row["station"], row["date"])] = row["max_temp_f"]
+        actuals[(row["station"], row["date"])] = {
+            "f": row["max_temp_f"],
+            "c": row["max_temp_c"],
+        }
+
+    # Fallback: for past dates with NULL station_daily, compute max from hourly obs.
+    # This handles cases where daily aggregation failed but hourly data exists.
+    today = date.today().isoformat()
+    needed = set()
+    for order in orders:
+        o = dict(order)
+        city = o.get("city") or "NYC"
+        station = city_stations.get(city)
+        if station and o["market_date"] < today:
+            key = (station, o["market_date"])
+            if key not in actuals:
+                needed.add(key)
+
+    for station, obs_date in needed:
+        row = conn.execute(
+            "SELECT MAX(temp_f) as mx_f, MAX(temp_c) as mx_c "
+            "FROM station_obs_hourly "
+            "WHERE station = ? AND DATE(obs_time) = ? AND temp_f IS NOT NULL",
+            [station, obs_date],
+        ).fetchone()
+        if row and row["mx_f"] is not None:
+            actuals[(station, obs_date)] = {"f": row["mx_f"], "c": row["mx_c"]}
 
     resolved_count = 0
     for order in orders:
@@ -116,9 +142,19 @@ def resolve_dry_orders():
         if not station:
             continue
 
-        actual_temp = actuals.get((station, o["market_date"]))
-        if actual_temp is None:
+        actual_data = actuals.get((station, o["market_date"]))
+        if actual_data is None:
             continue  # not yet resolved
+
+        # Use native unit: °C for international cities, °F for US
+        is_c = city_celsius.get(city, False)
+        if is_c and actual_data["c"] is not None:
+            actual_temp = actual_data["c"]
+        else:
+            actual_temp = actual_data["f"]
+
+        if actual_temp is None:
+            continue
 
         # Determine if the bet won
         bucket_hit = _bucket_contains_temp(o["bucket"], actual_temp)
@@ -129,25 +165,16 @@ def resolve_dry_orders():
             won = not bucket_hit
 
         # Compute P&L
-        # YES bet: pay `price` per share, win $1/share if bucket hits
-        # NO bet: pay `1-price` per share, win $1/share if bucket misses
+        # price = token cost (YES price for YES side, NO price for NO side)
+        # shares = size_usd / price, payout = shares * $1 if won
         price = o["price"]
         size = o["size_usd"]
-        if o["side"] == "YES":
-            if price >= 0.01:
-                shares = size / price
-                payout = shares * 1.0 if won else 0
-                pnl = payout - size
-            else:
-                pnl = -size if not won else size
-        else:  # NO
-            no_price = 1.0 - price
-            if no_price >= 0.01:
-                shares = size / no_price
-                payout = shares * 1.0 if won else 0
-                pnl = payout - size
-            else:
-                pnl = -size if not won else size
+        if price > 0:
+            shares = size / price
+            payout = shares * 1.0 if won else 0
+            pnl = payout - size
+        else:
+            pnl = -size
 
         # Find actual bucket label
         actual_bucket = _temp_to_bucket_label(actual_temp, o["market_date"], city, conn)
@@ -188,6 +215,7 @@ def _temp_to_bucket_label(temp, market_date, city, conn):
 def print_dry_pnl():
     """Print dry-run P&L summary."""
     conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
 
     # Check columns exist
@@ -269,13 +297,13 @@ def print_dry_pnl():
 
     dates = sorted(set(r["market_date"] for r in rows))
     cum_pnl = 0
-    for date in dates:
-        dr = [r for r in rows if r["market_date"] == date]
+    for mkt_date in dates:
+        dr = [r for r in rows if r["market_date"] == mkt_date]
         dw = sum(1 for r in dr if r["won"])
         dl = len(dr) - dw
         dpnl = sum(r["pnl"] for r in dr)
         cum_pnl += dpnl
-        print(f"{date:<12} {len(dr):>6} {dw:>3} {dl:>3} ${dpnl:>+9.2f}  (cum: ${cum_pnl:+.2f})")
+        print(f"{mkt_date:<12} {len(dr):>6} {dw:>3} {dl:>3} ${dpnl:>+9.2f}  (cum: ${cum_pnl:+.2f})")
 
     # Recent trades detail
     print("\n--- Recent Orders (last 20) ---")

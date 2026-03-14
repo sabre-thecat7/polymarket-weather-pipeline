@@ -2,7 +2,7 @@
 
 ## Data Sources
 - **Walk-Forward Backtest**: 7,113 predictions across 21 cities, leads D-0 through D-2, ~93 days of historical NWP + actuals
-- **Dry-Run P&L**: 181 orders (73 resolved), 11 cities, since March 9, 2026
+- **Dry-Run P&L**: 182 orders (81 resolved), 11 cities, since March 9, 2026
 - **Market History**: 1,284 resolved Polymarket temperature events, 19 cities, $135M total volume (Jul 2025 – Mar 2026)
 - **NWP Models**: GFS, ECMWF IFS025, NBM (US/Canada), HRRR (US), ICON, GEM, UKMO, JMA, KMA, CMA GRAPES, Arpege
 - **Regional NWP**: UKV (London), ICON-D2 (Munich), AROME (Paris), KNMI-HARMONIE (London/Paris/Munich), KMA-LDPS (Seoul), JMA-MSM (Seoul/Tokyo/Shanghai), GEM-HRDPS (Toronto)
@@ -81,28 +81,32 @@ When our model says a bucket is overpriced (NO signal), that bucket almost never
 
 ---
 
-## 3. Dry-Run P&L (as of March 12, 2026)
+## 3. Dry-Run P&L (as of March 13, 2026)
 
-### Overall: +$517.54 across 73 resolved orders (181 total)
+### Overall: +$21,818 across 81 resolved orders (182 total), +199.3% ROI
 
 | Side | Orders | Resolved | Win Rate | P&L | ROI |
 |------|--------|----------|----------|-----|-----|
-| YES | 97 | 43 | 9% | +$921.59 | +23.5% |
-| NO | 84 | 30 | 73% | -$404.05 | -6.3% |
-| **Total** | **181** | **73** | **36%** | **+$517.54** | — |
+| YES | 98 | 46 | 13% | +$4,304 | +104.0% |
+| NO | 84 | 35 | 71% | +$17,514 | +257.1% |
+| **Total** | **182** | **81** | **38.3%** | **+$21,818** | **+199.3%** |
 
 ### By City (resolved only)
-| City | N | W | L | P&L | ROI |
-|------|---|---|---|-----|-----|
-| Atlanta | 30 | 5 | 10 | +$2,341 | +37.5% |
-| Seattle | 27 | 3 | 3 | +$609 | +8.3% |
-| Miami | 22 | 2 | 5 | +$54 | +1.1% |
-| NYC | 36 | 8 | 15 | -$57 | -1.4% |
-| Dallas | 25 | 0 | 4 | -$211 | -3.8% |
-| Chicago | 34 | 5 | 6 | -$987 | -10.1% |
-| Wellington | 1 | 0 | 1 | -$500 | -100% |
+| City | N | W | L | P&L |
+|------|---|---|---|-----|
+| Dallas | 7 | 2 | 5 | +$8,492 |
+| Sao Paulo | 2 | 1 | 1 | +$5,114 |
+| Buenos Aires | 2 | 1 | 1 | +$4,106 |
+| Wellington | 1 | 1 | 0 | +$3,071 |
+| Atlanta | 15 | 5 | 10 | +$2,362 |
+| Seattle | 9 | 5 | 4 | +$611 |
+| Miami | 7 | 2 | 5 | +$54 |
+| NYC | 23 | 8 | 15 | -$21 |
+| Tel Aviv | 1 | 0 | 1 | -$400 |
+| Ankara | 1 | 0 | 1 | -$400 |
+| Chicago | 13 | 6 | 7 | -$1,172 |
 
-**Note**: 108 orders still pending resolution (market dates haven't passed yet). Dry-run orders placed before March 12 do NOT reflect tier policy — only new orders going forward will apply T3 half-sizing and T4 NO-only.
+**Note**: 101 orders still pending resolution. P&L corrected on 2026-03-13: fixed NO P&L double-inversion bug (+$11K was hidden), re-resolved 2 international orders with correct °C temps (+$9.6K correction). YES wins are asymmetric lotto payoffs (13% win rate but +104% ROI). 70% of P&L concentrated in top 5 trades — small sample, needs more data.
 
 ---
 
@@ -146,4 +150,5 @@ The crowd consistently overbets tail buckets and has a cold bias. Our model expl
 - **Atlanta highest variance**: 24% hit, worst Brier. T4 NO-only is correct.
 - **°C single-degree buckets**: International cities use 1°C buckets (≈1.8°F) vs US 2°F. Narrower targets partly explain higher hit rates (model MAE in °C is lower).
 - **Data maturity**: Shanghai (255 preds) and Toronto (257 preds) have shorter histories than others (~337). Allocations may adjust as data grows.
-- **YES-side variance**: One large Seattle YES win (+$970) dominates current P&L. Need more resolved orders to validate YES edge statistically.
+- **YES-side variance**: Lotto YES winners (Dallas ≤59 at 0.4¢, Buenos Aires, Sao Paulo) drive huge asymmetric returns. 70% of P&L in top 5 trades. Need more resolved orders to validate if this is repeatable edge vs luck.
+- **TP/SL policy updated (2026-03-13)**: Lotto (<10¢) no longer has TP/SL — backtest showed TP was cutting 22x winners to 3-4x, and SL caused $31K in premature exits.

@@ -64,7 +64,9 @@ Exploits HRRR 12z model release (~10am ET) before markets adjust.
   - Lotto (cost < 10¢): max 3% bankroll ($300)
   - Core (cost 10-50¢): max 8% bankroll ($800)
   - Expensive (cost > 50¢): max 6% bankroll ($600)
-- **Global budget cap**: 40% of bankroll ($4,000) per autoexec cycle across all cities
+- **Per-position cap**: MAX_POSITION_PCT = 8% ($800)
+- **Global budget cap**: 50% dry-run ($5,000) / 25% live ($2,500) per autoexec cycle
+- **City ordering**: Allocation-weighted (T1 first), not alphabetical
 - **Per-tier YES adjustment**: T3 at 50% size, T4 blocked
 - **Spread adjustment**: When ensemble spread > 8°F, cut size by 50%
 
@@ -81,12 +83,13 @@ Exploits HRRR 12z model release (~10am ET) before markets adjust.
 
 Core design is NOT hold-to-resolution. Active management:
 
-| Exit Type | Trigger | Action |
-|-----------|---------|--------|
-| Take Profit | 60% of edge captured | Sell 75%, keep 25% runners |
-| Stop Loss | 50% entry loss | Full exit |
-| Trailing Stop | New high after +5¢ | Move SL to breakeven, trail at 5-10¢ |
-| Time Exit | D-0 morning if not triggered | Close at market open price |
+| Entry Tier | Take Profit | Stop Loss | Notes |
+|-----------|-------------|-----------|-------|
+| Lotto (< 10¢) | None (0.0) | None (0.0) | Let asymmetric payoff ride; any SL kills 10-30x winners |
+| Core (10-50¢) | 60% edge → sell 75% | 30% entry loss → full exit | Core risk-managed positions |
+| Expensive (> 50¢) | 60% edge → sell 75% | 50% entry loss → full exit | Tighter SL for costly positions |
+| Trailing Stop | New high after +5¢ | Move SL to breakeven, trail at 5-10¢ | All tiers except lotto |
+| Time Exit | D-0 morning if not triggered | Close at market open price | All tiers |
 
 ## YES vs NO Trade Mix
 

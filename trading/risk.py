@@ -36,25 +36,40 @@ def compute_initial_tp_sl(
     """
     Compute initial TP and SL for a new position.
 
-    TP: capture 60% of the edge (distance from entry to fair value).
-    SL: cut at 50% loss of entry cost.
+    Tier-specific TP/SL based on 454-trade backtest (Hold >> TP/SL for lottos):
+
+    Lotto (<10¢): No TP, no SL. Binary resolution pays 10-22x; TP at 3-4x
+        leaves massive upside on the table. SL kills asymmetric winners.
+    Core (10-50¢): TP at 60% edge. SL at 30% of entry (widened from 50%
+        — backtester showed 215 premature SL exits costing $31K).
+    Expensive (>50¢): TP at 60% edge. SL at 50% of entry (tighter — less
+        room for binary payoff, protect capital).
 
     For YES positions: we want price to go UP toward fair value.
     For NO positions: entry_price is already the NO token price,
         so we also want price to go UP.
     """
+    # Lotto tier: no TP, no SL — hold to binary resolution
+    if entry_price < 0.10:
+        return 0.0, 0.0
+
     if model_fair_value <= entry_price:
         # No positive edge — use conservative defaults
         tp = min(entry_price * 1.5, 0.95)
-        sl = max(entry_price * 0.5, 0.01)
+        sl = max(entry_price * 0.30, 0.01)
         return round(tp, 3), round(sl, 3)
 
     # TP: capture 60% of the edge
     edge = model_fair_value - entry_price
     tp = min(entry_price + 0.6 * edge, 0.95)
 
-    # SL: 50% of entry price
-    sl = max(entry_price * 0.5, 0.01)
+    # SL: tier-dependent
+    if entry_price > 0.50:
+        # Expensive: tighter SL (50% of entry)
+        sl = max(entry_price * 0.50, 0.01)
+    else:
+        # Core: wider SL (30% of entry) to reduce premature exits
+        sl = max(entry_price * 0.30, 0.01)
 
     return round(tp, 3), round(sl, 3)
 
@@ -306,6 +321,7 @@ class RiskMonitor:
         import sqlite3
 
         conn = sqlite3.connect(self.pm.db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             row = conn.execute(
                 """
@@ -390,6 +406,7 @@ class RiskLimits:
         """Check if today's realized losses exceed the daily limit."""
         today = datetime.now().strftime("%Y-%m-%d")
         conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             row = conn.execute(
                 """
@@ -423,6 +440,7 @@ class RiskLimits:
     def check_cooldown(self) -> tuple[bool, str]:
         """Check for consecutive stop losses triggering a cooldown."""
         conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             # Get the last N exits ordered by time
             rows = conn.execute(
@@ -509,6 +527,7 @@ class RiskLimits:
         """Get today's trading statistics."""
         today = datetime.now().strftime("%Y-%m-%d")
         conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             row = conn.execute(
                 """
@@ -537,7 +556,9 @@ class RiskLimits:
                 "n_losses": row[5] or 0,
                 "n_open": len(positions),
                 "deployed": round(sum(p["cost_basis"] for p in positions), 2),
-                "daily_loss_remaining": round(self.MAX_DAILY_LOSS - float(row[2] or 0), 2),
+                "daily_loss_remaining": round(
+                    abs(self.MAX_DAILY_LOSS) - abs(float(row[2] or 0)), 2
+                ),
             }
         finally:
             conn.close()

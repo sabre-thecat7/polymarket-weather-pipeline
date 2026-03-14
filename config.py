@@ -27,6 +27,7 @@ CITIES = {
         "lat": 40.7731,
         "lon": -73.8712,
         "tz": "America/New_York",
+        "temperature_unit": "fahrenheit",
         "primary_station": "KLGA",
         "iem_network": "NY_ASOS",
         "nwp_models": [
@@ -41,6 +42,7 @@ CITIES = {
             "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
+            "gfs_graphcast025",
         ],
         "bias_direction": "warm",
         "trade_enabled": True,
@@ -56,6 +58,7 @@ CITIES = {
         "lat": 41.9742,
         "lon": -87.9073,
         "tz": "America/Chicago",
+        "temperature_unit": "fahrenheit",
         "primary_station": "KORD",
         "iem_network": "IL_ASOS",
         "nwp_models": [
@@ -70,6 +73,7 @@ CITIES = {
             "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
+            "gfs_graphcast025",
         ],
         "bias_direction": "warm",
         "trade_enabled": True,
@@ -82,6 +86,7 @@ CITIES = {
         "lat": 32.8998,
         "lon": -97.0403,
         "tz": "America/Chicago",
+        "temperature_unit": "fahrenheit",
         "primary_station": "KDFW",
         "iem_network": "TX_ASOS",
         "nwp_models": [
@@ -96,6 +101,7 @@ CITIES = {
             "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
+            "gfs_graphcast025",
         ],
         "bias_direction": "warm",
         "trade_enabled": True,
@@ -108,6 +114,7 @@ CITIES = {
         "lat": 25.7959,
         "lon": -80.2870,
         "tz": "America/New_York",
+        "temperature_unit": "fahrenheit",
         "primary_station": "KMIA",
         "iem_network": "FL_ASOS",
         "nwp_models": [
@@ -122,6 +129,7 @@ CITIES = {
             "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
+            "gfs_graphcast025",
         ],
         "bias_direction": "warm",
         "trade_enabled": True,
@@ -134,6 +142,7 @@ CITIES = {
         "lat": 33.6407,
         "lon": -84.4277,
         "tz": "America/New_York",
+        "temperature_unit": "fahrenheit",
         "primary_station": "KATL",
         "iem_network": "GA_ASOS",
         "nwp_models": [
@@ -148,6 +157,7 @@ CITIES = {
             "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
+            "gfs_graphcast025",
         ],
         "bias_direction": "warm",
         "trade_enabled": True,
@@ -160,6 +170,7 @@ CITIES = {
         "lat": 47.4502,
         "lon": -122.3088,
         "tz": "America/Los_Angeles",
+        "temperature_unit": "fahrenheit",
         "primary_station": "KSEA",
         "iem_network": "WA_ASOS",
         "nwp_models": [
@@ -174,6 +185,7 @@ CITIES = {
             "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
+            "gfs_graphcast025",
         ],
         "bias_direction": "warm",
         "trade_enabled": True,
@@ -187,6 +199,7 @@ CITIES = {
         "lat": 43.6777,
         "lon": -79.6248,
         "tz": "America/Toronto",
+        "temperature_unit": "celsius",
         "primary_station": "CYYZ",
         "nwp_models": [
             "gfs_seamless",
@@ -210,6 +223,7 @@ CITIES = {
         "lat": 51.4700,
         "lon": -0.4543,
         "tz": "Europe/London",
+        "temperature_unit": "celsius",
         "primary_station": "EGLL",
         "nwp_models": [
             "gfs_seamless",
@@ -233,6 +247,7 @@ CITIES = {
         "lat": 49.0097,
         "lon": 2.5479,
         "tz": "Europe/Paris",
+        "temperature_unit": "celsius",
         "primary_station": "LFPG",
         "nwp_models": [
             "gfs_seamless",
@@ -256,6 +271,7 @@ CITIES = {
         "lat": 48.3537,
         "lon": 11.7750,
         "tz": "Europe/Berlin",
+        "temperature_unit": "celsius",
         "primary_station": "EDDM",
         "nwp_models": [
             "gfs_seamless",
@@ -279,6 +295,7 @@ CITIES = {
         "lat": 37.5600,
         "lon": 126.7942,
         "tz": "Asia/Seoul",
+        "temperature_unit": "celsius",
         "primary_station": "RKSS",
         "nwp_models": [
             "gfs_seamless",
@@ -301,6 +318,7 @@ CITIES = {
         "lat": 35.5523,
         "lon": 139.7798,
         "tz": "Asia/Tokyo",
+        "temperature_unit": "celsius",
         "primary_station": "RJTT",
         "nwp_models": [
             "gfs_seamless",
@@ -322,6 +340,7 @@ CITIES = {
         "lat": 32.0114,
         "lon": 34.8867,
         "tz": "Asia/Jerusalem",
+        "temperature_unit": "celsius",
         "primary_station": "LLBG",
         "nwp_models": [
             "gfs_seamless",
@@ -342,6 +361,7 @@ CITIES = {
         "lat": 40.1281,
         "lon": 32.9951,
         "tz": "Europe/Istanbul",
+        "temperature_unit": "celsius",
         "primary_station": "LTAC",
         "nwp_models": [
             "gfs_seamless",
@@ -362,6 +382,7 @@ CITIES = {
         "lat": 26.7606,
         "lon": 80.8893,
         "tz": "Asia/Kolkata",
+        "temperature_unit": "celsius",
         "primary_station": "VILK",
         "nwp_models": [
             "gfs_seamless",
@@ -382,6 +403,7 @@ CITIES = {
         "lat": -34.8222,
         "lon": -58.5358,
         "tz": "America/Argentina/Buenos_Aires",
+        "temperature_unit": "celsius",
         "primary_station": "SAEZ",
         "nwp_models": [
             "gfs_seamless",
@@ -402,6 +424,7 @@ CITIES = {
         "lat": -23.4356,
         "lon": -46.4731,
         "tz": "America/Sao_Paulo",
+        "temperature_unit": "celsius",
         "primary_station": "SBGR",
         "nwp_models": [
             "gfs_seamless",
@@ -422,6 +445,7 @@ CITIES = {
         "lat": -41.3272,
         "lon": 174.8046,
         "tz": "Pacific/Auckland",
+        "temperature_unit": "celsius",
         "primary_station": "NZWN",
         "nwp_models": [
             "gfs_seamless",
@@ -442,6 +466,7 @@ CITIES = {
         "lat": 1.3502,
         "lon": 103.9945,
         "tz": "Asia/Singapore",
+        "temperature_unit": "celsius",
         "primary_station": "WSSS",
         "nwp_models": [
             "gfs_seamless",
@@ -462,6 +487,7 @@ CITIES = {
         "lat": 31.1434,
         "lon": 121.8052,
         "tz": "Asia/Shanghai",
+        "temperature_unit": "celsius",
         "primary_station": "ZSPD",
         "nwp_models": [
             "gfs_seamless",
@@ -483,6 +509,7 @@ CITIES = {
         "lat": 22.3080,
         "lon": 113.9185,
         "tz": "Asia/Hong_Kong",
+        "temperature_unit": "celsius",
         "primary_station": "VHHH",
         "nwp_models": [
             "gfs_seamless",
@@ -599,3 +626,18 @@ CITY_ALLOCATIONS = {
 }
 
 USER_AGENT = "PolymarketWeatherBot/3.0"
+
+
+def is_celsius_city(city: str) -> bool:
+    """Return True if this city uses °C (international markets)."""
+    return CITIES.get(city, {}).get("temperature_unit") == "celsius"
+
+
+def _f_to_c(f: float) -> float:
+    """Fahrenheit → Celsius."""
+    return round((f - 32) * 5 / 9, 2)
+
+
+def _c_to_f(c: float) -> float:
+    """Celsius → Fahrenheit."""
+    return round(c * 9 / 5 + 32, 2)

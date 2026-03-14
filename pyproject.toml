@@ -12,6 +12,12 @@ dependencies = [
     "web3>=7.14.1",
     "pandas>=2.0",
     "streamlit>=1.55.0",
+    "redis>=7.3.0",
+    "fakeredis>=2.34.1",
+    "websockets>=15.0.1",
+    "dash>=4.0.0",
+    "plotly>=6.6.0",
+    "dash-bootstrap-components>=2.0.4",
 ]
 
 [project.optional-dependencies]

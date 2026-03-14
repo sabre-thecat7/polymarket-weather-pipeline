@@ -78,8 +78,8 @@ class TestComputeInitialTpSl:
         assert sl < 0.30, f"SL {sl} should be below entry 0.30"
         # TP = 0.30 + 0.6 * 0.30 = 0.48
         assert tp == pytest.approx(0.48, abs=0.001)
-        # SL = 0.30 * 0.5 = 0.15
-        assert sl == pytest.approx(0.15, abs=0.001)
+        # SL = 0.30 * 0.30 = 0.09 (core tier: 30% of entry)
+        assert sl == pytest.approx(0.09, abs=0.001)
 
     def test_no_position_basic(self):
         """NO position: entry=0.70 (NO cost=0.30), model_fv=0.40 -> sensible TP/SL.
@@ -93,27 +93,29 @@ class TestComputeInitialTpSl:
         assert tp > 0.30
         assert sl < 0.30
         assert tp == pytest.approx(0.48, abs=0.001)
-        assert sl == pytest.approx(0.15, abs=0.001)
+        # Core tier: SL = 0.30 * 0.30 = 0.09
+        assert sl == pytest.approx(0.09, abs=0.001)
 
     def test_no_positive_edge(self):
         """entry == model_fv -> no positive edge, should still return valid TP/SL."""
         tp, sl = compute_initial_tp_sl(0.50, 0.50, "YES")
-        # Conservative defaults: tp = min(0.50*1.5, 0.95) = 0.75; sl = max(0.50*0.5, 0.01) = 0.25
+        # Conservative defaults: tp = min(0.50*1.5, 0.95) = 0.75; sl = max(0.50*0.30, 0.01) = 0.15
         assert tp == pytest.approx(0.75, abs=0.001)
-        assert sl == pytest.approx(0.25, abs=0.001)
+        assert sl == pytest.approx(0.15, abs=0.001)
         assert 0.0 < sl < tp < 1.0
 
     def test_model_below_entry(self):
         """model_fv < entry -> no positive edge, conservative defaults."""
         tp, sl = compute_initial_tp_sl(0.60, 0.40, "YES")
         assert tp == pytest.approx(min(0.60 * 1.5, 0.95), abs=0.001)
-        assert sl == pytest.approx(max(0.60 * 0.5, 0.01), abs=0.001)
+        # Expensive tier (>0.50): SL at 30% for no-edge conservative defaults
+        assert sl == pytest.approx(max(0.60 * 0.30, 0.01), abs=0.001)
 
-    def test_tp_bounded_below_1(self):
-        """TP should always be <= 0.95 and SL >= 0.01."""
+    def test_lotto_no_tp_no_sl(self):
+        """Lotto tier (< $0.10): no TP, no SL — hold to binary resolution."""
         tp, sl = compute_initial_tp_sl(0.05, 0.99, "YES")
-        assert tp <= 0.95
-        assert sl >= 0.01
+        assert tp == 0.0  # no TP for lotto
+        assert sl == 0.0  # no SL for lotto
 
     def test_tp_between_entry_and_1(self):
         """TP must be between entry and 1.0."""

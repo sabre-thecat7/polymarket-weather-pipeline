@@ -30,32 +30,31 @@ def _c_to_f(c: float) -> float:
 
 def parse_bucket_boundaries(label: str, mid_f: float) -> tuple[float, float]:
     """
-    Parse a Polymarket bucket label into (lo, hi) boundaries in °F.
+    Parse a Polymarket bucket label into (lo, hi) boundaries in native units.
 
-    Handles both °F (US cities) and °C (international cities).
-    °C values are converted to °F for model compatibility.
+    For °F labels: returns boundaries in °F (model predicts in °F).
+    For °C labels: returns boundaries in °C (model predicts in °C).
+    No cross-unit conversion — model and boundaries use the same unit.
 
     Examples:
         "...51°F or below..." → (-inf, 52)
         "...between 52-53°F..." → (52, 54)
         "...66°F or higher..." → (66, inf)
-        "...10°C or below..." → (-inf, _c_to_f(11))
-        "...be 11°C..." → (_c_to_f(10.5), _c_to_f(11.5))
-        "...18°C or higher..." → (_c_to_f(18), inf)
+        "...10°C or below..." → (-inf, 11)
+        "...be 11°C..." → (10.5, 11.5)
+        "...18°C or higher..." → (18, inf)
     """
-    is_celsius = "°C" in label
-
     # "N°F/°C or below" / "N°F/°C or lower"
     m = re.search(r"(\d+)°[FC] or (?:below|lower)", label)
     if m:
         val = float(m.group(1)) + 1
-        return -np.inf, _c_to_f(val) if is_celsius else val
+        return -np.inf, val
 
     # "N°F/°C or higher" / "N°F/°C or above"
     m = re.search(r"(\d+)°[FC] or (?:higher|above)", label)
     if m:
         val = float(m.group(1))
-        return (_c_to_f(val), np.inf) if is_celsius else (val, np.inf)
+        return val, np.inf
 
     # "between N-M°F"
     m = re.search(r"between (\d+)-(\d+)°F", label)
@@ -66,13 +65,13 @@ def parse_bucket_boundaries(label: str, mid_f: float) -> tuple[float, float]:
     m = re.search(r"be (-?\d+)°C", label)
     if m:
         c = float(m.group(1))
-        return _c_to_f(c - 0.5), _c_to_f(c + 0.5)
+        return c - 0.5, c + 0.5
 
     # "between N-M°C" (international range buckets)
     m = re.search(r"between (-?\d+)-(-?\d+)°C", label)
     if m:
         lo_c, hi_c = float(m.group(1)), float(m.group(2))
-        return _c_to_f(lo_c), _c_to_f(hi_c + 1)
+        return lo_c, hi_c + 1
 
     # Fallback: use mid_f ± 1 (if available)
     if mid_f is not None:
@@ -91,6 +90,7 @@ def load_market_buckets(
     """
     db_path = db_path or config.DB_PATH
     conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -136,9 +136,10 @@ def kelly_fraction(our_prob: float, market_prob: float) -> float:
     """
     Kelly criterion for a binary bet.
 
-    f* = (p * (1/q) - 1) / ((1/q) - 1)
+    YES Kelly: f = (our_prob - market_prob) / (1 - market_prob)
+    NO Kelly:  f = (market_prob - our_prob) / market_prob
 
-    where p = our probability, q = market price (implied prob).
+    These are NOT symmetric — using |f_yes| as NO size is wrong.
     Returns fraction of bankroll to bet. Negative means bet NO.
     Capped at ±0.50 (half-Kelly).
     """
@@ -147,15 +148,19 @@ def kelly_fraction(our_prob: float, market_prob: float) -> float:
     if our_prob <= 0.0 or our_prob >= 1.0:
         return 0.0
 
-    # Odds offered by market (decimal)
-    odds = 1.0 / market_prob
+    # YES Kelly: f = (our_prob - market_prob) / (1 - market_prob)
+    f_yes = (our_prob - market_prob) / (1 - market_prob)
 
-    # Kelly for YES bet: edge / odds
-    # f = (p * odds - 1) / (odds - 1)
-    f_yes = (our_prob * odds - 1) / (odds - 1)
-
-    # Cap at half-Kelly
-    return max(-0.50, min(0.50, f_yes))
+    if f_yes >= 0:
+        # Bet YES — cap at half-Kelly
+        return min(0.50, f_yes)
+    else:
+        # Bet NO — must use proper NO Kelly, NOT |f_yes|
+        # NO Kelly: f = (market_prob - our_prob) / market_prob
+        # |f_yes| = (mkt - our) / (1 - mkt), wrong denominator for NO
+        # Example: mkt=0.90, our=0.80 → |f_yes|=1.0 but f_no=0.11 (9x oversize!)
+        f_no = (market_prob - our_prob) / market_prob
+        return -min(0.50, f_no)
 
 
 def tier_cap(side: str, entry_cost: float, kelly_size: float, bankroll: float) -> float:
@@ -179,32 +184,33 @@ def tier_cap(side: str, entry_cost: float, kelly_size: float, bankroll: float) -
         return min(kelly_size, bankroll * 0.06)
 
 
-def _load_deployed_capital(db_path: str, exclude_date: Optional[str] = None) -> float:
+def _load_deployed_capital(db_path: str, target_date: Optional[str] = None) -> float:
     """
-    Sum capital deployed across live positions AND unresolved dry-run orders.
+    Sum capital deployed for a specific market date.
 
-    Both count toward the portfolio exposure limit to prevent the dry-run
-    from sizing as if the portfolio is empty on every autoexec cycle.
+    Live positions always count (real money at risk).
+    For dry-run orders, only count the target market date to prevent
+    budget snowball: each market date gets its own independent budget.
     """
     conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA busy_timeout=5000")
     try:
         total = 0.0
 
-        # Live positions
+        # Live positions (real money — count for the target date if specified)
         exists = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
         ).fetchone()
         if exists:
             query = "SELECT COALESCE(SUM(cost_basis), 0) FROM positions WHERE status = 'open'"
             params = []
-            if exclude_date:
-                query += " AND market_date != ?"
-                params.append(exclude_date)
+            if target_date:
+                query += " AND market_date = ?"
+                params.append(target_date)
             total += float(conn.execute(query, params).fetchone()[0])
 
-        # Unresolved dry-run orders also count as deployed capital,
-        # but exclude any that already have a matching open position
-        # to avoid double-counting.
+        # Unresolved dry-run orders: scoped to target date so each
+        # market date (D-0, D-1, D-2) has an independent budget.
         exists = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
         ).fetchone()
@@ -213,6 +219,10 @@ def _load_deployed_capital(db_path: str, exclude_date: Optional[str] = None) -> 
                 "SELECT COALESCE(SUM(o.size_usd), 0) FROM order_log o "
                 "WHERE o.status = 'dry_run' AND (o.resolved IS NULL OR o.resolved = 0)"
             )
+            params = []
+            if target_date:
+                query += " AND o.market_date = ?"
+                params.append(target_date)
             # Exclude dry-run orders that have matching open positions
             has_positions = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
@@ -224,10 +234,6 @@ def _load_deployed_capital(db_path: str, exclude_date: Optional[str] = None) -> 
                     "AND p.city = o.city AND p.bucket = o.bucket "
                     "AND p.status = 'open')"
                 )
-            params = []
-            if exclude_date:
-                query += " AND o.market_date != ?"
-                params.append(exclude_date)
             total += float(conn.execute(query, params).fetchone()[0])
 
         return total
@@ -235,8 +241,31 @@ def _load_deployed_capital(db_path: str, exclude_date: Optional[str] = None) -> 
         conn.close()
 
 
+def _load_city_deployed_capital(db_path: str, city: str, target_date: str) -> float:
+    """Sum capital already deployed for a specific city + market date."""
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        total = 0.0
+        exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
+        ).fetchone()
+        if exists:
+            total = float(
+                conn.execute(
+                    "SELECT COALESCE(SUM(size_usd), 0) FROM order_log "
+                    "WHERE status = 'dry_run' AND (resolved IS NULL OR resolved = 0) "
+                    "AND market_date = ? AND city = ?",
+                    [target_date, city],
+                ).fetchone()[0]
+            )
+        return total
+    finally:
+        conn.close()
+
+
 # Maximum fraction of bankroll deployed across all active positions.
-MAX_PORTFOLIO_EXPOSURE = 0.40
+MAX_PORTFOLIO_EXPOSURE = 0.80
 
 # Per-tier side policy.
 # Tiers derived from CITY_ALLOCATIONS: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
@@ -271,6 +300,7 @@ def generate_signals(
     bankroll: float = 1000.0,
     extra_deployed: float = 0.0,
     model: Optional["BayesianTempModel"] = None,
+    max_city_spend: Optional[float] = None,
 ) -> dict:
     """
     Generate trade signals for a target date.
@@ -282,6 +312,7 @@ def generate_signals(
         - portfolio: deployed capital, remaining budget
 
     Pass a pre-fitted `model` to avoid re-fitting for the same city.
+    Pass `max_city_spend` to cap total spend for this city (allocation-based).
     """
     db_path = db_path or config.DB_PATH
 
@@ -304,19 +335,33 @@ def generate_signals(
     except ValueError as e:
         return {"error": str(e)}
 
-    # Portfolio-level constraint: how much capital is already deployed?
+    # Portfolio-level constraint: how much capital is already deployed for this date?
     # extra_deployed accounts for orders placed earlier in the same autoexec loop
-    deployed = _load_deployed_capital(db_path) + extra_deployed
+    deployed = _load_deployed_capital(db_path, target_date=target_date) + extra_deployed
     max_budget = bankroll * MAX_PORTFOLIO_EXPOSURE
     remaining_budget = max(0.0, max_budget - deployed)
 
+    # Per-city allocation cap: each city gets its fair share of the bankroll
+    if max_city_spend is not None:
+        remaining_budget = min(remaining_budget, max_city_spend)
+
     # Compute signals per bucket.
+    MAX_EDGE = 0.40  # Cap edge at 40% to prevent overconfidence-driven oversizing
     signals = []
     for b in market_buckets:
         our_prob = prediction["bucket_probs"].get(b["label"], 0.0)
         mkt_prob = b["yes_price"] or 0.0
         edge = our_prob - mkt_prob
-        kelly = kelly_fraction(our_prob, mkt_prob)
+
+        # Cap absolute edge for Kelly sizing to prevent extreme overconfidence
+        # from creating oversized positions. Clamp our_prob so |edge| <= MAX_EDGE.
+        clamped_prob = our_prob
+        if edge > MAX_EDGE:
+            clamped_prob = mkt_prob + MAX_EDGE
+        elif edge < -MAX_EDGE:
+            clamped_prob = mkt_prob - MAX_EDGE
+
+        kelly = kelly_fraction(clamped_prob, mkt_prob)
         raw_size = round(abs(kelly) * bankroll, 2)
         side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 

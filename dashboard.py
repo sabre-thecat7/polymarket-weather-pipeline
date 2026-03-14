@@ -561,22 +561,38 @@ def _render_city_signals(city, edge_by_lead, get_tradeable_dates_fn):
 # ── Section 5a: Exit Strategy Comparison ───────────────────────────
 
 
-def _simulate_exit_on_snapshots(order, snapshots):
-    """Simulate TP/SL exit for a single dry-run order using snapshot prices."""
+SLIPPAGE_PCT = 0.02  # 2% slippage (half typical bid-ask spread)
+
+
+def _simulate_exit_on_snapshots(order, snapshots, no_expiry=False):
+    """Simulate TP/SL exit for a single dry-run order using snapshot prices.
+
+    Critical: only uses snapshots AFTER order placement time to prevent
+    look-ahead bias. Entry price is the order's recorded price + slippage.
+
+    Args:
+        no_expiry: If True, remaining shares exit at last snapshot price
+            instead of binary resolution. Simulates selling before expiry.
+    """
     from trading.risk import compute_initial_tp_sl, trailing_distance
 
-    entry = order["price"]
+    # order_log.price is TOKEN-SPECIFIC: YES price for YES, NO price for NO
+    entry_raw = order["price"]
     side = order["side"]
     size = order["size_usd"]
+    order_ts = order.get("ts", "")
 
-    if entry < 0.03 or entry > 0.97:
+    entry = entry_raw * (1 + SLIPPAGE_PCT)  # Slippage worsens entry
+    entry = min(entry, 0.99)
+
+    if entry < 0.01 or entry > 0.99:
         return None
 
-    # For YES: fair value is 1.0 if the model said YES
-    # For NO: fair value is model's NO prob (1 - market price was entry for YES side)
-    # Approximate: use entry + edge if available, else estimate
-    edge = order.get("edge") or 0.10
-    fair_value = min(entry + abs(edge), 0.95)
+    slippage_cost = entry - entry_raw
+
+    # Fair value: entry + edge (edge is already signed correctly in order_log)
+    edge = abs(order.get("edge") or 0.10)
+    fair_value = min(entry + edge, 0.95)
 
     tp, sl = compute_initial_tp_sl(entry, fair_value, side)
 
@@ -584,38 +600,71 @@ def _simulate_exit_on_snapshots(order, snapshots):
     if shares < 1:
         return None
 
+    # Filter snapshots to only those AFTER order placement.
+    # Normalize timestamps: order_log uses "YYYY-MM-DD HH:MM:SS",
+    # market_snapshots uses "YYYY-MM-DDTHH:MM:SSZ". Replace space with T for comparison.
+    order_ts_norm = order_ts.replace(" ", "T") if order_ts else ""
+    post_entry = (
+        [s for s in snapshots if s.get("fetch_ts", "").replace("Z", "") > order_ts_norm]
+        if order_ts_norm
+        else snapshots
+    )
+    if len(post_entry) < 3:
+        return None
+
     trail_high = entry
     trail_sl = sl
     exit_type = "hold"
-    exit_price = None
+    remaining_shares = shares
+    exit_pnl = 0.0
+    partial_exits = 0
+    last_token_price = entry  # Track last valid price for no-expiry exit
 
-    for snap in snapshots:
-        # Get the bucket price from snapshot
+    for snap in post_entry:
         bucket_price = snap.get("price")
         if bucket_price is None or bucket_price <= 0 or bucket_price >= 1.0:
             continue
 
-        # For YES: track the YES token price directly
-        # For NO: we bought NO token, so our price is (1 - yes_price)
+        # Convert to our token price
         if side == "NO":
             token_price = 1.0 - bucket_price
         else:
             token_price = bucket_price
 
-        # TP check
-        if token_price >= tp:
-            exit_type = "tp_full"
-            exit_price = token_price
-            break
+        last_token_price = token_price
 
-        # SL check
-        if token_price <= trail_sl:
+        # SL check (before TP — protect capital first)
+        # sl=0 means disabled (lotto tier)
+        if sl and token_price <= trail_sl and remaining_shares > 0:
+            # Apply slippage on exit too
+            exit_p = token_price * (1 - SLIPPAGE_PCT)
+            exit_pnl += (exit_p - entry) * remaining_shares
+            remaining_shares = 0
             exit_type = "sl"
-            exit_price = token_price
             break
 
-        # Trailing stop update
-        if token_price > trail_high:
+        # TP check with partial exits
+        if token_price >= tp and remaining_shares > 0:
+            exit_p = token_price * (1 - SLIPPAGE_PCT)  # Slippage on sell
+            if partial_exits == 0:
+                # First TP: sell 75%, keep 25% as runners
+                exit_shares = remaining_shares * 0.75
+                exit_pnl += (exit_p - entry) * exit_shares
+                remaining_shares -= exit_shares
+                partial_exits += 1
+                exit_type = "tp_partial"
+                # Set runner targets
+                tp = min(token_price + 0.10, 0.95)
+                trail_sl = max(entry, trail_sl) if sl else 0  # Move SL to breakeven (if SL enabled)
+            else:
+                # Runner TP: exit remaining
+                exit_pnl += (exit_p - entry) * remaining_shares
+                remaining_shares = 0
+                exit_type = "tp_full"
+                break
+
+        # Trailing stop update (only if SL enabled)
+        if sl and token_price > trail_high:
             trail_high = token_price
             dist = trailing_distance(token_price)
             new_trail = trail_high - dist
@@ -624,41 +673,55 @@ def _simulate_exit_on_snapshots(order, snapshots):
             if token_price > entry + 0.05 and trail_sl < entry:
                 trail_sl = entry  # Move SL to breakeven
 
-    # Calculate P&L for each strategy
-    # Hold-to-resolution P&L (already in order)
+    # Handle remaining shares
     hold_pnl = order.get("pnl", 0)
-
-    if exit_price is not None:
-        # TP/SL exit P&L
-        exit_pnl = (exit_price - entry) * shares
-    else:
-        # No TP/SL triggered — same as hold
-        exit_type = "hold"
-        exit_pnl = hold_pnl
+    if remaining_shares > 0:
+        if no_expiry:
+            # Exit at last snapshot price (sell before expiry) with slippage
+            exit_p = last_token_price * (1 - SLIPPAGE_PCT)
+            exit_pnl += (exit_p - entry) * remaining_shares
+        else:
+            # Resolution payout for remaining shares (binary outcome)
+            won = order.get("won", 0)
+            resolution_price = 1.0 if won else 0.0
+            exit_pnl += (resolution_price - entry) * remaining_shares
 
     return {
         "city": order.get("city", "?"),
         "date": order["market_date"],
         "side": side,
         "bucket": order["bucket"],
-        "entry_price": entry,
+        "entry_price": round(entry, 4),
         "size_usd": size,
         "exit_type": exit_type,
         "exit_pnl": round(exit_pnl, 2),
         "hold_pnl": round(hold_pnl, 2),
         "pnl_diff": round(exit_pnl - hold_pnl, 2),
+        "slippage": round(slippage_cost * shares, 2),
     }
 
 
 def _render_exit_strategy(resolved):
-    """Render TP/SL vs Hold-to-Resolution comparison for dry-run orders."""
+    """Render TP/SL vs Hold-to-Resolution comparison for dry-run orders.
+
+    Shows three strategies:
+      1. Hold to resolution (binary outcome)
+      2. TP/SL with resolution (remaining shares resolve at 0/1)
+      3. TP/SL no-expiry (remaining shares sell at last market price)
+
+    Includes 2% slippage on all entries and exits.
+    Lotto trades (<10¢ entry) have SL disabled per tier policy.
+    """
     if not resolved or len(resolved) < 3:
         return
 
     from models.signals import _short_label
 
     st.subheader("Exit Strategy: TP/SL vs Hold")
-    st.caption("Simulates TP/SL exits on dry-run orders using real 10-min market snapshots.")
+    st.caption(
+        f"Simulates TP/SL exits using real 10-min snapshots. "
+        f"{SLIPPAGE_PCT:.0%} slippage on entry/exit. Lotto (<10¢) has no SL."
+    )
 
     conn = _conn()
     try:
@@ -668,7 +731,6 @@ def _render_exit_strategy(resolved):
             """
             SELECT city, market_date, bucket_label, fetch_ts, yes_price
             FROM market_snapshots
-            WHERE yes_price > 0.01 AND yes_price < 0.99
             ORDER BY fetch_ts
             """
         ).fetchall()
@@ -680,7 +742,8 @@ def _render_exit_strategy(resolved):
                 snap_cache[key] = []
             snap_cache[key].append({"fetch_ts": s["fetch_ts"], "price": s["yes_price"]})
 
-        trades = []
+        trades_expiry = []  # TP/SL with binary resolution for runners
+        trades_no_expiry = []  # TP/SL with market exit for runners
         for order in resolved:
             city = order.get("city", "NYC")
             mdate = order["market_date"]
@@ -688,43 +751,54 @@ def _render_exit_strategy(resolved):
 
             snap_list = snap_cache.get((city, mdate, bucket), [])
 
-            if len(snap_list) < 5:
+            # Need snapshots after order placement time
+            order_ts = order.get("ts", "")
+            order_ts_norm = order_ts.replace(" ", "T") if order_ts else ""
+            post_entry = (
+                [s for s in snap_list if s["fetch_ts"].replace("Z", "") > order_ts_norm]
+                if order_ts_norm
+                else snap_list
+            )
+
+            if len(post_entry) < 5:
                 continue
 
-            result = _simulate_exit_on_snapshots(order, snap_list)
-            if result:
-                trades.append(result)
+            result_expiry = _simulate_exit_on_snapshots(order, snap_list, no_expiry=False)
+            result_no_expiry = _simulate_exit_on_snapshots(order, snap_list, no_expiry=True)
+            if result_expiry:
+                trades_expiry.append(result_expiry)
+            if result_no_expiry:
+                trades_no_expiry.append(result_no_expiry)
     finally:
         conn.close()
 
-    if len(trades) < 3:
+    if len(trades_expiry) < 3:
         st.info(
-            f"Need more data: {len(trades)} orders have snapshot coverage. "
+            f"Need more data: {len(trades_expiry)} orders have snapshot coverage. "
             "Accumulating as snapshots are collected every 10 min."
         )
         return
 
-    df = pd.DataFrame(trades)
+    df = pd.DataFrame(trades_expiry)
+    df_ne = pd.DataFrame(trades_no_expiry) if trades_no_expiry else pd.DataFrame()
 
-    # Top-line metrics
+    # Top-line: 3-strategy comparison
     c1, c2, c3, c4, c5 = st.columns(5)
     total_exit = df["exit_pnl"].sum()
     total_hold = df["hold_pnl"].sum()
-    exit_wr = (df["exit_pnl"] > 0).mean()
-    hold_wr = (df["hold_pnl"] > 0).mean()
+    total_no_expiry = df_ne["exit_pnl"].sum() if len(df_ne) else 0
+    total_slippage = df["slippage"].sum()
 
     with c1:
         st.metric("Trades", len(df))
     with c2:
-        st.metric("TP/SL P&L", f"${total_exit:+,.2f}")
-    with c3:
         st.metric("Hold P&L", f"${total_hold:+,.2f}")
+    with c3:
+        st.metric("TP/SL (resolve)", f"${total_exit:+,.2f}")
     with c4:
-        diff = total_exit - total_hold
-        winner = "TP/SL" if diff > 0 else "Hold"
-        st.metric("Difference", f"${diff:+,.2f}", delta=f"{winner} wins")
+        st.metric("TP/SL (no-expiry)", f"${total_no_expiry:+,.2f}")
     with c5:
-        st.metric("TP/SL Win%", f"{exit_wr:.0%}", delta=f"Hold: {hold_wr:.0%}")
+        st.metric("Total Slippage", f"-${total_slippage:,.2f}")
 
     tab_type, tab_side, tab_city, tab_detail = st.tabs(
         ["By Exit Type", "By Side", "By City", "Trade Detail"]
@@ -733,7 +807,12 @@ def _render_exit_strategy(resolved):
     with tab_type:
         et = (
             df.groupby("exit_type")
-            .agg(n=("exit_pnl", "count"), pnl=("exit_pnl", "sum"), hold=("hold_pnl", "sum"))
+            .agg(
+                n=("exit_pnl", "count"),
+                pnl=("exit_pnl", "sum"),
+                hold=("hold_pnl", "sum"),
+                slip=("slippage", "sum"),
+            )
             .reset_index()
             .sort_values("pnl", ascending=False)
         )
@@ -742,31 +821,38 @@ def _render_exit_strategy(resolved):
         et_display["pnl"] = et_display["pnl"].map(lambda x: f"${x:+,.2f}")
         et_display["hold"] = et_display["hold"].map(lambda x: f"${x:+,.2f}")
         et_display["avg"] = et_display["avg"].map(lambda x: f"${x:+,.2f}")
-        et_display.columns = ["Exit Type", "Trades", "TP/SL P&L", "Hold P&L", "Avg"]
+        et_display["slip"] = et_display["slip"].map(lambda x: f"-${x:,.2f}")
+        et_display.columns = ["Exit Type", "Trades", "TP/SL P&L", "Hold P&L", "Avg", "Slippage"]
         st.dataframe(et_display, use_container_width=True, hide_index=True)
 
     with tab_side:
-        side_data = (
-            df.groupby("side")
-            .agg(
-                n=("exit_pnl", "count"), exit_pnl=("exit_pnl", "sum"), hold_pnl=("hold_pnl", "sum")
+        # Build side comparison with all 3 strategies
+        rows = []
+        for side in ["YES", "NO"]:
+            s_df = df[df["side"] == side]
+            s_ne = df_ne[df_ne["side"] == side] if len(df_ne) else pd.DataFrame()
+            if len(s_df) == 0:
+                continue
+            rows.append(
+                {
+                    "Side": side,
+                    "Trades": len(s_df),
+                    "Hold P&L": f"${s_df['hold_pnl'].sum():+,.2f}",
+                    "TP/SL (resolve)": f"${s_df['exit_pnl'].sum():+,.2f}",
+                    "TP/SL (no-expiry)": f"${s_ne['exit_pnl'].sum():+,.2f}" if len(s_ne) else "N/A",
+                    "Slippage": f"-${s_df['slippage'].sum():,.2f}",
+                }
             )
-            .reset_index()
-        )
-        side_data["diff"] = side_data["exit_pnl"] - side_data["hold_pnl"]
-        side_data["winner"] = side_data["diff"].map(lambda x: "TP/SL" if x > 0 else "Hold")
-        sd = side_data.copy()
-        sd["exit_pnl"] = sd["exit_pnl"].map(lambda x: f"${x:+,.2f}")
-        sd["hold_pnl"] = sd["hold_pnl"].map(lambda x: f"${x:+,.2f}")
-        sd["diff"] = sd["diff"].map(lambda x: f"${x:+,.2f}")
-        sd.columns = ["Side", "Trades", "TP/SL P&L", "Hold P&L", "Diff", "Winner"]
-        st.dataframe(sd, use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
     with tab_city:
         city_data = (
             df.groupby("city")
             .agg(
-                n=("exit_pnl", "count"), exit_pnl=("exit_pnl", "sum"), hold_pnl=("hold_pnl", "sum")
+                n=("exit_pnl", "count"),
+                exit_pnl=("exit_pnl", "sum"),
+                hold_pnl=("hold_pnl", "sum"),
+                slip=("slippage", "sum"),
             )
             .reset_index()
         )
@@ -777,7 +863,8 @@ def _render_exit_strategy(resolved):
         cd["exit_pnl"] = cd["exit_pnl"].map(lambda x: f"${x:+,.2f}")
         cd["hold_pnl"] = cd["hold_pnl"].map(lambda x: f"${x:+,.2f}")
         cd["diff"] = cd["diff"].map(lambda x: f"${x:+,.2f}")
-        cd.columns = ["City", "Trades", "TP/SL P&L", "Hold P&L", "Diff", "Winner"]
+        cd["slip"] = cd["slip"].map(lambda x: f"-${x:,.2f}")
+        cd.columns = ["City", "Trades", "TP/SL P&L", "Hold P&L", "Slippage", "Diff", "Winner"]
         st.dataframe(cd, use_container_width=True, hide_index=True)
 
     with tab_detail:
@@ -793,12 +880,14 @@ def _render_exit_strategy(resolved):
                 "exit_pnl",
                 "hold_pnl",
                 "pnl_diff",
+                "slippage",
             ]
         ].copy()
         detail["entry_price"] = detail["entry_price"].map(lambda x: f"${x:.2f}")
         detail["exit_pnl"] = detail["exit_pnl"].map(lambda x: f"${x:+,.2f}")
         detail["hold_pnl"] = detail["hold_pnl"].map(lambda x: f"${x:+,.2f}")
         detail["pnl_diff"] = detail["pnl_diff"].map(lambda x: f"${x:+,.2f}")
+        detail["slippage"] = detail["slippage"].map(lambda x: f"-${x:.2f}")
         detail.columns = [
             "City",
             "Date",
@@ -810,6 +899,7 @@ def _render_exit_strategy(resolved):
             "TP/SL P&L",
             "Hold P&L",
             "Diff",
+            "Slippage",
         ]
         st.dataframe(
             detail.sort_values("Date", ascending=False),
@@ -854,7 +944,11 @@ def render_dry_pnl():
     with c4:
         st.metric("Orders", f"{len(resolved)} / {len(rows)}", delta=f"{pending} pending")
 
-    tab_city, tab_side, tab_recent = st.tabs(["By City", "By Side", "Recent Orders"])
+    pending_orders = [r for r in rows if not r.get("resolved")]
+
+    tab_city, tab_side, tab_recent, tab_pending = st.tabs(
+        ["By City", "By Side", "Recent Orders", f"Pending ({len(pending_orders)})"]
+    )
 
     with tab_city:
         _render_pnl_by_city(resolved)
@@ -864,6 +958,9 @@ def render_dry_pnl():
 
     with tab_recent:
         _render_recent_orders(resolved)
+
+    with tab_pending:
+        _render_pending_orders(pending_orders)
 
     # Cumulative P&L chart
     dates = sorted(set(r["market_date"] for r in resolved))
@@ -991,6 +1088,103 @@ def _render_recent_orders(resolved):
 
     html += "</table>"
     st.markdown(html, unsafe_allow_html=True)
+
+
+def _render_pending_orders(pending):
+    if not pending:
+        st.info("No pending orders.")
+        return
+
+    # Group by market_date
+    dates = sorted(set(r["market_date"] for r in pending))
+
+    # Load latest snapshot prices for unrealized P&L
+    conn = _conn()
+    try:
+        snap_prices = {}
+        for r in pending:
+            key = (r["city"], r["market_date"], r["bucket"])
+            if key not in snap_prices:
+                row = conn.execute(
+                    """SELECT yes_price FROM market_snapshots
+                       WHERE city = ? AND market_date = ?
+                         AND bucket_label LIKE ?
+                       ORDER BY fetch_ts DESC LIMIT 1""",
+                    (r["city"], r["market_date"], f"%{r['bucket']}%"),
+                ).fetchone()
+                snap_prices[key] = row[0] if row else None
+    finally:
+        conn.close()
+
+    total_size = sum(r["size_usd"] for r in pending)
+    total_unrealized = 0
+    enriched = []
+    for r in pending:
+        key = (r["city"], r["market_date"], r["bucket"])
+        yes_px = snap_prices.get(key)
+        if yes_px is not None:
+            curr = yes_px if r["side"] == "YES" else round(1 - yes_px, 3)
+            move = curr - r["price"]
+            shares = r["size_usd"] / r["price"] if r["price"] > 0 else 0
+            unrealized = shares * move
+            total_unrealized += unrealized
+        else:
+            curr = None
+            move = None
+            unrealized = None
+        enriched.append({**r, "curr": curr, "move": move, "unrealized": unrealized})
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        color = "normal" if total_unrealized >= 0 else "inverse"
+        st.metric("Unrealized P&L", f"${total_unrealized:+,.0f}", delta_color=color)
+    with c2:
+        st.metric("Pending Orders", len(pending))
+    with c3:
+        st.metric("Capital Deployed", f"${total_size:,.0f}")
+
+    for d in dates:
+        day_orders = [r for r in enriched if r["market_date"] == d]
+        day_pnl = sum(r["unrealized"] or 0 for r in day_orders)
+        st.subheader(f"{d}  ({len(day_orders)} orders, ${day_pnl:+,.0f} unrealized)")
+
+        html = '<table style="width:100%; border-collapse:collapse; font-size:13px;">'
+        html += '<tr style="border-bottom:2px solid #444;">'
+        for hdr in ["City", "Side", "Bucket", "Entry", "Current", "Move", "Size", "Unreal. P&L"]:
+            html += f'<th style="text-align:left; padding:5px 6px;">{hdr}</th>'
+        html += "</tr>"
+
+        for r in sorted(day_orders, key=lambda x: (x["city"], x["bucket"])):
+            if r["curr"] is not None:
+                move_val = r["move"]
+                color = (
+                    "#4CAF50" if move_val > 0.005 else ("#F44336" if move_val < -0.005 else "#888")
+                )
+                curr_str = f"${r['curr']:.3f}"
+                move_str = f"{move_val:+.3f}"
+                upnl = r["unrealized"]
+                upnl_str = f"${upnl:+,.0f}"
+                upnl_color = "#4CAF50" if upnl > 0 else ("#F44336" if upnl < 0 else "#888")
+            else:
+                color = "#888"
+                curr_str = "—"
+                move_str = "—"
+                upnl_str = "—"
+                upnl_color = "#888"
+
+            html += '<tr style="border-bottom:1px solid #333;">'
+            html += f'<td style="padding:3px 6px;">{r.get("city", "")}</td>'
+            html += f'<td style="padding:3px 6px;">{r["side"]}</td>'
+            html += f'<td style="padding:3px 6px;">{r["bucket"]}</td>'
+            html += f'<td style="padding:3px 6px;">${r["price"]:.3f}</td>'
+            html += f'<td style="padding:3px 6px; color:{color};">{curr_str}</td>'
+            html += f'<td style="padding:3px 6px; color:{color}; font-weight:bold;">{move_str}</td>'
+            html += f'<td style="padding:3px 6px;">${r["size_usd"]:.0f}</td>'
+            html += f'<td style="padding:3px 6px; color:{upnl_color}; font-weight:bold;">{upnl_str}</td>'
+            html += "</tr>"
+
+        html += "</table>"
+        st.markdown(html, unsafe_allow_html=True)
 
 
 # ── Section 6: Backtest Performance ─────────────────────────────────

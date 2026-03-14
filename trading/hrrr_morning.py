@@ -202,11 +202,15 @@ def generate_hrrr_signals(city: str = "NYC") -> dict:
             },
         }
 
-    # Size: min of tier max and remaining exposure limits
-    size = tier_cfg["max_size"]
-
     # Edge = model prob - market price
     edge = top_prob - entry_price
+
+    # Kelly sizing: fraction of bankroll, capped at 25%
+    kelly = min(0.25, edge / (1 - entry_price)) if entry_price < 1.0 else 0.0
+    kelly_size = abs(kelly) * config.BANKROLL
+
+    # Size: min of Kelly-optimal size and tier max (Kelly actually limits when smaller)
+    size = min(kelly_size, tier_cfg["max_size"])
 
     signal = {
         "bucket": _short_label(top_label),
@@ -215,7 +219,7 @@ def generate_hrrr_signals(city: str = "NYC") -> dict:
         "our_prob": round(top_prob, 4),
         "mkt_prob": round(entry_price, 4),
         "edge": round(edge, 4),
-        "kelly": round(min(0.25, edge / (1 - entry_price)), 4),
+        "kelly": round(kelly, 4),
         "size_usd": round(size, 2),
         "tier": tier_name.lower(),
         "hrrr_tier": tier_name,

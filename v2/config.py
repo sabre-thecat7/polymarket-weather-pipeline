@@ -1,0 +1,56 @@
+"""V2-specific configuration: Redis, streams, TTLs."""
+
+import os
+
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+
+# ── Redis key schema (prefix: "pm:" for polymarket) ──────────────────
+
+# HASH keys — structured state
+KEY_PRICES = "pm:prices:{token_id}"  # {yes, no, ts, city, bucket, market_date}
+KEY_OBS = "pm:obs:{city}"  # {max_so_far, latest_temp, latest_time}
+KEY_MODEL = "pm:model:{city}"  # {intercept, beta_json, gamma_json, ...}
+KEY_RISK = "pm:risk:state"  # {daily_pnl, open_count, consecutive_sl}
+KEY_FORECASTS = "pm:forecasts:{city}:{date}"  # {model_name: temp, ...}
+KEY_ENSEMBLE = "pm:ensemble:{city}:{date}"  # {spread, mean, ts}
+KEY_MARKET = "pm:market:{city}:{date}"  # {bucket_label: yes_price, ...}
+
+# SET keys
+KEY_POSITIONS_OPEN = "pm:positions:open"  # set of position IDs
+KEY_TOKENS_ACTIVE = "pm:tokens:active"  # set of clob_token_yes IDs
+
+# LIST keys
+KEY_SIGNAL_LOG = "pm:signals:v2"  # recent V2 signals for dashboard
+
+# ── Redis Streams (event channels) ───────────────────────────────────
+
+STREAM_FORECAST = "pm:stream:forecast:{city}"
+STREAM_STATION = "pm:stream:station:{city}"
+STREAM_ENSEMBLE = "pm:stream:ensemble:{city}"
+STREAM_MARKET = "pm:stream:market:{city}:{date}"
+STREAM_BOOK = "pm:stream:book:{token_id}"
+STREAM_MODEL = "pm:stream:model:{city}"
+
+# ── TTLs (seconds) ───────────────────────────────────────────────────
+
+TTL_PRICES = 120  # Price data stale after 2min (websocket refreshes sub-second)
+TTL_OBS = 900  # Station obs stale after 15min
+TTL_FORECASTS = 7200  # Forecast cache: 2 hours
+TTL_ENSEMBLE = 7200
+TTL_MARKET = 300  # REST-polled market prices: 5 min
+
+# Stream trimming — cap memory usage
+STREAM_MAXLEN = 10_000
+
+# ── Timing ───────────────────────────────────────────────────────────
+
+SYNC_BRIDGE_INTERVAL = 60  # Sync SQLite → Redis every 60s
+TRAINER_INTERVAL = 6 * 3600  # Refit models every 6 hours
+WS_RECONNECT_BASE = 5  # Initial reconnect delay (seconds)
+WS_RECONNECT_MAX = 60  # Max reconnect delay
+WS_HEARTBEAT = 30  # Ping interval
+
+# ── Polymarket CLOB websocket ────────────────────────────────────────
+
+CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+CLOB_REST_URL = "https://clob.polymarket.com"
