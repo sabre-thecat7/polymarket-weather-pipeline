@@ -579,7 +579,7 @@ def _build_sim_kpi_row(run, trades_df):
 
     cards = [
         (
-            "Portfolio Value",
+            "TP/SL Net Value",
             f"${portfolio_value:,.0f}",
             f"{bankroll_roi:+.0f}% on ${BANKROLL:,.0f}",
             "success" if portfolio_value > BANKROLL else "danger",
