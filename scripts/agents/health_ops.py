@@ -237,6 +237,23 @@ def run(resolve=False, as_json=False):
 
         resolve_dry_orders()
     report["dry_pnl"] = get_dry_pnl(conn)
+
+    # Spot-check all resolved orders for resolution source disagreements
+    from trading.dry_pnl import spot_check
+
+    disagreements = spot_check(check_all=True)
+    report["spot_check"] = {
+        "status": "WARN" if disagreements else "OK",
+        "disagreements": len(disagreements),
+        "details": [
+            {
+                "city": d["city"],
+                "date": d["date"],
+                "buckets": d["buckets"],
+            }
+            for d in disagreements
+        ],
+    }
     conn.close()
     statuses = []
     for section in ["collectors", "tables"]:
@@ -245,6 +262,7 @@ def run(resolve=False, as_json=False):
                 statuses.append(v["status"])
     statuses.append(report["scheduler"].get("status", "OK"))
     statuses.append(report["celsius_flow"].get("status", "OK"))
+    statuses.append(report.get("spot_check", {}).get("status", "OK"))
     if "CRIT" in statuses:
         report["overall"] = "CRITICAL"
         exit_code = 2
@@ -299,6 +317,18 @@ def _print_report(r):
             print("  By Side:")
             for side, s in pnl["by_side"].items():
                 print(f"    {side}: {s['trades']} trades, {s['win_pct']}% win, ${s['pnl']:+,.2f}")
+    sc = r.get("spot_check", {})
+    if sc:
+        print(f"\n--- Spot Check: {sc.get('status', '?')} ---")
+        n = sc.get("disagreements", 0)
+        if n > 0:
+            print(f"  {n} resolution source disagreement(s):")
+            for d in sc.get("details", []):
+                buckets = d.get("buckets", {})
+                parts = [f"{src}={b}" for src, b in buckets.items()]
+                print(f"    {d['city']} {d['date']}: {', '.join(parts)}")
+        else:
+            print("  All resolution sources agree")
 
 
 if __name__ == "__main__":

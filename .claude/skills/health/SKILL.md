@@ -23,5 +23,9 @@ Run a health check on the polymarket weather trading pipeline and resolve dry-ru
    - By city: which cities are profitable
    - Flag any anomalies (e.g., °F temps in °C city orders, unreasonably large P&L)
 5. Check for newly pending orders that could resolve and explain why they haven't yet
-6. Take corrective actions based on the findings, such as restarting processes, rehydrating data, or addressing budget violations
-7. Run `python -m scripts.daily_summary` for today's D-0 trading summary (resolved trades, new orders, P&L by city with YES/NO split)
+6. Run `python -m trading.dry_pnl --check --all` to spot-check resolution source disagreements:
+   - If any Polymarket vs WU disagreements found, investigate — these affect P&L accuracy
+   - Station-only disagreements are expected (station data is less reliable than WU/Polymarket)
+   - For specific city-dates: `python -m trading.dry_pnl --check <City> <YYYY-MM-DD>`
+7. Take corrective actions based on the findings, such as restarting processes, rehydrating data, or addressing budget violations
+8. Run `python -m scripts.daily_summary` for today's D-0 trading summary (resolved trades, new orders, P&L by city with YES/NO split)

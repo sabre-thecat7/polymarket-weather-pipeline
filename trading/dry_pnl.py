@@ -150,29 +150,55 @@ def resolve_dry_orders():
         city_stations[name] = cfg.get("primary_station")
         city_celsius[name] = cfg.get("temperature_unit") == "celsius"
 
-    # --- Primary source: WU data (matches Polymarket resolution) ---
     # Collect unique (city, date) pairs that need resolution
-    # IMPORTANT: Only resolve if the market_date has fully ended in the city's
-    # local timezone. Using system date would prematurely resolve orders for
-    # cities ahead of UTC (e.g., Tel Aviv UTC+2, Tokyo UTC+9).
     city_dates_needed = set()
     for order in orders:
         o = dict(order)
         city = o.get("city") or "NYC"
-        tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
-        try:
-            from zoneinfo import ZoneInfo
+        city_dates_needed.add((city, o["market_date"]))
 
-            city_now = datetime.now(ZoneInfo(tz_name))
-            city_today = city_now.date().isoformat()
-        except Exception:
-            city_today = date.today().isoformat()
-        if o["market_date"] < city_today:
-            city_dates_needed.add((city, o["market_date"]))
+    # --- PRIMARY: Polymarket market snapshot resolution ---
+    # If a bucket has yes_price >= 0.95 in latest snapshot, market is resolved.
+    # This is the ground truth — it's what Polymarket actually settled on.
+    from models.signals import _short_label
 
-    # First, check wu_daily table (populated by wu_collector with correct units)
+    polymarket_resolved = {}  # (city, date) → winning_bucket (short label)
+    for city, mdate in city_dates_needed:
+        row = conn.execute(
+            """
+            SELECT bucket_label, yes_price
+            FROM market_snapshots
+            WHERE city = ? AND market_date = ?
+              AND fetch_ts = (SELECT MAX(fetch_ts) FROM market_snapshots
+                              WHERE city = ? AND market_date = ?)
+            ORDER BY yes_price DESC
+            LIMIT 1
+            """,
+            [city, mdate, city, mdate],
+        ).fetchone()
+        if row and row["yes_price"] is not None and row["yes_price"] >= 0.95:
+            polymarket_resolved[(city, mdate)] = _short_label(row["bucket_label"])
+
+    # --- SECONDARY: WU data (for temp recording, and fallback resolution) ---
+    # Only needed for city-dates NOT resolved by Polymarket snapshots.
+    # Also respect city timezone to avoid premature resolution.
+    city_dates_for_wu = set()
+    for city, mdate in city_dates_needed:
+        if (city, mdate) not in polymarket_resolved:
+            tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+            try:
+                from zoneinfo import ZoneInfo
+
+                city_now = datetime.now(ZoneInfo(tz_name))
+                city_today = city_now.date().isoformat()
+            except Exception:
+                city_today = date.today().isoformat()
+            if mdate < city_today:
+                city_dates_for_wu.add((city, mdate))
+
+    # Check wu_daily table (populated by wu_collector with correct units)
     wu_actuals = {}  # (city, date) → {"temp": float, "source": str}
-    for city, obs_date in city_dates_needed:
+    for city, obs_date in city_dates_for_wu:
         station = city_stations.get(city)
         if not station:
             continue
@@ -184,7 +210,7 @@ def resolve_dry_orders():
             wu_actuals[(city, obs_date)] = {"temp": row["max_temp"], "source": "wu_daily"}
 
     # For any city-dates not in wu_daily, try live WU API
-    for city, obs_date in city_dates_needed:
+    for city, obs_date in city_dates_for_wu:
         if (city, obs_date) in wu_actuals:
             continue
         station = city_stations.get(city)
@@ -219,7 +245,7 @@ def resolve_dry_orders():
 
     # Hourly obs fallback for missing station_daily
     needed = set()
-    for city, obs_date in city_dates_needed:
+    for city, obs_date in city_dates_for_wu:
         station = city_stations.get(city)
         if station and (city, obs_date) not in wu_actuals:
             key = (station, obs_date)
@@ -237,6 +263,7 @@ def resolve_dry_orders():
             station_actuals[(station, obs_date)] = {"f": row["mx_f"], "c": row["mx_c"]}
 
     resolved_count = 0
+    polymarket_count = 0
     wu_count = 0
     fallback_count = 0
 
@@ -244,31 +271,39 @@ def resolve_dry_orders():
         o = dict(order)
         city = o.get("city") or "NYC"
         station = city_stations.get(city)
-        if not station:
-            continue
-
         is_c = city_celsius.get(city, False)
         actual_temp = None
         resolution_source = None
+        bucket_hit = None
 
-        # Try WU data first (matches Polymarket resolution)
-        wu_data = wu_actuals.get((city, o["market_date"]))
-        if wu_data is not None:
-            actual_temp = wu_data["temp"]
-            resolution_source = wu_data["source"]  # "wu_daily" or "wu_api"
-            wu_count += 1
+        # --- Priority 1: Polymarket snapshot resolution (ground truth) ---
+        pm_winner = polymarket_resolved.get((city, o["market_date"]))
+        if pm_winner is not None:
+            # Market resolved: check if this order's bucket is the winner
+            bucket_hit = o["bucket"] == pm_winner
+            resolution_source = "polymarket"
+            polymarket_count += 1
+            # Try to record actual temp from WU for reference (optional)
+            wu_data = wu_actuals.get((city, o["market_date"]))
+            if wu_data:
+                actual_temp = wu_data["temp"]
         else:
-            # Fallback: station_daily / hourly obs
-            sdata = station_actuals.get((station, o["market_date"]))
-            if sdata is not None:
-                if is_c:
-                    # International city: MUST use °C column.
-                    # Never fall through to °F — that's a unit bug.
-                    if sdata["c"] is not None:
-                        actual_temp = sdata["c"]
-                    else:
-                        # °C not available — convert from °F as last resort
-                        if sdata["f"] is not None:
+            # --- Priority 2: WU data ---
+            if not station:
+                continue
+            wu_data = wu_actuals.get((city, o["market_date"]))
+            if wu_data is not None:
+                actual_temp = wu_data["temp"]
+                resolution_source = wu_data["source"]  # "wu_daily" or "wu_api"
+                wu_count += 1
+            else:
+                # --- Priority 3: station_daily / hourly obs ---
+                sdata = station_actuals.get((station, o["market_date"]))
+                if sdata is not None:
+                    if is_c:
+                        if sdata["c"] is not None:
+                            actual_temp = sdata["c"]
+                        elif sdata["f"] is not None:
                             actual_temp = _f_to_c(sdata["f"])
                             log.warning(
                                 "Station fallback for %s %s: max_temp_c is NULL, "
@@ -279,17 +314,17 @@ def resolve_dry_orders():
                                 actual_temp,
                             )
                         else:
-                            continue  # No usable data
-                else:
-                    actual_temp = sdata["f"]
-                resolution_source = "station_daily"
-                fallback_count += 1
+                            continue
+                    else:
+                        actual_temp = sdata["f"]
+                    resolution_source = "station_daily"
+                    fallback_count += 1
 
-        if actual_temp is None:
-            continue  # not yet resolved
+            if actual_temp is None:
+                continue  # not yet resolved
 
-        # Determine if the bet won
-        bucket_hit = _bucket_contains_temp(o["bucket"], actual_temp)
+            # Determine if the bet won (WU/station path)
+            bucket_hit = _bucket_contains_temp(o["bucket"], actual_temp)
 
         if o["side"] == "YES":
             won = bucket_hit
@@ -309,7 +344,12 @@ def resolve_dry_orders():
             pnl = -size
 
         # Find actual bucket label
-        actual_bucket = _temp_to_bucket_label(actual_temp, o["market_date"], city, conn)
+        if pm_winner is not None:
+            actual_bucket = pm_winner
+        elif actual_temp is not None:
+            actual_bucket = _temp_to_bucket_label(actual_temp, o["market_date"], city, conn)
+        else:
+            actual_bucket = None
 
         conn.execute(
             """
@@ -333,7 +373,7 @@ def resolve_dry_orders():
     conn.close()
     print(
         f"Resolved {resolved_count} dry-run orders "
-        f"(WU API: {wu_count}, station fallback: {fallback_count})."
+        f"(Polymarket: {polymarket_count}, WU: {wu_count}, station fallback: {fallback_count})."
     )
 
 
@@ -643,9 +683,253 @@ def compare_resolution_sources():
     conn.close()
 
 
+def spot_check(city=None, market_date=None, check_all=False):
+    """Spot-check resolved orders against all resolution sources.
+
+    Shows side-by-side comparison of Polymarket, WU, and station data
+    for a specific city-date or flags all disagreements.
+
+    Usage:
+        python -m trading.dry_pnl --check Dallas 2026-03-10
+        python -m trading.dry_pnl --check --all
+    """
+    from models.signals import _short_label
+
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+
+    city_stations = {}
+    city_celsius = {}
+    for name, cfg in config.CITIES.items():
+        city_stations[name] = cfg.get("primary_station")
+        city_celsius[name] = cfg.get("temperature_unit") == "celsius"
+
+    # Get resolved orders to check
+    if check_all:
+        orders = conn.execute(
+            """SELECT id, market_date, bucket, side, price, size_usd, city,
+                      won, pnl, resolution_source, actual_temp, actual_bucket
+               FROM order_log
+               WHERE status = 'dry_run' AND resolved = 1
+               ORDER BY market_date, city"""
+        ).fetchall()
+    elif city and market_date:
+        orders = conn.execute(
+            """SELECT id, market_date, bucket, side, price, size_usd, city,
+                      won, pnl, resolution_source, actual_temp, actual_bucket
+               FROM order_log
+               WHERE status = 'dry_run' AND resolved = 1
+                     AND city = ? AND market_date = ?
+               ORDER BY id""",
+            [city, market_date],
+        ).fetchall()
+    else:
+        print("Usage: --check <city> <date>  or  --check --all")
+        conn.close()
+        return []
+
+    if not orders:
+        print(f"No resolved orders found{f' for {city} {market_date}' if city else ''}.")
+        conn.close()
+        return []
+
+    # Collect unique city-dates
+    city_dates = sorted(set((o["city"] or "NYC", o["market_date"]) for o in orders))
+
+    # Gather all resolution sources for each city-date
+    source_data = {}
+    for c, d in city_dates:
+        station = city_stations.get(c)
+        is_c = city_celsius.get(c, False)
+        sources = {}
+
+        # 1. Polymarket snapshot
+        row = conn.execute(
+            """SELECT bucket_label, yes_price
+               FROM market_snapshots
+               WHERE city = ? AND market_date = ?
+                 AND fetch_ts = (SELECT MAX(fetch_ts) FROM market_snapshots
+                                 WHERE city = ? AND market_date = ?)
+               ORDER BY yes_price DESC LIMIT 1""",
+            [c, d, c, d],
+        ).fetchone()
+        if row and row["yes_price"] is not None and row["yes_price"] >= 0.95:
+            sources["polymarket"] = {
+                "bucket": _short_label(row["bucket_label"]),
+                "confidence": row["yes_price"],
+            }
+
+        # 2. WU daily
+        if station:
+            row = conn.execute(
+                "SELECT max_temp, units FROM wu_daily WHERE station = ? AND date = ?",
+                [station, d],
+            ).fetchone()
+            if row and row["max_temp"] is not None:
+                temp = row["max_temp"]
+                sources["wu_daily"] = {"temp": temp, "units": row["units"]}
+
+        # 3. WU API (live — only if not already in wu_daily)
+        if station and "wu_daily" not in sources:
+            units = "m" if is_c else "e"
+            wu_temp = fetch_wu_daily_max(station, d, units=units)
+            if wu_temp is not None:
+                if is_c and wu_temp > 60:
+                    wu_temp = _f_to_c(wu_temp)
+                sources["wu_api"] = {"temp": wu_temp}
+
+        # 4. Station daily
+        if station:
+            row = conn.execute(
+                "SELECT max_temp_f, max_temp_c FROM station_daily WHERE station = ? AND date = ?",
+                [station, d],
+            ).fetchone()
+            if row:
+                if is_c and row["max_temp_c"] is not None:
+                    sources["station"] = {"temp": row["max_temp_c"], "unit": "°C"}
+                elif row["max_temp_f"] is not None:
+                    sources["station"] = {"temp": row["max_temp_f"], "unit": "°F"}
+
+        source_data[(c, d)] = sources
+
+    # Analyze disagreements
+    disagreements = []
+    for c, d in city_dates:
+        sources = source_data[(c, d)]
+        is_c = city_celsius.get(c, False)
+
+        # Determine winning bucket per source
+        buckets_by_source = {}
+        if "polymarket" in sources:
+            buckets_by_source["polymarket"] = sources["polymarket"]["bucket"]
+
+        for src_name in ["wu_daily", "wu_api", "station"]:
+            if src_name in sources:
+                temp = sources[src_name]["temp"]
+                # Find which bucket this temp falls in using market snapshot labels
+                snap_rows = conn.execute(
+                    """SELECT DISTINCT bucket_label FROM market_snapshots
+                       WHERE city = ? AND market_date = ?""",
+                    [c, d],
+                ).fetchall()
+                for sr in snap_rows:
+                    short = _short_label(sr["bucket_label"])
+                    if _bucket_contains_temp(short, temp):
+                        buckets_by_source[src_name] = short
+                        break
+
+        # Check for disagreements
+        unique_buckets = set(buckets_by_source.values())
+        if len(unique_buckets) > 1:
+            disagreements.append(
+                {
+                    "city": c,
+                    "date": d,
+                    "sources": sources,
+                    "buckets": buckets_by_source,
+                }
+            )
+
+    # Print results
+    if city and market_date and not check_all:
+        # Detailed view for single city-date
+        c, d = city, market_date
+        sources = source_data.get((c, d), {})
+        print("=" * 65)
+        print(f"  SPOT CHECK: {c} {d}")
+        print("=" * 65)
+
+        print("\n--- Resolution Sources ---")
+        if "polymarket" in sources:
+            pm = sources["polymarket"]
+            print(f"  Polymarket:  {pm['bucket']} (confidence: {pm['confidence']:.0%})")
+        else:
+            print("  Polymarket:  not resolved")
+        for src in ["wu_daily", "wu_api", "station"]:
+            if src in sources:
+                s = sources[src]
+                unit = s.get("unit") or s.get("units") or ("°C" if city_celsius.get(c) else "°F")
+                print(f"  {src:<12}  {s['temp']:.1f}{unit}")
+
+        # Check disagreements for this city-date
+        this_disagree = [x for x in disagreements if x["city"] == c and x["date"] == d]
+        if this_disagree:
+            dd = this_disagree[0]
+            print("\n  ⚠ DISAGREEMENT:")
+            for src, bucket in dd["buckets"].items():
+                print(f"    {src}: {bucket}")
+        else:
+            print("\n  ✓ All sources agree")
+
+        print(f"\n--- Orders ({len(orders)}) ---")
+        print(
+            f"  {'ID':>5} {'Side':<4} {'Bucket':<10} {'Price':>6} {'Size':>7} "
+            f"{'Won':>4} {'P&L':>10} {'Source'}"
+        )
+        print("  " + "-" * 60)
+        total_pnl = 0
+        for o in orders:
+            won_str = "W" if o["won"] else "L"
+            total_pnl += o["pnl"]
+            print(
+                f"  {o['id']:>5} {o['side']:<4} {o['bucket']:<10} "
+                f"${o['price']:>5.3f} ${o['size_usd']:>6.0f} "
+                f"{won_str:>4} ${o['pnl']:>+9.2f} {o['resolution_source']}"
+            )
+        print(f"\n  Net P&L: ${total_pnl:+,.2f}")
+    else:
+        # Summary view for --all
+        print("=" * 65)
+        print("  SPOT CHECK: ALL RESOLVED ORDERS")
+        print("=" * 65)
+        print(f"\n  City-dates checked: {len(city_dates)}")
+        print(f"  Disagreements found: {len(disagreements)}")
+
+        if disagreements:
+            print(f"\n--- Disagreements ({len(disagreements)}) ---")
+            print(f"  {'City':<12} {'Date':<12} {'Polymarket':<12} {'WU':<12} {'Station':<12}")
+            print("  " + "-" * 58)
+
+            flagged_orders = []
+            for dd in disagreements:
+                pm_b = dd["buckets"].get("polymarket", "-")
+                wu_b = dd["buckets"].get("wu_daily", dd["buckets"].get("wu_api", "-"))
+                st_b = dd["buckets"].get("station", "-")
+                print(f"  {dd['city']:<12} {dd['date']:<12} {pm_b:<12} {wu_b:<12} {st_b:<12}")
+                # Find affected orders and compute P&L impact
+                affected = [
+                    o
+                    for o in orders
+                    if (o["city"] or "NYC") == dd["city"] and o["market_date"] == dd["date"]
+                ]
+                for o in affected:
+                    flagged_orders.append(o)
+
+            if flagged_orders:
+                flagged_pnl = sum(o["pnl"] for o in flagged_orders)
+                print(
+                    f"\n  Orders in disagreement zones: {len(flagged_orders)}, "
+                    f"P&L at risk: ${flagged_pnl:+,.2f}"
+                )
+        else:
+            print("\n  ✓ All resolution sources agree across all city-dates.")
+
+    conn.close()
+    return disagreements
+
+
 if __name__ == "__main__":
     if "--compare" in sys.argv:
         compare_resolution_sources()
+    elif "--check" in sys.argv:
+        args = [a for a in sys.argv[1:] if a != "--check"]
+        if "--all" in args:
+            spot_check(check_all=True)
+        elif len(args) >= 2:
+            spot_check(city=args[0], market_date=args[1])
+        else:
+            print("Usage: --check <city> <date>  or  --check --all")
     elif "--resolve" in sys.argv:
         resolve_dry_orders()
         print()
