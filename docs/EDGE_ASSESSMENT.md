@@ -56,6 +56,189 @@ Lotto NO is the thesis: 9 bets, 3 hit, $38,385 P&L, PF 29.99.
 
 ---
 
+## XGBoost — What It Is and Why It Fits
+
+### What is XGBoost?
+
+XGBoost (eXtreme Gradient Boosting) is an ensemble machine learning method that builds decision trees sequentially, where each new tree corrects the errors of the previous ones.
+
+**Core idea:** Instead of building one big model (like OLS), build many small models (shallow trees) that each fix the mistakes left behind.
+
+### How it works — step by step
+
+```
+1. Start with a simple prediction (e.g., climatological average = 50°F)
+2. Compute residuals: actual - prediction for every training sample
+3. Fit a shallow decision tree to predict those residuals
+4. Add that tree's predictions (scaled by learning rate) to the running total
+5. Repeat steps 2-4 for N rounds (e.g., 100-500 trees)
+
+Final prediction = initial guess + η·tree₁ + η·tree₂ + ... + η·treeₙ
+                   where η = learning rate (typically 0.05-0.3)
+```
+
+### Example with our data
+
+Suppose we're predicting NYC high temp on a March day:
+
+```
+Tree 1 (depth=3):
+  IF hrrr > 48 AND ecmwf > 47:
+    predict +2.1°F residual    (both warm models agree → warmer than average)
+  ELIF gfs < 42 AND wind_speed > 15:
+    predict -3.5°F residual    (cold front with wind → colder)
+  ELSE:
+    predict +0.2°F residual
+
+Tree 2 learns from Tree 1's remaining errors:
+  IF hrrr - gfs > 4 AND pressure_trend < -3:
+    predict +1.8°F residual    (HRRR/GFS divergence + falling pressure → trust HRRR)
+  ...
+
+After 200 trees: prediction = 50 + 0.1·(2.1) + 0.1·(1.8) + ... = 48.3°F
+```
+
+Each tree is shallow (depth 3-6) and weak on its own. The power comes from the sequential correction — later trees pick up patterns that earlier trees missed.
+
+### The math (simplified)
+
+At each boosting round `t`, XGBoost minimizes:
+
+```
+Objective = Σᵢ L(yᵢ, ŷᵢ⁽ᵗ⁻¹⁾ + fₜ(xᵢ)) + Ω(fₜ)
+
+Where:
+  L(y, ŷ)  = loss function (squared error for regression: (y - ŷ)²)
+  ŷᵢ⁽ᵗ⁻¹⁾  = prediction from all previous trees
+  fₜ(xᵢ)   = new tree being added
+  Ω(fₜ)    = regularization penalty (controls tree complexity)
+           = γ·T + ½λΣⱼwⱼ²   (T = number of leaves, w = leaf weights)
+```
+
+The regularization term `Ω` is what prevents overfitting — it penalizes trees that are too deep or have extreme leaf values. This is critical for us because we have limited training data (~90 days × 21 cities).
+
+XGBoost uses a second-order Taylor expansion of the loss function to find optimal splits efficiently:
+
+```
+Split gain = ½ [ G²_L/(H_L + λ) + G²_R/(H_R + λ) - (G_L+G_R)²/(H_L+H_R+λ) ] - γ
+
+Where:
+  G = Σ gradient (first derivative of loss)
+  H = Σ hessian (second derivative of loss)
+  L, R = left and right child after split
+  λ = L2 regularization weight
+  γ = minimum split gain threshold
+```
+
+A split only happens if the gain exceeds `γ` — this prunes useless splits automatically.
+
+### Why XGBoost fits our use case
+
+**1. Our data is tabular (structured rows and columns)**
+
+Tree-based models consistently outperform other approaches on tabular data. This is empirically well-established across thousands of benchmarks. Our NWP forecast table is classic tabular:
+
+```
+date       | city    | gfs  | ecmwf | hrrr | nbm  | icon | ... | actual
+2026-03-10 | NYC     | 45.2 | 44.8  | 46.1 | 45.5 | 44.9 | ... | 48.0
+```
+
+**2. Small dataset — regularization prevents overfitting**
+
+We have ~90 days × 21 cities = ~1,900 training samples. Neural networks need 10-100x more. XGBoost's built-in regularization (max depth, learning rate, min child weight, L1/L2 penalties) keeps it honest on small data.
+
+**3. Captures non-linear interactions OLS can't**
+
+Our current OLS learns: `temp = 0.33×GFS + 0.16×ECMWF + 0.31×HRRR + ...`
+
+Same weights regardless of weather regime. XGBoost can learn:
+- "When HRRR and GFS disagree by >4°F, trust HRRR" (model disagreement signal)
+- "When pressure is falling and wind is from the north, cold front incoming — ECMWF is more accurate" (conditional model skill)
+- "When cloud cover >80%, the ensemble spread underestimates uncertainty" (non-linear uncertainty)
+
+These are real meteorological patterns that a linear model simply cannot express.
+
+**4. Built-in feature importance**
+
+XGBoost tells us which features matter most (by split gain or frequency). This answers: "Is adding humidity actually helpful, or is it noise?" — critical for deciding whether atmospheric features are worth collecting.
+
+**5. Handles missing data natively**
+
+When HRRR hasn't updated yet (stale data), OLS either uses the stale value or we impute. XGBoost learns a default direction at each split for missing values — it routes the sample left or right based on which direction minimized loss during training. No imputation needed.
+
+### How we'd apply it
+
+**Phase 1: Direct replacement test**
+```python
+import xgboost as xgb
+
+# Same training data as OLS — NWP forecasts → actual high temp
+X = df[['gfs', 'ecmwf', 'hrrr', 'nbm', 'icon', 'gem', 'ukmo', 'jma', 'kma', 'cma', 'arpege']]
+y = df['actual_high']
+
+model = xgb.XGBRegressor(
+    n_estimators=200,      # 200 boosting rounds
+    max_depth=4,           # shallow trees (prevent overfitting)
+    learning_rate=0.1,     # conservative step size
+    min_child_weight=5,    # min samples per leaf
+    reg_lambda=1.0,        # L2 regularization
+    subsample=0.8,         # row sampling (like dropout)
+    colsample_bytree=0.8,  # feature sampling per tree
+)
+
+# Walk-forward: train on days before test date, predict test date
+model.fit(X_train, y_train)
+pred = model.predict(X_test)  # single point prediction
+```
+
+**Phase 2: Add atmospheric features**
+```python
+# Same API (Open-Meteo), just more columns
+X = df[['gfs', 'ecmwf', 'hrrr', ...,
+         'humidity', 'pressure', 'wind_speed', 'wind_dir',
+         'cloud_cover', 'ensemble_spread', 'model_disagreement']]
+# XGBoost automatically learns which features matter
+```
+
+**Phase 3: Feed into existing Bayesian framework**
+```python
+# XGBoost predicts mean temperature → plug into our bucket probability math
+xgb_mean = model.predict(X_today)         # point estimate
+xgb_std  = estimate_uncertainty(model)     # from quantile regression or conformal prediction
+
+# Same Gaussian CDF bucket probability calculation we already use
+bucket_probs = compute_bucket_probs(xgb_mean, xgb_std, buckets)
+```
+
+**Phase 4: Multi-model ensemble**
+```python
+# Combine OLS (Model A) and XGBoost (Model B)
+ols_mean, ols_std = bayesian_model.predict(date)
+xgb_mean, xgb_std = xgb_model.predict(date)
+
+# Weighted average — weights from recent walk-forward accuracy
+w_ols, w_xgb = 0.5, 0.5  # or learned from validation performance
+ensemble_mean = w_ols * ols_mean + w_xgb * xgb_mean
+```
+
+The key test is **decorrelation**: measure the correlation between OLS and XGBoost errors. If they make different mistakes (correlation < 0.7), combining them should beat either alone. If they make the same mistakes (correlation > 0.9), XGBoost isn't adding value beyond what OLS already captures.
+
+### Key hyperparameters to tune
+
+| Parameter | Range | What it controls |
+|-----------|-------|-----------------|
+| `n_estimators` | 100-500 | Number of trees (more = more capacity, slower) |
+| `max_depth` | 3-6 | Tree depth (deeper = more interactions, more overfit risk) |
+| `learning_rate` | 0.01-0.3 | Step size (lower = more trees needed, but more robust) |
+| `min_child_weight` | 3-10 | Min samples per leaf (higher = more conservative) |
+| `subsample` | 0.6-0.9 | Row sampling per tree (like dropout, reduces overfitting) |
+| `colsample_bytree` | 0.6-0.9 | Feature sampling per tree (decorrelates trees) |
+| `reg_lambda` | 0.1-10 | L2 regularization (higher = simpler trees) |
+
+For our dataset size (~1,900 rows), lean toward: shallow trees (depth 3-4), aggressive regularization, lower learning rate with more trees. Cross-validate with walk-forward (not random split — temporal data must respect time ordering).
+
+---
+
 ## Research Roadmap — Generating More Edge
 
 ### 1. ML Post-Processing (decorrelated Model B) — HIGHEST PRIORITY
