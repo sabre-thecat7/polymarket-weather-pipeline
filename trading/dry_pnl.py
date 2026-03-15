@@ -14,7 +14,7 @@ import os
 import re
 import sqlite3
 import sys
-from datetime import date
+from datetime import date, datetime
 
 import httpx
 
@@ -150,15 +150,24 @@ def resolve_dry_orders():
         city_stations[name] = cfg.get("primary_station")
         city_celsius[name] = cfg.get("temperature_unit") == "celsius"
 
-    today = date.today().isoformat()
-
     # --- Primary source: WU data (matches Polymarket resolution) ---
     # Collect unique (city, date) pairs that need resolution
+    # IMPORTANT: Only resolve if the market_date has fully ended in the city's
+    # local timezone. Using system date would prematurely resolve orders for
+    # cities ahead of UTC (e.g., Tel Aviv UTC+2, Tokyo UTC+9).
     city_dates_needed = set()
     for order in orders:
         o = dict(order)
         city = o.get("city") or "NYC"
-        if o["market_date"] < today:
+        tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+        try:
+            from zoneinfo import ZoneInfo
+
+            city_now = datetime.now(ZoneInfo(tz_name))
+            city_today = city_now.date().isoformat()
+        except Exception:
+            city_today = date.today().isoformat()
+        if o["market_date"] < city_today:
             city_dates_needed.add((city, o["market_date"]))
 
     # First, check wu_daily table (populated by wu_collector with correct units)
