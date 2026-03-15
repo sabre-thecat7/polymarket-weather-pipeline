@@ -83,11 +83,11 @@ CITIES = {
         },
     },
     "Dallas": {
-        "lat": 32.8998,
-        "lon": -97.0403,
+        "lat": 32.8471,
+        "lon": -96.8518,
         "tz": "America/Chicago",
         "temperature_unit": "fahrenheit",
-        "primary_station": "KDFW",
+        "primary_station": "KDAL",
         "iem_network": "TX_ASOS",
         "nwp_models": [
             "gfs_seamless",
@@ -106,8 +106,8 @@ CITIES = {
         "bias_direction": "warm",
         "trade_enabled": True,
         "stations": {
-            "KDFW": {"iem_id": "DFW", "role": "primary"},
-            "KDAL": {"iem_id": "DAL", "role": "crosscheck"},
+            "KDAL": {"iem_id": "DAL", "role": "primary"},
+            "KDFW": {"iem_id": "DFW", "role": "crosscheck"},
         },
     },
     "Miami": {
@@ -220,11 +220,11 @@ CITIES = {
         "stations": {},
     },
     "London": {
-        "lat": 51.4700,
-        "lon": -0.4543,
+        "lat": 51.5053,
+        "lon": 0.0553,
         "tz": "Europe/London",
         "temperature_unit": "celsius",
-        "primary_station": "EGLL",
+        "primary_station": "EGLC",
         "nwp_models": [
             "gfs_seamless",
             "ecmwf_ifs025",
@@ -292,11 +292,11 @@ CITIES = {
         "stations": {},
     },
     "Seoul": {
-        "lat": 37.5600,
-        "lon": 126.7942,
+        "lat": 37.4602,
+        "lon": 126.4407,
         "tz": "Asia/Seoul",
         "temperature_unit": "celsius",
-        "primary_station": "RKSS",
+        "primary_station": "RKSI",
         "nwp_models": [
             "gfs_seamless",
             "ecmwf_ifs025",
