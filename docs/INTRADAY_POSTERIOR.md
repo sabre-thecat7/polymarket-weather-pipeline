@@ -198,80 +198,63 @@ Everything we need is already collecting:
                                   edge recalc → order if threshold met
 ```
 
-## Build Plan
+## Implementation Status — ALL COMPLETE (2026-03-15)
 
-### Step 1: Empirical Decay Curve (`models/decay_curve.py`)
+### Step 1: Empirical Decay Curve — DONE
+- **File**: `models/decay_curve.py`
+- Sigmoid α(h) for 3 climate types (continental, subtropical, maritime)
+- `get_decay_alpha(hour: int, city: str, minute: int = 0) -> float`
 
-**Goal**: Build α(h) from historical data.
+### Step 2: Posterior Narrowing — DONE
+- **File**: `models/bayesian_temp.py:narrow_posterior()`
+- Truncation + decay posterior update, handles °F and °C natively
+- 22 tests in `tests/test_intraday.py`
 
-**Data source**: `station_obs_hourly` table — 3,084+ KLGA records.
+### Step 3: Signal Generation — DONE
+- **File**: `models/signals.py:generate_intraday_signals()`
+- Returns signals with `is_truncated`, `is_floor` flags per bucket
+- Event-driven: only fires when running max changes (via `scheduler.py:run_metar_intraday()`)
 
-**Method**:
-1. Query all KLGA daily records with actual daily highs
-2. For each day, compute running max at each hour
-3. At each hour, check: did the final daily high exceed the running max at that hour?
-4. α(h) = fraction of days where daily high > running max at hour h
-5. Smooth with isotonic regression or fit a sigmoid
+### Step 4: Position Management Wiring (#45) — DONE
+- **File**: `scheduler.py`
+- `_check_exit_condition()`: YES+truncated→exit, NO+floor(prob>threshold)→exit
+- `_manage_dryrun_exits()`: logs to `order_log` with `status='intraday_exit'`
+- `_manage_live_exits()`: records via `PositionManager.record_exit(exit_type='intraday')`
+- Cooldown: in-memory set + DB-level dedup
+- 15 tests (9 exit condition + 4 dry-run management + 2 WU cross-check)
 
-**Output**: `get_decay_alpha(hour: int, city: str) -> float`
+### Step 5: Exit Simulation & Validation — DONE
+- **File**: `scripts/sim_intraday_exits.py`
+- Replays resolved D-0 orders hour-by-hour against actual station observations
+- At each hour: recompute narrowed posterior, check exit conditions, get market price
+- Compares exit P&L vs hold-to-resolution P&L
 
-**Validation**: Plot α(h) curve, verify monotonically decreasing, sanity check against known weather patterns.
+## Exit Simulation Results (34 D-0 orders, 2026-03-15)
 
-### Step 2: Posterior Narrowing (`models/bayesian_temp.py`)
+| Exit Type | Orders | Saved | Net P&L Impact |
+|-----------|--------|-------|----------------|
+| YES_truncated | 14 | 14/14 (100%) | **+$423** |
+| NO_floor (0.40) | 11 | 4/11 (36%) | **-$4,058** |
+| NO_floor (0.60) | 9 | 3/9 (33%) | **-$3,982** |
+| NO_floor (0.70) | 8 | 3/8 (38%) | **-$3,420** |
+| NO_floor (0.80) | 8 | 3/8 (38%) | **-$3,420** |
 
-**Goal**: New method to update morning posterior with intraday observations.
+**Overall: HOLD beats EXIT by $3,634** ($9,379 hold vs $5,745 with exits at 0.40)
 
-**Function signature**:
-```python
-def narrow_posterior(
-    prior_probs: dict[str, float],   # bucket_label → probability
-    max_so_far: float,                # running max temp (°F or °C)
-    hour: int,                        # current hour (ET)
-    city: str,                        # for city-specific decay
-) -> dict[str, float]:               # updated bucket_label → probability
-```
+### Key Finding
+- **YES_truncated is always +EV** — exits guaranteed losers early, recovers residual market value
+- **NO_floor is net -EV at every threshold tested** — Dallas NO 80-81 (-$3,636) dominates: running max entered bucket mid-day but temp kept rising, NO would have won big
+- The model is too confident when max enters the bucket (decay curve says "done rising" but sometimes it's not)
 
-**Implementation**:
-1. Parse bucket boundaries from labels
-2. Truncate buckets below `max_so_far`
-3. Identify floor bucket
-4. Get α(hour, city) from decay curve
-5. Apply posterior update formula
-6. Return normalized probabilities
-
-**Tests**: Unit test with worked example above. Edge cases: max_so_far above all buckets, max_so_far below all buckets, α = 0 (late day), α = 1 (early morning).
-
-### Step 3: Wire into V2 Signal Engine (`v2/signal_engine.py`)
-
-**Goal**: Re-evaluate edges on each station update.
-
-**Changes**:
-1. On `station_sync` event, fetch running max from Redis
-2. Load morning prior (cached from last NWP run)
-3. Call `narrow_posterior()` with current max and hour
-4. Recalculate edges: `edge = posterior_prob - market_price`
-5. If edge exceeds threshold → emit signal
-6. Throttle: max 1 re-evaluation per 15 min per city
-
-### Step 4: Backtest Validation
-
-**Goal**: Prove the narrowed posterior outperforms static morning predictions.
-
-**Method**:
-1. For each resolved market date with intraday KLGA data:
-   - Replay hourly observations
-   - At each hour, compute narrowed posterior
-   - Compare to actual outcome: did narrowed posterior assign higher probability to correct bucket?
-2. Metrics:
-   - Hit rate improvement vs static model
-   - Average edge captured vs market at each hour
-   - Brier score reduction
-
-**Success criteria**: Narrowed posterior hit rate > static model hit rate by ≥5% on D-0.
+### Decision
+- `config.INTRADAY_NO_FLOOR_EXIT = False` — NO_floor exits disabled
+- YES_truncated exits remain active
+- Re-evaluate when 30+ NO_floor trigger events accumulated
+- Dashboard tracks intraday exits and calibration status
 
 ## Risk & Considerations
 
-- **Overfitting α(h)**: Limited KLGA history (3,084 records ≈ ~130 days). Use cross-validation.
-- **City generalization**: α(h) trained on KLGA (NYC). Other cities have different diurnal patterns. Start NYC-only, extend with per-city training data.
-- **Market latency**: If market reprices faster than our 15-min update cycle, edges vanish before we trade. Monitor fill rates.
-- **Stale prior blending**: If morning NWP posterior was wrong (e.g., forecast busted), narrowing can't fix a bad prior — it just narrows around it. Consider fallback to uniform prior if forecast error exceeds threshold.
+- **NO_floor overconfidence**: Decay curve α(h) drops too fast for some climate types. When running max enters a bucket at hour 12-14, α says ~35% chance of further rise, but actual data shows it rises past the bucket ~60% of the time for cheap NO positions (which are in wide/high buckets).
+- **Sample size**: Only 34 D-0 orders with hourly obs, 11 NO_floor triggers. Need 30+ to reach statistical significance.
+- **Market latency**: Market is faster than us 6/11 times. Floor bucket lag (~2.4h avg) is the one real edge window.
+- **Stale prior blending**: If morning NWP posterior was wrong, narrowing can't fix a bad prior — it just narrows around it.

@@ -199,11 +199,11 @@ def check_spread(client, token_id, price, side, label=""):
     except Exception as e:
         return False, f"can't fetch order book: {e}", {}
 
-    bids = book.get("bids", [])
-    asks = book.get("asks", [])
+    bids = book.bids or []
+    asks = book.asks or []
 
-    best_bid = float(bids[0]["price"]) if bids else 0
-    best_ask = float(asks[0]["price"]) if asks else 1.0
+    best_bid = float(bids[0].price) if bids else 0
+    best_ask = float(asks[0].price) if asks else 1.0
     spread = best_ask - best_bid
 
     info = {
@@ -345,7 +345,7 @@ def execute_signal(
     # Get tick size from CLOB for proper price rounding.
     try:
         tick_size = float(client.get_tick_size(condition_id)) if client else 0.001
-    except (ValueError, KeyError, AttributeError):
+    except Exception:
         tick_size = 0.001
 
     def round_to_tick(p):

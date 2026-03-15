@@ -18,6 +18,9 @@ DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 MIN_CALIBRATION_SAMPLES = 30
 BANKROLL = 10_000.0
 
+# Intraday position management
+INTRADAY_NO_FLOOR_EXIT = False  # Disabled: simulation shows NO_floor exits are -EV
+
 # ── City configurations ──────────────────────────────────────────────
 # Each city has a primary station (for model verification), coordinates
 # (for NWP point forecasts), timezone, IEM network, and crosscheck stations.

@@ -319,9 +319,9 @@ def auto_execute(mode: str = "dry") -> dict:
         city = date_info["city"]
 
         # Global budget gate: cap spend per loop.
-        # Dry-run uses 50% to ensure all 21 cities get signals for stress testing.
-        # Live uses 25% for risk control.
-        budget_pct = 0.50 if dry_run else 0.25
+        # Matches MAX_PORTFOLIO_EXPOSURE so all cities can fire in a single run.
+        # Tune down for live if needed — dry-run stress tests this.
+        budget_pct = 0.80
         max_loop_budget = DEFAULT_BANKROLL * budget_pct
         if loop_deployed_total >= max_loop_budget:
             log.info(

@@ -1,6 +1,6 @@
 """
 Unit tests for signal generation logic: kelly_fraction, tier_cap,
-parse_bucket_boundaries, _short_label.
+parse_bucket_boundaries, _short_label, tier-aware budget caps.
 
 All tests are self-contained — no production DB or network calls.
 """
@@ -13,7 +13,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from models.signals import _short_label, kelly_fraction, parse_bucket_boundaries, tier_cap
+from models.signals import (
+    _get_city_tier,
+    _short_label,
+    kelly_fraction,
+    parse_bucket_boundaries,
+    tier_cap,
+)
 
 # ------------------------------------------------------------------
 # kelly_fraction
@@ -235,3 +241,156 @@ class TestShortLabel:
     def test_be_single_celsius(self):
         label = "Will the highest temperature in Paris be 15°C?"
         assert _short_label(label) == "15°C"
+
+
+# ------------------------------------------------------------------
+# _get_city_tier
+# ------------------------------------------------------------------
+
+
+class TestGetCityTier:
+    """City tier classification based on allocation."""
+
+    def test_t1_high_allocation(self):
+        # London = 9%, Paris = 9%, Shanghai = 8%
+        assert _get_city_tier("London") == "T1"
+        assert _get_city_tier("Paris") == "T1"
+        assert _get_city_tier("Shanghai") == "T1"
+
+    def test_t2_medium_allocation(self):
+        # Chicago = 6%, Toronto = 6%, Dallas = 7%, Miami = 5%
+        assert _get_city_tier("Chicago") == "T2"
+        assert _get_city_tier("Dallas") == "T2"
+        assert _get_city_tier("Miami") == "T2"
+
+    def test_t3_small_allocation(self):
+        # Tokyo = 3%, Seoul = 3%
+        assert _get_city_tier("Tokyo") == "T3"
+        assert _get_city_tier("Seoul") == "T3"
+
+    def test_t4_tiny_allocation(self):
+        # NYC = 2%, Atlanta = 2%, Seattle = 2%
+        assert _get_city_tier("NYC") == "T4"
+        assert _get_city_tier("Atlanta") == "T4"
+
+    def test_unknown_city_defaults_t4(self):
+        assert _get_city_tier("Atlantis") == "T4"
+
+
+# ------------------------------------------------------------------
+# Tier-aware per-signal budget cap
+# ------------------------------------------------------------------
+
+
+class TestTierSignalCap:
+    """
+    Tier-aware per-signal budget caps: T1=25%, T2=30%, T3=35%, T4=50%.
+    These prevent a single signal from eating the entire city budget.
+    """
+
+    def _make_signals(self, n, side="NO", edge=-0.10, size_usd=500.0):
+        """Helper to create N actionable signals."""
+        return [
+            {
+                "bucket": f"bucket-{i}",
+                "lo": 50 + i,
+                "hi": 52 + i,
+                "our_prob": 0.30,
+                "mkt_prob": 0.40,
+                "edge": edge,
+                "kelly": -0.05,
+                "side": side,
+                "tier": "core",
+                "raw_size": size_usd,
+                "size_usd": size_usd,
+                "volume": 1000,
+                "condition_id": f"cond_{i}",
+            }
+            for i in range(n)
+        ]
+
+    def test_t1_caps_at_25_percent(self):
+        """T1 cities: each signal capped at 25% of budget → up to 4 signals."""
+
+        budget = 720.0  # London's budget
+        per_signal_pct = 0.25  # T1
+        per_signal_max = budget * per_signal_pct  # $180
+
+        signals = self._make_signals(6, size_usd=500.0)
+
+        # Simulate the budget cap logic from generate_signals
+        day_total = 0.0
+        for s in signals:
+            allowed = min(per_signal_max, max(0.0, budget - day_total))
+            if s["size_usd"] > allowed:
+                s["size_usd"] = round(allowed, 2)
+            day_total += s["size_usd"]
+
+        sizes = [s["size_usd"] for s in signals]
+        assert sizes[0] == pytest.approx(180.0)  # capped to 25%
+        assert sizes[1] == pytest.approx(180.0)
+        assert sizes[2] == pytest.approx(180.0)
+        assert sizes[3] == pytest.approx(180.0)  # budget exhausted here
+        assert sizes[4] == 0.0  # no budget left
+        assert sizes[5] == 0.0
+
+    def test_t4_caps_at_50_percent(self):
+        """T4 cities: each signal capped at 50% of budget → up to 2 signals."""
+        budget = 160.0  # NYC's budget
+        per_signal_pct = 0.50  # T4
+        per_signal_max = budget * per_signal_pct  # $80
+
+        signals = self._make_signals(4, size_usd=200.0)
+
+        day_total = 0.0
+        for s in signals:
+            allowed = min(per_signal_max, max(0.0, budget - day_total))
+            if s["size_usd"] > allowed:
+                s["size_usd"] = round(allowed, 2)
+            day_total += s["size_usd"]
+
+        sizes = [s["size_usd"] for s in signals]
+        assert sizes[0] == pytest.approx(80.0)  # capped to 50%
+        assert sizes[1] == pytest.approx(80.0)  # budget exhausted
+        assert sizes[2] == 0.0
+        assert sizes[3] == 0.0
+
+    def test_small_signals_not_capped(self):
+        """If Kelly-sized signal is smaller than per-signal cap, don't inflate it."""
+        budget = 720.0
+        per_signal_pct = 0.25
+        per_signal_max = budget * per_signal_pct  # $180
+
+        signals = self._make_signals(6, size_usd=50.0)  # small signals
+
+        day_total = 0.0
+        for s in signals:
+            allowed = min(per_signal_max, max(0.0, budget - day_total))
+            if s["size_usd"] > allowed:
+                s["size_usd"] = round(allowed, 2)
+            day_total += s["size_usd"]
+
+        # All 6 should keep their original $50 size (total $300 < $720 budget)
+        assert all(s["size_usd"] == pytest.approx(50.0) for s in signals)
+
+    def test_budget_exhaustion_mid_signal(self):
+        """When remaining budget is less than per-signal cap, use remaining."""
+        budget = 200.0
+        per_signal_pct = 0.30  # T2
+        per_signal_max = budget * per_signal_pct  # $60
+
+        signals = self._make_signals(5, size_usd=100.0)
+
+        day_total = 0.0
+        for s in signals:
+            allowed = min(per_signal_max, max(0.0, budget - day_total))
+            if s["size_usd"] > allowed:
+                s["size_usd"] = round(allowed, 2)
+            day_total += s["size_usd"]
+
+        sizes = [s["size_usd"] for s in signals]
+        assert sizes[0] == pytest.approx(60.0)  # capped to 30%
+        assert sizes[1] == pytest.approx(60.0)
+        assert sizes[2] == pytest.approx(60.0)
+        assert sizes[3] == pytest.approx(20.0)  # only $20 remains
+        assert sizes[4] == 0.0

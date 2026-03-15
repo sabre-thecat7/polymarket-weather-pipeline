@@ -1,11 +1,17 @@
-"""Tests for intraday posterior narrowing system."""
+"""Tests for intraday posterior narrowing system and position management."""
 
+import sqlite3
 import sys
+from datetime import date, timedelta
+from unittest.mock import patch
+
+import pytest
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 
 from models.bayesian_temp import narrow_posterior  # noqa: E402
 from models.decay_curve import _sigmoid, get_decay_alpha  # noqa: E402
+from scheduler import _check_exit_condition  # noqa: E402
 
 # ---------------------------------------------------------------
 # Decay curve tests
@@ -190,3 +196,318 @@ class TestNarrowPosterior:
         assert result["72-74"] == 0.0
         assert result["74-76"] > 0.0  # This is the floor bucket
         assert abs(sum(result.values()) - 1.0) < 1e-6
+
+
+# ---------------------------------------------------------------
+# #45: Exit condition logic tests
+# ---------------------------------------------------------------
+
+
+class TestCheckExitCondition:
+    """Test _check_exit_condition() for intraday position management."""
+
+    def test_yes_truncated_exits(self):
+        """YES position + truncated bucket → exit."""
+        sig = {"is_truncated": True, "is_floor": False, "narrowed_prob": 0.0}
+        reason = _check_exit_condition("YES", sig, 75.0)
+        assert reason is not None
+        assert "YES busted" in reason
+
+    def test_yes_not_truncated_holds(self):
+        """YES position + non-truncated bucket → hold."""
+        sig = {"is_truncated": False, "is_floor": False, "narrowed_prob": 0.30}
+        reason = _check_exit_condition("YES", sig, 70.0)
+        assert reason is None
+
+    def test_yes_floor_holds(self):
+        """YES position + floor bucket → hold (good for YES)."""
+        sig = {"is_truncated": False, "is_floor": True, "narrowed_prob": 0.60}
+        reason = _check_exit_condition("YES", sig, 73.0)
+        assert reason is None
+
+    def test_no_floor_high_prob_exits(self):
+        """NO position + floor bucket with high prob → exit (when enabled)."""
+        sig = {"is_truncated": False, "is_floor": True, "narrowed_prob": 0.55}
+        with patch("config.INTRADAY_NO_FLOOR_EXIT", True):
+            reason = _check_exit_condition("NO", sig, 73.0)
+        assert reason is not None
+        assert "NO at risk" in reason
+
+    def test_no_floor_disabled_by_config(self):
+        """NO floor exit disabled by config flag → hold."""
+        sig = {"is_truncated": False, "is_floor": True, "narrowed_prob": 0.55}
+        with patch("config.INTRADAY_NO_FLOOR_EXIT", False):
+            reason = _check_exit_condition("NO", sig, 73.0)
+        assert reason is None
+
+    def test_no_floor_low_prob_holds(self):
+        """NO position + floor bucket with low prob → hold (still likely to rise)."""
+        sig = {"is_truncated": False, "is_floor": True, "narrowed_prob": 0.25}
+        reason = _check_exit_condition("NO", sig, 73.0)
+        assert reason is None
+
+    def test_no_floor_boundary_prob_holds(self):
+        """NO position + floor at exactly 40% → hold (threshold is >40%)."""
+        sig = {"is_truncated": False, "is_floor": True, "narrowed_prob": 0.40}
+        reason = _check_exit_condition("NO", sig, 73.0)
+        assert reason is None
+
+    def test_no_not_floor_holds(self):
+        """NO position + not in floor bucket → hold."""
+        sig = {"is_truncated": False, "is_floor": False, "narrowed_prob": 0.10}
+        reason = _check_exit_condition("NO", sig, 75.0)
+        assert reason is None
+
+    def test_no_truncated_holds(self):
+        """NO position + truncated = running max above → NO is safe, hold."""
+        sig = {"is_truncated": True, "is_floor": False, "narrowed_prob": 0.0}
+        reason = _check_exit_condition("NO", sig, 75.0)
+        assert reason is None
+
+
+# ---------------------------------------------------------------
+# #45: Dry-run exit management tests
+# ---------------------------------------------------------------
+
+
+class TestDryRunExitManagement:
+    """Test _manage_dryrun_exits with a temp DB."""
+
+    @pytest.fixture
+    def tmp_db(self, tmp_path):
+        """Create temp DB with order_log table."""
+        db_path = str(tmp_path / "test_intraday.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS order_log ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "ts TEXT DEFAULT (datetime('now')), "
+            "market_date TEXT, bucket TEXT, side TEXT, "
+            "price REAL, size_usd REAL, order_id TEXT, status TEXT, "
+            "city TEXT, edge REAL, lead_hours INTEGER)"
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def _insert_order(self, db_path, city, market_date, bucket, side, price=0.30, size=100.0):
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
+            "order_id, status, city, lead_hours) "
+            "VALUES (?, ?, ?, ?, ?, 'DRY_RUN', 'dry_run', ?, 0)",
+            [market_date, bucket, side, price, size, city],
+        )
+        conn.commit()
+        conn.close()
+
+    def test_yes_truncated_logs_exit(self, tmp_db):
+        """YES order on truncated bucket → intraday_exit logged."""
+        import scheduler
+
+        scheduler._intraday_exit_cooldown.clear()
+        self._insert_order(tmp_db, "NYC", "2026-03-15", "56-57", "YES")
+
+        signals = {
+            "56-57": {
+                "bucket": "56-57",
+                "is_truncated": True,
+                "is_floor": False,
+                "narrowed_prob": 0.0,
+                "edge": -0.30,
+            }
+        }
+
+        with patch("collectors.db.DB_PATH", tmp_db):
+            scheduler._manage_dryrun_exits("NYC", "2026-03-15", signals, 59.0)
+
+        # Verify exit was logged
+        conn = sqlite3.connect(tmp_db)
+        exits = conn.execute(
+            "SELECT side, status FROM order_log WHERE status = 'intraday_exit'"
+        ).fetchall()
+        conn.close()
+        assert len(exits) == 1
+        assert exits[0][0] == "EXIT_YES"
+
+    def test_no_exit_when_no_condition_met(self, tmp_db):
+        """NO order on non-floor bucket → no exit."""
+        import scheduler
+
+        scheduler._intraday_exit_cooldown.clear()
+        self._insert_order(tmp_db, "NYC", "2026-03-15", "56-57", "NO")
+
+        signals = {
+            "56-57": {
+                "bucket": "56-57",
+                "is_truncated": False,
+                "is_floor": False,
+                "narrowed_prob": 0.10,
+                "edge": 0.05,
+            }
+        }
+
+        with patch("collectors.db.DB_PATH", tmp_db):
+            scheduler._manage_dryrun_exits("NYC", "2026-03-15", signals, 55.0)
+
+        conn = sqlite3.connect(tmp_db)
+        exits = conn.execute("SELECT id FROM order_log WHERE status = 'intraday_exit'").fetchall()
+        conn.close()
+        assert len(exits) == 0
+
+    def test_cooldown_prevents_duplicate_exit(self, tmp_db):
+        """Cooldown set prevents logging the same exit twice."""
+        import scheduler
+
+        scheduler._intraday_exit_cooldown.clear()
+        self._insert_order(tmp_db, "NYC", "2026-03-15", "56-57", "YES")
+
+        signals = {
+            "56-57": {
+                "bucket": "56-57",
+                "is_truncated": True,
+                "is_floor": False,
+                "narrowed_prob": 0.0,
+                "edge": -0.30,
+            }
+        }
+
+        with patch("collectors.db.DB_PATH", tmp_db):
+            # First call — should log exit
+            scheduler._manage_dryrun_exits("NYC", "2026-03-15", signals, 59.0)
+            # Second call — cooldown should prevent duplicate
+            scheduler._manage_dryrun_exits("NYC", "2026-03-15", signals, 59.0)
+
+        conn = sqlite3.connect(tmp_db)
+        exits = conn.execute("SELECT id FROM order_log WHERE status = 'intraday_exit'").fetchall()
+        conn.close()
+        assert len(exits) == 1
+
+    def test_no_floor_high_prob_exits(self, tmp_db):
+        """NO order on floor bucket with high prob → exit (when enabled)."""
+        import scheduler
+
+        scheduler._intraday_exit_cooldown.clear()
+        self._insert_order(tmp_db, "NYC", "2026-03-15", "56-57", "NO")
+
+        signals = {
+            "56-57": {
+                "bucket": "56-57",
+                "is_truncated": False,
+                "is_floor": True,
+                "narrowed_prob": 0.55,
+                "edge": -0.15,
+            }
+        }
+
+        with patch("collectors.db.DB_PATH", tmp_db), patch("config.INTRADAY_NO_FLOOR_EXIT", True):
+            scheduler._manage_dryrun_exits("NYC", "2026-03-15", signals, 57.0)
+
+        conn = sqlite3.connect(tmp_db)
+        exits = conn.execute(
+            "SELECT side, status FROM order_log WHERE status = 'intraday_exit'"
+        ).fetchall()
+        conn.close()
+        assert len(exits) == 1
+        assert exits[0][0] == "EXIT_NO"
+
+
+# ---------------------------------------------------------------
+# #46: WU cross-check tests
+# ---------------------------------------------------------------
+
+
+class TestWuCrossCheck:
+    """Test run_wu_cross_check with temp DB."""
+
+    @pytest.fixture
+    def tmp_db(self, tmp_path):
+        """Create temp DB with wu_daily and data_quality_log tables."""
+        db_path = str(tmp_path / "test_crosscheck.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS wu_daily ("
+            "station TEXT, city TEXT, date TEXT, max_temp REAL, "
+            "units TEXT, n_obs INTEGER, fetched_at TEXT, "
+            "PRIMARY KEY (station, date))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS data_quality_log ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "ts TEXT DEFAULT (datetime('now')), "
+            "check_type TEXT NOT NULL, city TEXT, date TEXT, "
+            "detail TEXT, severity TEXT DEFAULT 'warning')"
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def test_no_discrepancy_within_threshold(self, tmp_db):
+        """Cities within 1°F threshold should not be flagged."""
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+
+        conn = sqlite3.connect(tmp_db)
+        conn.execute(
+            "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', ?, 72.0, 'e', 24, '2026-03-15')",
+            [yesterday],
+        )
+        conn.commit()
+        conn.close()
+
+        with (
+            patch("collectors.db.DB_PATH", tmp_db),
+            patch("collectors.station_collector.get_running_max_from_db") as mock_metar,
+        ):
+            mock_metar.return_value = {"max_so_far": 72.5, "unit": "F", "n_obs": 48}
+
+            from scheduler import run_wu_cross_check
+
+            run_wu_cross_check()
+
+        conn = sqlite3.connect(tmp_db)
+        flags = conn.execute(
+            "SELECT id FROM data_quality_log WHERE check_type = 'wu_metar_crosscheck'"
+        ).fetchall()
+        conn.close()
+        assert len(flags) == 0
+
+    def test_discrepancy_flagged(self, tmp_db):
+        """Cities with >1°F difference should be flagged."""
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+
+        conn = sqlite3.connect(tmp_db)
+        conn.execute(
+            "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', ?, 72.0, 'e', 24, '2026-03-15')",
+            [yesterday],
+        )
+        conn.commit()
+        conn.close()
+
+        with (
+            patch("collectors.db.DB_PATH", tmp_db),
+            patch("collectors.station_collector.get_running_max_from_db") as mock_metar,
+            patch.dict(
+                "config.CITIES",
+                {
+                    "NYC": {
+                        "primary_station": "KLGA",
+                        "tz": "America/New_York",
+                    }
+                },
+                clear=True,
+            ),
+        ):
+            mock_metar.return_value = {"max_so_far": 76.0, "unit": "F", "n_obs": 48}
+
+            from scheduler import run_wu_cross_check
+
+            run_wu_cross_check()
+
+        conn = sqlite3.connect(tmp_db)
+        flags = conn.execute(
+            "SELECT detail, severity FROM data_quality_log WHERE check_type = 'wu_metar_crosscheck'"
+        ).fetchall()
+        conn.close()
+        assert len(flags) == 1
+        assert "4.0°F" in flags[0][0]
+        assert flags[0][1] == "critical"  # 4.0 > 1.0 * 3

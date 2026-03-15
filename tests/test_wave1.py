@@ -272,10 +272,10 @@ class TestSpreadCheckDryRun:
         from trading.executor import check_spread
 
         mock_client = MagicMock()
-        mock_client.get_order_book.return_value = {
-            "bids": [{"price": "0.30"}],
-            "asks": [{"price": "0.35"}],
-        }
+        book_mock = MagicMock()
+        book_mock.bids = [MagicMock(price="0.30")]
+        book_mock.asks = [MagicMock(price="0.35")]
+        mock_client.get_order_book.return_value = book_mock
 
         ok, reason, book = check_spread(mock_client, "tok_1", 0.32, "YES", "test")
         assert ok is True
@@ -287,12 +287,125 @@ class TestSpreadCheckDryRun:
         from trading.executor import check_spread
 
         mock_client = MagicMock()
-        mock_client.get_order_book.return_value = {
-            "bids": [{"price": "0.10"}],
-            "asks": [{"price": "0.90"}],
-        }
+        book_mock = MagicMock()
+        book_mock.bids = [MagicMock(price="0.10")]
+        book_mock.asks = [MagicMock(price="0.90")]
+        mock_client.get_order_book.return_value = book_mock
 
         ok, reason, book = check_spread(mock_client, "tok_1", 0.50, "YES", "test")
         # check_spread itself just returns the assessment
         # The dry-run code in execute_signal logs but doesn't block
         assert book["spread"] == pytest.approx(0.80)
+
+    def test_check_spread_empty_bids(self):
+        """check_spread handles empty/None bids gracefully."""
+        from trading.executor import check_spread
+
+        mock_client = MagicMock()
+        book_mock = MagicMock()
+        book_mock.bids = None
+        book_mock.asks = [MagicMock(price="0.50")]
+        mock_client.get_order_book.return_value = book_mock
+
+        ok, reason, book = check_spread(mock_client, "tok_1", 0.40, "YES", "test")
+        assert book["best_bid"] == 0
+        assert book["best_ask"] == pytest.approx(0.50)
+
+    def test_check_spread_empty_asks(self):
+        """check_spread handles empty/None asks gracefully."""
+        from trading.executor import check_spread
+
+        mock_client = MagicMock()
+        book_mock = MagicMock()
+        book_mock.bids = [MagicMock(price="0.30")]
+        book_mock.asks = None
+        mock_client.get_order_book.return_value = book_mock
+
+        ok, reason, book = check_spread(mock_client, "tok_1", 0.40, "YES", "test")
+        assert book["best_bid"] == pytest.approx(0.30)
+        assert book["best_ask"] == 1.0
+
+    def test_check_spread_both_empty_blocked(self):
+        """check_spread blocks order when both bids and asks are empty."""
+        from trading.executor import check_spread
+
+        mock_client = MagicMock()
+        book_mock = MagicMock()
+        book_mock.bids = []
+        book_mock.asks = []
+        mock_client.get_order_book.return_value = book_mock
+
+        ok, reason, book = check_spread(mock_client, "tok_1", 0.50, "YES", "test")
+        assert ok is False
+        assert "empty order book" in reason
+
+    def test_check_spread_api_exception(self):
+        """check_spread returns False when get_order_book raises."""
+        from trading.executor import check_spread
+
+        mock_client = MagicMock()
+        mock_client.get_order_book.side_effect = Exception("API timeout")
+
+        ok, reason, book = check_spread(mock_client, "tok_1", 0.50, "YES", "test")
+        assert ok is False
+        assert "can't fetch order book" in reason
+        assert book == {}
+
+    def test_check_spread_price_as_string(self):
+        """check_spread correctly converts string prices to float."""
+        from trading.executor import check_spread
+
+        mock_client = MagicMock()
+        book_mock = MagicMock()
+        book_mock.bids = [MagicMock(price="0.456")]
+        book_mock.asks = [MagicMock(price="0.789")]
+        mock_client.get_order_book.return_value = book_mock
+
+        ok, reason, book = check_spread(mock_client, "tok_1", 0.50, "YES", "test")
+        assert book["best_bid"] == pytest.approx(0.456)
+        assert book["best_ask"] == pytest.approx(0.789)
+        assert book["spread"] == pytest.approx(0.333)
+
+
+# ==================================================================
+# Tick size exception fallback
+# ==================================================================
+
+
+class TestTickSizeFallback:
+    def test_tick_size_exception_uses_default(self):
+        """get_tick_size exception should fall back to 0.001, not crash."""
+        from trading.executor import execute_signal
+
+        mock_client = MagicMock()
+        mock_client.get_tick_size.side_effect = Exception("PolyApiException: 404")
+
+        # Build a book mock for check_spread
+        book_mock = MagicMock()
+        book_mock.bids = [MagicMock(price="0.30")]
+        book_mock.asks = [MagicMock(price="0.35")]
+        mock_client.get_order_book.return_value = book_mock
+
+        signal = {
+            "side": "YES",
+            "bucket": "56-57",
+            "size_usd": 100.0,
+            "edge": 0.10,
+            "mkt_prob": 0.30,
+            "our_prob": 0.40,
+            "condition_id": "cond_123",
+        }
+
+        # Mock DB to return token IDs
+        with patch("trading.executor.open_db") as mock_db:
+            mock_conn = MagicMock()
+            mock_conn.__enter__ = lambda s: mock_conn
+            mock_conn.__exit__ = MagicMock(return_value=False)
+            mock_conn.execute.return_value.fetchone.return_value = ("tok_yes", "tok_no")
+            mock_db.return_value = mock_conn
+
+            result = execute_signal(mock_client, signal, "2026-03-15", dry_run=True, city="NYC")
+
+        # Should succeed with fallback tick_size, not crash
+        assert result is not None
+        assert result["status"] == "dry_run"

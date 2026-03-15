@@ -449,12 +449,22 @@ def generate_signals(
             s["size_usd"] = 0.0
             s["tier"] = "-"
 
+    # Per-signal budget cap: prevent any single signal from eating the
+    # entire city budget. Tier-aware — T1 cities spread across more signals.
+    #   T1 (≥8% alloc): 25% per signal → up to 4 signals
+    #   T2 (≥5%):        30% per signal → up to 3 signals
+    #   T3 (≥3%):        35% per signal → up to 3 signals
+    #   T4 (<3%):        50% per signal → up to 2 signals
+    TIER_SIGNAL_CAP = {"T1": 0.25, "T2": 0.30, "T3": 0.35, "T4": 0.50}
+    per_signal_pct = TIER_SIGNAL_CAP.get(city_tier, 0.30)
+    per_signal_max = remaining_budget * per_signal_pct
+
     # Portfolio-level cap: trim sizes to fit remaining budget.
     day_total = 0.0
     for s in signals:
         if s["side"] == "PASS":
             continue
-        allowed = max(0.0, remaining_budget - day_total)
+        allowed = min(per_signal_max, max(0.0, remaining_budget - day_total))
         if s["size_usd"] > allowed:
             s["size_usd"] = round(allowed, 2)
             s["capped_by_portfolio"] = True

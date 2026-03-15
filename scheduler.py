@@ -34,6 +34,10 @@ _last_running_max: dict[str, float] = {}
 # Keyed by (city, target_date), reset daily.
 _morning_prior_cache: dict[tuple[str, str], dict[str, float]] = {}
 
+# Cooldown: track positions we've already exited this session.
+# Keyed by (city, date, bucket) — prevents repeated exit attempts.
+_intraday_exit_cooldown: set[tuple[str, str, str]] = set()
+
 
 def run_hrrr_morning():
     """HRRR Morning Play: D-0 high-confidence signal after HRRR 12z update."""
@@ -112,6 +116,177 @@ def run_auto_execute():
         log.error("Auto-execute failed: %s", e)
 
 
+def _check_exit_condition(side: str, signal: dict, max_so_far: float) -> str | None:
+    """Check if an intraday signal warrants exiting a position.
+
+    Returns exit reason string, or None if no exit needed.
+
+    Exit conditions:
+        YES + truncated: Running max exceeded bucket upper bound.
+            The bucket can never be the final answer → YES is dead.
+        NO + floor (prob > 40%): Running max is IN the bucket and model
+            says >40% chance it stays there → NO is at risk.
+    """
+    if side == "YES" and signal.get("is_truncated"):
+        return f"YES busted: bucket truncated (max={max_so_far:.1f})"
+
+    if side == "NO" and signal.get("is_floor") and config.INTRADAY_NO_FLOOR_EXIT:
+        narrowed_prob = signal.get("narrowed_prob", 0)
+        if narrowed_prob > 0.40:
+            return f"NO at risk: floor bucket (prob={narrowed_prob:.0%})"
+
+    return None
+
+
+def _manage_intraday_positions(
+    city: str,
+    target_date: str,
+    signals: list[dict],
+    max_so_far: float,
+    dry_run: bool = True,
+):
+    """Match intraday signals to existing positions/orders and execute exits.
+
+    Dry-run: looks up order_log for active dry-run orders, logs exits.
+    Live: looks up positions table, records exits via PositionManager.
+    """
+    global _intraday_exit_cooldown
+
+    signal_by_bucket = {s["bucket"]: s for s in signals}
+
+    if dry_run:
+        _manage_dryrun_exits(city, target_date, signal_by_bucket, max_so_far)
+    else:
+        _manage_live_exits(city, target_date, signal_by_bucket, max_so_far)
+
+
+def _manage_dryrun_exits(city, target_date, signal_by_bucket, max_so_far):
+    """Check dry-run orders against intraday signals and log exits."""
+    global _intraday_exit_cooldown
+    from collectors.db import open_db
+
+    with open_db() as conn:
+        orders = conn.execute(
+            "SELECT id, bucket, side, price, size_usd FROM order_log "
+            "WHERE market_date = ? AND city = ? AND status = 'dry_run' "
+            "AND side IN ('YES', 'NO')",
+            [target_date, city],
+        ).fetchall()
+
+        if not orders:
+            return
+
+        for oid, bucket, side, price, size in orders:
+            cooldown_key = (city, target_date, bucket)
+            if cooldown_key in _intraday_exit_cooldown:
+                continue
+
+            # Check DB for existing intraday exit (survives restarts)
+            existing = conn.execute(
+                "SELECT id FROM order_log "
+                "WHERE market_date = ? AND city = ? AND bucket = ? "
+                "AND status = 'intraday_exit' LIMIT 1",
+                [target_date, city, bucket],
+            ).fetchone()
+            if existing:
+                _intraday_exit_cooldown.add(cooldown_key)
+                continue
+
+            sig = signal_by_bucket.get(bucket)
+            if not sig:
+                continue
+
+            exit_reason = _check_exit_condition(side, sig, max_so_far)
+            if exit_reason:
+                _intraday_exit_cooldown.add(cooldown_key)
+                conn.execute(
+                    "INSERT INTO order_log "
+                    "(market_date, bucket, side, price, size_usd, "
+                    "order_id, status, city, edge, lead_hours) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'intraday_exit', ?, ?, 0)",
+                    [
+                        target_date,
+                        bucket,
+                        f"EXIT_{side}",
+                        price,
+                        size,
+                        f"intraday_{oid}",
+                        city,
+                        sig.get("edge"),
+                    ],
+                )
+                conn.commit()
+                log.info(
+                    "Intraday EXIT [DRY] %s %s %s: %s (narrowed=%.2f)",
+                    city,
+                    side,
+                    bucket,
+                    exit_reason,
+                    sig.get("narrowed_prob", 0),
+                )
+
+
+def _manage_live_exits(city, target_date, signal_by_bucket, max_so_far):
+    """Check live positions against intraday signals and execute exits."""
+    global _intraday_exit_cooldown
+    from trading.positions import PositionManager
+    from trading.risk import RiskMonitor
+
+    pm = PositionManager()
+    positions = pm.get_positions_for_date(target_date, city)
+
+    if not positions:
+        return
+
+    monitor = RiskMonitor(pm)
+
+    for pos in positions:
+        if pos["status"] not in ("open", "partial_exit"):
+            continue
+
+        bucket = pos["bucket"]
+        cooldown_key = (city, target_date, bucket)
+        if cooldown_key in _intraday_exit_cooldown:
+            continue
+
+        sig = signal_by_bucket.get(bucket)
+        if not sig:
+            continue
+
+        side = pos["side"]
+        exit_reason = _check_exit_condition(side, sig, max_so_far)
+        if exit_reason:
+            _intraday_exit_cooldown.add(cooldown_key)
+
+            current_price = monitor._price_from_snapshots(pos)
+            if current_price is None:
+                log.warning(
+                    "No price for position #%d %s %s, skipping exit",
+                    pos["id"],
+                    city,
+                    bucket,
+                )
+                continue
+
+            pnl = (current_price - pos["entry_price"]) * pos["shares"]
+            pm.record_exit(
+                pos["id"],
+                exit_type="intraday",
+                exit_price=current_price,
+                shares_exited=pos["shares"],
+                pnl=pnl,
+            )
+            log.info(
+                "Intraday EXIT [LIVE] #%d %s %s %s: %s (pnl=$%.2f)",
+                pos["id"],
+                city,
+                side,
+                bucket,
+                exit_reason,
+                pnl,
+            )
+
+
 def run_metar_intraday():
     """Fetch METARs for all 21 cities; trigger intraday signals on running max changes."""
     global _last_running_max, _morning_prior_cache
@@ -133,6 +308,9 @@ def run_metar_intraday():
             return
 
         log.info("Running max changed for %d cities: %s", len(changed_cities), changed_cities)
+
+        mode = os.environ.get("AUTOEXEC_MODE", "dry").lower()
+        dry_run = mode != "live"
 
         # Generate intraday signals for changed cities
         from datetime import datetime
@@ -196,11 +374,122 @@ def run_metar_intraday():
                         best["bucket"],
                         best["edge"] * 100,
                     )
+
+                # --- #45: Intraday Position Management ---
+                # Check existing positions against narrowed signals.
+                # Exit YES positions when bucket is truncated (running max above).
+                # Exit NO positions when running max is in bucket (floor, prob>40%).
+                signals = result.get("signals", [])
+                if signals:
+                    _manage_intraday_positions(
+                        city,
+                        target_date,
+                        signals,
+                        data["max_so_far"],
+                        dry_run,
+                    )
+
             except Exception as e:
                 log.warning("Intraday %s failed: %s", city, e)
 
     except Exception as e:
         log.error("METAR intraday failed: %s", e)
+
+
+def run_wu_cross_check():
+    """Compare yesterday's METAR running max vs WU daily max for all cities.
+
+    Flags discrepancies > 1°F (US) or > 0.5°C (international).
+    Logs to data_quality_log table and via logger warnings.
+    Scheduled at 09:00 UTC (1 hour after WU collection at 08:00).
+    """
+    from datetime import date, timedelta
+
+    from collectors.db import open_db
+    from collectors.station_collector import get_running_max_from_db
+
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    discrepancies = []
+    checked = 0
+
+    try:
+        with open_db() as conn:
+            # Ensure data_quality_log table exists
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS data_quality_log ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "ts TEXT DEFAULT (datetime('now')), "
+                "check_type TEXT NOT NULL, "
+                "city TEXT, "
+                "date TEXT, "
+                "detail TEXT, "
+                "severity TEXT DEFAULT 'warning')"
+            )
+            conn.commit()
+
+            for city_name, cfg in config.CITIES.items():
+                is_celsius = cfg.get("temperature_unit") == "celsius"
+                threshold = 0.5 if is_celsius else 1.0
+                unit = "°C" if is_celsius else "°F"
+
+                # Get WU daily max
+                wu_row = conn.execute(
+                    "SELECT max_temp FROM wu_daily WHERE city = ? AND date = ?",
+                    [city_name, yesterday],
+                ).fetchone()
+                if not wu_row:
+                    continue
+                wu_max = wu_row[0]
+
+                # Get METAR running max from station_obs_hourly
+                metar_data = get_running_max_from_db(city_name, yesterday)
+                if not metar_data:
+                    continue
+
+                metar_max = metar_data["max_so_far"]
+                checked += 1
+                diff = abs(metar_max - wu_max)
+
+                if diff > threshold:
+                    severity = "critical" if diff > threshold * 3 else "warning"
+                    detail = (
+                        f"METAR={metar_max:.1f}{unit} vs WU={wu_max:.1f}{unit} "
+                        f"(diff={diff:.1f}{unit})"
+                    )
+                    discrepancies.append(
+                        {
+                            "city": city_name,
+                            "metar_max": metar_max,
+                            "wu_max": wu_max,
+                            "diff": diff,
+                            "severity": severity,
+                        }
+                    )
+                    conn.execute(
+                        "INSERT INTO data_quality_log "
+                        "(check_type, city, date, detail, severity) "
+                        "VALUES ('wu_metar_crosscheck', ?, ?, ?, ?)",
+                        [city_name, yesterday, detail, severity],
+                    )
+                    log.warning("WU cross-check %s %s: %s", city_name, yesterday, detail)
+
+            conn.commit()
+
+        if discrepancies:
+            log.warning(
+                "WU cross-check: %d/%d cities with discrepancies for %s",
+                len(discrepancies),
+                checked,
+                yesterday,
+            )
+        else:
+            log.info(
+                "WU cross-check: all %d cities within threshold for %s",
+                checked,
+                yesterday,
+            )
+    except Exception as e:
+        log.error("WU cross-check failed: %s", e)
 
 
 def run_all_once():
@@ -249,6 +538,7 @@ def main():
         id="hrrr_morning",
     )
     scheduler.add_job(collect_wu_daily, "cron", hour=8, minute=0, id="collect_wu_daily")
+    scheduler.add_job(run_wu_cross_check, "cron", hour=9, minute=0, id="wu_cross_check")
 
     log.info("Scheduler started. Ctrl+C to stop.")
     log.info(
@@ -258,7 +548,7 @@ def main():
         "  metar_intraday: every 2m | autoexec: every 30m (mode=%s) | d0_fast: every 5m",
         autoexec_mode,
     )
-    log.info("  hrrr_morning: 8:15-12:15 ET | wu_daily: 08:00 UTC")
+    log.info("  hrrr_morning: 8:15-12:15 ET | wu_daily: 08:00 UTC | wu_cross_check: 09:00 UTC")
 
     try:
         scheduler.start()

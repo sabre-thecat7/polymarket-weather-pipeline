@@ -20,7 +20,7 @@ import dash_bootstrap_components as dbc
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from dash import Input, Output, callback, dcc, html
+from dash import Input, Output, callback, dash_table, dcc, html
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
@@ -175,6 +175,51 @@ def load_sim_baseline():
     return run, trades_df, eq_df
 
 
+def load_calibration_data():
+    """Load model edge vs actual win rate calibration data."""
+    conn = get_conn()
+    rows = conn.execute("""
+        SELECT city, side, edge, won, pnl, size_usd, market_date, bucket
+        FROM order_log
+        WHERE status = 'dry_run' AND resolved = 1 AND edge IS NOT NULL
+        ORDER BY market_date
+    """).fetchall()
+    conn.close()
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame([dict(r) for r in rows])
+
+
+def load_delta_calibration():
+    """Load ensemble delta calibration state for all cities."""
+    conn = get_conn()
+    try:
+        rows = conn.execute("""
+            SELECT city, delta, delta_n, delta_calibrated, mean_spread,
+                   rolling_bias, rolling_n, n_samples, residual_std,
+                   residual_std_by_lead, last_updated
+            FROM calibration_state ORDER BY city
+        """).fetchall()
+    except Exception:
+        conn.close()
+        return []
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def load_intraday_exits():
+    """Load intraday exit orders from order_log."""
+    conn = get_conn()
+    rows = conn.execute("""
+        SELECT id, ts, market_date, city, bucket, side, price, size_usd, pnl
+        FROM order_log
+        WHERE status = 'intraday_exit'
+        ORDER BY ts DESC
+    """).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 # ── Helpers ──────────────────────────────────────────────────────────
 
 
@@ -233,23 +278,28 @@ def _build_sim_kpi_row(run, trades_df):
     max_dd = run["max_drawdown_pct"]
     sharpe = run["sharpe"]
 
-    exit_roi = exit_pnl / wagered * 100 if wagered else 0
-    hold_roi = hold_pnl / wagered * 100 if wagered else 0
+    bankroll_roi = exit_pnl / BANKROLL * 100
     diff = exit_pnl - hold_pnl
     win_pct = trades_df["won"].sum() / n * 100 if n else 0
+    portfolio_value = BANKROLL + exit_pnl
 
     cards = [
-        ("Trades", str(n), f"${wagered:,.0f} wagered", "primary"),
+        (
+            "Portfolio Value",
+            f"${portfolio_value:,.0f}",
+            f"{bankroll_roi:+.0f}% on ${BANKROLL:,.0f}",
+            "success" if portfolio_value > BANKROLL else "danger",
+        ),
         (
             "TP/SL P&L",
             fmt_dollar(exit_pnl),
-            f"{exit_roi:+.1f}% ROI",
+            f"{n} trades, ${wagered:,.0f} turnover",
             "success" if exit_pnl > 0 else "danger",
         ),
         (
             "Hold P&L",
             fmt_dollar(hold_pnl),
-            f"{hold_roi:+.1f}% ROI",
+            f"${hold_pnl / BANKROLL * 100:+.0f}% on bankroll",
             "success" if hold_pnl > 0 else "danger",
         ),
         (
@@ -282,9 +332,24 @@ def _build_sim_kpi_row(run, trades_df):
 
 
 def _build_equity_curve(eq_df):
-    """Equity curve with daily P&L bars."""
+    """Equity curve with daily P&L bars. Skips flat pre-trading period."""
     if eq_df.empty:
         return go.Figure()
+
+    # Skip days with no trading activity (flat $10K pre-data period)
+    active = eq_df[eq_df["daily_pnl"] != 0]
+    if active.empty:
+        return go.Figure()
+    first_active = active["date"].iloc[0]
+    eq_df = eq_df[eq_df["date"] >= first_active].copy()
+
+    # Prepend Mar 5 starting point at $10K bankroll
+    start_date = "2026-03-05"
+    if eq_df["date"].iloc[0] != start_date:
+        start_row = pd.DataFrame(
+            [{"date": start_date, "portfolio_value": BANKROLL, "daily_pnl": 0}]
+        )
+        eq_df = pd.concat([start_row, eq_df], ignore_index=True)
 
     fig = go.Figure()
     fig.add_trace(
@@ -573,7 +638,7 @@ def _build_sim_trade_table(trades_df):
 
 
 def _build_sim_city_table(trades_df):
-    """City breakdown table from sim trades."""
+    """City breakdown table from sim trades — sortable DataTable."""
     if trades_df.empty:
         return html.P("No data.", className="text-muted")
 
@@ -581,33 +646,75 @@ def _build_sim_city_table(trades_df):
     for city in sorted(trades_df["city"].unique()):
         ct = trades_df[trades_df["city"] == city]
         exit_pnl = ct["exit_pnl"].sum()
-        hold_pnl = ct["hold_pnl"].sum()
         cost = ct["cost_basis"].sum()
-        wins = ct["won"].sum()
+        wins = int(ct["won"].sum())
         n = len(ct)
-        roi = exit_pnl / cost * 100 if cost else 0
+        win_pct = round(wins / n * 100) if n else 0
+        roi = round(exit_pnl / cost * 100) if cost else 0
         tier = ct["city_tier"].iloc[0] if "city_tier" in ct.columns else "-"
         rows.append(
             {
                 "City": city,
                 "Tier": tier,
-                "N": n,
-                "Win%": f"{wins / n * 100:.0f}%",
-                "TP/SL": f"${exit_pnl:+,.0f}",
-                "Hold": f"${hold_pnl:+,.0f}",
-                "Diff": f"${exit_pnl - hold_pnl:+,.0f}",
-                "ROI": f"{roi:+.0f}%",
+                "Trades": n,
+                "Win%": win_pct,
+                "Wagered": round(cost),
+                "P&L": round(exit_pnl),
+                "ROI": roi,
             }
         )
 
-    return dbc.Table.from_dataframe(
-        pd.DataFrame(rows),
-        striped=True,
-        bordered=True,
-        hover=True,
-        color="dark",
-        responsive=True,
-        size="sm",
+    df = pd.DataFrame(rows)
+    return dash_table.DataTable(
+        data=df.to_dict("records"),
+        columns=[
+            {"name": "City", "id": "City"},
+            {"name": "Tier", "id": "Tier"},
+            {"name": "Trades", "id": "Trades", "type": "numeric"},
+            {"name": "Win%", "id": "Win%", "type": "numeric"},
+            {
+                "name": "Wagered",
+                "id": "Wagered",
+                "type": "numeric",
+                "format": {"specifier": "$,.0f"},
+            },
+            {"name": "P&L", "id": "P&L", "type": "numeric", "format": {"specifier": "$,.0f"}},
+            {"name": "ROI", "id": "ROI", "type": "numeric", "format": {"specifier": ",.0f"}},
+        ],
+        sort_action="native",
+        sort_by=[{"column_id": "P&L", "direction": "desc"}],
+        style_table={"overflowX": "auto"},
+        style_header={
+            "backgroundColor": "#1a1a2e",
+            "color": "white",
+            "fontWeight": "bold",
+            "textAlign": "center",
+        },
+        style_cell={
+            "backgroundColor": "#16213e",
+            "color": "white",
+            "textAlign": "center",
+            "padding": "6px 10px",
+            "fontSize": "0.85rem",
+        },
+        style_data_conditional=[
+            {
+                "if": {"filter_query": "{P&L} > 0", "column_id": "P&L"},
+                "color": "#00CC96",
+            },
+            {
+                "if": {"filter_query": "{P&L} < 0", "column_id": "P&L"},
+                "color": "#EF553B",
+            },
+            {
+                "if": {"filter_query": "{ROI} > 0", "column_id": "ROI"},
+                "color": "#00CC96",
+            },
+            {
+                "if": {"filter_query": "{ROI} < 0", "column_id": "ROI"},
+                "color": "#EF553B",
+            },
+        ],
     )
 
 
@@ -870,6 +977,296 @@ def _build_concentration_section(trades_df):
     )
 
 
+# ── Calibration & Intraday Exits ─────────────────────────────────────
+
+
+def _build_calibration_chart(cal_df):
+    """Model edge vs actual win rate — are we calibrated?"""
+    if cal_df.empty:
+        return html.P("No calibration data.", className="text-muted")
+
+    # Bin by edge ranges
+    bins = [(-1, -0.05), (-0.05, 0), (0, 0.03), (0.03, 0.05), (0.05, 0.08), (0.08, 0.15)]
+    labels = ["<-5%", "-5–0%", "0–3%", "3–5%", "5–8%", "8%+"]
+    rows = []
+    for (lo, hi), label in zip(bins, labels):
+        subset = cal_df[(cal_df["edge"] >= lo) & (cal_df["edge"] < hi)]
+        if len(subset) == 0:
+            continue
+        rows.append(
+            {
+                "Edge Bin": label,
+                "N": len(subset),
+                "Win%": subset["won"].mean() * 100,
+                "Avg Edge": subset["edge"].mean() * 100,
+                "P&L": subset["pnl"].sum(),
+            }
+        )
+
+    if not rows:
+        return html.P("No calibration data.", className="text-muted")
+
+    bin_df = pd.DataFrame(rows)
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=bin_df["Edge Bin"],
+            y=bin_df["Win%"],
+            name="Actual Win%",
+            marker_color=["#00CC96" if w > 40 else "#EF553B" for w in bin_df["Win%"]],
+            text=[f"{w:.0f}% (n={n})" for w, n in zip(bin_df["Win%"], bin_df["N"])],
+            textposition="outside",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=bin_df["Edge Bin"],
+            y=[50] * len(bin_df),
+            name="50% baseline",
+            mode="lines",
+            line=dict(color="rgba(255,255,255,0.3)", dash="dot"),
+        )
+    )
+    _apply_layout(
+        fig,
+        "Model Edge vs Actual Win Rate",
+        height=320,
+        yaxis_title="Win %",
+        xaxis_title="Model Edge Bucket",
+    )
+    return dcc.Graph(figure=fig, config=GRAPH_CONFIG, style=GRAPH_STYLE)
+
+
+def _build_calibration_city_table(cal_df):
+    """Per-city calibration table."""
+    if cal_df.empty:
+        return html.P("No data.", className="text-muted")
+
+    city_cal = (
+        cal_df.groupby("city")
+        .agg(
+            n=("won", "count"),
+            wins=("won", "sum"),
+            avg_edge=("edge", "mean"),
+            pnl=("pnl", "sum"),
+            wagered=("size_usd", "sum"),
+        )
+        .reset_index()
+    )
+    city_cal["win_pct"] = city_cal["wins"] / city_cal["n"] * 100
+    city_cal["roi"] = city_cal["pnl"] / city_cal["wagered"] * 100
+    city_cal = city_cal.sort_values("pnl", ascending=False)
+
+    display = city_cal[["city", "n", "win_pct", "avg_edge", "pnl", "roi"]].copy()
+    display.columns = ["City", "N", "Win%", "Avg Edge", "P&L", "ROI"]
+    display["Win%"] = display["Win%"].apply(lambda x: f"{x:.0f}%")
+    display["Avg Edge"] = display["Avg Edge"].apply(lambda x: f"{x * 100:.1f}%")
+    display["P&L"] = display["P&L"].apply(lambda x: f"${x:+,.0f}")
+    display["ROI"] = display["ROI"].apply(lambda x: f"{x:+.0f}%")
+
+    return dbc.Table.from_dataframe(
+        display,
+        striped=True,
+        bordered=True,
+        hover=True,
+        color="dark",
+        responsive=True,
+        size="sm",
+    )
+
+
+def _build_delta_chart(delta_data):
+    """Bar chart of delta calibration status per city."""
+    if not delta_data:
+        return html.P("No delta calibration data.", className="text-muted")
+
+    cities = [d["city"] for d in delta_data]
+    deltas = [d["delta"] for d in delta_data]
+    samples = [d["delta_n"] for d in delta_data]
+    calibrated = [d["delta_calibrated"] for d in delta_data]
+
+    colors = ["#00CC96" if c else "#636EFA" for c in calibrated]
+    text = [f"{d:.2f} (n={n})" for d, n in zip(deltas, samples)]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=cities,
+            y=samples,
+            name="Ensemble Samples",
+            marker_color=colors,
+            text=text,
+            textposition="outside",
+        )
+    )
+    # Threshold line at 30
+    fig.add_hline(
+        y=30,
+        line_dash="dot",
+        line_color="rgba(255,255,255,0.4)",
+        annotation_text="MIN_SAMPLES=30",
+        annotation_position="top right",
+    )
+    _apply_layout(
+        fig,
+        "Ensemble Delta Calibration (green=calibrated, blue=default)",
+        height=320,
+        yaxis_title="Paired Samples",
+        xaxis_title="City",
+    )
+    fig.update_layout(xaxis_tickangle=-45)
+    return dcc.Graph(figure=fig, config=GRAPH_CONFIG, style=GRAPH_STYLE)
+
+
+def _build_delta_table(delta_data):
+    """Delta calibration detail table."""
+    if not delta_data:
+        return html.P("No data.", className="text-muted")
+
+    rows = []
+    for d in delta_data:
+        rb = json.loads(d["rolling_bias"]) if d.get("rolling_bias") else {}
+        std_by_lead = json.loads(d["residual_std_by_lead"]) if d.get("residual_std_by_lead") else {}
+
+        rb0 = rb.get("0", 0)
+        rb24 = rb.get("24", 0)
+        sigma0 = std_by_lead.get("0", d.get("residual_std", 0))
+
+        rows.append(
+            {
+                "City": d["city"],
+                "delta": f"{d['delta']:.3f}",
+                "Cal?": "YES" if d["delta_calibrated"] else "no",
+                "N": d["delta_n"],
+                "sigma0": f"{sigma0:.2f}",
+                "Spread": f"{d['mean_spread']:.1f}",
+                "RB(D0)": f"{rb0:+.2f}",
+                "RB(D1)": f"{rb24:+.2f}",
+            }
+        )
+
+    return dbc.Table.from_dataframe(
+        pd.DataFrame(rows),
+        striped=True,
+        bordered=True,
+        hover=True,
+        color="dark",
+        responsive=True,
+        size="sm",
+    )
+
+
+def _build_calibration_section(cal_df, delta_data):
+    """Full calibration section with edge chart, city table, and delta status."""
+    n_calibrated = sum(1 for d in delta_data if d.get("delta_calibrated"))
+    n_total = len(delta_data)
+
+    return html.Div(
+        [
+            html.H5("Model Calibration", className="section-header"),
+            html.P(
+                f"{len(cal_df)} resolved orders with edge data" if not cal_df.empty else "No data",
+                className="text-muted small mb-2",
+            ),
+            dbc.Row(
+                [
+                    dbc.Col(_build_calibration_chart(cal_df), xs=12, lg=7, className="mb-3"),
+                    dbc.Col(_build_calibration_city_table(cal_df), xs=12, lg=5, className="mb-3"),
+                ],
+                className="mt-2",
+            ),
+            # Delta calibration
+            html.H5(
+                [
+                    "Ensemble Delta Calibration ",
+                    dbc.Badge(f"{n_calibrated}/{n_total} calibrated", color="info"),
+                ],
+                className="section-header",
+            ),
+            html.P(
+                "sigma = sigma_base x (1 + delta x spread/mean_spread) | "
+                "Need >= 30 ensemble samples per city | "
+                "DEFAULT_DELTA = 0.15, MAX_DELTA = 0.50",
+                className="text-muted small mb-2",
+            ),
+            dbc.Row(
+                [
+                    dbc.Col(_build_delta_chart(delta_data), xs=12, lg=7, className="mb-3"),
+                    dbc.Col(_build_delta_table(delta_data), xs=12, lg=5, className="mb-3"),
+                ],
+                className="mt-2",
+            ),
+            html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
+        ]
+    )
+
+
+def _build_intraday_exit_section(exits, cal_df):
+    """Intraday position management section."""
+    n_exits = len(exits)
+
+    exit_table = html.P("No intraday exits logged yet.", className="text-muted")
+    if exits:
+        exit_rows = []
+        for e in exits[:50]:  # Show last 50
+            exit_rows.append(
+                {
+                    "Date": e.get("market_date", ""),
+                    "City": e.get("city", ""),
+                    "Bucket": e.get("bucket", ""),
+                    "Side": (e.get("side") or "")[:10],
+                    "Price": f"${e['price']:.2f}" if e.get("price") else "",
+                    "Size": f"${e['size_usd']:.0f}" if e.get("size_usd") else "",
+                    "P&L": f"${e['pnl']:+.2f}" if e.get("pnl") else "",
+                }
+            )
+        exit_table = dbc.Table.from_dataframe(
+            pd.DataFrame(exit_rows),
+            striped=True,
+            bordered=True,
+            hover=True,
+            color="dark",
+            responsive=True,
+            size="sm",
+        )
+
+    status_badge = dbc.Badge(
+        "NO_floor DISABLED" if not config.CITIES else "NO_floor DISABLED",
+        color="warning",
+        className="me-2",
+    )
+    try:
+        from config import INTRADAY_NO_FLOOR_EXIT
+
+        if INTRADAY_NO_FLOOR_EXIT:
+            status_badge = dbc.Badge("NO_floor ENABLED", color="success", className="me-2")
+        else:
+            status_badge = dbc.Badge("NO_floor DISABLED", color="warning", className="me-2")
+    except ImportError:
+        pass
+
+    return html.Div(
+        [
+            html.H5(
+                [
+                    "Intraday Position Management ",
+                    status_badge,
+                    dbc.Badge("YES_truncated ACTIVE", color="success"),
+                ],
+                className="section-header",
+            ),
+            html.P(
+                f"{n_exits} intraday exits logged | "
+                "YES_truncated: always +EV | NO_floor: disabled (simulation shows -EV)",
+                className="text-muted small mb-2",
+            ),
+            exit_table,
+            html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
+        ]
+    )
+
+
 # ── Dash App ─────────────────────────────────────────────────────────
 
 app = dash.Dash(
@@ -879,13 +1276,33 @@ app = dash.Dash(
     meta_tags=[{"name": "viewport", "content": "width=device-width, initial-scale=1"}],
 )
 
-# Load data at startup
+# Initialize globals (refreshed on each page view in build_layout)
 PORTFOLIO = load_portfolio_summary()
 PENDING = load_pending_orders()
 SIM_RUN, SIM_TRADES, SIM_EQUITY = load_sim_baseline()
+CALIBRATION = load_calibration_data()
+DELTA_CAL = load_delta_calibration()
+INTRADAY_EXITS = load_intraday_exits()
 
 
 def build_layout():
+    # Reload data on every page view — no stale globals
+    global \
+        PORTFOLIO, \
+        PENDING, \
+        SIM_RUN, \
+        SIM_TRADES, \
+        SIM_EQUITY, \
+        CALIBRATION, \
+        DELTA_CAL, \
+        INTRADAY_EXITS
+    PORTFOLIO = load_portfolio_summary()
+    PENDING = load_pending_orders()
+    SIM_RUN, SIM_TRADES, SIM_EQUITY = load_sim_baseline()
+    CALIBRATION = load_calibration_data()
+    DELTA_CAL = load_delta_calibration()
+    INTRADAY_EXITS = load_intraday_exits()
+
     n_sim = SIM_RUN["n_trades"] if SIM_RUN else 0
     n_pending = len(PENDING)
     r = PORTFOLIO["resolved"]
@@ -1001,6 +1418,45 @@ def build_layout():
                                     ),
                                 ]
                             ),
+                            html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
+                            # City filter for per-city P&L over time
+                            dbc.Row(
+                                [
+                                    dbc.Col(
+                                        dcc.Dropdown(
+                                            id="city-filter",
+                                            options=[{"label": "All Cities", "value": "ALL"}]
+                                            + [
+                                                {"label": c, "value": c}
+                                                for c in sorted(SIM_TRADES["city"].unique())
+                                            ]
+                                            if not SIM_TRADES.empty
+                                            else [],
+                                            value="ALL",
+                                            clearable=False,
+                                            style={
+                                                "backgroundColor": "#16213e",
+                                                "color": "#000",
+                                            },
+                                        ),
+                                        xs=12,
+                                        md=4,
+                                        className="mb-3",
+                                    ),
+                                ],
+                            ),
+                            dbc.Row(
+                                [
+                                    dbc.Col(
+                                        dcc.Graph(
+                                            id="city-pnl-chart",
+                                            config=GRAPH_CONFIG,
+                                            style=GRAPH_STYLE,
+                                        ),
+                                        xs=12,
+                                    ),
+                                ],
+                            ),
                         ],
                         label="By City",
                     ),
@@ -1090,6 +1546,10 @@ def build_layout():
                 className="mt-2",
             ),
             html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
+            # ── Model Calibration ──
+            _build_calibration_section(CALIBRATION, DELTA_CAL),
+            # ── Intraday Position Management ──
+            _build_intraday_exit_section(INTRADAY_EXITS, CALIBRATION),
             # ── Pending Orders ──
             html.H5("Pending Orders", className="section-header"),
             html.P(
@@ -1161,6 +1621,79 @@ def rerun_portfolio_sim(n_clicks):
         return "Timeout — sim took > 120s"
     except Exception as e:
         return f"Error: {e}"
+
+
+@callback(
+    Output("city-pnl-chart", "figure"),
+    Input("city-filter", "value"),
+)
+def update_city_pnl_chart(city):
+    """Show cumulative P&L over time for selected city (or all)."""
+    try:
+        if SIM_TRADES is None or SIM_TRADES.empty:
+            return go.Figure()
+    except Exception:
+        return go.Figure()
+
+    df = SIM_TRADES.copy()
+    if city and city != "ALL":
+        df = df[df["city"] == city]
+
+    if df.empty:
+        return go.Figure()
+
+    # Cumulative P&L by date — sim_trades uses "date" column
+    date_col = "market_date" if "market_date" in df.columns else "date"
+    by_date = (
+        df.groupby(date_col)
+        .agg(exit_pnl=("exit_pnl", "sum"), hold_pnl=("hold_pnl", "sum"), n=("exit_pnl", "count"))
+        .reset_index()
+        .rename(columns={date_col: "date"})
+        .sort_values("date")
+    )
+    by_date["cum_exit"] = by_date["exit_pnl"].cumsum()
+    by_date["cum_hold"] = by_date["hold_pnl"].cumsum()
+
+    title = f"Cumulative P&L — {city}" if city != "ALL" else "Cumulative P&L — All Cities"
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=by_date["date"],
+            y=by_date["cum_exit"],
+            name="TP/SL",
+            mode="lines+markers",
+            line=dict(color="#00CC96", width=3),
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=by_date["date"],
+            y=by_date["cum_hold"],
+            name="Hold",
+            mode="lines+markers",
+            line=dict(color="#636EFA", width=2, dash="dot"),
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            x=by_date["date"],
+            y=by_date["exit_pnl"],
+            name="Daily P&L",
+            marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in by_date["exit_pnl"]],
+            opacity=0.3,
+            yaxis="y2",
+        )
+    )
+    fig.update_layout(
+        **CHART_LAYOUT,
+        height=400,
+        title=title,
+        yaxis=dict(title="Cumulative P&L ($)", side="left"),
+        yaxis2=dict(title="Daily P&L ($)", side="right", overlaying="y"),
+        barmode="overlay",
+    )
+    return fig
 
 
 if __name__ == "__main__":

@@ -4,9 +4,16 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
-## [2026-03-15] — Model Improvements, Strategy Tuning & Bug Fixes
+## [2026-03-15] — Model Improvements, Strategy Tuning, Bug Fixes & Intraday Position Management
 
 ### Added
+- **Intraday position management (#45)** — wired `generate_intraday_signals()` output to position lookup → exit decision → order execution in `scheduler.py:run_metar_intraday()`. Two exit conditions: YES+truncated (running max above bucket → YES dead), NO+floor with prob>40% (running max in bucket → NO at risk). Dry-run logs exits to `order_log` with `status='intraday_exit'`; live records exits via `PositionManager`. Cooldown set prevents repeated exit attempts on same position. Both in-memory cooldown (per-session) and DB-level dedup (survives restarts).
+- **Intraday exit simulation** (`scripts/sim_intraday_exits.py`) — replays hourly station obs for resolved D-0 orders, computes narrowed posterior at each hour, checks exit conditions, compares exit P&L vs hold-to-resolution. Reports by exit reason, city, hour distribution, and full portfolio impact. Results: YES_truncated always +EV (+$423, 14/14 saved), NO_floor net -EV (-$4,058, 4/11 saved). Hold beats exit by $3,634 overall.
+- **NO_floor disable flag** (`config.INTRADAY_NO_FLOOR_EXIT = False`) — disables NO_floor exits based on simulation showing they are -EV. YES_truncated exits remain active (provably +EV). Re-enable when more data is available for threshold tuning.
+- **WU daily cross-check (#46)** — automated end-of-day comparison between METAR running max and WU daily max. Flags discrepancies >1°F (US) / >0.5°C (international). Logs to new `data_quality_log` table with severity levels (warning/critical). Scheduled at 09:00 UTC (1h after WU collection). Prevents false signals from station data corruption.
+- **Dashboard: Model Calibration section** — edge-bin vs actual win-rate bar chart + per-city calibration table (City, N, Win%, Avg Edge, P&L, ROI). 177 resolved orders.
+- **Dashboard: Ensemble Delta Calibration section** — bar chart of ensemble sample count per city with threshold line at 30 (green=calibrated, blue=default). Detail table with per-city delta, calibrated status, sigma_base, mean spread, rolling bias D-0/D-1. Status badge shows 1/21 calibrated (only NYC at delta=0.500).
+- **Dashboard: Intraday Position Management section** — status badges (NO_floor DISABLED / YES_truncated ACTIVE), intraday exit log table.
 - **Pre-regression bias debiasing** in `bayesian_temp.py` — subtracts per-model per-lead mean bias from NWP forecasts before OLS regression (complements existing post-prediction rolling bias)
 - **WU daily collector** (`collectors/wu_collector.py`) — scheduled daily at 08:00 UTC, fetches yesterday's max temp for all 21 cities from Weather Underground API
 - **Portfolio simulator** (`scripts/portfolio_sim.py`) — full portfolio sim with constraints (bankroll, exposure, per-city budgets), TP/SL exits, binary resolution, and comprehensive reporting
@@ -22,14 +29,36 @@ All notable changes to the Polymarket Weather Trading system.
 - **WU collector added to scheduler** (`scheduler.py`) — cron job at 08:00 UTC
 
 ### Fixed
+- **CRITICAL: Autoexec placing 0 orders** — three bugs in the executor pipeline silently killed all order placement from main autoexec. Only the D-0 fast loop (live_tracker path) was placing orders (4/day). After fixes: 12 orders per run, all 21 cities covered across runs.
+  - **Bug 1: `get_tick_size` PolyApiException not caught** (`executor.py:347-349`) — `except (ValueError, KeyError, AttributeError)` didn't catch `PolyApiException` from CLOB API when market returns 404 for tick_size. Exception propagated up, killing the entire order for that signal. Fixed: broadened to `except Exception:` with fallback to `tick_size=0.001`.
+  - **Bug 2: `OrderBookSummary` object treated as dict** (`executor.py:202-206`) — `client.get_order_book()` returns an `OrderBookSummary` dataclass, not a dict. Code used `book.get("bids", [])` and `bids[0]["price"]` which both fail with `AttributeError`. Fixed: changed to `book.bids or []` and `bids[0].price` (attribute access). Full CLOB client return type audit confirmed all other methods (`post_order`, `get_price`, `get_orders`, `get_trades`, `cancel_all`) return dicts — only `get_order_book` returns a dataclass.
 - **WU data outliers**: removed 3 bad WU entries (2026-03-08: KORD, KDAL, KLGA — partial-day API errors giving wrong max temps)
 - **Ensemble collector crash**: `sqlite3.OperationalError: database is locked` killed the APScheduler job. Added `sqlite3.OperationalError` to exception handlers in ensemble, market, and station collectors. Increased `busy_timeout` from 5s to 30s.
 - **Buenos Aires °F unit bug**: order 5329 resolved with `actual_temp=81.9°F` instead of `29.0°C`. Root cause: autoexec resolved before WU data was available, fell back to station_daily °F. Re-resolved 15 orders from 2026-03-14 against WU data. Atlanta NO 76-77 outcome flipped (78→77°F).
 - **14 orders missing `resolution_source`**: All 2026-03-14 orders now properly attributed to `wu_daily`.
+- **Equity curve flat line** (`dashboard_v2.py`) — backtest data covers Dec 14 - Mar 14 but actual trading starts Mar 6. Equity curve showed flat $10K for 3 months. Fixed: filter to first active trading day before rendering.
 
 ### Changed (late)
 - **Dashboard rebuilt** (`dashboard_v2.py`) — gutted ~700 lines of internal TP/SL simulation, now reads from portfolio sim DB tables (`sim_runs`, `sim_trades`, `sim_equity_curve`). Single source of truth for all P&L analysis. Added equity curve, tier/lead breakdowns, pending orders view, and re-run button.
+- **Dashboard live reload** — data now reloads on every page view (was cached at startup, showed stale counts)
+- **Dashboard: sortable city table** — `DataTable` with native sort on City, Tier, Trades, Win%, Wagered, P&L, ROI. Color-coded P&L/ROI (green/red).
+- **Dashboard: city toggle chart** — dropdown filter for per-city cumulative P&L over time (TP/SL vs Hold + daily P&L bars). Useful for isolating per-city performance (e.g., Atlanta pre/post T4 NO-only policy).
+- **Dashboard: equity curve anchor** — starts at $10K on Mar 5 (capital deployment start) instead of floating from first active trading day.
 - **Portfolio sim `save_to_db()`** — persists sim results to 3 DB tables for dashboard consumption
+- **Loop budget unified at 80%** (`autoexec.py:324`) — was 50% dry / 25% live. Old live budget ($2.5K) only covered 3 cities per 30-min run = 3.5 hours for all 21 cities. Now matches `MAX_PORTFOLIO_EXPOSURE` so all cities fire in a single run. Dry-run stress tests this; tune down for live if needed.
+- **Tier-aware per-signal budget caps** (`signals.py:452-468`) — prevents a single signal from eating the entire per-city budget. Per-signal max is a fraction of city budget based on tier: T1 25% (→4 signals), T2 30% (→3), T3 35% (→3), T4 50% (→2). Result: 117 orders across 20 cities (was 4 orders across 3 cities before all fixes).
+- **Dry-run/live code path parity** — full audit confirmed budget, sizing, and risk logic are identical between modes. Only intentional differences remain: spread check (non-blocking in dry), CLOB posting (live only), position creation (live only).
+
+### Testing (late)
+- **31 new tests** (115 total, all passing) covering bugs and features in this session:
+  - `_check_exit_condition()`: YES truncated, YES not truncated, YES floor, NO floor high/low/boundary prob, NO not floor, NO truncated, NO floor disabled by config (9 tests)
+  - `_manage_dryrun_exits()`: YES truncated logs exit, no exit when no condition, cooldown prevents duplicate, NO floor high prob exits (4 tests)
+  - `run_wu_cross_check()`: no discrepancy within threshold, discrepancy flagged as critical (2 tests)
+- **Previous 16 tests** covering executor/signal bugs:
+  - `check_spread()`: empty/None bids/asks, both empty (blocked), API exception, string price conversion (6 tests)
+  - `TestTickSizeFallback`: exception → fallback to 0.001, order still completes (1 test)
+  - `TestGetCityTier`: T1/T2/T3/T4 classification, unknown city default (5 tests)
+  - `TestTierSignalCap`: T1 25% cap (4 signals), T4 50% cap (2 signals), small signals untouched, mid-budget exhaustion (4 tests)
 
 ### Results (post-changes)
 - **Portfolio sim**: +$36,439 P&L (+364% ROI), 7.4% max drawdown, Sharpe 12.38
