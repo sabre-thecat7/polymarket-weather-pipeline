@@ -147,27 +147,40 @@ Core design is NOT hold-to-resolution. Active management:
 
 ## Watchlist — Review at 30+ Trading Days (~Apr 8)
 
-Items flagged for review once we have sufficient sample size (currently 7 trading days, 203 resolved orders).
+Items flagged for review once we have sufficient sample size (currently 8 trading days, 233 resolved orders).
 
 ### Expensive Tier (>50¢) ROI
-- **Current**: 81 orders, $21,563 wagered, $1,009 P&L, **4.7% ROI**, profit factor 1.27
-- **Compare**: Lotto 456% ROI (PF 6.21), Core 103% ROI (PF 2.55)
-- **Question**: Is expensive tier worth the capital? Could reallocate to core/lotto for higher returns.
-- **Action at 30 days**: If ROI < 10% and PF < 1.5, reduce expensive tier sizing or raise edge threshold.
+- **Current**: 96 orders, 78% win rate, **2.9% ROI**, profit factor 1.16
+- **Compare**: Lotto 96% ROI (PF 2.03), Core 103% ROI (PF 2.66)
+- **Note**: Acts as hedge — steady wins reduce variance. D-1 expensive NOs are profitable.
+- **Action at 30 days**: If ROI < 5% and PF < 1.3, reduce expensive tier sizing or raise edge threshold.
 
-### Atlanta Allocation
-- **Current**: T4 (2% allocation, NO-only), edge analysis shows 34.7% hit rate, -52% ROI
-- **Question**: Is Atlanta a structural loser or just variance? 7 days is too few to tell.
-- **Action at 30 days**: If hit rate < 40% and ROI still negative, consider disabling or moving to monitor-only.
+### Atlanta Allocation — REDUCED (2026-03-15)
+- **Action taken**: Allocation halved from 2% → 1%, extra 1% redistributed to NYC.
+- **Current**: 34 trades, 32% win, -$3,308 P&L, -52% ROI. Bad at both D-0 (24% win) and D-1 (40% win).
+- **Backtest hit rate**: 34.7% — below random for 2°F buckets. Model accuracy problem.
+- **Action at 30 days**: If hit rate still < 40% and ROI negative, disable entirely.
+
+### D-1 Edge Threshold — RAISED (2026-03-15)
+- **Action taken**: D-1 min edge raised from 3% → 8%.
+- **Reason**: D-1 net P&L was -$2,144 (PF 0.82). D-1 lotto was 0% win rate (-$3,206). D-1 core 16% win.
+- **D-1 expensive NOs (76% win, +$351)** still pass — 8% filters out losing lottos/core.
+- D-2 raised from 2% → 5% (unproven lead time).
 
 ### Lotto Sizing Calibration
-- **Current**: 3% of bankroll per lotto, 6.2% win rate on 65 orders, ~12x avg payout
+- **Current**: 69 orders, 2.9% win rate, 96.4% ROI (PF 2.03), 67.9x win/loss ratio
 - **Thesis**: Asymmetric risk/reward — market underprices temperature tail risk. This IS the edge.
 - **Action at 200+ lotto orders**: Validate win rate stabilization, check Kelly-optimal sizing at current bankroll.
 
+### International D-0 Performance
+- **Current**: Most international D-0 trades are small-sample losses (1-7 trades each).
+- **Winners**: London (+$1,036), Wellington (+$3,071), Munich (+$56).
+- **Losers**: Buenos Aires (-$1,580), Tel Aviv (-$735), Sao Paulo (-$703), Ankara (-$640).
+- **Action**: Hold — sample sizes too small. Revisit at 30 days.
+
 ### Compounding Decision
 - **Current**: Fixed $10K bankroll, no reinvestment
-- **Simulation (7 days)**: Full compound would be $242K (vs $66K fixed), 50% reinvest $133K
+- **Simulation (8 days)**: Full compound $71K, 50% reinvest $52K, D-0 only compound $85K (best Sharpe 25.88)
 - **Action at 30 days**: If non-lotto PF > 2.0 and max drawdown < 10%, consider 50% reinvestment as first step.
 
 ## Key Dates

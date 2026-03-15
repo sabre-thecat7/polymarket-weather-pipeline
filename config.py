@@ -628,8 +628,8 @@ CITY_ALLOCATIONS = {
     "Sao Paulo": 0.03,  # 61% hit, 1.24 MAE
     "Wellington": 0.03,  # 60% hit, 0.79 MAE
     # Tier 4 — Minimal (D-0 hit <60%)
-    "NYC": 0.02,  # 60% hit, 1.48 MAE
-    "Atlanta": 0.02,  # 58% hit, 1.25 MAE
+    "NYC": 0.03,  # 48% hit, 1.87 MAE — top P&L city (+$16K), raised from 0.02
+    "Atlanta": 0.01,  # 34.7% hit (below random), -$3,308 P&L. Watchlist — review at 30 days.
     "Seattle": 0.02,  # 51% hit, 1.13 MAE
     "Singapore": 0.02,  # 49% D-0 hit, tropical narrow range
 }
