@@ -468,6 +468,109 @@ def check_new_markets(conn, issues):
         print(f"  Config cities with no market data: {stale_cities}")
 
 
+def check_order_health(conn, issues):
+    """Check order_log for budget violations, duplicates, and anomalies."""
+    import config
+
+    _section("ORDER HEALTH")
+
+    # 1. Check per-city-date budget violations
+    city_date_spend = conn.execute("""
+        SELECT city, market_date, SUM(size_usd) AS total_spend, COUNT(*) AS n_orders
+        FROM order_log
+        WHERE status = 'dry_run'
+        AND ts > datetime('now', '-7 days')
+        GROUP BY city, market_date
+        ORDER BY total_spend DESC
+    """).fetchall()
+
+    violation_count = 0
+    for city, mkt_date, total_spend, n_orders in city_date_spend:
+        alloc = config.CITY_ALLOCATIONS.get(city, 0.05)
+        budget = config.BANKROLL * alloc * 0.80  # MAX_PORTFOLIO_EXPOSURE
+        if total_spend > budget * 1.05:  # 5% tolerance for rounding
+            violation_count += 1
+            print(
+                f"  BUDGET VIOLATION: {city} {mkt_date}: ${total_spend:.0f} spent > ${budget:.0f} cap ({n_orders} orders)"
+            )
+            issues.append(
+                ("WARN", f"Budget violation: {city} {mkt_date} ${total_spend:.0f} > ${budget:.0f}")
+            )
+
+    if violation_count == 0:
+        recent_count = len(city_date_spend)
+        print(f"  Per-city budgets: {recent_count} city-dates, all within caps")
+
+    # 2. Check for duplicate orders (same city, date, bucket, side, within 5 min)
+    dupes = conn.execute("""
+        SELECT city, market_date, bucket, side, COUNT(*) AS n,
+               GROUP_CONCAT(ts) AS timestamps
+        FROM order_log
+        WHERE status = 'dry_run'
+        AND ts > datetime('now', '-7 days')
+        GROUP BY city, market_date, bucket, side
+        HAVING n > 1
+    """).fetchall()
+
+    if dupes:
+        print(f"  Duplicate signals: {len(dupes)} city-date-bucket-side combos with >1 order")
+        for city, mkt_date, bucket, side, n, timestamps in dupes[:5]:
+            print(f"    {city} {mkt_date} {bucket} {side}: {n} orders")
+        if len(dupes) > 5:
+            print(f"    ... and {len(dupes) - 5} more")
+        issues.append(("WARN", f"{len(dupes)} duplicate order groups detected"))
+    else:
+        print("  Duplicates: none detected")
+
+    # 3. Check for orders with suspicious sizing
+    suspicious = conn.execute("""
+        SELECT city, market_date, size_usd, price, side, bucket
+        FROM order_log
+        WHERE status = 'dry_run'
+        AND ts > datetime('now', '-7 days')
+        AND (size_usd > 500 OR size_usd < 0.50 OR price <= 0 OR price >= 1.0)
+    """).fetchall()
+
+    if suspicious:
+        print(f"  Suspicious orders: {len(suspicious)}")
+        for city, mkt_date, size, price, side, bucket in suspicious[:5]:
+            print(f"    {city} {mkt_date}: ${size:.2f} @ {price:.2f} {side} {bucket}")
+        issues.append(("WARN", f"{len(suspicious)} orders with suspicious size/price"))
+    else:
+        print("  Order sizes/prices: all within bounds")
+
+    # 4. Check resolution rate (should be resolving daily)
+    unresolved = conn.execute("""
+        SELECT COUNT(*) FROM order_log
+        WHERE status = 'dry_run' AND resolved = 0
+        AND market_date < date('now')
+    """).fetchone()[0]
+
+    if unresolved > 0:
+        print(f"  Unresolved past orders: {unresolved} (should be 0)")
+        issues.append(("WARN", f"{unresolved} past dry-run orders still unresolved"))
+    else:
+        print("  Resolution: all past orders resolved")
+
+    # 5. Today's order summary
+    today_orders = conn.execute("""
+        SELECT city, market_date, side, COUNT(*) AS n, SUM(size_usd) AS total
+        FROM order_log
+        WHERE status = 'dry_run'
+        AND ts > datetime('now', '-24 hours')
+        GROUP BY city, market_date, side
+        ORDER BY total DESC
+    """).fetchall()
+
+    if today_orders:
+        total_today = sum(r[4] for r in today_orders)
+        n_today = sum(r[3] for r in today_orders)
+        cities_today = len(set(r[0] for r in today_orders))
+        print(f"  Last 24h: {n_today} orders, ${total_today:.0f} across {cities_today} cities")
+    else:
+        print("  Last 24h: no orders placed")
+
+
 def check_health():
     issues = []
 
@@ -484,6 +587,7 @@ def check_health():
         check_data_quality(conn, issues)
         check_db_integrity(conn, issues)
         check_new_markets(conn, issues)
+        check_order_health(conn, issues)
     finally:
         conn.close()
 

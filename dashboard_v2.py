@@ -280,17 +280,13 @@ def build_data():
                 results_noexpiry.append(r2)
         return results_resolve, results_noexpiry
 
-    buggy_resolve, buggy_noexpiry = run_exit_sim(orders, "Original")
     clean_orders = simulate_clean_budgets(orders)
     clean_resolve, clean_noexpiry = run_exit_sim(clean_orders, "Clean")
 
     return {
-        "orders": orders,
-        "clean_orders": clean_orders,
-        "buggy_resolve": pd.DataFrame(buggy_resolve) if buggy_resolve else pd.DataFrame(),
-        "buggy_noexpiry": pd.DataFrame(buggy_noexpiry) if buggy_noexpiry else pd.DataFrame(),
-        "clean_resolve": pd.DataFrame(clean_resolve) if clean_resolve else pd.DataFrame(),
-        "clean_noexpiry": pd.DataFrame(clean_noexpiry) if clean_noexpiry else pd.DataFrame(),
+        "orders": clean_orders,
+        "resolve": pd.DataFrame(clean_resolve) if clean_resolve else pd.DataFrame(),
+        "noexpiry": pd.DataFrame(clean_noexpiry) if clean_noexpiry else pd.DataFrame(),
     }
 
 
@@ -407,54 +403,35 @@ def _apply_layout(fig, title=None, height=420, **kwargs):
     return fig
 
 
-def _build_strategy_comparison(buggy, clean):
-    rows = []
-    for s, label in [(buggy, "Original"), (clean, "Clean")]:
-        if s:
-            rows.append(
-                {"Dataset": label, "Strategy": "Hold", "P&L": s["hold_pnl"], "ROI": s["hold_roi"]}
-            )
-            rows.append(
-                {
-                    "Dataset": label,
-                    "Strategy": "TP/SL (resolve)",
-                    "P&L": s["resolve_pnl"],
-                    "ROI": s["resolve_roi"],
-                }
-            )
-            rows.append(
-                {
-                    "Dataset": label,
-                    "Strategy": "TP/SL (no-expiry)",
-                    "P&L": s["noexpiry_pnl"],
-                    "ROI": s["noexpiry_roi"],
-                }
-            )
+def _build_strategy_charts(s):
+    if not s:
+        return go.Figure(), go.Figure()
 
-    df = pd.DataFrame(rows)
+    strategies = ["Hold", "TP/SL (resolve)", "TP/SL (no-expiry)"]
+    pnl_vals = [s["hold_pnl"], s["resolve_pnl"], s["noexpiry_pnl"]]
+    roi_vals = [s["hold_roi"], s["resolve_roi"], s["noexpiry_roi"]]
+    colors = [COLORS[k] for k in strategies]
 
-    fig_pnl = px.bar(
-        df,
-        x="Dataset",
-        y="P&L",
-        color="Strategy",
-        barmode="group",
-        text="P&L",
-        color_discrete_map=COLORS,
+    fig_pnl = go.Figure(
+        go.Bar(
+            x=strategies,
+            y=pnl_vals,
+            text=[f"${v:+,.0f}" for v in pnl_vals],
+            textposition="outside",
+            marker_color=colors,
+        )
     )
-    fig_pnl.update_traces(texttemplate="$%{text:,.0f}", textposition="outside")
     _apply_layout(fig_pnl, "P&L by Strategy", yaxis_title="P&L ($)")
 
-    fig_roi = px.bar(
-        df,
-        x="Dataset",
-        y="ROI",
-        color="Strategy",
-        barmode="group",
-        text="ROI",
-        color_discrete_map=COLORS,
+    fig_roi = go.Figure(
+        go.Bar(
+            x=strategies,
+            y=roi_vals,
+            text=[f"{v:.0f}%" for v in roi_vals],
+            textposition="outside",
+            marker_color=colors,
+        )
     )
-    fig_roi.update_traces(texttemplate="%{text:.0f}%", textposition="outside")
     _apply_layout(fig_roi, "ROI by Strategy", yaxis_title="ROI (%)")
 
     return fig_pnl, fig_roi
@@ -857,17 +834,16 @@ SNAP_CACHE = load_snapshot_cache()
 
 def build_layout():
     d = DATA
-    buggy = strategy_summary(d["buggy_resolve"], d["buggy_noexpiry"], "Original")
-    clean = strategy_summary(d["clean_resolve"], d["clean_noexpiry"], "Clean")
+    clean = strategy_summary(d["resolve"], d["noexpiry"], "Clean")
 
     n_orders = len(d["orders"])
     n_dates = len(set(o["market_date"] for o in d["orders"]))
     n_cities = len(set(o.get("city", "NYC") for o in d["orders"]))
 
-    df_r = d["clean_resolve"]
-    df_ne = d["clean_noexpiry"]
+    df_r = d["resolve"]
+    df_ne = d["noexpiry"]
 
-    fig_pnl, fig_roi = _build_strategy_comparison(buggy, clean)
+    fig_pnl, fig_roi = _build_strategy_charts(clean)
 
     return dbc.Container(
         [
@@ -912,16 +888,7 @@ def build_layout():
                 className="mb-3",
             ),
             html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
-            # ── Clean Dataset (primary) ──
-            html.Div(
-                [
-                    html.H5("Clean Simulation", className="section-header"),
-                    html.P(
-                        "Per-city budget caps applied. Represents real strategy performance.",
-                        className="text-muted small mb-3",
-                    ),
-                ]
-            ),
+            # ── KPI Summary ──
             make_kpi_row(clean),
             # ── Strategy Comparison Charts ──
             dbc.Row(
@@ -1175,24 +1142,7 @@ def build_layout():
             ),
             # Results area
             html.Div(id="sim-results", className="mb-4"),
-            html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
-            # ── Original (buggy) — collapsed ──
-            dbc.Accordion(
-                [
-                    dbc.AccordionItem(
-                        [
-                            html.P(
-                                "Pre-fix orders with exposure bug. Oversized positions inflated P&L.",
-                                className="text-muted small",
-                            ),
-                            make_kpi_row(buggy),
-                        ],
-                        title="Original Orders (pre-fix, oversized)",
-                    ),
-                ],
-                start_collapsed=True,
-                className="mb-4",
-            ),
+            html.Div(className="mb-4"),
         ],
         fluid=True,
         style={"maxWidth": "1400px", "margin": "0 auto"},
@@ -1212,6 +1162,7 @@ app.layout = build_layout()
 def render_preset_table(_):
     orders = DATA["orders"]
     df, best_idx = _build_preset_table(orders, SNAP_CACHE)
+    n = len(orders)
 
     table = dbc.Table.from_dataframe(
         df,
@@ -1227,7 +1178,7 @@ def render_preset_table(_):
             html.H6("Preset Strategy Comparison", className="mb-2"),
             table,
             html.P(
-                "All strategies compared against the same 160 trades with snapshot coverage. "
+                f"All strategies compared against {n} clean trades with per-city budget caps. "
                 "Lotto tier (<10c entry) always holds to resolution regardless of settings.",
                 className="text-muted small",
             ),
