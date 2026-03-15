@@ -144,6 +144,13 @@ def load_portfolio_summary():
         GROUP BY city, side ORDER BY city, side
     """).fetchall()
 
+    # Per-order data for compounding simulation
+    order_rows = conn.execute("""
+        SELECT id, market_date, side, price, size_usd, won, pnl, lead_hours
+        FROM order_log WHERE status = 'dry_run' AND resolved = 1
+        ORDER BY market_date, id
+    """).fetchall()
+
     conn.close()
     return {
         "resolved": dict(resolved),
@@ -152,6 +159,7 @@ def load_portfolio_summary():
         "by_city": [dict(r) for r in city_rows],
         "by_city_side": [dict(r) for r in city_side_rows],
         "by_date": [dict(r) for r in date_rows],
+        "orders": [dict(r) for r in order_rows],
     }
 
 
@@ -1091,6 +1099,8 @@ def _build_budget_table():
 
 def _build_portfolio_section(portfolio):
     """Build the Total Portfolio overview from dry-run order_log."""
+    import math
+
     r = portfolio["resolved"]
     p = portfolio["pending"]
     total_orders = r["n"] + p["n"]
@@ -1109,6 +1119,30 @@ def _build_portfolio_section(portfolio):
     cap_efficiency = realized_pnl / total_deployed * 100 if total_deployed else 0
     # Turnover ratio: total wagered / bankroll (how many times capital recycled)
     turnover = total_deployed / BANKROLL if BANKROLL else 0
+
+    # Max drawdown from daily equity curve
+    date_data = portfolio["by_date"]
+    max_dd_pct = 0.0
+    if date_data:
+        equity = BANKROLL
+        peak = equity
+        for d in date_data:
+            equity += d["pnl"]
+            if equity > peak:
+                peak = equity
+            dd = (peak - equity) / peak if peak > 0 else 0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+    max_dd_pct *= 100
+
+    # Sharpe ratio (annualized, daily P&L basis)
+    sharpe = 0.0
+    if date_data and len(date_data) >= 2:
+        daily_pnls = [d["pnl"] for d in date_data]
+        mean_d = sum(daily_pnls) / len(daily_pnls)
+        var_d = sum((x - mean_d) ** 2 for x in daily_pnls) / (len(daily_pnls) - 1)
+        if var_d > 0:
+            sharpe = (mean_d / math.sqrt(var_d)) * math.sqrt(365)
 
     kpi_cards = dbc.Row(
         [
@@ -1139,10 +1173,10 @@ def _build_portfolio_section(portfolio):
             ),
             dbc.Col(
                 make_kpi_card(
-                    "Capital Efficiency",
-                    f"{cap_efficiency:.0f}%",
-                    f"{turnover:.1f}x turnover on ${BANKROLL:,.0f}",
-                    "success" if cap_efficiency > 50 else "info",
+                    "Sharpe Ratio",
+                    f"{sharpe:.1f}",
+                    f"Annualized, {len(date_data)} trading days",
+                    "success" if sharpe > 2 else ("warning" if sharpe > 1 else "danger"),
                 ),
                 xs=6,
                 sm=4,
@@ -1163,14 +1197,44 @@ def _build_portfolio_section(portfolio):
             ),
             dbc.Col(
                 make_kpi_card(
+                    "Max Drawdown",
+                    f"{max_dd_pct:.1f}%",
+                    f"Peak-to-trough on ${BANKROLL:,.0f} bankroll",
+                    "success" if max_dd_pct < 5 else ("warning" if max_dd_pct < 15 else "danger"),
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
+            dbc.Col(
+                make_kpi_card(
+                    "Capital Efficiency",
+                    f"{cap_efficiency:.0f}%",
+                    f"{turnover:.1f}x turnover on ${BANKROLL:,.0f}",
+                    "success" if cap_efficiency > 50 else "info",
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
+        ],
+        className="g-3",
+    )
+
+    # ── Net Portfolio Value + Capital Deployed row ──
+    value_cards = dbc.Row(
+        [
+            dbc.Col(
+                make_kpi_card(
                     "Net Portfolio Value",
                     f"${net_value:,.0f}",
                     f"{(net_value / BANKROLL - 1) * 100:+.1f}% total return",
                     "success" if net_value > BANKROLL else "danger",
                 ),
                 xs=6,
-                sm=4,
-                md=2,
+                md=3,
                 className="mb-3",
             ),
             dbc.Col(
@@ -1181,8 +1245,7 @@ def _build_portfolio_section(portfolio):
                     "info",
                 ),
                 xs=6,
-                sm=4,
-                md=2,
+                md=3,
                 className="mb-3",
             ),
         ],
@@ -1400,10 +1463,14 @@ def _build_portfolio_section(portfolio):
     else:
         pnl_chart = html.P("No date data.", className="text-muted")
 
+    # ── Compounding Scenarios ──
+    compounding_section = _build_compounding_section(portfolio, date_data)
+
     return html.Div(
         [
             html.H5("Dry-Run Portfolio (order_log)", className="section-header"),
             kpi_cards,
+            value_cards,
             side_cards,
             dbc.Row(
                 [
@@ -1419,7 +1486,192 @@ def _build_portfolio_section(portfolio):
                 ],
                 className="mt-2",
             ),
+            compounding_section,
             html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
+        ]
+    )
+
+
+def _simulate_compound(orders_by_date, dates, bankroll, compound_rate, trade_filter):
+    """Simulate P&L with optional compounding. Returns metrics dict."""
+    import math
+
+    equity = bankroll
+    equity_curve = [("Start", equity)]
+    daily_pnls = []
+    peak = equity
+    max_dd = 0
+    gross_win = 0
+    gross_loss = 0
+    total_trades = 0
+    total_wins = 0
+
+    for d in dates:
+        day_trades = [t for t in orders_by_date.get(d, []) if trade_filter(t)]
+        if not day_trades:
+            continue
+
+        if compound_rate == 0:
+            scale = 1.0
+        else:
+            raw_scale = equity / bankroll
+            scale = 1.0 + compound_rate * (raw_scale - 1.0)
+            scale = max(0.1, scale)
+
+        day_pnl = 0
+        for t in day_trades:
+            scaled_pnl = t["pnl"] * scale
+            day_pnl += scaled_pnl
+            total_trades += 1
+            if t["won"]:
+                total_wins += 1
+            if scaled_pnl > 0:
+                gross_win += scaled_pnl
+            else:
+                gross_loss += abs(scaled_pnl)
+
+        equity += day_pnl
+        equity_curve.append((d, equity))
+        daily_pnls.append(day_pnl)
+
+        if equity > peak:
+            peak = equity
+        dd = (peak - equity) / peak if peak > 0 else 0
+        if dd > max_dd:
+            max_dd = dd
+
+    pf = gross_win / gross_loss if gross_loss > 0 else float("inf")
+    total_pnl = equity - bankroll
+    roi_val = total_pnl / bankroll * 100
+
+    sharpe_val = 0
+    if len(daily_pnls) >= 2:
+        mean = sum(daily_pnls) / len(daily_pnls)
+        var = sum((x - mean) ** 2 for x in daily_pnls) / (len(daily_pnls) - 1)
+        if var > 0:
+            sharpe_val = (mean / math.sqrt(var)) * math.sqrt(365)
+
+    return {
+        "equity": equity,
+        "pnl": total_pnl,
+        "roi": roi_val,
+        "trades": total_trades,
+        "wins": total_wins,
+        "win_rate": total_wins / total_trades * 100 if total_trades else 0,
+        "pf": pf,
+        "sharpe": sharpe_val,
+        "max_dd": max_dd * 100,
+        "equity_curve": equity_curve,
+    }
+
+
+def _build_compounding_section(portfolio, date_data):
+    """Build compounding scenarios comparison with equity curve chart."""
+    from collections import defaultdict
+
+    orders = portfolio.get("orders", [])
+    if not orders or not date_data:
+        return html.Div()
+
+    orders_by_date = defaultdict(list)
+    for o in orders:
+        orders_by_date[o["market_date"]].append(o)
+    dates = sorted(orders_by_date.keys())
+
+    def is_d0(t):
+        lh = t.get("lead_hours")
+        return lh is not None and lh <= 24
+
+    def not_lotto(t):
+        return t["price"] >= 0.10
+
+    scenarios = [
+        ("Fixed $10K", 0.0, lambda t: True),
+        ("Full Compound", 1.0, lambda t: True),
+        ("50% Reinvest", 0.5, lambda t: True),
+        ("D-0 Only (Compound)", 1.0, is_d0),
+        ("D-0 Only (Fixed)", 0.0, is_d0),
+        ("No Lotto (Compound)", 1.0, not_lotto),
+    ]
+
+    results = []
+    for name, rate, filt in scenarios:
+        res = _simulate_compound(orders_by_date, dates, BANKROLL, rate, filt)
+        res["name"] = name
+        results.append(res)
+
+    # Scenario comparison table
+    table_data = []
+    for res in results:
+        pf_str = f"{res['pf']:.2f}" if res["pf"] != float("inf") else "INF"
+        table_data.append(
+            {
+                "Scenario": res["name"],
+                "Equity": round(res["equity"]),
+                "P&L": round(res["pnl"]),
+                "ROI": round(res["roi"], 1),
+                "PF": pf_str,
+                "Sharpe": round(res["sharpe"], 1),
+                "Max DD": f"{res['max_dd']:.1f}%",
+                "Trades": res["trades"],
+                "Win%": round(res["win_rate"], 1),
+            }
+        )
+
+    scenario_table = dash_table.DataTable(
+        data=table_data,
+        columns=[
+            {"name": "Scenario", "id": "Scenario"},
+            {"name": "Equity", "id": "Equity", "type": "numeric", "format": {"specifier": "$,.0f"}},
+            {"name": "P&L", "id": "P&L", "type": "numeric", "format": {"specifier": "$+,.0f"}},
+            {"name": "ROI%", "id": "ROI", "type": "numeric", "format": {"specifier": "+.1f"}},
+            {"name": "PF", "id": "PF"},
+            {"name": "Sharpe", "id": "Sharpe"},
+            {"name": "Max DD", "id": "Max DD"},
+            {"name": "Trades", "id": "Trades", "type": "numeric"},
+            {"name": "Win%", "id": "Win%", "type": "numeric"},
+        ],
+        **DATATABLE_STYLE,
+        style_data_conditional=[
+            {"if": {"filter_query": "{P&L} > 0", "column_id": "P&L"}, "color": "#00CC96"},
+            {"if": {"filter_query": "{P&L} < 0", "column_id": "P&L"}, "color": "#EF553B"},
+        ],
+    )
+
+    # Equity curve chart
+    fig = go.Figure()
+    colors = ["#636EFA", "#00CC96", "#EF553B", "#AB63FA", "#FFA15A", "#FF6692"]
+    for i, res in enumerate(results):
+        curve = res["equity_curve"]
+        fig.add_trace(
+            go.Scatter(
+                x=[c[0] for c in curve],
+                y=[c[1] for c in curve],
+                name=res["name"],
+                mode="lines+markers",
+                line=dict(color=colors[i % len(colors)], width=2),
+                marker=dict(size=5),
+            )
+        )
+    _apply_layout(
+        fig, "Compounding Scenarios — Equity Curves", height=400, yaxis_title="Equity ($)"
+    )
+
+    return html.Div(
+        [
+            html.H6("Compounding Scenarios", className="section-header mt-4"),
+            dbc.Row(
+                [
+                    dbc.Col(
+                        dcc.Graph(figure=fig, config=GRAPH_CONFIG, style=GRAPH_STYLE),
+                        xs=12,
+                        lg=7,
+                        className="mb-3",
+                    ),
+                    dbc.Col(scenario_table, xs=12, lg=5, className="mb-3"),
+                ],
+                className="mt-2",
+            ),
         ]
     )
 
