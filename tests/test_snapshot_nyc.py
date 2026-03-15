@@ -15,60 +15,48 @@ import config
 from models.signals import generate_signals
 
 # Snapshot: 2026-03-05, lead=0
-# Model mean=42.73, std=3.22 (75% global + per-lead D-0 with GraphCast+HRRR)
+# Model mean=43.45, std=1.75 (11 NWP models + GraphCast, post-NWP backfill + debiasing)
 # Actual high was ~44°F
 SNAPSHOT_2026_03_05 = {
-    "model_mean": 42.71,
-    "model_std": 3.21,
+    "model_mean": 43.45,
+    "model_std": 1.75,
     "weights": {
-        "gfs_seamless": 0.2278,
-        "ecmwf_ifs025": 0.1952,
-        "ncep_nbm_conus": 0.0892,
-        "ncep_hrrr_conus": 0.2278,
-        "gfs_graphcast025": 0.1998,
+        "gfs_seamless": 0.3361,
+        "ecmwf_ifs025": 0.1637,
+        "ncep_hrrr_conus": 0.3127,
+        "gfs_graphcast025": 0.1082,
     },
     "ensemble_spread": 3.0,
-    "sigma_scaling": 1.199,
+    "sigma_scaling": 1.206,
     "bias_correction": 0.0,
     "bucket_probs": {
-        "42-43": 0.244,
-        "40-41": 0.2135,
-        "44-45": 0.1912,
-        "38-39": 0.1282,
-        "46-47": 0.1028,
-        "36-37": 0.0528,
-        "48-49": 0.0379,
-        "≤35": 0.0182,
-        "≥50": 0.0114,
+        "42-43": 0.4199,
+        "44-45": 0.3049,
+        "40-41": 0.1785,
+        "46-47": 0.068,
+        "38-39": 0.0231,
+        "48-49": 0.0046,
     },
 }
 
 # Snapshot: 2026-03-08, lead=0
-# Model mean=61.82, std=4.29 (75% global + per-lead D-0 with GraphCast+HRRR)
-# Actual high was 69°F
+# Model mean=68.71, std=2.43 (11 NWP models + GraphCast, post-NWP backfill + debiasing)
+# Actual high was 69°F — model now much closer
 SNAPSHOT_2026_03_08 = {
-    "model_mean": 61.84,
-    "model_std": 4.27,
+    "model_mean": 68.71,
+    "model_std": 2.43,
     "weights": {
-        "gfs_seamless": 0.2278,
-        "ecmwf_ifs025": 0.1952,
-        "ncep_nbm_conus": 0.0892,
-        "ncep_hrrr_conus": 0.2278,
-        "gfs_graphcast025": 0.1998,
+        "gfs_seamless": 0.3361,
+        "ecmwf_ifs025": 0.1637,
+        "ncep_hrrr_conus": 0.3127,
+        "gfs_graphcast025": 0.1082,
     },
     "ensemble_spread": 10.296875,
-    "sigma_scaling": 1.684,
+    "sigma_scaling": 1.707,
     "bias_correction": 0.0,
     "bucket_probs": {
-        "58-59": 0.149,
-        "≥60": 0.6665,
-        "≤45": 0.0001,
-        "46-47": 0.0005,
-        "48-49": 0.0022,
-        "50-51": 0.0078,
-        "52-53": 0.0226,
-        "54-55": 0.0526,
-        "56-57": 0.0986,
+        "≥60": 0.9998,
+        "58-59": 0.0002,
     },
 }
 

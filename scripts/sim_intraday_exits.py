@@ -94,7 +94,7 @@ def _get_market_price_at_time(conn, city, market_date, bucket_label, target_utc)
     return None
 
 
-def simulate_city(city, verbose=False):
+def simulate_city(city, verbose=False, yes_truncated=True, no_floor=True):
     """Simulate intraday exits for all resolved D-0 orders in a city."""
     cfg = config.CITIES.get(city)
     if not cfg:
@@ -200,9 +200,9 @@ def simulate_city(city, verbose=False):
             is_floor = our_prob > morning_prob and bucket_lo <= running_max < bucket_hi
 
             reason = None
-            if side == "YES" and is_truncated:
+            if side == "YES" and is_truncated and yes_truncated:
                 reason = "YES_truncated"
-            elif side == "NO" and is_floor and our_prob > NO_FLOOR_PROB_THRESHOLD:
+            elif side == "NO" and is_floor and our_prob > NO_FLOOR_PROB_THRESHOLD and no_floor:
                 reason = "NO_floor"
 
             if reason:
@@ -357,6 +357,95 @@ def print_summary(all_results):
     print(f"  Verdict: {'INTRADAY EXITS ARE +EV' if exit_total > hold_total else 'HOLD IS BETTER'}")
 
 
+def run_matrix(cities, verbose=False):
+    """Run all 4 flag combinations and print comparison matrix."""
+    scenarios = [
+        ("Both OFF", False, False),
+        ("YES only", True, False),
+        ("NO only", False, True),
+        ("Both ON", True, True),
+    ]
+
+    print(f"\n{'=' * 80}")
+    print("INTRADAY EXIT — 4-SCENARIO MATRIX")
+    print(f"{'=' * 80}")
+
+    rows = []
+    for label, yes_flag, no_flag in scenarios:
+        all_results = []
+        for city in cities:
+            if city not in config.CITIES:
+                continue
+            results = simulate_city(city, verbose=False, yes_truncated=yes_flag, no_floor=no_flag)
+            all_results.extend(results)
+
+        triggered = [r for r in all_results if r["exit_triggered"]]
+        hold_total = sum(r["hold_pnl"] for r in all_results)
+        exit_total = sum(
+            r["exit_pnl"] if r["exit_triggered"] else r["hold_pnl"] for r in all_results
+        )
+        n_exits = len(triggered)
+        n_saved = sum(1 for r in triggered if r["pnl_diff"] > 0)
+        diff = exit_total - hold_total
+
+        # Per-reason breakdown
+        yes_exits = [r for r in triggered if r["exit_reason"] == "YES_truncated"]
+        no_exits = [r for r in triggered if r["exit_reason"] == "NO_floor"]
+        yes_diff = sum(r["pnl_diff"] for r in yes_exits)
+        no_diff = sum(r["pnl_diff"] for r in no_exits)
+
+        rows.append(
+            {
+                "label": label,
+                "yes_flag": yes_flag,
+                "no_flag": no_flag,
+                "n_orders": len(all_results),
+                "n_exits": n_exits,
+                "n_saved": n_saved,
+                "hold_pnl": hold_total,
+                "exit_pnl": exit_total,
+                "diff": diff,
+                "yes_n": len(yes_exits),
+                "yes_diff": yes_diff,
+                "no_n": len(no_exits),
+                "no_diff": no_diff,
+            }
+        )
+
+    # Print comparison table
+    print(
+        f"\n  {'Scenario':<14} {'Exits':>6} {'Saved':>6} {'Hold P&L':>12} {'Exit P&L':>12} {'Diff':>10} {'Verdict':>12}"
+    )
+    print(f"  {'-' * 76}")
+    for r in rows:
+        verdict = "EXIT +EV" if r["diff"] > 0 else "HOLD +EV" if r["diff"] < 0 else "NEUTRAL"
+        print(
+            f"  {r['label']:<14} {r['n_exits']:>6} {r['n_saved']:>4}/{r['n_exits']:<1}"
+            f" ${r['hold_pnl']:>+10,.0f} ${r['exit_pnl']:>+10,.0f} ${r['diff']:>+9,.0f} {verdict:>12}"
+        )
+
+    # Detailed breakdown
+    print(f"\n  {'Scenario':<14} {'YES exits':>10} {'YES EV':>10} {'NO exits':>10} {'NO EV':>10}")
+    print(f"  {'-' * 56}")
+    for r in rows:
+        print(
+            f"  {r['label']:<14} {r['yes_n']:>10} ${r['yes_diff']:>+8,.0f}"
+            f" {r['no_n']:>10} ${r['no_diff']:>+8,.0f}"
+        )
+
+    print(f"\n  Recommendation based on {rows[0]['n_orders']} D-0 orders:")
+    # Find best scenario
+    best = max(rows, key=lambda r: r["diff"])
+    print(f"  Best: {best['label']} (net {'+' if best['diff'] > 0 else ''}{best['diff']:,.0f})")
+
+    # Always show YES-only vs both-on comparison
+    yes_only = next(r for r in rows if r["label"] == "YES only")
+    both_on = next(r for r in rows if r["label"] == "Both ON")
+    print(
+        f"  YES only vs Both ON: ${yes_only['diff'] - both_on['diff']:+,.0f} advantage for YES only"
+    )
+
+
 def main():
     cities = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
     verbose = "--verbose" in sys.argv or "-v" in sys.argv
@@ -368,6 +457,10 @@ def main():
 
     if "--all" in sys.argv:
         cities = list(config.CITIES.keys())
+
+    if "--matrix" in sys.argv:
+        run_matrix(cities, verbose=verbose)
+        return
 
     print("Simulating intraday position exits...")
     all_results = []

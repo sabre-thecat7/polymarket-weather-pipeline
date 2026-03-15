@@ -331,6 +331,7 @@ V2 starts placing dry-run orders alongside V1.
 - **Priority**: CRITICAL
 - **Blocked by**: #20, #13, #14, #15
 - **Action**: In-memory checks (<1ms): daily loss, max positions, SL cooldown, portfolio exposure, per-city budget, spread, dedup/add-on, stale data (<30s). All reads from Redis. Incorporates per-position cap (#13), correlation discount (#15), staleness (#14).
+- **Known gap (2026-03-15)**: Intraday position management bypasses per-city budget check. Counter-orders placed after exits can exceed city budget (Miami Mar 15: $460 > $400). Wire intraday orders through risk gate when built.
 
 ### #34. Validate V2 Phase 3
 - **Priority**: CRITICAL — gates Phase 4

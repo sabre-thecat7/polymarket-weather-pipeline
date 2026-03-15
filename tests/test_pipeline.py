@@ -90,9 +90,10 @@ class TestConfigIntegrity:
         assert len(stations) > 0, f"US city {city} should have stations"
 
     @pytest.mark.parametrize("city", INTL_CITIES)
-    def test_intl_cities_have_empty_stations(self, city):
-        stations = config.CITIES[city].get("stations", {})
-        assert len(stations) == 0, f"International city {city} should have empty stations"
+    def test_intl_cities_have_primary_station(self, city):
+        """International cities must have a primary_station (for METAR intraday tracking)."""
+        ps = config.CITIES[city].get("primary_station", "")
+        assert ps, f"International city {city} should have a primary_station"
 
     def test_no_duplicate_primary_stations(self):
         seen = {}

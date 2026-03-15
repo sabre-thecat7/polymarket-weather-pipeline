@@ -23,3 +23,5 @@ Run a health check on the polymarket weather trading pipeline and resolve dry-ru
    - By city: which cities are profitable
    - Flag any anomalies (e.g., °F temps in °C city orders, unreasonably large P&L)
 5. Check for newly pending orders that could resolve and explain why they haven't yet
+6. Take corrective actions based on the findings, such as restarting processes, rehydrating data, or addressing budget violations
+7. Run `python -m scripts.daily_summary` for today's D-0 trading summary (resolved trades, new orders, P&L by city with YES/NO split)

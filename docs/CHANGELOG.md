@@ -21,9 +21,19 @@ All notable changes to the Polymarket Weather Trading system.
   - Per-city obs data freshness in Redis (21 cities, 2h stale threshold)
   - Redis Streams health (stream counts by type, consumer group pending/lag)
   - Redis memory usage warning (> 100MB)
-- **Dashboard: Intraday Position Management section** — status badges (NO_floor DISABLED / YES_truncated ACTIVE), intraday exit log table.
+- **Dashboard: Intraday Position Management section** — status badges (NO_floor DISABLED / YES_truncated ACTIVE), intraday exit log table, 4-scenario exit flag matrix (Both OFF / YES only / NO only / Both ON) with simulated Net EV.
+- **Dashboard: Exit Strategy Analysis** — replaced synthetic portfolio sim with TP/SL simulation on actual dry-run orders using real market snapshot price paths. 203 orders, per-trade TP/SL walk-through with tier-aware exits (lotto hold, core SL 30%, expensive SL 50%). Shows TP/SL P&L vs Hold P&L, exit type breakdown, equity curve from actual trading.
+- **Dashboard: Profit Factor + Capital Efficiency KPIs** — Profit Factor (gross wins / abs(gross losses)), Capital Efficiency (P&L / total deployed), turnover ratio. Reordered KPI row: Profit Factor → Win Rate → Capital Efficiency → P&L → Portfolio Value → Deployed.
+- **Dashboard: All tables sortable** — converted 8 remaining `dbc.Table` instances to `dash_table.DataTable` with `sort_action="native"` (trade detail, pending orders, budget, calibration, delta, intraday exits, city P&L, city+side).
+- **Intraday exit P&L enrichment** — `load_intraday_exits()` looks up parent order + latest market snapshot to compute theoretical P&L for unresolved intraday exits.
+- **Intraday exit 4-scenario matrix** (`scripts/sim_intraday_exits.py --matrix`) — runs all 4 flag combinations on resolved D-0 orders, prints comparison table. Results: YES only is optimal (+$423), NO_floor is -EV (-$4,058) in all combos.
+- **Daily D-0 summary script** (`scripts/daily_summary.py`) — resolved trades, new orders, P&L by city with YES/NO split. Usage: `python -m scripts.daily_summary [--date YYYY-MM-DD]`.
 - **Pre-regression bias debiasing** in `bayesian_temp.py` — subtracts per-model per-lead mean bias from NWP forecasts before OLS regression (complements existing post-prediction rolling bias)
 - **WU daily collector** (`collectors/wu_collector.py`) — scheduled daily at 08:00 UTC, fetches yesterday's max temp for all 21 cities from Weather Underground API
+- **Dashboard auto-refresh** — `dcc.Interval` triggers browser reload every 5 minutes. `app.layout` set to function reference so Dash rebuilds from DB on every page load. Header shows "Updated HH:MM:SS UTC" timestamp.
+- **Dashboard YES vs NO KPI cards** — per-side P&L, win rate, and ROI cards in the Dry-Run Portfolio section. Query: `by_side` grouped from `order_log`.
+- **Portfolio sim scheduled daily** (`scheduler.py:run_portfolio_sim()`) — runs at 09:30 UTC (after WU collection at 08:00 and cross-check at 09:00). Dashboard auto-refreshes to pick up new sim results.
+- **Finding: Intraday budget bypass** — intraday position management can place counter-orders (e.g., NO after exiting YES) without going through per-city budget check in `autoexec.py`. Miami Mar 15: $460 > $400 cap (+15%). Minor edge case; will be addressed in V2 risk gate (#33).
 - **Portfolio simulator** (`scripts/portfolio_sim.py`) — full portfolio sim with constraints (bankroll, exposure, per-city budgets), TP/SL exits, binary resolution, and comprehensive reporting
 - **NWP backfill script** (`scripts/backfill_nwp.py`) — Historical Forecast API + Previous Runs API (92-day lookback, per-lead D-0/D-1/D-2/D-3)
 - **WU outlier cleaner** (`scripts/clean_wu_outliers.py`) — detects WU vs station_daily disagreements >10°F, cross-references NWP consensus, removes bad entries
@@ -35,8 +45,10 @@ All notable changes to the Polymarket Weather Trading system.
 - **T4 YES disabled**: `yes_factor=0.0` for T4 cities (NYC, Atlanta, Seattle) — 0% YES win rate in backtest
 - **Backtester MAE display**: removed stale `mae * 5/9` conversion for international cities (errors already in native °C)
 - **WU collector added to scheduler** (`scheduler.py`) — cron job at 08:00 UTC
+- **Health check: V2 liveness** — 5 new checks: heartbeat age (OK/DEGRADED/STALE), process state (running/suspended/zombie), per-city obs freshness, Redis Streams consumer lag, memory usage.
 
 ### Fixed
+- **Dashboard stale data** — `app.layout = build_layout()` (static call) replaced with `app.layout = build_layout` (function reference). Old approach cached data at startup; new approach reloads from DB on every page view.
 - **CRITICAL: Autoexec placing 0 orders** — three bugs in the executor pipeline silently killed all order placement from main autoexec. Only the D-0 fast loop (live_tracker path) was placing orders (4/day). After fixes: 12 orders per run, all 21 cities covered across runs.
   - **Bug 1: `get_tick_size` PolyApiException not caught** (`executor.py:347-349`) — `except (ValueError, KeyError, AttributeError)` didn't catch `PolyApiException` from CLOB API when market returns 404 for tick_size. Exception propagated up, killing the entire order for that signal. Fixed: broadened to `except Exception:` with fallback to `tick_size=0.001`.
   - **Bug 2: `OrderBookSummary` object treated as dict** (`executor.py:202-206`) — `client.get_order_book()` returns an `OrderBookSummary` dataclass, not a dict. Code used `book.get("bids", [])` and `bids[0]["price"]` which both fail with `AttributeError`. Fixed: changed to `book.bids or []` and `bids[0].price` (attribute access). Full CLOB client return type audit confirmed all other methods (`post_order`, `get_price`, `get_orders`, `get_trades`, `cancel_all`) return dicts — only `get_order_book` returns a dataclass.
@@ -46,8 +58,12 @@ All notable changes to the Polymarket Weather Trading system.
 - **14 orders missing `resolution_source`**: All 2026-03-14 orders now properly attributed to `wu_daily`.
 - **Equity curve flat line** (`dashboard_v2.py`) — backtest data covers Dec 14 - Mar 14 but actual trading starts Mar 6. Equity curve showed flat $10K for 3 months. Fixed: filter to first active trading day before rendering.
 
+### Fixed (late)
+- **Intraday exit P&L bug**: EXIT_NO side check used `side == "NO"` but exit orders have side `EXIT_NO`. Fixed: `"NO" in exit_side`. Seoul P&L corrected from +$79,720 to -$200.
+- **Dash DataTable format error**: `$+,.0f` format specifier not supported by Dash. Removed `+` prefix from all 6 format specifiers.
+
 ### Changed (late)
-- **Dashboard rebuilt** (`dashboard_v2.py`) — gutted ~700 lines of internal TP/SL simulation, now reads from portfolio sim DB tables (`sim_runs`, `sim_trades`, `sim_equity_curve`). Single source of truth for all P&L analysis. Added equity curve, tier/lead breakdowns, pending orders view, and re-run button.
+- **Dashboard rebuilt** (`dashboard_v2.py`) — replaced synthetic portfolio sim (from `sim_runs`/`sim_trades` DB tables) with exit strategy analysis computed from actual dry-run orders + real market snapshot price paths. Single source of truth for all P&L analysis. Added equity curve, tier/lead breakdowns, pending orders view.
 - **Dashboard live reload** — data now reloads on every page view (was cached at startup, showed stale counts)
 - **Dashboard: sortable city table** — `DataTable` with native sort on City, Tier, Trades, Win%, Wagered, P&L, ROI. Color-coded P&L/ROI (green/red).
 - **Dashboard: city toggle chart** — dropdown filter for per-city cumulative P&L over time (TP/SL vs Hold + daily P&L bars). Useful for isolating per-city performance (e.g., Atlanta pre/post T4 NO-only policy).

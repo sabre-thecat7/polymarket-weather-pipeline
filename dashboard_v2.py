@@ -1,9 +1,9 @@
 """
 Polymarket Weather Trading Dashboard (Dash + Plotly).
 
-Reads simulation results from portfolio_sim DB tables (sim_runs, sim_trades,
-sim_equity_curve) for consistent P&L analysis. Shows live pending orders
-from order_log and portfolio summary from resolved dry-run orders.
+Exit strategy analysis built from actual dry-run orders + real market snapshot
+price paths. Shows live pending orders from order_log and portfolio summary
+from resolved dry-run orders.
 
 Usage:
     python dashboard_v2.py
@@ -17,6 +17,7 @@ import sys
 
 import dash
 import dash_bootstrap_components as dbc
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -24,7 +25,8 @@ from dash import Input, Output, callback, dash_table, dcc, html
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
-from models.signals import MAX_EDGE, MAX_PORTFOLIO_EXPOSURE
+from models.signals import MAX_EDGE, MAX_PORTFOLIO_EXPOSURE, _get_city_tier, _short_label
+from trading.risk import compute_initial_tp_sl, trailing_distance
 
 # ── Constants ────────────────────────────────────────────────────────
 
@@ -38,6 +40,23 @@ COLORS = {
 }
 GRAPH_CONFIG = {"responsive": True, "displayModeBar": False}
 GRAPH_STYLE = {"width": "100%", "height": "100%"}
+DATATABLE_STYLE = dict(
+    sort_action="native",
+    style_table={"overflowX": "auto"},
+    style_header={
+        "backgroundColor": "#1a1a2e",
+        "color": "white",
+        "fontWeight": "bold",
+        "textAlign": "center",
+    },
+    style_cell={
+        "backgroundColor": "#16213e",
+        "color": "white",
+        "textAlign": "center",
+        "padding": "6px 10px",
+        "fontSize": "0.85rem",
+    },
+)
 CHART_LAYOUT = dict(
     template="plotly_dark",
     margin=dict(l=40, r=20, t=40, b=40),
@@ -86,7 +105,9 @@ def load_portfolio_summary():
         SELECT COUNT(*) as n, COALESCE(SUM(size_usd), 0) as wagered,
                COALESCE(SUM(pnl), 0) as pnl,
                SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins,
-               SUM(CASE WHEN resolution_source = 'wu_api' THEN 1 ELSE 0 END) as wu_count
+               SUM(CASE WHEN resolution_source = 'wu_api' THEN 1 ELSE 0 END) as wu_count,
+               COALESCE(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0) as gross_wins,
+               COALESCE(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END), 0) as gross_losses
         FROM order_log WHERE status = 'dry_run' AND resolved = 1
     """).fetchone()
 
@@ -108,11 +129,28 @@ def load_portfolio_summary():
         GROUP BY market_date ORDER BY market_date
     """).fetchall()
 
+    by_side = conn.execute("""
+        SELECT side, COUNT(*) as n, COALESCE(SUM(size_usd), 0) as wagered,
+               COALESCE(SUM(pnl), 0) as pnl,
+               SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
+        FROM order_log WHERE status = 'dry_run' AND resolved = 1
+        GROUP BY side
+    """).fetchall()
+
+    city_side_rows = conn.execute("""
+        SELECT city, side, COUNT(*) as n, SUM(size_usd) as wagered,
+               SUM(pnl) as pnl, SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
+        FROM order_log WHERE status = 'dry_run' AND resolved = 1
+        GROUP BY city, side ORDER BY city, side
+    """).fetchall()
+
     conn.close()
     return {
         "resolved": dict(resolved),
         "pending": dict(pending),
+        "by_side": {r["side"]: dict(r) for r in by_side},
         "by_city": [dict(r) for r in city_rows],
+        "by_city_side": [dict(r) for r in city_side_rows],
         "by_date": [dict(r) for r in date_rows],
     }
 
@@ -131,48 +169,240 @@ def load_pending_orders():
     return [dict(r) for r in rows]
 
 
-def load_sim_baseline():
-    """Load the latest baseline portfolio sim run from DB."""
+def load_exit_strategy_analysis():
+    """Build exit strategy analysis from resolved dry-run orders + market snapshot price paths."""
     conn = get_conn()
 
-    # Check if sim tables exist
-    tables = {
-        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    }
-    if "sim_runs" not in tables:
+    # Load all resolved dry-run orders
+    orders = conn.execute("""
+        SELECT id, ts, market_date, city, bucket, side, price, size_usd,
+               edge, lead_hours, won, pnl
+        FROM order_log
+        WHERE status = 'dry_run' AND resolved = 1
+        ORDER BY market_date, ts
+    """).fetchall()
+
+    if not orders:
         conn.close()
         return None, pd.DataFrame(), pd.DataFrame()
 
-    # Get latest baseline run
-    run = conn.execute("""
-        SELECT * FROM sim_runs WHERE is_baseline = 1 ORDER BY run_ts DESC LIMIT 1
-    """).fetchone()
-    if not run:
-        # Fall back to latest run
-        run = conn.execute("SELECT * FROM sim_runs ORDER BY run_ts DESC LIMIT 1").fetchone()
-    if not run:
-        conn.close()
-        return None, pd.DataFrame(), pd.DataFrame()
+    orders = [dict(o) for o in orders]
 
-    run = dict(run)
-    run_id = run["run_id"]
+    # Collect distinct (city, market_date) pairs for snapshot loading
+    city_date_pairs = {(o["city"], o["market_date"]) for o in orders}
 
-    # Load trades
-    trades_df = pd.read_sql_query(
-        "SELECT * FROM sim_trades WHERE run_id = ? ORDER BY date, city",
-        conn,
-        params=[run_id],
-    )
-
-    # Load equity curve
-    eq_df = pd.read_sql_query(
-        "SELECT * FROM sim_equity_curve WHERE run_id = ? ORDER BY date",
-        conn,
-        params=[run_id],
-    )
+    # Pre-load market snapshots only for relevant (city, market_date) pairs
+    # Key: (city, market_date, short_label) -> list of (fetch_ts, yes_price)
+    snapshot_cache = {}
+    for city, market_date in city_date_pairs:
+        rows = conn.execute(
+            """
+            SELECT fetch_ts, bucket_label, yes_price
+            FROM market_snapshots
+            WHERE city = ? AND market_date = ?
+            ORDER BY fetch_ts
+            """,
+            [city, market_date],
+        ).fetchall()
+        for r in rows:
+            short = _short_label(r["bucket_label"])
+            key = (city, market_date, short)
+            if key not in snapshot_cache:
+                snapshot_cache[key] = []
+            snapshot_cache[key].append((r["fetch_ts"], r["yes_price"]))
 
     conn.close()
-    return run, trades_df, eq_df
+
+    # Process each order through the TP/SL simulation
+    trade_records = []
+    for o in orders:
+        entry_price = o["price"]  # already token-specific
+        side = o["side"]
+        city = o["city"]
+        market_date = o["market_date"]
+        bucket = o["bucket"]
+        size_usd = o["size_usd"]
+        edge = o["edge"] if o["edge"] is not None else 0.05
+        won = o["won"]
+        order_ts = o["ts"]  # "YYYY-MM-DD HH:MM:SS"
+
+        # Derive tier and fair value
+        if entry_price < 0.10:
+            tier = "lotto"
+        elif entry_price <= 0.50:
+            tier = "core"
+        else:
+            tier = "expensive"
+
+        city_tier = _get_city_tier(city)
+        fair_value = entry_price + edge
+
+        # Apply slippage to entry
+        slipped_entry = entry_price * (1 + SLIPPAGE_PCT)
+        shares = size_usd / slipped_entry if slipped_entry > 0 else 0
+        cost_basis = size_usd
+
+        # Hold P&L: binary resolution
+        resolution_value = 1.0 if won else 0.0
+        hold_pnl = (resolution_value - slipped_entry) * shares
+
+        # Get price path after order entry
+        snap_key = (city, market_date, bucket)
+        price_path = snapshot_cache.get(snap_key, [])
+
+        # Convert order_ts to comparable format
+        # order_log: "YYYY-MM-DD HH:MM:SS", snapshots: "YYYY-MM-DDTHH:MM:SSZ"
+        order_ts_norm = order_ts.replace(" ", "T") + "Z" if "T" not in order_ts else order_ts
+
+        # Filter to snapshots AFTER entry
+        post_entry = [(ts, yp) for ts, yp in price_path if ts > order_ts_norm]
+
+        # Compute TP/SL levels
+        tp_price, sl_price = compute_initial_tp_sl(slipped_entry, fair_value, side)
+
+        # Simulate exit
+        exit_pnl = hold_pnl  # default: hold to resolution
+        exit_type = "hold"
+        exit_ts = None
+        partial_exits = 0
+
+        if tp_price > 0 or sl_price > 0:
+            # Walk through price path
+            trail_high = slipped_entry
+            current_tp = tp_price
+            current_sl = sl_price
+            partial_done = False
+
+            for snap_ts, yes_price in post_entry:
+                # Convert snapshot yes_price to token price
+                if side == "NO":
+                    token_price = 1.0 - yes_price if yes_price is not None else None
+                else:
+                    token_price = yes_price
+
+                if token_price is None:
+                    continue
+
+                # Check SL
+                if current_sl > 0 and token_price <= current_sl:
+                    slipped_exit = token_price * (1 - SLIPPAGE_PCT)
+                    exit_pnl = (slipped_exit - slipped_entry) * shares
+                    exit_type = "sl"
+                    exit_ts = snap_ts
+                    break
+
+                # Check TP
+                if current_tp > 0 and token_price >= current_tp:
+                    if not partial_done:
+                        # Partial exit: sell 75%
+                        exit_shares = shares * 0.75
+                        runner_shares = shares * 0.25
+                        slipped_exit = token_price * (1 - SLIPPAGE_PCT)
+                        partial_pnl = (slipped_exit - slipped_entry) * exit_shares
+                        partial_done = True
+                        partial_exits = 1
+
+                        # Runners: hold to resolution
+                        runner_pnl = (resolution_value - slipped_entry) * runner_shares
+                        exit_pnl = partial_pnl + runner_pnl
+                        exit_type = "tp_partial"
+                        exit_ts = snap_ts
+                        # Don't break — continue to see if we get a full TP
+                    else:
+                        # Full TP on runners
+                        slipped_exit = token_price * (1 - SLIPPAGE_PCT)
+                        runner_pnl = (slipped_exit - slipped_entry) * shares * 0.25
+                        # Recalculate: partial was already captured
+                        exit_pnl = (
+                            token_price * (1 - SLIPPAGE_PCT) - slipped_entry
+                        ) * shares * 0.75 + runner_pnl
+                        exit_type = "tp_full"
+                        exit_ts = snap_ts
+                        break
+
+                # Trailing updates
+                if token_price > trail_high:
+                    trail_high = token_price
+                    dist = trailing_distance(token_price)
+
+                    # Move SL to breakeven once 5c in profit
+                    if token_price >= slipped_entry + 0.05:
+                        current_sl = max(current_sl, slipped_entry)
+
+                    # Trailing SL
+                    trail_sl = trail_high - dist - 0.05
+                    if trail_sl > current_sl:
+                        current_sl = trail_sl
+
+        trade_records.append(
+            {
+                "city": city,
+                "date": market_date,
+                "lead_hours": o["lead_hours"] or 0,
+                "bucket": bucket,
+                "side": side,
+                "entry_price": entry_price,
+                "fair_value": fair_value,
+                "tier": tier,
+                "city_tier": city_tier,
+                "shares": round(shares, 2),
+                "cost_basis": cost_basis,
+                "exit_pnl": round(exit_pnl, 2),
+                "hold_pnl": round(hold_pnl, 2),
+                "exit_type": exit_type,
+                "exit_ts": exit_ts,
+                "partial_exits": partial_exits,
+                "won": int(won) if won else 0,
+                "edge": edge,
+            }
+        )
+
+    trades_df = pd.DataFrame(trade_records)
+
+    if trades_df.empty:
+        return None, pd.DataFrame(), pd.DataFrame()
+
+    # Build equity curve: daily exit_pnl accumulated
+    daily = trades_df.groupby("date").agg(exit_pnl=("exit_pnl", "sum")).reset_index()
+    daily = daily.sort_values("date")
+    daily["portfolio_value"] = BANKROLL + daily["exit_pnl"].cumsum()
+    daily["daily_pnl"] = daily["exit_pnl"]
+    equity_df = daily[["date", "portfolio_value", "daily_pnl"]].copy()
+
+    # Compute KPIs
+    total_exit_pnl = trades_df["exit_pnl"].sum()
+    total_hold_pnl = trades_df["hold_pnl"].sum()
+    total_wagered = trades_df["cost_basis"].sum()
+
+    # Max drawdown from equity curve
+    peak = equity_df["portfolio_value"].cummax()
+    drawdown = (equity_df["portfolio_value"] - peak) / peak * 100
+    max_drawdown_pct = abs(drawdown.min()) if len(drawdown) > 0 else 0.0
+
+    # Sharpe ratio (annualized)
+    daily_pnl = equity_df["daily_pnl"]
+    if len(daily_pnl) > 1 and daily_pnl.std() > 0:
+        sharpe = daily_pnl.mean() / daily_pnl.std() * np.sqrt(252)
+    else:
+        sharpe = 0.0
+
+    # Profit factor
+    gross_wins = trades_df.loc[trades_df["exit_pnl"] > 0, "exit_pnl"].sum()
+    gross_losses = trades_df.loc[trades_df["exit_pnl"] < 0, "exit_pnl"].sum()
+    profit_factor = gross_wins / abs(gross_losses) if gross_losses != 0 else float("inf")
+
+    summary = {
+        "n_trades": len(trades_df),
+        "total_exit_pnl": round(total_exit_pnl, 2),
+        "total_hold_pnl": round(total_hold_pnl, 2),
+        "total_wagered": round(total_wagered, 2),
+        "max_drawdown_pct": round(max_drawdown_pct, 2),
+        "sharpe": round(sharpe, 2),
+        "profit_factor": round(profit_factor, 2),
+        "source": "dry_run_orders",
+    }
+
+    return summary, trades_df, equity_df
 
 
 def load_calibration_data():
@@ -208,16 +438,75 @@ def load_delta_calibration():
 
 
 def load_intraday_exits():
-    """Load intraday exit orders from order_log."""
+    """Load intraday exit orders from order_log with P&L enrichment."""
     conn = get_conn()
     rows = conn.execute("""
-        SELECT id, ts, market_date, city, bucket, side, price, size_usd, pnl
+        SELECT id, ts, market_date, city, bucket, side, price, size_usd, pnl, order_id
         FROM order_log
         WHERE status = 'intraday_exit'
         ORDER BY ts DESC
     """).fetchall()
+    exits = [dict(r) for r in rows]
+
+    # Enrich each exit with theoretical P&L from market snapshot prices
+    for ex in exits:
+        if ex.get("pnl") is not None:
+            continue  # already has P&L
+
+        oid = ex.get("order_id", "")
+        # Try to find parent order via order_id format "intraday_XXXX"
+        parent_id = None
+        if oid and oid.startswith("intraday_"):
+            try:
+                parent_id = int(oid.split("_")[1])
+            except (ValueError, IndexError):
+                pass
+
+        if parent_id is None:
+            continue
+
+        parent = conn.execute(
+            "SELECT price, size_usd FROM order_log WHERE id = ?", [parent_id]
+        ).fetchone()
+        if not parent:
+            continue
+
+        parent_entry = parent["price"]
+        parent_size = parent["size_usd"]
+        parent_shares = parent_size / parent_entry if parent_entry > 0 else 0
+
+        # Get latest snapshot price for this bucket
+        city = ex.get("city", "")
+        market_date = ex.get("market_date", "")
+        bucket = ex.get("bucket", "")
+
+        snap = conn.execute(
+            """
+            SELECT yes_price, bucket_label FROM market_snapshots
+            WHERE city = ? AND market_date = ?
+            ORDER BY fetch_ts DESC
+            """,
+            [city, market_date],
+        ).fetchall()
+
+        # Match by short label
+        snap_price = None
+        for s in snap:
+            if _short_label(s["bucket_label"]) == bucket:
+                # EXIT_NO means exiting a NO position → token price = 1 - yes_price
+                # EXIT_YES means exiting a YES position → token price = yes_price
+                exit_side = ex.get("side", "")
+                if "NO" in exit_side:
+                    snap_price = 1.0 - s["yes_price"] if s["yes_price"] is not None else None
+                else:
+                    snap_price = s["yes_price"]
+                break
+
+        if snap_price is not None and parent_entry > 0:
+            ex["pnl"] = round((snap_price - parent_entry) * parent_shares, 2)
+
     conn.close()
-    return [dict(r) for r in rows]
+    return exits
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -265,10 +554,11 @@ def _apply_layout(fig, title=None, height=420, **kwargs):
 
 
 def _build_sim_kpi_row(run, trades_df):
-    """Build KPI cards from portfolio sim summary."""
+    """Build KPI cards from exit strategy analysis summary."""
     if run is None or trades_df.empty:
         return html.P(
-            "No simulation data. Run: python -m scripts.portfolio_sim", className="text-muted"
+            "No exit strategy data. Need resolved dry-run orders + market snapshots.",
+            className="text-muted",
         )
 
     n = run["n_trades"]
@@ -277,11 +567,15 @@ def _build_sim_kpi_row(run, trades_df):
     wagered = run["total_wagered"]
     max_dd = run["max_drawdown_pct"]
     sharpe = run["sharpe"]
+    profit_factor = run["profit_factor"]
 
+    portfolio_value = BANKROLL + exit_pnl
     bankroll_roi = exit_pnl / BANKROLL * 100
     diff = exit_pnl - hold_pnl
-    win_pct = trades_df["won"].sum() / n * 100 if n else 0
-    portfolio_value = BANKROLL + exit_pnl
+    wins = int(trades_df["won"].sum()) if n else 0
+    win_pct = wins / n * 100 if n else 0
+
+    pf_str = f"{profit_factor:.2f}" if profit_factor < 100 else "Inf"
 
     cards = [
         (
@@ -309,15 +603,15 @@ def _build_sim_kpi_row(run, trades_df):
             "success" if diff >= 0 else "danger",
         ),
         (
-            "Max Drawdown",
-            f"{max_dd:.1f}%",
+            "Profit Factor",
+            pf_str,
             f"Sharpe {sharpe:.2f}",
-            "warning" if max_dd > 10 else "info",
+            "success" if profit_factor > 1.0 else "danger",
         ),
         (
             "Win Rate",
             f"{win_pct:.0f}%",
-            f"{trades_df['won'].sum()}/{n}",
+            f"{wins}/{n} | Max DD {max_dd:.1f}%",
             "success" if win_pct > 50 else "warning",
         ),
     ]
@@ -585,7 +879,7 @@ def _build_sim_lead_chart(trades_df):
 
 
 def _build_sim_trade_table(trades_df):
-    """Trade detail table from sim_trades."""
+    """Trade detail table — sortable DataTable."""
     if trades_df.empty:
         return html.P("No trade data available.", className="text-muted")
 
@@ -606,34 +900,46 @@ def _build_sim_trade_table(trades_df):
     ].copy()
 
     display = display.sort_values("date", ascending=False)
-    display["entry_price"] = display["entry_price"].map(lambda x: f"${x:.3f}")
-    display["cost_basis"] = display["cost_basis"].map(lambda x: f"${x:,.0f}")
-    display["hold_pnl"] = display["hold_pnl"].map(lambda x: f"${x:+,.0f}")
-    display["exit_pnl"] = display["exit_pnl"].map(lambda x: f"${x:+,.0f}")
     display["won"] = display["won"].map(lambda x: "W" if x else "L")
+    display = display.rename(
+        columns={
+            "city": "City",
+            "date": "Date",
+            "side": "Side",
+            "bucket": "Bucket",
+            "entry_price": "Entry",
+            "cost_basis": "Size",
+            "exit_type": "Exit Type",
+            "hold_pnl": "Hold",
+            "exit_pnl": "TP/SL",
+            "won": "W/L",
+            "tier": "Tier",
+        }
+    )
 
-    display.columns = [
-        "City",
-        "Date",
-        "Side",
-        "Bucket",
-        "Entry",
-        "Size",
-        "Exit Type",
-        "Hold",
-        "TP/SL",
-        "W/L",
-        "Tier",
-    ]
-
-    return dbc.Table.from_dataframe(
-        display,
-        striped=True,
-        bordered=True,
-        hover=True,
-        color="dark",
-        responsive=True,
-        size="sm",
+    return dash_table.DataTable(
+        data=display.to_dict("records"),
+        columns=[
+            {"name": "City", "id": "City"},
+            {"name": "Date", "id": "Date"},
+            {"name": "Side", "id": "Side"},
+            {"name": "Bucket", "id": "Bucket"},
+            {"name": "Entry", "id": "Entry", "type": "numeric", "format": {"specifier": "$.3f"}},
+            {"name": "Size", "id": "Size", "type": "numeric", "format": {"specifier": "$,.0f"}},
+            {"name": "Exit Type", "id": "Exit Type"},
+            {"name": "Hold", "id": "Hold", "type": "numeric", "format": {"specifier": "$,.0f"}},
+            {"name": "TP/SL", "id": "TP/SL", "type": "numeric", "format": {"specifier": "$,.0f"}},
+            {"name": "W/L", "id": "W/L"},
+            {"name": "Tier", "id": "Tier"},
+        ],
+        sort_by=[{"column_id": "Date", "direction": "desc"}],
+        **DATATABLE_STYLE,
+        style_data_conditional=[
+            {"if": {"filter_query": "{TP/SL} > 0", "column_id": "TP/SL"}, "color": "#00CC96"},
+            {"if": {"filter_query": "{TP/SL} < 0", "column_id": "TP/SL"}, "color": "#EF553B"},
+            {"if": {"filter_query": "{Hold} > 0", "column_id": "Hold"}, "color": "#00CC96"},
+            {"if": {"filter_query": "{Hold} < 0", "column_id": "Hold"}, "color": "#EF553B"},
+        ],
     )
 
 
@@ -719,7 +1025,7 @@ def _build_sim_city_table(trades_df):
 
 
 def _build_pending_table(pending_orders):
-    """Table of pending (unresolved) orders."""
+    """Table of pending (unresolved) orders — sortable DataTable."""
     if not pending_orders:
         return html.P("No pending orders.", className="text-muted")
 
@@ -731,21 +1037,28 @@ def _build_pending_table(pending_orders):
                 "City": o["city"] or "?",
                 "Side": o["side"],
                 "Bucket": o["bucket"],
-                "Price": f"${o['price']:.3f}",
-                "Size": f"${o['size_usd']:,.0f}",
-                "Edge": f"{(o['edge'] or 0) * 100:.1f}%",
+                "Price": o["price"],
+                "Size": o["size_usd"],
+                "Edge": round((o["edge"] or 0) * 100, 1),
                 "Lead": f"D-{(o['lead_hours'] or 0) // 24}",
             }
         )
 
-    return dbc.Table.from_dataframe(
-        pd.DataFrame(rows),
-        striped=True,
-        bordered=True,
-        hover=True,
-        color="dark",
-        responsive=True,
-        size="sm",
+    df = pd.DataFrame(rows)
+    return dash_table.DataTable(
+        data=df.to_dict("records"),
+        columns=[
+            {"name": "Date", "id": "Date"},
+            {"name": "City", "id": "City"},
+            {"name": "Side", "id": "Side"},
+            {"name": "Bucket", "id": "Bucket"},
+            {"name": "Price", "id": "Price", "type": "numeric", "format": {"specifier": "$.3f"}},
+            {"name": "Size", "id": "Size", "type": "numeric", "format": {"specifier": "$,.0f"}},
+            {"name": "Edge%", "id": "Edge", "type": "numeric", "format": {"specifier": ".1f"}},
+            {"name": "Lead", "id": "Lead"},
+        ],
+        sort_by=[{"column_id": "Date", "direction": "desc"}],
+        **DATATABLE_STYLE,
     )
 
 
@@ -754,21 +1067,22 @@ def _build_budget_table():
     for city in sorted(config.CITY_ALLOCATIONS, key=lambda c: -config.CITY_ALLOCATIONS[c]):
         alloc = config.CITY_ALLOCATIONS[city]
         budget = BANKROLL * alloc * MAX_PORTFOLIO_EXPOSURE
-        rows.append({"City": city, "Alloc": f"{alloc:.0%}", "Budget": f"${budget:,.0f}"})
+        rows.append({"City": city, "Alloc%": round(alloc * 100), "Budget": round(budget)})
 
     df = pd.DataFrame(rows)
     total = BANKROLL * MAX_PORTFOLIO_EXPOSURE
-    footer = pd.DataFrame([{"City": "TOTAL", "Alloc": "100%", "Budget": f"${total:,.0f}"}])
-    df = pd.concat([df, footer])
+    footer = pd.DataFrame([{"City": "TOTAL", "Alloc%": 100, "Budget": round(total)}])
+    df = pd.concat([df, footer], ignore_index=True)
 
-    return dbc.Table.from_dataframe(
-        df,
-        striped=True,
-        bordered=True,
-        hover=True,
-        color="dark",
-        responsive=True,
-        size="sm",
+    return dash_table.DataTable(
+        data=df.to_dict("records"),
+        columns=[
+            {"name": "City", "id": "City"},
+            {"name": "Alloc%", "id": "Alloc%", "type": "numeric", "format": {"specifier": ".0f"}},
+            {"name": "Budget", "id": "Budget", "type": "numeric", "format": {"specifier": "$,.0f"}},
+        ],
+        sort_by=[{"column_id": "Budget", "direction": "desc"}],
+        **DATATABLE_STYLE,
     )
 
 
@@ -785,13 +1099,50 @@ def _build_portfolio_section(portfolio):
     roi = realized_pnl / r["wagered"] * 100 if r["wagered"] else 0
     win_rate = r["wins"] / r["n"] * 100 if r["n"] else 0
     net_value = BANKROLL + realized_pnl
-    wu_pct = r["wu_count"] / r["n"] * 100 if r["n"] else 0
+
+    # Profit factor: gross wins / abs(gross losses)
+    gross_wins = r.get("gross_wins", 0) or 0
+    gross_losses = r.get("gross_losses", 0) or 0
+    profit_factor = gross_wins / abs(gross_losses) if gross_losses else float("inf")
+
+    # Capital efficiency: P&L / total capital deployed (resolved + pending)
+    cap_efficiency = realized_pnl / total_deployed * 100 if total_deployed else 0
+    # Turnover ratio: total wagered / bankroll (how many times capital recycled)
+    turnover = total_deployed / BANKROLL if BANKROLL else 0
 
     kpi_cards = dbc.Row(
         [
+            # Row 1: Key performance metrics first
             dbc.Col(
                 make_kpi_card(
-                    "Starting Bankroll", f"${BANKROLL:,.0f}", "config.BANKROLL", "primary"
+                    "Profit Factor",
+                    f"{profit_factor:.2f}" if profit_factor != float("inf") else "INF",
+                    f"${gross_wins:,.0f} won / ${abs(gross_losses):,.0f} lost",
+                    "success" if profit_factor > 1 else "danger",
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
+            dbc.Col(
+                make_kpi_card(
+                    "Win Rate",
+                    f"{win_rate:.0f}%",
+                    f"{r['wins']}/{r['n']} resolved",
+                    "success" if win_rate > 40 else "warning",
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
+            dbc.Col(
+                make_kpi_card(
+                    "Capital Efficiency",
+                    f"{cap_efficiency:.0f}%",
+                    f"{turnover:.1f}x turnover on ${BANKROLL:,.0f}",
+                    "success" if cap_efficiency > 50 else "info",
                 ),
                 xs=6,
                 sm=4,
@@ -802,7 +1153,7 @@ def _build_portfolio_section(portfolio):
                 make_kpi_card(
                     "Realized P&L",
                     fmt_dollar(realized_pnl),
-                    f"{roi:+.1f}% ROI",
+                    f"{roi:+.1f}% ROI on wagered",
                     "success" if realized_pnl > 0 else "danger",
                 ),
                 xs=6,
@@ -834,32 +1185,45 @@ def _build_portfolio_section(portfolio):
                 md=2,
                 className="mb-3",
             ),
+        ],
+        className="g-3",
+    )
+
+    # YES vs NO breakdown
+    by_side = portfolio.get("by_side", {})
+    yes_data = by_side.get("YES", {"n": 0, "wins": 0, "pnl": 0, "wagered": 0})
+    no_data = by_side.get("NO", {"n": 0, "wins": 0, "pnl": 0, "wagered": 0})
+    yes_wr = yes_data["wins"] / yes_data["n"] * 100 if yes_data["n"] else 0
+    no_wr = no_data["wins"] / no_data["n"] * 100 if no_data["n"] else 0
+    yes_roi = yes_data["pnl"] / yes_data["wagered"] * 100 if yes_data["wagered"] else 0
+    no_roi = no_data["pnl"] / no_data["wagered"] * 100 if no_data["wagered"] else 0
+
+    side_cards = dbc.Row(
+        [
             dbc.Col(
                 make_kpi_card(
-                    "Win Rate",
-                    f"{win_rate:.0f}%",
-                    f"{r['wins']}/{r['n']} resolved",
-                    "success" if win_rate > 40 else "warning",
+                    "YES Trades",
+                    fmt_dollar(yes_data["pnl"]),
+                    f"{yes_data['n']} trades, {yes_wr:.0f}% win, {yes_roi:+.0f}% ROI",
+                    "success" if yes_data["pnl"] > 0 else "danger",
                 ),
                 xs=6,
-                sm=4,
-                md=2,
+                md=3,
                 className="mb-3",
             ),
             dbc.Col(
                 make_kpi_card(
-                    "Resolution Source",
-                    f"WU API {wu_pct:.0f}%",
-                    f"{r['wu_count']}/{r['n']} via WU",
-                    "info",
+                    "NO Trades",
+                    fmt_dollar(no_data["pnl"]),
+                    f"{no_data['n']} trades, {no_wr:.0f}% win, {no_roi:+.0f}% ROI",
+                    "success" if no_data["pnl"] > 0 else "danger",
                 ),
                 xs=6,
-                sm=4,
-                md=2,
+                md=3,
                 className="mb-3",
             ),
         ],
-        className="g-3",
+        className="g-3 mt-2",
     )
 
     # City P&L table
@@ -869,31 +1233,135 @@ def _build_portfolio_section(portfolio):
         for c in city_data:
             city = c["city"] or "?"
             alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
-            wr = c["wins"] / c["n"] * 100 if c["n"] else 0
-            croi = c["pnl"] / c["wagered"] * 100 if c["wagered"] else 0
+            wr = round(c["wins"] / c["n"] * 100) if c["n"] else 0
+            croi = round(c["pnl"] / c["wagered"] * 100) if c["wagered"] else 0
             city_rows.append(
                 {
                     "City": city,
                     "Tier": f"T{1 if alloc >= 0.08 else 2 if alloc >= 0.05 else 3 if alloc >= 0.03 else 4}",
                     "Trades": c["n"],
-                    "Win%": f"{wr:.0f}%",
-                    "Wagered": f"${c['wagered']:,.0f}",
-                    "P&L": f"${c['pnl']:+,.0f}",
-                    "ROI": f"{croi:+.0f}%",
+                    "Win%": wr,
+                    "Wagered": round(c["wagered"]),
+                    "P&L": round(c["pnl"]),
+                    "ROI%": croi,
                 }
             )
 
-        city_table = dbc.Table.from_dataframe(
-            pd.DataFrame(city_rows),
-            striped=True,
-            bordered=True,
-            hover=True,
-            color="dark",
-            responsive=True,
-            size="sm",
+        city_df = pd.DataFrame(city_rows)
+        city_table = dash_table.DataTable(
+            data=city_df.to_dict("records"),
+            columns=[
+                {"name": "City", "id": "City"},
+                {"name": "Tier", "id": "Tier"},
+                {"name": "Trades", "id": "Trades", "type": "numeric"},
+                {"name": "Win%", "id": "Win%", "type": "numeric"},
+                {
+                    "name": "Wagered",
+                    "id": "Wagered",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+                {"name": "P&L", "id": "P&L", "type": "numeric", "format": {"specifier": "$,.0f"}},
+                {"name": "ROI%", "id": "ROI%", "type": "numeric", "format": {"specifier": ".0f"}},
+            ],
+            sort_by=[{"column_id": "P&L", "direction": "desc"}],
+            **DATATABLE_STYLE,
+            style_data_conditional=[
+                {"if": {"filter_query": "{P&L} > 0", "column_id": "P&L"}, "color": "#00CC96"},
+                {"if": {"filter_query": "{P&L} < 0", "column_id": "P&L"}, "color": "#EF553B"},
+            ],
         )
     else:
         city_table = html.P("No city data.", className="text-muted")
+
+    # City + Side breakdown table
+    city_side_data = portfolio.get("by_city_side", [])
+    if city_side_data:
+        # Group by city: {city: {"YES": {...}, "NO": {...}}}
+        city_side_map = {}
+        for row in city_side_data:
+            city = row["city"] or "?"
+            side = row["side"] or "?"
+            city_side_map.setdefault(city, {})[side] = row
+
+        city_side_rows = []
+        for city in sorted(city_side_map.keys()):
+            alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+            tier = f"T{1 if alloc >= 0.08 else 2 if alloc >= 0.05 else 3 if alloc >= 0.03 else 4}"
+            sides = city_side_map[city]
+            yes = sides.get("YES", {"n": 0, "wins": 0, "pnl": 0, "wagered": 0})
+            no = sides.get("NO", {"n": 0, "wins": 0, "pnl": 0, "wagered": 0})
+            yes_wr = round(yes["wins"] / yes["n"] * 100) if yes["n"] else 0
+            no_wr = round(no["wins"] / no["n"] * 100) if no["n"] else 0
+            total_pnl = round((yes.get("pnl") or 0) + (no.get("pnl") or 0))
+            city_side_rows.append(
+                {
+                    "City": city,
+                    "Tier": tier,
+                    "YES N": yes["n"],
+                    "YES Win%": yes_wr,
+                    "YES P&L": round(yes.get("pnl") or 0),
+                    "NO N": no["n"],
+                    "NO Win%": no_wr,
+                    "NO P&L": round(no.get("pnl") or 0),
+                    "Total P&L": total_pnl,
+                }
+            )
+
+        cs_df = pd.DataFrame(city_side_rows)
+        city_side_table = dash_table.DataTable(
+            data=cs_df.to_dict("records"),
+            columns=[
+                {"name": "City", "id": "City"},
+                {"name": "Tier", "id": "Tier"},
+                {"name": "YES N", "id": "YES N", "type": "numeric"},
+                {"name": "YES Win%", "id": "YES Win%", "type": "numeric"},
+                {
+                    "name": "YES P&L",
+                    "id": "YES P&L",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+                {"name": "NO N", "id": "NO N", "type": "numeric"},
+                {"name": "NO Win%", "id": "NO Win%", "type": "numeric"},
+                {
+                    "name": "NO P&L",
+                    "id": "NO P&L",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+                {
+                    "name": "Total P&L",
+                    "id": "Total P&L",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+            ],
+            sort_by=[{"column_id": "Total P&L", "direction": "desc"}],
+            **DATATABLE_STYLE,
+            style_data_conditional=[
+                {
+                    "if": {"filter_query": "{Total P&L} > 0", "column_id": "Total P&L"},
+                    "color": "#00CC96",
+                },
+                {
+                    "if": {"filter_query": "{Total P&L} < 0", "column_id": "Total P&L"},
+                    "color": "#EF553B",
+                },
+                {
+                    "if": {"filter_query": "{YES P&L} > 0", "column_id": "YES P&L"},
+                    "color": "#00CC96",
+                },
+                {
+                    "if": {"filter_query": "{YES P&L} < 0", "column_id": "YES P&L"},
+                    "color": "#EF553B",
+                },
+                {"if": {"filter_query": "{NO P&L} > 0", "column_id": "NO P&L"}, "color": "#00CC96"},
+                {"if": {"filter_query": "{NO P&L} < 0", "column_id": "NO P&L"}, "color": "#EF553B"},
+            ],
+        )
+    else:
+        city_side_table = html.P("No city-side data.", className="text-muted")
 
     # Cumulative P&L chart by date
     date_data = portfolio["by_date"]
@@ -936,12 +1404,20 @@ def _build_portfolio_section(portfolio):
         [
             html.H5("Dry-Run Portfolio (order_log)", className="section-header"),
             kpi_cards,
+            side_cards,
             dbc.Row(
                 [
                     dbc.Col(pnl_chart, xs=12, lg=7, className="mb-3"),
                     dbc.Col(city_table, xs=12, lg=5, className="mb-3"),
                 ],
                 className="mt-3",
+            ),
+            html.H6("City Performance by Side", className="section-header mt-4"),
+            dbc.Row(
+                [
+                    dbc.Col(city_side_table, xs=12, className="mb-3"),
+                ],
+                className="mt-2",
             ),
             html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
         ]
@@ -1039,7 +1515,7 @@ def _build_calibration_chart(cal_df):
 
 
 def _build_calibration_city_table(cal_df):
-    """Per-city calibration table."""
+    """Per-city calibration table — sortable DataTable."""
     if cal_df.empty:
         return html.P("No data.", className="text-muted")
 
@@ -1054,25 +1530,35 @@ def _build_calibration_city_table(cal_df):
         )
         .reset_index()
     )
-    city_cal["win_pct"] = city_cal["wins"] / city_cal["n"] * 100
-    city_cal["roi"] = city_cal["pnl"] / city_cal["wagered"] * 100
-    city_cal = city_cal.sort_values("pnl", ascending=False)
+    city_cal["win_pct"] = (city_cal["wins"] / city_cal["n"] * 100).round(0)
+    city_cal["roi"] = (city_cal["pnl"] / city_cal["wagered"] * 100).round(0)
+    city_cal["avg_edge_pct"] = (city_cal["avg_edge"] * 100).round(1)
+    city_cal["pnl"] = city_cal["pnl"].round(0)
 
-    display = city_cal[["city", "n", "win_pct", "avg_edge", "pnl", "roi"]].copy()
-    display.columns = ["City", "N", "Win%", "Avg Edge", "P&L", "ROI"]
-    display["Win%"] = display["Win%"].apply(lambda x: f"{x:.0f}%")
-    display["Avg Edge"] = display["Avg Edge"].apply(lambda x: f"{x * 100:.1f}%")
-    display["P&L"] = display["P&L"].apply(lambda x: f"${x:+,.0f}")
-    display["ROI"] = display["ROI"].apply(lambda x: f"{x:+.0f}%")
+    display = city_cal[["city", "n", "win_pct", "avg_edge_pct", "pnl", "roi"]].copy()
+    display.columns = ["City", "N", "Win%", "Avg Edge%", "P&L", "ROI%"]
 
-    return dbc.Table.from_dataframe(
-        display,
-        striped=True,
-        bordered=True,
-        hover=True,
-        color="dark",
-        responsive=True,
-        size="sm",
+    return dash_table.DataTable(
+        data=display.to_dict("records"),
+        columns=[
+            {"name": "City", "id": "City"},
+            {"name": "N", "id": "N", "type": "numeric"},
+            {"name": "Win%", "id": "Win%", "type": "numeric"},
+            {
+                "name": "Avg Edge%",
+                "id": "Avg Edge%",
+                "type": "numeric",
+                "format": {"specifier": ".1f"},
+            },
+            {"name": "P&L", "id": "P&L", "type": "numeric", "format": {"specifier": "$,.0f"}},
+            {"name": "ROI%", "id": "ROI%", "type": "numeric", "format": {"specifier": ".0f"}},
+        ],
+        sort_by=[{"column_id": "P&L", "direction": "desc"}],
+        **DATATABLE_STYLE,
+        style_data_conditional=[
+            {"if": {"filter_query": "{P&L} > 0", "column_id": "P&L"}, "color": "#00CC96"},
+            {"if": {"filter_query": "{P&L} < 0", "column_id": "P&L"}, "color": "#EF553B"},
+        ],
     )
 
 
@@ -1120,7 +1606,7 @@ def _build_delta_chart(delta_data):
 
 
 def _build_delta_table(delta_data):
-    """Delta calibration detail table."""
+    """Delta calibration detail table — sortable DataTable."""
     if not delta_data:
         return html.P("No data.", className="text-muted")
 
@@ -1136,24 +1622,31 @@ def _build_delta_table(delta_data):
         rows.append(
             {
                 "City": d["city"],
-                "delta": f"{d['delta']:.3f}",
+                "Delta": round(d["delta"], 3),
                 "Cal?": "YES" if d["delta_calibrated"] else "no",
                 "N": d["delta_n"],
-                "sigma0": f"{sigma0:.2f}",
-                "Spread": f"{d['mean_spread']:.1f}",
-                "RB(D0)": f"{rb0:+.2f}",
-                "RB(D1)": f"{rb24:+.2f}",
+                "Sigma0": round(sigma0, 2),
+                "Spread": round(d["mean_spread"], 1),
+                "RB(D0)": round(rb0, 2),
+                "RB(D1)": round(rb24, 2),
             }
         )
 
-    return dbc.Table.from_dataframe(
-        pd.DataFrame(rows),
-        striped=True,
-        bordered=True,
-        hover=True,
-        color="dark",
-        responsive=True,
-        size="sm",
+    df = pd.DataFrame(rows)
+    return dash_table.DataTable(
+        data=df.to_dict("records"),
+        columns=[
+            {"name": "City", "id": "City"},
+            {"name": "Delta", "id": "Delta", "type": "numeric", "format": {"specifier": ".3f"}},
+            {"name": "Cal?", "id": "Cal?"},
+            {"name": "N", "id": "N", "type": "numeric"},
+            {"name": "Sigma0", "id": "Sigma0", "type": "numeric", "format": {"specifier": ".2f"}},
+            {"name": "Spread", "id": "Spread", "type": "numeric", "format": {"specifier": ".1f"}},
+            {"name": "RB(D0)", "id": "RB(D0)", "type": "numeric", "format": {"specifier": ".2f"}},
+            {"name": "RB(D1)", "id": "RB(D1)", "type": "numeric", "format": {"specifier": ".2f"}},
+        ],
+        sort_by=[{"column_id": "N", "direction": "desc"}],
+        **DATATABLE_STYLE,
     )
 
 
@@ -1202,6 +1695,57 @@ def _build_calibration_section(cal_df, delta_data):
     )
 
 
+def _load_intraday_matrix():
+    """Run the 4-scenario intraday exit simulation matrix."""
+    from scripts.sim_intraday_exits import simulate_city
+
+    cities = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
+    scenarios = [
+        ("Both OFF", False, False),
+        ("YES only", True, False),
+        ("NO only", False, True),
+        ("Both ON", True, True),
+    ]
+
+    rows = []
+    for label, yes_flag, no_flag in scenarios:
+        all_results = []
+        for city in cities:
+            if city not in config.CITIES:
+                continue
+            results = simulate_city(city, verbose=False, yes_truncated=yes_flag, no_floor=no_flag)
+            all_results.extend(results)
+
+        triggered = [r for r in all_results if r["exit_triggered"]]
+        hold_total = sum(r["hold_pnl"] for r in all_results)
+        exit_total = sum(
+            r["exit_pnl"] if r["exit_triggered"] else r["hold_pnl"] for r in all_results
+        )
+        n_exits_t = len(triggered)
+        n_saved = sum(1 for r in triggered if r["pnl_diff"] > 0)
+
+        yes_exits = [r for r in triggered if r["exit_reason"] == "YES_truncated"]
+        no_exits = [r for r in triggered if r["exit_reason"] == "NO_floor"]
+
+        rows.append(
+            {
+                "Scenario": label,
+                "D-0 Orders": len(all_results),
+                "Exits": n_exits_t,
+                "Saved": f"{n_saved}/{n_exits_t}" if n_exits_t else "0/0",
+                "Hold P&L": round(hold_total),
+                "With Exits P&L": round(exit_total),
+                "Net EV": round(exit_total - hold_total),
+                "YES Exits": len(yes_exits),
+                "YES EV": round(sum(r["pnl_diff"] for r in yes_exits)),
+                "NO Exits": len(no_exits),
+                "NO EV": round(sum(r["pnl_diff"] for r in no_exits)),
+            }
+        )
+
+    return rows
+
+
 def _build_intraday_exit_section(exits, cal_df):
     """Intraday position management section."""
     n_exits = len(exits)
@@ -1216,19 +1760,34 @@ def _build_intraday_exit_section(exits, cal_df):
                     "City": e.get("city", ""),
                     "Bucket": e.get("bucket", ""),
                     "Side": (e.get("side") or "")[:10],
-                    "Price": f"${e['price']:.2f}" if e.get("price") else "",
-                    "Size": f"${e['size_usd']:.0f}" if e.get("size_usd") else "",
-                    "P&L": f"${e['pnl']:+.2f}" if e.get("pnl") else "",
+                    "Price": e.get("price"),
+                    "Size": e.get("size_usd"),
+                    "P&L": e.get("pnl"),
                 }
             )
-        exit_table = dbc.Table.from_dataframe(
-            pd.DataFrame(exit_rows),
-            striped=True,
-            bordered=True,
-            hover=True,
-            color="dark",
-            responsive=True,
-            size="sm",
+        ex_df = pd.DataFrame(exit_rows)
+        exit_table = dash_table.DataTable(
+            data=ex_df.to_dict("records"),
+            columns=[
+                {"name": "Date", "id": "Date"},
+                {"name": "City", "id": "City"},
+                {"name": "Bucket", "id": "Bucket"},
+                {"name": "Side", "id": "Side"},
+                {
+                    "name": "Price",
+                    "id": "Price",
+                    "type": "numeric",
+                    "format": {"specifier": "$.2f"},
+                },
+                {"name": "Size", "id": "Size", "type": "numeric", "format": {"specifier": "$,.0f"}},
+                {"name": "P&L", "id": "P&L", "type": "numeric", "format": {"specifier": "$,.2f"}},
+            ],
+            sort_by=[{"column_id": "Date", "direction": "desc"}],
+            **DATATABLE_STYLE,
+            style_data_conditional=[
+                {"if": {"filter_query": "{P&L} > 0", "column_id": "P&L"}, "color": "#00CC96"},
+                {"if": {"filter_query": "{P&L} < 0", "column_id": "P&L"}, "color": "#EF553B"},
+            ],
         )
 
     status_badge = dbc.Badge(
@@ -1246,6 +1805,75 @@ def _build_intraday_exit_section(exits, cal_df):
     except ImportError:
         pass
 
+    # Scenario matrix simulation
+    try:
+        matrix_rows = _load_intraday_matrix()
+        matrix_df = pd.DataFrame(matrix_rows)
+        best = max(matrix_rows, key=lambda r: r["Net EV"])
+        matrix_table = dash_table.DataTable(
+            data=matrix_df.to_dict("records"),
+            columns=[
+                {"name": "Scenario", "id": "Scenario"},
+                {"name": "D-0 Orders", "id": "D-0 Orders", "type": "numeric"},
+                {"name": "Exits", "id": "Exits", "type": "numeric"},
+                {"name": "Saved", "id": "Saved"},
+                {
+                    "name": "Hold P&L",
+                    "id": "Hold P&L",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+                {
+                    "name": "With Exits P&L",
+                    "id": "With Exits P&L",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+                {
+                    "name": "Net EV",
+                    "id": "Net EV",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+                {"name": "YES Exits", "id": "YES Exits", "type": "numeric"},
+                {
+                    "name": "YES EV",
+                    "id": "YES EV",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+                {"name": "NO Exits", "id": "NO Exits", "type": "numeric"},
+                {
+                    "name": "NO EV",
+                    "id": "NO EV",
+                    "type": "numeric",
+                    "format": {"specifier": "$,.0f"},
+                },
+            ],
+            **DATATABLE_STYLE,
+            style_data_conditional=[
+                {"if": {"filter_query": "{Net EV} > 0", "column_id": "Net EV"}, "color": "#00CC96"},
+                {"if": {"filter_query": "{Net EV} < 0", "column_id": "Net EV"}, "color": "#EF553B"},
+                {"if": {"filter_query": "{YES EV} > 0", "column_id": "YES EV"}, "color": "#00CC96"},
+                {"if": {"filter_query": "{YES EV} < 0", "column_id": "YES EV"}, "color": "#EF553B"},
+                {"if": {"filter_query": "{NO EV} > 0", "column_id": "NO EV"}, "color": "#00CC96"},
+                {"if": {"filter_query": "{NO EV} < 0", "column_id": "NO EV"}, "color": "#EF553B"},
+            ],
+        )
+        matrix_section = html.Div(
+            [
+                html.H6("Exit Flag Scenario Matrix", className="section-header mt-3"),
+                html.P(
+                    f"Simulation on {matrix_rows[0]['D-0 Orders']} resolved D-0 orders | "
+                    f"Best: {best['Scenario']} (Net EV ${best['Net EV']:+,})",
+                    className="text-muted small mb-2",
+                ),
+                matrix_table,
+            ]
+        )
+    except Exception:
+        matrix_section = html.Div()
+
     return html.Div(
         [
             html.H5(
@@ -1262,6 +1890,7 @@ def _build_intraday_exit_section(exits, cal_df):
                 className="text-muted small mb-2",
             ),
             exit_table,
+            matrix_section,
             html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
         ]
     )
@@ -1279,7 +1908,7 @@ app = dash.Dash(
 # Initialize globals (refreshed on each page view in build_layout)
 PORTFOLIO = load_portfolio_summary()
 PENDING = load_pending_orders()
-SIM_RUN, SIM_TRADES, SIM_EQUITY = load_sim_baseline()
+EXIT_SUMMARY, EXIT_TRADES, EXIT_EQUITY = load_exit_strategy_analysis()
 CALIBRATION = load_calibration_data()
 DELTA_CAL = load_delta_calibration()
 INTRADAY_EXITS = load_intraday_exits()
@@ -1290,30 +1919,31 @@ def build_layout():
     global \
         PORTFOLIO, \
         PENDING, \
-        SIM_RUN, \
-        SIM_TRADES, \
-        SIM_EQUITY, \
+        EXIT_SUMMARY, \
+        EXIT_TRADES, \
+        EXIT_EQUITY, \
         CALIBRATION, \
         DELTA_CAL, \
         INTRADAY_EXITS
     PORTFOLIO = load_portfolio_summary()
     PENDING = load_pending_orders()
-    SIM_RUN, SIM_TRADES, SIM_EQUITY = load_sim_baseline()
+    EXIT_SUMMARY, EXIT_TRADES, EXIT_EQUITY = load_exit_strategy_analysis()
     CALIBRATION = load_calibration_data()
     DELTA_CAL = load_delta_calibration()
     INTRADAY_EXITS = load_intraday_exits()
 
-    n_sim = SIM_RUN["n_trades"] if SIM_RUN else 0
+    n_exit = EXIT_SUMMARY["n_trades"] if EXIT_SUMMARY else 0
     n_pending = len(PENDING)
     r = PORTFOLIO["resolved"]
 
-    # Parse sim params
-    params = {}
-    if SIM_RUN and SIM_RUN.get("params"):
-        params = json.loads(SIM_RUN["params"])
+    from datetime import datetime, timezone
+
+    last_update = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
 
     return dbc.Container(
         [
+            # Auto-refresh every 5 minutes
+            dcc.Interval(id="auto-refresh", interval=5 * 60 * 1000, n_intervals=0),
             # CSS
             html.Div(style={"display": "none"}, id="_css"),
             dcc.Markdown(f"<style>{CUSTOM_CSS}</style>", dangerously_allow_html=True),
@@ -1324,7 +1954,8 @@ def build_layout():
                         [
                             html.H3("Weather Trading Dashboard", className="mb-0 mt-3"),
                             html.P(
-                                f"{r['n']} resolved orders | {n_sim} sim trades | {n_pending} pending",
+                                f"{r['n']} resolved orders | {n_exit} exit analysis trades | "
+                                f"{n_pending} pending  |  Updated {last_update}",
                                 className="text-muted mb-0",
                             ),
                         ],
@@ -1357,21 +1988,20 @@ def build_layout():
             html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
             # ── Dry-Run Portfolio (from order_log) ──
             _build_portfolio_section(PORTFOLIO),
-            # ── Portfolio Sim Results ──
-            html.H5("Portfolio Simulation", className="section-header"),
+            # ── Exit Strategy Analysis ──
+            html.H5("Exit Strategy Analysis (Actual Orders)", className="section-header"),
             html.P(
-                f"Source: sim run {SIM_RUN['run_id'] if SIM_RUN else 'N/A'} "
-                f"({SIM_RUN['run_ts'][:16] if SIM_RUN else 'N/A'})"
-                + (f" | Slippage {params.get('slippage', 0):.0%}" if params else ""),
+                f"Source: {n_exit} resolved dry-run orders + market snapshot price paths"
+                f" | Slippage {SLIPPAGE_PCT:.0%}",
                 className="text-muted small mb-2",
             ),
-            _build_sim_kpi_row(SIM_RUN, SIM_TRADES),
+            _build_sim_kpi_row(EXIT_SUMMARY, EXIT_TRADES),
             # ── Equity Curve ──
             dbc.Row(
                 [
                     dbc.Col(
                         dcc.Graph(
-                            figure=_build_equity_curve(SIM_EQUITY),
+                            figure=_build_equity_curve(EXIT_EQUITY),
                             config=GRAPH_CONFIG,
                             style=GRAPH_STYLE,
                         ),
@@ -1383,13 +2013,13 @@ def build_layout():
             ),
             html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
             # ── Breakdown Tabs ──
-            html.H5("Sim Breakdown", className="section-header"),
+            html.H5("Exit Strategy Breakdown", className="section-header"),
             dbc.Tabs(
                 [
                     dbc.Tab(
                         [
                             dcc.Graph(
-                                figure=_build_sim_date_chart(SIM_TRADES),
+                                figure=_build_sim_date_chart(EXIT_TRADES),
                                 config=GRAPH_CONFIG,
                                 style=GRAPH_STYLE,
                             ),
@@ -1402,7 +2032,7 @@ def build_layout():
                                 [
                                     dbc.Col(
                                         dcc.Graph(
-                                            figure=_build_sim_city_chart(SIM_TRADES),
+                                            figure=_build_sim_city_chart(EXIT_TRADES),
                                             config=GRAPH_CONFIG,
                                             style=GRAPH_STYLE,
                                         ),
@@ -1411,7 +2041,7 @@ def build_layout():
                                     ),
                                     dbc.Col(
                                         html.Div(
-                                            _build_sim_city_table(SIM_TRADES), className="mt-3"
+                                            _build_sim_city_table(EXIT_TRADES), className="mt-3"
                                         ),
                                         xs=12,
                                         lg=5,
@@ -1428,9 +2058,9 @@ def build_layout():
                                             options=[{"label": "All Cities", "value": "ALL"}]
                                             + [
                                                 {"label": c, "value": c}
-                                                for c in sorted(SIM_TRADES["city"].unique())
+                                                for c in sorted(EXIT_TRADES["city"].unique())
                                             ]
-                                            if not SIM_TRADES.empty
+                                            if not EXIT_TRADES.empty
                                             else [],
                                             value="ALL",
                                             clearable=False,
@@ -1466,7 +2096,7 @@ def build_layout():
                                 [
                                     dbc.Col(
                                         dcc.Graph(
-                                            figure=_build_sim_side_chart(SIM_TRADES),
+                                            figure=_build_sim_side_chart(EXIT_TRADES),
                                             config=GRAPH_CONFIG,
                                             style=GRAPH_STYLE,
                                         ),
@@ -1475,7 +2105,7 @@ def build_layout():
                                     ),
                                     dbc.Col(
                                         dcc.Graph(
-                                            figure=_build_sim_exit_type_chart(SIM_TRADES),
+                                            figure=_build_sim_exit_type_chart(EXIT_TRADES),
                                             config=GRAPH_CONFIG,
                                             style=GRAPH_STYLE,
                                         ),
@@ -1493,7 +2123,7 @@ def build_layout():
                                 [
                                     dbc.Col(
                                         dcc.Graph(
-                                            figure=_build_sim_tier_chart(SIM_TRADES),
+                                            figure=_build_sim_tier_chart(EXIT_TRADES),
                                             config=GRAPH_CONFIG,
                                             style=GRAPH_STYLE,
                                         ),
@@ -1502,7 +2132,7 @@ def build_layout():
                                     ),
                                     dbc.Col(
                                         dcc.Graph(
-                                            figure=_build_sim_lead_chart(SIM_TRADES),
+                                            figure=_build_sim_lead_chart(EXIT_TRADES),
                                             config=GRAPH_CONFIG,
                                             style=GRAPH_STYLE,
                                         ),
@@ -1516,7 +2146,7 @@ def build_layout():
                     ),
                     dbc.Tab(
                         [
-                            html.Div(_build_sim_trade_table(SIM_TRADES), className="mt-3"),
+                            html.Div(_build_sim_trade_table(EXIT_TRADES), className="mt-3"),
                         ],
                         label="Trade Detail",
                     ),
@@ -1531,7 +2161,7 @@ def build_layout():
                                         lg=4,
                                     ),
                                     dbc.Col(
-                                        _build_concentration_section(SIM_TRADES),
+                                        _build_concentration_section(EXIT_TRADES),
                                         xs=12,
                                         md=6,
                                         lg=4,
@@ -1564,7 +2194,7 @@ def build_layout():
                     dbc.Col(
                         [
                             dbc.Button(
-                                "Re-run Portfolio Sim",
+                                "Re-analyze Exits",
                                 id="rerun-sim-btn",
                                 color="primary",
                                 className="me-2",
@@ -1583,10 +2213,18 @@ def build_layout():
     )
 
 
-app.layout = build_layout()
+app.layout = build_layout  # Function ref — Dash calls it on every page load
 
 
 # ── Callbacks ────────────────────────────────────────────────────────
+
+
+# Auto-refresh: browser reloads every 5 min → build_layout() re-runs with fresh DB data
+app.clientside_callback(
+    "function(n) { if(n > 0) { window.location.reload(); } return false; }",
+    Output("auto-refresh", "disabled"),
+    Input("auto-refresh", "n_intervals"),
+)
 
 
 @callback(
@@ -1594,33 +2232,11 @@ app.layout = build_layout()
     Input("rerun-sim-btn", "n_clicks"),
     prevent_initial_call=True,
 )
-def rerun_portfolio_sim(n_clicks):
-    """Re-run the portfolio simulator and update the DB."""
+def rerun_exit_analysis(n_clicks):
+    """Re-analyze exits — data is recomputed on page load, so just prompt refresh."""
     if not n_clicks:
         return ""
-
-    import subprocess
-
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "scripts.portfolio_sim"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-        )
-        if result.returncode == 0:
-            # Extract last line for summary
-            lines = result.stdout.strip().split("\n")
-            saved_line = [line for line in lines if "Saved" in line]
-            msg = saved_line[-1] if saved_line else "Sim complete"
-            return f"Done! {msg} — Refresh page to see results."
-        else:
-            return f"Error: {result.stderr[-200:]}"
-    except subprocess.TimeoutExpired:
-        return "Timeout — sim took > 120s"
-    except Exception as e:
-        return f"Error: {e}"
+    return "Refresh the page to re-analyze with latest data."
 
 
 @callback(
@@ -1630,12 +2246,12 @@ def rerun_portfolio_sim(n_clicks):
 def update_city_pnl_chart(city):
     """Show cumulative P&L over time for selected city (or all)."""
     try:
-        if SIM_TRADES is None or SIM_TRADES.empty:
+        if EXIT_TRADES is None or EXIT_TRADES.empty:
             return go.Figure()
     except Exception:
         return go.Figure()
 
-    df = SIM_TRADES.copy()
+    df = EXIT_TRADES.copy()
     if city and city != "ALL":
         df = df[df["city"] == city]
 

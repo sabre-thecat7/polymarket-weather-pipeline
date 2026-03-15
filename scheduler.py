@@ -396,6 +396,34 @@ def run_metar_intraday():
         log.error("METAR intraday failed: %s", e)
 
 
+def run_portfolio_sim():
+    """Re-run portfolio simulation daily so dashboard stays current.
+
+    Scheduled at 09:30 UTC — after WU collection (08:00) and cross-check (09:00),
+    so all yesterday's orders are resolved before the sim runs.
+    """
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "scripts.portfolio_sim"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+        )
+        if result.returncode == 0:
+            lines = result.stdout.strip().split("\n")
+            saved = [line for line in lines if "Saved" in line]
+            log.info("Portfolio sim complete: %s", saved[-1] if saved else "OK")
+        else:
+            log.error("Portfolio sim failed: %s", result.stderr[-300:])
+    except subprocess.TimeoutExpired:
+        log.error("Portfolio sim timed out (>180s)")
+    except Exception as e:
+        log.error("Portfolio sim error: %s", e)
+
+
 def run_wu_cross_check():
     """Compare yesterday's METAR running max vs WU daily max for all cities.
 
@@ -539,6 +567,7 @@ def main():
     )
     scheduler.add_job(collect_wu_daily, "cron", hour=8, minute=0, id="collect_wu_daily")
     scheduler.add_job(run_wu_cross_check, "cron", hour=9, minute=0, id="wu_cross_check")
+    scheduler.add_job(run_portfolio_sim, "cron", hour=9, minute=30, id="portfolio_sim")
 
     log.info("Scheduler started. Ctrl+C to stop.")
     log.info(
@@ -548,7 +577,9 @@ def main():
         "  metar_intraday: every 2m | autoexec: every 30m (mode=%s) | d0_fast: every 5m",
         autoexec_mode,
     )
-    log.info("  hrrr_morning: 8:15-12:15 ET | wu_daily: 08:00 UTC | wu_cross_check: 09:00 UTC")
+    log.info(
+        "  hrrr_morning: 8:15-12:15 ET | wu_daily: 08:00 UTC | wu_cross_check: 09:00 UTC | portfolio_sim: 09:30 UTC"
+    )
 
     try:
         scheduler.start()
