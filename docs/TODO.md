@@ -250,21 +250,21 @@ V1 keeps running unchanged. V2 components stand up alongside, read-only.
 - **Status**: COMPLETE (2026-03-12)
 - **Result**: `SignalEngine` subscribes to forecast + station Redis Streams. On event: loads forecasts/ensemble/market from Redis, runs `ModelServer.predict()`, computes edge + Kelly sizing + tier side policy. Edge thresholds: D-0=8%, D-1=5%, D-2=3%. 30s debounce per city+date. Logs to `v2_signals` SQLite table for Phase 1 validation. `generate_all_now()` for manual testing. 14 test cases passing. Tested live: 21 models loaded, 42 city-dates processed.
 
-### #25. Validate V2 Phase 1 — IN PROGRESS (RESTART NEEDED)
+### #25. Validate V2 Phase 1 — IN PROGRESS
 - **Priority**: CRITICAL — gates Phase 2
 - **Blocked by**: #22, #24
-- **Status**: V2 started 2026-03-12T14:47Z (PID 8195). Process still alive but stalled (state=SN, no heartbeat, no events). Obs data partially stale (NYC missing, Chicago/Dallas have today's data). Redis re-hydrated 2026-03-15 (292 keys). Need to kill stalled process and restart cleanly.
-- **Root cause**: V2 event loop likely hit unhandled exception in sync_bridge or websocket — process suspended but didn't exit. No crash recovery/auto-restart built in yet (that's Wave 8 #36).
+- **Status**: V2 running (PID 95356), actively producing signals. 116K+ signals in v2_signals table. 22,804 signals on Mar 15 across 12 cities. Process state SN (macOS power management, not a stall — signal output confirms cycling).
+- **Known issue**: Redis heartbeat key empty (cosmetic — signal output proves liveness). Fix in Wave 8 #35.
 - **Next steps**:
-  1. Kill PID 8195, restart `python -m v2.main`
-  2. Let run 48h alongside V1
-  3. Re-run `python -m scripts.validate_v1_v2`
+  1. Run `python -m scripts.validate_v1_v2` to compare V1 vs V2 signal match rate
+  2. Investigate 28% signal match (from prior /validate run) — may be timing, debounce, or threshold differences
+  3. Check V2 health via `/health` periodically (heartbeat + signal freshness)
 - **Validation (48+ hours)**:
   - [ ] V2 signals match V1 dry-run orders within 1 signal
   - [ ] V2 signal latency < 5s from data event to signal
   - [ ] Redis state matches SQLite state
-- **Original ETA**: 48h window was ~2026-03-14T15:00Z (missed due to stalled process)
-- **New ETA**: Restart + 48h = ~2026-03-17T15:00Z
+- **V2 running since**: ~2026-03-15 (restarted, PID 95356)
+- **Target validation complete**: ~2026-03-17
 
 ---
 

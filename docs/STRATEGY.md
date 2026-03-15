@@ -145,13 +145,39 @@ Core design is NOT hold-to-resolution. Active management:
 - [ ] TP/SL monitor: `python -m trading.executor --monitor`
 - [ ] Dry-run P&L: `python -m trading.dry_pnl --resolve`
 
+## Watchlist — Review at 30+ Trading Days (~Apr 8)
+
+Items flagged for review once we have sufficient sample size (currently 7 trading days, 203 resolved orders).
+
+### Expensive Tier (>50¢) ROI
+- **Current**: 81 orders, $21,563 wagered, $1,009 P&L, **4.7% ROI**, profit factor 1.27
+- **Compare**: Lotto 456% ROI (PF 6.21), Core 103% ROI (PF 2.55)
+- **Question**: Is expensive tier worth the capital? Could reallocate to core/lotto for higher returns.
+- **Action at 30 days**: If ROI < 10% and PF < 1.5, reduce expensive tier sizing or raise edge threshold.
+
+### Atlanta Allocation
+- **Current**: T4 (2% allocation, NO-only), edge analysis shows 34.7% hit rate, -52% ROI
+- **Question**: Is Atlanta a structural loser or just variance? 7 days is too few to tell.
+- **Action at 30 days**: If hit rate < 40% and ROI still negative, consider disabling or moving to monitor-only.
+
+### Lotto Sizing Calibration
+- **Current**: 3% of bankroll per lotto, 6.2% win rate on 65 orders, ~12x avg payout
+- **Thesis**: Asymmetric risk/reward — market underprices temperature tail risk. This IS the edge.
+- **Action at 200+ lotto orders**: Validate win rate stabilization, check Kelly-optimal sizing at current bankroll.
+
+### Compounding Decision
+- **Current**: Fixed $10K bankroll, no reinvestment
+- **Simulation (7 days)**: Full compound would be $242K (vs $66K fixed), 50% reinvest $133K
+- **Action at 30 days**: If non-lotto PF > 2.0 and max drawdown < 10%, consider 50% reinvestment as first step.
+
 ## Key Dates
 
 | Date | Milestone |
 |------|-----------|
-| Mar 12 | 21 cities enabled, tier policy active, δ calibrated for NYC |
-| ~Mar 25 | Enough snapshot data for real-price backtest |
-| ~Mar 28 | δ calibration reaches N≥30 for remaining US cities |
-| ~Apr 1 | Go-live decision |
-| ~Apr 15 | Add D-1 signals, international cities live |
-| ~May 1 | Websocket price monitor, scale assessment |
+| Mar 12 | 21 cities enabled, tier policy active, δ calibrated for NYC ✅ |
+| Mar 15 | Dashboard rebuilt, exit strategy analysis, model improvements ✅ |
+| ~Mar 17 | V2 Phase 1 validation complete (#25) |
+| ~Mar 20 | V2 Phase 2: async collectors + smart polling (#26-29) |
+| ~Apr 8 | 30 trading days — review watchlist items (expensive tier, Atlanta, compounding) |
+| ~Apr 14 | V2 Phase 3: OMS + execution layer (#30-34) |
+| ~Apr 21 | Go-live decision |
