@@ -36,9 +36,9 @@ log = logging.getLogger(__name__)
 # tightens as resolution approaches and edge compresses.
 # D-3 disabled — confirmed zero edge (-0.2%), Polymarket only has D-0/D-1/D-2.
 EDGE_BY_LEAD = {
-    48: 0.03,  # D-2: 3% — primary entry point, max mispricing
-    24: 0.05,  # D-1: 5% — only strong edge remaining
-    0: 0.08,  # D-0: 8% — day-of, need large mispricing
+    48: 0.02,  # D-2: 2% — aggressive dry-run, max data collection
+    24: 0.03,  # D-1: 3% — more D-1 signals for evaluation
+    0: 0.05,  # D-0: 5% — lower bar to capture marginal edges
 }
 MAX_LEAD_HOURS = 48  # Don't trade beyond D-2
 

@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import sys
 from datetime import datetime, timezone
 
@@ -177,7 +178,7 @@ def collect_ensembles():
                         if inserted:
                             log.info("%s/%s: %d rows", city_name, model, inserted)
 
-                except (httpx.HTTPError, ValueError, KeyError) as e:
+                except (httpx.HTTPError, ValueError, KeyError, sqlite3.OperationalError) as e:
                     errors.append(f"{city_name}/{model}: {e}")
                     log.error("%s/%s: %s", city_name, model, e)
 

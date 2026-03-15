@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 from datetime import datetime, timezone
 
@@ -206,7 +207,7 @@ def collect_markets():
                 total_inserted += inserted
                 log.info("%s %s [%s]: %d buckets", city, market_date, lifecycle, inserted)
 
-            except (httpx.HTTPError, ValueError, KeyError) as e:
+            except (httpx.HTTPError, ValueError, KeyError, sqlite3.OperationalError) as e:
                 title = event.get("title", "?")
                 errors.append(f"{title}: {e}")
                 log.error("%s: %s", title, e)

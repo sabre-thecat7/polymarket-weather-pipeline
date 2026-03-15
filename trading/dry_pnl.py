@@ -9,18 +9,68 @@ Usage:
     python -m trading.dry_pnl --resolve  # resolve pending, then show
 """
 
+import logging
 import os
 import re
 import sqlite3
 import sys
 from datetime import date
 
+import httpx
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+
+log = logging.getLogger(__name__)
 
 
 def _f_to_c(f):
     return (f - 32) * 5 / 9
+
+
+def fetch_wu_daily_max(icao: str, obs_date: str, units: str = "e") -> float | None:
+    """Fetch daily max temperature from Weather Underground API.
+
+    Args:
+        icao: Station ICAO code (e.g. "KLGA")
+        obs_date: Date string "YYYY-MM-DD"
+        units: "e" for °F, "m" for °C
+
+    Returns:
+        Max temperature for the day, or None if unavailable.
+    """
+    country = config.WU_COUNTRY_CODES.get(icao)
+    if not country:
+        return None
+
+    location = f"{icao}:9:{country}"
+    date_str = obs_date.replace("-", "")  # YYYYMMDD
+    url = f"{config.WU_API_BASE}/{location}/observations/historical.json"
+    params = {
+        "apiKey": config.WU_API_KEY,
+        "units": units,
+        "startDate": date_str,
+        "endDate": date_str,
+    }
+
+    try:
+        with httpx.Client(timeout=15) as client:
+            resp = client.get(url, params=params)
+            resp.raise_for_status()
+            data = resp.json()
+
+        obs_list = data.get("observations", [])
+        if not obs_list:
+            return None
+
+        temps = [o["temp"] for o in obs_list if o.get("temp") is not None]
+        if not temps:
+            return None
+
+        return max(temps)
+    except Exception as e:
+        log.warning("WU API fetch failed for %s %s: %s", icao, obs_date, e)
+        return None
 
 
 def _bucket_contains_temp(bucket, temp):
@@ -74,6 +124,7 @@ def resolve_dry_orders():
         ("city", "TEXT DEFAULT 'NYC'"),
         ("edge", "REAL"),
         ("lead_hours", "INTEGER"),
+        ("resolution_source", "TEXT"),
     ]:
         if col not in cols:
             conn.execute(f"ALTER TABLE order_log ADD COLUMN {col} {typedef}")
@@ -92,7 +143,6 @@ def resolve_dry_orders():
         conn.close()
         return
 
-    # Get actuals from station_daily, with hourly obs fallback
     # Build station lookup from config
     city_stations = {}
     city_celsius = {}
@@ -100,28 +150,71 @@ def resolve_dry_orders():
         city_stations[name] = cfg.get("primary_station")
         city_celsius[name] = cfg.get("temperature_unit") == "celsius"
 
-    # Get all station daily data — use native °C for international, °F for US
-    actuals = {}
+    today = date.today().isoformat()
+
+    # --- Primary source: WU data (matches Polymarket resolution) ---
+    # Collect unique (city, date) pairs that need resolution
+    city_dates_needed = set()
+    for order in orders:
+        o = dict(order)
+        city = o.get("city") or "NYC"
+        if o["market_date"] < today:
+            city_dates_needed.add((city, o["market_date"]))
+
+    # First, check wu_daily table (populated by wu_collector with correct units)
+    wu_actuals = {}  # (city, date) → {"temp": float, "source": str}
+    for city, obs_date in city_dates_needed:
+        station = city_stations.get(city)
+        if not station:
+            continue
+        row = conn.execute(
+            "SELECT max_temp, units FROM wu_daily WHERE station = ? AND date = ?",
+            [station, obs_date],
+        ).fetchone()
+        if row and row["max_temp"] is not None:
+            wu_actuals[(city, obs_date)] = {"temp": row["max_temp"], "source": "wu_daily"}
+
+    # For any city-dates not in wu_daily, try live WU API
+    for city, obs_date in city_dates_needed:
+        if (city, obs_date) in wu_actuals:
+            continue
+        station = city_stations.get(city)
+        if not station:
+            continue
+        is_c = city_celsius.get(city, False)
+        units = "m" if is_c else "e"
+        wu_temp = fetch_wu_daily_max(station, obs_date, units=units)
+        if wu_temp is not None:
+            # Sanity check: WU API sometimes ignores units=m for international
+            # stations and returns °F. Detect and convert.
+            if is_c and wu_temp > 60:
+                log.warning(
+                    "WU API returned %.1f for %s %s with units=m — looks like °F, converting to °C",
+                    wu_temp,
+                    city,
+                    obs_date,
+                )
+                wu_temp = _f_to_c(wu_temp)
+            wu_actuals[(city, obs_date)] = {"temp": wu_temp, "source": "wu_api"}
+
+    # --- Fallback source: station_daily + hourly obs ---
+    station_actuals = {}
     for row in conn.execute(
         "SELECT station, date, max_temp_f, max_temp_c FROM station_daily "
         "WHERE max_temp_f IS NOT NULL"
     ).fetchall():
-        actuals[(row["station"], row["date"])] = {
+        station_actuals[(row["station"], row["date"])] = {
             "f": row["max_temp_f"],
             "c": row["max_temp_c"],
         }
 
-    # Fallback: for past dates with NULL station_daily, compute max from hourly obs.
-    # This handles cases where daily aggregation failed but hourly data exists.
-    today = date.today().isoformat()
+    # Hourly obs fallback for missing station_daily
     needed = set()
-    for order in orders:
-        o = dict(order)
-        city = o.get("city") or "NYC"
+    for city, obs_date in city_dates_needed:
         station = city_stations.get(city)
-        if station and o["market_date"] < today:
-            key = (station, o["market_date"])
-            if key not in actuals:
+        if station and (city, obs_date) not in wu_actuals:
+            key = (station, obs_date)
+            if key not in station_actuals:
                 needed.add(key)
 
     for station, obs_date in needed:
@@ -132,9 +225,12 @@ def resolve_dry_orders():
             [station, obs_date],
         ).fetchone()
         if row and row["mx_f"] is not None:
-            actuals[(station, obs_date)] = {"f": row["mx_f"], "c": row["mx_c"]}
+            station_actuals[(station, obs_date)] = {"f": row["mx_f"], "c": row["mx_c"]}
 
     resolved_count = 0
+    wu_count = 0
+    fallback_count = 0
+
     for order in orders:
         o = dict(order)
         city = o.get("city") or "NYC"
@@ -142,19 +238,46 @@ def resolve_dry_orders():
         if not station:
             continue
 
-        actual_data = actuals.get((station, o["market_date"]))
-        if actual_data is None:
-            continue  # not yet resolved
-
-        # Use native unit: °C for international cities, °F for US
         is_c = city_celsius.get(city, False)
-        if is_c and actual_data["c"] is not None:
-            actual_temp = actual_data["c"]
+        actual_temp = None
+        resolution_source = None
+
+        # Try WU data first (matches Polymarket resolution)
+        wu_data = wu_actuals.get((city, o["market_date"]))
+        if wu_data is not None:
+            actual_temp = wu_data["temp"]
+            resolution_source = wu_data["source"]  # "wu_daily" or "wu_api"
+            wu_count += 1
         else:
-            actual_temp = actual_data["f"]
+            # Fallback: station_daily / hourly obs
+            sdata = station_actuals.get((station, o["market_date"]))
+            if sdata is not None:
+                if is_c:
+                    # International city: MUST use °C column.
+                    # Never fall through to °F — that's a unit bug.
+                    if sdata["c"] is not None:
+                        actual_temp = sdata["c"]
+                    else:
+                        # °C not available — convert from °F as last resort
+                        if sdata["f"] is not None:
+                            actual_temp = _f_to_c(sdata["f"])
+                            log.warning(
+                                "Station fallback for %s %s: max_temp_c is NULL, "
+                                "converted %.1f°F → %.1f°C",
+                                city,
+                                o["market_date"],
+                                sdata["f"],
+                                actual_temp,
+                            )
+                        else:
+                            continue  # No usable data
+                else:
+                    actual_temp = sdata["f"]
+                resolution_source = "station_daily"
+                fallback_count += 1
 
         if actual_temp is None:
-            continue
+            continue  # not yet resolved
 
         # Determine if the bet won
         bucket_hit = _bucket_contains_temp(o["bucket"], actual_temp)
@@ -182,16 +305,27 @@ def resolve_dry_orders():
         conn.execute(
             """
             UPDATE order_log
-            SET resolved = 1, won = ?, pnl = ?, actual_temp = ?, actual_bucket = ?
+            SET resolved = 1, won = ?, pnl = ?, actual_temp = ?,
+                actual_bucket = ?, resolution_source = ?
             WHERE id = ?
         """,
-            [1 if won else 0, round(pnl, 2), actual_temp, actual_bucket, o["id"]],
+            [
+                1 if won else 0,
+                round(pnl, 2),
+                actual_temp,
+                actual_bucket,
+                resolution_source,
+                o["id"],
+            ],
         )
         resolved_count += 1
 
     conn.commit()
     conn.close()
-    print(f"Resolved {resolved_count} dry-run orders.")
+    print(
+        f"Resolved {resolved_count} dry-run orders "
+        f"(WU API: {wu_count}, station fallback: {fallback_count})."
+    )
 
 
 def _temp_to_bucket_label(temp, market_date, city, conn):
@@ -326,8 +460,186 @@ def print_dry_pnl():
     conn.close()
 
 
+def compare_resolution_sources():
+    """Compare WU API vs station_daily for all resolved orders.
+
+    Shows which orders would change outcome if resolved against WU API
+    instead of station_daily. Answers: "do we need to re-simulate?"
+    """
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+
+    # Ensure resolution_source column exists
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}
+    if "resolution_source" not in cols:
+        conn.execute("ALTER TABLE order_log ADD COLUMN resolution_source TEXT")
+        conn.commit()
+
+    rows = conn.execute("""
+        SELECT id, market_date, bucket, side, price, size_usd, city,
+               actual_temp, won, pnl, resolution_source
+        FROM order_log
+        WHERE status = 'dry_run' AND resolved = 1
+        ORDER BY market_date, city
+    """).fetchall()
+
+    if not rows:
+        print("No resolved orders to compare.")
+        conn.close()
+        return
+
+    city_stations = {}
+    city_celsius = {}
+    for name, cfg in config.CITIES.items():
+        city_stations[name] = cfg.get("primary_station")
+        city_celsius[name] = cfg.get("temperature_unit") == "celsius"
+
+    # Get unique city-dates and fetch WU data
+    city_dates = set()
+    for r in rows:
+        city = r["city"] or "NYC"
+        city_dates.add((city, r["market_date"]))
+
+    print(f"Fetching WU API data for {len(city_dates)} city-dates...")
+    wu_temps = {}
+    station_temps = {}
+
+    for city, obs_date in sorted(city_dates):
+        station = city_stations.get(city)
+        if not station:
+            continue
+        is_c = city_celsius.get(city, False)
+        units = "m" if is_c else "e"
+
+        wu_temp = fetch_wu_daily_max(station, obs_date, units=units)
+        if wu_temp is not None:
+            # Sanity check: WU API sometimes ignores units=m for intl stations
+            if is_c and wu_temp > 60:
+                wu_temp = _f_to_c(wu_temp)
+            wu_temps[(city, obs_date)] = wu_temp
+
+        # Get station_daily for comparison
+        srow = conn.execute(
+            "SELECT max_temp_f, max_temp_c FROM station_daily WHERE station = ? AND date = ?",
+            [station, obs_date],
+        ).fetchone()
+        if srow:
+            if is_c:
+                if srow["max_temp_c"] is not None:
+                    station_temps[(city, obs_date)] = srow["max_temp_c"]
+                elif srow["max_temp_f"] is not None:
+                    # Convert °F → °C rather than storing wrong unit
+                    station_temps[(city, obs_date)] = _f_to_c(srow["max_temp_f"])
+            elif srow["max_temp_f"] is not None:
+                station_temps[(city, obs_date)] = srow["max_temp_f"]
+
+    # Compare
+    print("\n" + "=" * 75)
+    print("RESOLUTION SOURCE COMPARISON: WU API vs Station Daily")
+    print("=" * 75)
+
+    changed_outcomes = []
+    temp_diffs = []
+    n_compared = 0
+
+    for city, obs_date in sorted(city_dates):
+        wu = wu_temps.get((city, obs_date))
+        st = station_temps.get((city, obs_date))
+        if wu is None or st is None:
+            continue
+
+        diff = wu - st
+        is_c = city_celsius.get(city, False)
+        unit = "°C" if is_c else "°F"
+        temp_diffs.append((city, obs_date, wu, st, diff, unit))
+        n_compared += 1
+
+        if abs(diff) >= 0.5:
+            # Check if any orders would flip
+            date_orders = [
+                r for r in rows if (r["city"] or "NYC") == city and r["market_date"] == obs_date
+            ]
+            for o in date_orders:
+                old_hit = _bucket_contains_temp(o["bucket"], st)
+                new_hit = _bucket_contains_temp(o["bucket"], wu)
+                if old_hit != new_hit:
+                    old_won = old_hit if o["side"] == "YES" else not old_hit
+                    new_won = new_hit if o["side"] == "YES" else not new_hit
+                    if old_won != new_won:
+                        price = o["price"]
+                        size = o["size_usd"]
+                        shares = size / price if price > 0 else 0
+                        old_pnl = (shares - size) if old_won else -size
+                        new_pnl = (shares - size) if new_won else -size
+                        changed_outcomes.append(
+                            {
+                                "id": o["id"],
+                                "city": city,
+                                "date": obs_date,
+                                "bucket": o["bucket"],
+                                "side": o["side"],
+                                "station_temp": st,
+                                "wu_temp": wu,
+                                "diff": diff,
+                                "unit": unit,
+                                "old_won": old_won,
+                                "new_won": new_won,
+                                "old_pnl": round(old_pnl, 2),
+                                "new_pnl": round(new_pnl, 2),
+                                "pnl_change": round(new_pnl - old_pnl, 2),
+                            }
+                        )
+
+    # Print temperature differences
+    print(f"\n--- Temperature Differences ({n_compared} city-dates) ---")
+    print(f"{'City':<12} {'Date':<12} {'WU':>7} {'Station':>7} {'Diff':>7} {'Unit'}")
+    print("-" * 52)
+    for city, obs_date, wu, st, diff, unit in sorted(temp_diffs, key=lambda x: -abs(x[4])):
+        flag = " ***" if abs(diff) >= 2 else " *" if abs(diff) >= 1 else ""
+        print(f"{city:<12} {obs_date:<12} {wu:>7.1f} {st:>7.1f} {diff:>+7.1f} {unit}{flag}")
+
+    # Print outcome changes
+    if changed_outcomes:
+        print(f"\n--- OUTCOME CHANGES ({len(changed_outcomes)} orders affected) ---")
+        print(
+            f"{'ID':>5} {'City':<10} {'Date':<12} {'Bucket':<8} {'Side':<4} "
+            f"{'Old':>4} {'New':>4} {'ΔPNL':>10}"
+        )
+        print("-" * 62)
+        total_pnl_change = 0
+        for c in changed_outcomes:
+            old_s = "W" if c["old_won"] else "L"
+            new_s = "W" if c["new_won"] else "L"
+            print(
+                f"{c['id']:>5} {c['city']:<10} {c['date']:<12} {c['bucket']:<8} "
+                f"{c['side']:<4} {old_s:>4} {new_s:>4} ${c['pnl_change']:>+9.2f}"
+            )
+            total_pnl_change += c["pnl_change"]
+        print(f"\nTotal P&L impact: ${total_pnl_change:+.2f}")
+    else:
+        print("\nNo outcome changes — all orders resolve the same with both sources.")
+
+    # Summary stats
+    diffs_abs = [abs(d[4]) for d in temp_diffs]
+    if diffs_abs:
+        print("\n--- Summary ---")
+        print(f"City-dates compared: {n_compared}")
+        print(f"Mean |diff|: {sum(diffs_abs) / len(diffs_abs):.2f}")
+        print(f"Max |diff|: {max(diffs_abs):.1f}")
+        print(f"Within ±1: {sum(1 for d in diffs_abs if d <= 1)}/{n_compared}")
+        print(f"Off by >2: {sum(1 for d in diffs_abs if d > 2)}/{n_compared}")
+        print(f"Orders with flipped outcome: {len(changed_outcomes)}")
+
+    conn.close()
+
+
 if __name__ == "__main__":
-    if "--resolve" in sys.argv:
+    if "--compare" in sys.argv:
+        compare_resolution_sources()
+    elif "--resolve" in sys.argv:
         resolve_dry_orders()
         print()
-    print_dry_pnl()
+        print_dry_pnl()
+    else:
+        print_dry_pnl()

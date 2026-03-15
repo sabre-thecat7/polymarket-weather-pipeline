@@ -267,6 +267,9 @@ def _load_city_deployed_capital(db_path: str, city: str, target_date: str) -> fl
 # Maximum fraction of bankroll deployed across all active positions.
 MAX_PORTFOLIO_EXPOSURE = 0.80
 
+# Cap edge at 10% — model overconfident above this (edge analysis: 5-10% is sweet spot)
+MAX_EDGE = 0.10
+
 # Per-tier side policy.
 # Tiers derived from CITY_ALLOCATIONS: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
 #   yes_factor: multiplier on YES trade sizing (0.0 = block, 0.5 = half size, 1.0 = full)
@@ -275,8 +278,12 @@ MAX_PORTFOLIO_EXPOSURE = 0.80
 TIER_SIDE_POLICY = {
     "T1": {"yes_factor": 1.0, "no_factor": 1.0, "yes_min_edge": None},
     "T2": {"yes_factor": 1.0, "no_factor": 1.0, "yes_min_edge": None},
-    "T3": {"yes_factor": 0.5, "no_factor": 1.0, "yes_min_edge": 0.12},
-    "T4": {"yes_factor": 0.0, "no_factor": 1.0, "yes_min_edge": None},  # NO only
+    "T3": {"yes_factor": 0.5, "no_factor": 1.0, "yes_min_edge": 0.05},
+    "T4": {
+        "yes_factor": 0.0,
+        "no_factor": 1.0,
+        "yes_min_edge": None,
+    },  # NO only — YES 0% win in backtest
 }
 
 
@@ -326,7 +333,7 @@ def generate_signals(
 
     # Fit model and predict (reuse pre-fitted model if provided).
     if model is None:
-        model = BayesianTempModel(db_path, city=city)
+        model = BayesianTempModel(db_path, city=city, use_wu=config.WU_TRAIN_ENABLED)
         model.fit()
     try:
         prediction = model.predict_from_db(
@@ -346,7 +353,6 @@ def generate_signals(
         remaining_budget = min(remaining_budget, max_city_spend)
 
     # Compute signals per bucket.
-    MAX_EDGE = 0.40  # Cap edge at 40% to prevent overconfidence-driven oversizing
     signals = []
     for b in market_buckets:
         our_prob = prediction["bucket_probs"].get(b["label"], 0.0)
@@ -430,9 +436,9 @@ def generate_signals(
     # Sort by absolute edge descending.
     signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
 
-    # Limit to top 5 actionable signals per city-date.
-    # Trading every bucket wastes capital on weak signals.
-    MAX_SIGNALS_PER_CITY_DATE = 5
+    # Limit actionable signals per city-date.
+    # Aggressive for dry-run data collection, tighten for live.
+    MAX_SIGNALS_PER_CITY_DATE = 8
     actionable_count = 0
     for s in signals:
         if s["side"] == "PASS":
@@ -479,6 +485,149 @@ def generate_signals(
             "day_allocated": round(day_total, 2),
         },
         "n_actionable": len(actionable),
+    }
+
+
+def generate_intraday_signals(
+    target_date: str,
+    city: str,
+    max_so_far: float,
+    hour_local: int,
+    minute: int = 0,
+    morning_probs: Optional[dict[str, float]] = None,
+    db_path: Optional[str] = None,
+    bankroll: float = 1000.0,
+) -> dict:
+    """
+    Generate intraday trade signals using posterior narrowing.
+
+    Takes the morning model posterior, narrows it using the observed running
+    max temperature and time-of-day decay, then compares against current
+    market prices to find edges.
+
+    Args:
+        target_date: "YYYY-MM-DD" (must be today, D-0).
+        city: City name.
+        max_so_far: Running maximum observed temperature in native units.
+        hour_local: Current hour in the city's local timezone (0-23).
+        minute: Minute within the hour.
+        morning_probs: Pre-computed morning posterior {label: prob}.
+            If None, will fit the model and compute fresh.
+        db_path: Path to the SQLite database.
+        bankroll: Total bankroll for sizing.
+
+    Returns dict with:
+        - signals: list of per-bucket signals with narrowed edge
+        - morning_probs: original morning posterior (for caching)
+        - narrowed_probs: updated posterior after narrowing
+        - alpha: decay parameter used
+        - max_so_far: running max used
+    """
+    from models.bayesian_temp import narrow_posterior
+
+    db_path = db_path or config.DB_PATH
+
+    # Load market buckets
+    market_buckets = load_market_buckets(target_date, city, db_path)
+    if not market_buckets:
+        return {"error": f"No market data for {city} {target_date}"}
+
+    model_buckets = [(b["label"], b["lo"], b["hi"]) for b in market_buckets]
+
+    # Get or compute morning prior
+    if morning_probs is None:
+        try:
+            model = BayesianTempModel(db_path, city=city, use_wu=config.WU_TRAIN_ENABLED)
+            model.fit()
+            prediction = model.predict_from_db(target_date, lead_hours=0, buckets=model_buckets)
+            morning_probs = prediction["bucket_probs"]
+        except (ValueError, RuntimeError) as e:
+            return {"error": f"Morning model failed: {e}"}
+
+    # Apply posterior narrowing
+    narrowed_probs = narrow_posterior(
+        prior_probs=morning_probs,
+        bucket_bounds=model_buckets,
+        max_so_far=max_so_far,
+        hour_local=hour_local,
+        city=city,
+        minute=minute,
+    )
+
+    # Get alpha for diagnostics
+    from models.decay_curve import get_decay_alpha
+
+    alpha = get_decay_alpha(hour_local, city, minute)
+
+    # Compute signals against market
+    signals = []
+    for b in market_buckets:
+        label = b["label"]
+        our_prob = narrowed_probs.get(label, 0.0)
+        morning_prob = morning_probs.get(label, 0.0)
+        mkt_prob = b["yes_price"] or 0.0
+        edge = our_prob - mkt_prob
+
+        # Kelly sizing with edge cap
+        clamped_prob = our_prob
+        if edge > MAX_EDGE:
+            clamped_prob = mkt_prob + MAX_EDGE
+        elif edge < -MAX_EDGE:
+            clamped_prob = mkt_prob - MAX_EDGE
+
+        kelly = kelly_fraction(clamped_prob, mkt_prob)
+        raw_size = round(abs(kelly) * bankroll, 2)
+        side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
+
+        if side != "PASS":
+            entry_cost = mkt_prob if side == "YES" else (1.0 - mkt_prob)
+            capped_size = tier_cap(side, entry_cost, raw_size, bankroll)
+            if entry_cost < 0.10:
+                tier = "lotto"
+            elif entry_cost <= 0.50:
+                tier = "core"
+            else:
+                tier = "expensive"
+        else:
+            capped_size = 0.0
+            tier = "-"
+
+        signals.append(
+            {
+                "bucket": _short_label(label),
+                "label": label,
+                "lo": b["lo"],
+                "hi": b["hi"],
+                "morning_prob": round(morning_prob, 4),
+                "narrowed_prob": round(our_prob, 4),
+                "mkt_prob": round(mkt_prob, 4),
+                "edge": round(edge, 4),
+                "morning_edge": round(morning_prob - mkt_prob, 4),
+                "kelly": round(kelly, 4),
+                "side": side,
+                "tier": tier,
+                "size_usd": round(capped_size, 2),
+                "condition_id": b["condition_id"],
+                "is_truncated": our_prob == 0.0 and morning_prob > 0.0,
+                "is_floor": our_prob > morning_prob and b["lo"] <= max_so_far < b["hi"],
+            }
+        )
+
+    signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
+
+    actionable = [s for s in signals if s["side"] != "PASS"]
+
+    return {
+        "target_date": target_date,
+        "city": city,
+        "signals": signals,
+        "morning_probs": morning_probs,
+        "narrowed_probs": narrowed_probs,
+        "alpha": round(alpha, 4),
+        "max_so_far": max_so_far,
+        "hour_local": hour_local,
+        "n_actionable": len(actionable),
+        "best_trade": actionable[0] if actionable else None,
     }
 
 

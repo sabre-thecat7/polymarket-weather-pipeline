@@ -71,18 +71,23 @@ def _make_celsius_buckets(center_c: int, n_inner: int = 7) -> list[tuple]:
     return buckets
 
 
-def _get_buckets_for_city(city: str, clim_mean_f: float) -> list[tuple]:
+def _get_buckets_for_city(city: str, clim_mean: float) -> list[tuple]:
     """
     Get appropriate buckets for a city.
 
     US cities use DEFAULT_BUCKETS (°F, 2-degree wide).
     International cities use synthetic °C single-degree buckets
     centered on the climatological mean.
+
+    clim_mean is in the city's native unit (°F for US, °C for intl)
+    as returned by model.climatological_prior().
     """
     if city in US_CITIES:
         return DEFAULT_BUCKETS
 
-    center_c = round(_f_to_c(clim_mean_f))
+    # clim_mean is already in °C for international cities — do NOT convert
+    is_celsius = config.CITIES.get(city, {}).get("temperature_unit") == "celsius"
+    center_c = round(clim_mean if is_celsius else _f_to_c(clim_mean))
     return _make_celsius_buckets(center_c)
 
 
@@ -143,7 +148,7 @@ def _load_real_buckets_map(city: str, db_path: str = None) -> dict[str, list[tup
     return buckets_map, prices_map
 
 
-def run_backtest(city="NYC", walk_forward=False):
+def run_backtest(city="NYC", walk_forward=False, use_wu=False):
     """
     Run backtest for one city.
 
@@ -153,13 +158,16 @@ def run_backtest(city="NYC", walk_forward=False):
     - Record which bucket the actual landed in
     - Compute simulated edge vs climatological prior
 
+    If use_wu=True, loads actuals from wu_daily table (WU API data,
+    matches Polymarket resolution) instead of station_daily.
+
     If walk_forward=True, re-fits the model before each date using only
     data strictly before that date. This prevents data leakage but is
     significantly slower.
 
     Returns list of result dicts, one per (date, lead).
     """
-    model = BayesianTempModel(city=city)
+    model = BayesianTempModel(city=city, use_wu=use_wu)
     if not walk_forward:
         model.fit()
 
@@ -167,16 +175,28 @@ def run_backtest(city="NYC", walk_forward=False):
     conn = sqlite3.connect(config.DB_PATH)
     conn.row_factory = sqlite3.Row
 
+    is_celsius = config.CITIES[city].get("temperature_unit") == "celsius"
+
     try:
         # Get all dates with actuals
+        # Store in NATIVE units (°F for US, °C for intl) to match buckets
         actuals = {}
-        for r in conn.execute(
-            "SELECT date, max_temp_f FROM station_daily "
-            "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
-            "AND max_temp_f IS NOT NULL",
-            [station],
-        ).fetchall():
-            actuals[r["date"]] = r["max_temp_f"]
+        if use_wu:
+            # WU API data — matches Polymarket resolution source
+            # wu_daily stores native units (°F for US, °C for intl)
+            for r in conn.execute(
+                "SELECT date, max_temp FROM wu_daily WHERE station = ? AND max_temp IS NOT NULL",
+                [station],
+            ).fetchall():
+                actuals[r["date"]] = r["max_temp"]
+        else:
+            for r in conn.execute(
+                "SELECT date, max_temp_f FROM station_daily "
+                "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
+                "AND max_temp_f IS NOT NULL",
+                [station],
+            ).fetchall():
+                actuals[r["date"]] = r["max_temp_f"]
 
         # Get all forecast data grouped by (date, lead, model)
         forecasts_raw = conn.execute(
@@ -193,7 +213,7 @@ def run_backtest(city="NYC", walk_forward=False):
             [city],
         ).fetchall()
 
-        # Group: {(date, lead): {model: high_f}}
+        # Group: {(date, lead): {model: forecast_in_native_units}}
         forecast_map = {}
         for r in forecasts_raw:
             if r["rn"] != 1:
@@ -201,9 +221,14 @@ def run_backtest(city="NYC", walk_forward=False):
             key = (r["valid_date"], r["lead_hours"])
             if key not in forecast_map:
                 forecast_map[key] = {}
-            forecast_map[key][r["model"]] = r["high_f"]
+            # Model was trained in native units (°C for intl, °F for US)
+            # so we must feed forecasts in the same units
+            val = r["high_f"]
+            if is_celsius:
+                val = _f_to_c(val)
+            forecast_map[key][r["model"]] = val
 
-        # Get ensemble spreads
+        # Get ensemble spreads (convert to native units for celsius cities)
         spreads = {}
         for r in conn.execute(
             "SELECT valid_date, AVG(high_spread_f) as spread "
@@ -212,7 +237,10 @@ def run_backtest(city="NYC", walk_forward=False):
             "GROUP BY valid_date",
             [city],
         ).fetchall():
-            spreads[r["valid_date"]] = r["spread"]
+            spread = r["spread"]
+            if is_celsius:
+                spread = spread * 5.0 / 9.0  # spread is a delta, not absolute
+            spreads[r["valid_date"]] = spread
 
     finally:
         conn.close()
@@ -343,25 +371,23 @@ def run_backtest(city="NYC", walk_forward=False):
     return results
 
 
-def run_all_cities(cities=None, walk_forward=False):
+def run_all_cities(cities=None, walk_forward=False, use_wu=False):
     """Run backtest across multiple cities."""
     if cities is None:
         cities = ALL_CITIES
     all_results = []
     for city in cities:
         mode = " (walk-forward)" if walk_forward else ""
-        print(f"Backtesting {city}{mode}...")
+        wu_tag = " [WU actuals]" if use_wu else ""
+        print(f"Backtesting {city}{mode}{wu_tag}...")
         try:
-            results = run_backtest(city, walk_forward=walk_forward)
+            results = run_backtest(city, walk_forward=walk_forward, use_wu=use_wu)
             all_results.extend(results)
             hits = sum(1 for r in results if r["hit"])
             n = len(results)
             mae = np.mean([r["abs_error"] for r in results]) if results else 0
             unit = "°C" if city in INTL_CITIES else "°F"
-            if city in INTL_CITIES:
-                mae_display = mae * 5 / 9  # Convert °F error to °C for display
-            else:
-                mae_display = mae
+            mae_display = mae  # already in native units (°F for US, °C for intl)
             real_ct = sum(1 for r in results if r.get("used_real_buckets"))
             real_info = f", {real_ct} with real buckets" if real_ct else ""
             print(
@@ -1093,6 +1119,7 @@ if __name__ == "__main__":
     hrrr = "--hrrr" in sys.argv
     mkt_price = "--market-price" in sys.argv
     price_path = "--price-path" in sys.argv
+    use_wu = "--wu" in sys.argv
 
     if price_path:
         # Price-path mode: use cached results, no need to re-run backtest
@@ -1105,8 +1132,10 @@ if __name__ == "__main__":
 
     if wf:
         print("Walk-forward mode: model re-fits for each date (slower, no data leakage)")
+    if use_wu:
+        print("Using WU API actuals (matches Polymarket resolution source)")
 
-    results = run_all_cities(cities, walk_forward=wf)
+    results = run_all_cities(cities, walk_forward=wf, use_wu=use_wu)
     save_results(results)
     print(f"Total: {len(results)} predictions across {len(cities)} cities")
 

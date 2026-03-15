@@ -607,6 +607,274 @@ def collect_international_actuals():
     return total
 
 
+# ------------------------------------------------------------------
+# METAR collector (aviationweather.gov) — all 21 cities, single call
+# ------------------------------------------------------------------
+
+METAR_URL = "https://aviationweather.gov/api/data/metar"
+
+# Build the list of all primary station ICAOs from config
+_ALL_ICAOS = [cfg["primary_station"] for cfg in CITIES.values()]
+
+
+def fetch_metar_all(client: httpx.Client, hours: int = 2) -> list[dict]:
+    """
+    Fetch recent METARs for all 21 primary stations in a single API call.
+
+    Returns list of parsed observation dicts:
+        {station, obs_time_utc, temp_c, dewpoint_c, wind_speed_kt,
+         wind_dir, wind_gust_kt, pressure_mb, visibility_mi, sky_condition}
+    """
+    ids = ",".join(_ALL_ICAOS)
+    resp = fetch_with_retry(
+        client,
+        METAR_URL,
+        params={"ids": ids, "format": "json", "hours": hours},
+        timeout=30,
+    )
+    raw = resp.json()
+    if not isinstance(raw, list):
+        log.warning("METAR API returned unexpected format: %s", type(raw))
+        return []
+
+    observations = []
+    for obs in raw:
+        icao = obs.get("icaoId")
+        if not icao or icao not in _ALL_ICAOS:
+            continue
+
+        # obsTime is unix timestamp (seconds)
+        obs_ts = obs.get("obsTime")
+        if obs_ts is None:
+            continue
+        obs_dt = datetime.fromtimestamp(obs_ts, tz=timezone.utc)
+        obs_time_str = obs_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        temp_c = obs.get("temp")
+        dewp_c = obs.get("dewp")
+        wspd = obs.get("wspd")
+        wdir = obs.get("wdir")
+        if isinstance(wdir, str) and wdir == "VRB":
+            wdir = None
+        wgst = obs.get("wgst")
+        # altim is altimeter in hPa
+        altim = obs.get("altim")
+        visib = obs.get("visib")
+        # Cloud layers
+        clouds = obs.get("clouds", [])
+        sky = clouds[0].get("cover", "") if clouds else None
+
+        observations.append(
+            {
+                "station": icao,
+                "obs_time_utc": obs_time_str,
+                "obs_dt": obs_dt,
+                "temp_c": temp_c,
+                "dewpoint_c": dewp_c,
+                "wind_speed_kt": wspd,
+                "wind_dir": wdir,
+                "wind_gust_kt": wgst,
+                "pressure_mb": altim,
+                "visibility_mi": visib,
+                "sky_condition": sky,
+            }
+        )
+
+    return observations
+
+
+def collect_metar() -> dict:
+    """
+    Fetch METARs for all 21 stations, insert into DB, and return
+    per-city running max temperatures for the current local date.
+
+    Returns:
+        {city_name: {"max_so_far": float, "unit": "F"|"C",
+                     "last_obs_utc": str, "n_obs": int}}
+    """
+    client = httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=30)
+    try:
+        observations = fetch_metar_all(client)
+    except (httpx.HTTPError, ValueError) as e:
+        log.error("METAR fetch failed: %s", e)
+        return {}
+    finally:
+        client.close()
+
+    if not observations:
+        return {}
+
+    # Build station→city lookup
+    station_to_city = {}
+    for city_name, cfg in CITIES.items():
+        station_to_city[cfg["primary_station"]] = city_name
+
+    # Insert into station_obs_hourly and compute running max per city-date
+    rows_to_insert = []
+    city_obs: dict[str, list] = {}
+
+    for obs in observations:
+        icao = obs["station"]
+        city_name = station_to_city.get(icao)
+        if not city_name:
+            continue
+
+        cfg = CITIES[city_name]
+        is_celsius = cfg.get("temperature_unit") == "celsius"
+        temp_c = obs["temp_c"]
+        if temp_c is None:
+            continue
+
+        temp_f = _c_to_f(temp_c)
+
+        # Convert obs time to city's local date for running max tracking
+        tz = ZoneInfo(cfg["tz"])
+        local_dt = obs["obs_dt"].astimezone(tz)
+
+        rows_to_insert.append(
+            (
+                icao,
+                obs["obs_time_utc"],
+                temp_f,
+                _c_to_f(obs["dewpoint_c"]) if obs["dewpoint_c"] is not None else None,
+                obs["wind_dir"],
+                obs["wind_speed_kt"],
+                obs["wind_gust_kt"],
+                obs["pressure_mb"],
+                obs["visibility_mi"],
+                obs["sky_condition"],
+                None,  # precip_1hr_in
+                "metar",
+                temp_c,
+            )
+        )
+
+        if city_name not in city_obs:
+            city_obs[city_name] = []
+        # Track native temp for running max
+        native_temp = temp_c if is_celsius else temp_f
+        city_obs[city_name].append(
+            {
+                "temp": native_temp,
+                "obs_utc": obs["obs_time_utc"],
+                "local_dt": local_dt,
+            }
+        )
+
+    # Insert observations
+    if rows_to_insert:
+        inserted = _insert_obs_with_celsius(rows_to_insert)
+        log.info("METAR: %d/%d obs inserted", inserted, len(rows_to_insert))
+
+    # Compute running max for today's local date per city
+    running_maxes = {}
+    for city_name, obs_list in city_obs.items():
+        cfg = CITIES[city_name]
+        tz = ZoneInfo(cfg["tz"])
+        today_local = datetime.now(tz).strftime("%Y-%m-%d")
+        is_celsius = cfg.get("temperature_unit") == "celsius"
+
+        today_obs = [o for o in obs_list if o["local_dt"].strftime("%Y-%m-%d") == today_local]
+        if not today_obs:
+            continue
+
+        max_temp = max(o["temp"] for o in today_obs)
+        last_obs = max(o["obs_utc"] for o in today_obs)
+
+        running_maxes[city_name] = {
+            "max_so_far": max_temp,
+            "unit": "C" if is_celsius else "F",
+            "last_obs_utc": last_obs,
+            "n_obs": len(today_obs),
+        }
+
+    if running_maxes:
+        log.info("METAR running max: %d cities with data", len(running_maxes))
+
+    return running_maxes
+
+
+def get_running_max_from_db(city: str, target_date: str) -> dict | None:
+    """
+    Get the running max temperature from DB for a city on a given local date.
+
+    Queries station_obs_hourly for the primary station, converts obs times
+    to the city's local timezone, and returns the max for the target date.
+
+    Returns:
+        {"max_so_far": float, "unit": "F"|"C", "n_obs": int, "last_obs_utc": str}
+        or None if no observations found.
+    """
+    cfg = CITIES.get(city)
+    if not cfg:
+        return None
+
+    station = cfg["primary_station"]
+    is_celsius = cfg.get("temperature_unit") == "celsius"
+    tz = ZoneInfo(cfg["tz"])
+
+    # Query all obs for this station from the past 48h
+    # (wider window to catch timezone edge cases)
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            """SELECT obs_time, temp_f, temp_c FROM station_obs_hourly
+               WHERE station = ? AND temp_f IS NOT NULL
+               ORDER BY obs_time DESC
+               LIMIT 200""",
+            (station,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        return None
+
+    max_temp = None
+    n_obs = 0
+    last_obs = None
+
+    for row in rows:
+        obs_time_str = row[0]
+        temp_f = row[1]
+        temp_c = row[2]
+
+        # Parse obs_time to determine local date
+        try:
+            if "T" in obs_time_str:
+                obs_dt = datetime.fromisoformat(obs_time_str.replace("Z", "+00:00"))
+            else:
+                obs_dt = datetime.strptime(obs_time_str, "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone.utc
+                )
+        except (ValueError, AttributeError):
+            continue
+
+        local_dt = obs_dt.astimezone(tz)
+        if local_dt.strftime("%Y-%m-%d") != target_date:
+            continue
+
+        native_temp = temp_c if (is_celsius and temp_c is not None) else temp_f
+        if is_celsius and temp_c is None:
+            # Convert from °F if native °C not available
+            native_temp = round((temp_f - 32) * 5.0 / 9.0, 1)
+
+        n_obs += 1
+        if max_temp is None or native_temp > max_temp:
+            max_temp = native_temp
+            last_obs = obs_time_str
+
+    if max_temp is None:
+        return None
+
+    return {
+        "max_so_far": max_temp,
+        "unit": "C" if is_celsius else "F",
+        "n_obs": n_obs,
+        "last_obs_utc": last_obs,
+    }
+
+
 def _insert_obs(rows):
     if not rows:
         return 0

@@ -1,14 +1,15 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-13
+> Updated: 2026-03-15
 > Status: Stage 6 (Online Validation / Dry-Run) → V2 build → Stage 7 (Go-Live)
 > Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
-> **Progress**: Waves 1-4b COMPLETE (24/24 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS (V2 running since 2026-03-12T14:47Z, 48h validation). #28 (native °C) COMPLETE early. 25/42 tasks done, 17 remaining.
-> **Audit fixes (2026-03-12)**: Fixed NO P&L double-inversion bug (+$11K hidden profit), Kelly NO oversizing (3-9x), fills.py premature resolution, bucket boundary mismatch. Corrected dry-run ROI: +199.3%.
-> **Ops agents (2026-03-13)**: Built 4 operational agents (health_ops, code_audit, edge_analysis, integration_test) + Claude slash commands (/audit, /health, /edge-analysis, /validate). Fixed °C migration bugs: live_tracker unit mismatch, std floor/bias threshold, re-resolved 2 intl orders (+$9.6K P&L correction). Edge cap at 40%, opposing position dedup, busy_timeout on all DB connections.
-> **Additional fixes (2026-03-13)**: TP/SL policy rework (lotto: no TP/SL, core: SL 30%, expensive: SL 50%), lotto P&L calculation fix (100x error on winners), per-lead residual index alignment in bayesian_temp.py, autoexec city ordering (allocation-weighted instead of alphabetical, dry-run budget 50%), pending orders tab on dashboard.
+> **Progress**: Waves 1-4b COMPLETE (24/24 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 28/45 tasks done, 17 remaining.
+> **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models (ICON, GEM, UKMO, JMA, KMA, CMA, Arpege), pre-regression debiasing, HRRR 50% coverage threshold, WU outlier cleanup. US MAE: Chicago 3.16→1.28°F (-59%), Dallas 2.97→1.15°F (-61%), NYC 2.48→1.87°F (-25%). Portfolio sim: +$36,439 (+364% ROI), Sharpe 12.38, 7.4% max drawdown.
+> **Strategy tuning (2026-03-15)**: MAX_EDGE 0.40→0.10 (model overconfident above 10%), T4 YES disabled (0% win rate for NYC/Atlanta/Seattle). WU daily collector added to scheduler (08:00 UTC).
+> **#45 elevated to CRITICAL**: Intraday position management required before go-live. All components built (METAR, posterior, signals), needs wiring to position lookup → exit execution.
+> **Health check (2026-03-15)**: Code audit CLEAN. Integration test 53/54 pass (Buenos Aires °F unit bug). Ensemble collector stale. Both dashboards needed (v2=trading, backtest=model analytics).
 
 ---
 
@@ -179,6 +180,48 @@ Critical bugs found during comprehensive trading code audit. All fixed.
 - **File**: `trading/risk.py` — `compute_initial_tp_sl()`
 - **Problem**: Stop-loss at 50% was applied to all tiers. For lotto entries (<10¢), any SL triggers immediately on normal volatility, killing the 10-30x asymmetric payoff.
 - **Fix**: Entries <10¢ get `sl=0.0` (no stop loss). All existing `if sl and ...` guards automatically skip SL check.
+
+---
+
+## Wave 4c — WU Training Alignment & Intraday Position Management
+
+### #44. Align model training with WU resolution source ✅
+- **Priority**: CRITICAL — training/resolution mismatch affected real P&L
+- **Status**: COMPLETE (2026-03-14)
+- **Problem**: Model trained on `station_daily` (IEM/NWS) but Polymarket resolves against Weather Underground. On 17% of US city-dates, these disagree by >2°F — model optimized for the wrong target.
+- **Fix**:
+  - `config.WU_TRAIN_ENABLED = True` — global flag
+  - `bayesian_temp.py._load_training_data()` joins `wu_daily` when `use_wu=True`
+  - `signals.py` passes `use_wu=config.WU_TRAIN_ENABLED` at both signal generation points
+  - `trading/dry_pnl.py` resolves against WU API as primary source
+  - `scripts/backfill_wu.py` — backfilled 90 days for 21 cities
+  - ERA5 station fallback: Dallas (KDAL→KDFW), London (EGLC→EGLL), Seoul (RKSI→RKSS)
+- **Impact**: US hit rates dropped (NYC 56%→40%, Chicago 67%→42%) — old numbers were inflated by train/eval same-source bias. These are the honest numbers.
+
+### #45. Wire intraday position management — NOT STARTED
+- **Priority**: CRITICAL — required before go-live for position defense
+- **Blocked by**: #44 ✅
+- **What exists**: METAR collector (2 min), decay curve, `narrow_posterior()`, `generate_intraday_signals()`, scheduler wiring (logs signals). All built and tested (22 tests passing).
+- **What's missing**: The last mile — connecting signal output to position lookup → exit decision → order execution.
+- **Implementation steps**:
+  1. Look up existing positions for city-date when intraday signal fires
+  2. Decide action: confirm hold, exit early (YES busted), exit NO (running max entered bucket)
+  3. Execute exit (dry-run: log to order_log with `source='intraday'`; live: place sell order)
+  4. Add cooldown to prevent repeated exit attempts on same position
+- **Two complementary systems**:
+  1. **Live Tracker** (`models/live_tracker.py`): Catches CONFIRMED outcomes (running max ≥ bucket upper bound = mathematically certain). Runs every 5 min via `run_d0_fast()`. Uses `station_obs_hourly` for running max. Fires when an outcome is 100% locked.
+  2. **Posterior Narrowing** (`models/bayesian_temp.py:narrow_posterior()`, `models/signals.py:generate_intraday_signals()`): Probabilistic updates using decay curve α(h). Truncates posterior based on running max. Best for floor bucket convergence (when running max stabilizes, model says "probably done rising" before market converges). ~2-3 hour edge window on ~45% of city-dates.
+- **Use case**: Managing existing morning positions, NOT generating new trades:
+  - Exit YES positions early when floor bucket truncates them to 0%
+  - Hold YES positions to resolution when floor bucket confirms them
+  - Exit NO positions early when running max enters the bucket (NO is busted)
+- **Data sources**: METAR (aviationweather.gov, 2 min, ~5 min lag) for model input; WU API (hourly, ~45 min lag) for resolution cross-check only
+- **Evidence**: Chicago 3/13 had 7.2h market lag on floor bucket. 5/11 resolved city-dates showed market lagged obs by avg 2.4h.
+
+### #46. Add WU daily cross-check — NOT STARTED
+- **Priority**: MEDIUM
+- **Blocked by**: #44
+- **Action**: Automated end-of-day comparison between METAR running max and WU daily max. Flag discrepancies >1°F. Logs to DB for monitoring. Prevents false signals from station data corruption (March 10: NYC off by 24°F).
 
 ---
 
@@ -399,7 +442,8 @@ WAVE 9 — Go Live:             │                                             
 | **2** | #3,4,7,8 | ✅ Mar 10-11 | Walk-forward backtest built |
 | **3** | #6,14,15,16 | ✅ Mar 10-11 | Risk safeguards + market-price backtest |
 | **4** | #17,18 | ✅ Mar 12 | **Edge validated: +44% BSS, PROCEED** |
-| **5** | #20-25 | In progress (Mar 12→14) | V2 Phase 1: #20-24 done. #25 in 48h validation (ends ~Mar 14 15:00Z) |
+| **4c** | #44-46 | #44 ✅, #45 CRITICAL (next), #46 not started | WU alignment done, intraday mgmt next |
+| **5** | #20-25 | In progress (Mar 12→15) | V2 Phase 1: #20-24 done. #25 validation overdue |
 | **6** | #26,27,29 | Week of Mar 17 | V2 Phase 2: async collectors + smart polling (#28 °C done early) |
 | **7** | #30-34 | Week of Apr 7 | V2 Phase 3: execution + OMS + risk gate |
 | **8** | #35,36 | Week of Apr 14 | V2 Phase 4: observability + deployment |
@@ -437,9 +481,10 @@ Waves 2-4 (backtest overhaul) and Waves 5-6 (V2 infrastructure) can run **in par
 | Risk & Advanced Backtest | 4 | Wave 3 ✅ |
 | Edge Validation | 2 | Wave 4 ✅ |
 | Audit Bug Fixes | 6 | Wave 4b ✅ |
-| V2 Phase 1 (Infrastructure) | 6 | Wave 5 (5/6 done, #25 in progress) |
+| WU Alignment & Intraday | 3 | Wave 4c (#44 ✅, **#45 CRITICAL next**, #46 not started) |
+| V2 Phase 1 (Infrastructure) | 6 | Wave 5 (5/6 done, #25 validation overdue) |
 | V2 Phase 2 (Data Layer) | 4 | Wave 6 (#28 ✅ done early, 3 remaining) |
 | V2 Phase 3 (Execution) | 5 | Wave 7 |
 | V2 Phase 4 (Observability) | 2 | Wave 8 |
 | Go-Live | 1 | Wave 9 |
-| **Total** | **42** | **25 done, 17 remaining** |
+| **Total** | **45** | **26 done, 19 remaining** |

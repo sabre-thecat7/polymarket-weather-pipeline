@@ -66,6 +66,15 @@ _DEFAULT_CANDIDATE_MODELS = config.NWP_MODELS
 # Canonical lead hours we train on.
 LEAD_HOURS = [0, 24, 48, 72]
 
+# Per-model coverage threshold overrides for global regression.
+# Models not listed here use the default coverage_threshold (0.75).
+# HRRR has high quality (MAE 1.4-2.0°F) but only ~65% coverage since
+# it's a short-range model (D-0/D-1 only). Lowering its threshold lets
+# it enter the global regression where it has data.
+MODEL_COVERAGE_OVERRIDES = {
+    "ncep_hrrr_conus": 0.50,  # HRRR: high quality but only D-0/D-1
+}
+
 
 class BayesianTempModel:
     """
@@ -98,9 +107,10 @@ class BayesianTempModel:
     # At max, wide spread (2× mean) doubles σ.
     MAX_DELTA = 0.50
 
-    def __init__(self, db_path: Optional[str] = None, city: str = "NYC"):
+    def __init__(self, db_path: Optional[str] = None, city: str = "NYC", use_wu: bool = False):
         self.db_path = db_path or config.DB_PATH
         self.city = city
+        self.use_wu = use_wu  # Train against WU API actuals (Polymarket resolution source)
         city_cfg = config.CITIES.get(city)
         if not city_cfg:
             raise ValueError(f"Unknown city: {city}")
@@ -120,6 +130,11 @@ class BayesianTempModel:
         # Per-lead residual std for more accurate uncertainty
         self.residual_std_by_lead: dict[int, float] = {}
         self.biases: dict[str, dict[int, float]] = {}  # {model: {lead: bias}}
+        # Pre-regression debiasing: per-model per-lead bias subtracted from
+        # forecasts BEFORE OLS fitting. This lets regression focus on noise
+        # reduction rather than bias correction. Only populated when ≥10
+        # samples exist for that model-lead combination.
+        self.model_biases: dict[str, dict[int, float]] = {}  # {model: {lead: bias}}
         self.r_squared: float = 0.0
         self.n_samples: int = 0
         self._training_data: Optional[dict] = None
@@ -170,12 +185,18 @@ class BayesianTempModel:
                 [self.city],
             ).fetchone()
 
-            actuals = conn.execute(
-                "SELECT COUNT(*) FROM station_daily "
-                "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
-                "AND max_temp_f IS NOT NULL",
-                [self.station],
-            ).fetchone()
+            if self.use_wu:
+                actuals = conn.execute(
+                    "SELECT COUNT(*) FROM wu_daily WHERE station = ? AND max_temp IS NOT NULL",
+                    [self.station],
+                ).fetchone()
+            else:
+                actuals = conn.execute(
+                    "SELECT COUNT(*) FROM station_daily "
+                    "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
+                    "AND max_temp_f IS NOT NULL",
+                    [self.station],
+                ).fetchone()
 
             era5 = conn.execute(
                 "SELECT COUNT(*) FROM station_daily WHERE station = ? AND source = 'era5'",
@@ -229,6 +250,10 @@ class BayesianTempModel:
 
         If as_of_date is provided, only loads data BEFORE that date (exclusive)
         to support walk-forward validation without data leakage.
+
+        If self.use_wu is True, joins against wu_daily (WU API data, matches
+        Polymarket resolution) instead of station_daily. Falls back to
+        station_daily for dates not in wu_daily.
         """
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout=5000")
@@ -244,30 +269,61 @@ class BayesianTempModel:
             # falling back to °F columns (for pre-migration data).
             if self.is_celsius:
                 fc_col = "COALESCE(n.high_c, ROUND((n.high_f - 32) * 5.0 / 9.0, 2))"
-                act_col = "COALESCE(s.max_temp_c, ROUND((s.max_temp_f - 32) * 5.0 / 9.0, 2))"
             else:
                 fc_col = "n.high_f"
-                act_col = "s.max_temp_f"
 
-            rows = conn.execute(
-                f"""
-                SELECT n.valid_date, n.lead_hours, n.model,
-                       {fc_col} AS forecast,
-                       {act_col} AS actual
-                FROM nwp_forecasts n
-                JOIN station_daily s
-                  ON n.valid_date = s.date
-                 AND s.station = ?
-                 AND s.source IN ('iem', 'obs_rollup', 'open_meteo')
-                WHERE n.high_f IS NOT NULL
-                  AND s.max_temp_f IS NOT NULL
-                  AND n.lead_hours IN (0, 24, 48, 72)
-                  AND n.city = ?
-                  {date_filter}
-                ORDER BY n.valid_date, n.lead_hours, n.model
-            """,
-                params,
-            ).fetchall()
+            if self.use_wu:
+                # WU API actuals — matches Polymarket resolution source.
+                # wu_daily stores native units (°C for intl, °F for US).
+                # Forecasts are in native units too, so no conversion needed.
+                if self.is_celsius:
+                    act_col = "w.max_temp"
+                else:
+                    act_col = "w.max_temp"
+
+                rows = conn.execute(
+                    f"""
+                    SELECT n.valid_date, n.lead_hours, n.model,
+                           {fc_col} AS forecast,
+                           {act_col} AS actual
+                    FROM nwp_forecasts n
+                    JOIN wu_daily w
+                      ON n.valid_date = w.date
+                     AND w.station = ?
+                    WHERE n.high_f IS NOT NULL
+                      AND w.max_temp IS NOT NULL
+                      AND n.lead_hours IN (0, 24, 48, 72)
+                      AND n.city = ?
+                      {date_filter}
+                    ORDER BY n.valid_date, n.lead_hours, n.model
+                """,
+                    params,
+                ).fetchall()
+            else:
+                if self.is_celsius:
+                    act_col = "COALESCE(s.max_temp_c, ROUND((s.max_temp_f - 32) * 5.0 / 9.0, 2))"
+                else:
+                    act_col = "s.max_temp_f"
+
+                rows = conn.execute(
+                    f"""
+                    SELECT n.valid_date, n.lead_hours, n.model,
+                           {fc_col} AS forecast,
+                           {act_col} AS actual
+                    FROM nwp_forecasts n
+                    JOIN station_daily s
+                      ON n.valid_date = s.date
+                     AND s.station = ?
+                     AND s.source IN ('iem', 'obs_rollup', 'open_meteo')
+                    WHERE n.high_f IS NOT NULL
+                      AND s.max_temp_f IS NOT NULL
+                      AND n.lead_hours IN (0, 24, 48, 72)
+                      AND n.city = ?
+                      {date_filter}
+                    ORDER BY n.valid_date, n.lead_hours, n.model
+                """,
+                    params,
+                ).fetchall()
         finally:
             conn.close()
 
@@ -282,7 +338,12 @@ class BayesianTempModel:
         return [{"date": k[0], "lead_hours": k[1], **v} for k, v in sorted(key_map.items())]
 
     def _load_era5(self) -> list[tuple[str, float]]:
-        """Load all ERA5 climatology records (cached)."""
+        """Load all ERA5 climatology records (cached).
+
+        Tries primary station first, then falls back to other stations
+        in the city config (handles Dallas where ERA5 is under KDFW but
+        primary is KDAL).
+        """
         if self._era5_cache is not None:
             return self._era5_cache
 
@@ -291,20 +352,32 @@ class BayesianTempModel:
         else:
             temp_col = "max_temp_f"
 
+        # Build list of ERA5 station IDs to try
+        era5_stations = [f"{self.station}_ERA5"]
+        city_cfg = config.CITIES.get(self.city, {})
+        for stn in city_cfg.get("stations", {}):
+            candidate = f"{stn}_ERA5"
+            if candidate not in era5_stations:
+                era5_stations.append(candidate)
+
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout=5000")
         try:
-            rows = conn.execute(
-                f"""
-                SELECT date, {temp_col} AS max_temp
-                FROM station_daily
-                WHERE station = ?
-                  AND source  = 'era5'
-                  AND max_temp_f IS NOT NULL
-                ORDER BY date
-            """,
-                [f"{self.station}_ERA5"],
-            ).fetchall()
+            rows = []
+            for era5_stn in era5_stations:
+                rows = conn.execute(
+                    f"""
+                    SELECT date, {temp_col} AS max_temp
+                    FROM station_daily
+                    WHERE station = ?
+                      AND source  = 'era5'
+                      AND max_temp_f IS NOT NULL
+                    ORDER BY date
+                """,
+                    [era5_stn],
+                ).fetchall()
+                if rows:
+                    break
         finally:
             conn.close()
         self._era5_cache = rows
@@ -352,41 +425,90 @@ class BayesianTempModel:
                     all_models_seen.add(m)
         for m in all_models_seen:
             self.biases[m] = {}
+        # Collect per-model per-lead errors and sample counts
+        _bias_errors: dict[str, dict[int, list]] = {m: {} for m in all_models_seen}
         for obs in raw_data:
             lh = obs["lead_hours"]
             for m in all_models_seen:
                 if m in obs:
-                    if lh not in self.biases[m]:
-                        self.biases[m][lh] = []
-                    self.biases[m][lh].append(obs[m] - obs["actual"])
+                    if lh not in _bias_errors[m]:
+                        _bias_errors[m][lh] = []
+                    _bias_errors[m][lh].append(obs[m] - obs["actual"])
         for m in all_models_seen:
-            for lh in list(self.biases[m]):
-                vals = self.biases[m][lh]
+            for lh, vals in _bias_errors[m].items():
                 self.biases[m][lh] = float(np.mean(vals))
 
-        # ========== Pass 1: Global model (models with ≥75% coverage) ==========
-        n_obs = len(raw_data)
-        model_counts = {}
+        # --- Pre-regression debiasing (>=10 samples required) ---
+        # Compute model_biases: only for model-lead combos with enough data.
+        # These biases are subtracted from forecasts BEFORE OLS, allowing
+        # the regression to focus on noise rather than systematic offset.
+        MIN_DEBIAS_SAMPLES = 10
+        self.model_biases = {}
+        for m in all_models_seen:
+            self.model_biases[m] = {}
+            for lh, vals in _bias_errors[m].items():
+                if len(vals) >= MIN_DEBIAS_SAMPLES:
+                    self.model_biases[m][lh] = float(np.mean(vals))
+
+        # Log debiasing summary
+        n_debiased = sum(len(leads) for leads in self.model_biases.values())
+        if n_debiased > 0:
+            log.info(
+                "Pre-regression debiasing for %s: %d model-lead combos debiased",
+                self.city,
+                n_debiased,
+            )
+            for m in sorted(self.model_biases):
+                for lh in sorted(self.model_biases[m]):
+                    bias_val = self.model_biases[m][lh]
+                    n_samp = len(_bias_errors[m][lh])
+                    unit = "C" if self.is_celsius else "F"
+                    log.info(
+                        "  %s D-%d: bias=%+.2f%s (n=%d)",
+                        m,
+                        lh // 24,
+                        bias_val,
+                        unit,
+                        n_samp,
+                    )
+
+        # Apply debiasing to raw_data forecasts (create debiased copies).
+        # The debiased forecasts are used for OLS fitting so the regression
+        # sees zero-mean residual noise rather than systematic model offsets.
+        debiased_data = []
         for obs in raw_data:
+            d_obs = dict(obs)  # shallow copy
+            lh = d_obs["lead_hours"]
+            for m in all_models_seen:
+                if m in d_obs and m in self.model_biases and lh in self.model_biases[m]:
+                    d_obs[m] = d_obs[m] - self.model_biases[m][lh]
+            debiased_data.append(d_obs)
+
+        # ========== Pass 1: Global model (models with >=75% coverage) ==========
+        n_obs = len(debiased_data)
+        model_counts = {}
+        for obs in debiased_data:
             for m in self.candidate_models:
                 if m in obs:
                     model_counts[m] = model_counts.get(m, 0) + 1
 
         self.models_used = [
-            m for m in self.candidate_models if model_counts.get(m, 0) >= coverage_threshold * n_obs
+            m
+            for m in self.candidate_models
+            if model_counts.get(m, 0) >= MODEL_COVERAGE_OVERRIDES.get(m, coverage_threshold) * n_obs
         ]
         if not self.models_used:
             best = max(model_counts, key=model_counts.get)
             self.models_used = [best]
 
-        # Build design matrix for global model.
+        # Build design matrix for global model (using debiased forecasts).
         dates_leads = []
         X_rows = []
         y_rows = []
         lead_hours_arr = []
 
         global_raw_indices = []
-        for raw_idx, obs in enumerate(raw_data):
+        for raw_idx, obs in enumerate(debiased_data):
             if not all(m in obs for m in self.models_used):
                 continue
             lead_days = obs["lead_hours"] / 24.0
@@ -451,7 +573,7 @@ class BayesianTempModel:
         # (e.g., HRRR has data at D-0 but not D-2/D-3).
         self.use_per_lead = False
         for lh in LEAD_HOURS:
-            lead_obs = [obs for obs in raw_data if obs["lead_hours"] == lh]
+            lead_obs = [obs for obs in debiased_data if obs["lead_hours"] == lh]
             n_lead = len(lead_obs)
             if n_lead < 10:
                 continue
@@ -466,7 +588,8 @@ class BayesianTempModel:
             lead_models = [
                 m
                 for m in self.candidate_models
-                if lead_model_counts.get(m, 0) >= coverage_threshold * n_lead
+                if lead_model_counts.get(m, 0)
+                >= MODEL_COVERAGE_OVERRIDES.get(m, coverage_threshold) * n_lead
             ]
             if not lead_models:
                 continue
@@ -479,11 +602,11 @@ class BayesianTempModel:
                 self.per_lead_models[lh] = list(self.models_used)
                 continue
 
-            # Fit per-lead regression: y = α_l + Σ(β_m × f_m)
+            # Fit per-lead regression: y = α_l + Σ(β_m × f_m) using debiased data
             X_lead = []
             y_lead = []
             per_lead_raw_indices = []
-            for raw_idx, obs in enumerate(raw_data):
+            for raw_idx, obs in enumerate(debiased_data):
                 if obs["lead_hours"] != lh:
                     continue
                 if all(m in obs for m in lead_models):
@@ -699,6 +822,20 @@ class BayesianTempModel:
                         ],
                     )
 
+            # Pre-regression debiasing values (for observability)
+            for m in self.model_biases:
+                for lh in LEAD_HOURS:
+                    debias = self.model_biases[m].get(lh)
+                    if debias is None:
+                        continue
+                    conn.execute(
+                        "INSERT OR REPLACE INTO model_calibration "
+                        "(cal_ts, model, lead_hours, window, n_samples, "
+                        "bias, mae, rmse, cold_pct) "
+                        "VALUES (?, ?, ?, 'debias', ?, ?, ?, ?, ?)",
+                        [cal_ts, m, lh, self.n_samples, debias, abs(debias), abs(debias), 0.0],
+                    )
+
             conn.commit()
             log.info(
                 "Calibration stored: %d models × %d leads", len(self.models_used), len(LEAD_HOURS)
@@ -729,16 +866,29 @@ class BayesianTempModel:
                     "r2": {str(k): v for k, v in self.per_lead_r2.items()},
                 }
             )
+        # Pre-regression model biases
+        model_biases_json = None
+        if self.model_biases:
+            # Serialize as {model: {lead_str: bias}}
+            model_biases_json = json.dumps(
+                {
+                    m: {str(lh): b for lh, b in leads.items()}
+                    for m, leads in self.model_biases.items()
+                    if leads
+                }
+            )
 
         tier = self.detect_features()["tier"]
 
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout=5000")
         try:
-            # Ensure per_lead_state column exists
+            # Ensure new columns exist
             cols = {r[1] for r in conn.execute("PRAGMA table_info(calibration_state)").fetchall()}
             if "per_lead_state" not in cols:
                 conn.execute("ALTER TABLE calibration_state ADD COLUMN per_lead_state TEXT")
+            if "model_biases" not in cols:
+                conn.execute("ALTER TABLE calibration_state ADD COLUMN model_biases TEXT")
 
             conn.execute(
                 """
@@ -747,8 +897,8 @@ class BayesianTempModel:
                  regression_coefs, residual_std, residual_std_by_lead,
                  delta, delta_n, delta_calibrated, mean_spread,
                  rolling_bias, rolling_n, bias_direction, last_updated,
-                 per_lead_state)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 per_lead_state, model_biases)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 [
                     self.city,
@@ -768,6 +918,7 @@ class BayesianTempModel:
                     config.CITIES[self.city].get("bias_direction", "unknown"),
                     datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
                     per_lead_state,
+                    model_biases_json,
                 ],
             )
             conn.commit()
@@ -835,6 +986,14 @@ class BayesianTempModel:
             self.per_lead_n = {int(k): v for k, v in pls["n"].items()}
             self.per_lead_r2 = {int(k): v for k, v in pls["r2"].items()}
             self.use_per_lead = True
+
+        # Pre-regression model biases
+        model_biases_raw = row["model_biases"] if "model_biases" in row.keys() else None
+        if model_biases_raw:
+            mb = json.loads(model_biases_raw)
+            self.model_biases = {
+                m: {int(lh): b for lh, b in leads.items()} for m, leads in mb.items()
+            }
 
         self.is_fitted = True
         log.info(
@@ -981,17 +1140,43 @@ class BayesianTempModel:
         L = lead_hours / 24.0
         return {m: self.beta[m] + self.gamma[m] * L for m in self.models_used}
 
-    def _regression_predict(self, forecasts: dict[str, float], lead_hours: int) -> float:
-        """Apply fitted regression for specific forecasts and lead time."""
+    def _debias_forecasts(self, forecasts: dict[str, float], lead_hours: int) -> dict[str, float]:
+        """
+        Apply pre-regression debiasing to incoming forecasts.
+
+        Subtracts the per-model per-lead bias learned during fit(), so that
+        prediction-time forecasts are on the same debiased scale as the
+        training data the OLS was fit on.
+
+        Returns a new dict with debiased values (original dict is not modified).
+        """
+        if not self.model_biases:
+            return forecasts
         lh = self._snap_lead(lead_hours)
+        debiased = dict(forecasts)
+        for m in debiased:
+            if m in self.model_biases and lh in self.model_biases[m]:
+                debiased[m] = debiased[m] - self.model_biases[m][lh]
+        return debiased
+
+    def _regression_predict(self, forecasts: dict[str, float], lead_hours: int) -> float:
+        """Apply fitted regression for specific forecasts and lead time.
+
+        Forecasts are debiased before being fed to the regression, matching
+        the debiased training data the OLS coefficients were fit on.
+        """
+        lh = self._snap_lead(lead_hours)
+
+        # Debias forecasts to match training-time preprocessing
+        db_forecasts = self._debias_forecasts(forecasts, lead_hours)
 
         # Use per-lead model if available AND all its models have forecasts
         if self.use_per_lead and lh in self.per_lead_beta:
             plm = self.per_lead_models[lh]
-            if all(m in forecasts for m in plm):
+            if all(m in db_forecasts for m in plm):
                 result = self.per_lead_intercept[lh]
                 for m in plm:
-                    result += self.per_lead_beta[lh][m] * forecasts[m]
+                    result += self.per_lead_beta[lh][m] * db_forecasts[m]
                 return float(result)
             # else: fall through to global model
 
@@ -999,7 +1184,7 @@ class BayesianTempModel:
         L = lead_hours / 24.0
         result = self.intercept
         for m in self.models_used:
-            f = forecasts[m]
+            f = db_forecasts[m]
             result += self.beta[m] * f + self.gamma[m] * f * L
         return float(result)
 
@@ -1218,6 +1403,27 @@ class BayesianTempModel:
                 vals += f"  {b:>+6.2f}" if b is not None else "     --"
             lines.append(f"  {m:25s}{vals}")
 
+        # Pre-regression debiasing
+        if self.model_biases:
+            all_debias_models = sorted({m for m in self.model_biases if self.model_biases[m]})
+            if all_debias_models:
+                lines.extend(
+                    [
+                        "",
+                        "--- Pre-regression debiasing (subtracted before OLS) ---",
+                    ]
+                )
+                header_db = f"  {'model':25s}" + "".join(
+                    f"  {'D-' + str(lh // 24):>6s}" for lh in LEAD_HOURS
+                )
+                lines.append(header_db)
+                for m in all_debias_models:
+                    vals = ""
+                    for lh in LEAD_HOURS:
+                        db = self.model_biases[m].get(lh)
+                        vals += f"  {db:>+6.2f}" if db is not None else "     --"
+                    lines.append(f"  {m:25s}{vals}")
+
         lines.extend(
             [
                 "",
@@ -1397,6 +1603,99 @@ class BayesianTempModel:
 
         spread = self._load_ensemble_spread(target_date)
         return self.predict(forecasts, target_date, lead_hours, spread, buckets)
+
+
+# ----------------------------------------------------------------------
+# Intraday posterior narrowing
+# ----------------------------------------------------------------------
+
+
+def narrow_posterior(
+    prior_probs: dict[str, float],
+    bucket_bounds: list[tuple[str, float, float]],
+    max_so_far: float,
+    hour_local: int,
+    city: str = "NYC",
+    minute: int = 0,
+) -> dict[str, float]:
+    """
+    Narrow the morning Bayesian posterior using the observed running max.
+
+    Uses two physical facts:
+    1. Daily high >= running max (hard truncation of lower buckets).
+    2. P(temp still rising) decreases throughout the day (decay curve).
+
+    Args:
+        prior_probs: {bucket_label: probability} from morning model.
+        bucket_bounds: [(label, lo, hi), ...] in native units (°F or °C).
+        max_so_far: Running maximum observed temp in native units.
+        hour_local: Current hour in the city's local timezone (0-23).
+        city: City name (for climate-specific decay parameters).
+        minute: Minute within the hour for sub-hour interpolation.
+
+    Returns:
+        {bucket_label: updated_probability} summing to ~1.0.
+    """
+    from models.decay_curve import get_decay_alpha
+
+    alpha = get_decay_alpha(hour_local, city, minute)
+
+    floor_label = None
+    truncated = set()
+    eligible = []
+
+    for label, lo, hi in bucket_bounds:
+        if hi <= max_so_far:
+            # Entire bucket is below running max — impossible
+            truncated.add(label)
+        elif lo <= max_so_far < hi:
+            # Floor bucket: contains the running max
+            floor_label = label
+            eligible.append(label)
+        else:
+            # Bucket is entirely above running max
+            eligible.append(label)
+
+    # Edge case: max_so_far above all buckets (shouldn't happen but be safe)
+    if not eligible:
+        # Return prior unchanged — something is off with the data
+        log.warning(
+            "narrow_posterior: max_so_far=%.1f above all buckets, returning prior",
+            max_so_far,
+        )
+        return dict(prior_probs)
+
+    # If no floor bucket found (max_so_far below all buckets), no truncation needed.
+    # Just return prior scaled by alpha (early morning, everything still possible).
+    if floor_label is None:
+        return dict(prior_probs)
+
+    # Z = sum of prior mass over eligible buckets
+    z = sum(prior_probs.get(lbl, 0.0) for lbl in eligible)
+
+    # Guard against Z ≈ 0 (prior assigned ~0 to all eligible buckets)
+    if z < 1e-12:
+        # Fall back to uniform over eligible buckets
+        log.warning("narrow_posterior: Z≈0 for eligible buckets, falling back to uniform")
+        n_elig = len(eligible)
+        return {
+            label: (1.0 / n_elig if label in eligible else 0.0) for label, _, _ in bucket_bounds
+        }
+
+    result = {}
+    for label, lo, hi in bucket_bounds:
+        if label in truncated:
+            result[label] = 0.0
+        elif label == floor_label:
+            # Floor bucket: (1-α) + α · π₀(floor) / Z
+            prior_mass = prior_probs.get(label, 0.0)
+            result[label] = (1.0 - alpha) + alpha * prior_mass / z
+        else:
+            # Above floor: α · π₀(bᵢ) / Z
+            prior_mass = prior_probs.get(label, 0.0)
+            result[label] = alpha * prior_mass / z
+
+    return result
 
 
 # ----------------------------------------------------------------------

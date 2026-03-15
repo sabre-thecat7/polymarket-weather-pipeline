@@ -241,7 +241,10 @@ CITIES = {
         ],
         "bias_direction": "unknown",
         "trade_enabled": True,
-        "stations": {},
+        "stations": {
+            "EGLC": {"role": "primary"},
+            "EGLL": {"role": "era5"},
+        },
     },
     "Paris": {
         "lat": 49.0097,
@@ -312,7 +315,10 @@ CITIES = {
         ],
         "bias_direction": "unknown",
         "trade_enabled": True,
-        "stations": {},
+        "stations": {
+            "RKSI": {"role": "primary"},
+            "RKSS": {"role": "era5"},
+        },
     },
     "Tokyo": {
         "lat": 35.5523,
@@ -535,7 +541,7 @@ KLGA = {"lat": CITIES["NYC"]["lat"], "lon": CITIES["NYC"]["lon"]}
 STATIONS = {}
 for _city_name, _city_cfg in CITIES.items():
     for _icao, _info in _city_cfg["stations"].items():
-        if _icao not in STATIONS:
+        if _icao not in STATIONS and "iem_id" in _info:
             STATIONS[_icao] = {
                 "lat": _city_cfg["lat"],
                 "lon": _city_cfg["lon"],
@@ -626,6 +632,36 @@ CITY_ALLOCATIONS = {
 }
 
 USER_AGENT = "PolymarketWeatherBot/3.0"
+
+# ── Weather Underground API (resolution source) ─────────────────────
+WU_TRAIN_ENABLED = True  # Train model against WU actuals (matches Polymarket resolution)
+WU_API_KEY = "e1f10a1e78da46f5b10a1e78da96f525"
+WU_API_BASE = "https://api.weather.com/v1/location"
+
+# ICAO → WU country code (WU URL format: {ICAO}:9:{COUNTRY})
+WU_COUNTRY_CODES = {
+    "KLGA": "US",
+    "KORD": "US",
+    "KDAL": "US",
+    "KMIA": "US",
+    "KATL": "US",
+    "KSEA": "US",
+    "CYYZ": "CA",
+    "EGLC": "GB",
+    "LFPG": "FR",
+    "EDDM": "DE",
+    "RKSI": "KR",
+    "RJTT": "JP",
+    "LLBG": "IL",
+    "LTAC": "TR",
+    "VILK": "IN",
+    "SAEZ": "AR",
+    "SBGR": "BR",
+    "NZWN": "NZ",
+    "WSSS": "SG",
+    "ZSPD": "CN",
+    "VHHH": "HK",
+}
 
 
 def is_celsius_city(city: str) -> bool:

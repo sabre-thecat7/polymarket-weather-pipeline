@@ -20,10 +20,19 @@ from collectors.db import init_db
 from collectors.ensemble_collector import collect_ensembles
 from collectors.forecast_collector import collect_forecasts
 from collectors.market_collector import collect_markets
-from collectors.station_collector import collect_stations
+from collectors.station_collector import collect_metar, collect_stations
+from collectors.wu_collector import collect_wu_daily
 from config import setup_logging
 
 log = logging.getLogger(__name__)
+
+# Track per-city running max for event-driven intraday updates.
+# Only trigger posterior narrowing when a city's running max actually changes.
+_last_running_max: dict[str, float] = {}
+
+# Cache morning priors to avoid re-fitting every 2 min.
+# Keyed by (city, target_date), reset daily.
+_morning_prior_cache: dict[tuple[str, str], dict[str, float]] = {}
 
 
 def run_hrrr_morning():
@@ -103,6 +112,97 @@ def run_auto_execute():
         log.error("Auto-execute failed: %s", e)
 
 
+def run_metar_intraday():
+    """Fetch METARs for all 21 cities; trigger intraday signals on running max changes."""
+    global _last_running_max, _morning_prior_cache
+    try:
+        running_maxes = collect_metar()
+        if not running_maxes:
+            return
+
+        # Detect cities where running max changed
+        changed_cities = []
+        for city, data in running_maxes.items():
+            prev = _last_running_max.get(city)
+            current = data["max_so_far"]
+            if prev is None or current > prev:
+                changed_cities.append(city)
+                _last_running_max[city] = current
+
+        if not changed_cities:
+            return
+
+        log.info("Running max changed for %d cities: %s", len(changed_cities), changed_cities)
+
+        # Generate intraday signals for changed cities
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from models.signals import generate_intraday_signals
+
+        for city in changed_cities:
+            try:
+                data = running_maxes[city]
+                cfg = config.CITIES.get(city)
+                if not cfg:
+                    continue
+
+                tz = ZoneInfo(cfg["tz"])
+                now_local = datetime.now(tz)
+                target_date = now_local.strftime("%Y-%m-%d")
+                hour = now_local.hour
+                minute = now_local.minute
+
+                # Clear stale morning prior cache (wrong date)
+                cache_key = (city, target_date)
+                stale_keys = [
+                    k for k in _morning_prior_cache if k[0] == city and k[1] != target_date
+                ]
+                for k in stale_keys:
+                    del _morning_prior_cache[k]
+
+                # Use cached morning priors if available
+                morning_probs = _morning_prior_cache.get(cache_key)
+
+                result = generate_intraday_signals(
+                    target_date=target_date,
+                    city=city,
+                    max_so_far=data["max_so_far"],
+                    hour_local=hour,
+                    minute=minute,
+                    morning_probs=morning_probs,
+                    bankroll=config.BANKROLL,
+                )
+
+                if "error" in result:
+                    log.warning("Intraday %s: %s", city, result["error"])
+                    continue
+
+                # Cache morning priors for next call
+                if result.get("morning_probs") and cache_key not in _morning_prior_cache:
+                    _morning_prior_cache[cache_key] = result["morning_probs"]
+
+                n_act = result.get("n_actionable", 0)
+                if n_act > 0:
+                    best = result["best_trade"]
+                    log.info(
+                        "Intraday %s: α=%.2f, max=%.1f°%s, %d signals, best=%s %s edge=%+.1f%%",
+                        city,
+                        result["alpha"],
+                        data["max_so_far"],
+                        data["unit"],
+                        n_act,
+                        best["side"],
+                        best["bucket"],
+                        best["edge"] * 100,
+                    )
+            except Exception as e:
+                log.warning("Intraday %s failed: %s", city, e)
+
+    except Exception as e:
+        log.error("METAR intraday failed: %s", e)
+
+
 def run_all_once():
     """Run every collector once immediately."""
     log.info("=== Running all collectors ===")
@@ -110,6 +210,7 @@ def run_all_once():
     collect_ensembles()
     collect_stations()
     collect_markets()
+    collect_metar()
     log.info("=== All collectors finished ===")
 
 
@@ -136,6 +237,7 @@ def main():
     scheduler.add_job(collect_ensembles, "interval", hours=6, id="ensembles")
     scheduler.add_job(collect_stations, "interval", minutes=15, id="stations")
     scheduler.add_job(collect_markets, "interval", minutes=3, id="markets")
+    scheduler.add_job(run_metar_intraday, "interval", minutes=2, id="metar_intraday")
     scheduler.add_job(run_auto_execute, "interval", minutes=30, id="autoexec")
     scheduler.add_job(run_d0_fast, "interval", minutes=5, id="d0_fast")
     scheduler.add_job(
@@ -146,15 +248,17 @@ def main():
         timezone="America/New_York",
         id="hrrr_morning",
     )
+    scheduler.add_job(collect_wu_daily, "cron", hour=8, minute=0, id="collect_wu_daily")
 
     log.info("Scheduler started. Ctrl+C to stop.")
     log.info(
         "  forecasts: every 60m | ensembles: every 6h | stations: every 15m | markets: every 3m"
     )
     log.info(
-        "  autoexec: every 30m (mode=%s) | d0_fast: every 5m | hrrr_morning: 8:15-12:15 ET",
+        "  metar_intraday: every 2m | autoexec: every 30m (mode=%s) | d0_fast: every 5m",
         autoexec_mode,
     )
+    log.info("  hrrr_morning: 8:15-12:15 ET | wu_daily: 08:00 UTC")
 
     try:
         scheduler.start()
