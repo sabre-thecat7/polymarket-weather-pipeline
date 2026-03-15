@@ -346,11 +346,18 @@ V2 starts placing dry-run orders alongside V1.
 
 ## Wave 8 — V2 Phase 4: Observability & Deployment (blocked by Phase 3 validation)
 
-### #35. Add observability: structlog, Prometheus metrics, alerts
+### #35. Add observability: structlog, Prometheus metrics, alerts — PARTIALLY DONE
 - **Priority**: HIGH
 - **Blocked by**: #25
-- **Metrics**: signal_latency_seconds, order_fill_latency_seconds, active_positions, daily_pnl, collector_rows_inserted, websocket_reconnects, model_refit_duration_seconds
-- **Alerts**: collector failed, websocket disconnected >30s, signal not executed within 5s, daily loss at 80%, model refit failed
+- **Done (2026-03-15)**:
+  - V2 heartbeat (`_heartbeat_loop()` in `v2/main.py`) — writes to Redis every 30s
+  - V2 task supervisor — auto-restarts crashed tasks with exponential backoff (max 5 retries)
+  - Health check V2 liveness — heartbeat age, process state (running/suspended/zombie), per-city obs freshness, Redis Streams consumer lag, memory usage
+- **Remaining**:
+  - structlog (structured JSON logging)
+  - Prometheus metrics: signal_latency_seconds, order_fill_latency_seconds, active_positions, daily_pnl, collector_rows_inserted, websocket_reconnects, model_refit_duration_seconds
+  - Alerting pipeline: push notifications on CRIT health check findings
+  - External watchdog: cron/launchd job that runs health_check and kills + restarts V2 on stale heartbeat
 
 ### #36. Deployment packaging and V1 shutdown
 - **Priority**: HIGH
@@ -492,6 +499,6 @@ Waves 2-4 (backtest overhaul) and Waves 5-6 (V2 infrastructure) can run **in par
 | V2 Phase 1 (Infrastructure) | 6 | Wave 5 (5/6 done, #25 validation overdue) |
 | V2 Phase 2 (Data Layer) | 4 | Wave 6 (#28 ✅ done early, 3 remaining) |
 | V2 Phase 3 (Execution) | 5 | Wave 7 |
-| V2 Phase 4 (Observability) | 2 | Wave 8 |
+| V2 Phase 4 (Observability) | 2 | Wave 8 (#35 partially done: heartbeat, supervisor, health checks) |
 | Go-Live | 1 | Wave 9 |
 | **Total** | **45** | **30 done, 15 remaining** |

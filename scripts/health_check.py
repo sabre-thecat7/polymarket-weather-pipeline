@@ -377,7 +377,7 @@ def check_scheduler(issues):
 
 
 def check_redis(issues):
-    """Check Redis connectivity, key counts, and memory."""
+    """Check Redis connectivity, key counts, memory, heartbeat, obs freshness, and streams."""
     _section("REDIS (V2)")
 
     try:
@@ -396,7 +396,7 @@ def check_redis(issues):
         return
 
     try:
-        # Key counts by prefix
+        # ── Key counts ──
         total_keys = r.dbsize()
         model_keys = len(r.keys("pm:model:*"))
         forecast_keys = len(r.keys("pm:forecasts:*"))
@@ -412,11 +412,26 @@ def check_redis(issues):
         print(f"  Obs: {obs_keys}  Market: {market_keys}  Active tokens: {active_tokens}")
         print(f"  Risk state: {'present' if risk_exists else 'MISSING'}")
 
-        # Memory
+        # ── Memory ──
         info = r.info("memory")
+        used_mb = info.get("used_memory", 0) / (1024 * 1024)
         print(f"  Memory: {info['used_memory_human']}")
+        if used_mb > 100:
+            issues.append(("WARN", f"Redis memory {used_mb:.0f}MB — check for key leaks"))
 
-        # Warnings
+        # ── V2 heartbeat ──
+        _check_heartbeat(r, v2cfg, issues)
+
+        # ── V2 process liveness ──
+        _check_v2_process(issues)
+
+        # ── Obs data freshness (per-city) ──
+        _check_obs_freshness(r, issues)
+
+        # ── Redis Streams health ──
+        _check_streams(r, issues)
+
+        # ── Key count warnings ──
         if total_keys == 0:
             issues.append(("CRIT", "Redis has 0 keys — hydration may have failed"))
         if model_keys == 0:
@@ -428,14 +443,14 @@ def check_redis(issues):
                 ("WARN", "Redis has 0 active tokens — websocket will have nothing to subscribe")
             )
 
-        # Check model data integrity (spot check one key)
+        # ── Model data integrity (spot check) ──
         if model_keys > 0:
             sample_key = r.keys("pm:model:*")[0]
             fields = r.hgetall(sample_key)
             city = fields.get("city", "?")
             n_samples = fields.get("n_samples", "0")
             delta = fields.get("delta", "?")
-            print(f"  Sample model ({city}): N={n_samples}, δ={delta}")
+            print(f"  Sample model ({city}): N={n_samples}, delta={delta}")
             if int(n_samples) == 0:
                 issues.append(("WARN", f"Model {city} has 0 samples"))
 
@@ -443,6 +458,192 @@ def check_redis(issues):
     except Exception as e:
         print(f"  Redis checks failed: {e}")
         issues.append(("WARN", f"Redis check error: {e}"))
+
+
+def _check_heartbeat(r, v2cfg, issues):
+    """Check V2 heartbeat timestamp in Redis."""
+    from datetime import datetime, timezone
+
+    heartbeat = r.get(v2cfg.KEY_HEARTBEAT)
+    if heartbeat:
+        try:
+            hb_time = datetime.fromisoformat(heartbeat)
+            age_s = (datetime.now(timezone.utc) - hb_time).total_seconds()
+            age_min = age_s / 60
+            if age_s < 120:
+                print(f"  V2 heartbeat: {age_s:.0f}s ago ✓")
+            elif age_s < 600:
+                print(f"  V2 heartbeat: {age_min:.1f}m ago ⚠ DEGRADED")
+                issues.append(
+                    ("WARN", f"V2 heartbeat degraded: {age_min:.0f}m ago — process may be stuck")
+                )
+            else:
+                print(f"  V2 heartbeat: {age_min:.0f}m ago ✗ STALE")
+                issues.append(
+                    ("CRIT", f"V2 heartbeat stale: {age_min:.0f}m ago — process likely dead")
+                )
+        except (ValueError, TypeError):
+            print(f"  V2 heartbeat: invalid value ({heartbeat})")
+            issues.append(("WARN", "V2 heartbeat key has invalid value"))
+    else:
+        print("  V2 heartbeat: NOT SET (V2 never started or pre-heartbeat version)")
+        issues.append(("WARN", "No V2 heartbeat — process may not be running"))
+
+
+def _check_v2_process(issues):
+    """Check V2 process state (running, suspended, zombie)."""
+    import subprocess
+
+    result = subprocess.run(["ps", "aux"], capture_output=True, text=True)
+    v2_lines = [
+        line
+        for line in result.stdout.split("\n")
+        if "v2" in line and "main" in line and "grep" not in line and "python" in line.lower()
+    ]
+
+    if not v2_lines:
+        print("  V2 process: NOT RUNNING")
+        issues.append(("WARN", "V2 process not found"))
+        return
+
+    for line in v2_lines:
+        parts = line.split()
+        if len(parts) >= 8:
+            pid = parts[1]
+            state = parts[7]  # STAT column
+            cpu_time = parts[9] if len(parts) > 9 else "?"
+            # S = sleeping (normal), R = running, SN = suspended, Z = zombie, T = stopped
+            if "Z" in state:
+                print(f"  V2 process: ZOMBIE (PID {pid}, state={state}) ✗")
+                issues.append(("CRIT", f"V2 process is zombie (PID {pid}) — needs kill + restart"))
+            elif "T" in state or state == "SN":
+                print(f"  V2 process: SUSPENDED (PID {pid}, state={state}, CPU={cpu_time}) ⚠")
+                issues.append(
+                    ("WARN", f"V2 process suspended (PID {pid}, state={state}) — may be stalled")
+                )
+            else:
+                print(f"  V2 process: running (PID {pid}, state={state}, CPU={cpu_time}) ✓")
+
+
+def _check_obs_freshness(r, issues):
+    """Check per-city obs data freshness in Redis."""
+    from datetime import datetime, timezone
+
+    import config
+
+    obs_keys = r.keys("pm:obs:*")
+    if not obs_keys:
+        print("  Obs data: NONE in Redis")
+        issues.append(("WARN", "No obs data in Redis — sync bridge may be down"))
+        return
+
+    now = datetime.now(timezone.utc)
+    stale_cities = []
+    missing_cities = []
+    fresh_count = 0
+
+    for city in config.CITIES:
+        key = f"pm:obs:{city}"
+        data = r.hgetall(key)
+        if not data:
+            missing_cities.append(city)
+            continue
+
+        latest_time = data.get("latest_time")
+        if latest_time:
+            try:
+                obs_time = datetime.fromisoformat(latest_time)
+                # Normalize: make both timezone-aware for comparison
+                if obs_time.tzinfo is None:
+                    obs_time = obs_time.replace(tzinfo=timezone.utc)
+                age_min = (now - obs_time).total_seconds() / 60
+                if age_min > 120:  # 2h stale threshold
+                    stale_cities.append((city, int(age_min)))
+                else:
+                    fresh_count += 1
+            except (ValueError, TypeError):
+                stale_cities.append((city, -1))
+        else:
+            missing_cities.append(city)
+
+    print(
+        f"  Obs freshness: {fresh_count} fresh, {len(stale_cities)} stale, {len(missing_cities)} missing"
+    )
+    if stale_cities and VERBOSE:
+        for city, age in stale_cities[:5]:
+            age_str = f"{age}m" if age > 0 else "invalid timestamp"
+            print(f"    {city}: {age_str} ago")
+    if missing_cities and VERBOSE:
+        print(f"    Missing: {', '.join(missing_cities[:5])}")
+
+    if len(stale_cities) > len(config.CITIES) // 2:
+        issues.append(
+            (
+                "CRIT",
+                f"Obs data stale for {len(stale_cities)}/{len(config.CITIES)} cities — sync bridge down?",
+            )
+        )
+    elif stale_cities:
+        issues.append(
+            (
+                "WARN",
+                f"Obs data stale for {len(stale_cities)} cities: {', '.join(c for c, _ in stale_cities[:3])}",
+            )
+        )
+
+
+def _check_streams(r, issues):
+    """Check Redis Streams health: stream counts, consumer group lag."""
+    stream_keys = r.keys("pm:stream:*")
+    if not stream_keys:
+        print("  Streams: NONE")
+        issues.append(("WARN", "No Redis Streams — event bus not active"))
+        return
+
+    # Categorize streams
+    forecast_streams = [s for s in stream_keys if ":forecast:" in s]
+    station_streams = [s for s in stream_keys if ":station:" in s]
+    book_streams = [s for s in stream_keys if ":book:" in s]
+    other_streams = [
+        s
+        for s in stream_keys
+        if ":forecast:" not in s and ":station:" not in s and ":book:" not in s
+    ]
+
+    print(
+        f"  Streams: {len(stream_keys)} total "
+        f"(forecast={len(forecast_streams)}, station={len(station_streams)}, "
+        f"book={len(book_streams)}, other={len(other_streams)})"
+    )
+
+    # Check consumer group pending (lag) on forecast streams
+    total_pending = 0
+    lagging_groups = []
+    for stream in forecast_streams[:5]:  # spot-check first 5
+        try:
+            groups = r.xinfo_groups(stream)
+            for g in groups:
+                pending = g.get("pending", 0)
+                total_pending += pending
+                if pending > 100:
+                    lagging_groups.append((stream, g.get("name", "?"), pending))
+        except Exception:
+            pass  # stream might be empty
+
+    if lagging_groups:
+        print(f"  Consumer lag: {len(lagging_groups)} groups behind")
+        for stream, group, pending in lagging_groups[:3]:
+            print(f"    {stream} / {group}: {pending} pending")
+        issues.append(
+            (
+                "WARN",
+                f"Redis consumer groups lagging: {len(lagging_groups)} groups with >100 pending msgs",
+            )
+        )
+    else:
+        print(
+            f"  Consumer lag: OK (checked {min(5, len(forecast_streams))} streams, {total_pending} total pending)"
+        )
 
 
 def check_new_markets(conn, issues):

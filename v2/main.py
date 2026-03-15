@@ -33,6 +33,19 @@ from v2.sync_bridge import SyncBridge
 log = logging.getLogger(__name__)
 
 
+async def _heartbeat_loop(redis):
+    """Write a heartbeat timestamp to Redis every 30s."""
+    from datetime import datetime, timezone
+
+    while True:
+        try:
+            ts = datetime.now(timezone.utc).isoformat()
+            await redis.set(v2cfg.KEY_HEARTBEAT, ts)
+        except Exception:
+            log.warning("Heartbeat write failed", exc_info=True)
+        await asyncio.sleep(30)
+
+
 async def _model_reload_loop(bus, model_server, redis):
     """Subscribe to model_refit events and hot-reload the model server."""
     streams = [v2cfg.STREAM_MODEL.format(city=city) for city in config.CITIES]
@@ -88,6 +101,7 @@ async def main(skip_trainer: bool = False, skip_ws: bool = False):
         asyncio.create_task(bridge.run(), name="sync_bridge"),
         asyncio.create_task(signal_engine.run(bus), name="signal_engine"),
         asyncio.create_task(_model_reload_loop(bus, model_server, redis), name="model_reload"),
+        asyncio.create_task(_heartbeat_loop(redis), name="heartbeat"),
     ]
 
     if not skip_trainer:
@@ -116,23 +130,76 @@ async def main(skip_trainer: bool = False, skip_ws: bool = False):
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, _shutdown, sig)
 
-    try:
-        # Wait until shutdown signal or a task crashes
-        shutdown_task = asyncio.create_task(shutdown_event.wait(), name="shutdown")
-        done, pending = await asyncio.wait(
-            tasks + [shutdown_task],
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+    # Map task names to their factory functions for auto-restart
+    task_factories = {
+        "sync_bridge": lambda: bridge.run(),
+        "signal_engine": lambda: signal_engine.run(bus),
+        "model_reload": lambda: _model_reload_loop(bus, model_server, redis),
+        "heartbeat": lambda: _heartbeat_loop(redis),
+    }
+    if not skip_trainer:
+        task_factories["trainer"] = lambda: trainer_loop(redis, bus)
+    if not skip_ws:
+        task_factories["clob_ws"] = lambda: ws_client.run()
+        task_factories["ws_refresh"] = lambda: ws_refresh_loop(ws_client)
 
-        # Check if any task failed
-        for task in done:
-            if task.get_name() != "shutdown":
+    try:
+        # Supervise tasks: restart crashed ones, exit on shutdown signal
+        shutdown_task = asyncio.create_task(shutdown_event.wait(), name="shutdown")
+        max_restarts = 5  # per task, then give up
+
+        restart_counts: dict[str, int] = {t.get_name(): 0 for t in tasks}
+
+        while not shutdown_event.is_set():
+            done, _ = await asyncio.wait(
+                tasks + [shutdown_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            for task in done:
+                name = task.get_name()
+                if name == "shutdown":
+                    continue
+
+                # Task completed or crashed — check why
                 try:
                     exc = task.exception()
                 except asyncio.CancelledError:
                     continue
+
                 if exc:
-                    log.error("Task %s failed: %s", task.get_name(), exc)
+                    restart_counts[name] = restart_counts.get(name, 0) + 1
+                    count = restart_counts[name]
+                    if count <= max_restarts and name in task_factories:
+                        backoff = min(2**count, 60)
+                        log.error(
+                            "Task %s crashed (attempt %d/%d), restarting in %ds: %s",
+                            name,
+                            count,
+                            max_restarts,
+                            backoff,
+                            exc,
+                        )
+                        await asyncio.sleep(backoff)
+                        new_task = asyncio.create_task(task_factories[name](), name=name)
+                        tasks = [t for t in tasks if t is not task] + [new_task]
+                    else:
+                        log.critical(
+                            "Task %s exceeded max restarts (%d), shutting down: %s",
+                            name,
+                            max_restarts,
+                            exc,
+                        )
+                        shutdown_event.set()
+                else:
+                    # Task returned normally (shouldn't happen for infinite loops)
+                    log.warning("Task %s returned unexpectedly, restarting", name)
+                    if name in task_factories:
+                        new_task = asyncio.create_task(task_factories[name](), name=name)
+                        tasks = [t for t in tasks if t is not task] + [new_task]
+
+            if shutdown_event.is_set():
+                break
 
     finally:
         # Cancel remaining tasks with timeout

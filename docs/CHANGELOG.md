@@ -13,6 +13,14 @@ All notable changes to the Polymarket Weather Trading system.
 - **WU daily cross-check (#46)** — automated end-of-day comparison between METAR running max and WU daily max. Flags discrepancies >1°F (US) / >0.5°C (international). Logs to new `data_quality_log` table with severity levels (warning/critical). Scheduled at 09:00 UTC (1h after WU collection). Prevents false signals from station data corruption.
 - **Dashboard: Model Calibration section** — edge-bin vs actual win-rate bar chart + per-city calibration table (City, N, Win%, Avg Edge, P&L, ROI). 177 resolved orders.
 - **Dashboard: Ensemble Delta Calibration section** — bar chart of ensemble sample count per city with threshold line at 30 (green=calibrated, blue=default). Detail table with per-city delta, calibrated status, sigma_base, mean spread, rolling bias D-0/D-1. Status badge shows 1/21 calibrated (only NYC at delta=0.500).
+- **V2 heartbeat** (`v2/main.py:_heartbeat_loop()`) — writes ISO timestamp to Redis (`pm:v2:heartbeat`) every 30s. Enables health check to detect stalled V2 processes (previously undetectable — process alive but event loop wedged).
+- **V2 task supervisor** (`v2/main.py`) — auto-restarts crashed async tasks with exponential backoff (max 5 retries per task). Previously a single task crash would silently kill V2. Shuts down cleanly if a task exceeds max restarts.
+- **Health check: V2 liveness** (`scripts/health_check.py`) — 5 new checks in `check_redis()`:
+  - V2 heartbeat age (< 2min OK, 2-10min DEGRADED, > 10min STALE/CRIT)
+  - V2 process state detection (running/suspended/zombie via `ps aux` STAT column)
+  - Per-city obs data freshness in Redis (21 cities, 2h stale threshold)
+  - Redis Streams health (stream counts by type, consumer group pending/lag)
+  - Redis memory usage warning (> 100MB)
 - **Dashboard: Intraday Position Management section** — status badges (NO_floor DISABLED / YES_truncated ACTIVE), intraday exit log table.
 - **Pre-regression bias debiasing** in `bayesian_temp.py` — subtracts per-model per-lead mean bias from NWP forecasts before OLS regression (complements existing post-prediction rolling bias)
 - **WU daily collector** (`collectors/wu_collector.py`) — scheduled daily at 08:00 UTC, fetches yesterday's max temp for all 21 cities from Weather Underground API

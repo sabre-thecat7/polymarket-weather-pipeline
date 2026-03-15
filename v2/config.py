@@ -22,6 +22,9 @@ KEY_TOKENS_ACTIVE = "pm:tokens:active"  # set of clob_token_yes IDs
 # LIST keys
 KEY_SIGNAL_LOG = "pm:signals:v2"  # recent V2 signals for dashboard
 
+# STRING keys
+KEY_HEARTBEAT = "pm:v2:heartbeat"  # ISO timestamp, written every 30s
+
 # ── Redis Streams (event channels) ───────────────────────────────────
 
 STREAM_FORECAST = "pm:stream:forecast:{city}"
