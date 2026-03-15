@@ -1623,8 +1623,8 @@ def _build_compounding_section(portfolio, date_data):
         columns=[
             {"name": "Scenario", "id": "Scenario"},
             {"name": "Equity", "id": "Equity", "type": "numeric", "format": {"specifier": "$,.0f"}},
-            {"name": "P&L", "id": "P&L", "type": "numeric", "format": {"specifier": "$+,.0f"}},
-            {"name": "ROI%", "id": "ROI", "type": "numeric", "format": {"specifier": "+.1f"}},
+            {"name": "P&L", "id": "P&L", "type": "numeric", "format": {"specifier": "$,.0f"}},
+            {"name": "ROI%", "id": "ROI", "type": "numeric", "format": {"specifier": ".1f"}},
             {"name": "PF", "id": "PF"},
             {"name": "Sharpe", "id": "Sharpe"},
             {"name": "Max DD", "id": "Max DD"},
