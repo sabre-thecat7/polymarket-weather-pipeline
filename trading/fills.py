@@ -117,9 +117,21 @@ class FillTracker:
                 continue
 
             if order_id in filled_order_ids:
-                # Order was filled
+                # Order was filled — get fill price from trades
+                fill_price = None
+                for t in recent_trades:
+                    t_oid = t.get("order_id", t.get("orderID", ""))
+                    if t_oid == order_id:
+                        fill_price = float(t.get("price", 0))
+                        break
+
                 self.pm.update_status(pos["id"], "open")
                 print(f"  Filled #{pos['id']} {pos['side']} {pos['bucket']} {pos['market_date']}")
+
+                # Update spread_log with actual fill price and slippage
+                if fill_price is not None:
+                    self._update_spread_on_fill(order_id, fill_price)
+
                 results.append(
                     {
                         "position_id": pos["id"],
@@ -150,6 +162,26 @@ class FillTracker:
                 )
 
         return results
+
+    def _update_spread_on_fill(self, order_id: str, fill_price: float):
+        """Update spread_log with actual fill price and compute slippage."""
+        try:
+            conn = sqlite3.connect(self.pm.db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                conn.execute(
+                    """
+                    UPDATE spread_log
+                    SET fill_price = ?, slippage = ? - signal_price, status = 'filled'
+                    WHERE order_id = ?
+                """,
+                    [fill_price, fill_price, order_id],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            log.warning("Failed to update spread_log on fill: %s", e)
 
     def _get_pending_positions(self) -> list[dict]:
         """Get positions with status = 'pending'."""

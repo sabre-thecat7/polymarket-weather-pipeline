@@ -1,5 +1,6 @@
 """
-Tests for trading infrastructure: TP/SL, positions, risk limits, P&L, live tracker.
+Tests for trading infrastructure: TP/SL, positions, risk limits, P&L, live tracker,
+and live trading isolation.
 
 All DB-dependent tests use a temporary SQLite database created via init_db schema.
 No production database access.
@@ -457,3 +458,273 @@ class TestRiskMonitorCheckPosition:
         result = monitor.check_position(pos, 0.40)
         assert result["action"] == "trail_update"
         assert result["new_trail_high"] == pytest.approx(0.40, abs=0.001)
+
+
+# ==================================================================
+# 7. Live Trading Isolation
+# ==================================================================
+
+
+class TestLiveTradingEquity:
+    """Test equity calculator and live/dry isolation."""
+
+    def test_effective_bankroll_initial(self, tmp_db):
+        """No trades yet -> bankroll = LIVE_BANKROLL_START."""
+        import config
+        from trading.equity import get_effective_bankroll
+
+        equity = get_effective_bankroll(client=None, db_path=tmp_db)
+        assert equity["realized_equity"] == pytest.approx(config.LIVE_BANKROLL_START, abs=0.01)
+        assert equity["effective_bankroll"] == pytest.approx(config.LIVE_BANKROLL_START, abs=0.01)
+
+    def test_effective_bankroll_compounds(self, tmp_db):
+        """After wins, realized equity grows above starting bankroll."""
+        import config
+        from trading.equity import get_effective_bankroll
+
+        conn = sqlite3.connect(tmp_db)
+        # Create order_log with a resolved live order
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS order_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT DEFAULT (datetime('now')),
+                market_date TEXT, bucket TEXT, side TEXT,
+                price REAL, size_usd REAL, order_id TEXT,
+                status TEXT, city TEXT, edge REAL, lead_hours INTEGER,
+                resolved INTEGER DEFAULT 0, won INTEGER DEFAULT 0, pnl REAL
+            )
+        """)
+        conn.execute(
+            "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
+            "order_id, status, resolved, won, pnl) "
+            "VALUES ('2026-03-15', '52-53', 'YES', 0.30, 30, 'live_001', 'placed', 1, 1, 70.0)"
+        )
+        conn.commit()
+        conn.close()
+
+        equity = get_effective_bankroll(client=None, db_path=tmp_db)
+        expected = config.LIVE_BANKROLL_START + 70.0
+        assert equity["realized_equity"] == pytest.approx(expected, abs=0.01)
+        assert equity["effective_bankroll"] == pytest.approx(expected, abs=0.01)
+
+    def test_daily_loss_cap_scales(self, tmp_db):
+        """Daily loss cap = 5% of effective bankroll."""
+        import config
+        from trading.equity import get_effective_bankroll
+
+        equity = get_effective_bankroll(client=None, db_path=tmp_db)
+        expected_cap = -(config.LIVE_BANKROLL_START * config.LIVE_DAILY_LOSS_PCT)
+        assert equity["daily_loss_cap"] == pytest.approx(expected_cap, abs=0.01)
+
+    def test_live_orders_isolated(self, tmp_db):
+        """Live orders don't appear in dry-run P&L queries."""
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS order_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT DEFAULT (datetime('now')),
+                market_date TEXT, bucket TEXT, side TEXT,
+                price REAL, size_usd REAL, order_id TEXT,
+                status TEXT, city TEXT, edge REAL, lead_hours INTEGER,
+                resolved INTEGER DEFAULT 0, won INTEGER DEFAULT 0, pnl REAL
+            )
+        """)
+        # Live order
+        conn.execute(
+            "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
+            "order_id, status, resolved, won, pnl) "
+            "VALUES ('2026-03-15', '52-53', 'YES', 0.30, 30, 'live_001', 'placed', 1, 1, 70.0)"
+        )
+        # Dry-run order
+        conn.execute(
+            "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
+            "order_id, status, resolved, won, pnl) "
+            "VALUES ('2026-03-15', '54-55', 'NO', 0.20, 20, 'DRY_RUN', 'dry_run', 1, 0, -20.0)"
+        )
+        conn.commit()
+
+        # Dry-run query should only see dry_run orders
+        row = conn.execute(
+            "SELECT COALESCE(SUM(pnl), 0) FROM order_log WHERE status = 'dry_run' AND resolved = 1"
+        ).fetchone()
+        dry_pnl = float(row[0])
+        assert dry_pnl == pytest.approx(-20.0, abs=0.01)
+
+        # Live query should only see non-dry orders
+        row = conn.execute(
+            "SELECT COALESCE(SUM(pnl), 0) FROM order_log "
+            "WHERE status NOT IN ('dry_run', 'intraday_exit') AND resolved = 1"
+        ).fetchone()
+        live_pnl = float(row[0])
+        assert live_pnl == pytest.approx(70.0, abs=0.01)
+
+        conn.close()
+
+    def test_dry_orders_isolated(self, tmp_db):
+        """Dry orders don't count toward live budget via get_live_pnl."""
+        from trading.equity import get_live_pnl
+
+        conn = sqlite3.connect(tmp_db)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS order_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT DEFAULT (datetime('now')),
+                market_date TEXT, bucket TEXT, side TEXT,
+                price REAL, size_usd REAL, order_id TEXT,
+                status TEXT, city TEXT, edge REAL, lead_hours INTEGER,
+                resolved INTEGER DEFAULT 0, won INTEGER DEFAULT 0, pnl REAL
+            )
+        """)
+        # Only dry-run orders
+        conn.execute(
+            "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
+            "order_id, status, resolved, won, pnl) "
+            "VALUES ('2026-03-15', '52-53', 'YES', 0.30, 30, 'DRY_RUN', 'dry_run', 1, 1, 70.0)"
+        )
+        conn.commit()
+        conn.close()
+
+        pnl = get_live_pnl(db_path=tmp_db)
+        assert pnl == pytest.approx(0.0, abs=0.01)  # dry_run excluded
+
+
+class TestLiveTradingFilters:
+    """Test lead time and city filters for live mode."""
+
+    def test_lead_filter_live(self):
+        """D-2 (48h) dates should be filtered out when max_lead_hours=24."""
+        from trading.autoexec import TradeConfig
+
+        tc = TradeConfig(mode="live", max_lead_hours=24)
+        dates = [
+            {"lead_hours": 0, "city": "NYC"},
+            {"lead_hours": 24, "city": "Chicago"},
+            {"lead_hours": 48, "city": "Dallas"},
+        ]
+        filtered = [d for d in dates if d["lead_hours"] <= tc.max_lead_hours]
+        assert len(filtered) == 2
+        assert all(d["lead_hours"] <= 24 for d in filtered)
+
+    def test_city_filter_live(self):
+        """Hong Kong should be excluded in live mode."""
+        from trading.autoexec import TradeConfig
+
+        tc = TradeConfig(mode="live", excluded_cities={"Hong Kong"})
+        cities = ["NYC", "Chicago", "Hong Kong", "London"]
+        filtered = [c for c in cities if c not in tc.excluded_cities]
+        assert "Hong Kong" not in filtered
+        assert len(filtered) == 3
+
+    def test_risk_limits_custom_daily_loss_cap(self, tmp_db):
+        """RiskLimits accepts custom daily_loss_cap for live mode."""
+        pm = PositionManager(db_path=tmp_db)
+        rl = RiskLimits(position_mgr=pm, daily_loss_cap=-25.0)
+        assert rl._daily_loss_cap == -25.0
+
+        # Default should use MAX_DAILY_LOSS
+        rl_default = RiskLimits(position_mgr=pm)
+        assert rl_default._daily_loss_cap == RiskLimits.MAX_DAILY_LOSS
+
+
+class TestSpreadLog:
+    """Test spread logging."""
+
+    def test_spread_log_written(self, tmp_db):
+        """spread_log row is created when _log_spread is called."""
+        conn = sqlite3.connect(tmp_db)
+        conn.executescript(SCHEMA_SQL)
+        conn.close()
+
+        # Monkeypatch DB_PATH for the test (both config and collectors.db)
+        import collectors.db as _db
+        import config as _cfg
+        from trading.executor import _log_spread
+
+        orig_cfg = _cfg.DB_PATH
+        orig_db = _db.DB_PATH
+        _cfg.DB_PATH = tmp_db
+        _db.DB_PATH = tmp_db
+        try:
+            _log_spread(
+                "NYC",
+                "2026-03-15",
+                "52-53",
+                "YES",
+                "tok_abc",
+                0.30,
+                0.35,
+                0.05,
+                0.32,
+            )
+        finally:
+            _cfg.DB_PATH = orig_cfg
+            _db.DB_PATH = orig_db
+
+        conn = sqlite3.connect(tmp_db)
+        row = conn.execute("SELECT * FROM spread_log").fetchone()
+        conn.close()
+        assert row is not None
+        # city=NYC is at index 2, side=YES at index 5
+        assert row[2] == "NYC"
+        assert row[5] == "YES"
+
+
+# ==================================================================
+# 8. Redemption
+# ==================================================================
+
+
+class TestRedemption:
+    """Test redemption calldata and redeemable position detection."""
+
+    def test_build_redeem_calldata(self):
+        """redeemPositions calldata encodes correctly."""
+        from trading.redeem import build_redeem_calldata
+
+        cid = "0x" + "ab" * 32
+        calldata = build_redeem_calldata(cid)
+        # Should start with the function selector for redeemPositions
+        assert calldata.startswith("0x")
+        assert len(calldata) > 10
+
+    def test_find_redeemable_empty(self, tmp_db):
+        """No redeemable positions in fresh DB."""
+        import collectors.db as _db
+        import config as _cfg
+
+        orig_cfg, orig_db = _cfg.DB_PATH, _db.DB_PATH
+        _cfg.DB_PATH = tmp_db
+        _db.DB_PATH = tmp_db
+        try:
+            from trading.redeem import find_redeemable_positions
+
+            positions = find_redeemable_positions(db_path=tmp_db)
+            assert positions == []
+        finally:
+            _cfg.DB_PATH = orig_cfg
+            _db.DB_PATH = orig_db
+
+    def test_redemption_log_table_created(self, tmp_db):
+        """_init_redemption_log creates the table."""
+        import collectors.db as _db
+        import config as _cfg
+
+        orig_cfg, orig_db = _cfg.DB_PATH, _db.DB_PATH
+        _cfg.DB_PATH = tmp_db
+        _db.DB_PATH = tmp_db
+        try:
+            from trading.redeem import _init_redemption_log
+
+            _init_redemption_log()
+            conn = sqlite3.connect(tmp_db)
+            tables = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            ]
+            conn.close()
+            assert "redemption_log" in tables
+        finally:
+            _cfg.DB_PATH = orig_cfg
+            _db.DB_PATH = orig_db

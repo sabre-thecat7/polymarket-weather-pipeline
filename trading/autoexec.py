@@ -19,6 +19,7 @@ import logging
 import os
 import sqlite3
 import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -42,6 +43,18 @@ EDGE_BY_LEAD = {
     0: 0.05,  # D-0: 5% — primary trading window, proven edge
 }
 MAX_LEAD_HOURS = 48  # Don't trade beyond D-2
+
+
+@dataclass
+class TradeConfig:
+    """Configuration for an autoexec run (dry or live)."""
+
+    mode: str = "dry"  # "dry" or "live"
+    bankroll: float = 10_000.0  # effective bankroll for sizing
+    max_lead_hours: int = 48  # 48 for dry, 24 for live
+    excluded_cities: set = field(default_factory=set)
+    daily_loss_cap: float = -500.0  # -500 for dry, dynamic for live
+    log_spreads: bool = False  # True for live (spread_log)
 
 
 def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> list[dict]:
@@ -141,7 +154,7 @@ def _get_trade_enabled_cities() -> list[str]:
     return cities
 
 
-def auto_execute(mode: str = "dry") -> dict:
+def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) -> dict:
     """
     Main auto-execution loop. Runs the full pipeline:
 
@@ -153,6 +166,8 @@ def auto_execute(mode: str = "dry") -> dict:
 
     Args:
         mode: "dry" (log only), "live" (execute), "off" (skip)
+        trade_config: Optional TradeConfig for bankroll, lead filter, etc.
+            If None, defaults are constructed from config.BANKROLL / dry-run settings.
 
     Returns summary dict with all actions taken.
     """
@@ -161,6 +176,17 @@ def auto_execute(mode: str = "dry") -> dict:
         return {"mode": "off", "skipped": True}
 
     dry_run = mode != "live"
+
+    # Build default TradeConfig if not provided
+    if trade_config is None:
+        trade_config = TradeConfig(
+            mode=mode,
+            bankroll=config.BANKROLL,
+            max_lead_hours=MAX_LEAD_HOURS,
+            excluded_cities=set(),
+            daily_loss_cap=-500.0,
+            log_spreads=False,
+        )
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
     summary = {
         "run_id": run_id,
@@ -195,6 +221,27 @@ def auto_execute(mode: str = "dry") -> dict:
     except Exception as e:
         log.error("Fill check failed: %s", e)
         summary["fills"] = {"error": str(e)}
+
+    # Step 2b: Redeem winning positions (live mode only)
+    if not dry_run:
+        try:
+            from trading.redeem import redeem_all
+
+            redeem_result = redeem_all(dry_run=False)
+            summary["redemptions"] = {
+                "n_redeemable": redeem_result["n_redeemable"],
+                "n_redeemed": sum(
+                    1 for r in redeem_result.get("results", []) if r.get("status") == "confirmed"
+                ),
+            }
+            if redeem_result["n_redeemable"]:
+                log.info(
+                    "Redemptions: %d redeemable, %d confirmed",
+                    redeem_result["n_redeemable"],
+                    summary["redemptions"]["n_redeemed"],
+                )
+        except Exception as e:
+            log.error("Redemption check failed: %s", e)
 
     # Step 3: Risk monitor — TP/SL/trailing on open positions
     try:
@@ -255,7 +302,7 @@ def auto_execute(mode: str = "dry") -> dict:
 
     # Step 4: Risk gate check before new orders
     pm = PositionManager()
-    risk = RiskLimits(position_mgr=pm)
+    risk = RiskLimits(position_mgr=pm, daily_loss_cap=trade_config.daily_loss_cap)
     can_trade, reason = risk.can_trade()
     if not can_trade:
         log.info("Risk gate blocked: %s", reason)
@@ -266,6 +313,9 @@ def auto_execute(mode: str = "dry") -> dict:
     # Step 5: Find tradeable dates across all trade_enabled cities
     # DB override (calibration_state.trade_enabled) takes precedence over config
     trade_cities = _get_trade_enabled_cities()
+    # Apply excluded cities from trade_config
+    if trade_config.excluded_cities:
+        trade_cities = [c for c in trade_cities if c not in trade_config.excluded_cities]
     if not trade_cities:
         log.info("No cities with trade_enabled=True")
         summary["no_cities"] = True
@@ -275,6 +325,9 @@ def auto_execute(mode: str = "dry") -> dict:
     all_dates = []
     for city in trade_cities:
         all_dates.extend(get_tradeable_dates(city=city))
+
+    # Filter by max_lead_hours from trade_config
+    all_dates = [d for d in all_dates if d["lead_hours"] <= trade_config.max_lead_hours]
 
     if not all_dates:
         log.info("No tradeable dates found")
@@ -291,9 +344,11 @@ def auto_execute(mode: str = "dry") -> dict:
         )
     )
 
+    tc_bankroll = trade_config.bankroll
+
     from models.bayesian_temp import BayesianTempModel
     from models.signals import _load_city_deployed_capital, generate_signals
-    from trading.executor import DEFAULT_BANKROLL, _get_clob_client, execute_signal
+    from trading.executor import _get_clob_client, execute_signal
 
     client = None
     try:
@@ -323,7 +378,7 @@ def auto_execute(mode: str = "dry") -> dict:
         # Matches MAX_PORTFOLIO_EXPOSURE so all cities can fire in a single run.
         # Tune down for live if needed — dry-run stress tests this.
         budget_pct = 0.80
-        max_loop_budget = DEFAULT_BANKROLL * budget_pct
+        max_loop_budget = tc_bankroll * budget_pct
         if loop_deployed_total >= max_loop_budget:
             log.info(
                 "Loop budget exhausted: $%.2f / $%.2f deployed",
@@ -360,7 +415,7 @@ def auto_execute(mode: str = "dry") -> dict:
         from models.signals import MAX_PORTFOLIO_EXPOSURE
 
         city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
-        city_budget = DEFAULT_BANKROLL * city_alloc * MAX_PORTFOLIO_EXPOSURE
+        city_budget = tc_bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
         # Subtract what this city already has deployed (DB + this loop)
         db_city_deployed = _load_city_deployed_capital(config.DB_PATH, city, target_date)
         loop_city_spent = loop_deployed_by_city_date.get((city, target_date), 0.0)
@@ -381,7 +436,7 @@ def auto_execute(mode: str = "dry") -> dict:
                 target_date,
                 lead_hours,
                 city=city,
-                bankroll=DEFAULT_BANKROLL,
+                bankroll=tc_bankroll,
                 extra_deployed=loop_deployed_by_date.get(target_date, 0.0),
                 max_city_spend=city_remaining,
                 model=cached_model,
@@ -424,6 +479,7 @@ def auto_execute(mode: str = "dry") -> dict:
                     min_edge=min_edge,
                     city=city,
                     lead_hours=lead_hours,
+                    log_spreads=trade_config.log_spreads,
                 )
                 if order and order.get("status") in ("placed", "dry_run"):
                     summary["orders"].append(
@@ -467,6 +523,38 @@ def auto_execute(mode: str = "dry") -> dict:
 
     _log_autoexec(run_id, mode, summary)
     return summary
+
+
+def auto_execute_live() -> dict:
+    """Live trading with compounding equity.
+
+    Computes effective bankroll from wallet + realized P&L,
+    logs equity snapshot, then runs auto_execute with live TradeConfig.
+    """
+    from trading.equity import get_effective_bankroll, log_equity_snapshot
+    from trading.executor import _get_clob_client
+
+    client = _get_clob_client()
+    equity = get_effective_bankroll(client)
+    log_equity_snapshot(equity)
+
+    log.info(
+        "Live equity: bankroll=$%.2f, pnl=$%.2f, open=$%.2f, cap=$%.2f",
+        equity["effective_bankroll"],
+        equity["live_pnl"],
+        equity["open_positions_value"],
+        equity["daily_loss_cap"],
+    )
+
+    tc = TradeConfig(
+        mode="live",
+        bankroll=equity["effective_bankroll"],
+        max_lead_hours=config.LIVE_MAX_LEAD_HOURS,
+        excluded_cities=config.LIVE_EXCLUDED_CITIES,
+        daily_loss_cap=equity["daily_loss_cap"],
+        log_spreads=True,
+    )
+    return auto_execute("live", trade_config=tc)
 
 
 def _log_autoexec(run_id: str, mode: str, summary: dict):

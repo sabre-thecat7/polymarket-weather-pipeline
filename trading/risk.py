@@ -375,10 +375,14 @@ class RiskLimits:
     COOLDOWN_HOURS = 1  # Hours to pause after hitting SL limit
 
     def __init__(
-        self, position_mgr: Optional[PositionManager] = None, db_path: Optional[str] = None
+        self,
+        position_mgr: Optional[PositionManager] = None,
+        db_path: Optional[str] = None,
+        daily_loss_cap: Optional[float] = None,
     ):
         self.pm = position_mgr or PositionManager(db_path)
         self.db_path = self.pm.db_path
+        self._daily_loss_cap = daily_loss_cap or self.MAX_DAILY_LOSS
 
     def can_trade(self) -> tuple[bool, str]:
         """
@@ -420,10 +424,10 @@ class RiskLimits:
             daily_loss = float(row[0])
             n_losses = row[1]
 
-            if daily_loss < self.MAX_DAILY_LOSS:
+            if daily_loss < self._daily_loss_cap:
                 return False, (
                     f"daily loss ${daily_loss:.2f} exceeds limit "
-                    f"${self.MAX_DAILY_LOSS:.2f} ({n_losses} losing trades)"
+                    f"${self._daily_loss_cap:.2f} ({n_losses} losing trades)"
                 )
             return True, "ok"
         finally:
@@ -557,7 +561,7 @@ class RiskLimits:
                 "n_open": len(positions),
                 "deployed": round(sum(p["cost_basis"] for p in positions), 2),
                 "daily_loss_remaining": round(
-                    abs(self.MAX_DAILY_LOSS) - abs(float(row[2] or 0)), 2
+                    abs(self._daily_loss_cap) - abs(float(row[2] or 0)), 2
                 ),
             }
         finally:

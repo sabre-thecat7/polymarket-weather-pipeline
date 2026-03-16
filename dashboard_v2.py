@@ -91,6 +91,106 @@ def get_conn():
     return conn
 
 
+def load_live_portfolio():
+    """Load live (non-dry-run) portfolio summary from order_log."""
+    conn = get_conn()
+    try:
+        # Check if order_log exists and has needed columns
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "order_log" not in tables:
+            return None
+
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}
+        if "pnl" not in cols:
+            return None
+
+        resolved = conn.execute("""
+            SELECT COUNT(*) as n, COALESCE(SUM(size_usd), 0) as wagered,
+                   COALESCE(SUM(pnl), 0) as pnl,
+                   SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins,
+                   COALESCE(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0) as gross_wins,
+                   COALESCE(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END), 0) as gross_losses
+            FROM order_log
+            WHERE status NOT IN ('dry_run', 'intraday_exit') AND resolved = 1
+        """).fetchone()
+
+        pending = conn.execute("""
+            SELECT COUNT(*) as n, COALESCE(SUM(size_usd), 0) as wagered
+            FROM order_log
+            WHERE status NOT IN ('dry_run', 'intraday_exit')
+              AND (resolved IS NULL OR resolved = 0)
+        """).fetchone()
+
+        city_rows = conn.execute("""
+            SELECT city, COUNT(*) as n, SUM(size_usd) as wagered,
+                   SUM(pnl) as pnl, SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
+            FROM order_log
+            WHERE status NOT IN ('dry_run', 'intraday_exit') AND resolved = 1
+            GROUP BY city ORDER BY pnl DESC
+        """).fetchall()
+
+        by_side = conn.execute("""
+            SELECT side, COUNT(*) as n, COALESCE(SUM(size_usd), 0) as wagered,
+                   COALESCE(SUM(pnl), 0) as pnl,
+                   SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
+            FROM order_log
+            WHERE status NOT IN ('dry_run', 'intraday_exit') AND resolved = 1
+            GROUP BY side
+        """).fetchall()
+
+        return {
+            "resolved": dict(resolved) if resolved else {},
+            "pending": dict(pending) if pending else {},
+            "by_side": {r["side"]: dict(r) for r in by_side},
+            "by_city": [dict(r) for r in city_rows],
+        }
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def load_live_equity_curve():
+    """Load equity curve from live_equity_log."""
+    conn = get_conn()
+    try:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "live_equity_log" not in tables:
+            return pd.DataFrame()
+
+        df = pd.read_sql_query("SELECT * FROM live_equity_log ORDER BY ts", conn)
+        return df
+    except Exception:
+        return pd.DataFrame()
+    finally:
+        conn.close()
+
+
+def load_spread_analysis():
+    """Load spread log data for analysis."""
+    conn = get_conn()
+    try:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "spread_log" not in tables:
+            return pd.DataFrame()
+
+        df = pd.read_sql_query("SELECT * FROM spread_log ORDER BY ts DESC", conn)
+        return df
+    except Exception:
+        return pd.DataFrame()
+    finally:
+        conn.close()
+
+
 def load_portfolio_summary():
     """Load total portfolio state: resolved + pending orders from order_log."""
     conn = get_conn()
@@ -2148,6 +2248,298 @@ def _build_intraday_exit_section(exits, cal_df):
     )
 
 
+# ── Live Trading Tab Builder ──────────────────────────────────────────
+
+
+def _build_live_tab(live_portfolio, equity_df, spread_df):
+    """Build the Live Trading tab contents."""
+    from config import LIVE_BANKROLL_START
+
+    sections = []
+
+    # If no live data yet, show placeholder
+    if not live_portfolio or not live_portfolio.get("resolved"):
+        has_equity = not equity_df.empty if isinstance(equity_df, pd.DataFrame) else False
+        if not has_equity:
+            return html.Div(
+                [
+                    html.H5("Live Trading Pilot", className="section-header"),
+                    html.P(
+                        f"Starting bankroll: ${LIVE_BANKROLL_START:,.0f} | "
+                        "No live orders yet. Set LIVE_MODE=true to begin.",
+                        className="text-muted",
+                    ),
+                ],
+                className="p-3",
+            )
+
+    r = live_portfolio.get("resolved", {}) if live_portfolio else {}
+    p = live_portfolio.get("pending", {}) if live_portfolio else {}
+
+    n_resolved = r.get("n", 0)
+    total_pnl = r.get("pnl", 0) or 0
+    _ = r.get("wagered", 0) or 0
+    wins = r.get("wins", 0) or 0
+    gross_wins = r.get("gross_wins", 0) or 0
+    gross_losses = r.get("gross_losses", 0) or 0
+    n_pending = p.get("n", 0)
+    pending_wagered = p.get("wagered", 0) or 0
+
+    win_rate = (wins / n_resolved * 100) if n_resolved > 0 else 0
+    profit_factor = abs(gross_wins / gross_losses) if gross_losses else float("inf")
+    total_equity = LIVE_BANKROLL_START + total_pnl
+
+    # Wallet card + KPIs
+    kpi_data = [
+        ("Starting Bankroll", f"${LIVE_BANKROLL_START:,.0f}", ""),
+        ("Realized P&L", f"${total_pnl:+,.2f}", f"{n_resolved} resolved"),
+        (
+            "Total Equity",
+            f"${total_equity:,.2f}",
+            f"{(total_equity / LIVE_BANKROLL_START - 1) * 100:+.1f}% ROI"
+            if LIVE_BANKROLL_START > 0
+            else "",
+        ),
+        ("Win Rate", f"{win_rate:.0f}%", f"{wins}W / {n_resolved - wins}L"),
+        (
+            "Profit Factor",
+            f"{profit_factor:.2f}" if profit_factor < 100 else "N/A",
+            f"+${gross_wins:,.0f} / -${abs(gross_losses):,.0f}",
+        ),
+        ("Pending", f"${pending_wagered:,.0f}", f"{n_pending} orders"),
+    ]
+
+    kpi_row = dbc.Row(
+        [
+            dbc.Col(
+                html.Div(
+                    [
+                        html.Div(label, className="kpi-label text-muted"),
+                        html.Div(
+                            value,
+                            className="kpi-value",
+                            style={
+                                "color": "#00CC96"
+                                if "+" in value
+                                else ("#FF6B6B" if "-" in value and "$" in value else "white")
+                            },
+                        ),
+                        html.Div(sub, className="kpi-sub text-muted"),
+                    ],
+                    className="kpi-card p-3 text-center",
+                ),
+                xs=6,
+                md=2,
+            )
+            for label, value, sub in kpi_data
+        ],
+        className="mb-3",
+    )
+    sections.append(kpi_row)
+
+    # Equity curve from live_equity_log
+    if isinstance(equity_df, pd.DataFrame) and not equity_df.empty:
+        fig = go.Figure()
+        fig.add_trace(
+            go.Scatter(
+                x=equity_df["ts"],
+                y=equity_df["total_equity"],
+                mode="lines+markers",
+                name="Total Equity",
+                line=dict(color="#636EFA", width=2),
+            )
+        )
+        if "effective_bankroll" in equity_df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=equity_df["ts"],
+                    y=equity_df["effective_bankroll"],
+                    mode="lines",
+                    name="Effective Bankroll",
+                    line=dict(color="#00CC96", width=1, dash="dash"),
+                )
+            )
+        fig.update_layout(
+            **CHART_LAYOUT,
+            title="Live Equity Curve",
+            yaxis_title="USD",
+            yaxis_tickprefix="$",
+        )
+        sections.append(
+            dbc.Row(
+                dbc.Col(
+                    dcc.Graph(figure=fig, config=GRAPH_CONFIG, style=GRAPH_STYLE),
+                    xs=12,
+                    className="mb-3",
+                )
+            )
+        )
+
+    # City P&L table
+    if live_portfolio and live_portfolio.get("by_city"):
+        city_df = pd.DataFrame(live_portfolio["by_city"])
+        if not city_df.empty:
+            city_table = dash_table.DataTable(
+                data=city_df.to_dict("records"),
+                columns=[
+                    {"name": "City", "id": "city"},
+                    {"name": "Orders", "id": "n"},
+                    {
+                        "name": "Wagered",
+                        "id": "wagered",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(0),
+                    },
+                    {
+                        "name": "P&L",
+                        "id": "pnl",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {"name": "Wins", "id": "wins"},
+                ],
+                **DATATABLE_STYLE,
+                style_data_conditional=[
+                    {"if": {"filter_query": "{pnl} > 0", "column_id": "pnl"}, "color": "#00CC96"},
+                    {"if": {"filter_query": "{pnl} < 0", "column_id": "pnl"}, "color": "#FF6B6B"},
+                ],
+            )
+            sections.append(html.H6("P&L by City", className="mt-3 mb-2"))
+            sections.append(city_table)
+
+    # Spread analysis section
+    if isinstance(spread_df, pd.DataFrame) and not spread_df.empty:
+        sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+        sections.append(html.H6("Spread & Slippage Analysis", className="mt-3 mb-2"))
+
+        filled = spread_df[spread_df["status"] == "filled"]
+        n_placed = len(spread_df)
+        n_filled = len(filled)
+        avg_spread = spread_df["spread"].mean() if "spread" in spread_df.columns else 0
+        avg_slippage = (
+            filled["slippage"].mean() if not filled.empty and "slippage" in filled.columns else 0
+        )
+
+        spread_kpis = dbc.Row(
+            [
+                dbc.Col(
+                    html.Div(
+                        [
+                            html.Div("Avg Spread", className="kpi-label text-muted"),
+                            html.Div(
+                                f"${avg_spread:.3f}" if avg_spread else "N/A", className="kpi-value"
+                            ),
+                        ],
+                        className="kpi-card p-3 text-center",
+                    ),
+                    xs=6,
+                    md=3,
+                ),
+                dbc.Col(
+                    html.Div(
+                        [
+                            html.Div("Avg Slippage", className="kpi-label text-muted"),
+                            html.Div(
+                                f"${avg_slippage:+.4f}" if avg_slippage else "N/A",
+                                className="kpi-value",
+                                style={
+                                    "color": "#FF6B6B"
+                                    if avg_slippage and avg_slippage > 0
+                                    else "#00CC96"
+                                },
+                            ),
+                        ],
+                        className="kpi-card p-3 text-center",
+                    ),
+                    xs=6,
+                    md=3,
+                ),
+                dbc.Col(
+                    html.Div(
+                        [
+                            html.Div("Fill Rate", className="kpi-label text-muted"),
+                            html.Div(
+                                f"{n_filled}/{n_placed}" if n_placed > 0 else "N/A",
+                                className="kpi-value",
+                            ),
+                        ],
+                        className="kpi-card p-3 text-center",
+                    ),
+                    xs=6,
+                    md=3,
+                ),
+            ],
+            className="mb-3",
+        )
+        sections.append(spread_kpis)
+
+        # Spread by city bar chart
+        if "city" in spread_df.columns:
+            city_spread = (
+                spread_df.groupby("city")
+                .agg(
+                    avg_spread=("spread", "mean"),
+                    avg_slippage=("slippage", "mean"),
+                    count=("id", "count"),
+                )
+                .reset_index()
+                .sort_values("avg_spread", ascending=False)
+            )
+
+            if not city_spread.empty:
+                fig_spread = px.bar(
+                    city_spread,
+                    x="city",
+                    y="avg_spread",
+                    title="Average Spread by City",
+                    color_discrete_sequence=["#636EFA"],
+                )
+                fig_spread.update_layout(**CHART_LAYOUT, yaxis_tickprefix="$")
+                sections.append(
+                    dbc.Row(
+                        dbc.Col(
+                            dcc.Graph(figure=fig_spread, config=GRAPH_CONFIG, style=GRAPH_STYLE),
+                            xs=12,
+                            md=6,
+                            className="mb-3",
+                        )
+                    )
+                )
+
+        # Recent fills table
+        recent = spread_df.head(20)
+        if not recent.empty:
+            display_cols = [
+                "ts",
+                "city",
+                "bucket",
+                "side",
+                "signal_price",
+                "fill_price",
+                "slippage",
+                "spread",
+                "status",
+            ]
+            avail_cols = [c for c in display_cols if c in recent.columns]
+            recent_display = recent[avail_cols].copy()
+            for col in ["signal_price", "fill_price", "slippage", "spread"]:
+                if col in recent_display.columns:
+                    recent_display[col] = recent_display[col].apply(
+                        lambda x: f"${x:.4f}" if pd.notna(x) else "—"
+                    )
+            sections.append(html.H6("Recent Spread Log", className="mt-3 mb-2"))
+            sections.append(
+                dash_table.DataTable(
+                    data=recent_display.to_dict("records"),
+                    columns=[{"name": c.replace("_", " ").title(), "id": c} for c in avail_cols],
+                    **DATATABLE_STYLE,
+                    page_size=10,
+                )
+            )
+
+    return html.Div(sections, className="p-2")
+
+
 # ── Dash App ─────────────────────────────────────────────────────────
 
 app = dash.Dash(
@@ -2164,6 +2556,9 @@ EXIT_SUMMARY, EXIT_TRADES, EXIT_EQUITY = load_exit_strategy_analysis()
 CALIBRATION = load_calibration_data()
 DELTA_CAL = load_delta_calibration()
 INTRADAY_EXITS = load_intraday_exits()
+LIVE_PORTFOLIO = load_live_portfolio()
+LIVE_EQUITY = load_live_equity_curve()
+SPREAD_DATA = load_spread_analysis()
 
 
 def build_layout():
@@ -2176,13 +2571,19 @@ def build_layout():
         EXIT_EQUITY, \
         CALIBRATION, \
         DELTA_CAL, \
-        INTRADAY_EXITS
+        INTRADAY_EXITS, \
+        LIVE_PORTFOLIO, \
+        LIVE_EQUITY, \
+        SPREAD_DATA
     PORTFOLIO = load_portfolio_summary()
     PENDING = load_pending_orders()
     EXIT_SUMMARY, EXIT_TRADES, EXIT_EQUITY = load_exit_strategy_analysis()
     CALIBRATION = load_calibration_data()
     DELTA_CAL = load_delta_calibration()
     INTRADAY_EXITS = load_intraday_exits()
+    LIVE_PORTFOLIO = load_live_portfolio()
+    LIVE_EQUITY = load_live_equity_curve()
+    SPREAD_DATA = load_spread_analysis()
 
     n_exit = EXIT_SUMMARY["n_trades"] if EXIT_SUMMARY else 0
     n_pending = len(PENDING)
@@ -2192,52 +2593,9 @@ def build_layout():
 
     last_update = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
 
-    return dbc.Container(
+    # Build the dry-run tab content (existing layout)
+    dry_run_content = html.Div(
         [
-            # Auto-refresh every 5 minutes
-            dcc.Interval(id="auto-refresh", interval=5 * 60 * 1000, n_intervals=0),
-            # CSS
-            html.Div(style={"display": "none"}, id="_css"),
-            dcc.Markdown(f"<style>{CUSTOM_CSS}</style>", dangerously_allow_html=True),
-            # ── Header ──
-            dbc.Row(
-                [
-                    dbc.Col(
-                        [
-                            html.H3("Weather Trading Dashboard", className="mb-0 mt-3"),
-                            html.P(
-                                f"{r['n']} resolved orders | {n_exit} exit analysis trades | "
-                                f"{n_pending} pending  |  Updated {last_update}",
-                                className="text-muted mb-0",
-                            ),
-                        ],
-                        xs=12,
-                        md=8,
-                    ),
-                    dbc.Col(
-                        [
-                            html.Div(
-                                [
-                                    html.Span("Bankroll ", className="text-muted"),
-                                    html.Span(f"${BANKROLL:,.0f}", className="text-info fw-bold"),
-                                    html.Span(
-                                        f"  |  Exposure {MAX_PORTFOLIO_EXPOSURE:.0%}",
-                                        className="text-muted",
-                                    ),
-                                    html.Span(
-                                        f"  |  MAX_EDGE {MAX_EDGE:.0%}", className="text-muted"
-                                    ),
-                                ],
-                                className="text-end mt-3",
-                            ),
-                        ],
-                        xs=12,
-                        md=4,
-                    ),
-                ],
-                className="mb-3",
-            ),
-            html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
             # ── Dry-Run Portfolio (from order_log) ──
             _build_portfolio_section(PORTFOLIO),
             # ── Exit Strategy Analysis ──
@@ -2459,6 +2817,68 @@ def build_layout():
                 ]
             ),
             html.Div(className="mb-4"),
+        ]
+    )  # end dry_run_content
+
+    # Build live tab content
+    live_content = _build_live_tab(LIVE_PORTFOLIO, LIVE_EQUITY, SPREAD_DATA)
+
+    return dbc.Container(
+        [
+            # Auto-refresh every 5 minutes
+            dcc.Interval(id="auto-refresh", interval=5 * 60 * 1000, n_intervals=0),
+            # CSS
+            html.Div(style={"display": "none"}, id="_css"),
+            dcc.Markdown(f"<style>{CUSTOM_CSS}</style>", dangerously_allow_html=True),
+            # ── Header ──
+            dbc.Row(
+                [
+                    dbc.Col(
+                        [
+                            html.H3("Weather Trading Dashboard", className="mb-0 mt-3"),
+                            html.P(
+                                f"{r['n']} resolved orders | {n_exit} exit analysis trades | "
+                                f"{n_pending} pending  |  Updated {last_update}",
+                                className="text-muted mb-0",
+                            ),
+                        ],
+                        xs=12,
+                        md=8,
+                    ),
+                    dbc.Col(
+                        [
+                            html.Div(
+                                [
+                                    html.Span("Bankroll ", className="text-muted"),
+                                    html.Span(f"${BANKROLL:,.0f}", className="text-info fw-bold"),
+                                    html.Span(
+                                        f"  |  Exposure {MAX_PORTFOLIO_EXPOSURE:.0%}",
+                                        className="text-muted",
+                                    ),
+                                    html.Span(
+                                        f"  |  MAX_EDGE {MAX_EDGE:.0%}", className="text-muted"
+                                    ),
+                                ],
+                                className="text-end mt-3",
+                            ),
+                        ],
+                        xs=12,
+                        md=4,
+                    ),
+                ],
+                className="mb-3",
+            ),
+            html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
+            # ── Top-level Tabs: Dry Run / Live ──
+            dbc.Tabs(
+                [
+                    dbc.Tab(dry_run_content, label=f"Dry Run (${BANKROLL:,.0f})"),
+                    dbc.Tab(
+                        live_content, label=f"Live Trading (${config.LIVE_BANKROLL_START:,.0f})"
+                    ),
+                ],
+                className="mb-3",
+            ),
         ],
         fluid=True,
         style={"maxWidth": "1400px", "margin": "0 auto"},

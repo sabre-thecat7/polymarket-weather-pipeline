@@ -188,6 +188,50 @@ def _log_order(
         conn.commit()
 
 
+def _log_spread(
+    city,
+    market_date,
+    bucket,
+    side,
+    token_id,
+    best_bid,
+    best_ask,
+    spread,
+    signal_price,
+    fill_price=None,
+    slippage=None,
+    order_id=None,
+):
+    """Write pre-trade spread to spread_log."""
+    try:
+        with open_db() as conn:
+            conn.execute(
+                """INSERT INTO spread_log
+                   (city, market_date, bucket, side, token_id,
+                    best_bid, best_ask, spread, signal_price,
+                    fill_price, slippage, order_id, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    city,
+                    market_date,
+                    bucket,
+                    side,
+                    token_id,
+                    best_bid,
+                    best_ask,
+                    spread,
+                    signal_price,
+                    fill_price,
+                    slippage,
+                    order_id,
+                    "filled" if fill_price is not None else "placed",
+                ],
+            )
+            conn.commit()
+    except Exception as e:
+        log.warning("Failed to log spread: %s", e)
+
+
 def check_spread(client, token_id, price, side, label=""):
     """Check bid/ask spread and validate order price against the book.
 
@@ -256,6 +300,7 @@ def execute_signal(
     min_edge=None,
     city="NYC",
     lead_hours=None,
+    log_spreads=False,
 ):
     """
     Place a single order based on a signal.
@@ -412,6 +457,18 @@ def execute_signal(
                     f"  Book: bid=${book['best_bid']:.3f} ask=${book['best_ask']:.3f} "
                     f"spread=${book['spread']:.3f}"
                 )
+                if log_spreads:
+                    _log_spread(
+                        city,
+                        target_date,
+                        bucket,
+                        side,
+                        token_id,
+                        book.get("best_bid", 0),
+                        book.get("best_ask", 0),
+                        book.get("spread", 0),
+                        price,
+                    )
 
     print(
         f"  {'[DRY] ' if dry_run else ''}ORDER: {city:<10} {side} {bucket}  "
@@ -456,6 +513,20 @@ def execute_signal(
         resp = client.post_order(order, OrderType.GTC)
         order_id = resp.get("orderID", resp.get("id", str(resp)))
         print(f"         → Order placed: {order_id}")
+        # Update spread_log with order_id
+        if log_spreads:
+            try:
+                with open_db() as sconn:
+                    sconn.execute(
+                        "UPDATE spread_log SET order_id = ? "
+                        "WHERE city = ? AND market_date = ? AND bucket = ? "
+                        "AND side = ? AND order_id IS NULL "
+                        "ORDER BY id DESC LIMIT 1",
+                        [order_id, city, target_date, bucket, side],
+                    )
+                    sconn.commit()
+            except Exception as e:
+                log.warning("Failed to update spread_log order_id: %s", e)
         _log_order(
             target_date,
             bucket,

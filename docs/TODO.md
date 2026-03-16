@@ -11,6 +11,11 @@
 > **Strategy tuning (2026-03-15)**: MAX_EDGE 0.40→0.10 (model overconfident above 10%), T4 YES disabled (0% win rate for NYC/Atlanta/Seattle). WU daily collector added to scheduler (08:00 UTC).
 > **#45 and #46 COMPLETE**: Intraday position management wired (#45). WU daily cross-check added (#46). 14 new tests.
 > **Health check (2026-03-15)**: Code audit CLEAN. Integration test 53/54 pass (Buenos Aires °F unit bug). Ensemble collector stale. Both dashboards needed (v2=trading, backtest=model analytics).
+>
+> **V1 vs V2 validation (2026-03-15)**: Compared regression coefficients for all 21 cities — models match (20/21 same model set, coefficients within expected drift from 7% more V2 training data). Mar 15 D-0 predictions: 13/14 cities within 2°, mean 1.11° diff. V2 validated as running same algorithm.
+> **V2 intraday narrowing (2026-03-15)**: Wired `narrow_posterior()` + `decay_curve` into V2 signal engine. On station_sync events, reads `max_so_far` from `pm:obs:{city}`, narrows morning posterior, emits signals. Closes biggest V2 gap (Priority 1 signal type was missing).
+> **Strategy adjustments (2026-03-15)**: D-1 edge threshold raised 3%→8% (D-1 lotto 0% win rate, -$3,206). Atlanta allocation halved 2%→1% (34% hit rate, -$3,308 P&L). NYC raised 2%→3%. Dashboard: added Sharpe ratio, max drawdown, compounding scenarios (6 simulations).
+> **Spot-check tool (2026-03-15)**: Built resolution source comparison in dry_pnl.py — checks Polymarket vs WU vs station for any city-date. Wired into health agent. Found 21 disagreements (all station vs PM+WU except Toronto Mar 15).
 
 ---
 
@@ -253,18 +258,15 @@ V1 keeps running unchanged. V2 components stand up alongside, read-only.
 ### #25. Validate V2 Phase 1 — IN PROGRESS
 - **Priority**: CRITICAL — gates Phase 2
 - **Blocked by**: #22, #24
-- **Status**: V2 running (PID 95356), actively producing signals. 116K+ signals in v2_signals table. 22,804 signals on Mar 15 across 12 cities. Process state SN (macOS power management, not a stall — signal output confirms cycling).
-- **Known issue**: Redis heartbeat key empty (cosmetic — signal output proves liveness). Fix in Wave 8 #35.
-- **Next steps**:
-  1. Run `python -m scripts.validate_v1_v2` to compare V1 vs V2 signal match rate
-  2. Investigate 28% signal match (from prior /validate run) — may be timing, debounce, or threshold differences
-  3. Check V2 health via `/health` periodically (heartbeat + signal freshness)
-- **Validation (48+ hours)**:
-  - [ ] V2 signals match V1 dry-run orders within 1 signal
+- **Status**: V2 running, actively producing signals. 116K+ signals in v2_signals table. Process healthy (heartbeat 20s age, SN state = normal macOS I/O sleep).
+- **V1 vs V2 coefficient comparison (2026-03-15)**: All 21 cities compared. Model set matches 20/21 (Seattle: V1 has HRRR in global, V2 doesn't — marginal 49.5% vs 50% threshold, both have HRRR in per-lead D-0). Intercept Δ mean=1.35, residual_std Δ mean=0.30, delta identical. Differences from V2 having ~7% more training data.
+- **V1 vs V2 prediction comparison (Mar 15 D-0)**: 13/14 cities within 2°, mean μ diff=1.11°. Same top bucket for all international cities. US cities: occasional 1-bucket shift (normal coefficient drift). Singapore only outlier (2.33°C) — same top bucket regardless.
+- **Intraday narrowing**: Added to V2 signal engine (2026-03-15). Station events now trigger `narrow_posterior()` with obs data from Redis.
+- **Remaining validation**:
+  - [ ] V2 intraday signals match V1 for same obs data
   - [ ] V2 signal latency < 5s from data event to signal
-  - [ ] Redis state matches SQLite state
-- **V2 running since**: ~2026-03-15 (restarted, PID 95356)
-- **Target validation complete**: ~2026-03-17
+  - [ ] Run V2 with intraday for 48h, compare signal output quality
+- **Target validation complete**: ~2026-03-18
 
 ---
 

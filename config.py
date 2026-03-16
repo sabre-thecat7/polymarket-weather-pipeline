@@ -18,6 +18,14 @@ DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 MIN_CALIBRATION_SAMPLES = 30
 BANKROLL = 10_000.0
 
+# ── Live trading pilot ─────────────────────────────────────────────
+LIVE_BANKROLL_START = 500.0
+LIVE_COMPOUNDING = True
+LIVE_MAX_EXPOSURE = 0.80
+LIVE_DAILY_LOSS_PCT = 0.05  # 5% of current equity
+LIVE_MAX_LEAD_HOURS = 24  # D-0 + D-1 only
+LIVE_EXCLUDED_CITIES = {"Hong Kong"}  # No live market
+
 # Intraday position management
 INTRADAY_NO_FLOOR_EXIT = False  # Disabled: simulation shows NO_floor exits are -EV
 

@@ -287,6 +287,25 @@ def _manage_live_exits(city, target_date, signal_by_bucket, max_so_far):
             )
 
 
+def run_auto_execute_live():
+    """Live trading autoexec with compounding equity. Gated by LIVE_MODE=true."""
+    if os.environ.get("LIVE_MODE", "").lower() != "true":
+        return
+    try:
+        from trading.autoexec import auto_execute_live
+
+        result = auto_execute_live()
+        n_orders = len(result.get("orders", []))
+        if n_orders or result.get("risk_blocked"):
+            log.info(
+                "Autoexec LIVE: %d orders, blocked=%s",
+                n_orders,
+                result.get("risk_blocked", "no"),
+            )
+    except Exception as e:
+        log.error("Auto-execute LIVE failed: %s", e)
+
+
 def run_metar_intraday():
     """Fetch METARs for all 21 cities; trigger intraday signals on running max changes."""
     global _last_running_max, _morning_prior_cache
@@ -556,6 +575,7 @@ def main():
     scheduler.add_job(collect_markets, "interval", minutes=3, id="markets")
     scheduler.add_job(run_metar_intraday, "interval", minutes=2, id="metar_intraday")
     scheduler.add_job(run_auto_execute, "interval", minutes=30, id="autoexec")
+    scheduler.add_job(run_auto_execute_live, "interval", minutes=30, id="autoexec_live")
     scheduler.add_job(run_d0_fast, "interval", minutes=5, id="d0_fast")
     scheduler.add_job(
         run_hrrr_morning,
@@ -573,9 +593,11 @@ def main():
     log.info(
         "  forecasts: every 60m | ensembles: every 6h | stations: every 15m | markets: every 3m"
     )
+    live_mode = os.environ.get("LIVE_MODE", "false").lower()
     log.info(
-        "  metar_intraday: every 2m | autoexec: every 30m (mode=%s) | d0_fast: every 5m",
+        "  metar_intraday: every 2m | autoexec: every 30m (mode=%s) | d0_fast: every 5m | live: %s",
         autoexec_mode,
+        live_mode,
     )
     log.info(
         "  hrrr_morning: 8:15-12:15 ET | wu_daily: 08:00 UTC | wu_cross_check: 09:00 UTC | portfolio_sim: 09:30 UTC"

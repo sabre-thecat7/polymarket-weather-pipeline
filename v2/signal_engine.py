@@ -34,6 +34,9 @@ log = logging.getLogger(__name__)
 # Minimum edge thresholds by lead
 MIN_EDGE = {0: 0.08, 24: 0.05, 48: 0.03}
 
+# Intraday narrowing: minimum edge to emit a narrowed signal
+_INTRADAY_MIN_EDGE = 0.01
+
 # Debounce: don't re-run signals for same city+date within this window
 _DEBOUNCE_SECONDS = 30
 
@@ -119,6 +122,15 @@ class SignalEngine:
             stale = [k for k, ts in self._last_run.items() if now_ts - ts > 172800]
             for k in stale:
                 del self._last_run[k]
+
+        # Station events trigger intraday narrowing for today (D-0)
+        is_station_event = "station" in stream
+        if is_station_event:
+            today_str = now_local.date().isoformat()
+            try:
+                await self._generate_intraday_signals(city, today_str)
+            except Exception:
+                log.exception("Intraday signal generation failed: %s %s", city, today_str)
 
         for target_date in target_dates:
             debounce_key = f"{city}:{target_date}"
@@ -289,6 +301,188 @@ class SignalEngine:
                 signals[0]["edge"] * 100,
             )
             await self._log_signals(city, target_date, lead_hours, signals, prediction, trigger)
+
+    async def _generate_intraday_signals(self, city: str, target_date: str):
+        """Generate intraday narrowed signals for D-0 using station obs from Redis.
+
+        Reads max_so_far from pm:obs:{city}, applies posterior narrowing
+        (truncation + decay curve), and emits signals where the narrowed
+        posterior diverges from market prices.
+        """
+        from models.bayesian_temp import narrow_posterior
+        from models.decay_curve import get_decay_alpha
+
+        if not self.model_server.is_loaded(city):
+            return
+
+        # Read station obs from Redis
+        obs_key = v2cfg.KEY_OBS.format(city=city)
+        obs_data = await self.redis.hgetall(obs_key)
+        if not obs_data or not obs_data.get("max_so_far"):
+            return
+
+        try:
+            max_so_far = float(obs_data["max_so_far"])
+        except (ValueError, TypeError):
+            return
+
+        # Debounce: 30s for intraday too
+        debounce_key = f"intraday:{city}:{target_date}"
+        now_ts = datetime.now(timezone.utc).timestamp()
+        if debounce_key in self._last_run:
+            if now_ts - self._last_run[debounce_key] < _DEBOUNCE_SECONDS:
+                return
+        self._last_run[debounce_key] = now_ts
+
+        # Get city local time
+        tz = ZoneInfo(config.CITIES[city]["tz"])
+        now_local = datetime.now(tz)
+        hour_local = now_local.hour
+        minute = now_local.minute
+
+        # Load market prices from Redis
+        market_key = v2cfg.KEY_MARKET.format(city=city, date=target_date)
+        market_prices = await self.redis.hgetall(market_key)
+        if not market_prices:
+            return
+
+        # Build bucket list
+        buckets = []
+        for label, price_str in market_prices.items():
+            try:
+                yes_price = float(price_str)
+            except (ValueError, TypeError):
+                continue
+            lo, hi = parse_bucket_boundaries(label, None)
+            if lo == 0 and hi == 0:
+                continue
+            short = _short_label(label)
+            buckets.append(
+                {"label": label, "short": short, "lo": lo, "hi": hi, "yes_price": yes_price}
+            )
+
+        if not buckets:
+            return
+
+        # Get morning posterior from model (or cache)
+        model_buckets = [(b["label"], b["lo"], b["hi"]) for b in buckets]
+
+        # Load forecasts for morning prediction
+        forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
+        forecasts = await self.redis.hgetall(forecast_key)
+        if not forecasts:
+            return
+        forecasts_f = {}
+        for model_name, temp_str in forecasts.items():
+            try:
+                forecasts_f[model_name] = float(temp_str)
+            except (ValueError, TypeError):
+                continue
+        if not forecasts_f:
+            return
+
+        ensemble_key = v2cfg.KEY_ENSEMBLE.format(city=city, date=target_date)
+        ensemble_data = await self.redis.hgetall(ensemble_key)
+        ensemble_spread = None
+        if ensemble_data and ensemble_data.get("spread"):
+            try:
+                ensemble_spread = float(ensemble_data["spread"])
+            except (ValueError, TypeError):
+                pass
+
+        try:
+            prediction = self.model_server.predict(
+                city,
+                forecasts_f,
+                target_date,
+                0,
+                ensemble_spread=ensemble_spread,
+                buckets=model_buckets,
+            )
+        except Exception:
+            log.exception("Intraday morning prediction failed: %s", city)
+            return
+
+        morning_probs = prediction["bucket_probs"]
+
+        # Apply posterior narrowing
+        narrowed_probs = narrow_posterior(
+            prior_probs=morning_probs,
+            bucket_bounds=model_buckets,
+            max_so_far=max_so_far,
+            hour_local=hour_local,
+            city=city,
+            minute=minute,
+        )
+
+        # Compute signals from narrowed posterior vs market
+        bankroll = config.BANKROLL
+        city_tier = _get_city_tier(city)
+        policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
+
+        signals = []
+        for b in buckets:
+            our_prob = narrowed_probs.get(b["label"], 0.0)
+            morning_prob = morning_probs.get(b["label"], 0.0)
+            mkt_prob = b["yes_price"]
+            edge = our_prob - mkt_prob
+            kelly = kelly_fraction(our_prob, mkt_prob)
+            side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
+
+            if side == "PASS" or abs(edge) < _INTRADAY_MIN_EDGE:
+                continue
+
+            # Tier side policy
+            if side == "YES":
+                if policy["yes_factor"] == 0.0:
+                    continue
+                yes_min = policy.get("yes_min_edge")
+                if yes_min and abs(edge) < yes_min:
+                    continue
+
+            raw_size = abs(kelly) * bankroll
+            entry_cost = mkt_prob if side == "YES" else (1.0 - mkt_prob)
+            size = tier_cap(side, entry_cost, raw_size, bankroll)
+            if side == "YES" and policy["yes_factor"] < 1.0:
+                size *= policy["yes_factor"]
+
+            is_truncated = our_prob == 0.0 and morning_prob > 0.0
+            is_floor = our_prob > morning_prob and b["lo"] <= max_so_far < b["hi"]
+
+            signals.append(
+                {
+                    "bucket": b["short"],
+                    "label": b["label"],
+                    "side": side,
+                    "our_prob": round(our_prob, 4),
+                    "mkt_prob": round(mkt_prob, 4),
+                    "edge": round(edge, 4),
+                    "kelly": round(kelly, 4),
+                    "size_usd": round(size, 2),
+                    "is_truncated": is_truncated,
+                    "is_floor": is_floor,
+                }
+            )
+
+        signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
+        signals = signals[:5]
+
+        if signals:
+            alpha = get_decay_alpha(hour_local, city, minute)
+            log.info(
+                "V2 intraday %s %s: max=%.1f α=%.2f %d signals, best=%s %s edge=%.1f%%",
+                city,
+                target_date,
+                max_so_far,
+                alpha,
+                len(signals),
+                signals[0]["side"],
+                signals[0]["bucket"],
+                signals[0]["edge"] * 100,
+            )
+            await self._log_signals(
+                city, target_date, 0, signals, prediction, f"intraday(max={max_so_far:.1f})"
+            )
 
     async def _log_signals(self, city, target_date, lead_hours, signals, prediction, trigger):
         """Write signals to v2_signals table for Phase 1 validation."""

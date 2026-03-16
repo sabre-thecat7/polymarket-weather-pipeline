@@ -170,6 +170,36 @@ CREATE INDEX IF NOT EXISTS idx_daily_station ON station_daily(station, date);
 CREATE INDEX IF NOT EXISTS idx_market_date ON market_snapshots(market_date, city, fetch_ts);
 CREATE INDEX IF NOT EXISTS idx_market_condition ON market_snapshots(condition_id, fetch_ts);
 CREATE INDEX IF NOT EXISTS idx_log_collector ON collector_log(collector, ts DESC);
+
+CREATE TABLE IF NOT EXISTS spread_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT DEFAULT (datetime('now')),
+    city TEXT NOT NULL,
+    market_date TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    side TEXT NOT NULL,
+    token_id TEXT,
+    best_bid REAL,
+    best_ask REAL,
+    spread REAL,
+    signal_price REAL,
+    fill_price REAL,
+    slippage REAL,
+    order_id TEXT,
+    status TEXT DEFAULT 'placed'
+);
+
+CREATE TABLE IF NOT EXISTS live_equity_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT DEFAULT (datetime('now')),
+    wallet_balance REAL,
+    realized_equity REAL,
+    effective_bankroll REAL,
+    open_positions_value REAL,
+    total_equity REAL,
+    daily_loss_cap REAL,
+    n_open_positions INTEGER
+);
 """
 
 

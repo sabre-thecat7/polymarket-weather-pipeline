@@ -189,7 +189,8 @@ Items flagged for review once we have sufficient sample size (currently 8 tradin
 |------|-----------|
 | Mar 12 | 21 cities enabled, tier policy active, δ calibrated for NYC ✅ |
 | Mar 15 | Dashboard rebuilt, exit strategy analysis, model improvements ✅ |
-| ~Mar 17 | V2 Phase 1 validation complete (#25) |
+| Mar 15 | V1/V2 validated (coefs match), intraday narrowing added to V2, D-1 threshold raised, Atlanta reduced, spot-check tool, compounding dashboard ✅ |
+| ~Mar 18 | V2 Phase 1 validation complete (#25, with intraday) |
 | ~Mar 20 | V2 Phase 2: async collectors + smart polling (#26-29) |
 | ~Apr 8 | 30 trading days — review watchlist items (expensive tier, Atlanta, compounding) |
 | ~Apr 14 | V2 Phase 3: OMS + execution layer (#30-34) |
