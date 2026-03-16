@@ -288,6 +288,12 @@ TIER_SIDE_POLICY = {
 }
 
 
+def _is_international(city: str) -> bool:
+    """Check if a city uses °C buckets (international, not US)."""
+    city_cfg = config.CITIES.get(city, {})
+    return city_cfg.get("temperature_unit", "celsius") == "celsius"
+
+
 def _get_city_tier(city: str) -> str:
     """Determine allocation tier for a city."""
     alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
@@ -433,6 +439,16 @@ def generate_signals(
             if factor != 1.0:
                 s["size_usd"] = round(s["size_usd"] * factor, 2)
                 s["raw_size"] = round(s["raw_size"] * factor, 2)
+
+    # International lotto NO filter: 0/7 win rate, structurally -EV.
+    # 1°C buckets are too tight — lotto NOs bet against the consensus bucket
+    # at <10¢ but the consensus is right ~75% of the time.
+    if _is_international(city):
+        for s in signals:
+            if s["side"] == "NO" and s["tier"] == "lotto":
+                s["side"] = "PASS"
+                s["size_usd"] = 0.0
+                s["tier"] = "-"
 
     # Sort by absolute edge descending.
     signals.sort(key=lambda s: abs(s["edge"]), reverse=True)

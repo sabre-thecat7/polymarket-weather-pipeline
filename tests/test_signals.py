@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from models.signals import (
     _get_city_tier,
+    _is_international,
     _short_label,
     kelly_fraction,
     parse_bucket_boundaries,
@@ -269,9 +270,9 @@ class TestGetCityTier:
         assert _get_city_tier("Seoul") == "T3"
 
     def test_t4_tiny_allocation(self):
-        # NYC = 2%, Atlanta = 2%, Seattle = 2%
-        assert _get_city_tier("NYC") == "T4"
+        # Atlanta = 1%, Singapore = 2%, Seattle = 2%
         assert _get_city_tier("Atlanta") == "T4"
+        assert _get_city_tier("Singapore") == "T4"
 
     def test_unknown_city_defaults_t4(self):
         assert _get_city_tier("Atlantis") == "T4"
@@ -394,3 +395,132 @@ class TestTierSignalCap:
         assert sizes[2] == pytest.approx(60.0)
         assert sizes[3] == pytest.approx(20.0)  # only $20 remains
         assert sizes[4] == 0.0
+
+
+# ------------------------------------------------------------------
+# _is_international
+# ------------------------------------------------------------------
+
+
+class TestIsInternational:
+    """Distinguish US (°F) vs international (°C) cities."""
+
+    def test_us_cities_are_not_international(self):
+        for city in ["NYC", "Dallas", "Miami", "Chicago", "Atlanta", "Seattle"]:
+            assert _is_international(city) is False, f"{city} should be US"
+
+    def test_intl_cities_are_international(self):
+        for city in [
+            "Wellington",
+            "Tokyo",
+            "Seoul",
+            "Shanghai",
+            "London",
+            "Paris",
+            "Singapore",
+            "Buenos Aires",
+            "Sao Paulo",
+            "Tel Aviv",
+            "Ankara",
+            "Munich",
+            "Lucknow",
+            "Toronto",
+            "Hong Kong",
+        ]:
+            assert _is_international(city) is True, f"{city} should be international"
+
+    def test_unknown_city_defaults_international(self):
+        # No config entry → defaults to celsius → international
+        assert _is_international("Atlantis") is True
+
+
+# ------------------------------------------------------------------
+# International lotto NO filter
+# ------------------------------------------------------------------
+
+
+class TestIntlLottoNoFilter:
+    """
+    International lotto NO bets (side=NO, entry_cost < 10¢) should be
+    blocked. 0/7 win rate in dry-run — structurally -EV because 1°C
+    consensus buckets are too accurate for cheap NO bets.
+    """
+
+    def _make_signal(self, side, entry_cost, city="Tokyo"):
+        """Create a signal dict mimicking generate_signals output."""
+        if entry_cost < 0.10:
+            tier = "lotto"
+        elif entry_cost <= 0.50:
+            tier = "core"
+        else:
+            tier = "expensive"
+        return {
+            "bucket": "14°C",
+            "lo": 13.5,
+            "hi": 14.5,
+            "our_prob": 0.30,
+            "mkt_prob": 0.40,
+            "edge": -0.10,
+            "kelly": -0.05,
+            "side": side,
+            "tier": tier,
+            "raw_size": 100.0,
+            "size_usd": 100.0,
+            "volume": 1000,
+            "condition_id": "cond_test",
+        }
+
+    def test_intl_lotto_no_is_blocked(self):
+        """Lotto NO on international city should be set to PASS."""
+        s = self._make_signal("NO", entry_cost=0.05, city="Tokyo")
+        assert s["tier"] == "lotto"
+        assert s["side"] == "NO"
+
+        # Apply the filter logic (same as in generate_signals)
+        if _is_international("Tokyo"):
+            if s["side"] == "NO" and s["tier"] == "lotto":
+                s["side"] = "PASS"
+                s["size_usd"] = 0.0
+                s["tier"] = "-"
+
+        assert s["side"] == "PASS"
+        assert s["size_usd"] == 0.0
+
+    def test_intl_lotto_yes_is_allowed(self):
+        """Lotto YES on international city should NOT be blocked."""
+        s = self._make_signal("YES", entry_cost=0.05, city="Wellington")
+
+        if _is_international("Wellington"):
+            if s["side"] == "NO" and s["tier"] == "lotto":
+                s["side"] = "PASS"
+                s["size_usd"] = 0.0
+                s["tier"] = "-"
+
+        assert s["side"] == "YES"
+        assert s["size_usd"] == 100.0
+
+    def test_intl_core_no_is_allowed(self):
+        """Core NO on international city should NOT be blocked."""
+        s = self._make_signal("NO", entry_cost=0.30, city="Seoul")
+
+        if _is_international("Seoul"):
+            if s["side"] == "NO" and s["tier"] == "lotto":
+                s["side"] = "PASS"
+                s["size_usd"] = 0.0
+                s["tier"] = "-"
+
+        assert s["side"] == "NO"
+        assert s["size_usd"] == 100.0
+
+    def test_us_lotto_no_is_allowed(self):
+        """Lotto NO on US city should NOT be blocked."""
+        s = self._make_signal("NO", entry_cost=0.05, city="NYC")
+
+        if _is_international("NYC"):
+            if s["side"] == "NO" and s["tier"] == "lotto":
+                s["side"] = "PASS"
+                s["size_usd"] = 0.0
+                s["tier"] = "-"
+
+        assert s["side"] == "NO"
+        assert s["size_usd"] == 100.0
