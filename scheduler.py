@@ -77,17 +77,16 @@ def run_d0_fast():
             return
 
         client = None if dry_run else _get_clob_client()
-        today = (
-            __import__("datetime")
-            .datetime.now(__import__("zoneinfo").ZoneInfo("America/New_York"))
-            .strftime("%Y-%m-%d")
-        )
 
         # All cities with station observations
         tracker_cities = [name for name, cfg in config.CITIES.items() if cfg.get("stations")]
 
         n_orders = 0
         for city in tracker_cities:
+            # Use per-city timezone for D-0 date (Asian cities may be a day ahead of NYC)
+            city_cfg = config.CITIES.get(city, {})
+            city_tz = __import__("zoneinfo").ZoneInfo(city_cfg.get("tz", "America/New_York"))
+            today = __import__("datetime").datetime.now(city_tz).strftime("%Y-%m-%d")
             result = live_signals(today, city=city)
             if "error" in result or not result.get("actionable"):
                 continue

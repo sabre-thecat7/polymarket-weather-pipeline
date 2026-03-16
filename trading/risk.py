@@ -473,10 +473,17 @@ class RiskLimits:
                 try:
                     last_sl = datetime.strptime(last_sl_ts, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
-                    last_sl = datetime.fromisoformat(last_sl_ts)
+                    last_sl = datetime.fromisoformat(last_sl_ts.replace("Z", "+00:00"))
+                # Ensure UTC-aware for correct cooldown comparison
+                if last_sl.tzinfo is None:
+                    from datetime import timezone
+
+                    last_sl = last_sl.replace(tzinfo=timezone.utc)
+
+                from datetime import timezone
 
                 cooldown_end = last_sl + timedelta(hours=self.COOLDOWN_HOURS)
-                now = datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+                now = datetime.now(timezone.utc)
                 if now < cooldown_end:
                     remaining = (cooldown_end - now).total_seconds() / 60
                     return False, (

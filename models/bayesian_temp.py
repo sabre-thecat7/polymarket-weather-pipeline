@@ -1069,11 +1069,16 @@ class BayesianTempModel:
                     try:
                         last_fetch = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
                     except ValueError:
-                        last_fetch = datetime.fromisoformat(row[0])
+                        last_fetch = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
+                    # Ensure both sides are UTC-aware for correct comparison
+                    if last_fetch.tzinfo is None:
+                        from datetime import timezone
 
-                    age_hours = (
-                        datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None) - last_fetch
-                    ).total_seconds() / 3600
+                        last_fetch = last_fetch.replace(tzinfo=timezone.utc)
+
+                    from datetime import timezone
+
+                    age_hours = (datetime.now(timezone.utc) - last_fetch).total_seconds() / 3600
                     if age_hours > STALE_THRESHOLD_HOURS:
                         factors[model] = DEWEIGHT_FACTOR
                         log.warning(

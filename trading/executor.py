@@ -278,25 +278,19 @@ def check_spread(client, token_id, price, side, label=""):
     if not bids and not asks:
         return False, "empty order book — no bids or asks", info
 
-    # For BUY orders: don't buy above best ask (overpaying)
-    if side.upper() in ("BUY", "YES"):
+    # Both YES and NO orders are BUY orders on Polymarket CLOB.
+    # YES: buy YES token at mkt_prob price
+    # NO: buy NO token at (1 - mkt_prob) price
+    if side.upper() in ("BUY", "YES", "NO"):
         if best_ask > 0 and price > best_ask * 1.05:
             return False, (f"buy price ${price:.3f} > 105% of best ask ${best_ask:.3f}"), info
-        # Don't buy into a penny-ask market with no real liquidity
-        if best_bid < 0.01 and price > 0.10:
+        # Don't buy into a completely empty book (no exit liquidity)
+        if not bids and price > 0.10:
             return (
                 False,
-                (f"bid side is empty (best_bid=${best_bid:.3f}) — no exit liquidity"),
+                ("no bids on book — no exit liquidity"),
                 info,
             )
-
-    # For SELL orders: don't sell below best bid (giving away value)
-    if side.upper() in ("SELL", "NO"):
-        if best_bid > 0 and price < best_bid * 0.50:
-            return False, (f"sell price ${price:.3f} < 50% of best bid ${best_bid:.3f}"), info
-        # Don't sell into a penny-bid market
-        if best_bid < 0.02:
-            return False, (f"best bid is ${best_bid:.3f} — refusing to sell into penny bids"), info
 
     return True, "ok", info
 
