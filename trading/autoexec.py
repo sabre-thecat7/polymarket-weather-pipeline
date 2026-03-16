@@ -556,7 +556,7 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
         city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         city_budget = tc_bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
         # Subtract what this city already has deployed (DB + this loop)
-        db_city_deployed = _load_city_deployed_capital(config.DB_PATH, city, target_date)
+        db_city_deployed = _load_city_deployed_capital(config.DB_PATH, city, target_date, mode=mode)
         loop_city_spent = loop_deployed_by_city_date.get((city, target_date), 0.0)
         city_remaining = max(0.0, city_budget - db_city_deployed - loop_city_spent)
 
@@ -579,6 +579,7 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
                 extra_deployed=loop_deployed_by_date.get(target_date, 0.0),
                 max_city_spend=city_remaining,
                 model=cached_model,
+                mode=mode,
             )
         except Exception as e:
             log.error("Signal generation failed for %s %s: %s", city, target_date, e)

@@ -185,20 +185,21 @@ def tier_cap(side: str, entry_cost: float, kelly_size: float, bankroll: float) -
         return min(kelly_size, bankroll * 0.06)
 
 
-def _load_deployed_capital(db_path: str, target_date: Optional[str] = None) -> float:
+def _load_deployed_capital(
+    db_path: str, target_date: Optional[str] = None, mode: str = "dry"
+) -> float:
     """
     Sum capital deployed for a specific market date.
 
-    Live positions always count (real money at risk).
-    For dry-run orders, only count the target market date to prevent
-    budget snowball: each market date gets its own independent budget.
+    mode="dry": count dry-run orders (for dry-run budget tracking).
+    mode="live": count only live positions (ignore dry-run orders).
     """
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout=5000")
     try:
         total = 0.0
 
-        # Live positions (real money — count for the target date if specified)
+        # Live positions (real money — always count in live mode)
         exists = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
         ).fetchone()
@@ -210,39 +211,57 @@ def _load_deployed_capital(db_path: str, target_date: Optional[str] = None) -> f
                 params.append(target_date)
             total += float(conn.execute(query, params).fetchone()[0])
 
-        # Unresolved dry-run orders: scoped to target date so each
-        # market date (D-0, D-1, D-2) has an independent budget.
-        exists = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
-        ).fetchone()
-        if exists:
-            query = (
-                "SELECT COALESCE(SUM(o.size_usd), 0) FROM order_log o "
-                "WHERE o.status = 'dry_run' AND (o.resolved IS NULL OR o.resolved = 0)"
-            )
-            params = []
-            if target_date:
-                query += " AND o.market_date = ?"
-                params.append(target_date)
-            # Exclude dry-run orders that have matching open positions
-            has_positions = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
+        if mode == "live":
+            # Live mode: only count live orders (placed/filled), not dry-run
+            exists = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
             ).fetchone()
-            if has_positions:
-                query += (
-                    " AND NOT EXISTS (SELECT 1 FROM positions p "
-                    "WHERE p.market_date = o.market_date "
-                    "AND p.city = o.city AND p.bucket = o.bucket "
-                    "AND p.status = 'open')"
+            if exists:
+                query = (
+                    "SELECT COALESCE(SUM(size_usd), 0) FROM order_log "
+                    "WHERE status IN ('placed', 'filled') "
+                    "AND (resolved IS NULL OR resolved = 0)"
                 )
-            total += float(conn.execute(query, params).fetchone()[0])
+                params = []
+                if target_date:
+                    query += " AND market_date = ?"
+                    params.append(target_date)
+                total += float(conn.execute(query, params).fetchone()[0])
+        else:
+            # Dry mode: count unresolved dry-run orders
+            exists = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
+            ).fetchone()
+            if exists:
+                query = (
+                    "SELECT COALESCE(SUM(o.size_usd), 0) FROM order_log o "
+                    "WHERE o.status = 'dry_run' AND (o.resolved IS NULL OR o.resolved = 0)"
+                )
+                params = []
+                if target_date:
+                    query += " AND o.market_date = ?"
+                    params.append(target_date)
+                # Exclude dry-run orders that have matching open positions
+                has_positions = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
+                ).fetchone()
+                if has_positions:
+                    query += (
+                        " AND NOT EXISTS (SELECT 1 FROM positions p "
+                        "WHERE p.market_date = o.market_date "
+                        "AND p.city = o.city AND p.bucket = o.bucket "
+                        "AND p.status = 'open')"
+                    )
+                total += float(conn.execute(query, params).fetchone()[0])
 
         return total
     finally:
         conn.close()
 
 
-def _load_city_deployed_capital(db_path: str, city: str, target_date: str) -> float:
+def _load_city_deployed_capital(
+    db_path: str, city: str, target_date: str, mode: str = "dry"
+) -> float:
     """Sum capital already deployed for a specific city + market date."""
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout=5000")
@@ -252,10 +271,14 @@ def _load_city_deployed_capital(db_path: str, city: str, target_date: str) -> fl
             "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
         ).fetchone()
         if exists:
+            if mode == "live":
+                statuses = "('placed', 'filled')"
+            else:
+                statuses = "('dry_run', 'placed')"
             total = float(
                 conn.execute(
-                    "SELECT COALESCE(SUM(size_usd), 0) FROM order_log "
-                    "WHERE status IN ('dry_run', 'placed') "
+                    f"SELECT COALESCE(SUM(size_usd), 0) FROM order_log "
+                    f"WHERE status IN {statuses} "
                     "AND (resolved IS NULL OR resolved = 0) "
                     "AND market_date = ? AND city = ?",
                     [target_date, city],
@@ -366,6 +389,7 @@ def generate_signals(
     model: Optional["BayesianTempModel"] = None,
     max_city_spend: Optional[float] = None,
     model_type: str = "bayesian",
+    mode: str = "dry",
 ) -> dict:
     """
     Generate trade signals for a target date.
@@ -409,7 +433,7 @@ def generate_signals(
 
     # Portfolio-level constraint: how much capital is already deployed for this date?
     # extra_deployed accounts for orders placed earlier in the same autoexec loop
-    deployed = _load_deployed_capital(db_path, target_date=target_date) + extra_deployed
+    deployed = _load_deployed_capital(db_path, target_date=target_date, mode=mode) + extra_deployed
     max_budget = bankroll * MAX_PORTFOLIO_EXPOSURE
     remaining_budget = max(0.0, max_budget - deployed)
 
