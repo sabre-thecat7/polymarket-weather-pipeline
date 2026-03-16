@@ -571,12 +571,15 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
             continue
 
         try:
+            # extra_deployed=0: orders placed earlier in this loop are already
+            # committed to DB by _log_order(), so _load_deployed_capital(target_date=None)
+            # picks them up. Passing loop_deployed_total would double-count.
             result = generate_signals(
                 target_date,
                 lead_hours,
                 city=city,
                 bankroll=tc_bankroll,
-                extra_deployed=loop_deployed_total,
+                extra_deployed=0,
                 max_city_spend=city_remaining,
                 model=cached_model,
                 mode=mode,

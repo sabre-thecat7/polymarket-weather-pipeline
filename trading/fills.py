@@ -233,6 +233,14 @@ class FillTracker:
 
     def _update_position_fill(self, position_id: int, filled_shares: float, filled_usd: float):
         """Update position with actual filled shares and cost basis."""
+        if filled_shares <= 0 or filled_usd <= 0:
+            log.warning(
+                "Skipping position fill update #%d: shares=%.2f, usd=%.2f",
+                position_id,
+                filled_shares,
+                filled_usd,
+            )
+            return
         try:
             conn = self.pm._conn()
             try:
@@ -383,7 +391,7 @@ class FillTracker:
             clob_order = open_order_ids[order_id]
             order_price = float(clob_order.get("price", 0))
             token_id = pos.get("token_id")
-            if not token_id or order_price <= 0:
+            if not token_id or order_price <= 0 or order_price > 1.0:
                 continue
 
             # Get current book for this token
