@@ -121,8 +121,52 @@ class FillTracker:
                     )
                 continue
 
-            if order_id in filled_order_ids:
-                # Order was filled — get fill price from trades
+            # Check if order is still on the book (may be partial or unfilled)
+            clob_order = open_order_ids.get(order_id)
+            is_on_book = clob_order is not None
+            has_trades = order_id in filled_order_ids
+
+            # Determine fill state from CLOB order data
+            size_matched = 0.0
+            original_size = 0.0
+            if clob_order:
+                size_matched = float(clob_order.get("size_matched", 0))
+                original_size = float(clob_order.get("original_size", clob_order.get("size", 0)))
+
+            if is_on_book and size_matched > 0:
+                # PARTIAL FILL: order has some matches but is still live on book
+                fill_pct = (size_matched / original_size * 100) if original_size > 0 else 0
+                price = float(clob_order.get("price", pos.get("entry_price", 0)))
+                filled_usd = size_matched * price
+
+                if is_pending:
+                    self.pm.update_status(pos["id"], "open")
+
+                # Update position to reflect actual filled shares and cost
+                self._update_position_fill(pos["id"], size_matched, filled_usd)
+
+                # Update order_log status to 'partial'
+                self._update_order_log_status(order_id, "partial")
+                self._update_order_log_size(order_id, filled_usd)
+
+                print(
+                    f"  Partial #{pos['id']} {pos['side']} {pos['bucket']} "
+                    f"{pos['market_date']}  {size_matched:.0f}/{original_size:.0f} "
+                    f"shares ({fill_pct:.0f}%) ${filled_usd:.2f}"
+                )
+                results.append(
+                    {
+                        "position_id": pos["id"],
+                        "action": "partial",
+                        "details": (
+                            f"{size_matched:.0f}/{original_size:.0f} shares "
+                            f"({fill_pct:.0f}%) ${filled_usd:.2f}"
+                        ),
+                    }
+                )
+
+            elif not is_on_book and has_trades:
+                # FULLY FILLED: order is off the book and has trades
                 fill_price = None
                 for t in recent_trades:
                     t_oid = t.get("order_id", t.get("orderID", ""))
@@ -134,10 +178,8 @@ class FillTracker:
                     self.pm.update_status(pos["id"], "open")
                 print(f"  Filled #{pos['id']} {pos['side']} {pos['bucket']} {pos['market_date']}")
 
-                # Update order_log status from 'placed' to 'filled'
                 self._update_order_log_status(order_id, "filled")
 
-                # Update spread_log with actual fill price and slippage
                 if fill_price is not None:
                     self._update_spread_on_fill(order_id, fill_price)
 
@@ -145,22 +187,24 @@ class FillTracker:
                     {
                         "position_id": pos["id"],
                         "action": "filled",
-                        "details": f"order {order_id[:16]}... matched",
+                        "details": f"order {order_id[:16]}... fully matched",
                     }
                 )
-            elif order_id in open_order_ids:
-                # Order still open on the book — not yet filled
+
+            elif is_on_book and size_matched == 0:
+                # UNFILLED: order is on the book with zero matches
                 label = "pending" if is_pending else "open/unfilled"
                 print(f"  Still {label} #{pos['id']} {pos['side']} {pos['bucket']}")
                 results.append(
                     {
                         "position_id": pos["id"],
                         "action": "still_pending",
-                        "details": "order still in book",
+                        "details": "order still in book, 0 matched",
                     }
                 )
+
             else:
-                # Order not in open or trades — likely expired/cancelled
+                # GONE: order not on book and no trades — cancelled/expired
                 if is_pending:
                     self.pm.update_status(pos["id"], "cancelled")
                     print(f"  Cancelled #{pos['id']} (order not found in CLOB)")
@@ -172,11 +216,10 @@ class FillTracker:
                         }
                     )
                 else:
-                    # Position is 'open' but order vanished — mark order as cancelled
-                    # but keep position open (may have been partially filled)
                     self._update_order_log_status(order_id, "cancelled")
                     print(
-                        f"  Order gone #{pos['id']} {pos['side']} {pos['bucket']} — order_log → cancelled"
+                        f"  Order gone #{pos['id']} {pos['side']} {pos['bucket']} "
+                        f"— order_log → cancelled"
                     )
                     results.append(
                         {
@@ -187,6 +230,44 @@ class FillTracker:
                     )
 
         return results
+
+    def _update_position_fill(self, position_id: int, filled_shares: float, filled_usd: float):
+        """Update position with actual filled shares and cost basis."""
+        try:
+            conn = self.pm._conn()
+            try:
+                conn.execute(
+                    "UPDATE positions SET shares = ?, cost_basis = ?, "
+                    "updated_ts = datetime('now') WHERE id = ?",
+                    [filled_shares, filled_usd, position_id],
+                )
+                conn.commit()
+                log.info(
+                    "Position #%d updated: %.0f shares, $%.2f",
+                    position_id,
+                    filled_shares,
+                    filled_usd,
+                )
+            finally:
+                conn.close()
+        except Exception as e:
+            log.warning("Failed to update position fill: %s", e)
+
+    def _update_order_log_size(self, order_id: str, filled_usd: float):
+        """Update order_log size_usd to reflect actual filled amount."""
+        try:
+            conn = sqlite3.connect(self.pm.db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                conn.execute(
+                    "UPDATE order_log SET size_usd = ? WHERE order_id = ?",
+                    [filled_usd, order_id],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            log.warning("Failed to update order_log size: %s", e)
 
     def _update_order_log_status(self, order_id: str, status: str):
         """Update order_log status (e.g., 'placed' → 'filled')."""
@@ -240,11 +321,11 @@ class FillTracker:
             conn.close()
 
     def _get_open_positions_with_placed_orders(self) -> list[dict]:
-        """Get 'open' positions whose order_log status is still 'placed'.
+        """Get 'open' positions whose order_log status is 'placed' or 'partial'.
 
         The executor creates positions as 'open' immediately on order submission,
         but the order_log stays 'placed' until the CLOB confirms the fill.
-        This method finds those positions so we can update order_log.
+        Partial fills also need re-checking to update fill progress.
         """
         conn = self.pm._conn()
         try:
@@ -252,7 +333,7 @@ class FillTracker:
                 """SELECT p.* FROM positions p
                    JOIN order_log o ON o.order_id = p.order_id
                    WHERE p.status = 'open'
-                   AND o.status = 'placed'
+                   AND o.status IN ('placed', 'partial')
                    AND p.order_id IS NOT NULL
                    AND p.order_id != 'DRY_RUN'
                    ORDER BY p.created_ts""",
@@ -419,6 +500,7 @@ class FillTracker:
             "fills": fills,
             "resolutions": resolutions,
             "n_filled": sum(1 for f in fills if f["action"] == "filled"),
+            "n_partial": sum(1 for f in fills if f["action"] == "partial"),
             "n_cancelled": sum(1 for f in fills if f["action"] == "cancelled"),
             "n_resolved": len(resolutions),
             "total_resolution_pnl": sum(r.get("pnl", 0) for r in resolutions),
