@@ -39,9 +39,10 @@ MIN_EDGE = 0.03  # 3%
 # Minimum size to bother placing.
 MIN_SIZE_USD = 1.0
 
-# Slippage tolerance: willing to pay up to 1% above market price for fills.
+# Slippage tolerance: willing to pay up to 2% above market price for fills.
 # GTC limit orders at exact market price get 0% fill rate — this buffer helps.
-SLIPPAGE_PCT = 0.01
+# 2% needed due to thin liquidity on weather markets.
+SLIPPAGE_PCT = 0.02
 
 # Default bankroll for live trading.
 DEFAULT_BANKROLL = config.BANKROLL
