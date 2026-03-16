@@ -45,14 +45,14 @@ def parse_bucket_boundaries(label: str, mid_f: float) -> tuple[float, float]:
         "...be 11°C..." → (10.5, 11.5)
         "...18°C or higher..." → (18, inf)
     """
-    # "N°F/°C or below" / "N°F/°C or lower"
-    m = re.search(r"(\d+)°[FC] or (?:below|lower)", label)
+    # "N°F/°C or below" / "N°F/°C or lower" (handles negative temps like -11°C)
+    m = re.search(r"(-?\d+)°[FC] or (?:below|lower)", label)
     if m:
         val = float(m.group(1)) + 1
         return -np.inf, val
 
-    # "N°F/°C or higher" / "N°F/°C or above"
-    m = re.search(r"(\d+)°[FC] or (?:higher|above)", label)
+    # "N°F/°C or higher" / "N°F/°C or above" (handles negative temps like -1°C)
+    m = re.search(r"(-?\d+)°[FC] or (?:higher|above)", label)
     if m:
         val = float(m.group(1))
         return val, np.inf
@@ -212,20 +212,32 @@ def _load_deployed_capital(
             total += float(conn.execute(query, params).fetchone()[0])
 
         if mode == "live":
-            # Live mode: only count live orders (placed/filled), not dry-run
+            # Live mode: only count live orders that DON'T already have an
+            # open position (positions.cost_basis already counted above).
             exists = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='order_log'"
             ).fetchone()
             if exists:
                 query = (
-                    "SELECT COALESCE(SUM(size_usd), 0) FROM order_log "
-                    "WHERE status IN ('placed', 'filled') "
-                    "AND (resolved IS NULL OR resolved = 0)"
+                    "SELECT COALESCE(SUM(o.size_usd), 0) FROM order_log o "
+                    "WHERE o.status IN ('placed', 'filled') "
+                    "AND (o.resolved IS NULL OR o.resolved = 0)"
                 )
                 params = []
                 if target_date:
-                    query += " AND market_date = ?"
+                    query += " AND o.market_date = ?"
                     params.append(target_date)
+                # Exclude orders that have matching open positions (already counted above)
+                has_positions = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='positions'"
+                ).fetchone()
+                if has_positions:
+                    query += (
+                        " AND NOT EXISTS (SELECT 1 FROM positions p "
+                        "WHERE p.market_date = o.market_date "
+                        "AND p.city = o.city AND p.bucket = o.bucket "
+                        "AND p.status = 'open')"
+                    )
                 total += float(conn.execute(query, params).fetchone()[0])
         else:
             # Dry mode: count unresolved dry-run orders

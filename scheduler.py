@@ -331,7 +331,8 @@ def run_metar_intraday():
 
         log.info("Running max changed for %d cities: %s", len(changed_cities), changed_cities)
 
-        mode = os.environ.get("AUTOEXEC_MODE", "dry").lower()
+        live_mode = os.environ.get("LIVE_MODE", "").lower() == "true"
+        mode = "live" if live_mode else os.environ.get("AUTOEXEC_MODE", "dry").lower()
         dry_run = mode != "live"
 
         # Generate intraday signals for changed cities

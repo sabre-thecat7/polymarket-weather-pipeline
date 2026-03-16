@@ -394,10 +394,11 @@ def execute_signal(
     token_yes, token_no = row
 
     # Get tick size from CLOB for proper price rounding.
+    # Most Polymarket weather markets use 0.01 tick; some use 0.001.
     try:
-        tick_size = float(client.get_tick_size(condition_id)) if client else 0.001
+        tick_size = float(client.get_tick_size(condition_id)) if client else 0.01
     except Exception:
-        tick_size = 0.001
+        tick_size = 0.01
 
     def round_to_tick(p):
         """Round price to nearest valid tick."""
@@ -525,9 +526,10 @@ def execute_signal(
                 with open_db() as sconn:
                     sconn.execute(
                         "UPDATE spread_log SET order_id = ? "
+                        "WHERE id = (SELECT id FROM spread_log "
                         "WHERE city = ? AND market_date = ? AND bucket = ? "
                         "AND side = ? AND order_id IS NULL "
-                        "ORDER BY id DESC LIMIT 1",
+                        "ORDER BY id DESC LIMIT 1)",
                         [order_id, city, target_date, bucket, side],
                     )
                     sconn.commit()
