@@ -4,6 +4,13 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-16h] — Fix Double-Firing Orders on Resolved Markets
+
+### Critical Bug Fix
+- **Order dedup against order_log** — `execute_signal()` only checked positions table for dedup. After D-0 market resolution, position was 'closed' so `has_position()` returned False, allowing new orders on already-resolved markets. Added `order_log` check for existing active orders (placed/partial/filled) on same city+date+bucket+side. Cancelled 10 duplicate orders, recovered ~$280 locked capital.
+
+---
+
 ## [2026-03-16g] — Live Trading Hardening: Budget, Fills, Repricing
 
 ### Critical Bug Fixes

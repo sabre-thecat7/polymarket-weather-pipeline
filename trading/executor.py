@@ -362,6 +362,23 @@ def execute_signal(
         print(f"  DEDUP {side} {bucket}: position already exists for {city}")
         return None
 
+    # Deduplication: check order_log for active orders on same bucket.
+    # Catches cases where position was closed (e.g., market resolved) but
+    # we don't want to place a new order on the same resolved market.
+    with open_db() as conn:
+        existing_order = conn.execute(
+            "SELECT id FROM order_log "
+            "WHERE market_date = ? AND city = ? AND bucket = ? AND side = ? "
+            "AND status IN ('placed', 'partial', 'filled') "
+            "LIMIT 1",
+            [target_date, city, bucket, side],
+        ).fetchone()
+    if existing_order:
+        print(
+            f"  DEDUP {side} {bucket}: active order already exists for {city} (order_log #{existing_order[0]})"
+        )
+        return None
+
     # Opposing position check: don't open YES+NO on same bucket (hedge-to-zero).
     if pm.has_opposing_position(target_date, bucket, side, city=city):
         print(f"  HEDGE {side} {bucket}: opposing position exists for {city} — skipping")
