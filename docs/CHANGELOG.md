@@ -4,6 +4,31 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-16k] — Fix V2 International °C Hydration, Equity Fix, Dashboard Positions
+
+### Critical Bug Fix (V2)
+- **International °C hydration** — V2 Redis hydration (`_hydrate_forecasts`, `_hydrate_ensemble`, `_hydrate_obs`) was reading `high_f`/`temp_f` for ALL cities. International cities trained on native °C got °F inputs, producing wildly wrong posteriors (London 51.7°F instead of 12.0°C). Fixed: uses `high_c`/`temp_c`/`max_temp_c` for celsius cities, with COALESCE fallback.
+- **Total equity double-counting** — `total_equity = wallet_balance + cost_basis` double-counted because wallet already has position costs deducted. Fixed to `wallet_balance + market_value` (queries latest market snapshot prices per position).
+- **NO mkt_prob was NOT a bug** — validated that V1 and V2 use identical `mkt_prob = yes_price` logic with `entry_cost = 1 - mkt_prob` for NO side. Previous diagnosis was incorrect.
+
+### Verification
+- V1 and V2 model predictions are byte-identical given same inputs (Chicago: 0.000 difference across all buckets)
+- London forecast range: 11.2-12.5°C (was 52-54°F before fix)
+- Tokyo: 11.1-13.8°C, Seoul: 6.2-11.9°C, Sao Paulo: 27.2-31.5°C — all correct
+
+### Dashboard Enhancement
+- **Current Positions table** — added to live trading tab showing Date, City, Side, Bucket, Shares, Entry, Mkt Price, Cost, Mkt Value, P&L per position with totals
+
+---
+
+## [2026-03-16j] — Position Reconciliation Module
+
+### New Feature
+- **`trading/reconcile.py`** — CLOB-first position reconciliation. Fetches all trades from Polymarket API, computes real token holdings per asset_id, compares with DB positions, creates/updates/reactivates missing positions. Handles orphans (CLOB position not in DB) and discrepancies (share count mismatch >0.5).
+- CLI: `python -m trading.reconcile` (dry run), `python -m trading.reconcile --execute` (fix)
+
+---
+
 ## [2026-03-16i] — Fix Phantom Positions Blocking Budget
 
 ### Critical Bug Fix

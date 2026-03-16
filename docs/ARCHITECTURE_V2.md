@@ -1,7 +1,7 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: Phase 1 COMPLETE (#20-24 built). Redis, event bus, websocket, model server, signal engine all live. Phase 1 validation (#25) in progress — 48h parallel run started 2026-03-12T14:47Z. V1 continues running alongside.
-> **Branch**: `architecture_upgrade_v2`
+> **Status**: Phase A COMPLETE (°C hydration fix verified). CLOB-first architecture redesign approved. Phase B (CLOB gateway + reconciliation) next. V1 scheduler handles live + dry trading. V2 running in parallel (signal engine + model server validated).
+> **Branch**: `feature/xgboost-model`
 > **Last updated**: 2026-03-16
 
 ---
@@ -10,26 +10,30 @@
 
 1. [Architecture Patterns](#1-architecture-patterns)
 2. [Design Principles](#2-design-principles)
-3. [Current Architecture (V1)](#3-current-architecture-v1)
-4. [Migration Strategy](#4-migration-strategy)
-5. [System Architecture Overview (V2)](#5-system-architecture-overview-v2)
-6. [Layer 1: Data Ingestion](#6-layer-1-data-ingestion)
-7. [Layer 2: Data Storage](#7-layer-2-data-storage)
-8. [Layer 3: Model Serving](#8-layer-3-model-serving)
-9. [Layer 4: Signal Engine](#9-layer-4-signal-engine)
-10. [Layer 5: Execution Layer](#10-layer-5-execution-layer)
-11. [Layer 6: Risk & Position Management](#11-layer-6-risk--position-management)
-12. [Layer 7: Observability](#12-layer-7-observability)
-13. [NWP Model Inventory](#13-nwp-model-inventory)
-14. [Data Lifecycle & Cleanup](#14-data-lifecycle--cleanup)
-15. [Data Latency Strategy](#15-data-latency-strategy-tiered-smart-polling)
-16. [Native Temperature Units Per City](#16-native-temperature-units-per-city)
-17. [Kelly Sizing & Portfolio Management](#17-kelly-sizing--portfolio-management)
-18. [Multi-Lead Trade Lifecycle & Position Scaling](#18-multi-lead-trade-lifecycle--position-scaling)
-19. [Risk Safeguards & Edge Cases](#19-risk-safeguards--edge-cases)
-20. [Open Questions](#20-open-questions)
-21. [Appendix A: V1 As-Built Implementation Record](#appendix-a-v1-as-built-implementation-record)
-22. [Appendix B: Phase 1 Implementation Record](#appendix-b-phase-1-implementation-record)
+3. [CLOB-First Architecture](#3-clob-first-architecture)
+4. [Current Architecture (V1)](#4-current-architecture-v1)
+5. [Migration Strategy](#5-migration-strategy)
+6. [System Architecture Overview (V2)](#6-system-architecture-overview-v2)
+7. [Layer 1: Data Ingestion](#7-layer-1-data-ingestion)
+8. [Layer 2: Data Storage](#8-layer-2-data-storage)
+9. [Layer 3: Model Serving](#9-layer-3-model-serving)
+10. [Layer 4: Signal Engine](#10-layer-4-signal-engine)
+11. [Layer 5: Execution Layer (OMS)](#11-layer-5-execution-layer-oms)
+12. [Layer 6: Risk & Position Management](#12-layer-6-risk--position-management)
+13. [Layer 7: Observability](#13-layer-7-observability)
+14. [NWP Model Inventory](#14-nwp-model-inventory)
+15. [Data Lifecycle & Cleanup](#15-data-lifecycle--cleanup)
+16. [Data Latency Strategy](#16-data-latency-strategy-tiered-smart-polling)
+17. [Native Temperature Units Per City](#17-native-temperature-units-per-city)
+18. [Kelly Sizing & Portfolio Management](#18-kelly-sizing--portfolio-management)
+19. [Multi-Lead Trade Lifecycle & Position Scaling](#19-multi-lead-trade-lifecycle--position-scaling)
+20. [Risk Safeguards & Edge Cases](#20-risk-safeguards--edge-cases)
+21. [Expected Behaviors (B001-B064)](#21-expected-behaviors-b001-b064)
+22. [Validation Gates](#22-validation-gates)
+23. [Implementation Phases](#23-implementation-phases)
+24. [Open Questions](#24-open-questions)
+25. [Appendix A: V1 As-Built Implementation Record](#appendix-a-v1-as-built-implementation-record)
+26. [Appendix B: Phase 1 Implementation Record](#appendix-b-phase-1-implementation-record)
 
 ---
 
@@ -65,8 +69,9 @@ READ PATH (Query) — cold:
   Dashboard needs historical chart        → reads from SQLite
 ```
 
-The write path always goes to SQLite first. Redis is populated as a side-effect.
-If Redis dies, nothing is lost. It's rebuilt from SQLite on restart.
+For **weather data** (forecasts, obs, ensemble), the write path goes to SQLite first. Redis is populated as a side-effect. If Redis dies, nothing is lost — it's rebuilt from SQLite on restart.
+
+For **trading data** (orders, fills, positions, wallet), the **CLOB is the write source**. The flow is reversed: CLOB → Redis → SQLite. See Section 3 for the CLOB-first architecture.
 
 ### Write-Through Cache
 
@@ -106,15 +111,179 @@ If SQLite crashes: real problem, but same problem we have today. WAL mode is dur
 
 ## 2. Design Principles
 
+- **CLOB is source of truth**: The Polymarket CLOB API is authoritative for orders, fills, positions, and wallet balance. The DB is a cache of CLOB state, not the other way around. Every position/order read must be reconcilable against the CLOB.
 - **Event-driven, not batch**: React to data as it arrives. No fixed 30-minute sleep cycles.
 - **Separate hot path from cold path**: Model fitting is background work. Trading is real-time.
+- **Reconcile, don't trust**: On startup and periodically, verify DB state matches CLOB reality. Fix discrepancies from CLOB, never from DB.
+- **Trace everything**: Every signal has a trace chain: `signal_id → order_id → fill_id → position_id`. No orphan orders.
 - **Zero data loss during migration**: V1 collectors and dry-run continue firing throughout migration. No downtime.
 - **Incremental migration**: Each layer can be upgraded independently. No big bang cutover.
 - **Same Bayesian model**: The mathematical model (OLS regression + Bayesian conjugate update + ensemble spread scaling + rolling bias correction) does not change. Only how/when it runs changes.
 
 ---
 
-## 3. Current Architecture (V1)
+## 3. CLOB-First Architecture
+
+The fundamental shift from V1 to V2: **the Polymarket CLOB is the source of truth**, not the database. This was learned the hard way — on 2026-03-16, the DB lost track of 31 token positions ($1,057.73) because cancelled orders had partial fills that were never recorded.
+
+### 3.1 State Ownership
+
+| Data | Source of Truth | Redis (Hot Cache) | SQLite (History) |
+|------|----------------|-------------------|------------------|
+| Orders (open) | **CLOB REST** | `pm:orders:{id}` | `order_log` |
+| Fills | **CLOB Notifications** | `pm:fills:{id}` | `order_log` |
+| Token positions | **CLOB Trades API** | `pm:positions:{id}` | `positions` |
+| Wallet balance | **CLOB Balance API** | `pm:wallet:balance` | `live_equity_log` |
+| Market prices | **CLOB WebSocket** | `pm:prices:{token}` | `market_snapshots` |
+| NWP forecasts | Open-Meteo API | `pm:forecasts:{city}` | `nwp_forecasts` |
+| Model coefficients | SQLite `calibration_state` | `pm:model:{city}` | `calibration_state` |
+| Signals | Computed (ephemeral) | `pm:signals:latest` | `v2_signals` |
+
+**Rules:**
+1. DB updated FROM CLOB, never the reverse
+2. Never cancel an order without checking for fills first
+3. Budget tracking must use CLOB-locked amounts (not just DB fills)
+4. If CLOB and DB disagree, CLOB wins
+
+### 3.2 Reconciliation Protocol
+
+#### Startup Sequence
+
+```
+1. Connect CLOB REST API
+2. Fetch wallet USDC balance → Redis
+3. Fetch all open orders → map to DB order_log
+4. Fetch trade history → compute real token holdings per asset_id
+5. For each CLOB position: match/update/create in DB
+6. For each DB position not in CLOB: mark closed
+7. Log reconciliation summary
+8. ONLY THEN: enable signal engine and OMS
+```
+
+#### Ongoing (every 5 min)
+
+```
+1. Poll get_notifications() for fills/cancels
+2. Compare Redis position state with CLOB query
+3. If discrepancy: correct from CLOB, alert
+```
+
+#### Pre-Order
+
+```
+1. Verify wallet balance from CLOB (not cache)
+2. Verify position count matches CLOB
+3. Verify no duplicate position (CLOB + DB)
+4. Verify order book liquidity (spread check)
+```
+
+### 3.3 Order Lifecycle State Machine
+
+```
+CREATED → PENDING → SENT → ACTIVE → FILLED → RESOLVED
+                      │       │
+                      ▼       ▼
+                   REJECTED  CANCELLED
+                              ▲
+                   PARTIAL ───┘ (cancel remaining)
+                      │
+                      └─── → FILLED
+```
+
+| Transition | Trigger | Side Effects |
+|------------|---------|-------------|
+| CREATED→PENDING | Signal emitted | Assign `trace_id` |
+| PENDING→SENT | Pre-flight pass | `post_order()` to CLOB |
+| PENDING→REJECTED | Pre-flight fail | Log reason |
+| SENT→ACTIVE | CLOB ACK | Store CLOB `order_id` |
+| ACTIVE→PARTIAL | Partial fill notification | Update shares/cost |
+| ACTIVE→FILLED | Complete fill | Create position, compute TP/SL |
+| ACTIVE→CANCELLED | Cancel/expire | Free budget |
+| FILLED→RESOLVED | Market settles (price ≥0.95 or ≤0.05) | Compute P&L, record exit |
+
+**Trace chain**: `signal_id → order_id → fill_id → position_id` — every order must be traceable to the signal that produced it.
+
+### 3.4 System Diagram (CLOB-First)
+
+```
+POLYMARKET CLOB (Source of Truth)
+  │ REST        │ WebSocket      │ Notifications
+  ▼             ▼                ▼
+┌─────────────────────────────────────────────────┐
+│  V2 BACKEND (Python async, single process)      │
+│                                                  │
+│  CLOB Layer:                                     │
+│    gateway.py      — pooled REST client          │
+│    websocket.py    — real-time price feed         │
+│    notifications.py — fill/cancel detection       │
+│                                                  │
+│  OMS:                                            │
+│    state_machine.py — order lifecycle states      │
+│    order_manager.py — place, track, resolve       │
+│    execution_algo.py — taker/limit/passive        │
+│    position_manager.py — CLOB-reconciled          │
+│    reconciliation.py — startup + periodic sync    │
+│                                                  │
+│  Signal Engine: event-driven (forecast/price)    │
+│  Risk Engine: event-driven TP/SL on price ticks  │
+│  Model Server: in-memory predictions <10ms       │
+│  Collectors: async, dual-write SQLite+Redis      │
+│  Smart Poller: schedule-aware NWP tiers          │
+│                                                  │
+│  FastAPI Server: REST + SSE endpoints            │
+│  Observability: structlog, metrics, alerts        │
+└──────────────────┬──────────────────────────────┘
+                   │ REST + SSE
+┌──────────────────▼──────────────────────────────┐
+│  FRONTEND (Next.js + TypeScript + Tailwind)      │
+│  Pages: Portfolio, Signals, Orders, Model, Risk  │
+│  Real-time: SSE for prices, fills, positions     │
+└─────────────────────────────────────────────────┘
+```
+
+### 3.5 File Structure (CLOB-First)
+
+```
+v2/clob/gateway.py          — pooled async CLOB REST client
+v2/clob/websocket.py        — real-time price feed
+v2/clob/notifications.py    — fill/cancel notification poller
+v2/clob/types.py             — typed dataclasses for CLOB responses
+v2/oms/state_machine.py     — OrderState enum + transitions
+v2/oms/order_manager.py     — lifecycle management
+v2/oms/execution_algo.py    — taker/limit/passive
+v2/oms/position_manager.py  — CLOB-first positions
+v2/oms/reconciliation.py    — startup + periodic sync
+v2/risk/risk_engine.py      — event-driven TP/SL
+v2/risk/exit_manager.py     — exit execution
+v2/risk/portfolio.py        — portfolio constraints
+v2/collectors/*.py           — async versions of all collectors
+v2/collectors/smart_poller.py — schedule-aware NWP polling
+v2/api/server.py             — FastAPI REST + SSE
+v2/api/routes/*.py           — endpoint handlers
+v2/api/sse.py                — SSE event streams
+v2/observability/logger.py   — structlog config
+v2/observability/metrics.py  — Prometheus metrics
+v2/observability/alerts.py   — alert rules
+frontend/                    — Next.js + TypeScript + Tailwind + shadcn/ui
+```
+
+### 3.6 Equity Calculation (CLOB-First)
+
+```python
+# Effective bankroll = min(wallet, realized_equity)
+# Total equity = wallet_balance + position_market_value
+#   (NOT wallet + cost_basis — that double-counts)
+# Daily loss cap = -(effective_bankroll * 8%)
+```
+
+- Wallet balance from CLOB balance API (6 USDC decimals)
+- Realized equity = LIVE_BANKROLL_START + SUM(pnl) from resolved live orders
+- Position market value = SUM(shares × current_price) for open positions
+- Compounding: realized P&L grows/shrinks the available bankroll
+
+---
+
+## 4. Current Architecture (V1)
 
 ### Pattern: Batch Polling Loop
 
@@ -206,7 +375,7 @@ autoexec loop fires (every 30 min)
 
 ---
 
-## 4. Migration Strategy
+## 5. Migration Strategy
 
 ### The Core Constraint
 
@@ -365,7 +534,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 5. System Architecture Overview (V2)
+## 6. System Architecture Overview (V2)
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -618,7 +787,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 6. Layer 1: Data Ingestion
+## 7. Layer 1: Data Ingestion
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Async collector design (aiohttp vs httpx async)
@@ -630,7 +799,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 7. Layer 2: Data Storage
+## 8. Layer 2: Data Storage
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Redis schema design (key naming, hash structures, TTLs, persistence config)
@@ -642,7 +811,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ---
 
-## 8. Layer 3: Model Serving — Bayesian Temperature Model
+## 9. Layer 3: Model Serving — Bayesian Temperature Model
 
 ### Model Architecture (3 Stages)
 
@@ -744,7 +913,7 @@ Background trainer publishes new coefficients → Redis → model server picks u
 
 ---
 
-## 9. Layer 4: Signal Engine
+## 10. Layer 4: Signal Engine
 
 ### Signal Types (Priority Order)
 
@@ -829,7 +998,7 @@ RAPID_REFRESH_CONFIG = {
 
 ---
 
-## 10. Layer 5: Execution Layer
+## 11. Layer 5: Execution Layer (OMS)
 
 ### Pre-Trade Risk Gate
 
@@ -878,11 +1047,11 @@ Signal generated
   → Position enters risk monitor lifecycle
 ```
 
-> TODO: OMS state machine (NEW → SENT → ACKED → PARTIAL → FILLED/CANCELLED), local order book mirror from websocket
+> OMS state machine defined in Section 3.3. Implementation in Phase C (v2/oms/state_machine.py).
 
 ---
 
-## 11. Layer 6: Risk & Position Management
+## 12. Layer 6: Risk & Position Management
 
 ### Exit Strategy — NOT Hold-to-Resolution
 
@@ -940,11 +1109,11 @@ Price > 70¢  →  8¢ trail  (expensive — lock gains)
 | Consecutive SL cooldown | 5 SLs → 1h pause | 3 SLs → 1h pause |
 | Max portfolio exposure | 60% ($30,000) | 40% ($4,000) |
 
-> TODO: Event-driven TP/SL (from Polymarket websocket price push) vs current polling approach
+> Event-driven TP/SL defined in B036. Implementation in Phase D (v2/risk/risk_engine.py). Websocket price pushes trigger TP/SL checks — no polling.
 
 ---
 
-## 12. Layer 7: Observability
+## 13. Layer 7: Observability
 
 > TODO: Flesh out in next iteration. Key topics:
 > - Structured logging format
@@ -955,7 +1124,7 @@ Price > 70¢  →  8¢ trail  (expensive — lock gains)
 
 ---
 
-## 13. NWP Model Inventory
+## 14. NWP Model Inventory
 
 ### Model Reference Table
 
@@ -1279,7 +1448,7 @@ The Bayesian model's 75% coverage filter automatically drops models that don't h
 
 ---
 
-## 14. Data Lifecycle & Cleanup
+## 15. Data Lifecycle & Cleanup
 
 ### The Growth Problem
 
@@ -1406,7 +1575,7 @@ If we ever need to preserve specific raw rows for test fixtures, we can extract 
 
 ---
 
-## 15. Data Latency Strategy: Tiered Smart Polling
+## 16. Data Latency Strategy: Tiered Smart Polling
 
 ### The Problem
 
@@ -1553,7 +1722,7 @@ This is the single biggest latency improvement available. Every other data sourc
 
 ---
 
-## 16. Native Temperature Units Per City
+## 17. Native Temperature Units Per City
 
 ### The Problem
 
@@ -1674,7 +1843,7 @@ US cities continue using `_f` columns. International cities use `_c` columns. Mo
 
 ---
 
-## 17. Kelly Sizing & Portfolio Management
+## 18. Kelly Sizing & Portfolio Management
 
 ### V1 Bug: Full Kelly Labeled as Half-Kelly
 
@@ -1864,7 +2033,7 @@ This adds a two-level budget: **per-city cap** nested inside the **portfolio cap
 
 ---
 
-## 18. Multi-Lead Trade Lifecycle & Position Scaling
+## 19. Multi-Lead Trade Lifecycle & Position Scaling
 
 ### The Lifecycle of a Trade
 
@@ -1970,7 +2139,7 @@ A hot city can't consume the entire portfolio exposure. Two-level budget: **per-
 
 ---
 
-## 19. Risk Safeguards & Edge Cases
+## 20. Risk Safeguards & Edge Cases
 
 These are scenarios that can lose real money if not handled. Every one needs a concrete implementation before going live.
 
@@ -2142,7 +2311,216 @@ Action: Schedule backfill for week of March 17-21 (buffer before deadline).
 
 ---
 
-## 20. Open Questions
+## 21. Expected Behaviors (B001-B064)
+
+Every numbered behavior is a testable contract. If V2 violates any of these, it's a bug.
+
+### Signals (B001-B012)
+
+| ID | Behavior |
+|----|----------|
+| B001 | New NWP forecast → recompute signals within 30s |
+| B002 | Price ticks do NOT trigger signal recompute (30s debounce) |
+| B003 | International posteriors in native °C (London ~10°C, not 50°F) |
+| B004 | NO side: `mkt_prob = yes_price`, `entry_cost = 1 - yes_price` (same as V1) |
+| B005 | Edge capped at MAX_EDGE (0.10) for Kelly sizing |
+| B006 | T4 cities: NO only (YES suppressed — 0% backtest win rate) |
+| B007 | T3 cities: YES at 50% size, 5% min edge |
+| B008 | International lotto NO blocked (0/7 win rate, structurally -EV) |
+| B009 | International D-0 min edge 12%, US D-0 5% |
+| B010 | D-1 min edge 8%, D-2 5% |
+| B011 | Max 8 signals per city-date |
+| B012 | 30s debounce per city+date |
+
+### Orders (B013-B022)
+
+| ID | Behavior |
+|----|----------|
+| B013 | Every order has `trace_id` (signal→order→fill→position) |
+| B014 | Dedup: one order per (city, date, bucket, side) |
+| B015 | No YES+NO on same bucket |
+| B016 | Minimum 5 shares per order (Polymarket minimum) |
+| B017 | Per-position cap: 8% of bankroll |
+| B018 | 2% slippage tolerance on limits |
+| B019 | Tick rounding per condition_id |
+| B020 | Spread check before every live order |
+| B021 | Loop budget: 80% of bankroll per run |
+| B022 | Per-city budget: `allocation × bankroll × max_exposure` |
+
+### Positions (B023-B026)
+
+| ID | Behavior |
+|----|----------|
+| B023 | Reconcile with CLOB on startup + every 5 min |
+| B024 | DB updated FROM CLOB, not the reverse |
+| B025 | Partial fills update shares/cost proportionally |
+| B026 | Fill detection via notifications (primary), REST poll (fallback) |
+
+### Risk (B027-B036)
+
+| ID | Behavior |
+|----|----------|
+| B027 | Lotto (<10¢): no TP, no SL, hold to resolution |
+| B028 | Core (10-50¢): SL 30% of entry, TP 60% edge |
+| B029 | Expensive (>50¢): SL 50% of entry, TP 60% edge |
+| B030 | TP sells 75%, keeps 25% as runners |
+| B031 | Trailing stop at breakeven after 5¢ profit |
+| B032 | Daily loss: $500 dry, 8% equity live |
+| B033 | Max 20 positions |
+| B034 | 3 consecutive SL → 1h cooldown |
+| B035 | Max exposure: 80% bankroll |
+| B036 | TP/SL on price ticks (event-driven, not polling) |
+
+### Equity (B037-B040)
+
+| ID | Behavior |
+|----|----------|
+| B037 | Live bankroll = start + realized P&L (compounding) |
+| B038 | Effective bankroll = min(wallet, realized_equity) |
+| B039 | Total equity = wallet_balance + position_market_value (no double-counting) |
+| B040 | Dry bankroll fixed $10K |
+
+### Collectors (B041-B047)
+
+| ID | Behavior |
+|----|----------|
+| B041 | NWP forecasts every 60 min |
+| B042 | Ensemble every 6h |
+| B043 | Station obs every 15 min |
+| B044 | Market snapshots every 3 min |
+| B045 | METAR intraday every 2 min |
+| B046 | WU daily at 08:00 UTC |
+| B047 | Dual-write: SQLite + Redis + Stream event |
+
+### Intraday (B048-B050)
+
+| ID | Behavior |
+|----|----------|
+| B048 | YES exit on bucket truncation |
+| B049 | NO floor exit DISABLED (-EV) |
+| B050 | Cooldown per (city, date, bucket) |
+
+### Resolution (B051-B054)
+
+| ID | Behavior |
+|----|----------|
+| B051 | Resolved when price ≥0.95 or ≤0.05 |
+| B052 | Force-resolve after 2+ days past market date |
+| B053 | CTF redemption via Polymarket Relayer |
+| B054 | Logged to `redemption_log` |
+
+### Frontend (B055-B060)
+
+| ID | Behavior |
+|----|----------|
+| B055 | Positions from CLOB (reconciled), not just DB |
+| B056 | Equity curve real-time via SSE |
+| B057 | Signal table with edge, kelly, size |
+| B058 | Order book visualization |
+| B059 | City heatmap with P&L |
+| B060 | Alert banner for heartbeat stale, collector fail, risk limit |
+
+### Observability (B061-B064)
+
+| ID | Behavior |
+|----|----------|
+| B061 | Structured logging (structlog, JSON) |
+| B062 | Metrics: `signal_latency_ms`, `fill_latency_ms`, `daily_pnl` |
+| B063 | Heartbeat every 30s |
+| B064 | Alert on heartbeat stale >120s |
+
+---
+
+## 22. Validation Gates
+
+| Gate | Criteria | Duration |
+|------|----------|----------|
+| **G1: Signal Parity** | >90% signals match V1 within 5% edge, zero °C/°F bugs, zero NO mkt_prob bugs | 72h parallel run |
+| **G2: OMS Shadow** | V2 shadow orders match V1 orders (same bucket, side, size within 10%) | 48h shadow |
+| **G3: Reconciliation** | Zero orphans, zero discrepancies >1 share, wallet matches within $1 | 48h read-only |
+| **G4: Risk Parity** | TP/SL at same levels as V1, daily loss cap identical | 48h shadow |
+| **G5: Frontend Accuracy** | Every number matches V1 dashboard within $0.01 | Manual QA |
+
+### Test Coverage per Behavior
+
+| Behaviors | Test File | Type |
+|-----------|-----------|------|
+| B001-B012 | `tests/test_signal_engine.py` | Unit + regression |
+| B003 (°C) | Regression: London posterior < 20 | Must-pass |
+| B013-B022 | `tests/test_oms.py` | Unit + E2E |
+| B023-B026 | `tests/test_reconciliation.py` | Integration |
+| B027-B036 | `tests/test_risk_engine.py` | Unit |
+| B037-B040 | `tests/test_equity.py` | Unit |
+| B055-B060 | Frontend E2E (Playwright) | E2E |
+
+---
+
+## 23. Implementation Phases
+
+### Phase A: Fix V2 Bugs (Days 1-2) — COMPLETE ✅
+
+1. ✅ Fix `v2/redis_client.py`: international forecasts → native °C hydration
+2. ✅ Fix `v2/redis_client.py`: ensemble spread → native °C hydration
+3. ✅ Fix `v2/redis_client.py`: station obs → native °C hydration
+4. ✅ Fix `trading/equity.py`: total_equity double-counting → wallet + market_value
+5. ✅ Verified: V1 and V2 model predictions identical (0.000 difference)
+6. ✅ Confirmed: London posterior 51.7°F → 12.0°C
+
+### Phase B: CLOB Gateway + Reconciliation (Days 3-6)
+
+1. Build `v2/clob/gateway.py` (pooled async client, replaces scattered `_get_clob_client`)
+2. Build `v2/oms/reconciliation.py` (startup + periodic, ports `trading/reconcile.py` to async)
+3. Build `v2/clob/notifications.py` (fill detection via `get_notifications()`)
+4. 48h read-only reconciliation validation
+5. **Unblocks Gate G3**
+
+### Phase C: OMS + State Machine (Days 7-10)
+
+1. Build `v2/oms/state_machine.py` (OrderState enum, transitions)
+2. Build `v2/oms/order_manager.py` (lifecycle management, replaces executor.py + fills.py)
+3. Build `v2/oms/execution_algo.py` (taker/limit/passive, replaces slippage logic)
+4. 48h shadow mode (V2 generates orders, doesn't post)
+5. **Unblocks Gate G2**
+
+### Phase D: Risk Engine (Days 11-13)
+
+1. Build `v2/risk/risk_engine.py` (event-driven TP/SL on price ticks)
+2. Build `v2/risk/exit_manager.py`
+3. Verify TP/SL parity with V1 over 48h
+4. **Unblocks Gate G4**
+
+### Phase E: Async Collectors + Smart Polling (Days 14-16)
+
+1. Async versions of all 5 collectors with dual-write (SQLite + Redis + Stream)
+2. Smart poller with RAPID/STANDARD/SLOW/BACKGROUND tiers
+3. 48h parallel run alongside V1 collectors
+
+### Phase F: API Server + Observability (Days 17-19)
+
+1. FastAPI with REST + SSE endpoints
+2. structlog, Prometheus metrics, alert rules
+3. Test all endpoints match V1 dashboard data
+
+### Phase G: Frontend (Days 20-26)
+
+1. Next.js scaffold + Tailwind + shadcn/ui
+2. Portfolio page (equity curve, positions, city heatmap)
+3. Signals + Orders + Risk + Model pages
+4. SSE integration for real-time updates
+5. **Unblocks Gate G5**
+
+### Phase H: Cutover (Days 27-28)
+
+1. Enable V2 OMS live alongside V1
+2. Disable V1 autoexec
+3. Monitor 24h
+4. V2 is production
+
+**Rollback**: At any phase, kill V2 → restart V1 scheduler.py. Both write to same SQLite.
+
+---
+
+## 24. Open Questions
 
 - [ ] **Redis deployment**: Local Redis on Mac Mini, or cloud (Upstash/Redis Cloud)?
 - [x] ~~**DuckDB vs keeping SQLite**~~: **Decision: Keep SQLite.** Our data volume (~50k rows) and concurrency (1 writer, short ops) are well within SQLite WAL limits. DuckDB adds migration complexity for zero practical gain. Redis handles the hot-path latency problem.
