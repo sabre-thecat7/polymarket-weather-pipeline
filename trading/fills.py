@@ -343,6 +343,249 @@ class FillTracker:
             conn.close()
 
     # ------------------------------------------------------------------
+    # 1b. Stale order repricing
+    # ------------------------------------------------------------------
+
+    # Reprice if our order is >5% below best ask or >3 ticks away.
+    REPRICE_PCT_THRESHOLD = 0.05
+    REPRICE_TICK_THRESHOLD = 3
+    # Don't reprice if remaining edge is below this (signal is stale).
+    REPRICE_MIN_EDGE = 0.03
+
+    def reprice_stale_orders(self, client, open_order_ids: dict) -> list[dict]:
+        """Cancel and re-place orders that have drifted too far from the market.
+
+        For each unfilled/partial order still on the book:
+        1. Fetch current best ask for the token
+        2. If order price is stale (too far below ask), cancel and re-place
+        3. Only reprice if signal still has positive edge at new price
+
+        Args:
+            client: Initialized CLOB client.
+            open_order_ids: Dict of order_id -> CLOB order data (from check_fills).
+
+        Returns list of {position_id, action, old_price, new_price, details}.
+        """
+        from trading.executor import SLIPPAGE_PCT
+
+        results = []
+
+        # Get positions with orders still on the book
+        positions = self._get_open_positions_with_placed_orders()
+        if not positions:
+            return results
+
+        for pos in positions:
+            order_id = pos.get("order_id")
+            if not order_id or order_id not in open_order_ids:
+                continue
+
+            clob_order = open_order_ids[order_id]
+            order_price = float(clob_order.get("price", 0))
+            token_id = pos.get("token_id")
+            if not token_id or order_price <= 0:
+                continue
+
+            # Get current book for this token
+            try:
+                book = client.get_order_book(token_id)
+            except Exception as e:
+                log.debug("Can't fetch book for reprice check: %s", e)
+                continue
+
+            asks = book.asks or []
+            if not asks:
+                continue
+            best_ask = float(asks[0].price)
+
+            if best_ask <= 0 or best_ask <= order_price:
+                continue  # Our order is at or above ask — should fill soon
+
+            # Check if order is stale
+            pct_gap = (best_ask - order_price) / best_ask
+            tick_size = 0.01  # default
+            try:
+                tick_size = float(client.get_tick_size(pos.get("condition_id", "")))
+            except Exception:
+                pass
+            tick_gap = (best_ask - order_price) / tick_size if tick_size > 0 else 0
+
+            if pct_gap < self.REPRICE_PCT_THRESHOLD and tick_gap < self.REPRICE_TICK_THRESHOLD:
+                continue  # Close enough — let it fill naturally
+
+            # Check if signal still has edge at new price
+            side = pos["side"]
+            new_price = round(best_ask * (1 + SLIPPAGE_PCT), 4)
+            new_price = min(new_price, 0.99)
+
+            # For YES: edge = our_prob - mkt_prob, new mkt_prob = new_price
+            # For NO: edge = mkt_prob - our_prob, new mkt_prob = 1 - new_price
+            # We stored model_fair_value on the position — use it
+            model_fv = pos.get("model_fair_value")
+            if model_fv is None:
+                continue  # Can't evaluate edge without model fair value
+
+            if side == "YES":
+                remaining_edge = model_fv - new_price
+            else:
+                remaining_edge = (1.0 - model_fv) - new_price
+
+            if remaining_edge < self.REPRICE_MIN_EDGE:
+                log.info(
+                    "Reprice skip #%d %s %s: edge %.1f%% < %.0f%% at new price $%.3f",
+                    pos["id"],
+                    side,
+                    pos["bucket"],
+                    remaining_edge * 100,
+                    self.REPRICE_MIN_EDGE * 100,
+                    new_price,
+                )
+                continue
+
+            # Calculate new shares for remaining unfilled amount
+            size_matched = float(clob_order.get("size_matched", 0))
+            original_size = float(clob_order.get("original_size", clob_order.get("size", 0)))
+            remaining_shares = original_size - size_matched
+            remaining_usd = remaining_shares * order_price  # original cost of unfilled portion
+
+            # Re-compute shares at new price
+            new_shares = round(remaining_usd / new_price, 2) if new_price > 0 else 0
+            if new_shares < 5:  # Polymarket minimum
+                log.info(
+                    "Reprice skip #%d: %.1f shares below minimum at new price",
+                    pos["id"],
+                    new_shares,
+                )
+                continue
+
+            # Cancel old order
+            try:
+                client.cancel(order_id)
+                log.info("Cancelled stale order %s for reprice", order_id[:16])
+            except Exception as e:
+                log.error("Failed to cancel order %s for reprice: %s", order_id[:16], e)
+                continue
+
+            # Place new order
+            try:
+                from py_clob_client.clob_types import (
+                    OrderArgs,
+                    OrderType,
+                    PartialCreateOrderOptions,
+                )
+                from py_clob_client.order_builder.constants import BUY
+
+                # Round to tick
+                def round_to_tick(p):
+                    if tick_size <= 0:
+                        return round(p, 3)
+                    return round(round(p / tick_size) * tick_size, 4)
+
+                new_price = round_to_tick(new_price)
+                new_shares = round(remaining_usd / new_price, 2) if new_price > 0 else 0
+
+                order_args = OrderArgs(
+                    token_id=token_id,
+                    price=new_price,
+                    size=new_shares,
+                    side=BUY,
+                )
+                options = PartialCreateOrderOptions(
+                    tick_size=str(tick_size),
+                    neg_risk=True,
+                )
+                order = client.create_order(order_args, options=options)
+                resp = client.post_order(order, OrderType.GTC)
+                new_order_id = resp.get("orderID", resp.get("id", str(resp)))
+
+                # Update position with new order
+                self._update_position_order(pos["id"], new_order_id, new_price)
+                # Update order_log: old order → repriced, log new order
+                self._update_order_log_status(order_id, "repriced")
+                self._log_repriced_order(pos, new_order_id, new_price, remaining_usd)
+
+                print(
+                    f"  Repriced #{pos['id']} {side} {pos['bucket']} "
+                    f"${order_price:.3f} → ${new_price:.3f} "
+                    f"(ask=${best_ask:.3f}, edge={remaining_edge:+.1%}, "
+                    f"{new_shares:.0f} shares)"
+                )
+                results.append(
+                    {
+                        "position_id": pos["id"],
+                        "action": "repriced",
+                        "old_price": order_price,
+                        "new_price": new_price,
+                        "details": (
+                            f"${order_price:.3f} → ${new_price:.3f}, edge={remaining_edge:+.1%}"
+                        ),
+                    }
+                )
+
+            except Exception as e:
+                log.error(
+                    "Reprice failed for #%d (order cancelled but new order failed!): %s",
+                    pos["id"],
+                    e,
+                )
+                # Mark old order as cancelled — position stays open with no active order
+                self._update_order_log_status(order_id, "cancelled")
+                results.append(
+                    {
+                        "position_id": pos["id"],
+                        "action": "reprice_failed",
+                        "details": f"cancel ok but new order failed: {e}",
+                    }
+                )
+
+        return results
+
+    def _update_position_order(self, position_id: int, new_order_id: str, new_price: float):
+        """Update position with new order ID and entry price after reprice."""
+        try:
+            conn = self.pm._conn()
+            try:
+                conn.execute(
+                    "UPDATE positions SET order_id = ?, entry_price = ?, "
+                    "updated_ts = datetime('now') WHERE id = ?",
+                    [new_order_id, new_price, position_id],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            log.warning("Failed to update position order: %s", e)
+
+    def _log_repriced_order(self, pos: dict, new_order_id: str, new_price: float, size_usd: float):
+        """Log the new repriced order to order_log."""
+        try:
+            conn = sqlite3.connect(self.pm.db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                conn.execute(
+                    "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
+                    "order_id, status, city, edge, lead_hours) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        pos["market_date"],
+                        pos["bucket"],
+                        pos["side"],
+                        new_price,
+                        size_usd,
+                        new_order_id,
+                        "placed",
+                        pos.get("city", "NYC"),
+                        None,
+                        None,
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            log.warning("Failed to log repriced order: %s", e)
+
+    # ------------------------------------------------------------------
     # 2. Market resolution detection
     # ------------------------------------------------------------------
 
@@ -485,11 +728,27 @@ class FillTracker:
     # ------------------------------------------------------------------
 
     def run_all(self, dry_run: bool = True) -> dict:
-        """Run fill checks and resolution checks."""
+        """Run fill checks, reprice stale orders, and resolution checks."""
         print(f"--- Fill Check {'[DRY]' if dry_run else '[LIVE]'} ---")
         fills = self.check_fills(dry_run)
         if not fills:
             print("  No pending orders.")
+
+        # Reprice stale orders (live only)
+        reprices = []
+        if not dry_run:
+            print("\n--- Reprice Check ---")
+            try:
+                from trading.executor import _get_clob_client
+
+                client = _get_clob_client()
+                open_orders = client.get_orders()
+                open_order_ids = {o.get("id", o.get("orderID", "")): o for o in open_orders}
+                reprices = self.reprice_stale_orders(client, open_order_ids)
+                if not reprices:
+                    print("  No stale orders to reprice.")
+            except Exception as e:
+                log.error("Reprice check failed: %s", e)
 
         print(f"\n--- Resolution Check {'[DRY]' if dry_run else '[LIVE]'} ---")
         resolutions = self.check_resolutions(dry_run)
@@ -498,9 +757,11 @@ class FillTracker:
 
         return {
             "fills": fills,
+            "reprices": reprices,
             "resolutions": resolutions,
             "n_filled": sum(1 for f in fills if f["action"] == "filled"),
             "n_partial": sum(1 for f in fills if f["action"] == "partial"),
+            "n_repriced": sum(1 for r in reprices if r["action"] == "repriced"),
             "n_cancelled": sum(1 for f in fills if f["action"] == "cancelled"),
             "n_resolved": len(resolutions),
             "total_resolution_pnl": sum(r.get("pnl", 0) for r in resolutions),
