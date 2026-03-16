@@ -42,6 +42,13 @@ EDGE_BY_LEAD = {
     24: 0.08,  # D-1: 8% — raised from 3%, cuts losing lottos/core
     0: 0.05,  # D-0: 5% — primary trading window, proven edge
 }
+# International D-0 raised to 12%: intl D-0 is 26% win rate, -$3,597.
+# Model has no edge over market at D-0 for 1°C buckets.
+INTL_EDGE_BY_LEAD = {
+    48: 0.05,
+    24: 0.08,
+    0: 0.12,  # D-0: 12% for international (vs 5% US)
+}
 MAX_LEAD_HOURS = 48  # Don't trade beyond D-2
 
 
@@ -270,25 +277,49 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
     except Exception as e:
         log.error("HRRR morning play failed: %s", e)
 
-    # Step 3c: Live tracker — confirmed D-0 outcomes from station obs
+    # Step 4: Risk gate check before new orders (moved above live tracker)
+    pm = PositionManager()
+    risk = RiskLimits(position_mgr=pm, daily_loss_cap=trade_config.daily_loss_cap)
+    can_trade, reason = risk.can_trade()
+    if not can_trade:
+        log.info("Risk gate blocked: %s", reason)
+        summary["risk_blocked"] = reason
+        _log_autoexec(run_id, mode, summary)
+        return summary
+
+    # Step 4b: Live tracker — confirmed D-0 outcomes from station obs
+    # Runs AFTER risk gate so daily loss cap and position limits are respected.
     try:
         from models.live_tracker import live_signals as live_tracker_signals
         from trading.executor import _get_clob_client, execute_signal
 
         tracker_orders = []
-        # Only cities with station data
-        tracker_cities = [name for name, cfg in config.CITIES.items() if cfg.get("stations")]
+        # Only cities with station data, respecting trade_config exclusions
+        tracker_cities = [
+            name
+            for name, cfg in config.CITIES.items()
+            if cfg.get("stations") and name not in (trade_config.excluded_cities or set())
+        ]
         dry_run = mode != "live"
         client = None if dry_run else _get_clob_client()
         pm_tracker = PositionManager()
         for city in tracker_cities:
-            today = datetime.now().strftime("%Y-%m-%d")
+            # Use city-local date, not server time (fixes Seoul/Tokyo/Singapore)
+            tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+            city_now = datetime.now(ZoneInfo(tz_name))
+            today = city_now.strftime("%Y-%m-%d")
             result = live_tracker_signals(today, city=city)
             if "error" in result or not result.get("actionable"):
                 continue
             for s in result["actionable"]:
                 order = execute_signal(
-                    client, s, today, dry_run, position_mgr=pm_tracker, city=city
+                    client,
+                    s,
+                    today,
+                    dry_run,
+                    position_mgr=pm_tracker,
+                    city=city,
+                    lead_hours=0,  # Live tracker is always D-0
                 )
                 if order:
                     tracker_orders.append(order)
@@ -299,16 +330,6 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
             )
     except Exception as e:
         log.error("Live tracker failed: %s", e)
-
-    # Step 4: Risk gate check before new orders
-    pm = PositionManager()
-    risk = RiskLimits(position_mgr=pm, daily_loss_cap=trade_config.daily_loss_cap)
-    can_trade, reason = risk.can_trade()
-    if not can_trade:
-        log.info("Risk gate blocked: %s", reason)
-        summary["risk_blocked"] = reason
-        _log_autoexec(run_id, mode, summary)
-        return summary
 
     # Step 5: Find tradeable dates across all trade_enabled cities
     # DB override (calibration_state.trade_enabled) takes precedence over config
@@ -400,7 +421,10 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
 
         cached_model = model_cache.get(city)
 
-        min_edge = EDGE_BY_LEAD.get(lead_hours, 0.08)
+        from models.signals import _is_international
+
+        edge_table = INTL_EDGE_BY_LEAD if _is_international(city) else EDGE_BY_LEAD
+        min_edge = edge_table.get(lead_hours, 0.08)
         log.info(
             "Signals for %s %s (%s, lead=%dh, min_edge=%.0f%%)",
             city,

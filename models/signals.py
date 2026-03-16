@@ -373,6 +373,7 @@ def generate_signals(
             clamped_prob = mkt_prob + MAX_EDGE
         elif edge < -MAX_EDGE:
             clamped_prob = mkt_prob - MAX_EDGE
+        clamped_prob = max(0.001, min(0.999, clamped_prob))
 
         kelly = kelly_fraction(clamped_prob, mkt_prob)
         raw_size = round(abs(kelly) * bankroll, 2)
@@ -601,6 +602,7 @@ def generate_intraday_signals(
             clamped_prob = mkt_prob + MAX_EDGE
         elif edge < -MAX_EDGE:
             clamped_prob = mkt_prob - MAX_EDGE
+        clamped_prob = max(0.001, min(0.999, clamped_prob))
 
         kelly = kelly_fraction(clamped_prob, mkt_prob)
         raw_size = round(abs(kelly) * bankroll, 2)

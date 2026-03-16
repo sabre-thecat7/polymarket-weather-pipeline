@@ -977,11 +977,13 @@ class TestSignalEngine:
 
     def test_min_edge_thresholds(self):
         """MIN_EDGE should have expected lead-hour thresholds."""
-        from v2.signal_engine import MIN_EDGE
+        from v2.signal_engine import INTL_MIN_EDGE, MIN_EDGE
 
-        assert MIN_EDGE[0] == 0.08  # D-0
-        assert MIN_EDGE[24] == 0.05  # D-1
-        assert MIN_EDGE[48] == 0.03  # D-2
+        assert MIN_EDGE[0] == 0.05  # D-0
+        assert MIN_EDGE[24] == 0.08  # D-1
+        assert MIN_EDGE[48] == 0.05  # D-2
+        # International D-0 raised to 12% (intl D-0 is -$3,597)
+        assert INTL_MIN_EDGE[0] == 0.12
 
     def test_signals_sorted_by_edge_and_limited(self):
         """Signals should be sorted by |edge| descending and limited to 5."""

@@ -1,6 +1,6 @@
 # Edge Assessment & Research Roadmap
 
-> Updated: 2026-03-15 | 7 trading days | 203 resolved orders
+> Updated: 2026-03-16 | 10+ trading days | 247 resolved orders (174 pending) | +$27,830 P&L (42.5% win rate)
 
 ## Honest Edge Assessment
 
@@ -53,6 +53,20 @@ Strategy is worth pursuing. Don't over-engineer — focus on surviving long enou
 | NO | 102 | $40,503 | 162% | 70% | 7.85 |
 
 Lotto NO is the thesis: 9 bets, 3 hit, $38,385 P&L, PF 29.99.
+
+### International vs US (2026-03-16)
+
+| Region | Resolved | P&L | Win% | Key Finding |
+|--------|----------|-----|------|-------------|
+| US | 176 | +$28,506 | 42% | NYC (+$16K), Dallas (+$10K), Miami (+$4.5K) carry |
+| International | 32 | +$720 | 25% | Wellington (+$2,831) only profitable city, 13 lotto losses |
+
+**International lotto bets: 0/13 wins (-$3,053)**. Structural issue — 1°C buckets too tight for cheap tail bets. Lotto NOs blocked for international cities as of 2026-03-16. Sample size too small (most cities have 1-2 resolved orders) for city-level decisions.
+
+**NWP consensus accuracy** (91 days, vs WU actuals):
+- International 1°C bucket: 24% avg hit (15% Singapore to 35% Seoul)
+- US 2°F bucket: 17% avg hit (6% Atlanta to 25% Seattle)
+- US cities have worse bucket accuracy but higher P&L — edge comes from mispricing, not prediction accuracy
 
 ---
 

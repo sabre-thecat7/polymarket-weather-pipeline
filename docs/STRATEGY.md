@@ -1,26 +1,29 @@
-# Trading Strategy Plan — March 2026 (Updated March 12)
+# Trading Strategy Plan — March 2026 (Updated March 16)
 
-## Current Stage: Online Validation (Dry-Run) — 21 Cities Active
+## Current Stage: Live Trading + Dry-Run Validation — 20 Cities Active
 
-All 21 cities enabled for dry-run signal generation. AUTOEXEC_MODE=dry.
-$10,000 bankroll. Collecting live market snapshots every 10 minutes.
+**Live pilot**: $3,000 bankroll, compounding, D-0 + D-1 only, 20 cities (Hong Kong excluded).
+**Dry-run**: $10,000 bankroll, D-0/D-1/D-2, all 21 cities — data collection continues.
+Collecting live market snapshots every 10 minutes.
 HRRR morning play integrated into autoexec (8am-1pm ET, D-0 only).
 D-0 fast loop runs every 5 min (live tracker confirmed outcomes).
-Regional NWP models added for 7 international cities.
 Per-tier side policy active: T4 NO-only, T3 YES at half size.
+International lotto NO filter active (0/7 win rate, structurally -EV on 1°C buckets).
 
 ---
 
 ## Portfolio Configuration
 
-| Parameter | Value |
-|-----------|-------|
-| Bankroll | $10,000 |
-| Max exposure (40%) | $4,000 deployed at once |
-| Max positions | 20 concurrent |
-| Max signals/city/date | 5 |
-| Daily loss cap | -$500 → stop trading |
-| SL cooldown | 3 consecutive SLs → 1hr pause |
+| Parameter | Dry-Run | Live |
+|-----------|---------|------|
+| Bankroll | $10,000 | $3,000 (compounding) |
+| Max exposure | 80% ($8,000) | 80% of effective equity |
+| Max positions | 20 concurrent | 20 concurrent |
+| Max signals/city/date | 8 | 8 |
+| Daily loss cap | -$500 (fixed) | -8% of effective equity (dynamic) |
+| SL cooldown | 3 consecutive SLs → 1hr pause | Same |
+| Lead times | D-0 / D-1 / D-2 | D-0 / D-1 only |
+| Excluded cities | None | Hong Kong |
 
 ## Per-Tier Side Policy
 
@@ -28,22 +31,24 @@ Tiers derived from CITY_ALLOCATIONS: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
 
 | Tier | YES Factor | NO Factor | YES Min Edge | Cities |
 |------|-----------|-----------|-------------|--------|
-| T1 | 1.0 (full) | 1.0 | Default | Shanghai, London, Paris |
-| T2 | 1.0 (full) | 1.0 | Default | Dallas, Buenos Aires, Hong Kong, Toronto, Chicago, Munich, Tel Aviv, Miami |
-| T3 | 0.5 (half) | 1.0 | 12% | Lucknow, Ankara, Tokyo, Seoul, Sao Paulo, Wellington |
-| T4 | 0.0 (blocked) | 1.0 | N/A | NYC, Atlanta, Seattle, Singapore |
+| T1 | 1.0 (full) | 1.0 | Default | Shanghai (9%), London (10%), Paris (10%), Dallas (8%) |
+| T2 | 1.0 (full) | 1.0 | Default | Hong Kong (6%), Toronto (6%), Chicago (6%), Munich (6%), Tel Aviv (6%), Miami (5%) |
+| T3 | 0.5 (half) | 1.0 | 5% | NYC (3%), Lucknow, Ankara, Tokyo, Seoul, Sao Paulo, Wellington (3% each) |
+| T4 | 0.0 (blocked) | 1.0 | N/A | Buenos Aires (2%), Atlanta (1%), Seattle (1%), Singapore (2%) |
 
-**Rationale**: T4 cities have <60% D-0 hit rate — model can't reliably pick the winning bucket. But it CAN reliably identify overpriced buckets (NO side wins 73-98%). T3 cities get smaller YES exposure with a higher edge bar.
+**Rationale**: T4 cities have <60% D-0 hit rate — model can't reliably pick the winning bucket. But it CAN reliably identify overpriced buckets (NO side wins 73-98%). T3 cities get smaller YES exposure with a higher edge bar. NYC moved from T4→T3 (allocation 2%→3%) — top P&L city (+$16K) despite low hit rate. Buenos Aires demoted from T2→T4 (2026-03-16): NWP models revise D-1→D-0 by 5-9°C, making D-1 bets unreliable. Dallas promoted from T2→T1: +$10,325 P&L, 28 trades.
+
+**International lotto NO filter**: All international (°C) cities have lotto NO bets (entry <10¢) blocked. 0/7 win rate in dry-run — 1°C buckets are too tight, consensus bucket is right ~75% of the time. Lotto YES, core, and expensive bets unaffected.
 
 ## Signal Prioritization
 
-| Priority | Lead | Min Edge | Entry Condition |
-|----------|------|----------|----------------|
-| 1 (Live Tracker) | D-0 | 1%+ | Confirmed by station obs, every 5 min, all cities with obs |
-| 2 (HRRR Morning) | D-0 | 3% | 8am-1pm ET, tiered confidence, US cities |
-| 3 (Primary) | D-0 | 8% | Always trade if edge met |
-| 4 (Secondary) | D-1 | 5% | Trade if spread < 8°F |
-| 5 (Selective) | D-2 | 3% | Primary entry point, max mispricing |
+| Priority | Lead | Min Edge (US) | Min Edge (Intl) | Entry Condition |
+|----------|------|---------------|-----------------|----------------|
+| 1 (Live Tracker) | D-0 | 1%+ | 1%+ | Confirmed by station obs, every 5 min, all cities with obs |
+| 2 (HRRR Morning) | D-0 | 3% | N/A | 8am-1pm ET, tiered confidence, US cities only |
+| 3 (Primary) | D-0 | 5% | 12% | Always trade if edge met |
+| 4 (Secondary) | D-1 | 8% | 8% | Trade if spread < 8°F |
+| 5 (Selective) | D-2 | 5% | 5% | Primary entry point, max mispricing |
 
 ## HRRR Morning Play (D-0 Alpha Strategy)
 
@@ -64,8 +69,9 @@ Exploits HRRR 12z model release (~10am ET) before markets adjust.
   - Lotto (cost < 10¢): max 3% bankroll ($300)
   - Core (cost 10-50¢): max 8% bankroll ($800)
   - Expensive (cost > 50¢): max 6% bankroll ($600)
-- **Per-position cap**: MAX_POSITION_PCT = 8% ($800)
-- **Global budget cap**: 50% dry-run ($5,000) / 25% live ($2,500) per autoexec cycle
+- **Per-position cap**: MAX_POSITION_PCT = 8% of bankroll
+- **Loop budget**: 80% of bankroll per autoexec run (unified dry/live). All 20 active cities fire in 1 run.
+- **Per-signal budget cap**: T1 25% of city budget (→4 signals), T2 30% (→3), T3 35% (→3), T4 50% (→2)
 - **City ordering**: Allocation-weighted (T1 first), not alphabetical
 - **Per-tier YES adjustment**: T3 at 50% size, T4 blocked
 - **Spread adjustment**: When ensemble spread > 8°F, cut size by 50%
@@ -74,10 +80,10 @@ Exploits HRRR 12z model release (~10am ET) before markets adjust.
 
 | Tier | Cities | Allocation | Edge Source |
 |------|--------|-----------|-------------|
-| T1 | Shanghai (8%), London (9%), Paris (9%) | 26% | Deep ensemble, highest D-0 hit |
-| T2 | Dallas (7%), Buenos Aires (6%), Hong Kong (6%), Toronto (6%), Chicago (6%), Munich (6%), Tel Aviv (6%), Miami (5%) | 48% | Strong edge, both sides |
-| T3 | Lucknow, Ankara, Tokyo, Seoul, Sao Paulo, Wellington (3% each) | 18% | Selective YES at half size, full NO |
-| T4 | NYC, Atlanta, Seattle, Singapore (2% each) | 8% | NO only |
+| T1 | London (10%), Paris (10%), Shanghai (9%), Dallas (8%) | 37% | Deep ensemble, highest D-0 hit |
+| T2 | Hong Kong (6%), Toronto (6%), Chicago (6%), Munich (6%), Tel Aviv (6%), Miami (5%) | 35% | Strong edge, both sides |
+| T3 | NYC (3%), Lucknow, Ankara, Tokyo, Seoul, Sao Paulo, Wellington (3% each) | 22% | Selective YES at half size, full NO |
+| T4 | Buenos Aires (2%), Singapore (2%), Atlanta (1%), Seattle (1%) | 6% | NO only |
 
 ## Exit Strategy
 
@@ -172,11 +178,14 @@ Items flagged for review once we have sufficient sample size (currently 8 tradin
 - **Thesis**: Asymmetric risk/reward — market underprices temperature tail risk. This IS the edge.
 - **Action at 200+ lotto orders**: Validate win rate stabilization, check Kelly-optimal sizing at current bankroll.
 
-### International D-0 Performance
-- **Current**: Most international D-0 trades are small-sample losses (1-7 trades each).
+### International D-0 Performance — MIN EDGE RAISED (2026-03-16)
+- **Action taken**: International D-0 min edge raised from 5% → 12% (`INTL_EDGE_BY_LEAD` in autoexec.py).
+- **Reason**: 26% win rate across all international D-0, -$3,597 P&L. 1°C bucket granularity + model overconfidence at low edges.
+- **Simulation**: 12% threshold filters to 14 D-0 signals (vs ~50+ raw); 15% would filter to 7. 12% chosen as balance.
+- **D-1 unchanged at 8%**: International D-1 is profitable (+$2,933).
 - **Winners**: London (+$1,036), Wellington (+$3,071), Munich (+$56).
-- **Losers**: Buenos Aires (-$1,580), Tel Aviv (-$735), Sao Paulo (-$703), Ankara (-$640).
-- **Action**: Hold — sample sizes too small. Revisit at 30 days.
+- **Losers**: Buenos Aires (-$1,580, now T4), Tel Aviv (-$735), Sao Paulo (-$703), Ankara (-$640).
+- **Action at 30 days**: If international D-0 win rate improves above 40%, consider lowering threshold to 10%.
 
 ### Compounding Decision
 - **Current**: Fixed $10K bankroll, no reinvestment
@@ -190,11 +199,11 @@ Production pilot running alongside dry-run. V1 autoexec handles both modes in th
 | Parameter | Value |
 |-----------|-------|
 | Starting bankroll | $3,000 (`LIVE_BANKROLL_START`) |
-| Compounding | Full — effective bankroll = wallet USDC + unrealized P&L |
+| Compounding | Full — effective bankroll = min(wallet USDC, start + realized P&L) |
 | Max lead | D-0 + D-1 only (24h, `LIVE_MAX_LEAD_HOURS=24`) |
 | Excluded cities | Hong Kong (no live market) |
 | Max exposure | 80% of effective equity |
-| Daily loss cap | 5% of effective equity (dynamic, recalculated each cycle) |
+| Daily loss cap | 8% of effective equity (dynamic, recalculated each cycle) |
 | City allocations | Same as dry-run (`CITY_ALLOCATIONS`) |
 | Signals per city | Same tier policy as dry-run |
 
@@ -220,6 +229,7 @@ Production pilot running alongside dry-run. V1 autoexec handles both modes in th
 | Mar 15 | Dashboard rebuilt, exit strategy analysis, model improvements ✅ |
 | Mar 15 | V1/V2 validated (coefs match), intraday narrowing added to V2, D-1 threshold raised, Atlanta reduced, spot-check tool, compounding dashboard ✅ |
 | Mar 15 | Live trading pilot launched: $3K bankroll, compounding, Builder API + Relayer, D-0/D-1 only ✅ |
+| Mar 16 | Edge hardening: intl D-0 min edge 12%, Buenos Aires→T4, Dallas→T1, live tracker safety fixes ✅ |
 | ~Mar 18 | V2 Phase 1 validation complete (#25, with intraday) |
 | ~Mar 20 | V2 Phase 2: async collectors + smart polling (#26-29) |
 | ~Apr 8 | 30 trading days — review watchlist items (expensive tier, Atlanta, compounding) |

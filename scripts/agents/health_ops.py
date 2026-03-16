@@ -137,7 +137,15 @@ def check_redis():
     try:
         import redis
 
-        r = redis.from_url(config.REDIS_URL)
+        redis_url = getattr(config, "REDIS_URL", None)
+        if not redis_url:
+            try:
+                from v2 import config as v2cfg
+
+                redis_url = v2cfg.REDIS_URL
+            except ImportError:
+                redis_url = "redis://localhost:6379/0"
+        r = redis.from_url(redis_url)
         r.ping()
         keys = r.keys("*")
         prefixes = {}

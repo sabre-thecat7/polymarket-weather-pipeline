@@ -1,11 +1,14 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-15
+> Updated: 2026-03-16
 > Status: Stage 6 (Online Validation / Dry-Run) → V2 build → Stage 7 (Go-Live)
 > Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
-> **Progress**: Waves 1-4c COMPLETE (27/27 tasks). Wave 4d (Live Pilot) COMPLETE. Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 31/46 tasks done, 15 remaining.
+> **Progress**: Waves 1-4d COMPLETE (28/47 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 32/47 tasks done, 15 remaining.
+> **Live pilot running**: $3K compounding, 20 cities, D-0/D-1. Dry-run ($10K) continues in parallel.
+> **International lotto NO filter (2026-03-16)**: Blocked lotto NO bets on °C cities (0/7 win rate, structurally -EV). Daily loss cap adjusted to 8%.
+> **Edge hardening (2026-03-16b)**: International D-0 min edge raised to 12% (was 5%, 26% win rate). Buenos Aires demoted to T4 (NWP D-1→D-0 revisions ±5-9°C). Dallas promoted to T1. Live tracker moved behind risk gate. Race condition dedup, edge clamping overflow, timezone fix.
 > **Executor bug fixes (2026-03-15)**: CRITICAL — autoexec was placing 0 orders (4 bugs: tick_size exception, OrderBookSummary dict access, loop budget too restrictive, per-signal budget exhaustion). All fixed. 117 orders across 20/21 active cities. Tier-aware per-signal caps (T1=25%, T2=30%, T3=35%, T4=50%). Loop budget unified at 80%. 16 new tests (100 total). Dashboard rebuilt with sortable city table, city toggle chart, live reload.
 > **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models (ICON, GEM, UKMO, JMA, KMA, CMA, Arpege), pre-regression debiasing, HRRR 50% coverage threshold, WU outlier cleanup. US MAE: Chicago 3.16→1.28°F (-59%), Dallas 2.97→1.15°F (-61%), NYC 2.48→1.87°F (-25%). Portfolio sim: +$36,439 (+364% ROI), Sharpe 12.38, 7.4% max drawdown.
 > **Strategy tuning (2026-03-15)**: MAX_EDGE 0.40→0.10 (model overconfident above 10%), T4 YES disabled (0% win rate for NYC/Atlanta/Seattle). WU daily collector added to scheduler (08:00 UTC).
@@ -139,11 +142,12 @@
 - **Status**: COMPLETE (2026-03-12)
 - **Implementation**: `config.CITY_ALLOCATIONS` dict + `RiskLimits.check_city_budget()` method
 - **Tiers** (thresholds: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%):
-  - T1 (8-9%): Shanghai, London, Paris
-  - T2 (5-7%): Dallas, Buenos Aires, Hong Kong, Toronto, Chicago, Munich, Tel Aviv, Miami
-  - T3 (3%): Lucknow, Ankara, Tokyo, Seoul, Sao Paulo, Wellington
-  - T4 (2%): NYC, Atlanta, Seattle, Singapore
+  - T1 (8-10%): Shanghai, London, Paris, Dallas
+  - T2 (5-7%): Hong Kong, Toronto, Chicago, Munich, Tel Aviv, Miami
+  - T3 (3%): NYC, Lucknow, Ankara, Tokyo, Seoul, Sao Paulo, Wellington
+  - T4 (1-2%): Atlanta, Seattle, Singapore, Buenos Aires
 - **Per-tier side policy**: T3 YES at half size (12% min edge), T4 NO-only
+- **International D-0 min edge**: 12% (separate `INTL_EDGE_BY_LEAD` table in autoexec.py)
 
 ---
 
@@ -237,7 +241,7 @@ Critical bugs found during comprehensive trading code audit. All fixed.
 - **Priority**: CRITICAL
 - **Status**: COMPLETE (2026-03-15)
 - **Implementation**:
-  - `config.py`: `LIVE_BANKROLL_START=3000`, `LIVE_COMPOUNDING=True`, `LIVE_MAX_LEAD_HOURS=24`, `LIVE_EXCLUDED_CITIES={"Hong Kong"}`
+  - `config.py`: `LIVE_BANKROLL_START=3000`, `LIVE_COMPOUNDING=True`, `LIVE_MAX_LEAD_HOURS=24`, `LIVE_EXCLUDED_CITIES={"Hong Kong"}`, `LIVE_DAILY_LOSS_PCT=0.08`
   - `trading/equity.py`: Compounding bankroll from wallet USDC + realized P&L, logged to `live_equity_log` table
   - `trading/redeem.py`: Detects resolved winning positions, batches CTF redemptions via Polymarket Relayer (gasless). Builder API creds via 3-layer resolution (env/dotenv/Keychain). Tracked in `redemption_log` table.
   - `trading/autoexec.py`: `TradeConfig` dataclass isolates dry/live (separate bankroll, lead filter, budget, loss cap). `run_auto_execute_live()` gated by `LIVE_MODE=true` env var.
@@ -245,7 +249,10 @@ Critical bugs found during comprehensive trading code audit. All fixed.
   - `scheduler.py`: Live loop runs every 30 min alongside dry-run. Redemption wired as Step 2b in live cycle.
   - `dashboard_v2.py`: Top-level tabs for Dry Run / Live Trading with equity curve + spread analysis
   - Launchd plist updated: `LIVE_MODE=true` in `EnvironmentVariables`
-  - Daily loss cap: 5% of effective equity (dynamic)
+  - Daily loss cap: 8% of effective equity (dynamic)
+  - International lotto NO filter: blocked in `signals.py` (0/7 win rate, -$2,060)
+  - 6 live trading bugs fixed (dashboard, CLI, deployed capital, zero loss cap, position cap, redemption)
+  - 10 new tests (56 total in test_signals.py), all passing
 
 ---
 

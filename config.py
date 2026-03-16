@@ -616,11 +616,10 @@ GAMMA_API = "https://gamma-api.polymarket.com"
 # Tiers based on hit rate + MAE. Sum = 1.00.
 CITY_ALLOCATIONS = {
     # Tier 1 — High conviction (D-0 hit ≥70% + MAE <1.0°C)
-    "Shanghai": 0.08,  # 84% hit, 0.28°C MAE (limited history)
-    "London": 0.09,  # 86% hit, 0.41 MAE
-    "Paris": 0.09,  # 78% hit, 0.59 MAE
-    "Buenos Aires": 0.06,  # 75% hit, 0.91 MAE (higher variance)
-    "Dallas": 0.07,  # 70% hit, 0.83 MAE
+    "Shanghai": 0.09,  # 84% hit, 0.28°C MAE (limited history)
+    "London": 0.10,  # 86% hit, 0.41 MAE
+    "Paris": 0.10,  # 78% hit, 0.59 MAE
+    "Dallas": 0.08,  # 70% hit, 0.83 MAE
     # Tier 2 — Standard (D-0 hit 65-75%)
     "Hong Kong": 0.06,  # 70% D-0 hit, 0.32°C MAE
     "Toronto": 0.06,  # 75% hit, 1.08 MAE
@@ -637,6 +636,7 @@ CITY_ALLOCATIONS = {
     "Wellington": 0.03,  # 60% hit, 0.79 MAE
     # Tier 4 — Minimal (D-0 hit <60%)
     "NYC": 0.03,  # 48% hit, 1.87 MAE — top P&L city (+$16K), raised from 0.02
+    "Buenos Aires": 0.02,  # Demoted from T2: -$1,575 P&L, systematic NWP cold bias, 1W/5L
     "Atlanta": 0.01,  # 34.7% hit (below random), -$3,308 P&L. Watchlist — review at 30 days.
     "Seattle": 0.02,  # 51% hit, 1.13 MAE
     "Singapore": 0.02,  # 49% D-0 hit, tropical narrow range

@@ -259,9 +259,9 @@ class TestGetCityTier:
         assert _get_city_tier("Shanghai") == "T1"
 
     def test_t2_medium_allocation(self):
-        # Chicago = 6%, Toronto = 6%, Dallas = 7%, Miami = 5%
+        # Chicago = 6%, Toronto = 6%, Miami = 5%
         assert _get_city_tier("Chicago") == "T2"
-        assert _get_city_tier("Dallas") == "T2"
+        assert _get_city_tier("Dallas") == "T1"  # Promoted to 8%
         assert _get_city_tier("Miami") == "T2"
 
     def test_t3_small_allocation(self):

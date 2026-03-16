@@ -4,6 +4,68 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-16b] — International D-0 Edge Hardening, Buenos Aires Demotion, Safety Fixes
+
+### Changed
+- **Buenos Aires demoted to T4** (`config.py`) — allocation 6% → 2%, NO-only. NWP models revise D-1→D-0 by 5-9°C; model's D-1 bets are rational at placement but become wrong as forecasts update. -$1,575 P&L.
+- **Dallas promoted to T1** (`config.py`) — allocation 7% → 8%. +$10,325 P&L, 28 trades.
+- **Allocation redistribution** — London 9%→10%, Paris 9%→10%, Shanghai 8%→9% (absorbed Buenos Aires's 4%).
+- **International D-0 min edge raised to 12%** (`autoexec.py`, `v2/signal_engine.py`) — international D-0 was 26% win rate, -$3,597. New `INTL_EDGE_BY_LEAD` table: D-0=12%, D-1=8%, D-2=5%. US D-0 unchanged at 5%.
+- **Redis health check** (`scripts/agents/health_ops.py`) — was falsely reporting CRIT because `config.REDIS_URL` doesn't exist in main config.py. Now falls back to `v2/config.py` → `redis://localhost:6379/0`.
+
+### Fixed
+- **Live tracker risk bypass** (`autoexec.py`) — live tracker was placed at Step 3c (before risk gate). Moved to Step 4b (after risk gate). Added excluded cities filter and explicit `lead_hours=0`.
+- **Live tracker timezone** (`autoexec.py`) — `datetime.now()` → `datetime.now(ZoneInfo(tz_name))` for city-local date. Seoul/Tokyo/Singapore could be on wrong calendar date vs server.
+- **Race condition dedup** (`executor.py`) — SELECT-then-INSERT pattern allowed duplicate dry-run orders under concurrent processes. Replaced with partial UNIQUE index on `(market_date, city, bucket, side, status)` + `INSERT OR IGNORE`.
+- **Edge clamping overflow** (`signals.py`, `v2/signal_engine.py`) — `clamped_prob = mkt_prob + MAX_EDGE` could exceed 1.0 when `mkt_prob > 0.90`. Added `max(0.001, min(0.999, clamped_prob))` bounds.
+- **Stale data cleanup** — deleted 1,940 stale GraphCast/MetNo rows for international cities, 1 Dallas duplicate order, backfilled 72 NULL `lead_hours` values.
+
+### Testing
+- Fixed `test_t2_medium_allocation` — Dallas T2→T1 after allocation change
+- Fixed `test_min_edge_thresholds` — V2 MIN_EDGE values updated to match new thresholds
+- All 422 tests passing
+
+### Operational Checks
+- **Audit**: CLEAN (10/10) — zero bugs, zero warnings
+- **Validate**: PASS (55/55) — all schema, model, signal, pipeline tests pass
+- **Health**: OK — all collectors fresh, scheduler running, Redis confirmed up (523 keys, 86.69MB)
+- **Edge Analysis**: EDGE_CONFIRMED — 5-10% sweet spot, MAX_EDGE=0.10 validated
+
+---
+
+## [2026-03-16] — International Lotto NO Filter, Live Pilot Tuning, Dashboard Enhancement
+
+### Added
+- **International lotto NO filter** (`signals.py`) — blocks NO bets with entry cost <10¢ on international (°C) cities. 0/7 win rate in dry-run; 1°C bucket consensus is right ~75% of the time, making cheap NOs structurally -EV. US lotto NOs unaffected. Lotto YES, core, and expensive all remain.
+- **`_is_international()` helper** (`signals.py`) — checks `config.CITIES[city]["temperature_unit"]` to distinguish US (°F) from international (°C) cities.
+- **Live dashboard full detail** (`dashboard_v2.py`) — 11 sections: KPIs, equity curve, P&L by date, P&L by city, city by side, YES/NO breakdown, P&L by lead time, budget allocation, pending orders, all trade details, spread & slippage. All tables sortable. "Awaiting live data..." placeholders when empty.
+- **Builder API credential setup** — 3 Keychain entries (`builder_api_key`, `builder_secret`, `builder_passphrase`) for gasless redemption via Polymarket Relayer.
+
+### Changed
+- **Live bankroll**: $500 → $3,000 (`LIVE_BANKROLL_START`). Tested $100 first (too small for Kelly sizing), then committed to $3K.
+- **Daily loss cap (live)**: 5% → 8% of effective equity ($240 on $3K). Slightly more aggressive for higher capital efficiency.
+- **NYC allocation**: 2% → 3% (T4 → T3). Top P&L city (+$16K) despite low bucket accuracy — lotto YES thesis works.
+- **Atlanta allocation**: 2% → 1%. 34% hit rate, -$3,308 P&L. Still active for data collection.
+- **Launchd plist**: Added `LIVE_MODE=true` to `EnvironmentVariables` for scheduler gating.
+
+### Fixed
+- **Dashboard pending count** — was counting blocked/error/skip orders as pending. Added `AND status NOT LIKE 'blocked:%'` etc.
+- **CLI bypass** — `--live` flag now routes through `auto_execute_live()` (was using dry mode).
+- **Deployed capital query** — `_load_city_deployed_capital()` now counts both `'dry_run'` and `'placed'` statuses.
+- **Zero loss cap** — `daily_loss_cap=0.0` was falsy, defaulting to `MAX_DAILY_LOSS`. Fixed: `if daily_loss_cap is not None`.
+- **Position cap** — `execute_signal()` now accepts `bankroll` param for live effective bankroll (was always using `DEFAULT_BANKROLL`).
+- **Redemption stuck state** — pre-tx logging changed from `"submitted"` to `"queued"` so crashed redemptions get retried.
+- **Dashboard logger** — `load_live_portfolio()` called `log.warning()` but `log` was undefined. Added `import logging`.
+- **Stale test** — `test_t4_tiny_allocation` referenced NYC as T4 (now T3 after allocation change). Updated to use Atlanta/Singapore.
+
+### Testing
+- **10 new tests** (56 total in `test_signals.py`):
+  - `TestIsInternational`: 3 tests (US cities, intl cities, unknown city default)
+  - `TestIntlLottoNoFilter`: 4 tests (intl lotto NO blocked, intl lotto YES allowed, intl core NO allowed, US lotto NO allowed)
+  - `TestGetCityTier`: 1 fix (NYC T4→T3)
+
+---
+
 ## [2026-03-15] — Model Improvements, Strategy Tuning, Bug Fixes & Intraday Position Management
 
 ### Added

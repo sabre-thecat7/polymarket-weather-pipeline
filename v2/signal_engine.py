@@ -20,8 +20,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from models.signals import (
+    MAX_EDGE,
     TIER_SIDE_POLICY,
     _get_city_tier,
+    _is_international,
     _short_label,
     kelly_fraction,
     parse_bucket_boundaries,
@@ -32,7 +34,9 @@ from v2 import config as v2cfg
 log = logging.getLogger(__name__)
 
 # Minimum edge thresholds by lead
-MIN_EDGE = {0: 0.08, 24: 0.05, 48: 0.03}
+MIN_EDGE = {0: 0.05, 24: 0.08, 48: 0.05}
+# International D-0 raised: 26% win rate, -$3,597. No edge at D-0 for 1°C buckets.
+INTL_MIN_EDGE = {0: 0.12, 24: 0.08, 48: 0.05}
 
 # Intraday narrowing: minimum edge to emit a narrowed signal
 _INTRADAY_MIN_EDGE = 0.01
@@ -162,7 +166,8 @@ class SignalEngine:
         delta_days = (target_dt.date() - now_local.date()).days
         lead_hours = max(0, delta_days * 24)
 
-        min_edge = MIN_EDGE.get(lead_hours, 0.03)
+        edge_table = INTL_MIN_EDGE if _is_international(city) else MIN_EDGE
+        min_edge = edge_table.get(lead_hours, 0.05)
 
         # Load forecasts from Redis
         forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
@@ -244,12 +249,24 @@ class SignalEngine:
         city_tier = _get_city_tier(city)
         policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
 
+        max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
+        is_intl = _is_international(city)
+
         signals = []
         for b in buckets:
             our_prob = prediction["bucket_probs"].get(b["label"], 0.0)
             mkt_prob = b["yes_price"]
             edge = our_prob - mkt_prob
-            kelly = kelly_fraction(our_prob, mkt_prob)
+
+            # Cap absolute edge for Kelly sizing (match V1 behavior)
+            clamped_prob = our_prob
+            if edge > max_edge:
+                clamped_prob = mkt_prob + max_edge
+            elif edge < -max_edge:
+                clamped_prob = mkt_prob - max_edge
+            clamped_prob = max(0.001, min(0.999, clamped_prob))
+
+            kelly = kelly_fraction(clamped_prob, mkt_prob)
             side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 
             if side == "PASS" or abs(edge) < min_edge:
@@ -283,6 +300,16 @@ class SignalEngine:
                     "size_usd": round(size, 2),
                 }
             )
+
+        # International lotto NO filter: 0/7 win rate, structurally -EV on 1°C buckets
+        if is_intl:
+            for s in signals:
+                entry_cost = s["mkt_prob"] if s["side"] == "YES" else (1.0 - s["mkt_prob"])
+                if s["side"] == "NO" and entry_cost < 0.10:
+                    s["side"] = "PASS"
+                    s["size_usd"] = 0.0
+
+        signals = [s for s in signals if s["side"] != "PASS"]
 
         # Sort by absolute edge, limit to top 5
         signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
@@ -417,6 +444,8 @@ class SignalEngine:
 
         # Compute signals from narrowed posterior vs market
         bankroll = config.BANKROLL
+        max_edge = MAX_EDGE
+        is_intl = _is_international(city)
         city_tier = _get_city_tier(city)
         policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
 
@@ -426,7 +455,16 @@ class SignalEngine:
             morning_prob = morning_probs.get(b["label"], 0.0)
             mkt_prob = b["yes_price"]
             edge = our_prob - mkt_prob
-            kelly = kelly_fraction(our_prob, mkt_prob)
+
+            # Cap absolute edge for Kelly sizing (match V1 behavior)
+            clamped_prob = our_prob
+            if edge > max_edge:
+                clamped_prob = mkt_prob + max_edge
+            elif edge < -max_edge:
+                clamped_prob = mkt_prob - max_edge
+            clamped_prob = max(0.001, min(0.999, clamped_prob))
+
+            kelly = kelly_fraction(clamped_prob, mkt_prob)
             side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 
             if side == "PASS" or abs(edge) < _INTRADAY_MIN_EDGE:
@@ -464,6 +502,15 @@ class SignalEngine:
                 }
             )
 
+        # International lotto NO filter (match V1)
+        if is_intl:
+            for s in signals:
+                entry_cost = s["mkt_prob"] if s["side"] == "YES" else (1.0 - s["mkt_prob"])
+                if s["side"] == "NO" and entry_cost < 0.10:
+                    s["side"] = "PASS"
+                    s["size_usd"] = 0.0
+
+        signals = [s for s in signals if s["side"] != "PASS"]
         signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
         signals = signals[:5]
 

@@ -168,24 +168,33 @@ def _log_order(
         if "lead_hours" not in cols:
             conn.execute("ALTER TABLE order_log ADD COLUMN lead_hours INTEGER")
 
-        # Dedup: skip if same dry-run order already exists for this date/city/bucket/side
-        if status == "dry_run":
-            existing = conn.execute(
-                "SELECT id FROM order_log "
-                "WHERE market_date = ? AND city = ? AND bucket = ? AND side = ? "
-                "AND status = 'dry_run' LIMIT 1",
-                [target_date, city, bucket, side],
-            ).fetchone()
-            if existing:
-                return  # Already logged this signal
-
+        # Atomic dedup: CREATE UNIQUE INDEX IF NOT EXISTS, then INSERT OR IGNORE
+        # for dry_run orders. Prevents race condition where two concurrent runs
+        # both SELECT-find-nothing then both INSERT (the old approach).
         conn.execute(
-            "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
-            "order_id, status, city, edge, lead_hours) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [target_date, bucket, side, price, size, order_id, status, city, edge, lead_hours],
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_order_dedup "
+            "ON order_log(market_date, city, bucket, side, status) "
+            "WHERE status = 'dry_run'"
         )
-        conn.commit()
+
+        if status == "dry_run":
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO order_log (market_date, bucket, side, price, size_usd, "
+                "order_id, status, city, edge, lead_hours) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [target_date, bucket, side, price, size, order_id, status, city, edge, lead_hours],
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return  # Already logged this signal (dedup)
+        else:
+            conn.execute(
+                "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
+                "order_id, status, city, edge, lead_hours) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [target_date, bucket, side, price, size, order_id, status, city, edge, lead_hours],
+            )
+            conn.commit()
 
 
 def _log_spread(
