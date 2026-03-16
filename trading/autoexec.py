@@ -480,6 +480,7 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
                     city=city,
                     lead_hours=lead_hours,
                     log_spreads=trade_config.log_spreads,
+                    bankroll=trade_config.bankroll,
                 )
                 if order and order.get("status") in ("placed", "dry_run"):
                     summary["orders"].append(
@@ -599,7 +600,10 @@ def main():
 
     print(f"=== Auto-Execution [{mode.upper()}] ===\n")
 
-    result = auto_execute(mode)
+    if mode == "live":
+        result = auto_execute_live()
+    else:
+        result = auto_execute(mode)
 
     # Print summary
     print(f"\n{'=' * 50}")

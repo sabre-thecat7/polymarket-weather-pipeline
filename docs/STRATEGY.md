@@ -119,12 +119,12 @@ Core design is NOT hold-to-resolution. Active management:
 - Validate edge after bid-ask spread
 - Go/No-Go: model beats market on >55% of trades, ROI >20% after spreads
 
-### Phase 3: Go Live (Early April)
-- AUTOEXEC_MODE=live with $10,000 bankroll
-- Start with D-0 signals + HRRR morning play only
-- US cities first (HRRR advantage), international after 1 week
-- T4 cities NO-only from day 1
-- Add D-1 after 2 weeks if D-0 confirmed
+### Phase 3: Live Trading Pilot (March 15) ✅
+- $3,000 bankroll with full compounding (ahead of original April timeline)
+- D-0 + D-1 signals, all 20 cities (Hong Kong excluded)
+- Builder API + Relayer for gasless execution and redemption
+- Dry-run continues in parallel at $10K for comparison
+- Same tier policy, city allocations, and exit strategy as dry-run
 
 ### Phase 4: Scale (Mid April+)
 - Add D-1/D-2 signals for cities with proven edge
@@ -183,6 +183,35 @@ Items flagged for review once we have sufficient sample size (currently 8 tradin
 - **Simulation (8 days)**: Full compound $71K, 50% reinvest $52K, D-0 only compound $85K (best Sharpe 25.88)
 - **Action at 30 days**: If non-lotto PF > 2.0 and max drawdown < 10%, consider 50% reinvestment as first step.
 
+## Live Trading Pilot (Started March 15)
+
+Production pilot running alongside dry-run. V1 autoexec handles both modes in the same scheduler loop.
+
+| Parameter | Value |
+|-----------|-------|
+| Starting bankroll | $3,000 (`LIVE_BANKROLL_START`) |
+| Compounding | Full — effective bankroll = wallet USDC + unrealized P&L |
+| Max lead | D-0 + D-1 only (24h, `LIVE_MAX_LEAD_HOURS=24`) |
+| Excluded cities | Hong Kong (no live market) |
+| Max exposure | 80% of effective equity |
+| Daily loss cap | 5% of effective equity (dynamic, recalculated each cycle) |
+| City allocations | Same as dry-run (`CITY_ALLOCATIONS`) |
+| Signals per city | Same tier policy as dry-run |
+
+**Execution path**: Builder API + Relayer for gasless order placement and redemption through proxy/Safe wallet. Credentials resolved via 3-layer lookup (env var, .env, macOS Keychain).
+
+**Spread tracking**: `spread_log` table records bid/ask at order time. `fills.py` computes actual slippage (fill price vs mid) and writes back to `spread_log`.
+
+**Redemption**: `trading/redeem.py` detects resolved winning positions, batches CTF `redeemPositions()` calls through Polymarket Relayer. Wired into autoexec live loop (runs after fill/resolution checks each cycle). Tracked in `redemption_log` table.
+
+**Equity tracking**: `trading/equity.py` computes effective bankroll each cycle from wallet USDC balance + realized P&L. Logged to `live_equity_log` table. Dashboard shows equity curve.
+
+**Isolation**: Live and dry orders coexist in `order_log` — dry orders have `status='dry_run'`, live orders have `status='placed'`/`'filled'`. `TradeConfig` dataclass in `autoexec.py` gives each mode its own bankroll, lead filter, budget, and loss cap.
+
+**Scheduler**: `run_auto_execute_live()` gated by `LIVE_MODE=true` env var. Launchd plist sets this. Runs every 30 min alongside dry-run cycle.
+
+---
+
 ## Key Dates
 
 | Date | Milestone |
@@ -190,6 +219,7 @@ Items flagged for review once we have sufficient sample size (currently 8 tradin
 | Mar 12 | 21 cities enabled, tier policy active, δ calibrated for NYC ✅ |
 | Mar 15 | Dashboard rebuilt, exit strategy analysis, model improvements ✅ |
 | Mar 15 | V1/V2 validated (coefs match), intraday narrowing added to V2, D-1 threshold raised, Atlanta reduced, spot-check tool, compounding dashboard ✅ |
+| Mar 15 | Live trading pilot launched: $3K bankroll, compounding, Builder API + Relayer, D-0/D-1 only ✅ |
 | ~Mar 18 | V2 Phase 1 validation complete (#25, with intraday) |
 | ~Mar 20 | V2 Phase 2: async collectors + smart polling (#26-29) |
 | ~Apr 8 | 30 trading days — review watchlist items (expensive tier, Atlanta, compounding) |

@@ -382,7 +382,7 @@ class RiskLimits:
     ):
         self.pm = position_mgr or PositionManager(db_path)
         self.db_path = self.pm.db_path
-        self._daily_loss_cap = daily_loss_cap or self.MAX_DAILY_LOSS
+        self._daily_loss_cap = daily_loss_cap if daily_loss_cap is not None else self.MAX_DAILY_LOSS
 
     def can_trade(self) -> tuple[bool, str]:
         """

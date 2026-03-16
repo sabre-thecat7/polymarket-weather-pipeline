@@ -11,6 +11,7 @@ Usage:
 """
 
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -27,6 +28,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 from models.signals import MAX_EDGE, MAX_PORTFOLIO_EXPOSURE, _get_city_tier, _short_label
 from trading.risk import compute_initial_tp_sl, trailing_distance
+
+log = logging.getLogger(__name__)
 
 # ── Constants ────────────────────────────────────────────────────────
 
@@ -92,10 +95,9 @@ def get_conn():
 
 
 def load_live_portfolio():
-    """Load live (non-dry-run) portfolio summary from order_log."""
+    """Load live (non-dry-run) portfolio summary from order_log — full detail."""
     conn = get_conn()
     try:
-        # Check if order_log exists and has needed columns
         tables = {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -107,38 +109,104 @@ def load_live_portfolio():
         if "pnl" not in cols:
             return None
 
-        resolved = conn.execute("""
+        # Live order filter: exclude dry_run, blocked, error, skip
+        LIVE_ALL = """status NOT IN ('dry_run', 'intraday_exit')
+              AND status NOT LIKE 'blocked:%' AND status NOT LIKE 'error:%'
+              AND status NOT LIKE 'skip:%'"""
+
+        # Resolved orders
+        resolved = conn.execute(f"""
             SELECT COUNT(*) as n, COALESCE(SUM(size_usd), 0) as wagered,
                    COALESCE(SUM(pnl), 0) as pnl,
                    SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins,
                    COALESCE(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0) as gross_wins,
                    COALESCE(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END), 0) as gross_losses
             FROM order_log
-            WHERE status NOT IN ('dry_run', 'intraday_exit') AND resolved = 1
+            WHERE {LIVE_ALL} AND resolved = 1
         """).fetchone()
 
-        pending = conn.execute("""
+        # Pending orders (placed but not yet filled or resolved)
+        pending = conn.execute(f"""
             SELECT COUNT(*) as n, COALESCE(SUM(size_usd), 0) as wagered
             FROM order_log
-            WHERE status NOT IN ('dry_run', 'intraday_exit')
-              AND (resolved IS NULL OR resolved = 0)
+            WHERE {LIVE_ALL} AND (resolved IS NULL OR resolved = 0)
         """).fetchone()
 
-        city_rows = conn.execute("""
+        # P&L by city (resolved)
+        city_rows = conn.execute(f"""
             SELECT city, COUNT(*) as n, SUM(size_usd) as wagered,
                    SUM(pnl) as pnl, SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
             FROM order_log
-            WHERE status NOT IN ('dry_run', 'intraday_exit') AND resolved = 1
+            WHERE {LIVE_ALL} AND resolved = 1
             GROUP BY city ORDER BY pnl DESC
         """).fetchall()
 
-        by_side = conn.execute("""
+        # P&L by market_date (resolved)
+        date_rows = conn.execute(f"""
+            SELECT market_date, COUNT(*) as n, SUM(size_usd) as wagered,
+                   SUM(pnl) as pnl, SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
+            FROM order_log
+            WHERE {LIVE_ALL} AND resolved = 1
+            GROUP BY market_date ORDER BY market_date
+        """).fetchall()
+
+        # P&L by side (YES/NO)
+        by_side = conn.execute(f"""
             SELECT side, COUNT(*) as n, COALESCE(SUM(size_usd), 0) as wagered,
                    COALESCE(SUM(pnl), 0) as pnl,
                    SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
             FROM order_log
-            WHERE status NOT IN ('dry_run', 'intraday_exit') AND resolved = 1
+            WHERE {LIVE_ALL} AND resolved = 1
             GROUP BY side
+        """).fetchall()
+
+        # P&L by lead_hours (D-0 vs D-1)
+        by_lead = conn.execute(f"""
+            SELECT CASE
+                     WHEN lead_hours <= 24 THEN 'D-0'
+                     WHEN lead_hours <= 48 THEN 'D-1'
+                     ELSE 'D-2+'
+                   END as lead_bucket,
+                   COUNT(*) as n, SUM(size_usd) as wagered,
+                   SUM(pnl) as pnl, SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
+            FROM order_log
+            WHERE {LIVE_ALL} AND resolved = 1
+            GROUP BY lead_bucket ORDER BY lead_bucket
+        """).fetchall()
+
+        # All live order details (for trade table)
+        all_orders = conn.execute(f"""
+            SELECT id, ts, market_date, city, bucket, side, price, size_usd,
+                   edge, lead_hours, order_id, status, resolved, won, pnl
+            FROM order_log
+            WHERE {LIVE_ALL}
+            ORDER BY ts DESC
+        """).fetchall()
+
+        # Pending order details (open orders not yet filled/resolved)
+        pending_orders = conn.execute(f"""
+            SELECT id, ts, market_date, city, bucket, side, price, size_usd,
+                   edge, lead_hours, order_id, status
+            FROM order_log
+            WHERE {LIVE_ALL} AND (resolved IS NULL OR resolved = 0)
+            ORDER BY ts DESC
+        """).fetchall()
+
+        # P&L by city + side
+        city_side_rows = conn.execute(f"""
+            SELECT city, side, COUNT(*) as n, SUM(size_usd) as wagered,
+                   SUM(pnl) as pnl, SUM(CASE WHEN won = 1 THEN 1 ELSE 0 END) as wins
+            FROM order_log
+            WHERE {LIVE_ALL} AND resolved = 1
+            GROUP BY city, side ORDER BY city, side
+        """).fetchall()
+
+        # Budget usage by city (unresolved live orders)
+        budget_rows = conn.execute(f"""
+            SELECT city, COUNT(*) as n, COALESCE(SUM(size_usd), 0) as deployed
+            FROM order_log
+            WHERE {LIVE_ALL} AND (resolved IS NULL OR resolved = 0)
+            GROUP BY city ORDER BY deployed DESC
         """).fetchall()
 
         return {
@@ -146,8 +214,15 @@ def load_live_portfolio():
             "pending": dict(pending) if pending else {},
             "by_side": {r["side"]: dict(r) for r in by_side},
             "by_city": [dict(r) for r in city_rows],
+            "by_city_side": [dict(r) for r in city_side_rows],
+            "by_date": [dict(r) for r in date_rows],
+            "by_lead": [dict(r) for r in by_lead],
+            "all_orders": [dict(r) for r in all_orders],
+            "pending_orders": [dict(r) for r in pending_orders],
+            "budget_usage": [dict(r) for r in budget_rows],
         }
-    except Exception:
+    except Exception as e:
+        log.warning("load_live_portfolio error: %s", e)
         return None
     finally:
         conn.close()
@@ -2252,33 +2327,20 @@ def _build_intraday_exit_section(exits, cal_df):
 
 
 def _build_live_tab(live_portfolio, equity_df, spread_df):
-    """Build the Live Trading tab contents."""
-    from config import LIVE_BANKROLL_START
+    """Build the Live Trading tab contents — always shows all sections."""
+    import math
+
+    from config import LIVE_BANKROLL_START, LIVE_DAILY_LOSS_PCT
 
     sections = []
-
-    # If no live data yet, show placeholder
-    if not live_portfolio or not live_portfolio.get("resolved"):
-        has_equity = not equity_df.empty if isinstance(equity_df, pd.DataFrame) else False
-        if not has_equity:
-            return html.Div(
-                [
-                    html.H5("Live Trading Pilot", className="section-header"),
-                    html.P(
-                        f"Starting bankroll: ${LIVE_BANKROLL_START:,.0f} | "
-                        "No live orders yet. Set LIVE_MODE=true to begin.",
-                        className="text-muted",
-                    ),
-                ],
-                className="p-3",
-            )
+    _no_data = html.P("Awaiting live data...", className="text-muted ms-2 mb-2")
 
     r = live_portfolio.get("resolved", {}) if live_portfolio else {}
     p = live_portfolio.get("pending", {}) if live_portfolio else {}
 
     n_resolved = r.get("n", 0)
     total_pnl = r.get("pnl", 0) or 0
-    _ = r.get("wagered", 0) or 0
+    wagered = r.get("wagered", 0) or 0
     wins = r.get("wins", 0) or 0
     gross_wins = r.get("gross_wins", 0) or 0
     gross_losses = r.get("gross_losses", 0) or 0
@@ -2288,57 +2350,146 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
     win_rate = (wins / n_resolved * 100) if n_resolved > 0 else 0
     profit_factor = abs(gross_wins / gross_losses) if gross_losses else float("inf")
     total_equity = LIVE_BANKROLL_START + total_pnl
+    roi = (total_pnl / wagered * 100) if wagered else 0
+    total_deployed = wagered + pending_wagered
+    cap_efficiency = total_pnl / total_deployed * 100 if total_deployed else 0
+    daily_loss_cap = total_equity * LIVE_DAILY_LOSS_PCT
 
-    # Wallet card + KPIs
-    kpi_data = [
-        ("Starting Bankroll", f"${LIVE_BANKROLL_START:,.0f}", ""),
-        ("Realized P&L", f"${total_pnl:+,.2f}", f"{n_resolved} resolved"),
-        (
-            "Total Equity",
-            f"${total_equity:,.2f}",
-            f"{(total_equity / LIVE_BANKROLL_START - 1) * 100:+.1f}% ROI"
-            if LIVE_BANKROLL_START > 0
-            else "",
-        ),
-        ("Win Rate", f"{win_rate:.0f}%", f"{wins}W / {n_resolved - wins}L"),
-        (
-            "Profit Factor",
-            f"{profit_factor:.2f}" if profit_factor < 100 else "N/A",
-            f"+${gross_wins:,.0f} / -${abs(gross_losses):,.0f}",
-        ),
-        ("Pending", f"${pending_wagered:,.0f}", f"{n_pending} orders"),
-    ]
+    # Max drawdown + Sharpe from date data
+    date_data = live_portfolio.get("by_date", []) if live_portfolio else []
+    max_dd_pct = 0.0
+    sharpe = 0.0
+    if date_data:
+        equity_running = LIVE_BANKROLL_START
+        peak = equity_running
+        for d in date_data:
+            equity_running += d["pnl"]
+            if equity_running > peak:
+                peak = equity_running
+            dd = (peak - equity_running) / peak if peak > 0 else 0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+        max_dd_pct *= 100
+        if len(date_data) >= 2:
+            daily_pnls = [d["pnl"] for d in date_data]
+            mean_d = sum(daily_pnls) / len(daily_pnls)
+            var_d = sum((x - mean_d) ** 2 for x in daily_pnls) / (len(daily_pnls) - 1)
+            if var_d > 0:
+                sharpe = (mean_d / math.sqrt(var_d)) * math.sqrt(365)
 
-    kpi_row = dbc.Row(
+    all_orders = live_portfolio.get("all_orders", []) if live_portfolio else []
+    n_total_orders = len(all_orders)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # HEADER
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(
+        html.H5(
+            f"Live Trading — ${LIVE_BANKROLL_START:,.0f} (Compounding, {LIVE_DAILY_LOSS_PCT:.0%} daily loss cap)",
+            className="section-header",
+        )
+    )
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 1. KPI CARDS
+    # ═══════════════════════════════════════════════════════════════════
+    kpi_cards = dbc.Row(
         [
             dbc.Col(
-                html.Div(
-                    [
-                        html.Div(label, className="kpi-label text-muted"),
-                        html.Div(
-                            value,
-                            className="kpi-value",
-                            style={
-                                "color": "#00CC96"
-                                if "+" in value
-                                else ("#FF6B6B" if "-" in value and "$" in value else "white")
-                            },
-                        ),
-                        html.Div(sub, className="kpi-sub text-muted"),
-                    ],
-                    className="kpi-card p-3 text-center",
+                make_kpi_card(
+                    "Total Equity",
+                    f"${total_equity:,.2f}",
+                    f"{(total_equity / LIVE_BANKROLL_START - 1) * 100:+.1f}% ROI"
+                    if LIVE_BANKROLL_START > 0
+                    else "",
+                    "success" if total_equity >= LIVE_BANKROLL_START else "danger",
                 ),
                 xs=6,
+                sm=4,
                 md=2,
-            )
-            for label, value, sub in kpi_data
+                className="mb-3",
+            ),
+            dbc.Col(
+                make_kpi_card(
+                    "Realized P&L",
+                    fmt_dollar(total_pnl),
+                    f"{roi:+.1f}% ROI on wagered" if wagered else "No resolved",
+                    "success" if total_pnl >= 0 else "danger",
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
+            dbc.Col(
+                make_kpi_card(
+                    "Profit Factor",
+                    f"{profit_factor:.2f}" if profit_factor < 100 else "N/A",
+                    f"+${gross_wins:,.0f} / -${abs(gross_losses):,.0f}",
+                    "success" if profit_factor > 1 else "danger",
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
+            dbc.Col(
+                make_kpi_card(
+                    "Win Rate",
+                    f"{win_rate:.0f}%",
+                    f"{wins}W / {n_resolved - wins}L ({n_resolved} resolved)",
+                    "success" if win_rate > 40 else ("warning" if n_resolved > 0 else "info"),
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
+            dbc.Col(
+                make_kpi_card(
+                    "Sharpe Ratio",
+                    f"{sharpe:.1f}" if date_data else "N/A",
+                    f"Annualized, {len(date_data)} days",
+                    "success" if sharpe > 2 else ("warning" if sharpe > 1 else "info"),
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
+            dbc.Col(
+                make_kpi_card(
+                    "Max Drawdown",
+                    f"{max_dd_pct:.1f}%",
+                    f"Daily loss cap: -${daily_loss_cap:,.0f}",
+                    "success" if max_dd_pct < 5 else ("warning" if max_dd_pct < 15 else "danger"),
+                ),
+                xs=6,
+                sm=4,
+                md=2,
+                className="mb-3",
+            ),
         ],
-        className="mb-3",
+        className="mb-2",
     )
-    sections.append(kpi_row)
+    sections.append(kpi_cards)
 
-    # Equity curve from live_equity_log
-    if isinstance(equity_df, pd.DataFrame) and not equity_df.empty:
+    # Status summary
+    status_items = [
+        f"Total Orders: {n_total_orders}",
+        f"Pending: {n_pending} (${pending_wagered:,.0f})",
+        f"Resolved: {n_resolved} (${wagered:,.0f})",
+        f"Cap Eff: {cap_efficiency:.0f}%",
+    ]
+    sections.append(html.P(" | ".join(status_items), className="text-muted mb-3"))
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 2. EQUITY CURVE
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6("Equity Curve", className="mt-3 mb-2"))
+    has_equity = isinstance(equity_df, pd.DataFrame) and not equity_df.empty
+    if has_equity:
         fig = go.Figure()
         fig.add_trace(
             go.Scatter(
@@ -2361,7 +2512,7 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
             )
         fig.update_layout(
             **CHART_LAYOUT,
-            title="Live Equity Curve",
+            title="Equity Curve (Compounding)",
             yaxis_title="USD",
             yaxis_tickprefix="$",
         )
@@ -2374,12 +2525,104 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
                 )
             )
         )
+    else:
+        sections.append(_no_data)
 
-    # City P&L table
-    if live_portfolio and live_portfolio.get("by_city"):
-        city_df = pd.DataFrame(live_portfolio["by_city"])
-        if not city_df.empty:
-            city_table = dash_table.DataTable(
+    # ═══════════════════════════════════════════════════════════════════
+    # 3. STRATEGY BREAKDOWN — P&L BY DATE
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6("P&L by Market Date", className="mt-3 mb-2"))
+    if date_data:
+        date_df = pd.DataFrame(date_data)
+        date_df["cum_pnl"] = date_df["pnl"].cumsum()
+        fig_date = go.Figure()
+        fig_date.add_trace(
+            go.Bar(
+                x=date_df["market_date"],
+                y=date_df["pnl"],
+                name="Daily P&L",
+                marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in date_df["pnl"]],
+                opacity=0.7,
+            )
+        )
+        fig_date.add_trace(
+            go.Scatter(
+                x=date_df["market_date"],
+                y=date_df["cum_pnl"],
+                name="Cumulative",
+                mode="lines+markers",
+                line=dict(color="#636EFA", width=2),
+                yaxis="y2",
+            )
+        )
+        fig_date.update_layout(
+            **CHART_LAYOUT,
+            title="P&L by Market Date",
+            yaxis=dict(title="Daily P&L ($)", side="left"),
+            yaxis2=dict(title="Cumulative P&L ($)", side="right", overlaying="y"),
+            barmode="overlay",
+        )
+        sections.append(
+            dbc.Row(
+                dbc.Col(
+                    dcc.Graph(figure=fig_date, config=GRAPH_CONFIG, style=GRAPH_STYLE),
+                    xs=12,
+                    className="mb-3",
+                )
+            )
+        )
+        date_table_df = date_df[["market_date", "n", "wagered", "pnl", "wins"]].copy()
+        date_table_df["win_rate"] = (date_table_df["wins"] / date_table_df["n"] * 100).round(0)
+        sections.append(
+            dash_table.DataTable(
+                data=date_table_df.to_dict("records"),
+                columns=[
+                    {"name": "Date", "id": "market_date"},
+                    {"name": "Orders", "id": "n"},
+                    {
+                        "name": "Wagered",
+                        "id": "wagered",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(0),
+                    },
+                    {
+                        "name": "P&L",
+                        "id": "pnl",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {"name": "Wins", "id": "wins"},
+                    {
+                        "name": "Win%",
+                        "id": "win_rate",
+                        "type": "numeric",
+                        "format": {"specifier": ".0f"},
+                    },
+                ],
+                sort_by=[{"column_id": "market_date", "direction": "desc"}],
+                **DATATABLE_STYLE,
+                style_data_conditional=[
+                    {"if": {"filter_query": "{pnl} > 0", "column_id": "pnl"}, "color": "#00CC96"},
+                    {"if": {"filter_query": "{pnl} < 0", "column_id": "pnl"}, "color": "#EF553B"},
+                ],
+            )
+        )
+    else:
+        sections.append(_no_data)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 4. STRATEGY BREAKDOWN — P&L BY CITY
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6("P&L by City", className="mt-3 mb-2"))
+    by_city = live_portfolio.get("by_city", []) if live_portfolio else []
+    if by_city:
+        city_df = pd.DataFrame(by_city)
+        city_df["win_rate"] = (city_df["wins"] / city_df["n"] * 100).round(0)
+        city_df["roi"] = (city_df["pnl"] / city_df["wagered"] * 100).round(1)
+        sections.append(
+            dash_table.DataTable(
                 data=city_df.to_dict("records"),
                 columns=[
                     {"name": "City", "id": "city"},
@@ -2396,22 +2639,359 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
                         "type": "numeric",
                         "format": dash_table.FormatTemplate.money(2),
                     },
+                    {
+                        "name": "ROI%",
+                        "id": "roi",
+                        "type": "numeric",
+                        "format": {"specifier": "+.1f"},
+                    },
                     {"name": "Wins", "id": "wins"},
+                    {
+                        "name": "Win%",
+                        "id": "win_rate",
+                        "type": "numeric",
+                        "format": {"specifier": ".0f"},
+                    },
                 ],
+                sort_by=[{"column_id": "pnl", "direction": "desc"}],
                 **DATATABLE_STYLE,
                 style_data_conditional=[
                     {"if": {"filter_query": "{pnl} > 0", "column_id": "pnl"}, "color": "#00CC96"},
-                    {"if": {"filter_query": "{pnl} < 0", "column_id": "pnl"}, "color": "#FF6B6B"},
+                    {"if": {"filter_query": "{pnl} < 0", "column_id": "pnl"}, "color": "#EF553B"},
+                    {"if": {"filter_query": "{roi} > 0", "column_id": "roi"}, "color": "#00CC96"},
+                    {"if": {"filter_query": "{roi} < 0", "column_id": "roi"}, "color": "#EF553B"},
                 ],
             )
-            sections.append(html.H6("P&L by City", className="mt-3 mb-2"))
-            sections.append(city_table)
+        )
+    else:
+        sections.append(_no_data)
 
-    # Spread analysis section
+    # ═══════════════════════════════════════════════════════════════════
+    # 5. CITY PERFORMANCE BY SIDE (YES/NO per city)
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6("City Performance by Side", className="mt-3 mb-2"))
+    by_city_side = live_portfolio.get("by_city_side", []) if live_portfolio else []
+    if by_city_side:
+        cs_df = pd.DataFrame(by_city_side)
+        cs_df["win_rate"] = (cs_df["wins"] / cs_df["n"] * 100).round(0)
+        cs_df["roi"] = (cs_df["pnl"] / cs_df["wagered"] * 100).round(1)
+        sections.append(
+            dash_table.DataTable(
+                data=cs_df.to_dict("records"),
+                columns=[
+                    {"name": "City", "id": "city"},
+                    {"name": "Side", "id": "side"},
+                    {"name": "Orders", "id": "n"},
+                    {
+                        "name": "Wagered",
+                        "id": "wagered",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(0),
+                    },
+                    {
+                        "name": "P&L",
+                        "id": "pnl",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {
+                        "name": "ROI%",
+                        "id": "roi",
+                        "type": "numeric",
+                        "format": {"specifier": "+.1f"},
+                    },
+                    {"name": "Wins", "id": "wins"},
+                    {
+                        "name": "Win%",
+                        "id": "win_rate",
+                        "type": "numeric",
+                        "format": {"specifier": ".0f"},
+                    },
+                ],
+                sort_by=[{"column_id": "city", "direction": "asc"}],
+                **DATATABLE_STYLE,
+                style_data_conditional=[
+                    {"if": {"filter_query": "{pnl} > 0", "column_id": "pnl"}, "color": "#00CC96"},
+                    {"if": {"filter_query": "{pnl} < 0", "column_id": "pnl"}, "color": "#EF553B"},
+                    {"if": {"filter_query": "{roi} > 0", "column_id": "roi"}, "color": "#00CC96"},
+                    {"if": {"filter_query": "{roi} < 0", "column_id": "roi"}, "color": "#EF553B"},
+                ],
+            )
+        )
+    else:
+        sections.append(_no_data)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 6. SIDE BREAKDOWN (YES vs NO totals)
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6("YES vs NO Breakdown", className="mt-3 mb-2"))
+    by_side = live_portfolio.get("by_side", {}) if live_portfolio else {}
+    if by_side:
+        side_rows = []
+        for side_name in ["YES", "NO"]:
+            s = by_side.get(side_name, {})
+            if s:
+                sn = s.get("n", 0)
+                sw = s.get("wins", 0)
+                swag = s.get("wagered", 0) or 0
+                spnl = s.get("pnl", 0) or 0
+                side_rows.append(
+                    {
+                        "Side": side_name,
+                        "Orders": sn,
+                        "Wagered": swag,
+                        "P&L": spnl,
+                        "ROI%": round(spnl / swag * 100, 1) if swag else 0,
+                        "Wins": sw,
+                        "Win%": round(sw / sn * 100) if sn else 0,
+                    }
+                )
+        if side_rows:
+            sections.append(
+                dash_table.DataTable(
+                    data=side_rows,
+                    columns=[
+                        {"name": "Side", "id": "Side"},
+                        {"name": "Orders", "id": "Orders"},
+                        {
+                            "name": "Wagered",
+                            "id": "Wagered",
+                            "type": "numeric",
+                            "format": dash_table.FormatTemplate.money(0),
+                        },
+                        {
+                            "name": "P&L",
+                            "id": "P&L",
+                            "type": "numeric",
+                            "format": dash_table.FormatTemplate.money(2),
+                        },
+                        {
+                            "name": "ROI%",
+                            "id": "ROI%",
+                            "type": "numeric",
+                            "format": {"specifier": "+.1f"},
+                        },
+                        {"name": "Wins", "id": "Wins"},
+                        {
+                            "name": "Win%",
+                            "id": "Win%",
+                            "type": "numeric",
+                            "format": {"specifier": ".0f"},
+                        },
+                    ],
+                    **DATATABLE_STYLE,
+                    style_data_conditional=[
+                        {
+                            "if": {"filter_query": "{P&L} > 0", "column_id": "P&L"},
+                            "color": "#00CC96",
+                        },
+                        {
+                            "if": {"filter_query": "{P&L} < 0", "column_id": "P&L"},
+                            "color": "#EF553B",
+                        },
+                    ],
+                )
+            )
+        else:
+            sections.append(_no_data)
+    else:
+        sections.append(_no_data)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 7. P&L BY LEAD TIME / TIER (D-0 / D-1)
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6("P&L by Lead Time", className="mt-3 mb-2"))
+    by_lead = live_portfolio.get("by_lead", []) if live_portfolio else []
+    if by_lead:
+        lead_rows = []
+        for ld in by_lead:
+            ln = ld.get("n", 0)
+            lw = ld.get("wins", 0)
+            lwag = ld.get("wagered", 0) or 0
+            lpnl = ld.get("pnl", 0) or 0
+            lead_rows.append(
+                {
+                    "Lead": ld["lead_bucket"],
+                    "Orders": ln,
+                    "Wagered": lwag,
+                    "P&L": lpnl,
+                    "ROI%": round(lpnl / lwag * 100, 1) if lwag else 0,
+                    "Wins": lw,
+                    "Win%": round(lw / ln * 100) if ln else 0,
+                }
+            )
+        sections.append(
+            dash_table.DataTable(
+                data=lead_rows,
+                columns=[
+                    {"name": "Lead", "id": "Lead"},
+                    {"name": "Orders", "id": "Orders"},
+                    {
+                        "name": "Wagered",
+                        "id": "Wagered",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(0),
+                    },
+                    {
+                        "name": "P&L",
+                        "id": "P&L",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {
+                        "name": "ROI%",
+                        "id": "ROI%",
+                        "type": "numeric",
+                        "format": {"specifier": "+.1f"},
+                    },
+                    {"name": "Wins", "id": "Wins"},
+                    {
+                        "name": "Win%",
+                        "id": "Win%",
+                        "type": "numeric",
+                        "format": {"specifier": ".0f"},
+                    },
+                ],
+                **DATATABLE_STYLE,
+                style_data_conditional=[
+                    {"if": {"filter_query": "{P&L} > 0", "column_id": "P&L"}, "color": "#00CC96"},
+                    {"if": {"filter_query": "{P&L} < 0", "column_id": "P&L"}, "color": "#EF553B"},
+                ],
+            )
+        )
+    else:
+        sections.append(_no_data)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 8. BUDGET ALLOCATION & USAGE
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6("Budget Allocation & Usage", className="mt-3 mb-2"))
+    sections.append(_build_live_budget_table(LIVE_BANKROLL_START, live_portfolio))
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 9. PENDING ORDERS (open, not yet filled/resolved)
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    pending_orders = live_portfolio.get("pending_orders", []) if live_portfolio else []
+    sections.append(html.H6(f"Pending Orders ({len(pending_orders)})", className="mt-3 mb-2"))
+    if pending_orders:
+        po_df = pd.DataFrame(pending_orders)
+        sections.append(
+            dash_table.DataTable(
+                data=po_df.to_dict("records"),
+                columns=[
+                    {"name": "Time", "id": "ts"},
+                    {"name": "Date", "id": "market_date"},
+                    {"name": "City", "id": "city"},
+                    {"name": "Bucket", "id": "bucket"},
+                    {"name": "Side", "id": "side"},
+                    {
+                        "name": "Price",
+                        "id": "price",
+                        "type": "numeric",
+                        "format": {"specifier": "$.3f"},
+                    },
+                    {
+                        "name": "Size",
+                        "id": "size_usd",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {
+                        "name": "Edge",
+                        "id": "edge",
+                        "type": "numeric",
+                        "format": {"specifier": "+.1%"},
+                    },
+                    {"name": "Lead (h)", "id": "lead_hours"},
+                    {"name": "Status", "id": "status"},
+                ],
+                sort_by=[{"column_id": "ts", "direction": "desc"}],
+                **DATATABLE_STYLE,
+                page_size=15,
+            )
+        )
+    else:
+        sections.append(_no_data)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 10. ALL TRADE DETAILS
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6(f"All Live Orders ({n_total_orders})", className="mt-3 mb-2"))
+    if all_orders:
+        ao_df = pd.DataFrame(all_orders)
+        ao_df["result"] = ao_df.apply(
+            lambda row: "W" if row.get("won") == 1 else ("L" if row.get("resolved") == 1 else "—"),
+            axis=1,
+        )
+        sections.append(
+            dash_table.DataTable(
+                data=ao_df.to_dict("records"),
+                columns=[
+                    {"name": "Time", "id": "ts"},
+                    {"name": "Date", "id": "market_date"},
+                    {"name": "City", "id": "city"},
+                    {"name": "Bucket", "id": "bucket"},
+                    {"name": "Side", "id": "side"},
+                    {
+                        "name": "Limit",
+                        "id": "price",
+                        "type": "numeric",
+                        "format": {"specifier": "$.3f"},
+                    },
+                    {
+                        "name": "Size",
+                        "id": "size_usd",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {
+                        "name": "Edge",
+                        "id": "edge",
+                        "type": "numeric",
+                        "format": {"specifier": "+.1%"},
+                    },
+                    {"name": "Lead (h)", "id": "lead_hours"},
+                    {
+                        "name": "P&L",
+                        "id": "pnl",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {"name": "W/L", "id": "result"},
+                    {"name": "Status", "id": "status"},
+                ],
+                sort_by=[{"column_id": "ts", "direction": "desc"}],
+                **DATATABLE_STYLE,
+                page_size=25,
+                style_data_conditional=[
+                    {"if": {"filter_query": "{pnl} > 0", "column_id": "pnl"}, "color": "#00CC96"},
+                    {"if": {"filter_query": "{pnl} < 0", "column_id": "pnl"}, "color": "#EF553B"},
+                    {
+                        "if": {"filter_query": "{result} = W", "column_id": "result"},
+                        "color": "#00CC96",
+                    },
+                    {
+                        "if": {"filter_query": "{result} = L", "column_id": "result"},
+                        "color": "#EF553B",
+                    },
+                ],
+            )
+        )
+    else:
+        sections.append(_no_data)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 11. SPREAD & SLIPPAGE ANALYSIS
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    sections.append(html.H6("Spread & Slippage Analysis", className="mt-3 mb-2"))
     if isinstance(spread_df, pd.DataFrame) and not spread_df.empty:
-        sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
-        sections.append(html.H6("Spread & Slippage Analysis", className="mt-3 mb-2"))
-
         filled = spread_df[spread_df["status"] == "filled"]
         n_placed = len(spread_df)
         n_filled = len(filled)
@@ -2419,7 +2999,6 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
         avg_slippage = (
             filled["slippage"].mean() if not filled.empty and "slippage" in filled.columns else 0
         )
-
         spread_kpis = dbc.Row(
             [
                 dbc.Col(
@@ -2459,7 +3038,7 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
                         [
                             html.Div("Fill Rate", className="kpi-label text-muted"),
                             html.Div(
-                                f"{n_filled}/{n_placed}" if n_placed > 0 else "N/A",
+                                f"{n_filled}/{n_placed}" if n_placed else "N/A",
                                 className="kpi-value",
                             ),
                         ],
@@ -2473,7 +3052,6 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
         )
         sections.append(spread_kpis)
 
-        # Spread by city bar chart
         if "city" in spread_df.columns:
             city_spread = (
                 spread_df.groupby("city")
@@ -2485,7 +3063,6 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
                 .reset_index()
                 .sort_values("avg_spread", ascending=False)
             )
-
             if not city_spread.empty:
                 fig_spread = px.bar(
                     city_spread,
@@ -2506,7 +3083,6 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
                     )
                 )
 
-        # Recent fills table
         recent = spread_df.head(20)
         if not recent.empty:
             display_cols = [
@@ -2536,8 +3112,85 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
                     page_size=10,
                 )
             )
+    else:
+        sections.append(_no_data)
 
     return html.Div(sections, className="p-2")
+
+
+def _build_live_budget_table(bankroll, live_portfolio=None):
+    """Budget allocation table for live trading."""
+    from config import LIVE_EXCLUDED_CITIES
+
+    budget_usage = {}
+    if live_portfolio and live_portfolio.get("budget_usage"):
+        budget_usage = {r["city"]: r for r in live_portfolio["budget_usage"]}
+
+    rows = []
+    total_budget = bankroll * 0.80
+    for city in sorted(config.CITY_ALLOCATIONS, key=lambda c: -config.CITY_ALLOCATIONS[c]):
+        if city in LIVE_EXCLUDED_CITIES:
+            continue
+        alloc = config.CITY_ALLOCATIONS[city]
+        budget = bankroll * alloc * 0.80
+        usage = budget_usage.get(city, {})
+        deployed = usage.get("deployed", 0)
+        n_orders = usage.get("n", 0)
+        rows.append(
+            {
+                "City": city,
+                "Alloc%": round(alloc * 100),
+                "Budget": round(budget),
+                "Deployed": round(deployed),
+                "Orders": n_orders,
+                "Remaining": round(budget - deployed),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    total_deployed = df["Deployed"].sum() if not df.empty else 0
+    footer = pd.DataFrame(
+        [
+            {
+                "City": "TOTAL",
+                "Alloc%": 100,
+                "Budget": round(total_budget),
+                "Deployed": round(total_deployed),
+                "Orders": df["Orders"].sum() if not df.empty else 0,
+                "Remaining": round(total_budget - total_deployed),
+            }
+        ]
+    )
+    df = pd.concat([df, footer], ignore_index=True)
+
+    return dash_table.DataTable(
+        data=df.to_dict("records"),
+        columns=[
+            {"name": "City", "id": "City"},
+            {"name": "Alloc%", "id": "Alloc%", "type": "numeric", "format": {"specifier": ".0f"}},
+            {
+                "name": "Budget",
+                "id": "Budget",
+                "type": "numeric",
+                "format": dash_table.FormatTemplate.money(0),
+            },
+            {
+                "name": "Deployed",
+                "id": "Deployed",
+                "type": "numeric",
+                "format": dash_table.FormatTemplate.money(0),
+            },
+            {"name": "Orders", "id": "Orders"},
+            {
+                "name": "Remaining",
+                "id": "Remaining",
+                "type": "numeric",
+                "format": dash_table.FormatTemplate.money(0),
+            },
+        ],
+        sort_by=[{"column_id": "Budget", "direction": "desc"}],
+        **DATATABLE_STYLE,
+    )
 
 
 # ── Dash App ─────────────────────────────────────────────────────────

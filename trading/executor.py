@@ -301,6 +301,7 @@ def execute_signal(
     city="NYC",
     lead_hours=None,
     log_spreads=False,
+    bankroll=None,
 ):
     """
     Place a single order based on a signal.
@@ -323,7 +324,8 @@ def execute_signal(
     edge = signal.get("edge", 0)
 
     # Per-position size cap: no single bet exceeds MAX_POSITION_PCT of bankroll
-    max_position_size = DEFAULT_BANKROLL * MAX_POSITION_PCT
+    effective_bankroll = bankroll or DEFAULT_BANKROLL
+    max_position_size = effective_bankroll * MAX_POSITION_PCT
     if size_usd > max_position_size:
         log.info(
             "Position cap: %s %s capped $%.2f → $%.2f (%.0f%% of $%.0f)",
@@ -332,7 +334,7 @@ def execute_signal(
             size_usd,
             max_position_size,
             MAX_POSITION_PCT * 100,
-            DEFAULT_BANKROLL,
+            effective_bankroll,
         )
         size_usd = max_position_size
 

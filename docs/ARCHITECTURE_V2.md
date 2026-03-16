@@ -1748,6 +1748,8 @@ def kelly_fraction(our_prob: float, market_prob: float) -> float:
 
 ### Dual Bankroll: Dry-Run vs Live
 
+> **V1 Live Pilot (running since 2026-03-15)**: $3,000 bankroll, 80% max exposure, 8% dynamic daily loss cap, compounding, D-0+D-1 only, Hong Kong excluded. Uses `TradeConfig` dataclass in `trading/autoexec.py` with `auto_execute_live()`. See `config.py` `LIVE_*` constants. The V2 parameters below are the *future target* design.
+
 The dry-run bankroll is hypothetical — no cost to making it larger. Bigger bankroll means more trades pass minimum thresholds, more P&L variance, faster statistical validation.
 
 | Parameter | Dry Run (validation) | Live (real money) |
@@ -1854,11 +1856,11 @@ This adds a two-level budget: **per-city cap** nested inside the **portfolio cap
 
 | Milestone | Bankroll | Action |
 |-----------|----------|--------|
-| Dry run validation (now) | $50,000 (hypothetical) | Aggressive caps, all 18 cities |
-| Go-live (Apr 2026) | $10,000 | Conservative caps, D-0 only, heavy cities first |
-| +30 days live P&L positive | $15,000 | Add D-1, expand to standard cities |
-| +60 days, >10% ROI | $25,000 | Full city coverage, raise exposure to 50% |
-| +90 days, validated at scale | $50,000+ | Consider dedicated infrastructure |
+| Dry run validation | $10,000 (hypothetical) | Aggressive caps, all 21 cities |
+| **V1 Live Pilot (2026-03-15)** | **$3,000** | **Compounding, D-0+D-1, 80% exposure, 8% daily loss cap** |
+| +30 days live P&L positive | $5,000-10,000 | Raise bankroll, evaluate city performance |
+| +60 days, >10% ROI | $15,000-25,000 | Full city coverage, raise exposure |
+| V2 live + 90 days | $50,000+ | Event-driven architecture, dedicated infra |
 
 ---
 

@@ -254,7 +254,8 @@ def _load_city_deployed_capital(db_path: str, city: str, target_date: str) -> fl
             total = float(
                 conn.execute(
                     "SELECT COALESCE(SUM(size_usd), 0) FROM order_log "
-                    "WHERE status = 'dry_run' AND (resolved IS NULL OR resolved = 0) "
+                    "WHERE status IN ('dry_run', 'placed') "
+                    "AND (resolved IS NULL OR resolved = 0) "
                     "AND market_date = ? AND city = ?",
                     [target_date, city],
                 ).fetchone()[0]

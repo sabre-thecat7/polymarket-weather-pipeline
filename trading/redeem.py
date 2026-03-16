@@ -347,7 +347,7 @@ def redeem_positions(
             value="0",
         )
         transactions.append(tx)
-        _log_redemption(cid, "submitted")
+        _log_redemption(cid, "queued")
 
     try:
         desc = f"Redeem {len(condition_ids)} winning position(s)"
@@ -357,6 +357,10 @@ def redeem_positions(
         tx_hash = response.transaction_hash if hasattr(response, "transaction_hash") else None
 
         log.info("Redemption submitted: tx_id=%s hash=%s", tx_id, tx_hash)
+
+        # Mark as submitted now that tx is actually sent
+        for cid in condition_ids:
+            _update_redemption(cid, "submitted", tx_id=tx_id, tx_hash=tx_hash)
 
         # Poll for confirmation
         from py_builder_relayer_client.models import RelayerTransactionState as RTS

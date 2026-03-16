@@ -5,7 +5,7 @@
 > Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
-> **Progress**: Waves 1-4c COMPLETE (27/27 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 30/45 tasks done, 15 remaining.
+> **Progress**: Waves 1-4c COMPLETE (27/27 tasks). Wave 4d (Live Pilot) COMPLETE. Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 31/46 tasks done, 15 remaining.
 > **Executor bug fixes (2026-03-15)**: CRITICAL — autoexec was placing 0 orders (4 bugs: tick_size exception, OrderBookSummary dict access, loop budget too restrictive, per-signal budget exhaustion). All fixed. 117 orders across 20/21 active cities. Tier-aware per-signal caps (T1=25%, T2=30%, T3=35%, T4=50%). Loop budget unified at 80%. 16 new tests (100 total). Dashboard rebuilt with sortable city table, city toggle chart, live reload.
 > **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models (ICON, GEM, UKMO, JMA, KMA, CMA, Arpege), pre-regression debiasing, HRRR 50% coverage threshold, WU outlier cleanup. US MAE: Chicago 3.16→1.28°F (-59%), Dallas 2.97→1.15°F (-61%), NYC 2.48→1.87°F (-25%). Portfolio sim: +$36,439 (+364% ROI), Sharpe 12.38, 7.4% max drawdown.
 > **Strategy tuning (2026-03-15)**: MAX_EDGE 0.40→0.10 (model overconfident above 10%), T4 YES disabled (0% win rate for NYC/Atlanta/Seattle). WU daily collector added to scheduler (08:00 UTC).
@@ -231,6 +231,24 @@ Critical bugs found during comprehensive trading code audit. All fixed.
 
 ---
 
+## Wave 4d — Live Trading Pilot ✅ COMPLETE (2026-03-15)
+
+### #47. Build live trading pilot with compounding equity ✅
+- **Priority**: CRITICAL
+- **Status**: COMPLETE (2026-03-15)
+- **Implementation**:
+  - `config.py`: `LIVE_BANKROLL_START=3000`, `LIVE_COMPOUNDING=True`, `LIVE_MAX_LEAD_HOURS=24`, `LIVE_EXCLUDED_CITIES={"Hong Kong"}`
+  - `trading/equity.py`: Compounding bankroll from wallet USDC + realized P&L, logged to `live_equity_log` table
+  - `trading/redeem.py`: Detects resolved winning positions, batches CTF redemptions via Polymarket Relayer (gasless). Builder API creds via 3-layer resolution (env/dotenv/Keychain). Tracked in `redemption_log` table.
+  - `trading/autoexec.py`: `TradeConfig` dataclass isolates dry/live (separate bankroll, lead filter, budget, loss cap). `run_auto_execute_live()` gated by `LIVE_MODE=true` env var.
+  - `trading/executor.py`: `spread_log` table records bid/ask at order time, fill slippage tracked by `fills.py`
+  - `scheduler.py`: Live loop runs every 30 min alongside dry-run. Redemption wired as Step 2b in live cycle.
+  - `dashboard_v2.py`: Top-level tabs for Dry Run / Live Trading with equity curve + spread analysis
+  - Launchd plist updated: `LIVE_MODE=true` in `EnvironmentVariables`
+  - Daily loss cap: 5% of effective equity (dynamic)
+
+---
+
 ## Wave 5 — V2 Phase 1: Parallel Infrastructure (blocked by #18 edge confirmation)
 
 V1 keeps running unchanged. V2 components stand up alongside, read-only.
@@ -371,23 +389,23 @@ V2 starts placing dry-run orders alongside V1.
 
 ## Wave 9 — Go Live (blocked by all above)
 
-### #37. V2 go-live: flip AUTOEXEC_MODE=live
+### #37. V2 go-live: full V2 execution cutover
 - **Priority**: CRITICAL
-- **Blocked by**: #18, #34, #36
+- **Blocked by**: #34, #36
+- **Note**: V1 live pilot already running ($3K, 20 cities, D-0/D-1). This task is for V2 to fully replace V1 execution.
 - **Checklist**:
-  - [ ] Walk-forward D-0 edge > 4% (from #18)
-  - [ ] HRRR morning play backtest validates (from #7)
+  - [x] Walk-forward D-0 edge > 4% (from #18) ✅
+  - [x] HRRR morning play backtest validates (from #7) ✅
+  - [x] V1 live pilot running with real capital ✅
   - [ ] All V2 phases validated (Phases 1-4)
   - [ ] All risk safeguards active (position cap, staleness, correlation, spread checks)
   - [ ] Delta calibrated for top cities (30+ samples each) — tracked on dashboard, 1/21 calibrated (NYC only)
   - [ ] Observability and alerts operational
   - [ ] Rollback plan tested (kill V2 → restart V1 scheduler.py)
-- **Go-live plan**:
-  1. Start with Tier 1 cities (Shanghai, London, Paris), $25-50 per trade, D-0 only
-  2. First week: monitor every signal, verify fills match expectations
-  3. Week 2: add D-1 if D-0 validated, expand to 5-6 cities
-  4. Week 3: full 21-city deployment if results match backtest
-  5. Scale sizing up gradually (never jump more than 2x per week)
+- **Scale-up plan** (post V2 cutover):
+  1. Continue $3K compounding pilot through V2 transition
+  2. After 2 weeks profitable on V2: increase bankroll to $5K
+  3. After 4 weeks: evaluate scaling to $10K based on Sharpe and max drawdown
 
 ---
 
@@ -460,6 +478,7 @@ WAVE 9 — Go Live:             │                                             
 | **3** | #6,14,15,16 | ✅ Mar 10-11 | Risk safeguards + market-price backtest |
 | **4** | #17,18 | ✅ Mar 12 | **Edge validated: +44% BSS, PROCEED** |
 | **4c** | #44-46 | ✅ All complete | WU alignment + intraday pos mgmt + cross-check |
+| **4d** | #47 | ✅ Mar 15 | Live trading pilot: $3K compounding, Builder API, D-0/D-1 |
 | **5** | #20-25 | In progress (Mar 12→17) | V2 Phase 1: #20-24 done. #25 validation restarting (V2 stalled) |
 | **6** | #26,27,29 | Week of Mar 17 | V2 Phase 2: async collectors + smart polling (#28 °C done early) |
 | **7** | #30-34 | Week of Apr 7 | V2 Phase 3: execution + OMS + risk gate |
@@ -499,9 +518,10 @@ Waves 2-4 (backtest overhaul) and Waves 5-6 (V2 infrastructure) can run **in par
 | Edge Validation | 2 | Wave 4 ✅ |
 | Audit Bug Fixes | 6 | Wave 4b ✅ |
 | WU Alignment & Intraday | 3 | Wave 4c ✅ |
+| Live Trading Pilot | 1 | Wave 4d ✅ |
 | V2 Phase 1 (Infrastructure) | 6 | Wave 5 (5/6 done, #25 validation overdue) |
 | V2 Phase 2 (Data Layer) | 4 | Wave 6 (#28 ✅ done early, 3 remaining) |
 | V2 Phase 3 (Execution) | 5 | Wave 7 |
 | V2 Phase 4 (Observability) | 2 | Wave 8 (#35 partially done: heartbeat, supervisor, health checks) |
 | Go-Live | 1 | Wave 9 |
-| **Total** | **45** | **30 done, 15 remaining** |
+| **Total** | **46** | **31 done, 15 remaining** |
