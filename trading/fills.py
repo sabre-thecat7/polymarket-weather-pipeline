@@ -41,32 +41,34 @@ class FillTracker:
 
     def check_fills(self, dry_run: bool = True) -> list[dict]:
         """
-        Check pending positions for order fills via CLOB API.
+        Check positions for order fills via CLOB API.
 
-        For each pending position:
-            - Query CLOB get_orders() to see if order is still open
-            - Query CLOB get_trades() to see if it was filled
-            - Update position: pending → open (filled) or cancelled
+        Checks both 'pending' positions AND 'open' positions whose
+        order_log status is still 'placed' (executor creates positions
+        as 'open' immediately — order_log needs separate update).
 
         Returns list of {position_id, action, details}.
         """
         pending = self._get_pending_positions()
-        if not pending:
+        placed_open = self._get_open_positions_with_placed_orders()
+
+        all_to_check = pending + placed_open
+        if not all_to_check:
             return []
 
         results = []
 
         if dry_run:
-            # In dry run, just report pending positions
-            for pos in pending:
+            for pos in all_to_check:
+                src = "pending" if pos["status"] == "pending" else "placed"
                 print(
-                    f"  [DRY] Pending #{pos['id']} {pos['side']} {pos['bucket']} "
+                    f"  [DRY] {src} #{pos['id']} {pos['side']} {pos['bucket']} "
                     f"{pos['market_date']} order={pos['order_id'] or 'none'}"
                 )
                 results.append(
                     {
                         "position_id": pos["id"],
-                        "action": "pending",
+                        "action": src,
                         "details": "dry run — not checking CLOB",
                     }
                 )
@@ -102,19 +104,21 @@ class FillTracker:
             if oid and t.get("status") in ("MATCHED", "FILLED", "matched", "filled"):
                 filled_order_ids.add(oid)
 
-        for pos in pending:
+        for pos in all_to_check:
             order_id = pos.get("order_id")
+            is_pending = pos["status"] == "pending"
+
             if not order_id or order_id == "DRY_RUN":
-                # No real order — mark as cancelled
-                self.pm.update_status(pos["id"], "cancelled")
-                print(f"  Cancelled #{pos['id']} (no real order)")
-                results.append(
-                    {
-                        "position_id": pos["id"],
-                        "action": "cancelled",
-                        "details": "no order ID",
-                    }
-                )
+                if is_pending:
+                    self.pm.update_status(pos["id"], "cancelled")
+                    print(f"  Cancelled #{pos['id']} (no real order)")
+                    results.append(
+                        {
+                            "position_id": pos["id"],
+                            "action": "cancelled",
+                            "details": "no order ID",
+                        }
+                    )
                 continue
 
             if order_id in filled_order_ids:
@@ -126,7 +130,8 @@ class FillTracker:
                         fill_price = float(t.get("price", 0))
                         break
 
-                self.pm.update_status(pos["id"], "open")
+                if is_pending:
+                    self.pm.update_status(pos["id"], "open")
                 print(f"  Filled #{pos['id']} {pos['side']} {pos['bucket']} {pos['market_date']}")
 
                 # Update order_log status from 'placed' to 'filled'
@@ -144,8 +149,9 @@ class FillTracker:
                     }
                 )
             elif order_id in open_order_ids:
-                # Order still open — keep pending
-                print(f"  Still pending #{pos['id']} {pos['side']} {pos['bucket']}")
+                # Order still open on the book — not yet filled
+                label = "pending" if is_pending else "open/unfilled"
+                print(f"  Still {label} #{pos['id']} {pos['side']} {pos['bucket']}")
                 results.append(
                     {
                         "position_id": pos["id"],
@@ -155,15 +161,30 @@ class FillTracker:
                 )
             else:
                 # Order not in open or trades — likely expired/cancelled
-                self.pm.update_status(pos["id"], "cancelled")
-                print(f"  Cancelled #{pos['id']} (order not found in CLOB)")
-                results.append(
-                    {
-                        "position_id": pos["id"],
-                        "action": "cancelled",
-                        "details": "order not found — expired or cancelled",
-                    }
-                )
+                if is_pending:
+                    self.pm.update_status(pos["id"], "cancelled")
+                    print(f"  Cancelled #{pos['id']} (order not found in CLOB)")
+                    results.append(
+                        {
+                            "position_id": pos["id"],
+                            "action": "cancelled",
+                            "details": "order not found — expired or cancelled",
+                        }
+                    )
+                else:
+                    # Position is 'open' but order vanished — mark order as cancelled
+                    # but keep position open (may have been partially filled)
+                    self._update_order_log_status(order_id, "cancelled")
+                    print(
+                        f"  Order gone #{pos['id']} {pos['side']} {pos['bucket']} — order_log → cancelled"
+                    )
+                    results.append(
+                        {
+                            "position_id": pos["id"],
+                            "action": "order_cancelled",
+                            "details": "order not found in CLOB — position kept open",
+                        }
+                    )
 
         return results
 
@@ -213,6 +234,28 @@ class FillTracker:
         try:
             rows = conn.execute(
                 "SELECT * FROM positions WHERE status = 'pending' ORDER BY created_ts",
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def _get_open_positions_with_placed_orders(self) -> list[dict]:
+        """Get 'open' positions whose order_log status is still 'placed'.
+
+        The executor creates positions as 'open' immediately on order submission,
+        but the order_log stays 'placed' until the CLOB confirms the fill.
+        This method finds those positions so we can update order_log.
+        """
+        conn = self.pm._conn()
+        try:
+            rows = conn.execute(
+                """SELECT p.* FROM positions p
+                   JOIN order_log o ON o.order_id = p.order_id
+                   WHERE p.status = 'open'
+                   AND o.status = 'placed'
+                   AND p.order_id IS NOT NULL
+                   AND p.order_id != 'DRY_RUN'
+                   ORDER BY p.created_ts""",
             ).fetchall()
             return [dict(r) for r in rows]
         finally:
