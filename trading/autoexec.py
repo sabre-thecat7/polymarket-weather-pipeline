@@ -343,6 +343,26 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
         log.error("Fill check failed: %s", e)
         summary["fills"] = {"error": str(e)}
 
+    # Step 2a: Position reconciliation — sync DB with CLOB reality
+    if not dry_run:
+        try:
+            from trading.reconcile import reconcile_positions
+
+            recon = reconcile_positions(dry_run=False)
+            if recon["n_orphans"] or recon["n_discrepancies"]:
+                log.warning(
+                    "Reconciliation: %d orphans imported, %d discrepancies fixed",
+                    recon["n_orphans"],
+                    recon["n_discrepancies"],
+                )
+            summary["reconciliation"] = {
+                "orphans": recon["n_orphans"],
+                "discrepancies": recon["n_discrepancies"],
+                "fixed": recon["n_fixed"],
+            }
+        except Exception as e:
+            log.error("Position reconciliation failed: %s", e)
+
     # Step 2b: Redeem winning positions (live mode only)
     if not dry_run:
         try:

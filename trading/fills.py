@@ -97,12 +97,24 @@ class FillTracker:
             log.error("Failed to fetch trades: %s", e)
             recent_trades = []
 
-        # Build set of filled order IDs from trades
+        # Build set of filled order IDs from trades.
+        # Polymarket trades have taker_order_id at top level and
+        # maker order_ids nested in maker_orders[].order_id.
         filled_order_ids = set()
         for t in recent_trades:
+            # Legacy field check
             oid = t.get("order_id", t.get("orderID", ""))
-            if oid and t.get("status") in ("MATCHED", "FILLED", "matched", "filled"):
+            if oid and t.get("status") in ("MATCHED", "FILLED", "matched", "filled", "CONFIRMED"):
                 filled_order_ids.add(oid)
+            # Taker order ID
+            taker_oid = t.get("taker_order_id", "")
+            if taker_oid:
+                filled_order_ids.add(taker_oid)
+            # Maker order IDs
+            for mo in t.get("maker_orders", []):
+                maker_oid = mo.get("order_id", "")
+                if maker_oid:
+                    filled_order_ids.add(maker_oid)
 
         for pos in all_to_check:
             order_id = pos.get("order_id")
@@ -204,8 +216,40 @@ class FillTracker:
                 )
 
             else:
-                # GONE: order not on book and no trades — cancelled/expired
-                if is_pending:
+                # GONE: order not on book and not in filled_order_ids.
+                # But it might have had partial fills before being cancelled!
+                # Check trade history for this specific order before giving up.
+                from trading.reconcile import check_order_fills
+
+                fill_check = check_order_fills(client, order_id, recent_trades)
+
+                if fill_check["has_fills"]:
+                    # Order had fills we missed! Record them.
+                    filled_shares = fill_check["shares"]
+                    filled_usd = fill_check["cost"]
+
+                    if is_pending:
+                        self.pm.update_status(pos["id"], "open")
+                    self._update_position_fill(pos["id"], filled_shares, filled_usd)
+                    self._update_order_log_status(order_id, "filled")
+                    self._update_order_log_size(order_id, filled_usd)
+
+                    print(
+                        f"  Recovered fills #{pos['id']} {pos['side']} {pos['bucket']} "
+                        f"{pos['market_date']} — {filled_shares:.0f} shares "
+                        f"${filled_usd:.2f} ({fill_check['n_fills']} trades)"
+                    )
+                    results.append(
+                        {
+                            "position_id": pos["id"],
+                            "action": "recovered_fill",
+                            "details": (
+                                f"{filled_shares:.0f} shares ${filled_usd:.2f} "
+                                f"from {fill_check['n_fills']} trades"
+                            ),
+                        }
+                    )
+                elif is_pending:
                     self.pm.update_status(pos["id"], "cancelled")
                     print(f"  Cancelled #{pos['id']} (order not found in CLOB)")
                     results.append(
@@ -216,8 +260,7 @@ class FillTracker:
                         }
                     )
                 else:
-                    # Order gone with no trades — cancel both order and position.
-                    # Without this, phantom positions block budget and dedup.
+                    # Truly gone with no fills — cancel both.
                     self._update_order_log_status(order_id, "cancelled")
                     self.pm.update_status(pos["id"], "cancelled")
                     print(

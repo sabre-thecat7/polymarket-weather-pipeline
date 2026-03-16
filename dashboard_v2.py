@@ -110,9 +110,9 @@ def load_live_portfolio():
             return None
 
         # Live order filter: exclude dry_run, blocked, error, skip
-        LIVE_ALL = """status NOT IN ('dry_run', 'intraday_exit')
+        LIVE_ALL = """status NOT IN ('dry_run', 'intraday_exit', 'cancelled')
               AND status NOT LIKE 'blocked:%' AND status NOT LIKE 'error:%'
-              AND status NOT LIKE 'skip:%'"""
+              AND status NOT LIKE 'skip:%' AND status NOT LIKE 'invalidated%'"""
 
         # Resolved orders
         resolved = conn.execute(f"""
@@ -201,11 +201,12 @@ def load_live_portfolio():
             GROUP BY city, side ORDER BY city, side
         """).fetchall()
 
-        # Budget usage by city (unresolved live orders)
-        budget_rows = conn.execute(f"""
+        # Budget usage by city (only orders actually on the CLOB)
+        budget_rows = conn.execute("""
             SELECT city, COUNT(*) as n, COALESCE(SUM(size_usd), 0) as deployed
             FROM order_log
-            WHERE {LIVE_ALL} AND (resolved IS NULL OR resolved = 0)
+            WHERE status IN ('placed', 'partial', 'filled')
+            AND (resolved IS NULL OR resolved = 0)
             GROUP BY city ORDER BY deployed DESC
         """).fetchall()
 
