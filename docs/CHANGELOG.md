@@ -4,6 +4,13 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-16i] — Fix Phantom Positions Blocking Budget
+
+### Critical Bug Fix
+- **Phantom position cleanup** — `check_fills()` GONE branch (order not on CLOB, no trades) cancelled the order but kept the position 'open' with original shares/cost_basis. These phantom positions accumulated over time ($511 across 16 positions), blocking 21% of budget and preventing new orders. Fixed: GONE branch now cancels both `order_log` and `positions` entries.
+
+---
+
 ## [2026-03-16h] — Fix Double-Firing Orders on Resolved Markets
 
 ### Critical Bug Fix

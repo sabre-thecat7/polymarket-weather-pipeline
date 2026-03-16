@@ -216,16 +216,19 @@ class FillTracker:
                         }
                     )
                 else:
+                    # Order gone with no trades — cancel both order and position.
+                    # Without this, phantom positions block budget and dedup.
                     self._update_order_log_status(order_id, "cancelled")
+                    self.pm.update_status(pos["id"], "cancelled")
                     print(
                         f"  Order gone #{pos['id']} {pos['side']} {pos['bucket']} "
-                        f"— order_log → cancelled"
+                        f"— order_log + position → cancelled"
                     )
                     results.append(
                         {
                             "position_id": pos["id"],
-                            "action": "order_cancelled",
-                            "details": "order not found in CLOB — position kept open",
+                            "action": "cancelled",
+                            "details": "order not found, no trades — position cancelled",
                         }
                     )
 
