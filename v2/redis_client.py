@@ -124,7 +124,8 @@ def _hydrate_models(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
 def _hydrate_forecasts(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
     """Load latest forecast per city/date/model into Redis.
 
-    Schema: nwp_forecasts(city, model, valid_date, high_f, fetch_ts)
+    Uses native temperature units: high_c for international (°C) cities,
+    high_f for US (°F) cities. The model was trained on native units.
     """
     today = date.today().isoformat()
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
@@ -135,7 +136,7 @@ def _hydrate_forecasts(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
     for target in target_dates:
         rows = conn.execute(
             """
-            SELECT city, model, high_f, MAX(fetch_ts) as latest
+            SELECT city, model, high_f, high_c, MAX(fetch_ts) as latest
             FROM nwp_forecasts
             WHERE valid_date = ? AND high_f IS NOT NULL
             GROUP BY city, model
@@ -148,7 +149,16 @@ def _hydrate_forecasts(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
             city = row["city"]
             if city not in by_city:
                 by_city[city] = {}
-            by_city[city][row["model"]] = str(row["high_f"])
+            # Use native units: °C for international cities, °F for US
+            if config.is_celsius_city(city):
+                temp = (
+                    row["high_c"]
+                    if row["high_c"] is not None
+                    else round((row["high_f"] - 32) * 5.0 / 9.0, 2)
+                )
+            else:
+                temp = row["high_f"]
+            by_city[city][row["model"]] = str(temp)
 
         for city, models in by_city.items():
             key = v2cfg.KEY_FORECASTS.format(city=city, date=target)
@@ -162,12 +172,13 @@ def _hydrate_forecasts(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
 def _hydrate_ensemble(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
     """Load latest ensemble spread per city/date.
 
-    Schema: ensemble_forecasts(city, valid_date, high_spread_f, high_mean_f, fetch_ts)
+    Uses native temperature units: °C for international cities, °F for US.
     """
     today = date.today().isoformat()
     rows = conn.execute(
         """
-        SELECT city, valid_date, high_spread_f, high_mean_f, MAX(fetch_ts) as latest
+        SELECT city, valid_date, high_spread_f, high_mean_f,
+               high_spread_c, high_mean_c, MAX(fetch_ts) as latest
         FROM ensemble_forecasts
         WHERE valid_date >= ? AND high_spread_f IS NOT NULL
         GROUP BY city, valid_date
@@ -177,12 +188,28 @@ def _hydrate_ensemble(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
 
     count = 0
     for row in rows:
-        key = v2cfg.KEY_ENSEMBLE.format(city=row["city"], date=row["valid_date"])
+        city = row["city"]
+        # Use native units: °C for international cities, °F for US
+        if config.is_celsius_city(city):
+            spread = (
+                row["high_spread_c"]
+                if row["high_spread_c"] is not None
+                else round(row["high_spread_f"] * 5.0 / 9.0, 2)
+            )
+            mean = (
+                row["high_mean_c"]
+                if row["high_mean_c"] is not None
+                else round((row["high_mean_f"] - 32) * 5.0 / 9.0, 2)
+            )
+        else:
+            spread = row["high_spread_f"]
+            mean = row["high_mean_f"]
+        key = v2cfg.KEY_ENSEMBLE.format(city=city, date=row["valid_date"])
         r.hset(
             key,
             mapping={
-                "spread": str(row["high_spread_f"]),
-                "mean": str(row["high_mean_f"]),
+                "spread": str(spread),
+                "mean": str(mean),
                 "ts": row["latest"] or "",
             },
         )
@@ -194,8 +221,7 @@ def _hydrate_ensemble(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
 def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
     """Load latest station observations per city.
 
-    Schema: station_obs_hourly(station, obs_time, temp_f) — keyed by station, not city.
-    Schema: station_daily(station, date, max_temp_f) — keyed by station, not city.
+    Uses native temperature units: °C for international cities, °F for US.
     """
     today = date.today().isoformat()
     count = 0
@@ -209,15 +235,17 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
 
     # Get today's max from station_daily if available
     daily_rows = conn.execute(
-        "SELECT station, date, max_temp_f FROM station_daily WHERE date = ?",
+        "SELECT station, date, max_temp_f, max_temp_c FROM station_daily WHERE date = ?",
         [today],
     ).fetchall()
     daily_by_station = {r_["station"]: r_ for r_ in daily_rows}
 
     for station, city_name in station_to_city.items():
+        is_celsius = config.is_celsius_city(city_name)
+
         obs = conn.execute(
             """
-            SELECT temp_f, obs_time FROM station_obs_hourly
+            SELECT temp_f, temp_c, obs_time FROM station_obs_hourly
             WHERE station = ? AND DATE(obs_time) = ?
             ORDER BY obs_time DESC LIMIT 1
             """,
@@ -225,17 +253,45 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
         ).fetchone()
 
         data = {"city": city_name}
-        if obs and obs["temp_f"] is not None:
-            data["latest_temp"] = str(obs["temp_f"])
-            data["latest_time"] = obs["obs_time"]
+        if obs:
+            if is_celsius:
+                temp = (
+                    obs["temp_c"]
+                    if obs["temp_c"] is not None
+                    else (
+                        round((obs["temp_f"] - 32) * 5.0 / 9.0, 2)
+                        if obs["temp_f"] is not None
+                        else None
+                    )
+                )
+            else:
+                temp = obs["temp_f"]
+            if temp is not None:
+                data["latest_temp"] = str(temp)
+                data["latest_time"] = obs["obs_time"]
 
         daily = daily_by_station.get(station)
-        if daily and daily["max_temp_f"] is not None:
-            data["max_so_far"] = str(daily["max_temp_f"])
-        elif obs and obs["temp_f"] is not None:
+        if daily:
+            if is_celsius:
+                max_temp = (
+                    daily["max_temp_c"]
+                    if daily["max_temp_c"] is not None
+                    else (
+                        round((daily["max_temp_f"] - 32) * 5.0 / 9.0, 2)
+                        if daily["max_temp_f"] is not None
+                        else None
+                    )
+                )
+            else:
+                max_temp = daily["max_temp_f"]
+            if max_temp is not None:
+                data["max_so_far"] = str(max_temp)
+        elif obs:
+            temp_col = "temp_c" if is_celsius else "temp_f"
             max_row = conn.execute(
-                """
-                SELECT MAX(temp_f) as mx FROM station_obs_hourly
+                f"""
+                SELECT MAX(COALESCE({temp_col}, ROUND((temp_f - 32) * 5.0 / 9.0, 2))) as mx
+                FROM station_obs_hourly
                 WHERE station = ? AND DATE(obs_time) = ?
                 """,
                 [station, today],

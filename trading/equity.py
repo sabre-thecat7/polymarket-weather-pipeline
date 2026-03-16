@@ -50,23 +50,45 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     live_pnl = get_live_pnl(db_path)
     realized_equity = config.LIVE_BANKROLL_START + live_pnl
 
-    # 3. Open positions value
+    # 3. Open positions value (cost basis for sizing, market value for equity)
     conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     try:
         row = conn.execute(
             """
-            SELECT COALESCE(SUM(cost_basis), 0), COUNT(*)
+            SELECT COALESCE(SUM(cost_basis), 0) as cost,
+                   COUNT(*) as n
             FROM positions
             WHERE status IN ('open', 'partial_exit', 'pending')
         """
         ).fetchone()
-        open_positions_value = float(row[0])
-        n_open = row[1]
+        open_positions_cost = float(row["cost"])
+        n_open = row["n"]
+
+        # Market value of positions (for accurate equity)
+        pos_rows = conn.execute(
+            """
+            SELECT p.side, p.shares, p.cost_basis,
+                   COALESCE(ms.yes_price, 0) as yes_price,
+                   COALESCE(ms.no_price, 0) as no_price
+            FROM positions p
+            LEFT JOIN (
+                SELECT condition_id, yes_price, no_price
+                FROM market_snapshots
+                GROUP BY condition_id HAVING MAX(fetch_ts)
+            ) ms ON p.condition_id = ms.condition_id
+            WHERE p.status IN ('open', 'partial_exit', 'pending')
+        """
+        ).fetchall()
+        open_positions_mkt_value = sum(
+            r["shares"] * (r["yes_price"] if r["side"] == "YES" else r["no_price"])
+            for r in pos_rows
+        )
     finally:
         conn.close()
 
-    # 4. Effective bankroll
+    # 4. Effective bankroll (cash available for new orders)
     if wallet_balance is not None:
         effective_bankroll = min(wallet_balance, realized_equity)
     else:
@@ -75,7 +97,13 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     # Don't let it go below zero
     effective_bankroll = max(effective_bankroll, 0.0)
 
-    total_equity = effective_bankroll + open_positions_value
+    # Total equity = cash + market value of positions
+    # Wallet balance already has position cost deducted, so DON'T add cost_basis
+    # (that would double-count). Add market value instead.
+    if wallet_balance is not None:
+        total_equity = wallet_balance + open_positions_mkt_value
+    else:
+        total_equity = effective_bankroll + open_positions_mkt_value
 
     # 5. Daily loss cap (negative value)
     daily_loss_cap = -(effective_bankroll * config.LIVE_DAILY_LOSS_PCT)
@@ -84,7 +112,8 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
         "wallet_balance": wallet_balance,
         "realized_equity": round(realized_equity, 2),
         "effective_bankroll": round(effective_bankroll, 2),
-        "open_positions_value": round(open_positions_value, 2),
+        "open_positions_value": round(open_positions_cost, 2),
+        "open_positions_mkt_value": round(open_positions_mkt_value, 2),
         "total_equity": round(total_equity, 2),
         "daily_loss_cap": round(daily_loss_cap, 2),
         "n_open_positions": n_open,

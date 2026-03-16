@@ -210,6 +210,31 @@ def load_live_portfolio():
             GROUP BY city ORDER BY deployed DESC
         """).fetchall()
 
+        # Current positions from positions table (CLOB-reconciled)
+        positions_data = []
+        if "positions" in tables:
+            pos_rows = conn.execute("""
+                SELECT p.city, p.market_date, p.side, p.bucket, p.shares,
+                       p.cost_basis, p.entry_price, p.condition_id,
+                       ms.yes_price, ms.no_price
+                FROM positions p
+                LEFT JOIN (
+                    SELECT condition_id, yes_price, no_price
+                    FROM market_snapshots
+                    GROUP BY condition_id HAVING MAX(fetch_ts)
+                ) ms ON p.condition_id = ms.condition_id
+                WHERE p.status = 'open'
+                ORDER BY p.market_date DESC, p.city
+            """).fetchall()
+            for r in pos_rows:
+                row = dict(r)
+                mkt_price = (row["yes_price"] if row["side"] == "YES" else row["no_price"]) or 0
+                mkt_value = row["shares"] * mkt_price
+                row["mkt_price"] = mkt_price
+                row["mkt_value"] = mkt_value
+                row["unrealized_pnl"] = mkt_value - row["cost_basis"]
+                positions_data.append(row)
+
         return {
             "resolved": dict(resolved) if resolved else {},
             "pending": dict(pending) if pending else {},
@@ -221,6 +246,7 @@ def load_live_portfolio():
             "all_orders": [dict(r) for r in all_orders],
             "pending_orders": [dict(r) for r in pending_orders],
             "budget_usage": [dict(r) for r in budget_rows],
+            "positions": positions_data,
         }
     except Exception as e:
         log.warning("load_live_portfolio error: %s", e)
@@ -2874,7 +2900,100 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
     sections.append(_build_live_budget_table(LIVE_BANKROLL_START, live_portfolio))
 
     # ═══════════════════════════════════════════════════════════════════
-    # 9. PENDING ORDERS (open, not yet filled/resolved)
+    # 9. CURRENT POSITIONS (from CLOB-reconciled positions table)
+    # ═══════════════════════════════════════════════════════════════════
+    sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
+    positions = live_portfolio.get("positions", []) if live_portfolio else []
+    total_cost = sum(p["cost_basis"] for p in positions)
+    total_mkt = sum(p["mkt_value"] for p in positions)
+    total_pnl = total_mkt - total_cost
+    pnl_color = "#00CC96" if total_pnl >= 0 else "#EF553B"
+    sections.append(
+        html.H6(
+            [
+                f"Current Positions ({len(positions)}) — ",
+                html.Span(f"Cost ${total_cost:.2f}", style={"color": "#AAAAAA"}),
+                " | ",
+                html.Span(f"Value ${total_mkt:.2f}", style={"color": "#AAAAAA"}),
+                " | ",
+                html.Span(f"P&L ${total_pnl:+.2f}", style={"color": pnl_color}),
+            ],
+            className="mt-3 mb-2",
+        )
+    )
+    if positions:
+        pos_df = pd.DataFrame(positions)
+        sections.append(
+            dash_table.DataTable(
+                data=pos_df.to_dict("records"),
+                columns=[
+                    {"name": "Date", "id": "market_date"},
+                    {"name": "City", "id": "city"},
+                    {"name": "Side", "id": "side"},
+                    {"name": "Bucket", "id": "bucket"},
+                    {
+                        "name": "Shares",
+                        "id": "shares",
+                        "type": "numeric",
+                        "format": {"specifier": ",.1f"},
+                    },
+                    {
+                        "name": "Entry",
+                        "id": "entry_price",
+                        "type": "numeric",
+                        "format": {"specifier": "$.4f"},
+                    },
+                    {
+                        "name": "Mkt Price",
+                        "id": "mkt_price",
+                        "type": "numeric",
+                        "format": {"specifier": "$.4f"},
+                    },
+                    {
+                        "name": "Cost",
+                        "id": "cost_basis",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {
+                        "name": "Mkt Value",
+                        "id": "mkt_value",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                    {
+                        "name": "P&L",
+                        "id": "unrealized_pnl",
+                        "type": "numeric",
+                        "format": dash_table.FormatTemplate.money(2),
+                    },
+                ],
+                sort_by=[{"column_id": "unrealized_pnl", "direction": "desc"}],
+                **DATATABLE_STYLE,
+                page_size=30,
+                style_data_conditional=[
+                    {
+                        "if": {
+                            "filter_query": "{unrealized_pnl} > 0",
+                            "column_id": "unrealized_pnl",
+                        },
+                        "color": "#00CC96",
+                    },
+                    {
+                        "if": {
+                            "filter_query": "{unrealized_pnl} < 0",
+                            "column_id": "unrealized_pnl",
+                        },
+                        "color": "#EF553B",
+                    },
+                ],
+            )
+        )
+    else:
+        sections.append(_no_data)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 10. PENDING ORDERS (open, not yet filled/resolved)
     # ═══════════════════════════════════════════════════════════════════
     sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
     pending_orders = live_portfolio.get("pending_orders", []) if live_portfolio else []
@@ -2920,7 +3039,7 @@ def _build_live_tab(live_portfolio, equity_df, spread_df):
         sections.append(_no_data)
 
     # ═══════════════════════════════════════════════════════════════════
-    # 10. ALL TRADE DETAILS
+    # 11. ALL TRADE DETAILS
     # ═══════════════════════════════════════════════════════════════════
     sections.append(html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}))
     sections.append(html.H6(f"All Live Orders ({n_total_orders})", className="mt-3 mb-2"))
