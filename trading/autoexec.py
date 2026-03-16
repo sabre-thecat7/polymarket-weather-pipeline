@@ -576,7 +576,7 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
                 lead_hours,
                 city=city,
                 bankroll=tc_bankroll,
-                extra_deployed=loop_deployed_by_date.get(target_date, 0.0),
+                extra_deployed=loop_deployed_total,
                 max_city_spend=city_remaining,
                 model=cached_model,
                 mode=mode,

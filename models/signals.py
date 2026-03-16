@@ -189,7 +189,10 @@ def _load_deployed_capital(
     db_path: str, target_date: Optional[str] = None, mode: str = "dry"
 ) -> float:
     """
-    Sum capital deployed for a specific market date.
+    Sum capital deployed across all unresolved orders/positions.
+
+    If target_date is None, counts ALL dates (portfolio-level constraint).
+    If target_date is set, counts only that date.
 
     mode="dry": count dry-run orders (for dry-run budget tracking).
     mode="live": count only live positions (ignore dry-run orders).
@@ -443,9 +446,11 @@ def generate_signals(
     except ValueError as e:
         return {"error": str(e)}
 
-    # Portfolio-level constraint: how much capital is already deployed for this date?
-    # extra_deployed accounts for orders placed earlier in the same autoexec loop
-    deployed = _load_deployed_capital(db_path, target_date=target_date, mode=mode) + extra_deployed
+    # Portfolio-level constraint: how much capital is already deployed across ALL dates?
+    # Must count all unresolved orders/positions, not just this date — otherwise
+    # orders on different dates each get their own full budget, blowing the cap.
+    # extra_deployed accounts for orders placed earlier in the same autoexec loop.
+    deployed = _load_deployed_capital(db_path, target_date=None, mode=mode) + extra_deployed
     max_budget = bankroll * MAX_PORTFOLIO_EXPOSURE
     remaining_budget = max(0.0, max_budget - deployed)
 

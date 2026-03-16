@@ -39,6 +39,10 @@ MIN_EDGE = 0.03  # 3%
 # Minimum size to bother placing.
 MIN_SIZE_USD = 1.0
 
+# Slippage tolerance: willing to pay up to 1% above market price for fills.
+# GTC limit orders at exact market price get 0% fill rate — this buffer helps.
+SLIPPAGE_PCT = 0.01
+
 # Default bankroll for live trading.
 DEFAULT_BANKROLL = config.BANKROLL
 
@@ -408,11 +412,16 @@ def execute_signal(
 
     if side == "YES":
         token_id = token_yes
-        price = round_to_tick(mkt_prob)
+        base_price = mkt_prob
+        # Add slippage tolerance to improve fill rate on GTC limit orders
+        price = round_to_tick(base_price * (1 + SLIPPAGE_PCT))
+        price = min(price, 0.99)  # Never pay more than $0.99 for a token
         shares = round(size_usd / price, 2) if price > 0 else 0
     else:
         token_id = token_no
-        price = round_to_tick(1.0 - mkt_prob)
+        base_price = 1.0 - mkt_prob
+        price = round_to_tick(base_price * (1 + SLIPPAGE_PCT))
+        price = min(price, 0.99)
         shares = round(size_usd / price, 2) if price > 0 else 0
 
     if not token_id:
