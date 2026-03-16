@@ -30,6 +30,12 @@ Usage:
 
     # Dry run (show what would be fetched, don't insert)
     python -m scripts.backfill_nwp --city NYC --start-date 2025-01-01 --dry-run
+
+    # Backfill atmospheric columns (shortwave, sunshine, precip_hours, gusts, ET0)
+    python -m scripts.backfill_nwp --atmospheric --all-cities --start-date 2025-12-04
+
+    # Atmospheric backfill dry run
+    python -m scripts.backfill_nwp --atmospheric --city NYC --start-date 2025-12-04 --dry-run
 """
 
 import argparse
@@ -445,6 +451,209 @@ def insert_previous_runs_rows(
         conn.close()
 
 
+def fetch_atmospheric_data(
+    client: httpx.Client,
+    model: str,
+    city_name: str,
+    city_cfg: dict,
+    start_date: str,
+    end_date: str,
+) -> tuple[dict, list[dict]]:
+    """
+    Fetch atmospheric daily data from Open-Meteo Historical Forecast API.
+
+    Returns (raw_data, rows) where rows have valid_date + atmospheric columns.
+    Skips _TEMP_ONLY_MODELS (they don't support atmospheric params).
+    """
+    if model in _TEMP_ONLY_MODELS:
+        return {}, []
+
+    native_unit = city_cfg.get("temperature_unit", "fahrenheit")
+    daily_params = (
+        "shortwave_radiation_sum,sunshine_duration,precipitation_hours,"
+        "wind_gusts_10m_max,et0_fao_evapotranspiration"
+    )
+
+    params = {
+        "latitude": city_cfg["lat"],
+        "longitude": city_cfg["lon"],
+        "daily": daily_params,
+        "temperature_unit": native_unit,
+        "wind_speed_unit": "mph",
+        "timezone": city_cfg["tz"],
+        "start_date": start_date,
+        "end_date": end_date,
+        "models": model,
+    }
+
+    resp = client.get(HISTORICAL_FORECAST_URL, params=params, timeout=120)
+    resp.raise_for_status()
+    data = resp.json()
+
+    if "error" in data:
+        raise ValueError(f"API error: {data.get('reason', data.get('error', 'unknown'))}")
+
+    daily = data.get("daily", {})
+    dates = daily.get("time", [])
+    shortwave = daily.get("shortwave_radiation_sum", [])
+    sunshine = daily.get("sunshine_duration", [])
+    precip_hrs = daily.get("precipitation_hours", [])
+    gusts = daily.get("wind_gusts_10m_max", [])
+    et0 = daily.get("et0_fao_evapotranspiration", [])
+
+    rows = []
+    for i, date in enumerate(dates):
+        sr = shortwave[i] if i < len(shortwave) else None
+        sun = sunshine[i] if i < len(sunshine) else None
+        ph = precip_hrs[i] if i < len(precip_hrs) else None
+        g = gusts[i] if i < len(gusts) else None
+        e = et0[i] if i < len(et0) else None
+
+        # Skip if all atmospheric values are None
+        if all(v is None for v in [sr, sun, ph, g, e]):
+            continue
+
+        rows.append(
+            {
+                "valid_date": date,
+                "shortwave_radiation_sum": sr,
+                "sunshine_hours": (sun / 3600.0) if sun is not None else None,
+                "precip_hours": ph,
+                "wind_gust_mph": g,
+                "et0_mm": e,
+            }
+        )
+
+    return data, rows
+
+
+def update_atmospheric_rows(
+    city_name: str,
+    model: str,
+    rows: list[dict],
+) -> int:
+    """UPDATE existing nwp_forecasts rows with atmospheric data. Returns count updated."""
+    conn = get_db()
+    try:
+        updated = 0
+        for r in rows:
+            cur = conn.execute(
+                """UPDATE nwp_forecasts SET
+                    shortwave_radiation_sum = ?,
+                    sunshine_hours = ?,
+                    precip_hours = ?,
+                    wind_gust_mph = ?,
+                    et0_mm = ?
+                WHERE city = ? AND model = ? AND valid_date = ?
+                  AND shortwave_radiation_sum IS NULL""",
+                (
+                    r["shortwave_radiation_sum"],
+                    r["sunshine_hours"],
+                    r["precip_hours"],
+                    r["wind_gust_mph"],
+                    r["et0_mm"],
+                    city_name,
+                    model,
+                    r["valid_date"],
+                ),
+            )
+            updated += cur.rowcount
+        conn.commit()
+        return updated
+    finally:
+        conn.close()
+
+
+def backfill_atmospheric(
+    cities: list[str],
+    models_filter: list[str] | None,
+    start_date: str,
+    end_date: str,
+    dry_run: bool = False,
+) -> int:
+    """Backfill atmospheric columns on existing nwp_forecasts rows."""
+    init_db()
+    total_updated = 0
+    client = httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=120)
+
+    try:
+        for city_name in cities:
+            city_cfg = CITIES[city_name]
+            configured_models = city_cfg.get("nwp_models", NWP_MODELS)
+
+            if models_filter:
+                models = [m for m in models_filter if m in configured_models]
+            else:
+                models = configured_models
+
+            # Skip temp-only models
+            models = [m for m in models if m not in _TEMP_ONLY_MODELS]
+            if not models:
+                continue
+
+            # Check how many rows need atmospheric data
+            conn = get_db()
+            try:
+                null_count = conn.execute(
+                    """SELECT COUNT(*) FROM nwp_forecasts
+                    WHERE city = ? AND shortwave_radiation_sum IS NULL
+                      AND valid_date BETWEEN ? AND ?""",
+                    [city_name, start_date, end_date],
+                ).fetchone()[0]
+            finally:
+                conn.close()
+
+            if null_count == 0:
+                print(f"  {city_name}: atmospheric data complete, skipping")
+                continue
+
+            print(f"\n{'=' * 50}")
+            print(f"{city_name} ({len(models)} models, {null_count} rows need atmospheric)")
+            print(f"{'=' * 50}")
+
+            for idx, model in enumerate(models):
+                if dry_run:
+                    print(f"  {model:<30} would fetch {start_date}->{end_date}")
+                    continue
+
+                chunks = _chunk_date_range(start_date, end_date)
+                model_updated = 0
+
+                for chunk_start, chunk_end in chunks:
+                    try:
+                        data, rows = fetch_atmospheric_data(
+                            client, model, city_name, city_cfg, chunk_start, chunk_end
+                        )
+
+                        if not rows:
+                            print(f"  {model:<30} {chunk_start}->{chunk_end}: no data")
+                            continue
+
+                        updated = update_atmospheric_rows(city_name, model, rows)
+                        model_updated += updated
+                        print(
+                            f"  {model:<30} {chunk_start}->{chunk_end}: "
+                            f"{updated} updated ({len(rows)} fetched)"
+                        )
+
+                    except Exception as e:
+                        print(f"  {model:<30} {chunk_start}->{chunk_end}: ERROR - {e}")
+
+                    time.sleep(RATE_LIMIT_BETWEEN_CALLS)
+
+                total_updated += model_updated
+
+                if idx < len(models) - 1:
+                    time.sleep(RATE_LIMIT_BETWEEN_CALLS)
+
+            time.sleep(RATE_LIMIT_BETWEEN_CITIES)
+
+    finally:
+        client.close()
+
+    return total_updated
+
+
 def backfill_historical(
     cities: list[str],
     models_filter: list[str] | None,
@@ -644,6 +853,11 @@ def main():
         help="Days of history for Previous Runs API. Default: 92",
     )
     parser.add_argument(
+        "--atmospheric",
+        action="store_true",
+        help="Backfill atmospheric columns (shortwave, sunshine, precip_hours, gusts, ET0) on existing rows",
+    )
+    parser.add_argument(
         "--all-cities",
         action="store_true",
         help="Process all 21 cities, not just US",
@@ -701,6 +915,30 @@ def main():
                         f"--start-date {args.start_date} --end-date {actual_start}  "
                         f"# data starts {actual_start}"
                     )
+        return
+
+    # Atmospheric backfill mode
+    if args.atmospheric:
+        print(f"Backfill atmospheric data for {len(cities)} cities")
+        print(f"Models: {args.model or 'all configured (excl. temp-only)'}")
+        print(f"Date range: {args.start_date} to {args.end_date}")
+        if args.dry_run:
+            print("MODE: DRY RUN (no data will be updated)")
+        print()
+
+        total = backfill_atmospheric(
+            cities, args.model, args.start_date, args.end_date, args.dry_run
+        )
+
+        if not args.dry_run:
+            log_collection(
+                "backfill_atmospheric",
+                "ok",
+                f"{len(cities)} cities",
+                total,
+            )
+
+        print(f"\nAtmospheric backfill complete: {total} rows updated")
         return
 
     # Backfill mode

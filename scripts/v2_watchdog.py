@@ -147,7 +147,7 @@ def start_v2() -> int | None:
     log_err = open(PROJECT_DIR / "logs" / "v2_error.log", "a")
 
     proc = subprocess.Popen(
-        [python, "-m", "v2.main"],
+        ["caffeinate", "-ims", python, "-m", "v2.main"],
         cwd=str(PROJECT_DIR),
         stdout=log_out,
         stderr=log_err,

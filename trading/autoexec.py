@@ -161,6 +161,120 @@ def _get_trade_enabled_cities() -> list[str]:
     return cities
 
 
+def _run_xgb_shadow(run_id: str, all_dates: list, ols_results: dict):
+    """Run XGBoost model in shadow mode, log signals for A/B comparison.
+
+    Fire-and-forget — all exceptions caught internally. Never blocks OLS trading.
+
+    Args:
+        run_id: Autoexec run identifier.
+        all_dates: Same date list used by OLS loop.
+        ols_results: Dict of (city, market_date) -> generate_signals() result from OLS.
+    """
+    try:
+        from models.xgboost_temp import XGBoostTempModel
+    except ImportError:
+        log.warning("XGBoost not available — skipping shadow run")
+        return
+
+    now_str = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+
+    # Load XGBoost model once (global model, shared across cities)
+    xgb = XGBoostTempModel(city="NYC")
+    if not xgb.load_state():
+        try:
+            xgb.fit()
+            xgb.save_state()
+        except Exception as e:
+            log.warning("XGBoost fit failed — skipping shadow: %s", e)
+            conn.close()
+            return
+
+    # Deduplicate: one run per (city, market_date, lead_hours)
+    seen = set()
+    rows_to_insert = []
+
+    for date_info in all_dates:
+        target_date = date_info["market_date"]
+        lead_hours = date_info["lead_hours"]
+        city = date_info["city"]
+
+        key = (city, target_date, lead_hours)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        try:
+            xgb.city = city
+            from models.signals import generate_signals
+
+            xgb_result = generate_signals(
+                target_date,
+                lead_hours,
+                city=city,
+                bankroll=config.BANKROLL,
+                model_type="xgboost",
+            )
+            if "error" in xgb_result:
+                continue
+
+            # Get OLS results for comparison
+            ols_result = ols_results.get((city, target_date))
+            ols_by_bucket = {}
+            if ols_result and "signals" in ols_result:
+                for s in ols_result["signals"]:
+                    ols_by_bucket[s["bucket"]] = s
+            ols_info = ols_result.get("model_info", {}) if ols_result else {}
+
+            xgb_info = xgb_result.get("model_info", {})
+
+            for s in xgb_result["signals"]:
+                ols_s = ols_by_bucket.get(s["bucket"], {})
+                rows_to_insert.append(
+                    (
+                        now_str,
+                        run_id,
+                        target_date,
+                        city,
+                        lead_hours,
+                        s["bucket"],
+                        s.get("side", "PASS"),
+                        s.get("edge"),
+                        s.get("our_prob"),
+                        s.get("mkt_prob"),
+                        s.get("size_usd", 0),
+                        s.get("tier"),
+                        xgb_info.get("posterior_mean"),
+                        xgb_info.get("posterior_std"),
+                        ols_s.get("edge"),
+                        ols_s.get("side"),
+                        ols_s.get("our_prob"),
+                        ols_info.get("posterior_mean"),
+                        ols_info.get("posterior_std"),
+                    )
+                )
+        except Exception as e:
+            log.debug("XGBoost shadow failed for %s %s: %s", city, target_date, e)
+            continue
+
+    if rows_to_insert:
+        conn.executemany(
+            """INSERT INTO xgb_signal_log
+               (ts, run_id, market_date, city, lead_hours, bucket, side,
+                edge, our_prob, mkt_prob, size_usd, tier,
+                xgb_mean, xgb_std, ols_edge, ols_side, ols_our_prob,
+                ols_mean, ols_std)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            rows_to_insert,
+        )
+        conn.commit()
+        log.info("XGBoost shadow: logged %d signals", len(rows_to_insert))
+
+    conn.close()
+
+
 def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) -> dict:
     """
     Main auto-execution loop. Runs the full pipeline:
@@ -194,11 +308,11 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
             daily_loss_cap=-500.0,
             log_spreads=False,
         )
-    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_id = datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d_%H%M%S")
     summary = {
         "run_id": run_id,
         "mode": mode,
-        "ts": datetime.now().isoformat(),
+        "ts": datetime.now(ZoneInfo("America/New_York")).isoformat(),
         "fills": {},
         "resolutions": {},
         "risk_actions": [],
@@ -389,6 +503,7 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
     loop_deployed_by_date = {}  # Track portfolio spend per market_date within this loop
     loop_deployed_by_city_date = {}  # Track per-city spend per market_date
     loop_deployed_total = 0.0  # Track total spend across all dates
+    ols_results_for_xgb = {}  # Stash OLS results for XGBoost shadow comparison
 
     for date_info in all_dates:
         target_date = date_info["market_date"]
@@ -473,6 +588,9 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
             log.warning("Signals error for %s %s: %s", city, target_date, result["error"])
             continue
 
+        # Stash OLS result for XGBoost shadow comparison
+        ols_results_for_xgb[(city, target_date)] = result
+
         # Re-check risk gate (may have changed after earlier orders)
         can_trade, reason = risk.can_trade()
         if not can_trade:
@@ -535,11 +653,18 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
     # Step 6: Resolve dry-run orders against actual temperatures
     if dry_run:
         try:
-            from trading.dry_pnl import resolve_dry_orders
+            from trading.dry_pnl import resolve_dry_orders, resolve_xgb_shadow
 
             resolve_dry_orders()
+            resolve_xgb_shadow()
         except Exception as e:
             log.error("Dry-run resolution failed: %s", e)
+
+    # Step 7: XGBoost shadow — run in parallel, log for A/B comparison
+    try:
+        _run_xgb_shadow(run_id, all_dates, ols_results_for_xgb)
+    except Exception as e:
+        log.error("XGBoost shadow failed (non-blocking): %s", e)
 
     n_orders = len(summary["orders"])
     log.info(

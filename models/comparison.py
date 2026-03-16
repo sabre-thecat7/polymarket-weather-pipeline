@@ -16,6 +16,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime
 from io import StringIO
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy.stats import norm
@@ -249,7 +250,9 @@ def run_comparison():
 
     out.write("=" * 90 + "\n")
     out.write("MULTI-CITY MODEL COMPARISON REPORT\n")
-    out.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+    out.write(
+        f"Generated: {datetime.now(ZoneInfo('America/New_York')).strftime('%Y-%m-%d %H:%M')}\n"
+    )
     out.write("=" * 90 + "\n\n")
 
     # Run comparison for each city

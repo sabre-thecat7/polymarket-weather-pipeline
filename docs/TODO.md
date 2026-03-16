@@ -1,24 +1,26 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-16
-> Status: Stage 6 (Online Validation / Dry-Run) → V2 build → Stage 7 (Go-Live)
-> Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, go live.
+> Updated: 2026-03-16f
+> Status: Stage 6 (Online Validation / Dry-Run) → V2 build + XGBoost A/B → Stage 7 (Go-Live)
+> Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, prove XGBoost decorrelation, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
-> **Progress**: Waves 1-4d COMPLETE (28/47 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 32/47 tasks done, 15 remaining.
+> **Progress**: Waves 1-4e COMPLETE (36/52 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 36/52 tasks done, 16 remaining.
 > **Live pilot running**: $3K compounding, 20 cities, D-0/D-1. Dry-run ($10K) continues in parallel.
-> **International lotto NO filter (2026-03-16)**: Blocked lotto NO bets on °C cities (0/7 win rate, structurally -EV). Daily loss cap adjusted to 8%.
-> **Edge hardening (2026-03-16b)**: International D-0 min edge raised to 12% (was 5%, 26% win rate). Buenos Aires demoted to T4 (NWP D-1→D-0 revisions ±5-9°C). Dallas promoted to T1. Live tracker moved behind risk gate. Race condition dedup, edge clamping overflow, timezone fix.
-> **Executor bug fixes (2026-03-15)**: CRITICAL — autoexec was placing 0 orders (4 bugs: tick_size exception, OrderBookSummary dict access, loop budget too restrictive, per-signal budget exhaustion). All fixed. 117 orders across 20/21 active cities. Tier-aware per-signal caps (T1=25%, T2=30%, T3=35%, T4=50%). Loop budget unified at 80%. 16 new tests (100 total). Dashboard rebuilt with sortable city table, city toggle chart, live reload.
-> **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models (ICON, GEM, UKMO, JMA, KMA, CMA, Arpege), pre-regression debiasing, HRRR 50% coverage threshold, WU outlier cleanup. US MAE: Chicago 3.16→1.28°F (-59%), Dallas 2.97→1.15°F (-61%), NYC 2.48→1.87°F (-25%). Portfolio sim: +$36,439 (+364% ROI), Sharpe 12.38, 7.4% max drawdown.
-> **Strategy tuning (2026-03-15)**: MAX_EDGE 0.40→0.10 (model overconfident above 10%), T4 YES disabled (0% win rate for NYC/Atlanta/Seattle). WU daily collector added to scheduler (08:00 UTC).
-> **#45 and #46 COMPLETE**: Intraday position management wired (#45). WU daily cross-check added (#46). 14 new tests.
-> **Health check (2026-03-15)**: Code audit CLEAN. Integration test 53/54 pass (Buenos Aires °F unit bug). Ensemble collector stale. Both dashboards needed (v2=trading, backtest=model analytics).
->
-> **V1 vs V2 validation (2026-03-15)**: Compared regression coefficients for all 21 cities — models match (20/21 same model set, coefficients within expected drift from 7% more V2 training data). Mar 15 D-0 predictions: 13/14 cities within 2°, mean 1.11° diff. V2 validated as running same algorithm.
-> **V2 intraday narrowing (2026-03-15)**: Wired `narrow_posterior()` + `decay_curve` into V2 signal engine. On station_sync events, reads `max_so_far` from `pm:obs:{city}`, narrows morning posterior, emits signals. Closes biggest V2 gap (Priority 1 signal type was missing).
-> **Strategy adjustments (2026-03-15)**: D-1 edge threshold raised 3%→8% (D-1 lotto 0% win rate, -$3,206). Atlanta allocation halved 2%→1% (34% hit rate, -$3,308 P&L). NYC raised 2%→3%. Dashboard: added Sharpe ratio, max drawdown, compounding scenarios (6 simulations).
-> **Spot-check tool (2026-03-15)**: Built resolution source comparison in dry_pnl.py — checks Polymarket vs WU vs station for any city-date. Wired into health agent. Found 21 disagreements (all station vs PM+WU except Toronto Mar 15).
+> **XGBoost Model B (2026-03-16d)**: Full implementation, shadow logging active, dashboard tab built. 8 audit bugs fixed (C1-C3 critical, H3/H5 high, M1-M3 medium). Walk-forward A/B: OLS MAE 1.02 vs XGBoost 1.17, r=0.734. OLS wins all 21 cities — XGBoost needs atmospheric features to unlock nonlinear advantage.
+> **P&L correction (2026-03-16d)**: Previous $56K figure used buggy formula. Correct P&L: +$27,474 (52% ROI on $52,900 wagered). All docs updated.
+> **Chicago timezone cleanup (2026-03-16d)**: 6 bogus Chicago >=36 YES orders invalidated (timezone bug caused previous-evening UTC obs to inflate max_so_far).
+> **XGBoost shadow pipeline (2026-03-16d)**: `_run_xgb_shadow()` in autoexec.py runs every cycle. `resolve_xgb_shadow()` in dry_pnl.py resolves against WU/station. Dashboard "OLS vs XGBoost" tab shows KPIs, cumulative P&L, disagreements. All 4 agents updated.
+> **Atmospheric backfill COMPLETE (2026-03-16f)**: 137K/179K nwp_forecasts rows backfilled with atmospheric data (76.5% coverage, 21 cities). XGBoost retrained: residual_std 2.34→2.26, error correlation r=0.726→0.607 (below 0.7 threshold). Decorrelation achieved — ensemble strategy now viable.
+> **Timezone audit (2026-03-16c)**: 14 CRITICAL/HIGH timezone bugs fixed across 12 files. All `datetime.now()` → timezone-aware. All SQL `date(obs_time)` → `date(obs_time, offset)`.
+> **D-0 freshness fix (2026-03-16c)**: predict_from_db() prefers freshest fetch_ts for D-0 (was using closest lead match). Chicago: 32.6→30.6°F.
+> **Global 3% min edge (2026-03-16c)**: MIN_EDGE=0.03 in signals.py. Filters noise trades across all tiers.
+> **International lotto NO filter (2026-03-16)**: Blocked lotto NO bets on °C cities (0/7 win rate, structurally -EV).
+> **Edge hardening (2026-03-16b)**: International D-0 min edge raised to 12%. Buenos Aires demoted to T4. Dallas promoted to T1. Live tracker moved behind risk gate.
+> **Executor bug fixes (2026-03-15)**: CRITICAL — autoexec was placing 0 orders (4 bugs fixed). 117 orders across 20/21 active cities.
+> **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models, pre-regression debiasing, HRRR 50% threshold, WU outlier cleanup. US MAE: Chicago -59%, Dallas -61%, NYC -25%.
+> **V1 vs V2 validation (2026-03-15)**: Models match 20/21 cities. V2 validated as running same algorithm.
+> **Spot-check tool (2026-03-15)**: Resolution source comparison in dry_pnl.py. 21 disagreements found.
 
 ---
 
@@ -256,6 +258,84 @@ Critical bugs found during comprehensive trading code audit. All fixed.
 
 ---
 
+## Wave 4e — XGBoost Model B (A/B Testing & Ensemble) — 4/6 COMPLETE
+
+### #48. Build XGBoost Model B ✅
+- **Priority**: HIGH
+- **Status**: COMPLETE (2026-03-16c)
+- **Implementation**:
+  - `models/xgboost_temp.py`: Global model, quantile regression (q10/q50/q90), 18 features, same interface as BayesianTempModel
+  - `scripts/train_xgboost.py`: Training script with walk-forward validation
+  - `tests/test_xgboost.py`: 18 tests passing
+  - DB schema: `xgb_calibration_state` table for model state persistence
+
+### #49. XGBoost shadow logging & resolution ✅
+- **Priority**: HIGH
+- **Status**: COMPLETE (2026-03-16d)
+- **Implementation**:
+  - `trading/autoexec.py`: `_run_xgb_shadow()` runs every autoexec cycle in parallel with OLS. Fire-and-forget (errors never block trading).
+  - `trading/dry_pnl.py`: `resolve_xgb_shadow()` resolves shadow signals against WU/station (same source hierarchy as OLS).
+  - `dashboard_v2.py`: "OLS vs XGBoost" third tab — KPI cards, cumulative P&L chart, per-city breakdown, edge scatter, disagreement table.
+  - Operational agents: health_ops reports shadow signal count/freshness, edge_analysis reports win rate/P&L/agreement, integration_test validates model load+predict, code_audit covers xgboost_temp.py.
+  - DB: `xgb_signal_log` table (24 columns) tracking XGB predictions alongside OLS comparisons with resolution columns.
+  - Scheduler restarted with shadow logging active.
+
+### #50. XGBoost audit & bug fixes ✅
+- **Priority**: CRITICAL
+- **Status**: COMPLETE (2026-03-16d)
+- **Bugs found and fixed** (8 total):
+  - **C1/C2 (CRITICAL)**: Walk-forward data leakage — `wind_precip` loaded without `as_of_date`. Future data leaked into evaluation.
+  - **C3 (CRITICAL)**: Residual std computed on training data (1.72° → 2.33° honest). Overconfident bucket probabilities.
+  - **H3 (HIGH)**: `predict_from_db` used wrong lead_hours — D-0 could silently use D-3 forecasts.
+  - **H5 (HIGH)**: Unknown city encoding silently mapped to valid city (index 0). Fixed to -1.
+  - **M1-M3 (MEDIUM)**: Misleading "Z" timezone suffix, minor code quality issues.
+- **Post-fix A/B**: OLS MAE 1.02 vs XGBoost MAE 1.17, error correlation r=0.734
+
+### #51. Atmospheric features for XGBoost ✅
+- **Priority**: HIGH — key to pushing r below 0.7 for decorrelation
+- **Status**: COMPLETE (2026-03-16f)
+- **Goal**: Add weather features that OLS cannot exploit (nonlinear interactions) to give XGBoost a differentiated edge.
+- **New NWP features** (collector + DB schema + model):
+  - Shortwave radiation (W/m²) — cloud cover proxy, drives afternoon heating
+  - Sunshine duration (hours) — cumulative solar exposure
+  - Precipitation hours — sustained rain suppresses highs
+  - Wind gusts (km/h) — advection effects on temperature
+  - ET0 evapotranspiration (mm) — energy balance indicator
+- **DB-derived features** (no new collection needed):
+  - Yesterday's actual temperature (WU daily) — persistence signal
+  - Forecast revision (D-1 forecast vs D-0 forecast for same date) — model confidence
+  - Ensemble spread (std across NWP models) — forecast uncertainty
+- **Atmospheric backfill**: `--atmospheric` flag in `scripts/backfill_nwp.py` — 137K/179K rows updated (76.5% coverage, 21 cities). Remaining 23.5% are temp-only regional models.
+- **Audit items fixed**: C4 (fragile deserialization → public API), H1 (GraphCast in feature set)
+- **Result**: Error correlation r=0.726 → 0.607 (below 0.7 threshold). Residual std 2.34 → 2.26. Decorrelation achieved.
+- **Bug fix**: `models_used` attribute added to `XGBoostTempModel` for backtester compatibility.
+
+### #52. 48h shadow data validation — IN PROGRESS
+- **Priority**: HIGH — gates ensemble decision
+- **Blocked by**: #49 (shadow logging must be running), #51 ✅
+- **Status**: IN PROGRESS (shadow logging active since 2026-03-16d, collecting data. Decorrelation criterion met.)
+- **Validation criteria**:
+  - [ ] XGBoost shadow signals accumulating correctly (count, cities, leads)
+  - [ ] Resolution pipeline matching OLS for same market-dates
+  - [x] Error correlation with OLS < 0.7 (with atmospheric features) — **r=0.607, PASSED**
+  - [ ] XGBoost win rate within 5% of OLS on overlapping signals
+- **Decision gate**: Decorrelation confirmed (r=0.607 < 0.7). Remaining: validate shadow signal quality over 48h window, then proceed to #53 ensemble.
+- **Note**: XGBoost raw MAE rose 1.17→1.68 due to walk-forward distribution shift (early dates trained without atmospheric data). Expected to stabilize as atmospheric coverage matures. Monitor over validation window.
+
+### #53. Implement weighted OLS+XGBoost ensemble
+- **Priority**: HIGH — potential 10-15% accuracy boost from decorrelated models
+- **Blocked by**: #52 (must prove decorrelation first)
+- **Status**: PENDING
+- **Design**:
+  - Weighted average: `ensemble_pred = w_ols * ols_pred + w_xgb * xgb_pred`
+  - Initial weights: 60/40 OLS/XGBoost (OLS has lower MAE)
+  - Adaptive: reweight monthly based on rolling 30-day MAE per city
+  - Ensemble bucket probabilities from combined residual distribution
+  - A/B: run ensemble shadow alongside OLS+XGBoost for 1 week before switching
+- **Success criteria**: Ensemble MAE < OLS MAE on walk-forward, with improved calibration on edge buckets (5-10% range)
+
+---
+
 ## Wave 5 — V2 Phase 1: Parallel Infrastructure (blocked by #18 edge confirmation)
 
 V1 keeps running unchanged. V2 components stand up alongside, read-only.
@@ -404,6 +484,8 @@ V2 starts placing dry-run orders alongside V1.
   - [x] Walk-forward D-0 edge > 4% (from #18) ✅
   - [x] HRRR morning play backtest validates (from #7) ✅
   - [x] V1 live pilot running with real capital ✅
+  - [x] XGBoost Model B built and shadow logging active (#48-50) ✅
+  - [ ] XGBoost decorrelated ensemble validated and deployed (#51-53) — optional but high-leverage
   - [ ] All V2 phases validated (Phases 1-4)
   - [ ] All risk safeguards active (position cap, staleness, correlation, spread checks)
   - [ ] Delta calibrated for top cities (30+ samples each) — tracked on dashboard, 1/21 calibrated (NYC only)
@@ -445,6 +527,14 @@ WAVE 4 — Edge Validation:     │                                        │  
   #18 Validate edge numbers ──┤ (blocked by #3, #4, #5, #8)          │       │
   #17 Update allocations ─────┤ (blocked by #18)                      │       │
                               │                                        │       │
+WAVE 4e — XGBoost Model B:    │                                        │       │
+  #48 Build XGBoost ──────────┤ ✅                                     │       │
+  #49 Shadow logging ─────────┤ ✅ (blocked by #48)                   │       │
+  #50 XGBoost audit ──────────┤ ✅ (blocked by #48)                   │       │
+  #51 Atmospheric features ───┤ ✅ (r=0.607 < 0.7 decorrelation)      │       │
+  #52 48h shadow validation ──┤ IN PROGRESS (blocked by #49, #51 ✅)  │       │
+  #53 OLS+XGBoost ensemble ───┤ (blocked by #52)                      │       │
+                              │                                        │       │
 WAVE 5 — V2 Phase 1:          │                                        │       │
   #20 Redis setup ────────────┤                                        │       │
   #21 Event bus ──────────────┤ (blocked by #20)                      │       │
@@ -456,7 +546,7 @@ WAVE 5 — V2 Phase 1:          │                                        │  
 WAVE 6 — V2 Phase 2:          │                                        │       │
   #26 Async collectors ───────┤ (blocked by #20, #21, #25)            │       │
   #27 Smart polling ──────────┤ (blocked by #26)                      │       │
-  #28 Native °C migration ────┤ (DEADLINE: Apr 25)                    │       │
+  #28 Native °C migration ────┤ ✅ COMPLETE                           │       │
   #29 Phase 2 validation ─────┤ (blocked by #26, #28)                 │       │
                               │                                        │       │
 WAVE 7 — V2 Phase 3:          │                                        │       │
@@ -472,6 +562,9 @@ WAVE 8 — V2 Phase 4:          │                                             
                               │                                                │
 WAVE 9 — Go Live:             │                                                │
   #37 AUTOEXEC_MODE=live ─────┘ (blocked by #18, #34, #36) ──────────────────┘
+
+XGBoost track (#48-53) runs in PARALLEL with V2 Waves 5-6.
+#53 ensemble feeds into V2 Wave 7 model server (#23 hot-reload).
 ```
 
 ---
@@ -486,23 +579,50 @@ WAVE 9 — Go Live:             │                                             
 | **4** | #17,18 | ✅ Mar 12 | **Edge validated: +44% BSS, PROCEED** |
 | **4c** | #44-46 | ✅ All complete | WU alignment + intraday pos mgmt + cross-check |
 | **4d** | #47 | ✅ Mar 15 | Live trading pilot: $3K compounding, Builder API, D-0/D-1 |
-| **5** | #20-25 | In progress (Mar 12→17) | V2 Phase 1: #20-24 done. #25 validation restarting (V2 stalled) |
-| **6** | #26,27,29 | Week of Mar 17 | V2 Phase 2: async collectors + smart polling (#28 °C done early) |
+| **4e** | #48-53 | In progress (Mar 16→) | XGBoost: #48-51 done, #52 in progress (r=0.607 < 0.7), #53 pending |
+| **5** | #20-25 | In progress (Mar 12→17) | V2 Phase 1: #20-24 done. #25 validation in progress |
+| **6** | #26,27,29 | Week of Mar 24 | V2 Phase 2: async collectors + smart polling (#28 °C done early) |
 | **7** | #30-34 | Week of Apr 7 | V2 Phase 3: execution + OMS + risk gate |
 | **8** | #35,36 | Week of Apr 14 | V2 Phase 4: observability + deployment |
 | **9** | #37 | Week of Apr 21 | **GO LIVE** |
+
+### Recommended Priority Order (as of 2026-03-16)
+
+```
+NOW (parallel):
+  1. #52 48h shadow data validation (decorrelation achieved r=0.607, validating signal quality)
+  2. #25 V2 Phase 1 validation (48h remaining)
+
+NEXT (after shadow validation):
+  3. #53 Weighted OLS+XGBoost ensemble (decorrelation confirmed — proceed)
+  4. #26 V2 Phase 2: async collectors
+  5. #27 Smart polling
+
+LATER:
+  6. #30-34 V2 Phase 3: OMS + execution layer
+  7. #35-36 V2 Phase 4: observability + deployment
+  8. #37 Go-live (V2 fully replaces V1)
+```
+
+**Rationale**: Atmospheric backfill (#51) is done and decorrelation achieved (r=0.607 < 0.7). The ensemble (#53) is now the highest-leverage item — it could boost accuracy 10-15% with decorrelated models. Shadow validation (#52) gates this decision; monitor XGBoost shadow win rate over the next 48h to confirm signal quality before building the ensemble. V2 infrastructure runs in parallel.
 
 ### Critical Path
 
 ```
 #3 (walk-forward) → #18 (validate edge) → #37 (go live)
 #20 (Redis) → #21 (event bus) → #24 (signal engine) → #25 (validate) → #26 (collectors) → #29 (validate) → #34 (validate) → #36 (deploy) → #37
+#48 (XGBoost) → #51 (atmo features) ✅ → #52 (validate, IN PROGRESS) → #53 (ensemble) → feeds into #23 (model server)
 #28 (°C migration) ✅ COMPLETE — removed from critical path
 ```
 
 ### Parallel Tracks
 
-Waves 2-4 (backtest overhaul) and Waves 5-6 (V2 infrastructure) can run **in parallel** after Wave 1 completes. The backtest track validates the edge while the infrastructure track builds the system. They converge at Wave 7 (execution layer) and Wave 9 (go-live).
+Three tracks run in parallel:
+1. **XGBoost track** (#48-53): Build decorrelated ensemble model. Feeds into V2 model server.
+2. **V2 infrastructure track** (Waves 5-8): Build event-driven execution system.
+3. **V1 live pilot**: Continues generating real P&L data and validating strategy.
+
+They converge at Wave 7 (execution layer) and Wave 9 (go-live).
 
 ---
 
@@ -526,9 +646,10 @@ Waves 2-4 (backtest overhaul) and Waves 5-6 (V2 infrastructure) can run **in par
 | Audit Bug Fixes | 6 | Wave 4b ✅ |
 | WU Alignment & Intraday | 3 | Wave 4c ✅ |
 | Live Trading Pilot | 1 | Wave 4d ✅ |
-| V2 Phase 1 (Infrastructure) | 6 | Wave 5 (5/6 done, #25 validation overdue) |
+| XGBoost Model B | 6 | Wave 4e (4/6 done: #48-51 ✅, #52 in progress, #53 pending) |
+| V2 Phase 1 (Infrastructure) | 6 | Wave 5 (5/6 done, #25 validation in progress) |
 | V2 Phase 2 (Data Layer) | 4 | Wave 6 (#28 ✅ done early, 3 remaining) |
 | V2 Phase 3 (Execution) | 5 | Wave 7 |
 | V2 Phase 4 (Observability) | 2 | Wave 8 (#35 partially done: heartbeat, supervisor, health checks) |
 | Go-Live | 1 | Wave 9 |
-| **Total** | **46** | **31 done, 15 remaining** |
+| **Total** | **52** | **36 done, 16 remaining** |

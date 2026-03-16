@@ -43,7 +43,7 @@ Strategy is worth pursuing. Don't over-engineer — focus on surviving long enou
 | Core (10-50¢) | 57 | $13,725 | $14,074 | 103% | 31.6% | 2.55 |
 | Expensive (>50¢) | 81 | $21,563 | $1,009 | 4.7% | 77.8% | 1.27 |
 | **Non-Lotto** | **138** | **$35,288** | **$15,083** | **42.7%** | **58.7%** | **2.17** |
-| **All** | **203** | **$44,396** | **$56,624** | **127.5%** | **39%** | **3.72** |
+| **All** | **203** | **$44,396** | **$27,474** | **61.9%** | **39%** | **3.72** |
 
 ### By Side
 
@@ -253,9 +253,212 @@ For our dataset size (~1,900 rows), lean toward: shallow trees (depth 3-4), aggr
 
 ---
 
+## XGBoost Implementation Architecture
+
+### 1. System Integration
+
+XGBoost runs as **Model B** in shadow mode alongside OLS (Model A). OLS remains the primary trading model — all live and dry-run orders are generated from OLS signals. XGBoost generates its own signals but only logs them; it does not trade.
+
+```
+autoexec.py main loop:
+  1. OLS cycle → generate signals → place orders (dry or live)
+  2. _run_xgb_shadow() → XGBoost generates parallel signals → log to xgb_signal_log (no orders)
+  3. dry_pnl.py → resolve_xgb_shadow() computes hypothetical P&L for XGBoost signals
+```
+
+The shadow architecture means zero risk from XGBoost errors. If XGBoost produces garbage predictions, it only affects log entries. OLS continues trading normally. Once XGBoost proves itself through sufficient A/B data (target: 30+ trading days with r < 0.7 error correlation), it can be promoted to co-primary or ensemble member.
+
+### 2. Data Pipeline — Feature Engineering
+
+**Phase 1 (current, in DB — no new collection needed):**
+- 12 NWP model temperature forecasts: GFS, ECMWF, NBM, HRRR, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege + GraphCast (US D-0 only)
+- Ensemble statistics: mean, std, range, model count
+- Lead time (hours to target date)
+- City encoding (one-hot or target-encoded)
+- Seasonality features (day of year, sin/cos transforms)
+- Wind speed, precipitation probability (already in some NWP responses)
+
+**Phase 2 (atmospheric, new collection required):**
+- Shortwave radiation (W/m^2) — direct solar heating proxy
+- Sunshine duration (hours) — cloud cover proxy, better than binary cloud flag
+- Precipitation hours — wet-bulb depression, evaporative cooling signal
+- Wind gusts (km/h) — convective mixing, cold front intensity
+- Evapotranspiration ET0 (mm) — humidity/moisture proxy without needing dewpoint
+- Wind direction (degrees) — cold/warm advection regime detection
+
+All available from Open-Meteo forecast API (same endpoint we already use for NWP temps). Added as parallel columns in `nwp_forecasts` table via `collectors/forecast_collector.py`.
+
+**Phase 3 (DB-derived, no new collection):**
+- Yesterday's actual high temp (autoregressive signal from `wu_daily` table)
+- Forecast revision range: difference between earliest and latest GFS forecast for same target date (from `nwp_forecasts` table, measures forecast volatility)
+- True ensemble spread: per-member forecasts from `ensemble_forecasts` table (not just NWP model spread — actual ensemble member disagreement)
+
+**Total feature count: ~35 features** vs OLS's 11-12 model temperature forecasts.
+
+### 3. Training Pipeline
+
+**Global model** trained on all 21 cities simultaneously (~7,600+ samples at 90+ days of data per city). City identity is a feature, not a separate model — this lets the model learn cross-city patterns (e.g., "coastal cities have less model disagreement") while still specializing per city via tree splits.
+
+**Quantile regression** with three targets:
+- `q10`: 10th percentile prediction (lower bound of 80% interval)
+- `q50`: median prediction (point estimate)
+- `q90`: 90th percentile prediction (upper bound of 80% interval)
+
+Each quantile is a separate XGBoost model with `objective='reg:quantileerror'`. This gives us calibrated uncertainty estimates without assuming Gaussian errors.
+
+**Temporal train/val split (80/20):**
+- Training: first 80% of dates (chronological, not random)
+- Validation: last 20% of dates
+- No future data leakage — every prediction uses only information available before the target date
+
+**Conservative hyperparameters** (biased toward underfitting given small data):
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| `max_depth` | 5 | Moderate depth — captures 2-3 way interactions without memorizing |
+| `min_child_weight` | 10 | Each leaf needs 10+ samples — prevents fitting to noise |
+| `learning_rate` | 0.05 | Slow learning — more trees needed but more robust |
+| `n_estimators` | 500 | With lr=0.05, need more rounds; early stopping prevents excess |
+| `subsample` | 0.8 | 80% row sampling per tree — reduces variance |
+| `colsample_bytree` | 0.8 | 80% feature sampling — decorrelates trees |
+| `reg_lambda` | 1.0 | L2 regularization on leaf weights |
+| `reg_alpha` | 0.1 | L1 regularization — light feature selection pressure |
+
+**Early stopping** on validation set (patience=50 rounds). If validation loss stops improving for 50 consecutive rounds, training halts. Prevents overfitting to training data.
+
+### 4. Prediction Flow
+
+XGBoost predictions feed into the same Bayesian framework as OLS, producing identical output format (bucket probabilities):
+
+```
+1. XGBoost q50 → point estimate (mean temperature)
+2. (q90 - q10) / 2.56 → standard deviation estimate
+   (2.56 = 2 × z_0.90, converts 80% interval width to σ)
+3. ERA5 climatological prior (same prior used by OLS)
+4. Bayesian conjugate update: prior × likelihood → posterior
+   posterior_mean = (prior_mean/σ²_prior + xgb_mean/σ²_xgb) / (1/σ²_prior + 1/σ²_xgb)
+   posterior_σ² = 1 / (1/σ²_prior + 1/σ²_xgb)
+5. Gaussian CDF → bucket probabilities
+   P(bucket) = Φ((upper - μ) / σ) - Φ((lower - μ) / σ)
+```
+
+The output is a probability distribution over temperature buckets — identical format to OLS output. This means XGBoost signals can be directly compared to OLS signals, and a future ensemble can simply average the two probability distributions.
+
+### 5. Shadow Logging
+
+After each OLS autoexec cycle, `autoexec.py` calls `_run_xgb_shadow()`:
+
+1. Load the latest trained XGBoost model (pickle file)
+2. Build feature matrix for all cities/dates in the current cycle
+3. Generate predictions (q10, q50, q90 per city per lead)
+4. Compute bucket probabilities using the same Bayesian framework
+5. Compare XGBoost probabilities vs market prices → generate hypothetical signals
+6. Log everything to `xgb_signal_log` table
+
+**`xgb_signal_log` table schema (24 columns):**
+- Identifiers: `id`, `timestamp`, `city`, `target_date`, `lead_hours`
+- XGBoost predictions: `xgb_mean`, `xgb_std`, `xgb_q10`, `xgb_q50`, `xgb_q90`
+- OLS predictions (for comparison): `ols_mean`, `ols_std`
+- Signal details: `bucket_label`, `side`, `xgb_prob`, `ols_prob`, `market_price`
+- Hypothetical trade: `xgb_edge`, `xgb_size`, `xgb_cost`
+- Resolution: `actual_temp`, `outcome`, `xgb_pnl` (filled by `resolve_xgb_shadow()`)
+- Metadata: `model_version`, `feature_count`
+
+**Resolution flow** (`trading/dry_pnl.py`):
+- `resolve_xgb_shadow()` runs after WU actuals are available
+- Determines win/loss for each XGBoost signal based on actual temperature
+- Computes hypothetical P&L as if XGBoost signals had been traded
+- Updates `xgb_signal_log` with `actual_temp`, `outcome`, `xgb_pnl`
+
+### 6. Walk-Forward A/B Comparison
+
+For each target date in the evaluation period:
+1. **Train**: XGBoost model on all data before that date (expanding window)
+2. **Predict**: Generate XGBoost forecasts for the target date
+3. **Compare**: XGBoost vs OLS predictions against WU actual
+
+**Key metrics tracked:**
+
+| Metric | What it measures | Target |
+|--------|-----------------|--------|
+| MAE per city per lead | Raw prediction accuracy | XGBoost < OLS (ideal, not required) |
+| Error correlation (r) | Do models make the same mistakes? | r < 0.7 (decorrelation threshold) |
+| Bucket hit rate | Correct bucket prediction frequency | Higher is better |
+| Edge-weighted hit rate | Win rate weighted by signal edge | Captures P&L-relevant accuracy |
+| Feature importance stability | Do top features stay consistent? | Stable top-5 across folds |
+
+The most important metric is **error correlation**. Even if XGBoost has slightly higher MAE than OLS, it adds value to the ensemble if it makes *different* mistakes. Two models with r=0.5 error correlation and identical MAE will produce an ensemble that beats both individually by ~15% on MAE.
+
+### 7. Decorrelation Strategy
+
+This is the entire point of building XGBoost. OLS uses only temperature forecasts from NWP models — it cannot access information that doesn't come as a temperature value. XGBoost breaks this constraint by incorporating fundamentally different information dimensions:
+
+**Atmospheric features (Phase 2) — information OLS cannot see:**
+- Shortwave radiation: direct measurement of solar energy reaching the surface. A 500 W/m^2 vs 200 W/m^2 day will have very different temperature trajectories, even if NWP temp forecasts are identical.
+- Sunshine duration: proxy for cloud persistence. Intermittent clouds vs solid overcast produce different temperature outcomes from the same starting forecast.
+- ET0 (evapotranspiration): proxy for humidity and surface moisture. High ET0 = dry air = larger diurnal range. OLS has no humidity signal.
+- Wind gusts: convective mixing intensity. Strong gusts can bring warmer/cooler air from aloft, creating forecast busts that NWP temps alone don't predict.
+
+**Autoregressive signal — temporal persistence OLS ignores:**
+- Yesterday's actual high temperature. If yesterday was 5 degrees F above the NWP consensus, today has ~30-40% chance of a similar miss (soil moisture, urban heat island, local effects persist across days). OLS treats each day independently.
+
+**Forecast uncertainty — OLS treats all forecasts as equally confident:**
+- GFS revision range (spread between earliest and latest GFS run for same date): large revision = less confident forecast = wider uncertainty
+- True ensemble spread from `ensemble_forecasts` table: 50 members agreeing closely vs diverging wildly is information OLS doesn't use
+- These features let XGBoost widen its uncertainty estimate when forecasts are genuinely uncertain, producing better-calibrated bucket probabilities
+
+**Nonlinear interactions — the tree advantage:**
+- Model disagreement x weather regime: "HRRR 6 degrees warmer than ECMWF" means different things in summer (convective, trust HRRR) vs winter (cold front timing, toss-up)
+- Lead time x model skill: HRRR is best at D-0 and useless at D-2. OLS gives HRRR a fixed weight; XGBoost can learn lead-conditional weights
+- Ensemble spread x season: narrow spread in summer is normal (predictable); narrow spread in winter is suspicious (models may be wrong together)
+
+**Why these produce decorrelated errors:**
+OLS error = f(NWP temperature biases). XGBoost error = f(NWP temperature biases + atmospheric context + persistence + forecast confidence). The additional information dimensions mean XGBoost's residuals contain signal that OLS residuals don't, and vice versa. When OLS is wrong because it missed a humidity effect, XGBoost may be right because it saw the ET0 signal. When XGBoost overfits to a spurious atmospheric pattern, OLS's simplicity may keep it closer to truth.
+
+**Feature decorrelation rationale:**
+
+| Feature | Why it decorrelates from OLS |
+|---|---|
+| yesterday_actual | Autoregressive signal. OLS treats each day independently. |
+| forecast_revision | Forecast uncertainty. High revision = weather regime change. OLS blind to this. |
+| ensemble_spread | True ensemble member spread. OLS uses point forecasts only. |
+| shortwave_radiation | Solar energy budget. Directly affects max temp. OLS uses temp forecasts only. |
+| sunshine_hours | Cloud cover proxy. Cloudy→cooler. New information dimension. |
+| et0_mm | Evapotranspiration combines temp+humidity+wind+radiation into one energy metric. |
+
+### 8. Current Status
+
+| Item | Status | Details |
+|------|--------|---------|
+| Phase 1 (NWP features only) | Complete | Model trained, shadow logging active |
+| Phase 2 (atmospheric features) | Complete | Shortwave radiation, sunshine duration, precip hours, wind gusts, ET0 — collecting since 2026-03-16 |
+| Phase 3 (DB-derived features) | Complete | Yesterday's actual, forecast revision, true ensemble spread — all from existing DB data |
+| Shadow logging | Active | Signals logged to `xgb_signal_log` each autoexec cycle |
+| Error correlation (r) | 0.726 | Down from 0.734. 7 cities already below 0.7 (Lucknow 0.48, Tel Aviv 0.48, Dallas 0.60, Seattle 0.65, Hong Kong 0.67, Tokyo 0.69, Toronto 0.69) |
+| Raw MAE comparison | OLS wins | OLS 1.02 vs XGBoost 1.17 (degrees F, US cities) |
+| Feature count | 33 | 12 NWP + GraphCast, 4 ensemble, 2 lead, 1 city, 3 season, 2 wind/precip, 6 atmospheric, 3 DB-derived |
+| Dashboard comparison tab | Active | "OLS vs XGBoost" tab in dashboard_v2.py |
+
+**Assessment:** r dropped from 0.734 → 0.726 with DB-derived features (Phase 3). Atmospheric features (Phase 2) are now collecting but have no historical data yet — XGBoost sees NaN for atmospheric columns on historical samples. As atmospheric data accumulates, r should continue dropping. 7 individual cities are already below the r=0.7 threshold, meaning per-city ensembles are already valuable there. The overall r=0.726 is near the threshold; with 2-4 weeks of atmospheric data accumulation, we expect to cross it.
+
+### 9. Files
+
+| File | Purpose |
+|------|---------|
+| `models/xgboost_temp.py` | `XGBoostTempModel` class — training, prediction, quantile regression |
+| `scripts/train_xgboost.py` | Training pipeline, walk-forward evaluation, A/B comparison vs OLS |
+| `trading/autoexec.py` | `_run_xgb_shadow()` — shadow signal generation after each OLS cycle |
+| `trading/dry_pnl.py` | `resolve_xgb_shadow()` — hypothetical P&L resolution for XGBoost signals |
+| `dashboard_v2.py` | "OLS vs XGBoost" comparison tab — MAE, error correlation, feature importance |
+| `collectors/forecast_collector.py` | Atmospheric feature collection (Phase 2 additions) |
+
+---
+
 ## Research Roadmap — Generating More Edge
 
-### 1. ML Post-Processing (decorrelated Model B) — HIGHEST PRIORITY
+### 1. ML Post-Processing (decorrelated Model B) — IN PROGRESS
+
+**Status: Phase 1 complete, Phase 2 (atmospheric features) being added**
 
 **Research: XGBoost / LightGBM ensemble post-processing**
 - Train gradient-boosted model on same NWP inputs as current OLS baseline
@@ -269,7 +472,9 @@ For our dataset size (~1,900 rows), lean toward: shallow trees (depth 3-4), aggr
 - XGBoost handles feature interactions that OLS misses (e.g., HRRR×wind = better cold front detection)
 - Can run alongside current model as Model B — if decorrelated, ensemble of OLS + XGBoost should beat either alone
 
-### 2. Atmospheric Features (new signal dimensions)
+### 2. Atmospheric Features (new signal dimensions) — IN PROGRESS
+
+**Status: shortwave radiation, sunshine duration, precip hours, wind gusts, ET0 being added to collector**
 
 **Research: humidity, pressure, wind, cloud cover as model inputs**
 - Currently using only temperature forecasts from NWP models

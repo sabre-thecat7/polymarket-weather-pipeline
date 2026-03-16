@@ -67,18 +67,32 @@ def get_live_obs(target_date: str, city: str = "NYC", db_path: str = None) -> di
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout=5000")
     try:
+        # All sources need timezone adjustment to get the correct local date.
+        # IEM obs_time is UTC (e.g., "2026-03-16 00:02" = 6pm Chicago on Mar 15).
+        # Without adjustment, early-UTC obs from previous evening inflate max_so_far.
         rows = conn.execute(
             f"""
             SELECT {temp_col}, obs_time, source FROM station_obs_hourly
             WHERE station = ? AND temp_f IS NOT NULL
             AND (
-                (source = 'iem' AND date(obs_time) = ?)
+                (source = 'iem' AND date(obs_time, ?) = ?)
                 OR (source = 'nws' AND date(obs_time, ?) = ?)
-                OR (source = 'open_meteo' AND date(obs_time) = ?)
+                OR (source = 'open_meteo' AND date(obs_time, ?) = ?)
+                OR (source = 'metar' AND date(obs_time, ?) = ?)
             )
             ORDER BY obs_time DESC
         """,
-            [station, target_date, offset_str, target_date, target_date],
+            [
+                station,
+                offset_str,
+                target_date,
+                offset_str,
+                target_date,
+                offset_str,
+                target_date,
+                offset_str,
+                target_date,
+            ],
         ).fetchall()
     finally:
         conn.close()
@@ -111,7 +125,7 @@ def live_signals(
     - Compare confirmed probability (100%) to market price
     - If market hasn't fully priced it in, signal a trade
     """
-    target_date = target_date or datetime.now().strftime("%Y-%m-%d")
+    target_date = target_date or datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
     db_path = db_path or config.DB_PATH
 
     obs = get_live_obs(target_date, city=city, db_path=db_path)
@@ -243,9 +257,12 @@ def live_signals(
 def _print_city_result(result):
     """Print live tracker output for one city."""
     obs = result["obs"]
+    city = result.get("city", "NYC")
+    city_cfg = config.CITIES.get(city, {})
+    unit = "°C" if city_cfg.get("temperature_unit") == "celsius" else "°F"
     print(
-        f"Max so far: {obs['max_so_far']:.1f}°F  |  "
-        f"Latest: {obs['latest_temp']:.1f}°F at {obs['latest_time']}  |  "
+        f"Max so far: {obs['max_so_far']:.1f}{unit}  |  "
+        f"Latest: {obs['latest_temp']:.1f}{unit} at {obs['latest_time']}  |  "
         f"Obs: {obs['obs_count']}"
     )
     print()
@@ -277,7 +294,7 @@ def _print_city_result(result):
 
 
 def main():
-    target_date = datetime.now().strftime("%Y-%m-%d")
+    target_date = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
     city_filter = None
     args = sys.argv[1:]
     i = 0

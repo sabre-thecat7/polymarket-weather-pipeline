@@ -646,6 +646,11 @@ USER_AGENT = "PolymarketWeatherBot/3.0"
 
 # ── Weather Underground API (resolution source) ─────────────────────
 WU_TRAIN_ENABLED = True  # Train model against WU actuals (matches Polymarket resolution)
+
+# ── XGBoost Confidence Filter ────────────────────────────────────────
+# When True, OLS signals are sized down when XGBoost disagrees significantly.
+# Uses disagreement magnitude as a position sizing modifier (not as a direct prediction).
+XGB_CONFIDENCE_ENABLED = False  # Disabled: disagreement doesn't predict OLS accuracy (backtest shows reduced band has higher ROI)
 WU_API_KEY = "e1f10a1e78da46f5b10a1e78da96f525"
 WU_API_BASE = "https://api.weather.com/v1/location"
 

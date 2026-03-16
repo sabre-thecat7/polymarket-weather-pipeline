@@ -21,6 +21,7 @@ import sqlite3
 import sys
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from trading.positions import PositionManager
@@ -408,7 +409,7 @@ class RiskLimits:
 
     def check_daily_loss(self) -> tuple[bool, str]:
         """Check if today's realized losses exceed the daily limit."""
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout=5000")
         try:
@@ -475,8 +476,9 @@ class RiskLimits:
                     last_sl = datetime.fromisoformat(last_sl_ts)
 
                 cooldown_end = last_sl + timedelta(hours=self.COOLDOWN_HOURS)
-                if datetime.now() < cooldown_end:
-                    remaining = (cooldown_end - datetime.now()).total_seconds() / 60
+                now = datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+                if now < cooldown_end:
+                    remaining = (cooldown_end - now).total_seconds() / 60
                     return False, (
                         f"{self.CONSECUTIVE_SL_LIMIT} consecutive SLs — "
                         f"cooldown {remaining:.0f} min remaining"
@@ -529,7 +531,7 @@ class RiskLimits:
 
     def get_daily_stats(self) -> dict:
         """Get today's trading statistics."""
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout=5000")
         try:

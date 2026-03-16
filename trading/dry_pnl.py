@@ -377,6 +377,104 @@ def resolve_dry_orders():
     )
 
 
+def resolve_xgb_shadow():
+    """Resolve XGBoost shadow signals against actual outcomes.
+
+    Mirrors resolve_dry_orders() logic but for xgb_signal_log table.
+    Uses same temperature sources (Polymarket snapshots, WU, station).
+    """
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+
+    # Check table exists
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "xgb_signal_log" not in tables:
+        conn.close()
+        return
+
+    orders = conn.execute("""
+        SELECT id, market_date, bucket, side, mkt_prob, size_usd, city
+        FROM xgb_signal_log
+        WHERE resolved = 0 AND side IN ('YES', 'NO')
+        ORDER BY market_date
+    """).fetchall()
+
+    if not orders:
+        conn.close()
+        return
+
+    city_stations = {}
+    city_celsius = {}
+    for name, cfg in config.CITIES.items():
+        city_stations[name] = cfg.get("primary_station")
+        city_celsius[name] = cfg.get("temperature_unit") == "celsius"
+
+    # Collect unique (city, date) pairs
+    city_dates = set()
+    for o in orders:
+        city = o["city"] or "NYC"
+        tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+        try:
+            from zoneinfo import ZoneInfo
+
+            city_today = datetime.now(ZoneInfo(tz_name)).date().isoformat()
+        except Exception:
+            city_today = date.today().isoformat()
+        if o["market_date"] < city_today:
+            city_dates.add((city, o["market_date"]))
+
+    # Get actuals from wu_daily
+    actuals = {}
+    for city, obs_date in city_dates:
+        station = city_stations.get(city)
+        if not station:
+            continue
+        row = conn.execute(
+            "SELECT max_temp, units FROM wu_daily WHERE station = ? AND date = ?",
+            [station, obs_date],
+        ).fetchone()
+        if row and row["max_temp"] is not None:
+            actuals[(city, obs_date)] = row["max_temp"]
+
+    resolved_count = 0
+    for o in orders:
+        city = o["city"] or "NYC"
+        if (city, o["market_date"]) not in city_dates:
+            continue
+
+        actual_temp = actuals.get((city, o["market_date"]))
+        if actual_temp is None:
+            continue
+
+        bucket_hit = _bucket_contains_temp(o["bucket"], actual_temp)
+        won = bucket_hit if o["side"] == "YES" else not bucket_hit
+
+        # Hypothetical P&L: use mkt_prob as price (what we would have paid)
+        price = o["mkt_prob"] if o["side"] == "YES" else (1.0 - (o["mkt_prob"] or 0))
+        size = o["size_usd"] or 0
+        if price > 0 and size > 0:
+            shares = size / price
+            pnl = (shares - size) if won else -size
+        else:
+            pnl = -size if size > 0 else 0
+
+        conn.execute(
+            """UPDATE xgb_signal_log
+               SET resolved = 1, won = ?, pnl = ?, actual_temp = ?
+               WHERE id = ?""",
+            [1 if won else 0, round(pnl, 2), actual_temp, o["id"]],
+        )
+        resolved_count += 1
+
+    conn.commit()
+    conn.close()
+    if resolved_count:
+        log.info("Resolved %d XGBoost shadow signals", resolved_count)
+
+
 def _temp_to_bucket_label(temp, market_date, city, conn):
     """Find the winning bucket label from market snapshots."""
     row = conn.execute(

@@ -18,7 +18,7 @@ import os
 import re
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -204,7 +204,7 @@ def run(as_json=False, verbose=False):
     audit_db_schema()
     report = {
         "agent": "code_audit",
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "findings": FINDINGS,
         "summary": {
             "bugs": sum(1 for f in FINDINGS if f["severity"] == "BUG"),

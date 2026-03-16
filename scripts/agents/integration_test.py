@@ -16,7 +16,7 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import config
@@ -105,7 +105,7 @@ def test_celsius_data_flow(conn):
     intl_cities = [
         c for c, cfg in config.CITIES.items() if cfg.get("temperature_unit") == "celsius"
     ]
-    cutoff = (datetime.utcnow() - timedelta(hours=48)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
     for city in intl_cities[:5]:
         row = conn.execute(
             "SELECT COUNT(*) as n, COUNT(high_c) as with_c "
@@ -174,7 +174,7 @@ def test_model_predictions(conn):
                 continue
             is_c = config.CITIES[city].get("temperature_unit") == "celsius"
             pred = model.predict_from_db(
-                target_date=(datetime.utcnow() + timedelta(days=1)).strftime("%Y-%m-%d"),
+                target_date=(datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d"),
                 lead_hours=24,
             )
             if pred is None:
@@ -199,7 +199,7 @@ def test_signal_generation():
     try:
         from models.signals import generate_signals
 
-        tomorrow = (datetime.utcnow() + timedelta(days=1)).strftime("%Y-%m-%d")
+        tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
         for city in ["NYC", "London"]:
             if city not in config.CITIES:
                 continue
@@ -263,6 +263,48 @@ def test_dry_pnl_resolution(conn):
             _pass(f"dry_pnl:{city}", f"{len(rows)} post-migration orders, temps in °C range")
 
 
+def test_xgboost_model():
+    """Validate XGBoost model can load state and predict."""
+    try:
+        from models.xgboost_temp import XGBoostTempModel
+    except ImportError:
+        _warn("xgboost:import", "xgboost package not installed")
+        return
+    try:
+        model = XGBoostTempModel(city="NYC")
+        if not model.load_state():
+            _warn("xgboost:state", "no saved model state — run scripts/train_xgboost.py")
+            return
+        _pass("xgboost:state", f"model loaded (v={getattr(model, 'model_version', '?')})")
+        # Test prediction for NYC
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tomorrow = (datetime.now(ZoneInfo("America/New_York"))).strftime("%Y-%m-%d")
+        pred = model.predict_from_db(tomorrow, lead_hours=24)
+        if pred and "posterior_mean" in pred:
+            mean = pred["posterior_mean"]
+            _pass(
+                "xgboost:predict_nyc",
+                f"NYC D-1: {mean:.1f}°F, std={pred.get('posterior_std', 0):.1f}",
+            )
+        else:
+            _warn("xgboost:predict_nyc", f"prediction returned: {pred}")
+        # Test for an international city
+        model.city = "London"
+        pred_intl = model.predict_from_db(tomorrow, lead_hours=24)
+        if pred_intl and "posterior_mean" in pred_intl:
+            mean = pred_intl["posterior_mean"]
+            _pass(
+                "xgboost:predict_london",
+                f"London D-1: {mean:.1f}°C, std={pred_intl.get('posterior_std', 0):.1f}",
+            )
+        else:
+            _warn("xgboost:predict_london", f"prediction returned: {pred_intl}")
+    except Exception as e:
+        _fail("xgboost:predict", str(e))
+
+
 def run(as_json=False, verbose=False):
     RESULTS.clear()
     conn = sqlite3.connect(config.DB_PATH)
@@ -276,9 +318,10 @@ def run(as_json=False, verbose=False):
     test_us_city_fahrenheit(conn)
     test_dry_pnl_resolution(conn)
     conn.close()
+    test_xgboost_model()
     report = {
         "agent": "integration_test",
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "results": RESULTS,
         "summary": {
             "pass": sum(1 for r in RESULTS if r["status"] == "PASS"),

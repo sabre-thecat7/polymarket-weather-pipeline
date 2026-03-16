@@ -16,7 +16,7 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import config
@@ -184,6 +184,45 @@ def side_analysis(conn):
     return results
 
 
+def xgb_shadow_comparison(conn):
+    """Compare XGBoost shadow signals vs OLS actual performance."""
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "xgb_signal_log" not in tables:
+        return {"status": "SKIP", "msg": "no xgb_signal_log table"}
+    total = conn.execute("SELECT COUNT(*) FROM xgb_signal_log").fetchone()[0]
+    if total == 0:
+        return {"status": "NO_DATA", "total": 0}
+    resolved = conn.execute(
+        "SELECT COUNT(*) FROM xgb_signal_log WHERE resolved = 1 AND side IN ('YES', 'NO')"
+    ).fetchone()[0]
+    result = {"status": "OK", "total": total, "resolved": resolved}
+    if resolved > 0:
+        rows = conn.execute("""
+            SELECT city, side, won, pnl, edge, ols_edge, ols_side
+            FROM xgb_signal_log WHERE resolved = 1 AND side IN ('YES', 'NO')
+        """).fetchall()
+        wins = sum(1 for r in rows if r["won"])
+        xgb_pnl = sum(r["pnl"] or 0 for r in rows)
+        # Agreement
+        agree = sum(1 for r in rows if r["side"] == r["ols_side"])
+        result.update(
+            {
+                "wins": wins,
+                "win_pct": round(wins / resolved * 100, 1),
+                "pnl": round(xgb_pnl, 2),
+                "agreement_pct": round(agree / resolved * 100, 1) if resolved else 0,
+            }
+        )
+    # Actionable but unresolved
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM xgb_signal_log WHERE resolved = 0 AND side IN ('YES', 'NO')"
+    ).fetchone()[0]
+    result["pending_actionable"] = pending
+    return result
+
+
 def run(as_json=False, city_filter=None):
     conn = sqlite3.connect(config.DB_PATH)
     conn.execute("PRAGMA busy_timeout=5000")
@@ -194,7 +233,7 @@ def run(as_json=False, city_filter=None):
         return {"overall": "NO_DATA"}, 2
     report = {
         "agent": "edge_analysis",
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "backtest_count": bt_count,
         "by_city": backtest_by_city(conn),
         "by_lead": backtest_by_lead(conn),
@@ -203,6 +242,7 @@ def run(as_json=False, city_filter=None):
         "edge_calibration": edge_calibration(conn),
         "pnl_concentration": pnl_concentration(conn),
         "side_analysis": side_analysis(conn),
+        "xgb_shadow": xgb_shadow_comparison(conn),
     }
     conn.close()
     us = report["us_vs_intl"].get("US", {})
@@ -261,6 +301,16 @@ def _print_report(r):
             print(
                 f"  {side}: {data['trades']} trades, {data['win_pct']}% win, ${data['pnl']:+,.2f}, ROI={data['roi']:+.1f}%"
             )
+    xgb = r.get("xgb_shadow", {})
+    if xgb and xgb.get("status") == "OK":
+        print("\n--- XGBoost Shadow ---")
+        print(
+            f"  Signals: {xgb['total']}, Resolved: {xgb['resolved']}, Pending: {xgb.get('pending_actionable', 0)}"
+        )
+        if xgb.get("resolved", 0) > 0:
+            print(f"  Win Rate: {xgb['win_pct']}%, Hypo P&L: ${xgb['pnl']:+,.2f}")
+            print(f"  OLS Agreement: {xgb.get('agreement_pct', 0)}%")
+
     pvb = r.get("pnl_vs_backtest", {})
     if pvb:
         print("\n--- Dry-Run P&L vs Backtest ---")

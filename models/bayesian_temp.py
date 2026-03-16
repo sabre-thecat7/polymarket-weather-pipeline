@@ -19,6 +19,7 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy.stats import norm
@@ -760,7 +761,11 @@ class BayesianTempModel:
         If as_of_date is provided, the rolling window ends at that date
         instead of today. This prevents forward-looking bias in backtests.
         """
-        ref_date = datetime.strptime(as_of_date, "%Y-%m-%d") if as_of_date else datetime.now()
+        ref_date = (
+            datetime.strptime(as_of_date, "%Y-%m-%d")
+            if as_of_date
+            else datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+        )
         cutoff = (ref_date - timedelta(days=self.rolling_window_days)).strftime("%Y-%m-%d")
 
         for lh in LEAD_HOURS:
@@ -784,7 +789,7 @@ class BayesianTempModel:
         if not self.is_fitted:
             return
 
-        cal_ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        cal_ts = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%dT%H:%M:%SZ")
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout=5000")
         try:
@@ -916,7 +921,7 @@ class BayesianTempModel:
                     rolling_bias,
                     rolling_n,
                     config.CITIES[self.city].get("bias_direction", "unknown"),
-                    datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     per_lead_state,
                     model_biases_json,
                 ],
@@ -1066,7 +1071,9 @@ class BayesianTempModel:
                     except ValueError:
                         last_fetch = datetime.fromisoformat(row[0])
 
-                    age_hours = (datetime.now() - last_fetch).total_seconds() / 3600
+                    age_hours = (
+                        datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None) - last_fetch
+                    ).total_seconds() / 3600
                     if age_hours > STALE_THRESHOLD_HOURS:
                         factors[model] = DEWEIGHT_FACTOR
                         log.warning(
@@ -1572,24 +1579,36 @@ class BayesianTempModel:
                 fc_col = "COALESCE(high_c, ROUND((high_f - 32) * 5.0 / 9.0, 2))"
             else:
                 fc_col = "high_f"
+
+            # For D-0 (lead_hours <= 12): prefer freshest forecast within a
+            # reasonable lead window (0-18h). Stale lead=0 data from midnight
+            # is worse than fresh lead=10 data from the morning run.
+            # For D-1+: prefer closest lead match, then freshest.
+            if lead_hours <= 12:
+                max_lead = 18
+                order_clause = "ORDER BY fetch_ts DESC, ABS(COALESCE(lead_hours, 0) - ?) ASC"
+            else:
+                max_lead = lead_hours + 12
+                order_clause = "ORDER BY ABS(COALESCE(lead_hours, 0) - ?) ASC, fetch_ts DESC"
+
             rows = conn.execute(
                 f"""
                 WITH ranked AS (
-                    SELECT model, {fc_col} AS forecast, lead_hours,
+                    SELECT model, {fc_col} AS forecast, lead_hours, fetch_ts,
                            ROW_NUMBER() OVER (
                                PARTITION BY model
-                               ORDER BY ABS(COALESCE(lead_hours, 0) - ?) ASC,
-                                        fetch_ts DESC
+                               {order_clause}
                            ) AS rn
                     FROM nwp_forecasts
                     WHERE valid_date = ?
                       AND high_f IS NOT NULL
                       AND model IN ({placeholders})
                       AND city = ?
+                      AND COALESCE(lead_hours, 0) <= ?
                 )
                 SELECT model, forecast, lead_hours FROM ranked WHERE rn = 1
             """,
-                [lead_hours, target_date] + all_needed + [self.city],
+                [lead_hours, target_date] + all_needed + [self.city, max_lead],
             ).fetchall()
         finally:
             conn.close()
@@ -1711,7 +1730,7 @@ def main():
     print(model.diagnostics())
 
     # Demo predictions at different lead times.
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
     for lh in [0, 48]:
         print(f"\n--- Prediction for {today} at D-{lh // 24} (lead={lh}h) ---")
         try:

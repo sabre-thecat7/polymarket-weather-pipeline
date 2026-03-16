@@ -18,7 +18,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import config
@@ -53,9 +53,10 @@ def check_collectors(conn):
             results[collector] = {"status": "CRIT", "msg": "never ran"}
             continue
         ts = row["ts"]
-        mins_ago = (
-            datetime.utcnow() - datetime.fromisoformat(ts.replace("Z", ""))
-        ).total_seconds() / 60
+        parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        mins_ago = (datetime.now(timezone.utc) - parsed).total_seconds() / 60
         status = "OK" if mins_ago <= max_min else ("WARN" if mins_ago <= max_min * 2 else "CRIT")
         results[collector] = {
             "status": status,
@@ -226,13 +227,48 @@ def get_dry_pnl(conn):
     }
 
 
+def check_xgb_shadow(conn):
+    """Check XGBoost shadow signal logging health."""
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "xgb_signal_log" not in tables:
+        return {"status": "SKIP", "msg": "table not created yet"}
+    total = conn.execute("SELECT COUNT(*) FROM xgb_signal_log").fetchone()[0]
+    if total == 0:
+        return {"status": "WARN", "msg": "no shadow signals yet", "total": 0}
+    resolved = conn.execute("SELECT COUNT(*) FROM xgb_signal_log WHERE resolved = 1").fetchone()[0]
+    latest = conn.execute("SELECT MAX(ts) FROM xgb_signal_log").fetchone()[0]
+    # Check model state exists
+    model_ok = False
+    if "xgb_calibration_state" in tables:
+        model_row = conn.execute("SELECT COUNT(*) FROM xgb_calibration_state").fetchone()[0]
+        model_ok = model_row > 0
+    result = {
+        "status": "OK",
+        "total": total,
+        "resolved": resolved,
+        "pending": total - resolved,
+        "latest_signal": latest,
+        "model_state": "OK" if model_ok else "MISSING",
+    }
+    if resolved > 0:
+        pnl = conn.execute(
+            "SELECT ROUND(SUM(pnl), 2), SUM(CASE WHEN won=1 THEN 1 ELSE 0 END) "
+            "FROM xgb_signal_log WHERE resolved = 1 AND side IN ('YES', 'NO')"
+        ).fetchone()
+        result["pnl"] = pnl[0] or 0
+        result["wins"] = pnl[1] or 0
+    return result
+
+
 def run(resolve=False, as_json=False):
     conn = sqlite3.connect(config.DB_PATH)
     conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
     report = {
         "agent": "health_ops",
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "collectors": check_collectors(conn),
         "tables": check_table_sizes(conn),
         "freshness": check_data_freshness(conn),
@@ -245,6 +281,7 @@ def run(resolve=False, as_json=False):
 
         resolve_dry_orders()
     report["dry_pnl"] = get_dry_pnl(conn)
+    report["xgboost_shadow"] = check_xgb_shadow(conn)
 
     # Spot-check all resolved orders for resolution source disagreements
     from trading.dry_pnl import spot_check
@@ -325,6 +362,20 @@ def _print_report(r):
             print("  By Side:")
             for side, s in pnl["by_side"].items():
                 print(f"    {side}: {s['trades']} trades, {s['win_pct']}% win, ${s['pnl']:+,.2f}")
+    xgb = r.get("xgboost_shadow", {})
+    if xgb:
+        print(f"\n--- XGBoost Shadow: {xgb.get('status', '?')} ---")
+        if xgb.get("status") == "OK":
+            print(
+                f"  Signals: {xgb['total']} total, {xgb['resolved']} resolved, {xgb['pending']} pending"
+            )
+            print(f"  Latest: {xgb.get('latest_signal', '?')}")
+            print(f"  Model state: {xgb.get('model_state', '?')}")
+            if "pnl" in xgb:
+                print(f"  Hypothetical P&L: ${xgb['pnl']:+,.2f} ({xgb.get('wins', 0)} wins)")
+        elif xgb.get("msg"):
+            print(f"  {xgb['msg']}")
+
     sc = r.get("spot_check", {})
     if sc:
         print(f"\n--- Spot Check: {sc.get('status', '?')} ---")

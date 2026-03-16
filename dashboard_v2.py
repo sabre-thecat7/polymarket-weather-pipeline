@@ -3214,6 +3214,223 @@ LIVE_EQUITY = load_live_equity_curve()
 SPREAD_DATA = load_spread_analysis()
 
 
+def load_xgb_comparison():
+    """Load OLS vs XGBoost comparison data from xgb_signal_log."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "xgb_signal_log" not in tables:
+            return None
+        df = pd.read_sql_query(
+            """
+            SELECT * FROM xgb_signal_log ORDER BY ts
+        """,
+            conn,
+        )
+        return df if not df.empty else None
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def _build_xgb_tab(df):
+    """Build OLS vs XGBoost comparison tab."""
+    if df is None or df.empty:
+        return html.Div(
+            [
+                html.H5("OLS vs XGBoost — Shadow Comparison", className="mt-3"),
+                html.P(
+                    "No XGBoost shadow data yet. Signals will appear after the next autoexec cycle.",
+                    className="text-muted",
+                ),
+            ]
+        )
+
+    sections = []
+    sections.append(html.H5("OLS vs XGBoost — Shadow Comparison", className="mt-3 mb-3"))
+
+    # Resolved subset for P&L comparison
+    resolved = df[df["resolved"] == 1].copy()
+    actionable = df[df["side"].isin(["YES", "NO"])].copy()
+    total = len(df)
+    n_resolved = len(resolved)
+    n_actionable = len(actionable)
+
+    # KPI cards
+    xgb_pnl = resolved["pnl"].sum() if n_resolved > 0 else 0
+    xgb_wins = int(resolved["won"].sum()) if n_resolved > 0 else 0
+    xgb_win_rate = (xgb_wins / n_resolved * 100) if n_resolved > 0 else 0
+
+    # Agreement rate: how often XGBoost and OLS agree on side
+    has_both = actionable[actionable["ols_side"].notna()].copy()
+    if len(has_both) > 0:
+        agree = (has_both["side"] == has_both["ols_side"]).sum()
+        agreement_pct = agree / len(has_both) * 100
+    else:
+        agreement_pct = 0
+
+    # Mean predictions
+    n_cities = df["city"].nunique()
+    n_dates = df["market_date"].nunique()
+
+    def _kpi(title, value, subtitle=""):
+        return dbc.Col(
+            dbc.Card(
+                dbc.CardBody(
+                    [
+                        html.P(title, className="text-muted mb-1", style={"fontSize": "0.8rem"}),
+                        html.H4(value, className="mb-0 text-info"),
+                        html.Small(subtitle, className="text-muted") if subtitle else None,
+                    ]
+                ),
+                className="kpi-card",
+            ),
+            xs=6,
+            md=2,
+        )
+
+    sections.append(
+        dbc.Row(
+            [
+                _kpi("Shadow Signals", f"{total:,}", f"{n_actionable} actionable"),
+                _kpi("Resolved", f"{n_resolved}", f"{xgb_wins} wins ({xgb_win_rate:.0f}%)"),
+                _kpi("XGB Hypo P&L", f"${xgb_pnl:+,.0f}", "if traded"),
+                _kpi("Agreement", f"{agreement_pct:.0f}%", "XGB agrees with OLS"),
+                _kpi("Cities", f"{n_cities}", f"{n_dates} dates"),
+            ],
+            className="mb-4",
+        )
+    )
+
+    # Cumulative P&L chart (if resolved data exists)
+    if n_resolved > 0:
+        resolved_sorted = resolved.sort_values("ts")
+        resolved_sorted["xgb_cum_pnl"] = resolved_sorted["pnl"].cumsum()
+
+        fig = go.Figure()
+        fig.add_trace(
+            go.Scatter(
+                x=list(range(len(resolved_sorted))),
+                y=resolved_sorted["xgb_cum_pnl"],
+                mode="lines",
+                name="XGBoost (hypothetical)",
+                line=dict(color="#FF6692"),
+            )
+        )
+        fig.update_layout(
+            title="XGBoost Hypothetical Cumulative P&L",
+            xaxis_title="Signal #",
+            yaxis_title="Cumulative P&L ($)",
+            **CHART_LAYOUT,
+        )
+        sections.append(dcc.Graph(figure=fig, config=GRAPH_CONFIG, style={"height": "350px"}))
+
+    # Per-city comparison table
+    if n_resolved > 0 and "ols_edge" in resolved.columns:
+        city_stats = []
+        for city in sorted(resolved["city"].unique()):
+            cr = resolved[resolved["city"] == city]
+            xgb_w = int(cr["won"].sum())
+            xgb_n = len(cr)
+            xgb_wr = xgb_w / xgb_n * 100 if xgb_n > 0 else 0
+            xgb_p = cr["pnl"].sum()
+            city_stats.append(
+                {
+                    "City": city,
+                    "Signals": xgb_n,
+                    "XGB Wins": xgb_w,
+                    "XGB Win%": f"{xgb_wr:.0f}%",
+                    "XGB P&L": f"${xgb_p:+,.0f}",
+                }
+            )
+
+        if city_stats:
+            sections.append(html.H6("Per-City XGBoost Performance", className="mt-4 mb-2"))
+            sections.append(
+                dash_table.DataTable(
+                    data=city_stats,
+                    columns=[{"name": k, "id": k} for k in city_stats[0].keys()],
+                    **DATATABLE_STYLE,
+                )
+            )
+
+    # Scatter: XGBoost edge vs OLS edge
+    if len(has_both) > 0 and "ols_edge" in has_both.columns:
+        scatter_df = has_both[has_both["ols_edge"].notna()].copy()
+        if len(scatter_df) > 0:
+            fig2 = px.scatter(
+                scatter_df,
+                x="ols_edge",
+                y="edge",
+                color="city",
+                hover_data=["bucket", "market_date", "side", "ols_side"],
+                labels={"ols_edge": "OLS Edge", "edge": "XGBoost Edge"},
+                title="XGBoost vs OLS Edge (per signal)",
+            )
+            fig2.add_shape(
+                type="line", x0=-1, y0=-1, x1=1, y1=1, line=dict(dash="dash", color="gray")
+            )
+            fig2.update_layout(**CHART_LAYOUT, height=400)
+            sections.append(dcc.Graph(figure=fig2, config=GRAPH_CONFIG, style={"height": "400px"}))
+
+    # Disagreement table
+    if len(has_both) > 0:
+        disagree = has_both[has_both["side"] != has_both["ols_side"]].copy()
+        if len(disagree) > 0:
+            disagree_data = []
+            for _, row in disagree.head(50).iterrows():
+                disagree_data.append(
+                    {
+                        "Date": row["market_date"],
+                        "City": row["city"],
+                        "Bucket": row["bucket"],
+                        "XGB Side": row["side"],
+                        "XGB Edge": f"{row['edge']:+.1%}" if pd.notna(row["edge"]) else "",
+                        "OLS Side": row["ols_side"],
+                        "OLS Edge": f"{row['ols_edge']:+.1%}" if pd.notna(row["ols_edge"]) else "",
+                        "Won": "Yes"
+                        if row.get("won") == 1
+                        else ("No" if row.get("won") == 0 else "-"),
+                    }
+                )
+            sections.append(
+                html.H6(f"Signal Disagreements ({len(disagree)} total)", className="mt-4 mb-2")
+            )
+            sections.append(
+                dash_table.DataTable(
+                    data=disagree_data,
+                    columns=[{"name": k, "id": k} for k in disagree_data[0].keys()],
+                    page_size=20,
+                    **DATATABLE_STYLE,
+                )
+            )
+
+    # Mean prediction comparison
+    if "xgb_mean" in df.columns and "ols_mean" in df.columns:
+        both_means = df[df["xgb_mean"].notna() & df["ols_mean"].notna()].copy()
+        if len(both_means) > 0:
+            # Deduplicate to one row per (city, market_date)
+            means_dedup = both_means.drop_duplicates(subset=["city", "market_date"])
+            mean_diff = (means_dedup["xgb_mean"] - means_dedup["ols_mean"]).abs().mean()
+            sections.append(
+                html.P(
+                    f"Mean prediction difference: {mean_diff:.2f}° "
+                    f"(across {len(means_dedup)} city-dates)",
+                    className="text-muted mt-3",
+                )
+            )
+
+    return html.Div(sections)
+
+
+XGB_COMPARISON = load_xgb_comparison()
+
+
 def build_layout():
     # Reload data on every page view — no stale globals
     global \
@@ -3227,7 +3444,8 @@ def build_layout():
         INTRADAY_EXITS, \
         LIVE_PORTFOLIO, \
         LIVE_EQUITY, \
-        SPREAD_DATA
+        SPREAD_DATA, \
+        XGB_COMPARISON
     PORTFOLIO = load_portfolio_summary()
     PENDING = load_pending_orders()
     EXIT_SUMMARY, EXIT_TRADES, EXIT_EQUITY = load_exit_strategy_analysis()
@@ -3237,6 +3455,7 @@ def build_layout():
     LIVE_PORTFOLIO = load_live_portfolio()
     LIVE_EQUITY = load_live_equity_curve()
     SPREAD_DATA = load_spread_analysis()
+    XGB_COMPARISON = load_xgb_comparison()
 
     n_exit = EXIT_SUMMARY["n_trades"] if EXIT_SUMMARY else 0
     n_pending = len(PENDING)
@@ -3475,6 +3694,7 @@ def build_layout():
 
     # Build live tab content
     live_content = _build_live_tab(LIVE_PORTFOLIO, LIVE_EQUITY, SPREAD_DATA)
+    xgb_content = _build_xgb_tab(XGB_COMPARISON)
 
     return dbc.Container(
         [
@@ -3529,6 +3749,7 @@ def build_layout():
                     dbc.Tab(
                         live_content, label=f"Live Trading (${config.LIVE_BANKROLL_START:,.0f})"
                     ),
+                    dbc.Tab(xgb_content, label="OLS vs XGBoost"),
                 ],
                 className="mb-3",
             ),

@@ -29,7 +29,7 @@ def _compute_lead_hours(fetch_dt, valid_date_str, tz_name):
     return max(0, round(delta_hours))
 
 
-_FULL_DAILY = "temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant,precipitation_sum"
+_FULL_DAILY = "temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant,precipitation_sum,shortwave_radiation_sum,sunshine_duration,precipitation_hours,wind_gusts_10m_max,et0_fao_evapotranspiration"
 _TEMP_ONLY_DAILY = "temperature_2m_max,temperature_2m_min"
 
 # Regional models that don't support full daily parameter set
@@ -67,6 +67,11 @@ def fetch_model(client, model, city_cfg, fetch_dt):
     winds = daily.get("wind_speed_10m_max", [])
     wind_dirs = daily.get("wind_direction_10m_dominant", [])
     precips = daily.get("precipitation_sum", [])
+    shortwave = daily.get("shortwave_radiation_sum", [])
+    sunshine = daily.get("sunshine_duration", [])
+    precip_hrs = daily.get("precipitation_hours", [])
+    gusts = daily.get("wind_gusts_10m_max", [])
+    et0 = daily.get("et0_fao_evapotranspiration", [])
 
     is_celsius = native_unit == "celsius"
     rows = []
@@ -86,6 +91,13 @@ def fetch_model(client, model, city_cfg, fetch_dt):
                 "wind_max_mph": winds[i] if i < len(winds) else None,
                 "wind_dir_dominant": wind_dirs[i] if i < len(wind_dirs) else None,
                 "precip_sum_in": precips[i] if i < len(precips) else None,
+                "shortwave_radiation_sum": shortwave[i] if i < len(shortwave) else None,
+                "sunshine_hours": (sunshine[i] / 3600.0)
+                if i < len(sunshine) and sunshine[i] is not None
+                else None,
+                "precip_hours": precip_hrs[i] if i < len(precip_hrs) else None,
+                "wind_gust_mph": gusts[i] if i < len(gusts) else None,
+                "et0_mm": et0[i] if i < len(et0) else None,
             }
         )
 
@@ -118,8 +130,10 @@ def collect_forecasts():
                             "INSERT OR IGNORE INTO nwp_forecasts "
                             "(fetch_ts, model, valid_date, lead_hours, high_f, low_f, "
                             "wind_max_mph, wind_dir_dominant, precip_sum_in, "
-                            "raw_response_id, city, high_c, low_c) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "raw_response_id, city, high_c, low_c, "
+                            "shortwave_radiation_sum, sunshine_hours, precip_hours, "
+                            "wind_gust_mph, et0_mm) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             [
                                 (
                                     fetch_ts,
@@ -135,6 +149,11 @@ def collect_forecasts():
                                     city_name,
                                     r["high_c"],
                                     r["low_c"],
+                                    r["shortwave_radiation_sum"],
+                                    r["sunshine_hours"],
+                                    r["precip_hours"],
+                                    r["wind_gust_mph"],
+                                    r["et0_mm"],
                                 )
                                 for r in rows
                             ],

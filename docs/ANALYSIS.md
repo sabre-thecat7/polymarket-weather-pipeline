@@ -1,6 +1,6 @@
 # Model Performance Analysis — March 12, 2026
 
-> **Note**: Walk-forward backtest and market intelligence sections remain valid reference. Dry-run P&L section (Section 3) is a point-in-time snapshot from Mar 12 — see EDGE_ASSESSMENT.md for current numbers. Delta calibration (Section 4) is also stale — see dashboard for live status.
+> **Note**: Walk-forward backtest and market intelligence sections remain valid reference. Dry-run P&L section (Section 3) is a point-in-time snapshot from Mar 13 — see EDGE_ASSESSMENT.md for current numbers (251 resolved, +$27,474 P&L as of 2026-03-16). Delta calibration (Section 4) is also stale — see dashboard for live status.
 
 ## Data Sources
 - **Walk-Forward Backtest**: 7,113 predictions across 21 cities, leads D-0 through D-2, ~93 days of historical NWP + actuals

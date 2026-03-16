@@ -77,7 +77,11 @@ def run_d0_fast():
             return
 
         client = None if dry_run else _get_clob_client()
-        today = __import__("datetime").datetime.now().strftime("%Y-%m-%d")
+        today = (
+            __import__("datetime")
+            .datetime.now(__import__("zoneinfo").ZoneInfo("America/New_York"))
+            .strftime("%Y-%m-%d")
+        )
 
         # All cities with station observations
         tracker_cities = [name for name, cfg in config.CITIES.items() if cfg.get("stations")]

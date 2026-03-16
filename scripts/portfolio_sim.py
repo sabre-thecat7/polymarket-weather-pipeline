@@ -28,7 +28,7 @@ import os
 import sqlite3
 import sys
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -959,7 +959,7 @@ class PortfolioSimulator:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sim_trades_run ON sim_trades(run_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sim_equity_run ON sim_equity_curve(run_id)")
 
-        run_id = datetime.utcnow().strftime("%Y%m%dT%H%M%S")
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         trades = self.closed_trades
 
         # Compute summary stats
@@ -1001,7 +1001,7 @@ class PortfolioSimulator:
             "INSERT INTO sim_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
             [
                 run_id,
-                datetime.utcnow().isoformat(),
+                datetime.now(timezone.utc).isoformat(),
                 len(trades),
                 round(total_exit, 2),
                 round(total_hold, 2),

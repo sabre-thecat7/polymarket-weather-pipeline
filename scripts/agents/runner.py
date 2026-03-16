@@ -13,7 +13,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -63,7 +63,7 @@ def run(agents=None, as_json=False, resolve=False):
         agents = list(AGENT_REGISTRY.keys())
     combined = {
         "runner": "ops_agents",
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "agents_run": agents,
         "results": {},
     }

@@ -148,7 +148,7 @@ def _load_real_buckets_map(city: str, db_path: str = None) -> dict[str, list[tup
     return buckets_map, prices_map
 
 
-def run_backtest(city="NYC", walk_forward=False, use_wu=False):
+def run_backtest(city="NYC", walk_forward=False, use_wu=False, model_type="bayesian"):
     """
     Run backtest for one city.
 
@@ -165,9 +165,16 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False):
     data strictly before that date. This prevents data leakage but is
     significantly slower.
 
+    If model_type="xgboost", uses XGBoostTempModel instead of BayesianTempModel.
+
     Returns list of result dicts, one per (date, lead).
     """
-    model = BayesianTempModel(city=city, use_wu=use_wu)
+    if model_type == "xgboost":
+        from models.xgboost_temp import XGBoostTempModel
+
+        model = XGBoostTempModel(city=city, use_wu=use_wu)
+    else:
+        model = BayesianTempModel(city=city, use_wu=use_wu)
     if not walk_forward:
         model.fit()
 
@@ -371,7 +378,7 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False):
     return results
 
 
-def run_all_cities(cities=None, walk_forward=False, use_wu=False):
+def run_all_cities(cities=None, walk_forward=False, use_wu=False, model_type="bayesian"):
     """Run backtest across multiple cities."""
     if cities is None:
         cities = ALL_CITIES
@@ -379,9 +386,12 @@ def run_all_cities(cities=None, walk_forward=False, use_wu=False):
     for city in cities:
         mode = " (walk-forward)" if walk_forward else ""
         wu_tag = " [WU actuals]" if use_wu else ""
-        print(f"Backtesting {city}{mode}{wu_tag}...")
+        model_tag = f" [{model_type}]" if model_type != "bayesian" else ""
+        print(f"Backtesting {city}{mode}{wu_tag}{model_tag}...")
         try:
-            results = run_backtest(city, walk_forward=walk_forward, use_wu=use_wu)
+            results = run_backtest(
+                city, walk_forward=walk_forward, use_wu=use_wu, model_type=model_type
+            )
             all_results.extend(results)
             hits = sum(1 for r in results if r["hit"])
             n = len(results)
@@ -1120,6 +1130,11 @@ if __name__ == "__main__":
     mkt_price = "--market-price" in sys.argv
     price_path = "--price-path" in sys.argv
     use_wu = "--wu" in sys.argv
+    model_type = "bayesian"
+    if "--model" in sys.argv:
+        idx = sys.argv.index("--model")
+        if idx + 1 < len(sys.argv):
+            model_type = sys.argv[idx + 1]
 
     if price_path:
         # Price-path mode: use cached results, no need to re-run backtest
@@ -1135,7 +1150,7 @@ if __name__ == "__main__":
     if use_wu:
         print("Using WU API actuals (matches Polymarket resolution source)")
 
-    results = run_all_cities(cities, walk_forward=wf, use_wu=use_wu)
+    results = run_all_cities(cities, walk_forward=wf, use_wu=use_wu, model_type=model_type)
     save_results(results)
     print(f"Total: {len(results)} predictions across {len(cities)} cities")
 

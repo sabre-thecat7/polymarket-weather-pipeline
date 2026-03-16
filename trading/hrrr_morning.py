@@ -70,7 +70,7 @@ def _daily_hrrr_exposure(db_path: str = None) -> float:
     db_path = db_path or config.DB_PATH
     conn = sqlite3.connect(db_path)
     try:
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
         row = conn.execute(
             """
             SELECT COALESCE(SUM(size_usd), 0) FROM order_log
@@ -92,7 +92,7 @@ def _city_hrrr_exposure(city: str, db_path: str = None) -> float:
     db_path = db_path or config.DB_PATH
     conn = sqlite3.connect(db_path)
     try:
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
         row = conn.execute(
             """
             SELECT COALESCE(SUM(size_usd), 0) FROM order_log
@@ -118,7 +118,7 @@ def generate_hrrr_signals(city: str = "NYC") -> dict:
         - skipped: reasons for skipped opportunities
         - model_info: posterior mean/std
     """
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
 
     # Load market buckets for today (D-0)
     market_buckets = load_market_buckets(today, city)
@@ -254,10 +254,10 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
     """
     dry_run = mode != "live"
     et_hour = _get_et_hour()
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
 
     summary = {
-        "ts": datetime.now().isoformat(),
+        "ts": datetime.now(ZoneInfo("America/New_York")).isoformat(),
         "mode": mode,
         "signals": [],
         "orders": [],

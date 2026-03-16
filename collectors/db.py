@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS nwp_forecasts (
     precip_sum_in REAL,
     raw_response_id INTEGER REFERENCES raw_responses(id),
     city TEXT DEFAULT 'NYC',
+    shortwave_radiation_sum REAL,
+    sunshine_hours REAL,
+    precip_hours REAL,
+    wind_gust_mph REAL,
+    et0_mm REAL,
     UNIQUE(fetch_ts, model, valid_date, city)
 );
 
@@ -200,6 +205,52 @@ CREATE TABLE IF NOT EXISTS live_equity_log (
     daily_loss_cap REAL,
     n_open_positions INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS xgb_calibration_state (
+    id INTEGER PRIMARY KEY,
+    model_version TEXT NOT NULL,
+    n_samples INTEGER,
+    feature_names TEXT,
+    city_encoding TEXT,
+    model_q50 BLOB,
+    model_q10 BLOB,
+    model_q90 BLOB,
+    residual_std REAL,
+    residual_std_by_lead TEXT,
+    feature_importances TEXT,
+    train_metrics TEXT,
+    last_updated TEXT
+);
+
+CREATE TABLE IF NOT EXISTS xgb_signal_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    market_date TEXT NOT NULL,
+    city TEXT NOT NULL,
+    lead_hours INTEGER NOT NULL,
+    bucket TEXT NOT NULL,
+    side TEXT NOT NULL,
+    edge REAL,
+    our_prob REAL,
+    mkt_prob REAL,
+    size_usd REAL,
+    tier TEXT,
+    xgb_mean REAL,
+    xgb_std REAL,
+    ols_edge REAL,
+    ols_side TEXT,
+    ols_our_prob REAL,
+    ols_mean REAL,
+    ols_std REAL,
+    resolved INTEGER DEFAULT 0,
+    won INTEGER,
+    pnl REAL,
+    actual_temp REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_xgb_signal_city_date ON xgb_signal_log(city, market_date);
+CREATE INDEX IF NOT EXISTS idx_xgb_signal_resolved ON xgb_signal_log(resolved);
 """
 
 
@@ -235,6 +286,19 @@ def _migrate(conn):
     if "clob_token_no" not in cols:
         conn.execute("ALTER TABLE market_snapshots ADD COLUMN clob_token_no TEXT")
         conn.commit()
+
+    # Atmospheric columns for XGBoost features
+    nwp_cols = {r[1] for r in conn.execute("PRAGMA table_info(nwp_forecasts)").fetchall()}
+    for col, ctype in [
+        ("shortwave_radiation_sum", "REAL"),
+        ("sunshine_hours", "REAL"),
+        ("precip_hours", "REAL"),
+        ("wind_gust_mph", "REAL"),
+        ("et0_mm", "REAL"),
+    ]:
+        if col not in nwp_cols:
+            conn.execute(f"ALTER TABLE nwp_forecasts ADD COLUMN {col} {ctype}")
+    conn.commit()
 
     # Multi-city support: ensure nwp_forecasts and ensemble_forecasts have city column
     # and UNIQUE constraint includes city.

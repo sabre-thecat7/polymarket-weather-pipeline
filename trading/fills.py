@@ -15,6 +15,7 @@ import sqlite3
 import sys
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from trading.positions import PositionManager
@@ -128,6 +129,9 @@ class FillTracker:
                 self.pm.update_status(pos["id"], "open")
                 print(f"  Filled #{pos['id']} {pos['side']} {pos['bucket']} {pos['market_date']}")
 
+                # Update order_log status from 'placed' to 'filled'
+                self._update_order_log_status(order_id, "filled")
+
                 # Update spread_log with actual fill price and slippage
                 if fill_price is not None:
                     self._update_spread_on_fill(order_id, fill_price)
@@ -162,6 +166,26 @@ class FillTracker:
                 )
 
         return results
+
+    def _update_order_log_status(self, order_id: str, status: str):
+        """Update order_log status (e.g., 'placed' → 'filled')."""
+        try:
+            conn = sqlite3.connect(self.pm.db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                cur = conn.execute(
+                    "UPDATE order_log SET status = ? WHERE order_id = ?",
+                    [status, order_id],
+                )
+                conn.commit()
+                if cur.rowcount:
+                    log.info("order_log %s → %s", order_id[:16], status)
+                else:
+                    log.debug("order_log no row for %s", order_id[:16])
+            finally:
+                conn.close()
+        except Exception as e:
+            log.warning("Failed to update order_log status: %s", e)
 
     def _update_spread_on_fill(self, order_id: str, fill_price: float):
         """Update spread_log with actual fill price and compute slippage."""
@@ -213,7 +237,7 @@ class FillTracker:
         if not positions:
             return []
 
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
         results = []
 
         for pos in positions:
@@ -322,7 +346,9 @@ class FillTracker:
 
             # If market date is >2 days past, force resolve at current price
             market_dt = datetime.strptime(pos["market_date"], "%Y-%m-%d")
-            if (datetime.now() - market_dt).days >= 2:
+            if (
+                datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None) - market_dt
+            ).days >= 2:
                 return {"final_price": final_price, "method": "past_date_forced"}
 
             return None

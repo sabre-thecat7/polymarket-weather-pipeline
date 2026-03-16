@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import config
 
@@ -614,7 +615,7 @@ def execute_signal(
 def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=None, city="NYC"):
     """Execute trades based on model signals."""
     bankroll = bankroll or DEFAULT_BANKROLL
-    target_date = target_date or datetime.now().strftime("%Y-%m-%d")
+    target_date = target_date or datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
     pm = PositionManager()
 
     print(
@@ -664,7 +665,7 @@ def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=Non
 def run_tracker_signals(dry_run=True, target_date=None, bankroll=None):
     """Execute trades based on live tracker confirmed outcomes."""
     bankroll = bankroll or DEFAULT_BANKROLL
-    target_date = target_date or datetime.now().strftime("%Y-%m-%d")
+    target_date = target_date or datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
     pm = PositionManager()
 
     print(f"=== Execute Live Tracker: {target_date} {'[DRY RUN]' if dry_run else '[LIVE]'} ===\n")

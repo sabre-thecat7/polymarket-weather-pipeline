@@ -125,14 +125,19 @@ def build_empirical_curve(
     tz = ZoneInfo(
         next(cfg["tz"] for c, cfg in _get_cities().items() if cfg["primary_station"] == station)
     )
+    # Compute UTC offset for timezone-correct date filtering
+    from datetime import datetime as _dt
+
+    _utc_off = _dt.now(tz).utcoffset().total_seconds() / 3600
+    _offset_str = f"{int(_utc_off):+d} hours"
 
     for date_str, daily_high in daily_highs.items():
         obs_rows = conn.execute(
             """SELECT obs_time, temp_f FROM station_obs_hourly
                WHERE station = ? AND temp_f IS NOT NULL
-               AND date(obs_time) = ?
+               AND date(obs_time, ?) = ?
                ORDER BY obs_time""",
-            (station, date_str),
+            (station, _offset_str, date_str),
         ).fetchall()
 
         if len(obs_rows) < 12:

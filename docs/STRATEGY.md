@@ -9,6 +9,8 @@ HRRR morning play integrated into autoexec (8am-1pm ET, D-0 only).
 D-0 fast loop runs every 5 min (live tracker confirmed outcomes).
 Per-tier side policy active: T4 NO-only, T3 YES at half size.
 International lotto NO filter active (0/7 win rate, structurally -EV on 1°C buckets).
+Global 3% minimum edge filter (`MIN_EDGE = 0.03`) — signals with |edge| < 3% are dropped on all tiers.
+XGBoost Model B available (`models/xgboost_temp.py`) — quantile regression alternative, not yet in production signal flow.
 
 ---
 
@@ -44,11 +46,13 @@ Tiers derived from CITY_ALLOCATIONS: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
 
 | Priority | Lead | Min Edge (US) | Min Edge (Intl) | Entry Condition |
 |----------|------|---------------|-----------------|----------------|
-| 1 (Live Tracker) | D-0 | 1%+ | 1%+ | Confirmed by station obs, every 5 min, all cities with obs |
+| 1 (Live Tracker) | D-0 | 3%+ | 3%+ | Confirmed by station obs, every 5 min, all cities with obs |
 | 2 (HRRR Morning) | D-0 | 3% | N/A | 8am-1pm ET, tiered confidence, US cities only |
 | 3 (Primary) | D-0 | 5% | 12% | Always trade if edge met |
 | 4 (Secondary) | D-1 | 8% | 8% | Trade if spread < 8°F |
 | 5 (Selective) | D-2 | 5% | 5% | Primary entry point, max mispricing |
+
+**Global floor**: All priorities subject to `MIN_EDGE = 0.03` (3%) — signals below this threshold are dropped regardless of tier or lead time.
 
 ## HRRR Morning Play (D-0 Alpha Strategy)
 
@@ -230,6 +234,7 @@ Production pilot running alongside dry-run. V1 autoexec handles both modes in th
 | Mar 15 | V1/V2 validated (coefs match), intraday narrowing added to V2, D-1 threshold raised, Atlanta reduced, spot-check tool, compounding dashboard ✅ |
 | Mar 15 | Live trading pilot launched: $3K bankroll, compounding, Builder API + Relayer, D-0/D-1 only ✅ |
 | Mar 16 | Edge hardening: intl D-0 min edge 12%, Buenos Aires→T4, Dallas→T1, live tracker safety fixes ✅ |
+| Mar 16 | Timezone audit (14 bugs fixed), XGBoost Model B, D-0 freshness fix, global 3% min edge, App Nap prevention ✅ |
 | ~Mar 18 | V2 Phase 1 validation complete (#25, with intraday) |
 | ~Mar 20 | V2 Phase 2: async collectors + smart polling (#26-29) |
 | ~Apr 8 | 30 trading days — review watchlist items (expensive tier, Atlanta, compounding) |

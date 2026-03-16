@@ -17,7 +17,7 @@ import os
 import sqlite3
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 
@@ -125,7 +125,7 @@ def backfill_city(conn, city: str, days: int = 30):
                 result["max_temp"],
                 units,
                 result["n_obs"],
-                datetime.utcnow().isoformat(),
+                datetime.now(timezone.utc).isoformat(),
             ],
         )
         count += 1

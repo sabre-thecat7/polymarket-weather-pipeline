@@ -15,6 +15,7 @@ import sqlite3
 import sys
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -271,6 +272,10 @@ MAX_PORTFOLIO_EXPOSURE = 0.80
 # Cap edge at 10% — model overconfident above this (edge analysis: 5-10% is sweet spot)
 MAX_EDGE = 0.10
 
+# Minimum edge for any signal. Model can't reliably distinguish
+# probabilities at sub-3% precision — signals below this are noise.
+MIN_EDGE = 0.03
+
 # Per-tier side policy.
 # Tiers derived from CITY_ALLOCATIONS: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
 #   yes_factor: multiplier on YES trade sizing (0.0 = block, 0.5 = half size, 1.0 = full)
@@ -294,6 +299,51 @@ def _is_international(city: str) -> bool:
     return city_cfg.get("temperature_unit", "celsius") == "celsius"
 
 
+def _xgb_confidence_factor(
+    ols_mean: float,
+    city: str,
+    target_date: str,
+    lead_hours: int,
+    db_path: Optional[str] = None,
+) -> tuple[float, Optional[float]]:
+    """Compute sizing multiplier based on OLS vs XGBoost disagreement.
+
+    Returns (factor, disagreement) where factor is 0.0-1.0 and
+    disagreement is the absolute difference in predicted means (or None on error).
+
+    Thresholds derived from walk-forward agreement analysis (2026-03-16):
+      <1° apart:  1.00 (OLS MAE 0.99, models agree)
+      1-2° apart: 0.85 (OLS MAE 0.98, slight uncertainty)
+      2-3° apart: 0.60 (OLS MAE 1.03, moderate uncertainty)
+      3°+ apart:  0.35 (OLS MAE 1.36, high uncertainty — models diverge)
+    """
+    try:
+        from models.xgboost_temp import XGBoostTempModel
+
+        xgb = XGBoostTempModel(db_path or config.DB_PATH, city=city)
+        if not xgb.load_state():
+            return 1.0, None
+
+        # Quick prediction — just need the posterior mean
+        buckets = [("dummy", -999, 999)]  # minimal bucket, we only need mean
+        pred = xgb.predict_from_db(target_date, lead_hours=lead_hours, buckets=buckets)
+        xgb_mean = pred["posterior_mean"]
+
+        disagreement = abs(ols_mean - xgb_mean)
+
+        if disagreement < 1.0:
+            return 1.0, disagreement
+        elif disagreement < 2.0:
+            return 0.85, disagreement
+        elif disagreement < 3.0:
+            return 0.60, disagreement
+        else:
+            return 0.35, disagreement
+
+    except Exception:
+        return 1.0, None
+
+
 def _get_city_tier(city: str) -> str:
     """Determine allocation tier for a city."""
     alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
@@ -315,6 +365,7 @@ def generate_signals(
     extra_deployed: float = 0.0,
     model: Optional["BayesianTempModel"] = None,
     max_city_spend: Optional[float] = None,
+    model_type: str = "bayesian",
 ) -> dict:
     """
     Generate trade signals for a target date.
@@ -340,8 +391,15 @@ def generate_signals(
 
     # Fit model and predict (reuse pre-fitted model if provided).
     if model is None:
-        model = BayesianTempModel(db_path, city=city, use_wu=config.WU_TRAIN_ENABLED)
-        model.fit()
+        if model_type == "xgboost":
+            from models.xgboost_temp import XGBoostTempModel
+
+            model = XGBoostTempModel(db_path, city=city, use_wu=config.WU_TRAIN_ENABLED)
+            if not model.load_state():
+                model.fit()
+        else:
+            model = BayesianTempModel(db_path, city=city, use_wu=config.WU_TRAIN_ENABLED)
+            model.fit()
     try:
         prediction = model.predict_from_db(
             target_date, lead_hours=lead_hours, buckets=model_buckets
@@ -413,6 +471,12 @@ def generate_signals(
             }
         )
 
+    # Filter signals below minimum edge — model noise at these levels.
+    for s in signals:
+        if s["side"] in ("YES", "NO") and abs(s["edge"]) < MIN_EDGE:
+            s["side"] = "PASS"
+            s["size_usd"] = 0.0
+
     # Apply per-tier side policy: T4 = NO only, T3 = YES at half size.
     city_tier = _get_city_tier(city)
     policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
@@ -451,6 +515,19 @@ def generate_signals(
                 s["size_usd"] = 0.0
                 s["tier"] = "-"
 
+    # XGBoost confidence filter: compute disagreement for later sizing adjustment.
+    # Only applies to OLS signals (model_type == "bayesian").
+    xgb_disagreement = None
+    xgb_conf_factor = 1.0
+    if model_type == "bayesian" and config.XGB_CONFIDENCE_ENABLED:
+        xgb_conf_factor, xgb_disagreement = _xgb_confidence_factor(
+            prediction["posterior_mean"],
+            city,
+            target_date,
+            lead_hours,
+            db_path,
+        )
+
     # Sort by absolute edge descending.
     signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
 
@@ -488,6 +565,13 @@ def generate_signals(
             s["capped_by_portfolio"] = True
         day_total += s["size_usd"]
 
+    # Apply XGBoost confidence filter AFTER all caps — this is a final
+    # multiplier that reduces sizing when XGBoost strongly disagrees with OLS.
+    if xgb_conf_factor < 1.0:
+        for s in signals:
+            if s["side"] != "PASS":
+                s["size_usd"] = round(s["size_usd"] * xgb_conf_factor, 2)
+
     # Summary: best trade.
     actionable = [s for s in signals if s["side"] != "PASS"]
     best = actionable[0] if actionable else None
@@ -505,6 +589,8 @@ def generate_signals(
             "ensemble_spread": prediction.get("ensemble_spread"),
             "sigma_scaling": prediction.get("sigma_scaling"),
             "bias_correction": prediction.get("bias_correction", 0.0),
+            "xgb_disagreement": xgb_disagreement,
+            "xgb_confidence_factor": xgb_conf_factor,
         },
         "portfolio": {
             "deployed": round(deployed, 2),
@@ -694,7 +780,7 @@ def _short_label(label: str) -> str:
 
 
 def main():
-    target_date = datetime.now().strftime("%Y-%m-%d")
+    target_date = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
     lead_hours = 0
 
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):

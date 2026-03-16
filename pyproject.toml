@@ -19,6 +19,8 @@ dependencies = [
     "plotly>=6.6.0",
     "dash-bootstrap-components>=2.0.4",
     "py-builder-relayer-client>=0.0.1",
+    "xgboost>=2.0",
+    "scikit-learn>=1.4",
 ]
 
 [project.optional-dependencies]
