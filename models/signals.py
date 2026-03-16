@@ -461,6 +461,15 @@ def generate_signals(
         raw_size = round(abs(kelly) * bankroll, 2)
         side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 
+        # Market consensus filter: don't bet NO against strong YES consensus.
+        # When market is >80% on a bucket, it has priced in intraday data
+        # our morning NWP model can't compete with. Lotto YES bets are fine
+        # (low cost, high payout when correct — our most profitable trades).
+        CONSENSUS_THRESHOLD = 0.80
+        if side == "NO" and mkt_prob > CONSENSUS_THRESHOLD:
+            side = "PASS"
+            raw_size = 0.0
+
         # Apply tier cap.
         # For NO positions, the actual cost is 1 - yes_price
         if side != "PASS":
