@@ -10,7 +10,15 @@ D-0 fast loop runs every 5 min (live tracker confirmed outcomes).
 Per-tier side policy active: T4 NO-only, T3 YES at half size.
 International lotto NO filter active (0/7 win rate, structurally -EV on 1°C buckets).
 Global 3% minimum edge filter (`MIN_EDGE = 0.03`) — signals with |edge| < 3% are dropped on all tiers.
-XGBoost Model B available (`models/xgboost_temp.py`) — quantile regression alternative, not yet in production signal flow.
+Market consensus filter: blocks NO bets when market YES > 80% (model can't compete with intraday data).
+XGBoost Model B available (`models/xgboost_temp.py`) — quantile regression alternative, confidence filter active.
+
+### Execution Features (2026-03-16)
+- **2% slippage tolerance**: GTC limit orders price 2% above market for thin weather market liquidity
+- **Stale order repricing**: Orders drifted >5% or >3 ticks below best ask are cancelled and re-placed at current price + slippage (only if signal still has >3% edge)
+- **Partial fill tracking**: Positions updated with actual filled shares/cost, order_log shows placed/partial/filled/cancelled
+- **Portfolio budget cap**: Enforced globally across ALL dates (not per-date) — prevents overdeployment
+- **Live/dry budget isolation**: Live mode only counts live positions, dry only counts dry orders
 
 ---
 

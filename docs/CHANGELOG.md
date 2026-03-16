@@ -4,6 +4,32 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-16g] — Live Trading Hardening: Budget, Fills, Repricing
+
+### Critical Bug Fixes
+- **Portfolio budget cap across dates** — `_load_deployed_capital` was counting per-date only, so orders on 3-17 and 3-18 each got their own full budget. Now counts ALL unresolved orders globally. Fixes overdeployment past 80% cap.
+- **Spread check blocking all NO orders** — NO was treated as SELL but all Polymarket orders are BUY. Fixed: YES/NO/BUY all use buy-side checks.
+- **Live budget isolation** — dry-run orders ($5,387) were counting against live budget ($2,400). Added `mode` parameter to isolate dry/live budgets.
+- **Negative temp parsing** — regex `(\d+)` missed minus signs. "-11°C or below" parsed as 11 (positive). Fixed with `(-?\d+)`.
+- **Double-counting deployed capital** — `positions.cost_basis` and `order_log.size_usd` both counted for the same live order. Fixed with NOT EXISTS dedup.
+- **Tick size fallback** — changed from 0.001 to 0.01 (69% of live orders were rejected).
+- **Intraday exits not firing for live** — checked `AUTOEXEC_MODE` instead of `LIVE_MODE` env var.
+- **spread_log UPDATE syntax** — `UPDATE ... ORDER BY ... LIMIT` not supported in SQLite. Fixed with subquery.
+
+### New Features
+- **Market consensus filter** — blocks NO bets when market YES > 80%. Model can't compete with intraday data on high-consensus buckets.
+- **2% slippage tolerance** — GTC limit orders price 2% above market to improve fill rate on thin weather markets.
+- **Partial fill tracking** — orders with `size_matched > 0` but still LIVE on CLOB tracked as partial. Position shares/cost_basis updated to actual filled amounts. order_log shows placed/partial/filled/cancelled.
+- **Fill tracker for open positions** — executor creates positions as 'open' immediately, but order_log stayed 'placed'. Fill tracker now also checks open positions, updating order_log on fill/cancel.
+- **Stale order repricing** — GTC limit orders that drift >5% or >3 ticks below best ask are cancelled and re-placed at current price + 2% slippage. Only reprices if signal still has >3% edge at new price. Prevents dead capital on stale orders.
+
+### Timezone Fixes
+- **scheduler.py D-0 fast loop** — per-city timezone instead of NYC for international cities
+- **bayesian_temp.py NWP staleness** — uses UTC consistently
+- **risk.py cooldown** — UTC-aware comparison
+
+---
+
 ## [2026-03-16f] — Atmospheric Backfill, XGBoost Decorrelation Achieved (r=0.607)
 
 ### Atmospheric Data Backfill
