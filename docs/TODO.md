@@ -1,12 +1,17 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-16p
+> Updated: 2026-03-17b
 > Status: Stage 6 (Online Validation / Dry-Run) → V2 build + XGBoost A/B → Stage 7 (Go-Live)
 > Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, prove XGBoost decorrelation, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
 > **Progress**: Waves 1-4e COMPLETE (36/52 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 36/52 tasks done, 16 remaining.
-> **Live pilot running**: $3K compounding, 20 cities, D-0/D-1. Dry-run ($10K) continues in parallel.
+> **Live pilot running**: $4K compounding (increased from $3K on 2026-03-17), 20 cities, D-0/D-1. Dry-run ($10K) continues in parallel.
+> **Data API migration COMPLETE (2026-03-16s)**: Live trading reads from Polymarket Data API. DB only for dry-run.
+> **CLOB live pricing (2026-03-17a)**: Live orders use CLOB `/price` endpoint for real neg-risk-aware pricing. Stale snapshots eliminated.
+> **Operational scripts updated (2026-03-17a)**: health_check, health_ops, integration_test, code_audit, edge_analysis all aligned with Data API architecture.
+> **Daily loss cap flat $500 (2026-03-17b)**: Live daily loss cap changed from dynamic 8% of equity to flat -$500 for stress testing.
+> **Dashboard cleanup (2026-03-17b)**: Removed `dashboard_live.py` (replaced by `polymarket_dashboard.html` + `serve_dashboard.py` on :8062).
 > **Skip forecasts on restart (2026-03-16p)**: `run_all_once()` no longer fires `collect_forecasts()` on startup — saves 201 API calls per restart, prevents Open-Meteo 429 rate limiting. Use `--with-forecasts` to override.
 > **Unified dry+live execution (2026-03-16m)**: Single `autoexec_unified` scheduler job replaces separate dry/live jobs. Models fitted once per city, reused for both modes. 114/114 D-0+D-1 signals have identical edges. Full mode isolation verified (budget, dedup, risk gates). CLI: `python -m trading.autoexec --unified`.
 > **Duplicate exits bug fix (2026-03-16n)**: `record_exit()` allowed re-exiting closed positions. 48 phantom exits inflated daily loss by $904, falsely blocking risk gate. Fixed with status/shares guard.
@@ -240,7 +245,7 @@ Critical bugs found during comprehensive trading code audit. All fixed.
 - **Priority**: CRITICAL
 - **Status**: COMPLETE (2026-03-15)
 - **Implementation**:
-  - `config.py`: `LIVE_BANKROLL_START=3000`, `LIVE_COMPOUNDING=True`, `LIVE_MAX_LEAD_HOURS=24`, `LIVE_EXCLUDED_CITIES={"Hong Kong"}`, `LIVE_DAILY_LOSS_PCT=0.08`
+  - `config.py`: `LIVE_BANKROLL_START=4000`, `LIVE_COMPOUNDING=True`, `LIVE_MAX_LEAD_HOURS=24`, `LIVE_EXCLUDED_CITIES={"Hong Kong"}`
   - `trading/equity.py`: Compounding bankroll from wallet USDC + realized P&L, logged to `live_equity_log` table
   - `trading/redeem.py`: Detects resolved winning positions, batches CTF redemptions via Polymarket Relayer (gasless). Builder API creds via 3-layer resolution (env/dotenv/Keychain). Tracked in `redemption_log` table.
   - `trading/autoexec.py`: `TradeConfig` dataclass isolates dry/live (separate bankroll, lead filter, budget, loss cap). `auto_execute_unified()` runs both modes in single pass with shared model cache.
@@ -249,7 +254,7 @@ Critical bugs found during comprehensive trading code audit. All fixed.
   - `trading/positions.py`: `record_exit()` guards against re-exiting closed positions (prevents duplicate exit accumulation)
   - `dashboard_v2.py`: Top-level tabs for Dry Run / Live Trading with equity curve + spread analysis
   - Launchd plist updated: `LIVE_MODE=true` in `EnvironmentVariables`
-  - Daily loss cap: 8% of effective equity (dynamic)
+  - Daily loss cap: flat -$500 (stress test mode)
   - International lotto NO filter: blocked in `signals.py` (0/7 win rate, -$2,060)
   - 6 live trading bugs fixed (dashboard, CLI, deployed capital, zero loss cap, position cap, redemption)
   - 10 new tests (56 total in test_signals.py), all passing

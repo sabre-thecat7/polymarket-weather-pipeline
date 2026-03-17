@@ -37,6 +37,9 @@ TABLE_MINIMUMS = {
     "station_daily": 1000,
     "market_snapshots": 1000,
     "order_log": 0,
+    "tp_tracking": 0,
+    "spread_log": 0,
+    "live_equity_log": 0,
 }
 
 
@@ -227,6 +230,93 @@ def get_dry_pnl(conn):
     }
 
 
+def check_live_trading(conn):
+    """Check live trading state via Data API and equity log."""
+    result = {"status": "OK"}
+
+    # Data API positions
+    try:
+        from trading.data_api import DataAPIClient
+
+        api = DataAPIClient()
+        positions = api.get_positions()
+        total_value = sum(float(p.get("currentValue", 0)) for p in positions)
+        total_cost = sum(float(p.get("size", 0)) * float(p.get("avgPrice", 0)) for p in positions)
+        result["data_api"] = {
+            "positions": len(positions),
+            "cost_basis": round(total_cost, 2),
+            "market_value": round(total_value, 2),
+            "unrealized_pnl": round(total_value - total_cost, 2),
+        }
+
+        # Portfolio value
+        try:
+            result["portfolio_value"] = round(api.get_portfolio_value(), 2)
+        except Exception:
+            result["portfolio_value"] = None
+
+        # Closed positions (realized P&L)
+        try:
+            closed = api.get_closed_positions(limit=500)
+            total_realized = sum(float(c.get("realizedPnl", 0)) for c in closed)
+            result["closed"] = {
+                "count": len(closed),
+                "realized_pnl": round(total_realized, 2),
+            }
+        except Exception:
+            result["closed"] = None
+
+        # Redeemable
+        redeemable = [p for p in positions if p.get("redeemable")]
+        result["redeemable"] = len(redeemable)
+
+    except ImportError:
+        result["data_api"] = {"status": "SKIP", "msg": "data_api module not available"}
+    except Exception as e:
+        result["data_api"] = {"status": "ERROR", "msg": str(e)}
+
+    # Equity log freshness
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "live_equity_log" in tables:
+        eq = conn.execute(
+            "SELECT ts, wallet_balance, effective_bankroll, total_equity, n_open_positions "
+            "FROM live_equity_log ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
+        if eq:
+            parsed = datetime.fromisoformat(str(eq["ts"]).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            age_min = (datetime.now(timezone.utc) - parsed).total_seconds() / 60
+            result["equity_snapshot"] = {
+                "ts": eq["ts"],
+                "age_minutes": round(age_min),
+                "wallet": eq["wallet_balance"],
+                "effective_bankroll": eq["effective_bankroll"],
+                "total_equity": eq["total_equity"],
+                "positions": eq["n_open_positions"],
+                "status": "OK" if age_min < 60 else "STALE",
+            }
+            if age_min > 60:
+                result["status"] = "WARN"
+        else:
+            result["equity_snapshot"] = {"status": "EMPTY"}
+    else:
+        result["equity_snapshot"] = {"status": "NO_TABLE"}
+
+    # Live order stats from DB
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}
+    if "status" in cols:
+        live = conn.execute(
+            "SELECT COUNT(*) as n, COALESCE(SUM(size_usd), 0) as total "
+            "FROM order_log WHERE status NOT IN ('dry_run', 'intraday_exit')"
+        ).fetchone()
+        result["live_orders"] = {"count": live["n"], "total_wagered": round(live["total"], 2)}
+
+    return result
+
+
 def check_xgb_shadow(conn):
     """Check XGBoost shadow signal logging health."""
     tables = {
@@ -281,6 +371,7 @@ def run(resolve=False, as_json=False):
 
         resolve_dry_orders()
     report["dry_pnl"] = get_dry_pnl(conn)
+    report["live_trading"] = check_live_trading(conn)
     report["xgboost_shadow"] = check_xgb_shadow(conn)
 
     # Spot-check all resolved orders for resolution source disagreements
@@ -362,6 +453,36 @@ def _print_report(r):
             print("  By Side:")
             for side, s in pnl["by_side"].items():
                 print(f"    {side}: {s['trades']} trades, {s['win_pct']}% win, ${s['pnl']:+,.2f}")
+    lt = r.get("live_trading", {})
+    if lt:
+        print(f"\n--- Live Trading: {lt.get('status', '?')} ---")
+        da = lt.get("data_api", {})
+        if isinstance(da, dict) and "positions" in da:
+            print(
+                f"  Positions: {da['positions']}, Cost: ${da['cost_basis']:,.2f}, "
+                f"Value: ${da['market_value']:,.2f}, P&L: ${da['unrealized_pnl']:+,.2f}"
+            )
+        elif isinstance(da, dict) and "msg" in da:
+            print(f"  Data API: {da['msg']}")
+        pv = lt.get("portfolio_value")
+        if pv is not None:
+            print(f"  Portfolio value: ${pv:,.2f}")
+        closed = lt.get("closed")
+        if closed:
+            print(f"  Closed: {closed['count']}, Realized P&L: ${closed['realized_pnl']:+,.2f}")
+        rdm = lt.get("redeemable", 0)
+        if rdm:
+            print(f"  Redeemable: {rdm} pending")
+        eq = lt.get("equity_snapshot", {})
+        if eq.get("ts"):
+            print(
+                f"  Equity ({eq['age_minutes']}m ago): wallet=${eq['wallet']:,.2f}, "
+                f"total=${eq['total_equity']:,.2f}, {eq['positions']} pos"
+            )
+        lo = lt.get("live_orders", {})
+        if lo:
+            print(f"  Live orders: {lo['count']}, wagered: ${lo['total_wagered']:,.2f}")
+
     xgb = r.get("xgboost_shadow", {})
     if xgb:
         print(f"\n--- XGBoost Shadow: {xgb.get('status', '?')} ---")

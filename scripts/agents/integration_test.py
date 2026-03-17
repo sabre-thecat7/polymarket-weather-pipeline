@@ -88,6 +88,14 @@ def test_db_schema(conn):
             "hit",
             "top_prob",
         ],
+        "tp_tracking": ["condition_id", "original_size"],
+        "spread_log": ["order_id"],
+        "live_equity_log": [
+            "wallet_balance",
+            "effective_bankroll",
+            "total_equity",
+            "n_open_positions",
+        ],
     }
     for table, required_cols in expected.items():
         actual = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -178,7 +186,9 @@ def test_model_predictions(conn):
                 lead_hours=24,
             )
             if pred is None:
-                _warn(f"model:{city}", "predict_from_db returned None")
+                _warn(
+                    f"model:{city}", "predict_from_db returned None — data may not be available yet"
+                )
                 continue
             mean, std = pred["posterior_mean"], pred["posterior_std"]
             if is_c:
@@ -192,7 +202,11 @@ def test_model_predictions(conn):
                 else:
                     _pass(f"model:{city}", f"mean={mean:.1f}°F, std={std:.1f}°F")
         except Exception as e:
-            _fail(f"model:{city}", f"Error: {e}")
+            err = str(e)
+            if "No forecasts" in err or "no data" in err.lower():
+                _warn(f"model:{city}", f"data not available: {err}")
+            else:
+                _fail(f"model:{city}", f"Error: {err}")
 
 
 def test_signal_generation():
@@ -206,6 +220,8 @@ def test_signal_generation():
             result = generate_signals(tomorrow, lead_hours=24, city=city)
             if result is None:
                 _warn(f"signals:{city}", "returned None")
+            elif isinstance(result, dict) and "error" in result:
+                _warn(f"signals:{city}", f"no data: {result['error']}")
             elif not isinstance(result, dict) or "signals" not in result:
                 _warn(f"signals:{city}", "Unexpected return type")
             else:
@@ -305,6 +321,91 @@ def test_xgboost_model():
         _fail("xgboost:predict", str(e))
 
 
+def test_data_api_connectivity():
+    """Validate Data API endpoints are reachable and return expected data."""
+    try:
+        from trading.data_api import DataAPIClient
+
+        api = DataAPIClient()
+
+        # Positions endpoint
+        positions = api.get_positions()
+        if not isinstance(positions, list):
+            _fail("data_api:positions", f"Expected list, got {type(positions)}")
+        else:
+            _pass("data_api:positions", f"{len(positions)} positions returned")
+
+        # Portfolio value
+        try:
+            value = api.get_portfolio_value()
+            if isinstance(value, (int, float)) and value >= 0:
+                _pass("data_api:value", f"${value:,.2f}")
+            else:
+                _warn("data_api:value", f"Unexpected value: {value}")
+        except Exception as e:
+            _fail("data_api:value", str(e))
+
+        # Closed positions
+        try:
+            closed = api.get_closed_positions(limit=5)
+            if isinstance(closed, list):
+                _pass("data_api:closed", f"{len(closed)} closed positions")
+            else:
+                _warn("data_api:closed", f"Expected list, got {type(closed)}")
+        except Exception as e:
+            _fail("data_api:closed", str(e))
+
+        # Validate position data shape
+        if positions:
+            p = positions[0]
+            expected_fields = ["size", "avgPrice", "currentValue", "conditionId"]
+            missing = [f for f in expected_fields if f not in p]
+            if missing:
+                _warn("data_api:schema", f"Position missing fields: {missing}")
+            else:
+                _pass("data_api:schema", "Position fields OK")
+
+    except ImportError:
+        _warn("data_api:import", "trading.data_api not available")
+    except Exception as e:
+        _fail("data_api:connectivity", str(e))
+
+
+def test_live_dry_isolation():
+    """Verify live and dry-run orders are properly isolated in order_log."""
+    try:
+        conn = sqlite3.connect(config.DB_PATH)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.row_factory = sqlite3.Row
+
+        # Check that live orders don't have dry_run status
+        leak = conn.execute(
+            "SELECT COUNT(*) FROM order_log "
+            "WHERE status = 'dry_run' AND order_id IS NOT NULL "
+            "AND order_id NOT LIKE 'dry_%'"
+        ).fetchone()[0]
+
+        if leak > 0:
+            _fail("isolation:leak", f"{leak} orders look live but have dry_run status")
+        else:
+            _pass("isolation:leak", "No live/dry status leaks")
+
+        # Check mode column exists for explicit isolation
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}
+        if "status" in cols:
+            live_count = conn.execute(
+                "SELECT COUNT(*) FROM order_log WHERE status NOT IN ('dry_run', 'intraday_exit')"
+            ).fetchone()[0]
+            dry_count = conn.execute(
+                "SELECT COUNT(*) FROM order_log WHERE status = 'dry_run'"
+            ).fetchone()[0]
+            _pass("isolation:counts", f"live={live_count}, dry={dry_count}")
+
+        conn.close()
+    except Exception as e:
+        _fail("isolation", str(e))
+
+
 def run(as_json=False, verbose=False):
     RESULTS.clear()
     conn = sqlite3.connect(config.DB_PATH)
@@ -319,6 +420,8 @@ def run(as_json=False, verbose=False):
     test_dry_pnl_resolution(conn)
     conn.close()
     test_xgboost_model()
+    test_data_api_connectivity()
+    test_live_dry_isolation()
     report = {
         "agent": "integration_test",
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),

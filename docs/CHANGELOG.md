@@ -4,6 +4,49 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-17b] — Daily Loss Cap + Dashboard Cleanup
+
+### Risk
+- **Daily loss cap**: Changed live from dynamic 8% of equity to flat -$500 for stress testing. Was blocking trades at -$136 (8% of $1,701 wallet); now allows full $500/day drawdown.
+
+### Dashboard
+- **Removed `dashboard_live.py`**: Obsolete Dash-based live dashboard (port 8061). Replaced by `polymarket_dashboard.html` + `serve_dashboard.py` (port 8062) — standalone HTML with Data API proxy, no Python dependencies.
+- **Updated references** in `dashboard_v2.py` to point to new dashboard.
+
+### Operational
+- Scheduler restarted to pick up flat $500 daily loss cap (was running old dynamic code).
+
+---
+
+## [2026-03-17a] — Operational Scripts Update + CLOB Pricing + Bankroll Increase
+
+### Config
+- **LIVE_BANKROLL_START**: $3,000 → $4,000 (user deposited ~$1,000 additional capital)
+
+### Operational Scripts — Data API Alignment
+All 5 operational scripts updated to reflect Data API as source of truth for live trading:
+
+- **health_check.py**: Added `tp_tracking`, `spread_log`, `live_equity_log` table size checks. New `check_data_api()` section (positions, portfolio value, closed positions, redeemable). New `check_live_positions()` section (equity snapshot freshness, TP tracking, spread log, cancelled orders).
+- **health_ops.py**: Added `check_live_trading()` — Data API positions/closed/redeemable, equity snapshot status, live order stats. New tables in TABLE_MINIMUMS. Live trading section in report output.
+- **integration_test.py**: Schema checks for `tp_tracking`, `spread_log`, `live_equity_log`. New `test_data_api_connectivity()` (positions, value, closed-positions, field schema). New `test_live_dry_isolation()`. Improved error handling: missing forecast data → WARN not FAIL.
+- **code_audit.py**: Fixed Method 3 false positive (skips comments). New `audit_data_api_integration()` — verifies executor, risk, equity, redeem use Data API. New `audit_live_db_patterns()` — flags `create_position()` outside dry-run. Fixed autoexec check to recognize indirect Data API delegation.
+- **edge_analysis.py**: New `live_pnl_analysis()` — open/closed positions, unrealized/realized P&L, by-city breakdown from Data API. New `slippage_analysis()` from `spread_log`. Both sections in report output.
+
+### CLOB Live Pricing (from previous session)
+- **executor.py**: Live orders now use CLOB `/price?token_id=X&side=BUY` for real neg-risk-aware pricing instead of stale snapshots. Edge re-checked at live price. Fallback to `/midpoint`.
+
+### Test Fixes
+- `test_wave1.py::TestTickSizeFallback` — fixed mock to use real temp DB instead of fragile MagicMock chains that broke on dedup check changes.
+
+### Dashboard
+- **polymarket_dashboard.html**: Standalone portfolio dashboard on port 8062. City extraction, closed-positions for realized P&L, local proxy with Data API fallback.
+
+### Operational
+- V2 process restarted (was SUSPENDED/SN state, obs data stale for 21/21 cities).
+- 4 new Polymarket cities detected: Madrid, Milan, Taipei, Warsaw (not yet onboarded).
+
+---
+
 ## [2026-03-16s] — Data API as Source of Truth for Live Trading (V1 COMPLETE)
 
 ### Architecture Change

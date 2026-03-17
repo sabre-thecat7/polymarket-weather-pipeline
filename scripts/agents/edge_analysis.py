@@ -223,6 +223,86 @@ def xgb_shadow_comparison(conn):
     return result
 
 
+def live_pnl_analysis():
+    """Analyze live trading P&L via Data API."""
+    try:
+        from trading.data_api import DataAPIClient
+
+        api = DataAPIClient()
+        positions = api.get_positions()
+        closed = api.get_closed_positions(limit=500)
+
+        # Open positions analysis
+        total_cost = sum(float(p.get("size", 0)) * float(p.get("avgPrice", 0)) for p in positions)
+        total_value = sum(float(p.get("currentValue", 0)) for p in positions)
+        unrealized = total_value - total_cost
+
+        # Closed positions analysis
+        total_realized = sum(float(c.get("realizedPnl", 0)) for c in closed)
+
+        # By-city breakdown from open positions
+        city_data = {}
+        for p in positions:
+            title = p.get("title", "")
+            import re
+
+            m = re.search(r"temperature in (.+?) (?:be |on )", title, re.IGNORECASE)
+            city = m.group(1) if m else "Unknown"
+            if city not in city_data:
+                city_data[city] = {"cost": 0, "value": 0, "count": 0}
+            city_data[city]["cost"] += float(p.get("size", 0)) * float(p.get("avgPrice", 0))
+            city_data[city]["value"] += float(p.get("currentValue", 0))
+            city_data[city]["count"] += 1
+
+        return {
+            "status": "OK",
+            "open_positions": len(positions),
+            "cost_basis": round(total_cost, 2),
+            "market_value": round(total_value, 2),
+            "unrealized_pnl": round(unrealized, 2),
+            "closed_count": len(closed),
+            "realized_pnl": round(total_realized, 2),
+            "by_city": {
+                city: {
+                    "count": d["count"],
+                    "cost": round(d["cost"], 2),
+                    "value": round(d["value"], 2),
+                    "pnl": round(d["value"] - d["cost"], 2),
+                }
+                for city, d in sorted(city_data.items())
+            },
+        }
+    except ImportError:
+        return {"status": "SKIP", "msg": "data_api not available"}
+    except Exception as e:
+        return {"status": "ERROR", "msg": str(e)}
+
+
+def slippage_analysis(conn):
+    """Analyze execution slippage from spread_log."""
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "spread_log" not in tables:
+        return {"status": "SKIP", "msg": "no spread_log table"}
+    count = conn.execute("SELECT COUNT(*) FROM spread_log").fetchone()[0]
+    if count == 0:
+        return {"status": "NO_DATA", "total": 0}
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(spread_log)").fetchall()}
+    result = {"status": "OK", "total": count}
+    if "bid" in cols and "ask" in cols:
+        row = conn.execute(
+            "SELECT AVG(ask - bid) as avg_spread, "
+            "MIN(ask - bid) as min_spread, MAX(ask - bid) as max_spread "
+            "FROM spread_log WHERE bid > 0 AND ask > 0"
+        ).fetchone()
+        if row and row["avg_spread"] is not None:
+            result["avg_spread"] = round(row["avg_spread"], 4)
+            result["min_spread"] = round(row["min_spread"], 4)
+            result["max_spread"] = round(row["max_spread"], 4)
+    return result
+
+
 def run(as_json=False, city_filter=None):
     conn = sqlite3.connect(config.DB_PATH)
     conn.execute("PRAGMA busy_timeout=5000")
@@ -243,6 +323,8 @@ def run(as_json=False, city_filter=None):
         "pnl_concentration": pnl_concentration(conn),
         "side_analysis": side_analysis(conn),
         "xgb_shadow": xgb_shadow_comparison(conn),
+        "live_pnl": live_pnl_analysis(),
+        "slippage": slippage_analysis(conn),
     }
     conn.close()
     us = report["us_vs_intl"].get("US", {})
@@ -310,6 +392,33 @@ def _print_report(r):
         if xgb.get("resolved", 0) > 0:
             print(f"  Win Rate: {xgb['win_pct']}%, Hypo P&L: ${xgb['pnl']:+,.2f}")
             print(f"  OLS Agreement: {xgb.get('agreement_pct', 0)}%")
+
+    lp = r.get("live_pnl", {})
+    if lp and lp.get("status") == "OK":
+        print("\n--- Live Trading P&L ---")
+        print(
+            f"  Open: {lp['open_positions']} positions, "
+            f"Cost: ${lp['cost_basis']:,.2f}, Value: ${lp['market_value']:,.2f}, "
+            f"Unrealized: ${lp['unrealized_pnl']:+,.2f}"
+        )
+        print(f"  Closed: {lp['closed_count']}, Realized: ${lp['realized_pnl']:+,.2f}")
+        if lp.get("by_city"):
+            print(f"\n  {'City':<15} {'Pos':>4} {'Cost':>8} {'Value':>8} {'P&L':>10}")
+            print("  " + "-" * 47)
+            for city, d in lp["by_city"].items():
+                print(
+                    f"  {city:<15} {d['count']:>4} ${d['cost']:>7,.2f} ${d['value']:>7,.2f} ${d['pnl']:>+9,.2f}"
+                )
+
+    slip = r.get("slippage", {})
+    if slip and slip.get("status") == "OK":
+        print("\n--- Slippage Analysis ---")
+        print(f"  Trades logged: {slip['total']}")
+        if "avg_spread" in slip:
+            print(
+                f"  Spread: avg={slip['avg_spread']:.4f}, "
+                f"min={slip['min_spread']:.4f}, max={slip['max_spread']:.4f}"
+            )
 
     pvb = r.get("pnl_vs_backtest", {})
     if pvb:

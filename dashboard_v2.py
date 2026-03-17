@@ -2663,7 +2663,7 @@ def build_layout():
         ]
     )  # end dry_run_content
 
-    # Live tab removed — see dashboard_live.py on :8061
+    # Live tab removed — see polymarket_dashboard.html + serve_dashboard.py on :8062
     xgb_content = _build_xgb_tab(XGB_COMPARISON)
 
     return dbc.Container(
@@ -2713,7 +2713,7 @@ def build_layout():
             ),
             html.Hr(style={"borderColor": "rgba(255,255,255,0.1)"}),
             # ── Top-level Tabs: Dry Run / XGBoost ──
-            # Live trading moved to dashboard_live.py (:8061)
+            # Live trading moved to polymarket_dashboard.html (:8062)
             dbc.Tabs(
                 [
                     dbc.Tab(dry_run_content, label=f"Dry Run (${BANKROLL:,.0f})"),

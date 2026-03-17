@@ -19,7 +19,7 @@ MIN_CALIBRATION_SAMPLES = 30
 BANKROLL = 10_000.0
 
 # ── Live trading pilot ─────────────────────────────────────────────
-LIVE_BANKROLL_START = 3000.0
+LIVE_BANKROLL_START = 4000.0
 LIVE_COMPOUNDING = True
 LIVE_MAX_EXPOSURE = 0.80
 LIVE_DAILY_LOSS_PCT = 0.08  # 8% of current equity

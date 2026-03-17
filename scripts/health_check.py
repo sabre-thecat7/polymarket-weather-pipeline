@@ -119,6 +119,9 @@ def check_table_sizes(conn, issues):
             "order_log",
             "collector_log",
             "raw_responses",
+            "tp_tracking",
+            "spread_log",
+            "live_equity_log",
         }
     )
     tables = [
@@ -130,6 +133,9 @@ def check_table_sizes(conn, issues):
         ("order_log", 0),
         ("collector_log", 10),
         ("raw_responses", 50),
+        ("tp_tracking", 0),
+        ("spread_log", 0),
+        ("live_equity_log", 0),
     ]
 
     for table, min_expected in tables:
@@ -772,6 +778,129 @@ def check_order_health(conn, issues):
         print("  Last 24h: no orders placed")
 
 
+def check_data_api(issues):
+    """Check Polymarket Data API connectivity and position data."""
+    _section("DATA API (LIVE)")
+
+    try:
+        from trading.data_api import DataAPIClient
+
+        api = DataAPIClient()
+        positions = api.get_positions()
+        n = len(positions)
+        total_value = sum(float(p.get("currentValue", 0)) for p in positions)
+        total_cost = sum(float(p.get("size", 0)) * float(p.get("avgPrice", 0)) for p in positions)
+        unrealized = total_value - total_cost
+
+        print(f"  Positions: {n}")
+        print(f"  Cost basis: ${total_cost:,.2f}")
+        print(f"  Market value: ${total_value:,.2f}")
+        print(f"  Unrealized P&L: ${unrealized:+,.2f}")
+
+        # Check portfolio value endpoint
+        try:
+            portfolio_val = api.get_portfolio_value()
+            print(f"  Portfolio value: ${portfolio_val:,.2f}")
+        except Exception as e:
+            print(f"  Portfolio value: FAILED ({e})")
+            issues.append(("WARN", f"Data API /value failed: {e}"))
+
+        # Check closed positions
+        try:
+            closed = api.get_closed_positions(limit=10)
+            print(f"  Recent closed: {len(closed)} (last 10)")
+        except Exception as e:
+            print(f"  Closed positions: FAILED ({e})")
+            issues.append(("WARN", f"Data API /closed-positions failed: {e}"))
+
+        # Check for redeemable positions
+        redeemable = [p for p in positions if p.get("redeemable")]
+        if redeemable:
+            print(f"  Redeemable: {len(redeemable)} positions pending redemption")
+            issues.append(("WARN", f"{len(redeemable)} positions pending redemption"))
+
+    except ImportError:
+        print("  Data API: trading.data_api not available")
+        issues.append(("WARN", "Data API module not importable"))
+    except Exception as e:
+        print(f"  Data API: UNREACHABLE ({e})")
+        issues.append(("CRIT", f"Data API unreachable: {e}"))
+
+
+def check_live_positions(conn, issues):
+    """Check live order health — equity, daily loss, budget utilization."""
+    _section("LIVE TRADING")
+
+    try:
+        # Live order counts
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}
+        if "status" not in cols:
+            print("  No order_log table")
+            return
+
+        live_orders = conn.execute(
+            "SELECT COUNT(*) FROM order_log WHERE status NOT IN ('dry_run', 'intraday_exit')"
+        ).fetchone()[0]
+        print(f"  Live orders (total): {live_orders}")
+
+        live_active = conn.execute(
+            "SELECT COUNT(*) FROM order_log "
+            "WHERE status IN ('placed', 'partial', 'filled') "
+            "AND market_date >= date('now')"
+        ).fetchone()[0]
+        print(f"  Live active (open): {live_active}")
+
+        # Live equity log freshness
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "live_equity_log" in tables:
+            eq = conn.execute(
+                "SELECT ts, wallet_balance, effective_bankroll, total_equity, n_open_positions "
+                "FROM live_equity_log ORDER BY ts DESC LIMIT 1"
+            ).fetchone()
+            if eq:
+                minutes_ago = conn.execute(
+                    "SELECT CAST((julianday('now') - julianday(?)) * 1440 AS INTEGER)",
+                    (eq[0],),
+                ).fetchone()[0]
+                print(
+                    f"  Last equity snapshot: {minutes_ago}m ago — "
+                    f"wallet=${eq[1]:,.2f}, eff=${eq[2]:,.2f}, total=${eq[3]:,.2f}, pos={eq[4]}"
+                )
+                if minutes_ago > 60:
+                    issues.append(("WARN", f"Live equity snapshot stale: {minutes_ago}m ago"))
+            else:
+                print("  Equity log: empty")
+
+        # TP tracking
+        if "tp_tracking" in tables:
+            tp_count = conn.execute("SELECT COUNT(*) FROM tp_tracking").fetchone()[0]
+            tp_taken = conn.execute(
+                "SELECT COUNT(*) FROM tp_tracking WHERE tp_taken_at IS NOT NULL"
+            ).fetchone()[0]
+            print(f"  TP tracking: {tp_count} entries, {tp_taken} TP exits taken")
+        else:
+            print("  TP tracking: table not created")
+
+        # Spread log
+        if "spread_log" in tables:
+            spread_count = conn.execute("SELECT COUNT(*) FROM spread_log").fetchone()[0]
+            print(f"  Spread log: {spread_count} entries")
+
+        # Cancelled orders with potential partial fills
+        cancelled = conn.execute(
+            "SELECT COUNT(*) FROM order_log WHERE status = 'cancelled' AND status != 'dry_run'"
+        ).fetchone()[0]
+        if cancelled > 0:
+            print(f"  Cancelled live orders: {cancelled}")
+
+    except Exception as e:
+        print(f"  Live trading check failed: {e}")
+        issues.append(("WARN", f"Live trading check error: {e}"))
+
+
 def check_health():
     issues = []
 
@@ -789,11 +918,13 @@ def check_health():
         check_db_integrity(conn, issues)
         check_new_markets(conn, issues)
         check_order_health(conn, issues)
+        check_live_positions(conn, issues)
     finally:
         conn.close()
 
     check_scheduler(issues)
     check_redis(issues)
+    check_data_api(issues)
 
     # Summary.
     _section("SUMMARY")

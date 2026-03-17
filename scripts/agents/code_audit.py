@@ -112,7 +112,9 @@ def audit_fills_method3():
     src = _read("trading/fills.py")
     for i, line in enumerate(src.split("\n"), 1):
         s = line.strip()
-        if ("0.85" in s or "0.15" in s) and not s.startswith("#"):
+        if s.startswith("#") or s.startswith('"""') or s.startswith("# "):
+            continue  # Skip comments and docstrings
+        if "0.85" in s or "0.15" in s:
             if "snap" in s.lower() or "resolve" in s.lower():
                 _add("BUG", "trading/fills.py", i, "Method 3 (0.85/0.15 snap) still active")
 
@@ -190,6 +192,63 @@ def audit_db_schema():
     conn.close()
 
 
+def audit_data_api_integration():
+    """Verify live trading path uses Data API, not old DB position tracking."""
+    # Check executor uses CLOB pricing for live
+    executor_src = _read("trading/executor.py")
+    if "_get_clob_live_price" not in executor_src:
+        _add("WARN", "trading/executor.py", 0, "Missing CLOB live pricing function")
+
+    # Check autoexec delegates to Data API-aware modules for live path
+    autoexec_src = _read("trading/autoexec.py")
+    has_live_delegation = (
+        "equity" in autoexec_src and "risk" in autoexec_src and "redeem" in autoexec_src
+    )
+    if not has_live_delegation and "data_api" not in autoexec_src:
+        _add(
+            "WARN", "trading/autoexec.py", 0, "Autoexec missing Data API integration for live path"
+        )
+
+    # Check risk.py uses Data API for live monitoring
+    risk_src = _read("trading/risk.py")
+    if "data_api" not in risk_src and "DataAPIClient" not in risk_src:
+        _add("WARN", "trading/risk.py", 0, "Risk monitor missing Data API for live positions")
+
+    # Check equity.py uses Data API
+    equity_src = _read("trading/equity.py")
+    if "data_api" not in equity_src and "DataAPIClient" not in equity_src:
+        _add("WARN", "trading/equity.py", 0, "Equity module missing Data API integration")
+
+    # Check redeem.py uses Data API
+    redeem_src = _read("trading/redeem.py")
+    if "data_api" not in redeem_src and "DataAPIClient" not in redeem_src:
+        _add("WARN", "trading/redeem.py", 0, "Redemption missing Data API for position discovery")
+
+    # Verify data_api.py exists
+    api_src = _read("trading/data_api.py")
+    if not api_src:
+        _add("BUG", "trading/data_api.py", 0, "Data API module missing")
+    elif "DataAPIClient" not in api_src:
+        _add("BUG", "trading/data_api.py", 0, "DataAPIClient class not found")
+
+
+def audit_live_db_patterns():
+    """Flag any live-path code that writes to positions table (should use Data API)."""
+    autoexec_src = _read("trading/autoexec.py")
+    lines = autoexec_src.split("\n")
+    for i, line in enumerate(lines, 1):
+        s = line.strip()
+        if s.startswith("#"):
+            continue
+        if "create_position(" in s and "dry" not in s.lower():
+            _add(
+                "WARN",
+                "trading/autoexec.py",
+                i,
+                "create_position() call — verify this is dry-run only",
+            )
+
+
 def run(as_json=False, verbose=False):
     FINDINGS.clear()
     audit_unit_consistency()
@@ -202,6 +261,8 @@ def run(as_json=False, verbose=False):
     audit_collector_dual_write()
     audit_position_size_alignment()
     audit_db_schema()
+    audit_data_api_integration()
+    audit_live_db_patterns()
     report = {
         "agent": "code_audit",
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),

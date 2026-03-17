@@ -396,15 +396,51 @@ class TestTickSizeFallback:
             "condition_id": "cond_123",
         }
 
-        # Mock DB to return token IDs
-        with patch("trading.executor.open_db") as mock_db:
-            mock_conn = MagicMock()
-            mock_conn.__enter__ = lambda s: mock_conn
-            mock_conn.__exit__ = MagicMock(return_value=False)
-            mock_conn.execute.return_value.fetchone.return_value = ("tok_yes", "tok_no")
-            mock_db.return_value = mock_conn
+        # Use real temp DB to avoid complex mock chains
+        import sqlite3
+        import tempfile
 
-            result = execute_signal(mock_client, signal, "2026-03-15", dry_run=True, city="NYC")
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            tmp_db = tmp.name
+            # Set up minimal schema
+            conn = sqlite3.connect(tmp_db)
+            conn.execute("""CREATE TABLE market_snapshots (
+                condition_id TEXT, clob_token_yes TEXT, clob_token_no TEXT,
+                city TEXT, market_date TEXT, bucket_label TEXT, fetch_ts TEXT)""")
+            conn.execute("""INSERT INTO market_snapshots VALUES
+                ('cond_123', 'tok_yes', 'tok_no', 'NYC', '2026-03-15', '56-57°F', '2026-03-15T00:00:00Z')""")
+            conn.execute("""CREATE TABLE order_log (
+                id INTEGER PRIMARY KEY, ts TEXT, market_date TEXT, bucket TEXT,
+                side TEXT, price REAL, size_usd REAL, order_id TEXT, status TEXT,
+                city TEXT, edge REAL, lead_hours INTEGER)""")
+            conn.execute("""CREATE TABLE positions (
+                id INTEGER PRIMARY KEY, market_date TEXT, bucket TEXT, side TEXT,
+                city TEXT, status TEXT DEFAULT 'open', shares REAL, cost_basis REAL,
+                condition_id TEXT)""")
+            conn.commit()
+            conn.close()
+
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _fake_open_db():
+                c = sqlite3.connect(tmp_db)
+                c.execute("PRAGMA busy_timeout=5000")
+                try:
+                    yield c
+                finally:
+                    c.close()
+
+            with (
+                patch("trading.executor.open_db", _fake_open_db),
+                patch("trading.executor.PositionManager") as mock_pm_cls,
+            ):
+                mock_pm = MagicMock()
+                mock_pm.has_position.return_value = False
+                mock_pm.has_opposing_position.return_value = False
+                mock_pm_cls.return_value = mock_pm
+
+                result = execute_signal(mock_client, signal, "2026-03-15", dry_run=True, city="NYC")
 
         # Should succeed with fallback tick_size, not crash
         assert result is not None
