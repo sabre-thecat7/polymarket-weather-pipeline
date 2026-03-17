@@ -6,6 +6,15 @@ current market prices from Redis. Logs signals to v2_signals table for
 Phase 1 validation (comparison against V1 dry-run orders).
 
 Does NOT execute orders in Phase 1 — signal logging only.
+
+Noise filters (P1-P6):
+  P1: Resolved market filter — skip buckets priced <=2c or >=98c
+  P2: Signal dedup — one emission per (city, date, bucket, side) until
+      market price moves >5% from last emission
+  P3: Consensus filter — block NO when mkt_prob > 0.80
+  P4: Min size/shares gate — skip sub-minimum signals
+  P5: Portfolio budget — 80% bankroll cap, per-city allocation
+  P6: Max signals per city-date — 8 (matching V1)
 """
 
 import asyncio
@@ -21,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from models.signals import (
     MAX_EDGE,
+    MAX_PORTFOLIO_EXPOSURE,
     TIER_SIDE_POLICY,
     _get_city_tier,
     _is_international,
@@ -42,7 +52,26 @@ INTL_MIN_EDGE = {0: 0.12, 24: 0.08, 48: 0.05}
 _INTRADAY_MIN_EDGE = 0.01
 
 # Debounce: don't re-run signals for same city+date within this window
-_DEBOUNCE_SECONDS = 30
+_DEBOUNCE_SECONDS = 300  # 5 min (was 30s — too noisy)
+
+# ── Noise filter thresholds ──────────────────────────────────────────
+# P1: Market prices at these levels indicate resolved/illiquid markets
+_RESOLVED_MKT_FLOOR = 0.02  # Skip YES when mkt <= 2c (no liquidity)
+_RESOLVED_MKT_CEIL = 0.98  # Skip NO when mkt >= 98c (no liquidity)
+# P3: NO consensus — don't bet NO when market strongly prices YES
+_CONSENSUS_THRESHOLD = 0.80
+# P4: Minimum order thresholds (Polymarket minimums)
+_MIN_SIZE_USD = 1.0
+_MIN_SHARES = 5
+# P5: Per-signal budget cap percentages by tier (match V1)
+_PER_SIGNAL_PCT = {"T1": 0.25, "T2": 0.30, "T3": 0.35, "T4": 0.50}
+# P6: Max signals per city-date (match V1)
+_MAX_SIGNALS_PER_CITY_DATE = 8
+# P7: Extreme model certainty — when model posterior is 0 or 1 the "edge"
+#     is phantom (model agrees with outcome, market is just slow to update).
+#     Only trust model probs in the uncertain range.
+_MODEL_PROB_FLOOR = 0.01  # Skip NO signals when our_prob < 1%
+_MODEL_PROB_CEIL = 0.99  # Skip YES signals when our_prob > 99%
 
 # Schema for v2_signals table
 _CREATE_V2_SIGNALS = """
@@ -74,6 +103,12 @@ class SignalEngine:
         self.redis = redis
         self.bus = bus
         self._last_run: dict[str, float] = {}  # "city:date" → timestamp
+        # P2: Signal dedup — "city:date:bucket:side" → mkt_prob at emission
+        self._emitted: dict[str, float] = {}
+        # P5: Portfolio budget tracking (reset daily)
+        self._budget_deployed: float = 0.0
+        self._budget_by_city: dict[str, float] = {}  # "city:date" → deployed
+        self._budget_date: str = ""  # date when budget was last reset
         self._ensure_table()
 
     def _ensure_table(self):
@@ -126,6 +161,15 @@ class SignalEngine:
             stale = [k for k, ts in self._last_run.items() if now_ts - ts > 172800]
             for k in stale:
                 del self._last_run[k]
+
+        # Prune stale dedup entries (keep only today/tomorrow signals)
+        if len(self._emitted) > 500:
+            tz_local = ZoneInfo(config.CITIES[city]["tz"])
+            today_local = datetime.now(tz_local).date().isoformat()
+            tmrw_local = (datetime.now(tz_local).date() + timedelta(days=1)).isoformat()
+            self._emitted = {
+                k: v for k, v in self._emitted.items() if today_local in k or tmrw_local in k
+            }
 
         # Station events trigger intraday narrowing for today (D-0)
         is_station_event = "station" in stream
@@ -252,11 +296,43 @@ class SignalEngine:
         max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
         is_intl = _is_international(city)
 
+        # P5: Reset budget tracking daily
+        today_str = date.today().isoformat()
+        if self._budget_date != today_str:
+            self._budget_deployed = 0.0
+            self._budget_by_city.clear()
+            self._budget_date = today_str
+
+        # P5: Portfolio budget gate
+        max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
+        if self._budget_deployed >= max_portfolio:
+            return
+
+        # P5: Per-city budget
+        city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+        city_budget = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
+        city_key = f"{city}:{target_date}"
+        city_deployed = self._budget_by_city.get(city_key, 0.0)
+        if city_deployed >= city_budget:
+            return
+
         signals = []
         for b in buckets:
             our_prob = prediction["bucket_probs"].get(b["label"], 0.0)
             mkt_prob = b["yes_price"]
             edge = our_prob - mkt_prob
+
+            # P1: Skip resolved/illiquid markets
+            if mkt_prob <= _RESOLVED_MKT_FLOOR or mkt_prob >= _RESOLVED_MKT_CEIL:
+                continue
+
+            # P7: Skip phantom edge from collapsed posterior
+            # Model says 0% → NO "edge" is just the model agreeing with resolution
+            # Model says 100% → YES "edge" is just the model agreeing with resolution
+            if our_prob <= _MODEL_PROB_FLOOR and mkt_prob < 0.50:
+                continue  # Model sure it won't hit, market also leaning NO — no edge
+            if our_prob >= _MODEL_PROB_CEIL and mkt_prob > 0.50:
+                continue  # Model sure it will hit, market also leaning YES — no edge
 
             # Cap absolute edge for Kelly sizing (match V1 behavior)
             clamped_prob = our_prob
@@ -270,6 +346,10 @@ class SignalEngine:
             side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 
             if side == "PASS" or abs(edge) < min_edge:
+                continue
+
+            # P3: Consensus filter — don't bet NO when market strongly prices YES
+            if side == "NO" and mkt_prob > _CONSENSUS_THRESHOLD:
                 continue
 
             # Apply tier side policy
@@ -287,6 +367,27 @@ class SignalEngine:
 
             if side == "YES" and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
+
+            # P5: Per-signal budget cap (tier-aware, match V1)
+            per_signal_pct = _PER_SIGNAL_PCT.get(city_tier, 0.30)
+            city_remaining = city_budget - city_deployed
+            max_signal = city_remaining * per_signal_pct
+            size = min(size, max_signal)
+
+            # P4: Minimum size/shares gate
+            if size < _MIN_SIZE_USD:
+                continue
+            shares = size / entry_cost if entry_cost > 0 else 0
+            if shares < _MIN_SHARES:
+                continue
+
+            # P2: Signal dedup — skip if already emitted and market hasn't moved
+            dedup_key = f"{city}:{target_date}:{b['short']}:{side}"
+            prev_mkt = self._emitted.get(dedup_key)
+            if prev_mkt is not None:
+                mkt_move = abs(mkt_prob - prev_mkt)
+                if mkt_move < 0.05:  # Market hasn't moved >5% since last emission
+                    continue
 
             signals.append(
                 {
@@ -311,11 +412,21 @@ class SignalEngine:
 
         signals = [s for s in signals if s["side"] != "PASS"]
 
-        # Sort by absolute edge, limit to top 5
+        # P6: Sort by absolute edge, limit to top 8 per city-date (match V1)
         signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
-        signals = signals[:5]
+        signals = signals[:_MAX_SIGNALS_PER_CITY_DATE]
 
         if signals:
+            # P2: Record emitted signals for dedup
+            for s in signals:
+                dedup_key = f"{city}:{target_date}:{s['bucket']}:{s['side']}"
+                self._emitted[dedup_key] = s["mkt_prob"]
+
+            # P5: Track budget
+            signal_total = sum(s["size_usd"] for s in signals)
+            self._budget_deployed += signal_total
+            self._budget_by_city[city_key] = city_deployed + signal_total
+
             log.info(
                 "V2 signals for %s %s (D-%d, trigger=%s): %d signals, best=%s %s edge=%.1f%%",
                 city,
@@ -456,6 +567,16 @@ class SignalEngine:
             mkt_prob = b["yes_price"]
             edge = our_prob - mkt_prob
 
+            # P1: Skip resolved/illiquid markets
+            if mkt_prob <= _RESOLVED_MKT_FLOOR or mkt_prob >= _RESOLVED_MKT_CEIL:
+                continue
+
+            # P7: Skip phantom edge from collapsed posterior
+            if our_prob <= _MODEL_PROB_FLOOR and mkt_prob < 0.50:
+                continue
+            if our_prob >= _MODEL_PROB_CEIL and mkt_prob > 0.50:
+                continue
+
             # Cap absolute edge for Kelly sizing (match V1 behavior)
             clamped_prob = our_prob
             if edge > max_edge:
@@ -468,6 +589,10 @@ class SignalEngine:
             side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 
             if side == "PASS" or abs(edge) < _INTRADAY_MIN_EDGE:
+                continue
+
+            # P3: Consensus filter
+            if side == "NO" and mkt_prob > _CONSENSUS_THRESHOLD:
                 continue
 
             # Tier side policy
@@ -483,6 +608,21 @@ class SignalEngine:
             size = tier_cap(side, entry_cost, raw_size, bankroll)
             if side == "YES" and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
+
+            # P4: Minimum size/shares gate
+            if size < _MIN_SIZE_USD:
+                continue
+            shares = size / entry_cost if entry_cost > 0 else 0
+            if shares < _MIN_SHARES:
+                continue
+
+            # P2: Signal dedup (intraday uses "intraday:" prefix)
+            dedup_key = f"intraday:{city}:{target_date}:{b['short']}:{side}"
+            prev_mkt = self._emitted.get(dedup_key)
+            if prev_mkt is not None:
+                mkt_move = abs(mkt_prob - prev_mkt)
+                if mkt_move < 0.05:
+                    continue
 
             is_truncated = our_prob == 0.0 and morning_prob > 0.0
             is_floor = our_prob > morning_prob and b["lo"] <= max_so_far < b["hi"]
@@ -512,9 +652,14 @@ class SignalEngine:
 
         signals = [s for s in signals if s["side"] != "PASS"]
         signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
-        signals = signals[:5]
+        signals = signals[:_MAX_SIGNALS_PER_CITY_DATE]
 
         if signals:
+            # P2: Record emitted signals for dedup
+            for s in signals:
+                dedup_key = f"intraday:{city}:{target_date}:{s['bucket']}:{s['side']}"
+                self._emitted[dedup_key] = s["mkt_prob"]
+
             alpha = get_decay_alpha(hour_local, city, minute)
             log.info(
                 "V2 intraday %s %s: max=%.1f α=%.2f %d signals, best=%s %s edge=%.1f%%",

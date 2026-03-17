@@ -297,6 +297,25 @@ def check_spread(client, token_id, price, side, label=""):
                 info,
             )
 
+    # SELL validation — don't sell into thin/empty bid side
+    if side.upper() == "SELL":
+        if not bids:
+            return False, "no bids on book — can't sell", info
+        if best_bid <= 0.01:
+            return (
+                False,
+                f"best bid is ${best_bid:.3f} — refusing to sell into penny bids",
+                info,
+            )
+        # Check bid depth — need at least some liquidity
+        bid_size = sum(float(b.size) for b in bids[:3]) if bids else 0
+        if bid_size < 5:
+            return (
+                False,
+                f"bid depth only {bid_size:.0f} shares in top 3 levels — too thin",
+                info,
+            )
+
     return True, "ok", info
 
 
@@ -358,6 +377,22 @@ def execute_signal(
 
     # Deduplication: check if we already have a position on this bucket.
     pm = position_mgr or PositionManager()
+    condition_id = signal.get("condition_id")
+
+    if not dry_run:
+        # LIVE: Data API is source of truth — check if position exists on CLOB
+        try:
+            from trading.data_api import DataAPIClient
+
+            _dedup_api = DataAPIClient()
+            if condition_id and _dedup_api.has_position_for_condition(condition_id):
+                print(f"  DEDUP {side} {bucket}: position exists on CLOB for {city}")
+                return None
+        except Exception as e:
+            log.warning("Data API dedup failed, falling back to DB: %s", e)
+            # Fall through to DB dedup below
+
+    # DB dedup (always for dry-run, fallback for live)
     if pm.has_position(target_date, bucket, side, city=city):
         print(f"  DEDUP {side} {bucket}: position already exists for {city}")
         return None
@@ -415,12 +450,10 @@ def execute_signal(
 
     token_yes, token_no = row
 
-    # Get tick size from CLOB for proper price rounding.
-    # Most Polymarket weather markets use 0.01 tick; some use 0.001.
-    try:
-        tick_size = float(client.get_tick_size(condition_id)) if client else 0.01
-    except Exception:
-        tick_size = 0.01
+    # Tick size: hardcoded 0.01 for all Polymarket weather markets.
+    # CLOB get_tick_size() returns 0.001 for some markets but the order API
+    # rejects it — minimum is 0.01 due to liquidity requirements.
+    tick_size = 0.01
 
     def round_to_tick(p):
         """Round price to nearest valid tick."""
@@ -575,40 +608,49 @@ def execute_signal(
             lead_hours=lead_hours,
         )
 
-        # Create position with TP/SL.
+        # Create position tracking.
         # our_prob is the YES probability. For NO positions, convert to NO fair value.
         our_prob = signal.get("our_prob", price)
         model_fv = (1.0 - our_prob) if side == "NO" else our_prob
         tp, sl = compute_initial_tp_sl(price, model_fv, side)
-        try:
-            pm.create_position(
-                market_date=target_date,
-                bucket=bucket,
-                condition_id=condition_id,
-                token_id=token_id,
-                side=side,
-                entry_price=price,
-                shares=shares,
-                cost_basis=size_usd,
-                order_id=order_id,
-                model_fair_value=model_fv,
-                city=city,
-                tp_price=tp,
-                sl_price=sl,
-            )
-            print(f"         → Position: TP=${tp:.3f} SL=${sl:.3f}")
-        except sqlite3.IntegrityError:
-            # Duplicate position — order was placed but position already
-            # exists from a previous cycle. Not an error, just dedup.
-            log.info(
-                "Position already exists for %s %s %s %s — skipping",
-                city,
-                side,
-                bucket,
-                target_date,
-            )
-        except Exception as e:
-            log.error("Position creation failed (order already placed!): %s", e)
+
+        # LIVE: write tp_tracking only (Data API tracks position state)
+        # DRY: write positions table (no CLOB, DB is source of truth)
+        if not dry_run:
+            from trading.data_api import record_tp_tracking
+
+            record_tp_tracking(condition_id, shares, price)
+            print("         → TP tracking recorded (Data API tracks position)")
+        else:
+            try:
+                pm.create_position(
+                    market_date=target_date,
+                    bucket=bucket,
+                    condition_id=condition_id,
+                    token_id=token_id,
+                    side=side,
+                    entry_price=price,
+                    shares=shares,
+                    cost_basis=size_usd,
+                    order_id=order_id,
+                    model_fair_value=model_fv,
+                    city=city,
+                    tp_price=tp,
+                    sl_price=sl,
+                )
+                print(f"         → Position: TP=${tp:.3f} SL=${sl:.3f}")
+            except sqlite3.IntegrityError:
+                # Duplicate position — order was placed but position already
+                # exists from a previous cycle. Not an error, just dedup.
+                log.info(
+                    "Position already exists for %s %s %s %s — skipping",
+                    city,
+                    side,
+                    bucket,
+                    target_date,
+                )
+            except Exception as e:
+                log.error("Position creation failed (order already placed!): %s", e)
 
         return {
             "status": "placed",
@@ -768,13 +810,7 @@ def market_order(token_id, amount_usd, side, condition_id=None):
             f"spread=${book['spread']:.3f}"
         )
 
-    tick_size = "0.001"
-    if condition_id:
-        try:
-            tick_size = str(client.get_tick_size(condition_id))
-        except Exception:
-            pass
-
+    tick_size = "0.01"
     options = PartialCreateOrderOptions(tick_size=tick_size, neg_risk=True)
     order = client.create_market_order(
         MarketOrderArgs(

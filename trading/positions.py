@@ -174,18 +174,28 @@ class PositionManager:
         """Record a partial or full exit."""
         conn = self._conn()
         try:
+            # Guard: don't exit already-closed positions (prevents duplicate exits
+            # when risk monitor / intraday loop re-processes after scheduler restart)
+            pos = conn.execute(
+                "SELECT shares, cost_basis, status FROM positions WHERE id = ?",
+                [position_id],
+            ).fetchone()
+
+            if not pos or pos["status"] == "closed" or pos["shares"] <= 0.01:
+                log.warning(
+                    "Skipping exit on closed position #%d (status=%s, shares=%.2f)",
+                    position_id,
+                    pos["status"] if pos else "NOT_FOUND",
+                    pos["shares"] if pos else 0,
+                )
+                return
+
             conn.execute(
                 "INSERT INTO exits "
                 "(position_id, exit_type, exit_price, shares_exited, pnl, order_id) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 [position_id, exit_type, exit_price, shares_exited, pnl, order_id],
             )
-
-            # Update position shares and cost_basis proportionally
-            pos = conn.execute(
-                "SELECT shares, cost_basis FROM positions WHERE id = ?",
-                [position_id],
-            ).fetchone()
 
             remaining_shares = pos["shares"] - shares_exited
             if remaining_shares <= 0.01:

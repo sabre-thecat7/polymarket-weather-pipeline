@@ -275,7 +275,13 @@ def _run_xgb_shadow(run_id: str, all_dates: list, ols_results: dict):
     conn.close()
 
 
-def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) -> dict:
+def auto_execute(
+    mode: str = "dry",
+    trade_config: Optional[TradeConfig] = None,
+    model_cache: Optional[dict] = None,
+    skip_shared_steps: bool = False,
+    clob_client=None,
+) -> dict:
     """
     Main auto-execution loop. Runs the full pipeline:
 
@@ -289,6 +295,11 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
         mode: "dry" (log only), "live" (execute), "off" (skip)
         trade_config: Optional TradeConfig for bankroll, lead filter, etc.
             If None, defaults are constructed from config.BANKROLL / dry-run settings.
+        model_cache: Optional pre-fitted model cache {city: BayesianTempModel}.
+            If provided, skip model fitting (used by unified execution).
+        skip_shared_steps: If True, skip fills/reconciliation/redemption/risk monitor.
+            Used by auto_execute_unified() to avoid running shared steps twice.
+        clob_client: Optional pre-initialized CLOB client. If provided, skip client init.
 
     Returns summary dict with all actions taken.
     """
@@ -322,82 +333,74 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
 
     log.info("=== Autoexec [%s] run=%s ===", mode.upper(), run_id)
 
-    # Step 1+2: Check fills and resolutions
-    try:
-        tracker = FillTracker()
-        fill_result = tracker.run_all(dry_run=False)  # Always settle fills
-        summary["fills"] = {
-            "n_filled": fill_result["n_filled"],
-            "n_cancelled": fill_result["n_cancelled"],
-            "n_resolved": fill_result["n_resolved"],
-            "resolution_pnl": fill_result["total_resolution_pnl"],
-        }
-        if fill_result["n_filled"] or fill_result["n_resolved"]:
-            log.info(
-                "Fills: %d filled, %d resolved (pnl=$%.2f)",
-                fill_result["n_filled"],
-                fill_result["n_resolved"],
-                fill_result["total_resolution_pnl"],
-            )
-    except Exception as e:
-        log.error("Fill check failed: %s", e)
-        summary["fills"] = {"error": str(e)}
+    if not skip_shared_steps:
+        # Step 1+2: Check fills and resolutions
+        # LIVE: skip fill tracking — Data API is source of truth for positions.
+        # DRY: always run fill tracking to settle dry positions in DB.
+        if dry_run:
+            try:
+                tracker = FillTracker()
+                fill_result = tracker.run_all(dry_run=False)  # Always settle fills
+                summary["fills"] = {
+                    "n_filled": fill_result["n_filled"],
+                    "n_cancelled": fill_result["n_cancelled"],
+                    "n_resolved": fill_result["n_resolved"],
+                    "resolution_pnl": fill_result["total_resolution_pnl"],
+                }
+                if fill_result["n_filled"] or fill_result["n_resolved"]:
+                    log.info(
+                        "Fills: %d filled, %d resolved (pnl=$%.2f)",
+                        fill_result["n_filled"],
+                        fill_result["n_resolved"],
+                        fill_result["total_resolution_pnl"],
+                    )
+            except Exception as e:
+                log.error("Fill check failed: %s", e)
+                summary["fills"] = {"error": str(e)}
+        else:
+            log.debug("Live mode: skipping fill tracking (Data API is source of truth)")
 
-    # Step 2a: Position reconciliation — sync DB with CLOB reality
-    if not dry_run:
+        # Step 2a: Position reconciliation — REMOVED for live.
+        # Data API IS the reconciled truth. No DB sync needed.
+        # reconcile.py kept as diagnostic-only CLI tool.
+
+        # Step 2b: Redeem winning positions (live mode only)
+        # Now uses Data API redeemable discovery (see redeem.py)
+        if not dry_run:
+            try:
+                from trading.redeem import redeem_all
+
+                redeem_result = redeem_all(dry_run=False)
+                summary["redemptions"] = {
+                    "n_redeemable": redeem_result["n_redeemable"],
+                    "n_redeemed": sum(
+                        1
+                        for r in redeem_result.get("results", [])
+                        if r.get("status") == "confirmed"
+                    ),
+                }
+                if redeem_result["n_redeemable"]:
+                    log.info(
+                        "Redemptions: %d redeemable, %d confirmed",
+                        redeem_result["n_redeemable"],
+                        summary["redemptions"]["n_redeemed"],
+                    )
+            except Exception as e:
+                log.error("Redemption check failed: %s", e)
+
+        # Step 3: Risk monitor — TP/SL/trailing on open positions
+        # Live: reads Data API positions. Dry: reads DB positions.
         try:
-            from trading.reconcile import reconcile_positions
+            from trading.risk import RiskMonitor
 
-            recon = reconcile_positions(dry_run=False)
-            if recon["n_orphans"] or recon["n_discrepancies"]:
-                log.warning(
-                    "Reconciliation: %d orphans imported, %d discrepancies fixed",
-                    recon["n_orphans"],
-                    recon["n_discrepancies"],
-                )
-            summary["reconciliation"] = {
-                "orphans": recon["n_orphans"],
-                "discrepancies": recon["n_discrepancies"],
-                "fixed": recon["n_fixed"],
-            }
+            monitor = RiskMonitor()
+            risk_results = monitor.monitor_all(dry_run=dry_run)
+            actions = [r["action"] for r in risk_results if r["action"] != "hold"]
+            summary["risk_actions"] = actions
+            if actions:
+                log.info("Risk monitor: %s", ", ".join(actions))
         except Exception as e:
-            log.error("Position reconciliation failed: %s", e)
-
-    # Step 2b: Redeem winning positions (live mode only)
-    if not dry_run:
-        try:
-            from trading.redeem import redeem_all
-
-            redeem_result = redeem_all(dry_run=False)
-            summary["redemptions"] = {
-                "n_redeemable": redeem_result["n_redeemable"],
-                "n_redeemed": sum(
-                    1 for r in redeem_result.get("results", []) if r.get("status") == "confirmed"
-                ),
-            }
-            if redeem_result["n_redeemable"]:
-                log.info(
-                    "Redemptions: %d redeemable, %d confirmed",
-                    redeem_result["n_redeemable"],
-                    summary["redemptions"]["n_redeemed"],
-                )
-        except Exception as e:
-            log.error("Redemption check failed: %s", e)
-
-    # Step 3: Risk monitor — TP/SL/trailing on open positions
-    try:
-        from trading.risk import RiskMonitor
-
-        monitor = RiskMonitor()
-        # Risk monitor executes exits even in dry autoexec mode,
-        # because TP/SL should always be enforced once positions exist
-        risk_results = monitor.monitor_all(dry_run=dry_run)
-        actions = [r["action"] for r in risk_results if r["action"] != "hold"]
-        summary["risk_actions"] = actions
-        if actions:
-            log.info("Risk monitor: %s", ", ".join(actions))
-    except Exception as e:
-        log.error("Risk monitor failed: %s", e)
+            log.error("Risk monitor failed: %s", e)
 
     # Step 3b: HRRR Morning Play (D-0 high-confidence)
     try:
@@ -414,7 +417,7 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
     # Step 4: Risk gate check before new orders (moved above live tracker)
     pm = PositionManager()
     risk = RiskLimits(position_mgr=pm, daily_loss_cap=trade_config.daily_loss_cap)
-    can_trade, reason = risk.can_trade()
+    can_trade, reason = risk.can_trade(mode=mode)
     if not can_trade:
         log.info("Risk gate blocked: %s", reason)
         summary["risk_blocked"] = reason
@@ -505,20 +508,22 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
     from models.signals import _load_city_deployed_capital, generate_signals
     from trading.executor import _get_clob_client, execute_signal
 
-    client = None
-    try:
-        client = _get_clob_client()
-    except Exception as e:
-        if not dry_run:
-            log.error("CLOB client init failed: %s", e)
-            summary["clob_error"] = str(e)
-            _log_autoexec(run_id, mode, summary)
-            return summary
-        else:
-            log.info("CLOB client unavailable in dry-run (spread checks skipped): %s", e)
+    client = clob_client
+    if client is None:
+        try:
+            client = _get_clob_client()
+        except Exception as e:
+            if not dry_run:
+                log.error("CLOB client init failed: %s", e)
+                summary["clob_error"] = str(e)
+                _log_autoexec(run_id, mode, summary)
+                return summary
+            else:
+                log.info("CLOB client unavailable in dry-run (spread checks skipped): %s", e)
 
     # Cache fitted models per city — fit once, reuse for all dates.
-    model_cache = {}
+    if model_cache is None:
+        model_cache = {}
 
     loop_deployed_by_date = {}  # Track portfolio spend per market_date within this loop
     loop_deployed_by_city_date = {}  # Track per-city spend per market_date
@@ -616,7 +621,7 @@ def auto_execute(mode: str = "dry", trade_config: Optional[TradeConfig] = None) 
         ols_results_for_xgb[(city, target_date)] = result
 
         # Re-check risk gate (may have changed after earlier orders)
-        can_trade, reason = risk.can_trade()
+        can_trade, reason = risk.can_trade(mode=mode)
         if not can_trade:
             log.info("Risk gate blocked mid-loop: %s", reason)
             break
@@ -731,6 +736,215 @@ def auto_execute_live() -> dict:
     return auto_execute("live", trade_config=tc)
 
 
+def auto_execute_unified() -> dict:
+    """Unified dry + live execution in a single pass.
+
+    Shares expensive operations (model fitting, fill tracking, risk monitor)
+    while maintaining full isolation between modes:
+    - Separate budget tracking (dry counts dry_run orders, live counts placed/filled)
+    - Separate dedup (dry_run status not in live dedup set, and vice versa)
+    - Separate risk gates (different daily_loss_cap per mode)
+    - CLOB failure aborts live but dry continues
+
+    Execution order: shared steps → dry signals+orders → live signals+orders.
+    Dry runs first since it has no CLOB side effects.
+    """
+    from models.bayesian_temp import BayesianTempModel
+    from trading.executor import _get_clob_client
+
+    run_id = datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d_%H%M%S")
+    log.info("=== Autoexec UNIFIED run=%s ===", run_id)
+
+    result = {"run_id": run_id, "dry": None, "live": None}
+
+    # ── Step 1: Shared infrastructure (run once) ──────────────────────
+    # Fill tracking, reconciliation, redemption, risk monitor
+    # Run with live mode if enabled, so CLOB exits actually fire.
+    live_enabled = os.environ.get("LIVE_MODE", "").lower() == "true"
+
+    # Get CLOB client once — needed for live execution + spread checks
+    client = None
+    try:
+        client = _get_clob_client()
+    except Exception as e:
+        if live_enabled:
+            log.error("CLOB client failed — live disabled for this run: %s", e)
+            live_enabled = False
+        else:
+            log.info("CLOB client unavailable (spread checks skipped): %s", e)
+
+    # ── Shared steps ────────────────────────────────────────────────
+    # Fill tracking: dry-run only (settles DB positions).
+    # Live positions tracked by Data API — no fill tracking needed.
+    try:
+        tracker = FillTracker()
+        fill_result = tracker.run_all(dry_run=False)
+        if fill_result["n_filled"] or fill_result["n_resolved"]:
+            log.info(
+                "Fills: %d filled, %d resolved (pnl=$%.2f)",
+                fill_result["n_filled"],
+                fill_result["n_resolved"],
+                fill_result["total_resolution_pnl"],
+            )
+    except Exception as e:
+        log.error("Fill check failed: %s", e)
+
+    # Redemption (live only) — uses Data API redeemable discovery
+    if live_enabled and client:
+        try:
+            from trading.redeem import redeem_all
+
+            redeem_result = redeem_all(dry_run=False)
+            if redeem_result["n_redeemable"]:
+                log.info("Redemptions: %d redeemable", redeem_result["n_redeemable"])
+        except Exception as e:
+            log.error("Redemption failed: %s", e)
+
+    # Risk monitor — live reads Data API positions, dry reads DB
+    try:
+        from trading.risk import RiskMonitor
+
+        monitor = RiskMonitor()
+        risk_results = monitor.monitor_all(dry_run=not live_enabled)
+        actions = [r["action"] for r in risk_results if r["action"] != "hold"]
+        if actions:
+            log.info("Risk monitor: %s", ", ".join(actions))
+    except Exception as e:
+        log.error("Risk monitor failed: %s", e)
+
+    # ── Step 2: Pre-fit models (shared, expensive) ────────────────────
+    trade_cities = _get_trade_enabled_cities()
+    shared_model_cache = {}
+
+    for city in trade_cities:
+        try:
+            m = BayesianTempModel(city=city)
+            m.fit()
+            shared_model_cache[city] = m
+        except Exception as e:
+            log.error("Model fit failed for %s: %s", city, e)
+            shared_model_cache[city] = None
+
+    log.info(
+        "Model cache: %d/%d cities fitted",
+        sum(1 for v in shared_model_cache.values() if v),
+        len(trade_cities),
+    )
+
+    # ── Step 3: DRY execution ─────────────────────────────────────────
+    dry_config = TradeConfig(
+        mode="dry",
+        bankroll=config.BANKROLL,
+        max_lead_hours=MAX_LEAD_HOURS,
+        excluded_cities=set(),
+        daily_loss_cap=-500.0,
+        log_spreads=False,
+    )
+    log.info("Running DRY signals+orders...")
+    result["dry"] = auto_execute(
+        "dry",
+        trade_config=dry_config,
+        model_cache=shared_model_cache,
+        skip_shared_steps=True,
+        clob_client=client,
+    )
+    dry_orders = len(result["dry"].get("orders", []))
+    log.info("DRY complete: %d orders", dry_orders)
+
+    # ── Step 4: LIVE execution (if enabled) ───────────────────────────
+    if live_enabled and client:
+        try:
+            from trading.equity import get_effective_bankroll, log_equity_snapshot
+
+            equity = get_effective_bankroll(client)
+            log_equity_snapshot(equity)
+
+            log.info(
+                "Live equity: bankroll=$%.2f, pnl=$%.2f, cap=$%.2f",
+                equity["effective_bankroll"],
+                equity["live_pnl"],
+                equity["daily_loss_cap"],
+            )
+
+            live_config = TradeConfig(
+                mode="live",
+                bankroll=equity["effective_bankroll"],
+                max_lead_hours=config.LIVE_MAX_LEAD_HOURS,
+                excluded_cities=config.LIVE_EXCLUDED_CITIES,
+                daily_loss_cap=equity["daily_loss_cap"],
+                log_spreads=True,
+            )
+            log.info("Running LIVE signals+orders...")
+            result["live"] = auto_execute(
+                "live",
+                trade_config=live_config,
+                model_cache=shared_model_cache,
+                skip_shared_steps=True,
+                clob_client=client,
+            )
+            live_orders = len(result["live"].get("orders", []))
+            log.info("LIVE complete: %d orders", live_orders)
+        except Exception as e:
+            log.error("Live execution failed: %s", e)
+            result["live"] = {"mode": "live", "error": str(e)}
+
+    # ── Step 5: Audit — compare dry vs live for consistency ───────────
+    if result.get("live") and not result["live"].get("error"):
+        _audit_unified_orders(result["dry"], result["live"])
+
+    log.info(
+        "Unified complete: dry=%d live=%d orders",
+        len(result.get("dry", {}).get("orders", [])) if result.get("dry") else 0,
+        len(result.get("live", {}).get("orders", [])) if result.get("live") else 0,
+    )
+
+    return result
+
+
+def _audit_unified_orders(dry_result: dict, live_result: dict):
+    """Compare dry vs live orders for consistency. Log anomalies."""
+    dry_orders = {
+        (o["city"], o["date"], o["bucket"], o["side"]): o for o in dry_result.get("orders", [])
+    }
+    live_orders = {
+        (o["city"], o["date"], o["bucket"], o["side"]): o for o in live_result.get("orders", [])
+    }
+
+    # Orders in live but not dry (shouldn't happen — live has tighter lead filter)
+    live_only = set(live_orders.keys()) - set(dry_orders.keys())
+    if live_only:
+        for key in live_only:
+            o = live_orders[key]
+            log.warning(
+                "AUDIT: live-only order %s %s %s %s (edge=%+.1f%%) — no dry counterpart",
+                *key,
+                o.get("edge", 0) * 100,
+            )
+
+    # Orders in dry but not live (expected — dry has D-2 and more cities)
+    dry_only = set(dry_orders.keys()) - set(live_orders.keys())
+
+    # Orders in both — compare edges for divergence
+    shared = set(dry_orders.keys()) & set(live_orders.keys())
+    for key in shared:
+        d_edge = dry_orders[key].get("edge", 0)
+        l_edge = live_orders[key].get("edge", 0)
+        if abs(d_edge - l_edge) > 0.02:
+            log.warning(
+                "AUDIT: edge divergence %s %s %s %s: dry=%+.1f%% live=%+.1f%%",
+                *key,
+                d_edge * 100,
+                l_edge * 100,
+            )
+
+    log.info(
+        "AUDIT: %d shared, %d dry-only, %d live-only orders",
+        len(shared),
+        len(dry_only),
+        len(live_only),
+    )
+
+
 def _log_autoexec(run_id: str, mode: str, summary: dict):
     """Log autoexec run to collector_log for audit trail."""
     n_orders = len(summary.get("orders", []))
@@ -760,6 +974,34 @@ def _log_autoexec(run_id: str, mode: str, summary: dict):
 
 def main():
     # Determine mode: CLI flag > env var > default (dry)
+    if "--unified" in sys.argv:
+        config.setup_logging()
+        print("=== Auto-Execution [UNIFIED dry+live] ===\n")
+        result = auto_execute_unified()
+
+        # Print unified summary
+        print(f"\n{'=' * 50}")
+        print(f"Run: {result.get('run_id', '?')}  Mode: UNIFIED")
+        for mode_key in ("dry", "live"):
+            sub = result.get(mode_key)
+            if not sub or sub.get("error"):
+                print(f"  {mode_key.upper()}: {'error' if sub else 'skipped'}")
+                continue
+            orders = sub.get("orders", [])
+            signals = sub.get("signals", [])
+            print(f"  {mode_key.upper()}: {len(signals)} signals, {len(orders)} orders")
+            for o in orders:
+                print(
+                    f"    {o['side']:>3} {o['bucket']:<8} ${o['size_usd']:.2f} "
+                    f"(edge={o['edge']:+.1%}) → {o['status']}"
+                )
+        print()
+        pm = PositionManager()
+        pm.print_positions()
+        print()
+        RiskLimits(position_mgr=pm).print_status()
+        return
+
     if "--live" in sys.argv:
         mode = "live"
     elif "--dry" in sys.argv:

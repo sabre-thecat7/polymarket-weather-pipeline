@@ -4,6 +4,154 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-16s] — Data API as Source of Truth for Live Trading (V1 COMPLETE)
+
+### Architecture Change
+- **Live trading now reads from Polymarket Data API** instead of maintaining DB position state. Eliminates the positions/exits/fills/reconcile sync bugs that caused 3 incidents this week (83 phantom exits, $1,659 phantom loss, 8h trading block).
+- **Dry-run unchanged** — still uses DB (never touches Polymarket).
+
+### New Files
+- `trading/data_api.py` — `DataAPIClient` class wrapping `/positions`, `/closed-positions`, `/value`, `/activity` endpoints. Plus `tp_tracking` table functions for house money TP strategy.
+- `dashboard_live.py` — Standalone live trading dashboard on port 8061. Data API as primary source for positions, KPIs, equity. Decoupled from dry-run dashboard.
+
+### Changes Per File
+- **executor.py**: Live dedup checks Data API before DB. Live orders write `tp_tracking` instead of `positions` table. Fixed `condition_id` reference before assignment bug (would crash live mode).
+- **equity.py**: Live bankroll reads Data API positions for open value. DB fallback on error. Daily loss cap flat $500 (matches dry-run).
+- **redeem.py**: Live redeemable discovery via `get_positions(redeemable=True)`. CLOB resolution gate preserved.
+- **risk.py**: `monitor_all()` dispatches to `_monitor_live()` (Data API) or `_monitor_dry()` (DB). `can_trade(mode=)` and `check_daily_loss(mode=)` accept mode parameter. Live daily loss from Data API closed positions.
+- **autoexec.py**: Live path skips fill tracking and reconciliation (Data API is source of truth).
+- **dashboard_v2.py**: Live Trading tab removed (moved to dashboard_live.py). ~500 lines of dead code removed.
+- **dashboard_live.py**: KPIs from Data API: Total Portfolio (wallet + positions), Unrealized P&L, Realized P&L (closed positions), Today's P&L, Win Rate, Profit Factor.
+- **collectors/db.py**: Added `tp_tracking` table to schema.
+
+### Bug Fixes
+- **`condition_id` used before assignment in executor.py** — live dedup would crash with `NameError`. Moved assignment before Data API check.
+- **`get_portfolio_value()` parsing** — `/value` endpoint returns `[{user, value}]` list, not a plain dict. Fixed to handle list response.
+- **`get_daily_loss()` fix** — Activity feed doesn't carry P&L fields. Switched to closed positions filtered by today's timestamp.
+- **Tick size errors**: 47 errors on Mar 16 are historical (09:45–09:46, pre-fix scheduler). Zero tick size errors after fix deployed.
+
+### Tests
+- 41 new tests in `test_trading.py` (86 total, up from 45): `TestDataAPIClient` (16), `TestTPTracking` (6), `TestRiskMonitorLive` (9), `TestRiskLimitsMode` (6), `TestEquityDataAPI` (3), daily loss cap test updated.
+
+### Parity Check
+- 32 API positions, 8 DB positions (expected divergence — DB no longer tracks live)
+- 25 API-only (correct: Data API has all live positions, DB stopped receiving)
+- 1 DB-only (Lucknow D+1, not yet on CLOB)
+- 7 shared, 1 minor size mismatch (Dallas 48 shares, partial fill)
+
+### Live Portfolio (Data API)
+- 32 open positions, $757 position value, $2,087 wallet cash, **$2,844 total portfolio**
+- 8 closed positions, realized P&L **-$119.87**
+- Cost basis $1,053, unrealized P&L -$296
+
+---
+
+## [2026-03-16r] — Fix Duplicate Exits Blocking All Trading (Root Cause)
+
+### Critical Bug Fix
+- **Reconciliation reactivating closed positions** — `reconcile_positions()` blindly set `status='open'` for any position whose tokens still appeared on CLOB, including resolved-but-unredeemed positions. This caused a loop: risk monitor resolves position → reconciliation reactivates it → risk monitor resolves again → duplicate exit record. Every 3-min risk check × every 30-min reconciliation = exponential duplicates.
+- **83 phantom exits** inflated daily loss from **$-85** (real) to **$-1,659** (phantom), exceeding both dry ($-500) and live ($-169) caps. Both systems were blocked from trading for ~8 hours.
+- **Fix**: `reconcile.py` now skips positions with `status='closed'` — tokens remain on CLOB until CTF redemption, but we don't reactivate them.
+- **Cleanup**: Deleted 83 duplicate exit records, restored correct daily P&L.
+
+### Changelog 2026-03-16n Postmortem
+- The earlier duplicate exit fix (guard in `record_exit()`) was necessary but insufficient. It prevented re-exiting within the same risk check cycle, but couldn't prevent reconciliation from resetting position status between cycles.
+
+---
+
+## [2026-03-16q] — Fix CTF Redemption Resolution Gate
+
+### Critical Bug Fix
+- **CLOB `tokens[].winner` is the only reliable resolution indicator** — previous code used Gamma API `outcomePrices` which is set when outcome is KNOWN but BEFORE UMA Oracle calls `reportPayouts()` on-chain. Redemption txs submitted against pre-resolution markets returned $0 payout (tokens not burned, no-op for neg-risk).
+- **Replaced `_check_gamma_resolution()` with `_check_clob_resolution()`** — checks `tokens[].winner == True` AND `closed == True` before submitting redemption.
+- **Added Data API `redeemable=true` endpoint** — `_check_data_api_redeemable()` uses proxy wallet address for monitoring, no auth required.
+- **Added `no_payout` safety net** — if tx confirms but payout ≤ $0, mark as `no_payout` instead of `confirmed` to prevent double-counting.
+- **Key learning**: `redeemPositions()` on unresolved neg-risk conditions is a NO-OP — tokens are NOT burned, returns $0. Safe to call but wastes gas/relayer quota.
+
+### API Reference
+- Resolution check: `GET /markets/{conditionId}` → `tokens[].winner`
+- Redeemable positions: `GET https://data-api.polymarket.com/positions?user={proxy_wallet}&redeemable=true`
+- Portfolio: `GET https://data-api.polymarket.com/positions?user={proxy_wallet}`
+
+---
+
+## [2026-03-16p] — Skip Forecasts on Scheduler Restart
+
+### Bug Fix
+- **Open-Meteo rate limiting from restart bursts** — `run_all_once()` fired `collect_forecasts()` on every scheduler restart, sending 201 API requests (21 cities × 10+ models) in a 5-second burst. With 24 restarts on Mar 16 (debugging unified execution), this burned 4,824 extra requests — blowing through 94% of the 10K/day free tier and triggering 682 HTTP 429 errors across 20 minutes.
+- **Fix**: `run_all_once()` now skips forecasts by default. The 60-min scheduled cycle picks them up naturally. Pass `--with-forecasts` to force on startup.
+- **Budget math**: Normal ops use ~6,400/day (64% of quota). Each restart now costs 0 forecast requests instead of 201.
+- **V2 non-issue**: V2 smart polling checks freshness before fetching — no burst on startup by design.
+
+---
+
+## [2026-03-16o] — V2 Signal Engine Noise Filters (P1-P7)
+
+### V2 Improvement
+- **P1: Resolved market filter** — skip buckets where market price ≤0.02 or ≥0.98 (already settled)
+- **P2: Signal dedup** — emit once per (city, date, bucket, side) per session; re-emit only if market moves >5%
+- **P3: Consensus filter** — skip NO bets against >80% market consensus
+- **P4: Minimum size/shares** — enforce $1 min size and 5 shares minimum
+- **P5: Portfolio + per-city + per-signal budget caps** — track deployed capital, enforce 80% portfolio cap, per-city allocation, per-signal tier cap (T1 25%, T2 30%, T3 35%, T4 50%)
+- **P6: Max signals per city-date** — cap at 8 signals per city-date
+- **P7: Phantom edge filter** — block signals where model posterior collapsed (our_prob ≈ 0 or 1) producing artificial edge
+- **Result**: V2 signals reduced from 93,022/day to 69 (99.9% noise reduction). V1 match rate: 27/67 (40%)
+- **Constants added**: `_DEBOUNCE_SECONDS=300`, `_RESOLVED_MKT_FLOOR=0.02`, `_CONSENSUS_THRESHOLD=0.80`, `_MIN_SIZE_USD=1.0`, `_MIN_SHARES=5`, `_MAX_SIGNALS_PER_CITY_DATE=8`, `_MODEL_PROB_FLOOR=0.01`, `_MODEL_PROB_CEIL=0.99`
+
+---
+
+## [2026-03-16n] — Fix Duplicate Exits Inflating Risk Gate
+
+### Critical Bug Fix
+- **`record_exit()` allowed duplicate exits on closed positions** — Risk monitor and intraday exit logic re-processed already-closed positions on each 30-min cycle, creating duplicate exit records. No dedup guard existed in `positions.py`.
+- **48 duplicate exits** found on Mar 16, inflating daily loss from $-425 to $-1,480 ($904 phantom losses). This falsely blocked the risk gate, preventing all new orders.
+- **Fix**: Added status/shares guard in `record_exit()` — refuses to insert exits on positions with `status='closed'` or `shares <= 0.01`. Logs a warning instead.
+- **Cleanup**: Removed 48 duplicate exit records, restoring correct daily loss of $-425.23.
+
+---
+
+## [2026-03-16m] — Unified Dry+Live Execution
+
+### Architecture Change
+- **Unified `auto_execute_unified()`** replaces separate dry and live scheduler jobs with a single pass that shares model fitting across modes
+- **Model cache shared**: BayesianTempModel fitted once per city, reused for both dry and live signal generation (saves ~50% compute per 30-min cycle)
+- **Full mode isolation verified**: budget tracking, order dedup, risk gates, and position management are all mode-aware with zero cross-contamination
+- **Scheduler**: single `autoexec_unified` job replaces `autoexec` + `autoexec_live` jobs
+
+### Signal Parity Verified
+- 114/114 D-0+D-1 signals have identical edges (0.0000% mean difference)
+- 80 D-2 signals correctly dry-only (live max_lead_hours=24)
+- Zero live-only signals (no budget/dedup leakage)
+
+### Isolation Audit
+- **Budget**: dry ($17,708) and live ($834) tracked independently via `_load_deployed_capital(mode=...)`
+- **Dedup**: `execute_signal` checks `status IN ('placed','partial','filled')` — dry_run orders invisible to live dedup
+- **Risk gates**: Separate `RiskLimits` instances with different daily_loss_cap (-$500 dry, -8% equity live)
+- **CLOB failure**: Aborts live execution, dry continues without spread checks
+
+### Key Design
+- Execution order: shared steps (fills, reconciliation, redemption, risk monitor) → DRY signals+orders → LIVE signals+orders
+- `auto_execute()` accepts `model_cache`, `skip_shared_steps`, `clob_client` params for reuse
+- `_audit_unified_orders()` compares dry vs live orders after each run, logs anomalies
+- CLI: `python -m trading.autoexec --unified` for manual testing
+
+---
+
+## [2026-03-16l] — Fix Tick Size Default Breaking Live Orders
+
+### Critical Bug Fix
+- **Tick size default 0.001 → 0.01** — `_build_and_sign_order()` in `trading/executor.py` used `tick_size = "0.001"` as fallback when `client.get_tick_size()` failed. Most Polymarket weather markets require minimum 0.01. This caused **49 live orders to be rejected** with "invalid tick size (0.001), minimum for the market is 0.01", preventing **$1,881.60** from deploying.
+- The `execute_signal()` GTC path (line 421) and `fills.py` repricing (line 460) already had the correct 0.01 fallback — only the FOK market order path was broken.
+
+### Impact Analysis (Mar 15-17)
+- **49 orders rejected** across 16 cities — the winning trades that made dry run profitable never executed live
+- **Counterfactual Mar 16 P&L (resolved via market prices)**: +$502.20 (6W/4L) on $512 wagered
+- Key wins missed: Tel Aviv 19°C YES (+$167), Lucknow 33°C YES (+$132), Lucknow 32°C NO (+$128), Paris 13°C NO (+$52), Tel Aviv 20°C NO (+$69)
+- **31 Mar 17 orders still pending** ($1,370 at risk)
+- Combined with 44 orders blocked by penny-bid spread check, **93 total orders ($4,330) were prevented** from executing
+
+---
+
 ## [2026-03-16k] — Fix V2 International °C Hydration, Equity Fix, Dashboard Positions
 
 ### Critical Bug Fix (V2)

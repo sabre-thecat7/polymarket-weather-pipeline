@@ -374,7 +374,7 @@ class TestSpreadCheckDryRun:
 
 class TestTickSizeFallback:
     def test_tick_size_exception_uses_default(self):
-        """get_tick_size exception should fall back to 0.001, not crash."""
+        """get_tick_size exception should fall back to 0.01, not crash."""
         from trading.executor import execute_signal
 
         mock_client = MagicMock()

@@ -17,11 +17,13 @@ Usage:
     python -m trading.redeem --execute    # Redeem all winning positions
 """
 
+import json
 import logging
 import os
 import sqlite3
 import sys
 from typing import Optional
+from urllib.request import Request, urlopen
 
 from web3 import Web3
 
@@ -132,7 +134,7 @@ def find_redeemable_positions(db_path: Optional[str] = None) -> list[dict]:
                   AND ms.condition_id IS NOT NULL
                   AND ms.condition_id NOT IN (
                       SELECT condition_id FROM redemption_log
-                      WHERE status IN ('confirmed', 'pending', 'submitted')
+                      WHERE status IN ('confirmed', 'pending', 'submitted', 'no_payout')
                   )
             """).fetchall()
 
@@ -150,7 +152,7 @@ def find_redeemable_positions(db_path: Optional[str] = None) -> list[dict]:
               AND e.pnl > 0
               AND p.condition_id NOT IN (
                   SELECT condition_id FROM redemption_log
-                  WHERE status IN ('confirmed', 'pending', 'submitted')
+                  WHERE status IN ('confirmed', 'pending', 'submitted', 'no_payout')
               )
         """).fetchall()
 
@@ -229,7 +231,7 @@ def _get_relayer_client():
     """Initialize the Polymarket Relayer client for gasless transactions."""
     from py_builder_relayer_client.client import RelayClient
     from py_builder_signing_sdk.config import BuilderConfig
-    from py_builder_signing_sdk.models import BuilderApiKeyCreds
+    from py_builder_signing_sdk.sdk_types import BuilderApiKeyCreds
 
     from trading.executor import _get_private_key
 
@@ -394,6 +396,15 @@ def redeem_positions(
                 usdc_before,
                 usdc_after,
             )
+        elif payout is not None and payout <= 0 and final_status == "confirmed":
+            # Tx confirmed but no payout — UMA Oracle may not have finished.
+            # Don't mark as confirmed so it can be retried next cycle.
+            final_status = "no_payout"
+            log.warning(
+                "Redemption tx confirmed but payout=$%.2f — "
+                "UMA Oracle may not have called reportPayouts() yet",
+                payout,
+            )
 
         # Update all condition_ids
         for cid in condition_ids:
@@ -459,16 +470,183 @@ def _update_redemption(condition_id: str, status: str, **kwargs):
         conn.commit()
 
 
+PROXY_WALLET = None  # Lazily resolved from Keychain/env
+
+
+def _get_proxy_wallet() -> str:
+    """Get proxy wallet address (cached)."""
+    global PROXY_WALLET
+    if PROXY_WALLET:
+        return PROXY_WALLET
+    from trading.executor import _get_keychain_secret, _load_env
+
+    dotenv = _load_env()
+    PROXY_WALLET = (
+        os.environ.get("POLY_FUNDER")
+        or dotenv.get("POLY_FUNDER")
+        or _get_keychain_secret("polymarket", "funder")
+    )
+    return PROXY_WALLET
+
+
+def _check_clob_resolution(condition_ids: list[str], clob_client=None) -> list[str]:
+    """
+    Check CLOB API for on-chain resolution status.
+
+    The CLOB API indicates resolution via the `tokens` array: when a token
+    has `winner: True`, the market has fully resolved on-chain (UMA Oracle
+    completed, reportPayouts called on CTF contract).
+
+    Note: there is no top-level `resolved` field in the CLOB response.
+
+    Returns list of condition_ids that are confirmed resolved on-chain.
+    """
+    if not condition_ids:
+        return []
+
+    if clob_client is None:
+        from trading.executor import _get_clob_client
+
+        clob_client = _get_clob_client()
+
+    resolved = []
+    for cid in condition_ids:
+        try:
+            market = clob_client.get_market(cid)
+            if not market:
+                log.debug("CLOB: %s not found", cid[:16])
+                continue
+
+            tokens = market.get("tokens", [])
+            has_winner = any(t.get("winner") for t in tokens)
+            is_closed = market.get("closed", False)
+
+            if has_winner and is_closed:
+                resolved.append(cid)
+                winner = next((t["outcome"] for t in tokens if t.get("winner")), "?")
+                log.debug("CLOB: %s resolved, winner=%s", cid[:16], winner)
+            else:
+                log.debug(
+                    "CLOB: %s not resolved (closed=%s, has_winner=%s)",
+                    cid[:16],
+                    is_closed,
+                    has_winner,
+                )
+        except Exception as e:
+            log.debug("CLOB: %s check failed: %s", cid[:16], e)
+
+    return resolved
+
+
+def _check_data_api_redeemable() -> list[dict]:
+    """
+    Check Polymarket Data API for positions marked redeemable.
+
+    Returns list of dicts with conditionId, size, currentValue, title, outcome.
+    """
+    proxy_wallet = _get_proxy_wallet()
+    if not proxy_wallet:
+        log.warning("No proxy wallet configured, cannot check Data API")
+        return []
+
+    url = f"https://data-api.polymarket.com/positions?user={proxy_wallet}&redeemable=true"
+    try:
+        req = Request(url, headers={"User-Agent": "polymarket-trader/1.0"})
+        with urlopen(req, timeout=10) as resp:
+            positions = json.loads(resp.read().decode())
+    except Exception as e:
+        log.warning("Data API redeemable check failed: %s", e)
+        return []
+
+    return [
+        {
+            "conditionId": p.get("conditionId"),
+            "size": p.get("size", 0),
+            "currentValue": p.get("currentValue", 0),
+            "title": p.get("title", ""),
+            "outcome": p.get("outcome", ""),
+            "curPrice": p.get("curPrice", 0),
+        }
+        for p in positions
+        if p.get("size", 0) > 0
+    ]
+
+
 def redeem_all(dry_run: bool = True, clob_client=None) -> dict:
     """
     Find and redeem all winning positions.
 
+    Live: Data API discovery (redeemable=true) with CLOB resolution gate.
+    Dry: DB discovery (unchanged).
+
     Returns summary dict.
     """
+    # Live: try Data API first for redeemable discovery
+    if not dry_run:
+        try:
+            from trading.data_api import DataAPIClient
+
+            api = DataAPIClient()
+            api_redeemable = api.get_positions(redeemable=True)
+            if api_redeemable:
+                condition_ids = [
+                    p.get("conditionId")
+                    for p in api_redeemable
+                    if p.get("conditionId") and float(p.get("size", 0)) > 0
+                ]
+                condition_ids = list(set(cid for cid in condition_ids if cid))
+
+                log.info("Data API: %d redeemable positions", len(condition_ids))
+
+                if condition_ids:
+                    # Gate on CLOB resolution (tokens[].winner must be True)
+                    try:
+                        resolved_cids = _check_clob_resolution(condition_ids, clob_client)
+                        if not resolved_cids:
+                            log.debug(
+                                "Data API found %d redeemable but none resolved on-chain",
+                                len(condition_ids),
+                            )
+                            return {
+                                "n_redeemable": len(api_redeemable),
+                                "n_conditions": 0,
+                                "results": [],
+                            }
+                        condition_ids = resolved_cids
+                    except Exception as e:
+                        log.warning("CLOB resolution check failed, skipping redemption: %s", e)
+                        return {
+                            "n_redeemable": len(api_redeemable),
+                            "n_conditions": 0,
+                            "results": [],
+                        }
+
+                    for p in api_redeemable:
+                        cid = p.get("conditionId", "?")
+                        if cid in condition_ids:
+                            print(f"  Redeem: {p.get('title', '?')[:50]} (cid={cid[:16]}...)")
+
+                    results = redeem_positions(
+                        condition_ids, dry_run=False, clob_client=clob_client
+                    )
+                    return {
+                        "n_redeemable": len(api_redeemable),
+                        "n_conditions": len(condition_ids),
+                        "results": results,
+                    }
+
+                return {"n_redeemable": 0, "results": []}
+            else:
+                log.debug("Data API: no redeemable positions")
+                return {"n_redeemable": 0, "results": []}
+        except Exception as e:
+            log.warning("Data API redeemable check failed, falling back to DB: %s", e)
+            # Fall through to DB discovery below
+
     redeemable = find_redeemable_positions()
 
     if not redeemable:
-        log.info("No positions to redeem")
+        log.debug("No positions to redeem")
         return {"n_redeemable": 0, "results": []}
 
     # Deduplicate by condition_id
@@ -480,10 +658,40 @@ def redeem_all(dry_run: bool = True, clob_client=None) -> dict:
             condition_ids.append(cid)
             seen.add(cid)
 
+    # Gate: only redeem conditions fully resolved on-chain via UMA Oracle.
+    #
+    # Resolution flow: market closes → UMA proposal → 2h challenge period →
+    # reportPayouts() on CTF contract → redeemPositions() pays out.
+    #
+    # CLOB API `resolved` field is the ONLY reliable indicator that
+    # reportPayouts() has been called. Other signals are premature:
+    #   - Gamma outcomePrices: set when outcome is known, BEFORE on-chain resolution
+    #   - Data API redeemable: reflects expected state, not on-chain
+    #   - CTF payoutDenominator: may return non-zero for neg-risk wrappers
+    #
+    # Tokens are NOT burned by premature redeemPositions() calls (returns $0
+    # as no-op), but we avoid wasting Relayer txs.
+    if not dry_run:
+        try:
+            resolved_cids = _check_clob_resolution(condition_ids, clob_client)
+
+            if not resolved_cids:
+                log.debug(
+                    "Found %d redeemable but none resolved on-chain yet",
+                    len(condition_ids),
+                )
+                return {"n_redeemable": len(redeemable), "n_conditions": 0, "results": []}
+
+            condition_ids = resolved_cids
+        except Exception as e:
+            log.warning("CLOB resolution check failed, skipping redemption: %s", e)
+            return {"n_redeemable": len(redeemable), "n_conditions": 0, "results": []}
+
     log.info(
-        "Found %d redeemable positions (%d unique conditions)",
+        "Found %d redeemable positions (%d %s)",
         len(redeemable),
         len(condition_ids),
+        "resolved on-chain" if not dry_run else "from DB",
     )
 
     for pos in redeemable:
@@ -492,6 +700,8 @@ def redeem_all(dry_run: bool = True, clob_client=None) -> dict:
         bucket = pos.get("bucket", "?")
         side = pos.get("side", "?")
         cid = pos.get("condition_id", "?")
+        if cid not in condition_ids and not dry_run:
+            continue  # Skip unresolved
         prefix = "[DRY] " if dry_run else ""
         print(f"  {prefix}Redeem: {city} {date} {side} {bucket} (cid={cid[:16]}...)")
 

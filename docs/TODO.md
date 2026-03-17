@@ -1,26 +1,23 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-16f
+> Updated: 2026-03-16p
 > Status: Stage 6 (Online Validation / Dry-Run) → V2 build + XGBoost A/B → Stage 7 (Go-Live)
 > Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, prove XGBoost decorrelation, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
 > **Progress**: Waves 1-4e COMPLETE (36/52 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 36/52 tasks done, 16 remaining.
 > **Live pilot running**: $3K compounding, 20 cities, D-0/D-1. Dry-run ($10K) continues in parallel.
+> **Skip forecasts on restart (2026-03-16p)**: `run_all_once()` no longer fires `collect_forecasts()` on startup — saves 201 API calls per restart, prevents Open-Meteo 429 rate limiting. Use `--with-forecasts` to override.
+> **Unified dry+live execution (2026-03-16m)**: Single `autoexec_unified` scheduler job replaces separate dry/live jobs. Models fitted once per city, reused for both modes. 114/114 D-0+D-1 signals have identical edges. Full mode isolation verified (budget, dedup, risk gates). CLI: `python -m trading.autoexec --unified`.
+> **Duplicate exits bug fix (2026-03-16n)**: `record_exit()` allowed re-exiting closed positions. 48 phantom exits inflated daily loss by $904, falsely blocking risk gate. Fixed with status/shares guard.
+> **V2 noise filters (2026-03-16o)**: 7 filters (P1-P7) reduce V2 signals from 93K/day to 69 (99.9% noise cut). Dedup, budget caps, consensus, phantom edge.
+> **Tick size fix (2026-03-16l)**: Default 0.001→0.01 in `_build_and_sign_order()`. 49 live orders were rejected, $1,882 prevented from deploying.
 > **XGBoost Model B (2026-03-16d)**: Full implementation, shadow logging active, dashboard tab built. 8 audit bugs fixed (C1-C3 critical, H3/H5 high, M1-M3 medium). Walk-forward A/B: OLS MAE 1.02 vs XGBoost 1.17, r=0.734. OLS wins all 21 cities — XGBoost needs atmospheric features to unlock nonlinear advantage.
-> **P&L correction (2026-03-16d)**: Previous $56K figure used buggy formula. Correct P&L: +$27,474 (52% ROI on $52,900 wagered). All docs updated.
-> **Chicago timezone cleanup (2026-03-16d)**: 6 bogus Chicago >=36 YES orders invalidated (timezone bug caused previous-evening UTC obs to inflate max_so_far).
-> **XGBoost shadow pipeline (2026-03-16d)**: `_run_xgb_shadow()` in autoexec.py runs every cycle. `resolve_xgb_shadow()` in dry_pnl.py resolves against WU/station. Dashboard "OLS vs XGBoost" tab shows KPIs, cumulative P&L, disagreements. All 4 agents updated.
 > **Atmospheric backfill COMPLETE (2026-03-16f)**: 137K/179K nwp_forecasts rows backfilled with atmospheric data (76.5% coverage, 21 cities). XGBoost retrained: residual_std 2.34→2.26, error correlation r=0.726→0.607 (below 0.7 threshold). Decorrelation achieved — ensemble strategy now viable.
-> **Timezone audit (2026-03-16c)**: 14 CRITICAL/HIGH timezone bugs fixed across 12 files. All `datetime.now()` → timezone-aware. All SQL `date(obs_time)` → `date(obs_time, offset)`.
-> **D-0 freshness fix (2026-03-16c)**: predict_from_db() prefers freshest fetch_ts for D-0 (was using closest lead match). Chicago: 32.6→30.6°F.
-> **Global 3% min edge (2026-03-16c)**: MIN_EDGE=0.03 in signals.py. Filters noise trades across all tiers.
-> **International lotto NO filter (2026-03-16)**: Blocked lotto NO bets on °C cities (0/7 win rate, structurally -EV).
-> **Edge hardening (2026-03-16b)**: International D-0 min edge raised to 12%. Buenos Aires demoted to T4. Dallas promoted to T1. Live tracker moved behind risk gate.
+> **Timezone audit (2026-03-16c)**: 14 CRITICAL/HIGH timezone bugs fixed across 12 files. All `datetime.now()` → timezone-aware.
+> **Edge hardening (2026-03-16b)**: International D-0 min edge raised to 12%. Buenos Aires demoted to T4. Dallas promoted to T1.
 > **Executor bug fixes (2026-03-15)**: CRITICAL — autoexec was placing 0 orders (4 bugs fixed). 117 orders across 20/21 active cities.
-> **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models, pre-regression debiasing, HRRR 50% threshold, WU outlier cleanup. US MAE: Chicago -59%, Dallas -61%, NYC -25%.
-> **V1 vs V2 validation (2026-03-15)**: Models match 20/21 cities. V2 validated as running same algorithm.
-> **Spot-check tool (2026-03-15)**: Resolution source comparison in dry_pnl.py. 21 disagreements found.
+> **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models, pre-regression debiasing, HRRR 50% threshold, WU outlier cleanup.
 
 ---
 
@@ -246,9 +243,10 @@ Critical bugs found during comprehensive trading code audit. All fixed.
   - `config.py`: `LIVE_BANKROLL_START=3000`, `LIVE_COMPOUNDING=True`, `LIVE_MAX_LEAD_HOURS=24`, `LIVE_EXCLUDED_CITIES={"Hong Kong"}`, `LIVE_DAILY_LOSS_PCT=0.08`
   - `trading/equity.py`: Compounding bankroll from wallet USDC + realized P&L, logged to `live_equity_log` table
   - `trading/redeem.py`: Detects resolved winning positions, batches CTF redemptions via Polymarket Relayer (gasless). Builder API creds via 3-layer resolution (env/dotenv/Keychain). Tracked in `redemption_log` table.
-  - `trading/autoexec.py`: `TradeConfig` dataclass isolates dry/live (separate bankroll, lead filter, budget, loss cap). `run_auto_execute_live()` gated by `LIVE_MODE=true` env var.
+  - `trading/autoexec.py`: `TradeConfig` dataclass isolates dry/live (separate bankroll, lead filter, budget, loss cap). `auto_execute_unified()` runs both modes in single pass with shared model cache.
   - `trading/executor.py`: `spread_log` table records bid/ask at order time, fill slippage tracked by `fills.py`
-  - `scheduler.py`: Live loop runs every 30 min alongside dry-run. Redemption wired as Step 2b in live cycle.
+  - `scheduler.py`: Single `autoexec_unified` job (30 min) replaces separate dry+live jobs. Models fitted once, signals generated for both modes. Live gated by `LIVE_MODE=true`.
+  - `trading/positions.py`: `record_exit()` guards against re-exiting closed positions (prevents duplicate exit accumulation)
   - `dashboard_v2.py`: Top-level tabs for Dry Run / Live Trading with equity curve + spread analysis
   - Launchd plist updated: `LIVE_MODE=true` in `EnvironmentVariables`
   - Daily loss cap: 8% of effective equity (dynamic)

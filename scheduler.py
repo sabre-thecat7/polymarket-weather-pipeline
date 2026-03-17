@@ -100,6 +100,48 @@ def run_d0_fast():
         log.error("D-0 fast loop failed: %s", e)
 
 
+def run_risk_check():
+    """Fast risk monitor — runs every 3 min using snapshot prices already in DB.
+
+    Checks TP/SL and resolution for all open positions. No extra CLOB API calls
+    needed since market_collector just refreshed snapshots on the same 3-min cycle.
+
+    Live mode: executes exits (limit sells for TP, records resolved).
+    Dry mode: logs only.
+    """
+    try:
+        from trading.risk import RiskMonitor
+
+        live_mode = os.environ.get("LIVE_MODE", "false").lower() == "true"
+        monitor = RiskMonitor()
+        # Uses snapshot prices from DB (no price_fetcher = falls back to _price_from_snapshots)
+        results = monitor.monitor_all(price_fetcher=None, dry_run=not live_mode)
+        actions = [r for r in results if r.get("action") not in ("hold", "trail_update")]
+        if actions:
+            log.info(
+                "Risk check: %d actions (%s)",
+                len(actions),
+                ", ".join(f"#{r['position']['id']}:{r['action']}" for r in actions),
+            )
+
+        # Auto-redeem resolved winners (live mode only)
+        # Flow: snapshot → risk closes resolved positions → redeem claims payout at $1.00
+        if live_mode:
+            try:
+                from trading.redeem import redeem_all
+
+                result = redeem_all(dry_run=False)
+                n = result.get("n_redeemable", 0)
+                if n > 0:
+                    log.info(
+                        "Redeemed %d positions (%d conditions)", n, result.get("n_conditions", 0)
+                    )
+            except Exception as e:
+                log.error("Redemption failed: %s", e)
+    except Exception as e:
+        log.error("Risk check failed: %s", e)
+
+
 def run_auto_execute():
     """Auto-execution loop: fills + risk monitor + signal generation + orders."""
     try:
@@ -117,6 +159,23 @@ def run_auto_execute():
             )
     except Exception as e:
         log.error("Auto-execute failed: %s", e)
+
+
+def run_auto_execute_unified():
+    """Unified dry+live autoexec. Replaces separate dry/live jobs.
+
+    Shares model fitting across modes, runs dry then live signals in one pass.
+    Live is gated by LIVE_MODE=true (same as before).
+    """
+    try:
+        from trading.autoexec import auto_execute_unified
+
+        result = auto_execute_unified()
+        dry_orders = len(result.get("dry", {}).get("orders", []))
+        live_orders = len(result.get("live", {}).get("orders", []))
+        log.info("Unified autoexec: dry=%d live=%d orders", dry_orders, live_orders)
+    except Exception as e:
+        log.error("Unified autoexec failed: %s", e)
 
 
 def _check_exit_condition(side: str, signal: dict, max_so_far: float) -> str | None:
@@ -543,22 +602,31 @@ def run_wu_cross_check():
         log.error("WU cross-check failed: %s", e)
 
 
-def run_all_once():
-    """Run every collector once immediately."""
-    log.info("=== Running all collectors ===")
-    collect_forecasts()
+def run_all_once(include_forecasts: bool = False):
+    """Run collectors once on startup.
+
+    Forecasts are skipped by default to avoid burning Open-Meteo rate limit
+    (201 requests per burst, 10K/day free tier). The 60-min scheduled cycle
+    will pick them up. Pass --with-forecasts to force on startup.
+    """
+    log.info("=== Running startup collectors (forecasts=%s) ===", include_forecasts)
+    if include_forecasts:
+        collect_forecasts()
+    else:
+        log.info("Skipping forecasts on startup (use --with-forecasts to include)")
     collect_ensembles()
     collect_stations()
     collect_markets()
     collect_metar()
-    log.info("=== All collectors finished ===")
+    log.info("=== Startup collectors finished ===")
 
 
 def main():
     setup_logging()
     init_db()
 
-    run_all_once()
+    include_forecasts = "--with-forecasts" in sys.argv
+    run_all_once(include_forecasts=include_forecasts)
 
     if "--once" in sys.argv:
         return
@@ -571,15 +639,13 @@ def main():
         }
     )
 
-    autoexec_mode = os.environ.get("AUTOEXEC_MODE", "dry").lower()
-
     scheduler.add_job(collect_forecasts, "interval", minutes=60, id="forecasts")
     scheduler.add_job(collect_ensembles, "interval", hours=6, id="ensembles")
     scheduler.add_job(collect_stations, "interval", minutes=15, id="stations")
     scheduler.add_job(collect_markets, "interval", minutes=3, id="markets")
+    scheduler.add_job(run_risk_check, "interval", minutes=3, id="risk_check")
     scheduler.add_job(run_metar_intraday, "interval", minutes=2, id="metar_intraday")
-    scheduler.add_job(run_auto_execute, "interval", minutes=30, id="autoexec")
-    scheduler.add_job(run_auto_execute_live, "interval", minutes=30, id="autoexec_live")
+    scheduler.add_job(run_auto_execute_unified, "interval", minutes=30, id="autoexec_unified")
     scheduler.add_job(run_d0_fast, "interval", minutes=5, id="d0_fast")
     scheduler.add_job(
         run_hrrr_morning,
@@ -599,8 +665,7 @@ def main():
     )
     live_mode = os.environ.get("LIVE_MODE", "false").lower()
     log.info(
-        "  metar_intraday: every 2m | autoexec: every 30m (mode=%s) | d0_fast: every 5m | live: %s",
-        autoexec_mode,
+        "  metar_intraday: every 2m | risk_check: every 3m | autoexec_unified: every 30m (dry+live=%s) | d0_fast: every 5m",
         live_mode,
     )
     log.info(

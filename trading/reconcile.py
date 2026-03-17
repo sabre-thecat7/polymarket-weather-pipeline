@@ -218,7 +218,7 @@ def reconcile_positions(
     for asset_id, clob_data in clob_positions.items():
         shares = clob_data["shares"]
         cost = clob_data["cost"]
-        avg_price = cost / shares if shares > 0 else 0
+        avg_price = abs(cost) / abs(shares) if shares != 0 else 0
 
         # Check if this position exists in DB
         db_pos = db_positions_by_token.get(asset_id)
@@ -281,7 +281,17 @@ def reconcile_positions(
             ).fetchone()
 
             if existing:
-                # Reactivate the existing position with real data
+                # Don't reactivate closed positions — tokens may still show on CLOB
+                # for resolved-but-unredeemed markets. Reactivating causes infinite
+                # resolve→reactivate→resolve loops with duplicate exits.
+                if existing["status"] == "closed":
+                    log.debug(
+                        "Skipping closed position #%d (tokens still on CLOB, awaiting redemption)",
+                        existing["id"],
+                    )
+                    continue
+
+                # Reactivate cancelled/other positions with real data
                 conn.execute(
                     "UPDATE positions SET status = 'open', shares = ?, "
                     "cost_basis = ?, entry_price = ?, token_id = ?, "

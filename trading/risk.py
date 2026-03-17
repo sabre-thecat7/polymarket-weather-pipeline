@@ -29,6 +29,11 @@ from trading.positions import PositionManager
 log = logging.getLogger(__name__)
 
 
+# House money strategy constants (used by live Data API TP monitoring)
+HOUSE_MONEY_TP_MULT = 3.0  # Sell when price hits 3x entry (200% gain)
+HOUSE_MONEY_SELL_PCT = 0.50  # Sell 50% at TP (recovers 1.5x cost basis)
+
+
 def compute_initial_tp_sl(
     entry_price: float,
     model_fair_value: float,
@@ -183,13 +188,26 @@ class RiskMonitor:
         """
         Check all open positions and return actions.
 
+        Dispatches to _monitor_dry (DB positions) or _monitor_live (Data API).
+
         Args:
             price_fetcher: callable(token_id) -> float, returns current price.
                 If None, fetches from latest market_snapshots.
-            dry_run: if True, don't execute exits.
+            dry_run: if True, use DB positions and don't execute exits.
 
         Returns list of {position, action, result}.
         """
+        if not dry_run:
+            try:
+                return self._monitor_live(price_fetcher)
+            except Exception as e:
+                log.warning("Data API monitor failed, falling back to DB: %s", e)
+                return self._monitor_dry(price_fetcher, dry_run=False)
+
+        return self._monitor_dry(price_fetcher, dry_run=True)
+
+    def _monitor_dry(self, price_fetcher=None, dry_run=True) -> list[dict]:
+        """Monitor positions from DB (dry-run path, or live fallback)."""
         positions = self.pm.get_open_positions()
         if not positions:
             print("No open positions to monitor.")
@@ -245,6 +263,164 @@ class RiskMonitor:
                 results.append({"position": pos, "action": action, "result": result})
 
         return results
+
+    def _monitor_live(self, price_fetcher=None) -> list[dict]:
+        """
+        Monitor live positions via Data API.
+
+        Reads positions from Data API, checks TP via tp_tracking table,
+        and executes exits via CLOB sell orders.
+        """
+        from trading.data_api import DataAPIClient, has_tp_been_taken
+
+        api = DataAPIClient()
+        api_positions = api.get_positions()
+
+        if not api_positions:
+            print("No live positions (Data API).")
+            return []
+
+        results = []
+        for p in api_positions:
+            condition_id = (
+                p.get("proxyWalletAddress") and p.get("conditionId") or p.get("conditionId", "")
+            )
+            size = float(p.get("size", 0))
+            avg_price = float(p.get("avgPrice", 0))
+            cur_price = float(p.get("curPrice", 0))
+            side = p.get("outcome", "YES").upper()
+            token_id = p.get("asset", p.get("tokenId", ""))
+
+            if size <= 0 or avg_price <= 0:
+                continue
+
+            # Use price_fetcher if available (CLOB live price)
+            if price_fetcher and token_id:
+                try:
+                    cur_price = price_fetcher(token_id)
+                except Exception as e:
+                    log.warning("Price fetch failed for %s: %s", condition_id[:8], e)
+
+            pnl_pct = (cur_price - avg_price) / avg_price * 100 if avg_price > 0 else 0
+
+            # Check resolution
+            if cur_price >= 0.95:
+                print(
+                    f"  #{condition_id[:8]} {side} "
+                    f"entry=${avg_price:.3f} now=${cur_price:.3f} "
+                    f"({pnl_pct:+.0f}%)  → resolved: price ≥ $0.95"
+                )
+                results.append({"condition_id": condition_id, "action": "resolved"})
+                continue
+            if cur_price <= 0.05:
+                print(
+                    f"  #{condition_id[:8]} {side} "
+                    f"entry=${avg_price:.3f} now=${cur_price:.3f} "
+                    f"({pnl_pct:+.0f}%)  → resolved: price ≤ $0.05"
+                )
+                results.append({"condition_id": condition_id, "action": "resolved"})
+                continue
+
+            # Check house money TP
+            tp_target = avg_price * HOUSE_MONEY_TP_MULT
+            if cur_price >= tp_target and not has_tp_been_taken(condition_id):
+                print(
+                    f"  #{condition_id[:8]} {side} "
+                    f"entry=${avg_price:.3f} now=${cur_price:.3f} "
+                    f"({pnl_pct:+.0f}%)  → tp_partial: price ≥ {HOUSE_MONEY_TP_MULT}x entry"
+                )
+                result = self._execute_live_tp(condition_id, token_id, size, avg_price, cur_price)
+                results.append(
+                    {
+                        "condition_id": condition_id,
+                        "action": "tp_partial",
+                        "result": result,
+                    }
+                )
+                continue
+
+            # Hold
+            tp_status = "TP taken" if has_tp_been_taken(condition_id) else f"TP@${tp_target:.3f}"
+            print(
+                f"  #{condition_id[:8]} {side} "
+                f"entry=${avg_price:.3f} now=${cur_price:.3f} "
+                f"({pnl_pct:+.0f}%)  → hold ({tp_status})"
+            )
+            results.append({"condition_id": condition_id, "action": "hold"})
+
+        return results
+
+    def _execute_live_tp(
+        self,
+        condition_id: str,
+        token_id: str,
+        size: float,
+        avg_price: float,
+        cur_price: float,
+    ) -> dict:
+        """Execute a house money TP sell via GTC limit order at mid-price.
+
+        For neg-risk markets, the direct YES book has penny bids because
+        liquidity lives on the NO side. The CLOB matches YES sells against
+        NO buyers automatically. We use curPrice from Data API as the
+        effective price and place a limit sell near it.
+        """
+        sell_shares = round(size * HOUSE_MONEY_SELL_PCT, 2)
+        if sell_shares < 5:
+            return {"status": "skip", "reason": f"{sell_shares:.1f} shares below minimum 5"}
+
+        try:
+            from trading.executor import _get_clob_client
+
+            client = _get_clob_client()
+
+            # Use Data API curPrice as the reference (reflects neg-risk matching).
+            # Place limit sell slightly below to improve fill odds.
+            tick_size = 0.01
+            sell_price = round(round(cur_price / tick_size) * tick_size, 4)
+            # Floor at 1.5x entry to guarantee profit on TP
+            sell_price = max(sell_price, round(round((avg_price * 1.5) / tick_size) * tick_size, 4))
+            sell_price = min(sell_price, 0.99)
+
+            from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
+            from py_clob_client.order_builder.constants import SELL
+
+            order_args = OrderArgs(
+                token_id=token_id,
+                price=sell_price,
+                size=sell_shares,
+                side=SELL,
+            )
+            options = PartialCreateOrderOptions(
+                tick_size=str(tick_size),
+                neg_risk=True,
+            )
+            order = client.create_order(order_args, options=options)
+            resp = client.post_order(order, OrderType.GTC)
+            order_id = resp.get("orderID", resp.get("id", str(resp)))
+
+            pnl = (sell_price - avg_price) * sell_shares
+
+            # Mark TP as taken
+            from trading.data_api import mark_tp_taken
+
+            mark_tp_taken(condition_id, order_id)
+
+            log.info(
+                "Live TP: SELL %.0f shares of %s @ $%.3f, pnl=$%.2f (est)",
+                sell_shares,
+                condition_id[:8],
+                sell_price,
+                pnl,
+            )
+            print(
+                f"  → TP SELL {sell_shares:.0f} shares @ ${sell_price:.3f} "
+                f"(entry=${avg_price:.3f}, {sell_price / avg_price:.1f}x) order={order_id[:16]}"
+            )
+            return {"status": "placed", "pnl": pnl, "order_id": order_id, "price": sell_price}
+        except Exception as e:
+            log.error("Live TP sell failed for %s: %s", condition_id[:8], e)
+            return {"status": "exit_failed", "error": str(e)}
 
     def _execute_exit(self, pos: dict, action: str, current_price: float, dry_run: bool) -> dict:
         """Execute an exit action on a position."""
@@ -385,13 +561,16 @@ class RiskLimits:
         self.db_path = self.pm.db_path
         self._daily_loss_cap = daily_loss_cap if daily_loss_cap is not None else self.MAX_DAILY_LOSS
 
-    def can_trade(self) -> tuple[bool, str]:
+    def can_trade(self, mode: str = "dry") -> tuple[bool, str]:
         """
         Master gate check. Returns (allowed, reason).
         Call this before placing any new order.
+
+        Args:
+            mode: "dry" or "live". Live mode uses Data API for daily loss.
         """
         # Check 1: Daily loss limit
-        ok, reason = self.check_daily_loss()
+        ok, reason = self.check_daily_loss(mode=mode)
         if not ok:
             return False, reason
 
@@ -407,8 +586,29 @@ class RiskLimits:
 
         return True, "ok"
 
-    def check_daily_loss(self) -> tuple[bool, str]:
-        """Check if today's realized losses exceed the daily limit."""
+    def check_daily_loss(self, mode: str = "dry") -> tuple[bool, str]:
+        """Check if today's realized losses exceed the daily limit.
+
+        Args:
+            mode: "dry" uses exits table, "live" uses Data API activity.
+        """
+        # Live mode: try Data API first
+        if mode == "live":
+            try:
+                from trading.data_api import DataAPIClient
+
+                api = DataAPIClient()
+                daily_loss = api.get_daily_loss()
+                if daily_loss < self._daily_loss_cap:
+                    return False, (
+                        f"daily loss ${daily_loss:.2f} exceeds limit "
+                        f"${self._daily_loss_cap:.2f} (Data API)"
+                    )
+                return True, "ok"
+            except Exception as e:
+                log.warning("Data API daily loss check failed, falling back to DB: %s", e)
+
+        # Dry mode (or live fallback): use exits table
         today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout=5000")

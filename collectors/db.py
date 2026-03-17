@@ -251,6 +251,14 @@ CREATE TABLE IF NOT EXISTS xgb_signal_log (
 
 CREATE INDEX IF NOT EXISTS idx_xgb_signal_city_date ON xgb_signal_log(city, market_date);
 CREATE INDEX IF NOT EXISTS idx_xgb_signal_resolved ON xgb_signal_log(resolved);
+
+CREATE TABLE IF NOT EXISTS tp_tracking (
+    condition_id TEXT PRIMARY KEY,
+    original_size REAL NOT NULL,
+    entry_price REAL,
+    tp_taken_at TEXT,
+    tp_sell_order_id TEXT
+);
 """
 
 

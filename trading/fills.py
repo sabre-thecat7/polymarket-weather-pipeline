@@ -278,7 +278,12 @@ class FillTracker:
         return results
 
     def _update_position_fill(self, position_id: int, filled_shares: float, filled_usd: float):
-        """Update position with actual filled shares and cost basis."""
+        """Update position with actual filled shares, cost basis, and avg entry price.
+
+        CLOB-first: entry_price is updated to the weighted average fill price
+        (cost_basis / shares) so that TP levels reflect actual fill prices,
+        not the original order price.
+        """
         if filled_shares <= 0 or filled_usd <= 0:
             log.warning(
                 "Skipping position fill update #%d: shares=%.2f, usd=%.2f",
@@ -290,17 +295,27 @@ class FillTracker:
         try:
             conn = self.pm._conn()
             try:
+                avg_entry = filled_usd / filled_shares
+                # Recompute TP from actual avg fill price (house money: 3x avg entry)
+                from trading.risk import compute_initial_tp_sl
+
+                # We don't have model_fair_value here, but TP only depends on entry_price
+                tp, sl = compute_initial_tp_sl(avg_entry, avg_entry, "YES")
+
                 conn.execute(
                     "UPDATE positions SET shares = ?, cost_basis = ?, "
+                    "entry_price = ?, tp_price = ?, sl_price = ?, "
                     "updated_ts = datetime('now') WHERE id = ?",
-                    [filled_shares, filled_usd, position_id],
+                    [filled_shares, filled_usd, avg_entry, tp, sl, position_id],
                 )
                 conn.commit()
                 log.info(
-                    "Position #%d updated: %.0f shares, $%.2f",
+                    "Position #%d updated: %.0f shares, $%.2f, avg_entry=$%.4f, TP=$%.3f",
                     position_id,
                     filled_shares,
                     filled_usd,
+                    avg_entry,
+                    tp,
                 )
             finally:
                 conn.close()
@@ -457,11 +472,7 @@ class FillTracker:
 
             # Check if order is stale
             pct_gap = (best_ask - order_price) / best_ask
-            tick_size = 0.01  # default
-            try:
-                tick_size = float(client.get_tick_size(pos.get("condition_id", "")))
-            except Exception:
-                pass
+            tick_size = 0.01
             tick_gap = (best_ask - order_price) / tick_size if tick_size > 0 else 0
 
             if pct_gap < self.REPRICE_PCT_THRESHOLD and tick_gap < self.REPRICE_TICK_THRESHOLD:
@@ -743,9 +754,9 @@ class FillTracker:
                 return None
 
             # Check if price is at resolution extremes
-            if yes_price >= 0.95 or yes_price <= 0.05:
+            if yes_price >= 0.98 or yes_price <= 0.02:
                 # Snap to 0 or 1 for clean resolution
-                if yes_price >= 0.95:
+                if yes_price >= 0.98:
                     resolved_yes = 1.0
                 else:
                     resolved_yes = 0.0

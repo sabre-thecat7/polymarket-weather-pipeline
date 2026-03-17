@@ -23,9 +23,12 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     """
     Compute the live trading effective bankroll with compounding.
 
+    Data API-first: uses /positions for open position value and /value for
+    portfolio value. Falls back to DB if Data API is unavailable.
+
     1. Fetch wallet USDC balance via CLOB client (if available)
     2. Realized equity = LIVE_BANKROLL_START + SUM(pnl) from live orders
-    3. Open positions value = SUM(cost_basis) from active live positions
+    3. Open positions value from Data API (or DB fallback)
     4. effective_bankroll = min(wallet_balance, realized_equity) if wallet available
     5. daily_loss_cap = -(effective_bankroll * LIVE_DAILY_LOSS_PCT)
 
@@ -50,43 +53,69 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     live_pnl = get_live_pnl(db_path)
     realized_equity = config.LIVE_BANKROLL_START + live_pnl
 
-    # 3. Open positions value (cost basis for sizing, market value for equity)
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
-    try:
-        row = conn.execute(
-            """
-            SELECT COALESCE(SUM(cost_basis), 0) as cost,
-                   COUNT(*) as n
-            FROM positions
-            WHERE status IN ('open', 'partial_exit', 'pending')
-        """
-        ).fetchone()
-        open_positions_cost = float(row["cost"])
-        n_open = row["n"]
+    # 3. Open positions — Data API first, DB fallback
+    open_positions_cost = 0.0
+    open_positions_mkt_value = 0.0
+    n_open = 0
 
-        # Market value of positions (for accurate equity)
-        pos_rows = conn.execute(
-            """
-            SELECT p.side, p.shares, p.cost_basis,
-                   COALESCE(ms.yes_price, 0) as yes_price,
-                   COALESCE(ms.no_price, 0) as no_price
-            FROM positions p
-            LEFT JOIN (
-                SELECT condition_id, yes_price, no_price
-                FROM market_snapshots
-                GROUP BY condition_id HAVING MAX(fetch_ts)
-            ) ms ON p.condition_id = ms.condition_id
-            WHERE p.status IN ('open', 'partial_exit', 'pending')
-        """
-        ).fetchall()
-        open_positions_mkt_value = sum(
-            r["shares"] * (r["yes_price"] if r["side"] == "YES" else r["no_price"])
-            for r in pos_rows
+    try:
+        from trading.data_api import DataAPIClient
+
+        api = DataAPIClient()
+        api_positions = api.get_positions()
+        n_open = len(api_positions)
+
+        for p in api_positions:
+            size = float(p.get("size", 0))
+            avg_price = float(p.get("avgPrice", 0))
+            cur_value = float(p.get("currentValue", 0))
+            open_positions_cost += size * avg_price
+            open_positions_mkt_value += cur_value
+
+        log.debug(
+            "Equity via Data API: %d positions, cost=$%.2f, mkt=$%.2f",
+            n_open,
+            open_positions_cost,
+            open_positions_mkt_value,
         )
-    finally:
-        conn.close()
+    except Exception as e:
+        log.warning("Data API equity failed, falling back to DB: %s", e)
+        # DB fallback
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        try:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_basis), 0) as cost,
+                       COUNT(*) as n
+                FROM positions
+                WHERE status IN ('open', 'partial_exit', 'pending')
+            """
+            ).fetchone()
+            open_positions_cost = float(row["cost"])
+            n_open = row["n"]
+
+            pos_rows = conn.execute(
+                """
+                SELECT p.side, p.shares, p.cost_basis,
+                       COALESCE(ms.yes_price, 0) as yes_price,
+                       COALESCE(ms.no_price, 0) as no_price
+                FROM positions p
+                LEFT JOIN (
+                    SELECT condition_id, yes_price, no_price
+                    FROM market_snapshots
+                    GROUP BY condition_id HAVING MAX(fetch_ts)
+                ) ms ON p.condition_id = ms.condition_id
+                WHERE p.status IN ('open', 'partial_exit', 'pending')
+            """
+            ).fetchall()
+            open_positions_mkt_value = sum(
+                r["shares"] * (r["yes_price"] if r["side"] == "YES" else r["no_price"])
+                for r in pos_rows
+            )
+        finally:
+            conn.close()
 
     # 4. Effective bankroll (cash available for new orders)
     if wallet_balance is not None:
@@ -105,8 +134,8 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     else:
         total_equity = effective_bankroll + open_positions_mkt_value
 
-    # 5. Daily loss cap (negative value)
-    daily_loss_cap = -(effective_bankroll * config.LIVE_DAILY_LOSS_PCT)
+    # 5. Daily loss cap — flat $500 (same as dry-run)
+    daily_loss_cap = -500.0
 
     return {
         "wallet_balance": wallet_balance,
