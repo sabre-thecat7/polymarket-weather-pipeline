@@ -53,6 +53,50 @@ DEFAULT_BANKROLL = config.BANKROLL
 MAX_POSITION_PCT = 0.08
 
 
+CLOB_BASE = "https://clob.polymarket.com"
+
+
+def _get_clob_live_price(token_id: str, side: str) -> float | None:
+    """Fetch real-time price from CLOB /price endpoint (neg-risk aware).
+
+    Returns the best executable price for BUY side, accounting for
+    neg-risk cross-matching. Falls back to /midpoint if /price fails.
+    """
+    from urllib.request import Request, urlopen
+
+    headers = {"User-Agent": "polymarket-trader/1.0"}
+
+    # /price returns the best executable price for the given side
+    try:
+        url = f"{CLOB_BASE}/price?token_id={token_id}&side=BUY"
+        req = Request(url, headers=headers)
+        with urlopen(req, timeout=5) as resp:
+            import json
+
+            data = json.loads(resp.read())
+            price = float(data.get("price", 0))
+            if price > 0:
+                return price
+    except Exception:
+        pass
+
+    # Fallback: /midpoint
+    try:
+        url = f"{CLOB_BASE}/midpoint?token_id={token_id}"
+        req = Request(url, headers=headers)
+        with urlopen(req, timeout=5) as resp:
+            import json
+
+            data = json.loads(resp.read())
+            mid = float(data.get("mid", 0))
+            if mid > 0:
+                return mid
+    except Exception:
+        pass
+
+    return None
+
+
 _dotenv_cache: dict | None = None
 
 
@@ -463,21 +507,52 @@ def execute_signal(
 
     if side == "YES":
         token_id = token_yes
-        base_price = mkt_prob
-        # Add slippage tolerance to improve fill rate on GTC limit orders
-        price = round_to_tick(base_price * (1 + SLIPPAGE_PCT))
-        price = min(price, 0.99)  # Never pay more than $0.99 for a token
-        shares = round(size_usd / price, 2) if price > 0 else 0
     else:
         token_id = token_no
-        base_price = 1.0 - mkt_prob
-        price = round_to_tick(base_price * (1 + SLIPPAGE_PCT))
-        price = min(price, 0.99)
-        shares = round(size_usd / price, 2) if price > 0 else 0
 
     if not token_id:
         print(f"  SKIP {side} {bucket}: no {side} token ID (need collector update)")
         return None
+
+    # ── Fetch live price from CLOB (neg-risk aware) ──
+    # Raw order books show penny stubs for neg-risk markets. The CLOB /price
+    # and /midpoint endpoints return the real merged price across YES/NO matching.
+    book = {}
+    if client and not dry_run:
+        try:
+            live_price = _get_clob_live_price(token_id, side)
+            if live_price and live_price > 0:
+                base_price = live_price
+                print(f"  CLOB price: ${live_price:.3f} (snap=${mkt_prob:.3f})")
+
+                # Re-check edge at live price
+                model_prob = signal.get("our_prob", signal.get("model_prob", 0))
+                if side == "YES":
+                    live_edge = model_prob - live_price
+                else:
+                    live_edge = (1 - model_prob) - live_price
+
+                min_edge = signal.get("min_edge", 0.03)
+                if live_edge < min_edge:
+                    print(
+                        f"  SKIP {side} {bucket}: live edge {live_edge:+.1%} < {min_edge:.0%} "
+                        f"(price moved from ${mkt_prob:.3f} to ${live_price:.3f})"
+                    )
+                    return None
+
+                edge = live_edge
+            else:
+                base_price = mkt_prob if side == "YES" else 1.0 - mkt_prob
+        except Exception as e:
+            log.warning("CLOB price fetch failed for %s %s, using snapshot: %s", side, bucket, e)
+            base_price = mkt_prob if side == "YES" else 1.0 - mkt_prob
+    else:
+        base_price = mkt_prob if side == "YES" else 1.0 - mkt_prob
+
+    # Add slippage tolerance to improve fill rate on GTC limit orders
+    price = round_to_tick(base_price * (1 + SLIPPAGE_PCT))
+    price = min(price, 0.99)  # Never pay more than $0.99 for a token
+    shares = round(size_usd / price, 2) if price > 0 else 0
 
     MIN_SHARES = 5  # Polymarket minimum order size
     if shares < MIN_SHARES:
@@ -487,55 +562,32 @@ def execute_signal(
             print(f"  SKIP {side} {bucket}: {shares:.1f} shares below minimum {MIN_SHARES}")
         return None
 
-    # Check bid/ask spread before placing order.
-    # In dry-run: try to check spread for logging (non-blocking).
-    # In live: block on bad spread.
-    if client:
+    # Dry-run: check spread for logging (non-blocking)
+    if client and dry_run:
         ok, reason, book = check_spread(client, token_id, price, side, bucket)
-        if dry_run:
-            # Log spread check results but don't block
-            spread_status = "ok" if ok else f"would_block: {reason}"
-            log.info("Spread check [DRY] %s %s: %s", side, bucket, spread_status)
-            if book:
-                log.info(
-                    "  Book: bid=$%.3f ask=$%.3f spread=$%.3f",
-                    book.get("best_bid", 0),
-                    book.get("best_ask", 0),
-                    book.get("spread", 0),
-                )
-        else:
-            if not ok:
-                print(f"  BLOCKED {side} {bucket}: {reason}")
-                _log_order(
-                    target_date,
-                    bucket,
-                    side,
-                    price,
-                    size_usd,
-                    None,
-                    f"blocked: {reason}",
-                    city=city,
-                    edge=edge,
-                    lead_hours=lead_hours,
-                )
-                return {"status": "blocked", "reason": reason}
-            if book:
-                print(
-                    f"  Book: bid=${book['best_bid']:.3f} ask=${book['best_ask']:.3f} "
-                    f"spread=${book['spread']:.3f}"
-                )
-                if log_spreads:
-                    _log_spread(
-                        city,
-                        target_date,
-                        bucket,
-                        side,
-                        token_id,
-                        book.get("best_bid", 0),
-                        book.get("best_ask", 0),
-                        book.get("spread", 0),
-                        price,
-                    )
+        spread_status = "ok" if ok else f"would_block: {reason}"
+        log.info("Spread check [DRY] %s %s: %s", side, bucket, spread_status)
+        if book:
+            log.info(
+                "  Book: bid=$%.3f ask=$%.3f spread=$%.3f",
+                book.get("best_bid", 0),
+                book.get("best_ask", 0),
+                book.get("spread", 0),
+            )
+
+    # Live: log spread if we have book data
+    if not dry_run and book and log_spreads:
+        _log_spread(
+            city,
+            target_date,
+            bucket,
+            side,
+            token_id,
+            book.get("best_bid", 0),
+            book.get("best_ask", 0),
+            book.get("spread", 0),
+            price,
+        )
 
     print(
         f"  {'[DRY] ' if dry_run else ''}ORDER: {city:<10} {side} {bucket}  "

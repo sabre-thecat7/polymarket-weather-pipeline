@@ -1,0 +1,902 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Polymarket · Portfolio</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500&family=IBM+Plex+Sans:wght@300;400;500&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<style>
+  /* ── config ── */
+  :root {
+    --bg:       #0a0a0a;
+    --bg1:      #111111;
+    --bg2:      #161616;
+    --bg3:      #1e1e1e;
+    --border:   #2a2a2a;
+    --border2:  #333333;
+    --text:     #e8e8e8;
+    --muted:    #666666;
+    --muted2:   #888888;
+    --green:    #22c55e;
+    --green-bg: rgba(34,197,94,0.08);
+    --red:      #ef4444;
+    --red-bg:   rgba(239,68,68,0.08);
+    --amber:    #f59e0b;
+    --blue:     #3b82f6;
+    --mono:     'IBM Plex Mono', monospace;
+    --sans:     'IBM Plex Sans', sans-serif;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+
+  /* ── layout ── */
+  .app { max-width: 1400px; margin: 0 auto; padding: 24px 20px 60px; }
+
+  /* ── top bar ── */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 24px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-left { display: flex; align-items: center; gap: 16px; }
+  .logo { font-family: var(--mono); font-size: 12px; font-weight: 500; color: var(--muted2); letter-spacing: 0.12em; text-transform: uppercase; }
+  .logo span { color: var(--text); }
+
+  .status-pill {
+    display: flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 10px; color: var(--muted);
+    background: var(--bg2); border: 1px solid var(--border);
+    border-radius: 20px; padding: 3px 10px;
+  }
+  .status-dot { width: 6px; height: 6px; border-radius: 50%; }
+  .status-dot.live   { background: var(--green); animation: blink 2s infinite; }
+  .status-dot.loading { background: var(--amber); animation: blink 0.8s infinite; }
+  .status-dot.error  { background: var(--red); }
+  @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.3} }
+
+  .topbar-right { display: flex; align-items: center; gap: 12px; }
+  .wallet-badge {
+    font-family: var(--mono); font-size: 10px; color: var(--muted);
+    background: var(--bg2); border: 1px solid var(--border);
+    border-radius: 4px; padding: 4px 10px;
+  }
+  #last-updated { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+
+  /* ── config banner ── */
+  .config-banner {
+    background: rgba(245,158,11,0.06);
+    border: 1px solid rgba(245,158,11,0.2);
+    border-radius: 6px;
+    padding: 12px 16px;
+    margin-bottom: 20px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--amber);
+    display: none;
+  }
+  .config-banner.show { display: block; }
+  .config-banner code { background: rgba(245,158,11,0.1); padding: 1px 6px; border-radius: 3px; }
+
+  /* ── summary row ── */
+  .summary-row {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    margin-bottom: 16px;
+  }
+  .summary-cell {
+    background: var(--bg1);
+    padding: 14px 16px;
+  }
+  .sc-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-family: var(--mono); margin-bottom: 5px; }
+  .sc-value { font-size: 20px; font-weight: 400; font-family: var(--mono); color: var(--text); }
+  .sc-value.pos { color: var(--green); }
+  .sc-value.neg { color: var(--red); }
+  .sc-sub { font-size: 10px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+
+  /* ── filter bar ── */
+  .filter-bar {
+    display: flex; align-items: center; gap: 8px;
+    margin-bottom: 16px; flex-wrap: wrap;
+  }
+  .filter-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-family: var(--mono); }
+  .chip {
+    font-size: 11px; font-family: var(--mono);
+    padding: 4px 10px; border-radius: 3px;
+    border: 1px solid var(--border);
+    background: transparent; color: var(--muted2);
+    cursor: pointer; transition: all 0.15s; white-space: nowrap;
+  }
+  .chip:hover { border-color: var(--border2); color: var(--text); }
+  .chip.active { border-color: var(--border2); background: var(--bg2); color: var(--text); }
+  .chip.active.yes { border-color: rgba(34,197,94,0.4); color: var(--green); background: var(--green-bg); }
+  .chip.active.no  { border-color: rgba(239,68,68,0.4);  color: var(--red);   background: var(--red-bg); }
+  .sep { width: 1px; height: 14px; background: var(--border); margin: 0 4px; }
+
+  /* ── positions table ── */
+  .table-wrap {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    margin-bottom: 16px;
+  }
+  .table-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+  }
+  .table-title { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted2); }
+  #pos-count { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+
+  .positions-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  .positions-table th {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); font-weight: 400; font-family: var(--mono);
+    padding: 8px 12px; text-align: right;
+    background: var(--bg2); border-bottom: 1px solid var(--border);
+    cursor: pointer; user-select: none; white-space: nowrap;
+    transition: color 0.15s;
+  }
+  .positions-table th:first-child { text-align: left; }
+  .positions-table th:hover { color: var(--text); }
+  .positions-table th.sorted { color: var(--text); }
+  .sort-icon { display: inline-block; margin-left: 4px; font-size: 9px; opacity: 0.4; }
+  .sort-icon.on { opacity: 1; color: var(--green); }
+
+  .positions-table td {
+    padding: 10px 12px; font-family: var(--mono); font-size: 12px;
+    color: var(--text); text-align: right;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .positions-table td:first-child { text-align: left; font-family: var(--sans); }
+  .positions-table tr:last-child td { border-bottom: none; }
+  .positions-table tbody tr { transition: background 0.1s; }
+  .positions-table tbody tr:hover td { background: var(--bg2); }
+
+  .mkt-title { font-size: 12px; color: var(--text); }
+  .mkt-meta  { font-size: 10px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+
+  .side-pill {
+    display: inline-block; font-size: 10px; padding: 2px 7px;
+    border-radius: 2px; font-family: var(--mono); font-weight: 500;
+  }
+  .side-yes { background: var(--green-bg); color: var(--green); border: 1px solid rgba(34,197,94,0.2); }
+  .side-no  { background: var(--red-bg);   color: var(--red);   border: 1px solid rgba(239,68,68,0.2); }
+
+  .val-pos { color: var(--green); }
+  .val-neg { color: var(--red); }
+
+  .empty-state {
+    padding: 40px; text-align: center;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+
+  /* ── loading skeleton ── */
+  .skeleton {
+    background: var(--bg2);
+    border-radius: 3px;
+    animation: shimmer 1.5s infinite;
+  }
+  @keyframes shimmer {
+    0%   { opacity: 0.4; }
+    50%  { opacity: 0.8; }
+    100% { opacity: 0.4; }
+  }
+  .skel-row td { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+
+  /* ── charts row ── */
+  .charts-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+
+  .chart-panel {
+    border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden;
+    background: var(--bg1);
+  }
+  .chart-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+  }
+  .chart-title { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted2); }
+  .chart-meta  { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .chart-body { padding: 12px 14px 14px; }
+  .chart-legend { display: flex; gap: 14px; font-size: 11px; font-family: var(--mono); color: var(--muted); margin-bottom: 10px; }
+  .leg-dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; margin-right: 4px; vertical-align: middle; }
+  .chart-canvas-wrap { position: relative; height: 180px; }
+
+  /* ── kpi table ── */
+  .kpi-panel {
+    border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden;
+    background: var(--bg1);
+    margin-bottom: 16px;
+  }
+  .kpi-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+  }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); }
+  .kpi-cell {
+    padding: 12px 16px;
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+  .kpi-cell:nth-child(4n)     { border-right: none; }
+  .kpi-cell:nth-last-child(-n+4) { border-bottom: none; }
+  .kpi-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-family: var(--mono); margin-bottom: 4px; }
+  .kpi-value { font-size: 16px; font-weight: 400; font-family: var(--mono); color: var(--text); }
+  .kpi-value.pos { color: var(--green); }
+  .kpi-value.neg { color: var(--red); }
+  .kpi-sub { font-size: 10px; color: var(--muted); font-family: var(--mono); margin-top: 3px; }
+
+  /* ── error banner ── */
+  .error-banner {
+    background: rgba(239,68,68,0.06);
+    border: 1px solid rgba(239,68,68,0.2);
+    border-radius: 6px; padding: 12px 16px;
+    font-family: var(--mono); font-size: 11px; color: var(--red);
+    margin-bottom: 16px; display: none;
+  }
+  .error-banner.show { display: block; }
+
+  /* ── footer ── */
+  .footer {
+    margin-top: 32px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .footer-note { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .refresh-btn {
+    font-family: var(--mono); font-size: 11px;
+    padding: 6px 14px; border-radius: 4px;
+    border: 1px solid var(--border2);
+    background: transparent; color: var(--muted2);
+    cursor: pointer; transition: all 0.15s;
+  }
+  .refresh-btn:hover { border-color: var(--green); color: var(--green); }
+
+  @media (max-width: 900px) {
+    .summary-row { grid-template-columns: repeat(3, 1fr); }
+    .charts-row  { grid-template-columns: 1fr; }
+    .kpi-grid    { grid-template-columns: repeat(2, 1fr); }
+    .kpi-cell:nth-child(4n)     { border-right: 1px solid var(--border); }
+    .kpi-cell:nth-child(2n)     { border-right: none; }
+    .kpi-cell:nth-last-child(-n+4) { border-bottom: 1px solid var(--border); }
+    .kpi-cell:nth-last-child(-n+2) { border-bottom: none; }
+  }
+  @media (max-width: 600px) {
+    .summary-row { grid-template-columns: repeat(2, 1fr); }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ── Top Bar ── -->
+  <div class="topbar">
+    <div class="topbar-left">
+      <div class="logo"><span>Polymarket</span> · portfolio</div>
+      <div class="status-pill">
+        <div class="status-dot loading" id="status-dot"></div>
+        <span id="status-label">connecting</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="wallet-badge" id="wallet-badge">no wallet set</div>
+      <div id="last-updated">—</div>
+    </div>
+  </div>
+
+  <!-- ── Config Banner ── -->
+  <div class="config-banner show" id="config-banner">
+    Set your wallet address: edit <code>WALLET_ADDRESS</code> at the top of the &lt;script&gt; block,
+    or pass it as a URL param: <code>?wallet=0x...</code>
+  </div>
+
+  <!-- ── Error Banner ── -->
+  <div class="error-banner" id="error-banner"></div>
+
+  <!-- ── Summary Row ── -->
+  <div class="summary-row">
+    <div class="summary-cell">
+      <div class="sc-label">Deployed</div>
+      <div class="sc-value" id="s-deployed">—</div>
+      <div class="sc-sub" id="s-positions">— positions</div>
+    </div>
+    <div class="summary-cell">
+      <div class="sc-label">Portfolio value</div>
+      <div class="sc-value" id="s-value">—</div>
+    </div>
+    <div class="summary-cell">
+      <div class="sc-label">Open P&amp;L</div>
+      <div class="sc-value" id="s-opnl">—</div>
+      <div class="sc-sub" id="s-opnl-pct">—</div>
+    </div>
+    <div class="summary-cell">
+      <div class="sc-label">Realized P&amp;L</div>
+      <div class="sc-value" id="s-rpnl">—</div>
+    </div>
+    <div class="summary-cell">
+      <div class="sc-label">Total P&amp;L</div>
+      <div class="sc-value" id="s-total">—</div>
+    </div>
+  </div>
+
+  <!-- ── Filter Bar ── -->
+  <div class="filter-bar">
+    <span class="filter-label">City</span>
+    <div id="city-chips"></div>
+    <div class="sep"></div>
+    <span class="filter-label">Date</span>
+    <div id="date-chips"></div>
+    <div class="sep"></div>
+    <span class="filter-label">Side</span>
+    <span class="chip active" data-side="ALL" onclick="setSide(this)">All</span>
+    <span class="chip" data-side="YES" onclick="setSide(this)">YES</span>
+    <span class="chip" data-side="NO"  onclick="setSide(this)">NO</span>
+  </div>
+
+  <!-- ── Positions Table ── -->
+  <div class="table-wrap">
+    <div class="table-header">
+      <span class="table-title">Open Positions</span>
+      <span id="pos-count">—</span>
+    </div>
+    <div style="overflow-x:auto;">
+      <table class="positions-table">
+        <thead>
+          <tr>
+            <th style="width:30%;" onclick="sortBy('title')">Market <span class="sort-icon" id="si-title">↕</span></th>
+            <th style="width:7%;">Side</th>
+            <th onclick="sortBy('size')">Shares <span class="sort-icon" id="si-size">↕</span></th>
+            <th onclick="sortBy('avgPrice')">Avg cost <span class="sort-icon" id="si-avgPrice">↕</span></th>
+            <th onclick="sortBy('curPrice')">Current <span class="sort-icon" id="si-curPrice">↕</span></th>
+            <th onclick="sortBy('initialValue')">Cost basis <span class="sort-icon" id="si-initialValue">↕</span></th>
+            <th onclick="sortBy('currentValue')">Value <span class="sort-icon" id="si-currentValue">↕</span></th>
+            <th onclick="sortBy('cashPnl')">Open P&amp;L <span class="sort-icon" id="si-cashPnl">↕</span></th>
+            <th onclick="sortBy('percentPnl')">P&amp;L % <span class="sort-icon" id="si-percentPnl">↕</span></th>
+            <th onclick="sortBy('endDate')">Expires <span class="sort-icon" id="si-endDate">↕</span></th>
+          </tr>
+        </thead>
+        <tbody id="pos-tbody">
+          <tr class="skel-row"><td colspan="10"><div class="skeleton" style="height:14px;width:60%;"></div></td></tr>
+          <tr class="skel-row"><td colspan="10"><div class="skeleton" style="height:14px;width:45%;"></div></td></tr>
+          <tr class="skel-row"><td colspan="10"><div class="skeleton" style="height:14px;width:70%;"></div></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ── Charts ── -->
+  <div class="charts-row">
+    <div class="chart-panel">
+      <div class="chart-hdr">
+        <span class="chart-title">Daily P&amp;L</span>
+        <span class="chart-meta" id="daily-meta">last 14 sessions</span>
+      </div>
+      <div class="chart-body">
+        <div class="chart-legend">
+          <span><span class="leg-dot" style="background:#22c55e;"></span>Profit</span>
+          <span><span class="leg-dot" style="background:#ef4444;"></span>Loss</span>
+        </div>
+        <div class="chart-canvas-wrap"><canvas id="dailyChart"></canvas></div>
+      </div>
+    </div>
+    <div class="chart-panel">
+      <div class="chart-hdr">
+        <span class="chart-title">Cumulative P&amp;L</span>
+        <span class="chart-meta">realized + open</span>
+      </div>
+      <div class="chart-body">
+        <div class="chart-legend">
+          <span><span class="leg-dot" style="background:#22c55e;"></span>Cumulative</span>
+          <span><span class="leg-dot" style="background:#333;border:1px solid #555;"></span>Breakeven</span>
+        </div>
+        <div class="chart-canvas-wrap"><canvas id="cumulChart"></canvas></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── KPI Panel ── -->
+  <div class="kpi-panel">
+    <div class="kpi-hdr">
+      <span class="table-title">Strategy KPIs</span>
+      <span class="chart-meta" id="kpi-scope">computed from loaded positions</span>
+    </div>
+    <div class="kpi-grid" id="kpi-grid">
+      <div class="kpi-cell"><div class="kpi-label">Win rate</div><div class="kpi-value" id="k-winrate">—</div><div class="kpi-sub" id="k-winrate-sub">—</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Profit factor</div><div class="kpi-value" id="k-pf">—</div><div class="kpi-sub">gross win / gross loss</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Avg win</div><div class="kpi-value pos" id="k-avgwin">—</div><div class="kpi-sub">per position</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Avg loss</div><div class="kpi-value neg" id="k-avgloss">—</div><div class="kpi-sub">per position</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Win/loss ratio</div><div class="kpi-value" id="k-wlratio">—</div><div class="kpi-sub">avg win / avg loss</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Capital efficiency</div><div class="kpi-value" id="k-capeff">—</div><div class="kpi-sub">value / deployed</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Best position</div><div class="kpi-value pos" id="k-best">—</div><div class="kpi-sub" id="k-best-sub">—</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Worst position</div><div class="kpi-value neg" id="k-worst">—</div><div class="kpi-sub" id="k-worst-sub">—</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Total deployed</div><div class="kpi-value" id="k-deployed">—</div><div class="kpi-sub" id="k-deployed-sub">—</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Total value</div><div class="kpi-value" id="k-value">—</div><div class="kpi-sub">current market value</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Open P&amp;L</div><div class="kpi-value" id="k-opnl">—</div><div class="kpi-sub" id="k-opnl-sub">—</div></div>
+      <div class="kpi-cell"><div class="kpi-label">Realized P&amp;L</div><div class="kpi-value" id="k-rpnl">—</div><div class="kpi-sub">from closed positions</div></div>
+    </div>
+  </div>
+
+  <!-- ── Footer ── -->
+  <div class="footer">
+    <div class="footer-note">data · polymarket data-api · clob-api &nbsp;|&nbsp; ws-ready · phase 2</div>
+    <button class="refresh-btn" onclick="loadData()">↻ refresh</button>
+  </div>
+
+</div>
+
+<script>
+/* ═══════════════════════════════════════════════════
+   CONFIG — set your wallet address here
+   or pass ?wallet=0x... as a URL param
+   ═══════════════════════════════════════════════════ */
+const WALLET_ADDRESS = '0x3972638ddbde0C2dA58dC0F880ca85accE5Fa677';
+
+/* ═══════════════════════════════════════════════════
+   API CONFIG
+   ═══════════════════════════════════════════════════ */
+const DATA_API = 'https://data-api.polymarket.com';
+const CLOB_API = 'https://clob.polymarket.com';
+const CORS_PROXY = '';  // set if needed e.g. 'https://corsproxy.io/?'
+
+/* ═══════════════════════════════════════════════════
+   STATE
+   ═══════════════════════════════════════════════════ */
+let allPositions  = [];
+let allClosed     = [];
+let activeCity    = 'ALL';
+let activeDates   = new Set(['ALL']);
+let activeSide    = 'ALL';
+let sortKey       = 'cashPnl';
+let sortDir       = -1;
+let dailyChartInst, cumulChartInst;
+
+/* ═══════════════════════════════════════════════════
+   HELPERS
+   ═══════════════════════════════════════════════════ */
+function fmt$(v, sign = false) {
+  if (v === null || v === undefined || isNaN(v)) return '—';
+  const abs = Math.abs(v).toFixed(2);
+  if (sign) return (v >= 0 ? '+$' : '−$') + abs;
+  return (v < 0 ? '−$' : '$') + abs;
+}
+function fmtPct(v) {
+  if (v === null || v === undefined || isNaN(v)) return '—';
+  return (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1) + '%';
+}
+function fmtC(v) {
+  if (v === null || v === undefined || isNaN(v)) return '—';
+  return (v * 100).toFixed(1) + '¢';
+}
+function fmtDate(s) {
+  if (!s) return '—';
+  try { return new Date(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: '2-digit' }); }
+  catch { return s; }
+}
+
+/* Extract city name from "Will the highest temperature in {City} be ..." */
+function extractCity(title = '') {
+  const m = title.match(/temperature in (.+?) (?:be |on )/i);
+  if (m) return m[1];
+  return 'Other';
+}
+
+/* Extract date string YYYY-MM-DD from endDate or title */
+function extractDate(pos) {
+  if (pos.endDate) {
+    try { return new Date(pos.endDate).toISOString().slice(0, 10); } catch {}
+  }
+  const m = pos.title?.match(/(\w+\s+\d+)/);
+  return m ? m[1] : 'unknown';
+}
+
+function wallet() {
+  const p = new URLSearchParams(window.location.search).get('wallet');
+  return p || WALLET_ADDRESS;
+}
+
+/* ═══════════════════════════════════════════════════
+   FETCH
+   ═══════════════════════════════════════════════════ */
+async function fetchPositions(addr) {
+  /* Use local proxy to avoid CORS, fall back to direct Data API */
+  const proxyUrl = '/api/positions';
+  const directUrl = `${CORS_PROXY}${DATA_API}/positions?user=${addr}&limit=500&sizeThreshold=0.01`;
+  try {
+    const r = await fetch(proxyUrl);
+    if (r.ok) return r.json();
+  } catch {}
+  const r = await fetch(directUrl);
+  if (!r.ok) throw new Error(`Data API ${r.status}: ${r.statusText}`);
+  return r.json();
+}
+
+async function fetchClosedPositions(addr) {
+  const proxyUrl = '/api/closed-positions';
+  const directUrl = `${CORS_PROXY}${DATA_API}/closed-positions?user=${addr}&limit=500`;
+  try {
+    const r = await fetch(proxyUrl);
+    if (r.ok) return r.json();
+  } catch {}
+  try {
+    const r = await fetch(directUrl);
+    if (!r.ok) return [];
+    return r.json();
+  } catch { return []; }
+}
+
+/* ═══════════════════════════════════════════════════
+   LOAD
+   ═══════════════════════════════════════════════════ */
+async function loadData() {
+  const addr = wallet();
+
+  setStatus('loading', 'connecting');
+  hideError();
+
+  if (!addr || addr.length < 10) {
+    document.getElementById('config-banner').classList.add('show');
+    setStatus('error', 'no wallet');
+    loadDemo();
+    return;
+  }
+
+  document.getElementById('config-banner').classList.remove('show');
+  document.getElementById('wallet-badge').textContent = addr.slice(0, 6) + '...' + addr.slice(-4);
+
+  try {
+    const [positions, closed] = await Promise.all([
+      fetchPositions(addr),
+      fetchClosedPositions(addr),
+    ]);
+
+    allPositions = positions.map(p => ({
+      ...p,
+      _city: extractCity(p.title || ''),
+      _date: extractDate(p),
+    }));
+
+    allClosed = closed;
+
+    setStatus('live', 'live');
+    document.getElementById('last-updated').textContent =
+      'updated ' + new Date().toLocaleTimeString();
+
+    buildFilters();
+    renderAll();
+
+  } catch (err) {
+    setStatus('error', 'error');
+    showError(`Failed to load positions: ${err.message}. Check wallet address and CORS proxy if running locally.`);
+    loadDemo();
+  }
+}
+
+/* Demo data shown when no wallet / error */
+function loadDemo() {
+  allPositions = [
+    { title:'NYC high · Mar 18', outcome:'Yes', size:43.3, avgPrice:0.11, curPrice:0.19, initialValue:4.76, currentValue:8.23, cashPnl:3.47, percentPnl:72.9, realizedPnl:0, endDate:'2026-03-18T00:00:00Z', _city:'NYC', _date:'2026-03-18' },
+    { title:'NYC high · Mar 19', outcome:'Yes', size:28.0, avgPrice:0.14, curPrice:0.22, initialValue:3.92, currentValue:6.16, cashPnl:2.24, percentPnl:57.1, realizedPnl:0, endDate:'2026-03-19T00:00:00Z', _city:'NYC', _date:'2026-03-19' },
+    { title:'NYC high · Mar 20', outcome:'No',  size:15.5, avgPrice:0.31, curPrice:0.27, initialValue:4.81, currentValue:4.19, cashPnl:-0.62,percentPnl:-12.9,realizedPnl:0, endDate:'2026-03-20T00:00:00Z', _city:'NYC', _date:'2026-03-20' },
+    { title:'NYC high · Mar 21', outcome:'Yes', size:22.0, avgPrice:0.09, curPrice:0.13, initialValue:1.98, currentValue:2.86, cashPnl:0.88, percentPnl:44.4, realizedPnl:0, endDate:'2026-03-21T00:00:00Z', _city:'NYC', _date:'2026-03-21' },
+    { title:'CHI high · Mar 18', outcome:'Yes', size:30.0, avgPrice:0.17, curPrice:0.24, initialValue:5.10, currentValue:7.20, cashPnl:2.10, percentPnl:41.2, realizedPnl:0, endDate:'2026-03-18T00:00:00Z', _city:'CHI', _date:'2026-03-18' },
+    { title:'CHI high · Mar 19', outcome:'No',  size:18.0, avgPrice:0.28, curPrice:0.21, initialValue:5.04, currentValue:3.78, cashPnl:-1.26,percentPnl:-25.0,realizedPnl:0, endDate:'2026-03-19T00:00:00Z', _city:'CHI', _date:'2026-03-19' },
+    { title:'LAX high · Mar 18', outcome:'Yes', size:25.0, avgPrice:0.22, curPrice:0.31, initialValue:5.50, currentValue:7.75, cashPnl:2.25, percentPnl:40.9, realizedPnl:0, endDate:'2026-03-18T00:00:00Z', _city:'LAX', _date:'2026-03-18' },
+    { title:'LAX high · Mar 20', outcome:'Yes', size:20.0, avgPrice:0.13, curPrice:0.18, initialValue:2.60, currentValue:3.60, cashPnl:1.00, percentPnl:38.5, realizedPnl:0, endDate:'2026-03-20T00:00:00Z', _city:'LAX', _date:'2026-03-20' },
+  ];
+  allClosed = [];
+  buildFilters();
+  renderAll();
+}
+
+/* ═══════════════════════════════════════════════════
+   FILTERS
+   ═══════════════════════════════════════════════════ */
+function buildFilters() {
+  const cities = ['ALL', ...new Set(allPositions.map(p => p._city)).values()].sort((a,b) => a==='ALL'?-1:b==='ALL'?1:a.localeCompare(b));
+  const cityEl = document.getElementById('city-chips');
+  cityEl.innerHTML = cities.map(c =>
+    `<span class="chip ${activeCity===c?'active':''}" data-city="${c}">${c}</span>`
+  ).join(' ');
+  cityEl.querySelectorAll('.chip').forEach(el => el.onclick = () => setCity(el.dataset.city));
+
+  const dates = ['ALL', ...new Set(allPositions.map(p => p._date)).values()].sort();
+  document.getElementById('date-chips').innerHTML = dates.map(d => {
+    const label = d === 'ALL' ? 'All' : fmtDate(d + 'T00:00:00Z');
+    const isOn = activeDates.has(d) || (d === 'ALL' && activeDates.has('ALL'));
+    return `<span class="chip ${isOn?'active':''}" onclick="toggleDate('${d}')">${label}</span>`;
+  }).join(' ');
+}
+
+function setCity(c) { activeCity = c; buildFilters(); renderAll(); }
+
+function toggleDate(d) {
+  if (d === 'ALL') { activeDates = new Set(['ALL']); }
+  else {
+    activeDates.delete('ALL');
+    if (activeDates.has(d)) { activeDates.delete(d); if (!activeDates.size) activeDates.add('ALL'); }
+    else activeDates.add(d);
+  }
+  buildFilters();
+  renderAll();
+}
+
+function setSide(el) {
+  activeSide = el.dataset.side;
+  document.querySelectorAll('[data-side]').forEach(e => {
+    e.classList.toggle('active', e.dataset.side === activeSide);
+    e.className = e.className.replace(' yes','').replace(' no','');
+    if (e.classList.contains('active') && e.dataset.side !== 'ALL')
+      e.classList.add(e.dataset.side.toLowerCase());
+  });
+  renderAll();
+}
+
+function getFiltered() {
+  return allPositions.filter(p => {
+    if (activeCity !== 'ALL' && p._city !== activeCity) return false;
+    if (!activeDates.has('ALL') && !activeDates.has(p._date)) return false;
+    if (activeSide !== 'ALL' && p.outcome?.toUpperCase() !== activeSide) return false;
+    return true;
+  });
+}
+
+/* ═══════════════════════════════════════════════════
+   SORT
+   ═══════════════════════════════════════════════════ */
+function sortBy(key) {
+  if (sortKey === key) sortDir *= -1; else { sortKey = key; sortDir = -1; }
+  renderTable(getFiltered());
+  renderSortIcons();
+}
+function renderSortIcons() {
+  document.querySelectorAll('.sort-icon').forEach(el => { el.classList.remove('on'); el.textContent = '↕'; });
+  const el = document.getElementById('si-' + sortKey);
+  if (el) { el.classList.add('on'); el.textContent = sortDir === -1 ? '↓' : '↑'; }
+}
+
+/* ═══════════════════════════════════════════════════
+   RENDER
+   ═══════════════════════════════════════════════════ */
+function renderAll() {
+  const rows = getFiltered();
+  renderSummary(rows);
+  renderTable(rows);
+  renderCharts(rows);
+  renderKPIs(rows);
+}
+
+function renderSummary(rows) {
+  const deployed = rows.reduce((s, p) => s + (p.initialValue  || 0), 0);
+  const value    = rows.reduce((s, p) => s + (p.currentValue  || 0), 0);
+  const opnl     = rows.reduce((s, p) => s + (p.cashPnl       || 0), 0);
+  const rpnl     = allClosed.reduce((s, c) => s + parseFloat(c.realizedPnl || 0), 0);
+  const total    = opnl + rpnl;
+  const opct     = deployed ? (opnl / deployed * 100) : 0;
+
+  setText('s-deployed', fmt$(deployed));
+  setText('s-positions', rows.length + ' open · ' + allClosed.length + ' closed');
+  setText('s-value', fmt$(value));
+  setValColor('s-opnl', fmt$(opnl, true), opnl);
+  setText('s-opnl-pct', fmtPct(opct) + ' on deployed');
+  setValColor('s-rpnl', fmt$(rpnl, true), rpnl);
+  setValColor('s-total', fmt$(total, true), total);
+}
+
+function renderTable(rows) {
+  const sorted = [...rows].sort((a, b) => {
+    let av = a[sortKey], bv = b[sortKey];
+    if (av === undefined) av = '';
+    if (bv === undefined) bv = '';
+    if (typeof av === 'string') return sortDir * av.localeCompare(bv);
+    return sortDir * (bv - av);
+  });
+
+  document.getElementById('pos-count').textContent = sorted.length + ' shown';
+
+  const tbody = document.getElementById('pos-tbody');
+  if (!sorted.length) {
+    tbody.innerHTML = `<tr><td colspan="10" class="empty-state">No positions match the current filters.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = sorted.map(p => {
+    const side    = (p.outcome || 'Yes').toUpperCase() === 'YES' ? 'YES' : 'NO';
+    const pnlPos  = (p.cashPnl || 0) >= 0;
+    const curPos  = (p.curPrice || 0) >= (p.avgPrice || 0);
+    return `<tr>
+      <td>
+        <div class="mkt-title">${p.title || '—'}</div>
+        <div class="mkt-meta">${p._city} · ${fmtDate(p.endDate)}</div>
+      </td>
+      <td><span class="side-pill side-${side.toLowerCase()}">${side}</span></td>
+      <td>${(p.size || 0).toFixed(1)}</td>
+      <td>${fmtC(p.avgPrice)}</td>
+      <td class="${curPos?'val-pos':'val-neg'}">${fmtC(p.curPrice)}</td>
+      <td>${fmt$(p.initialValue)}</td>
+      <td>${fmt$(p.currentValue)}</td>
+      <td class="${pnlPos?'val-pos':'val-neg'}">${fmt$(p.cashPnl, true)}</td>
+      <td class="${pnlPos?'val-pos':'val-neg'}">${fmtPct(p.percentPnl)}</td>
+      <td>${fmtDate(p.endDate)}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderCharts(rows) {
+  /* Build daily P&L from closed positions (realized) + open positions (unrealized) */
+  const dailyMap = {};
+
+  /* Realized P&L by close date from closed positions */
+  allClosed.forEach(c => {
+    const ts = c.timestamp;
+    if (!ts) return;
+    const d = new Date(ts * 1000).toISOString().slice(0, 10);
+    dailyMap[d] = (dailyMap[d] || 0) + parseFloat(c.realizedPnl || 0);
+  });
+
+  /* Add today's unrealized P&L from open positions */
+  const today = new Date().toISOString().slice(0, 10);
+  const unrealized = rows.reduce((s, p) => s + (p.cashPnl || 0), 0);
+  dailyMap[today] = (dailyMap[today] || 0) + unrealized;
+
+  const days  = Object.keys(dailyMap).sort().slice(-14);
+  const pnls  = days.map(d => +dailyMap[d].toFixed(2));
+  const cumul = pnls.reduce((acc, v, i) => { acc.push(+((acc[i-1]||0)+v).toFixed(2)); return acc; }, []);
+  const labels = days.map(d => { const dt = new Date(d+'T12:00:00Z'); return dt.toLocaleDateString('en-US',{month:'short',day:'numeric'}); });
+
+  const tickCfg = { font:{ size:10, family:"'IBM Plex Mono', monospace" }, color:'#666', maxRotation:0 };
+  const gridCfg = { color:'rgba(255,255,255,0.04)' };
+  const ttCfg   = { backgroundColor:'#1a1a1a', titleColor:'#888', bodyColor:'#e8e8e8', borderColor:'#333', borderWidth:1, padding:8, cornerRadius:4 };
+
+  if (dailyChartInst) dailyChartInst.destroy();
+  dailyChartInst = new Chart(document.getElementById('dailyChart'), {
+    type: 'bar',
+    data: { labels, datasets: [{ data: pnls,
+      backgroundColor: pnls.map(v => v >= 0 ? 'rgba(34,197,94,0.6)' : 'rgba(239,68,68,0.6)'),
+      borderColor:     pnls.map(v => v >= 0 ? '#22c55e' : '#ef4444'),
+      borderWidth: 1, borderRadius: 3 }] },
+    options: { responsive:true, maintainAspectRatio:false,
+      plugins:{ legend:{display:false}, tooltip:{ ...ttCfg, callbacks:{ label: c=>(c.raw>=0?'+':'')+'$'+Math.abs(c.raw).toFixed(2) } } },
+      scales:{ x:{ ticks:{...tickCfg,autoSkip:true,maxTicksLimit:7}, grid:gridCfg },
+               y:{ ticks:{...tickCfg, callback: v=>(v>=0?'+':'')+'$'+Math.abs(v).toFixed(1)}, grid:gridCfg } } }
+  });
+
+  if (cumulChartInst) cumulChartInst.destroy();
+  cumulChartInst = new Chart(document.getElementById('cumulChart'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { data: cumul, borderColor:'#22c55e', borderWidth:1.5, pointRadius:2,
+        pointBackgroundColor: cumul.map(v=>v>=0?'#22c55e':'#ef4444'),
+        pointBorderColor:     cumul.map(v=>v>=0?'#22c55e':'#ef4444'),
+        fill:false, tension:0.35 },
+      { data: labels.map(()=>0), borderColor:'rgba(255,255,255,0.1)', borderWidth:1,
+        borderDash:[4,4], pointRadius:0, fill:false }
+    ]},
+    options: { responsive:true, maintainAspectRatio:false,
+      plugins:{ legend:{display:false}, tooltip:{ ...ttCfg, filter:i=>i.datasetIndex===0, callbacks:{ label: c=>(c.raw>=0?'+':'')+'$'+Math.abs(c.raw).toFixed(2) } } },
+      scales:{ x:{ ticks:{...tickCfg,autoSkip:true,maxTicksLimit:7}, grid:gridCfg },
+               y:{ ticks:{...tickCfg, callback: v=>(v>=0?'+':'')+'$'+Math.abs(v).toFixed(1)}, grid:gridCfg } } }
+  });
+}
+
+function renderKPIs(rows) {
+  const deployed = rows.reduce((s,p)=>s+(p.initialValue||0),0);
+  const value    = rows.reduce((s,p)=>s+(p.currentValue||0),0);
+  const opnl     = rows.reduce((s,p)=>s+(p.cashPnl||0),0);
+  const rpnl     = allClosed.reduce((s,c)=>s+parseFloat(c.realizedPnl||0),0);
+
+  const winners = rows.filter(p=>(p.cashPnl||0)>=0);
+  const losers  = rows.filter(p=>(p.cashPnl||0)<0);
+  const winRate = rows.length ? (winners.length/rows.length*100) : 0;
+  const avgWin  = winners.length ? winners.reduce((s,p)=>s+(p.cashPnl||0),0)/winners.length : 0;
+  const avgLoss = losers.length  ? Math.abs(losers.reduce((s,p)=>s+(p.cashPnl||0),0)/losers.length) : 0;
+  const grossW  = winners.reduce((s,p)=>s+(p.cashPnl||0),0);
+  const grossL  = Math.abs(losers.reduce((s,p)=>s+(p.cashPnl||0),0));
+  const pf      = grossL ? (grossW/grossL) : grossW > 0 ? Infinity : 0;
+  const wlRatio = avgLoss ? (avgWin/avgLoss) : 0;
+  const capEff  = deployed ? (value/deployed*100) : 0;
+
+  const best  = rows.length ? rows.reduce((a,b)=>(b.cashPnl||0)>(a.cashPnl||0)?b:a) : null;
+  const worst = rows.length ? rows.reduce((a,b)=>(b.cashPnl||0)<(a.cashPnl||0)?b:a) : null;
+
+  document.getElementById('kpi-scope').textContent = `${rows.length} positions · ${activeCity === 'ALL' ? 'all cities' : activeCity}`;
+
+  setValColor('k-winrate',     winRate.toFixed(1)+'%', winRate - 50);
+  setText('k-winrate-sub', `${winners.length}W / ${losers.length}L of ${rows.length}`);
+  setValColor('k-pf',          pf === Infinity ? '∞' : pf.toFixed(2), pf - 1);
+  setValColor('k-avgwin',      fmt$(avgWin, true), avgWin);
+  setValColor('k-avgloss',     '−$'+avgLoss.toFixed(2), -1);
+  setValColor('k-wlratio',     wlRatio.toFixed(2)+'×', wlRatio - 1);
+  setValColor('k-capeff',      capEff.toFixed(1)+'%', capEff - 100);
+  setValColor('k-best',        best ? fmt$(best.cashPnl, true) : '—', best ? best.cashPnl : 0);
+  setText('k-best-sub',        best ? (best.title||'').slice(0,28) : '—');
+  setValColor('k-worst',       worst ? fmt$(worst.cashPnl, true) : '—', worst ? worst.cashPnl : 0);
+  setText('k-worst-sub',       worst ? (worst.title||'').slice(0,28) : '—');
+  setText('k-deployed',        fmt$(deployed));
+  setText('k-deployed-sub',    rows.length + ' open positions');
+  setText('k-value',           fmt$(value));
+  setValColor('k-opnl',        fmt$(opnl, true), opnl);
+  setText('k-opnl-sub',        deployed ? fmtPct(opnl/deployed*100)+' on deployed' : '—');
+  setValColor('k-rpnl',        fmt$(rpnl, true), rpnl);
+}
+
+/* ═══════════════════════════════════════════════════
+   UI HELPERS
+   ═══════════════════════════════════════════════════ */
+function setText(id, val) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = val;
+}
+function setValColor(id, val, num) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = val;
+  el.className = el.className.replace(' pos','').replace(' neg','');
+  if (num > 0)      el.classList.add('pos');
+  else if (num < 0) el.classList.add('neg');
+}
+function setStatus(type, label) {
+  const dot = document.getElementById('status-dot');
+  dot.className = 'status-dot ' + type;
+  document.getElementById('status-label').textContent = label;
+}
+function showError(msg) {
+  const el = document.getElementById('error-banner');
+  el.textContent = msg; el.classList.add('show');
+}
+function hideError() {
+  document.getElementById('error-banner').classList.remove('show');
+}
+
+/* ═══════════════════════════════════════════════════
+   WEBSOCKET STUB — Phase 2
+   Replace setInterval with this once you have a WS feed:
+
+   function connectWS() {
+     const ws = new WebSocket('wss://ws-subscriptions-clob.polymarket.com/ws/');
+     ws.onopen = () => {
+       ws.send(JSON.stringify({ auth: {}, type: 'Market', markets: tokenIds }));
+     };
+     ws.onmessage = (e) => {
+       const msg = JSON.parse(e.data);
+       updatePricesFromWS(msg);  // patch allPositions curPrice in-place
+       renderAll();
+     };
+     ws.onclose = () => setTimeout(connectWS, 3000);
+   }
+   ═══════════════════════════════════════════════════ */
+
+/* ── init ── */
+loadData();
+renderSortIcons();
+
+/* Auto-refresh every 60s */
+setInterval(loadData, 60000);
+</script>
+</body>
+</html>
