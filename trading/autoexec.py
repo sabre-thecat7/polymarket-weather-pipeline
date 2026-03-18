@@ -192,22 +192,18 @@ def _run_xgb_shadow(run_id: str, all_dates: list, ols_results: dict):
             conn.close()
             return
 
-    # Weekly retrain: if model is >7 days old and it's Sunday, retrain
+    # Weekly retrain: every Sunday, retrain once to capture new data
     now_et = datetime.now(ZoneInfo("America/New_York"))
-    needs_retrain = False
+    already_retrained_today = False
     if xgb.last_updated:
         try:
             updated = datetime.fromisoformat(xgb.last_updated)
             if updated.tzinfo is None:
                 updated = updated.replace(tzinfo=ZoneInfo("America/New_York"))
-            age_days = (now_et - updated).total_seconds() / 86400
-            if age_days >= 7 and now_et.weekday() == 6:  # Sunday = 6
-                needs_retrain = True
-                log.info("XGBoost model is %.1f days old (Sunday) — retraining", age_days)
+            already_retrained_today = updated.date() == now_et.date()
         except (ValueError, TypeError):
-            pass  # can't parse timestamp, skip retrain check
-
-    if needs_retrain:
+            pass
+    if now_et.weekday() == 6 and not already_retrained_today:  # Sunday = 6
         try:
             xgb.fit()
             xgb.save_state()
