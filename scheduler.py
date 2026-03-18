@@ -60,7 +60,11 @@ def run_d0_fast():
     Skips the full Bayesian model fitting — that stays on the 30-min cycle.
     """
     try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
         from models.live_tracker import live_signals
+        from models.signals import _is_international
         from trading.executor import _get_clob_client, execute_signal
         from trading.positions import PositionManager
         from trading.risk import RiskLimits
@@ -85,13 +89,40 @@ def run_d0_fast():
         for city in tracker_cities:
             # Use per-city timezone for D-0 date (Asian cities may be a day ahead of NYC)
             city_cfg = config.CITIES.get(city, {})
-            city_tz = __import__("zoneinfo").ZoneInfo(city_cfg.get("tz", "America/New_York"))
-            today = __import__("datetime").datetime.now(city_tz).strftime("%Y-%m-%d")
+            tz_name = city_cfg.get("tz", "America/New_York")
+            city_tz = ZoneInfo(tz_name)
+            city_now = datetime.now(city_tz)
+            today = city_now.strftime("%Y-%m-%d")
+
+            # Compute validation metrics (same as autoexec)
+            local_hour = city_now.hour
+            peak_hour = getattr(config, "DEFAULT_PEAK_HOUR_LOCAL", 15)
+            mkt_date = datetime.strptime(today, "%Y-%m-%d").replace(hour=peak_hour, tzinfo=city_tz)
+            hours_to_peak = round((mkt_date - city_now).total_seconds() / 3600, 1)
+            local_lead = 0  # Always D-0
+
+            # INTL hours-to-peak gate
+            is_intl = _is_international(city)
+            min_htp = config.INTL_MIN_HOURS_TO_PEAK if is_intl else config.US_MIN_HOURS_TO_PEAK
+            if min_htp > 0 and hours_to_peak < min_htp:
+                continue
+
             result = live_signals(today, city=city)
             if "error" in result or not result.get("actionable"):
                 continue
             for s in result["actionable"]:
-                order = execute_signal(client, s, today, dry_run, position_mgr=pm, city=city)
+                order = execute_signal(
+                    client,
+                    s,
+                    today,
+                    dry_run,
+                    position_mgr=pm,
+                    city=city,
+                    lead_hours=0,
+                    local_hour=local_hour,
+                    hours_to_peak=hours_to_peak,
+                    local_lead=local_lead,
+                )
                 if order:
                     n_orders += 1
         if n_orders:

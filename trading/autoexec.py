@@ -443,6 +443,16 @@ def auto_execute(
             tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
             city_now = datetime.now(ZoneInfo(tz_name))
             today = city_now.strftime("%Y-%m-%d")
+
+            # Validation metrics (same pattern as main loop)
+            local_hour = city_now.hour
+            peak_hour = getattr(config, "DEFAULT_PEAK_HOUR_LOCAL", 15)
+            mkt_date_dt = datetime.strptime(today, "%Y-%m-%d").replace(
+                hour=peak_hour, tzinfo=ZoneInfo(tz_name)
+            )
+            hours_to_peak = round((mkt_date_dt - city_now).total_seconds() / 3600, 1)
+            local_lead = 0  # Live tracker is always D-0
+
             result = live_tracker_signals(today, city=city)
             if "error" in result or not result.get("actionable"):
                 continue
@@ -454,7 +464,10 @@ def auto_execute(
                     dry_run,
                     position_mgr=pm_tracker,
                     city=city,
-                    lead_hours=0,  # Live tracker is always D-0
+                    lead_hours=0,
+                    local_hour=local_hour,
+                    hours_to_peak=hours_to_peak,
+                    local_lead=local_lead,
                 )
                 if order:
                     tracker_orders.append(order)

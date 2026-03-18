@@ -816,11 +816,31 @@ def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=Non
     if not dry_run:
         client = _get_clob_client()
 
+    # Compute validation metrics
+    tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+    city_tz = ZoneInfo(tz_name)
+    city_now = datetime.now(city_tz)
+    local_hour = city_now.hour
+    peak_hour = getattr(config, "DEFAULT_PEAK_HOUR_LOCAL", 15)
+    mkt_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(hour=peak_hour, tzinfo=city_tz)
+    hours_to_peak = round((mkt_dt - city_now).total_seconds() / 3600, 1)
+    local_delta = (datetime.strptime(target_date, "%Y-%m-%d").date() - city_now.date()).days
+    local_lead = max(0, local_delta * 24)
+
     orders = []
     for s in result["signals"]:
         if s["side"] in ("YES", "NO"):
             order = execute_signal(
-                client, s, target_date, dry_run, position_mgr=pm, city=city, lead_hours=lead_hours
+                client,
+                s,
+                target_date,
+                dry_run,
+                position_mgr=pm,
+                city=city,
+                lead_hours=lead_hours,
+                local_hour=local_hour,
+                hours_to_peak=hours_to_peak,
+                local_lead=local_lead,
             )
             if order:
                 orders.append(order)
@@ -831,6 +851,8 @@ def run_model_signals(dry_run=True, target_date=None, lead_hours=0, bankroll=Non
 
 def run_tracker_signals(dry_run=True, target_date=None, bankroll=None):
     """Execute trades based on live tracker confirmed outcomes."""
+    from models.signals import _is_international
+
     bankroll = bankroll or DEFAULT_BANKROLL
     target_date = target_date or datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
     pm = PositionManager()
@@ -854,6 +876,22 @@ def run_tracker_signals(dry_run=True, target_date=None, bankroll=None):
     trade_cities = [name for name, cfg in config.CITIES.items() if cfg.get("stations")]
 
     for city in trade_cities:
+        # Compute validation metrics per city
+        tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+        city_tz = ZoneInfo(tz_name)
+        city_now = datetime.now(city_tz)
+        local_hour = city_now.hour
+        peak_hour = getattr(config, "DEFAULT_PEAK_HOUR_LOCAL", 15)
+        mkt_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(hour=peak_hour, tzinfo=city_tz)
+        hours_to_peak = round((mkt_dt - city_now).total_seconds() / 3600, 1)
+        local_lead = 0  # Always D-0
+
+        # INTL hours-to-peak gate
+        is_intl = _is_international(city)
+        min_htp = config.INTL_MIN_HOURS_TO_PEAK if is_intl else config.US_MIN_HOURS_TO_PEAK
+        if min_htp > 0 and hours_to_peak < min_htp:
+            continue
+
         result = live_signals(target_date, city=city, bankroll=bankroll)
         if "error" in result:
             continue
@@ -863,7 +901,18 @@ def run_tracker_signals(dry_run=True, target_date=None, bankroll=None):
             print(f"{city}: max={obs['max_so_far']:.1f}°F, {result['n_actionable']} actionable")
 
         for s in result["actionable"]:
-            order = execute_signal(client, s, target_date, dry_run, position_mgr=pm, city=city)
+            order = execute_signal(
+                client,
+                s,
+                target_date,
+                dry_run,
+                position_mgr=pm,
+                city=city,
+                lead_hours=0,
+                local_hour=local_hour,
+                hours_to_peak=hours_to_peak,
+                local_lead=local_lead,
+            )
             if order:
                 orders.append(order)
 

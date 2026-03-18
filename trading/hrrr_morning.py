@@ -324,6 +324,8 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
 
     n_positions = 0
 
+    from models.signals import _is_international
+
     for city in trade_cities:
         # Per-city exposure check
         city_exp = _city_hrrr_exposure(city)
@@ -341,6 +343,25 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
         remaining_city = MAX_PER_CITY - city_exp
         if remaining_daily <= 0:
             break
+
+        # Compute validation metrics (same as autoexec)
+        tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+        city_tz = ZoneInfo(tz_name)
+        city_now = datetime.now(city_tz)
+        local_hour = city_now.hour
+        peak_hour = getattr(config, "DEFAULT_PEAK_HOUR_LOCAL", 15)
+        mkt_date = datetime.strptime(today, "%Y-%m-%d").replace(hour=peak_hour, tzinfo=city_tz)
+        hours_to_peak = round((mkt_date - city_now).total_seconds() / 3600, 1)
+        local_lead = 0  # Always D-0
+
+        # INTL hours-to-peak gate
+        is_intl = _is_international(city)
+        min_htp = config.INTL_MIN_HOURS_TO_PEAK if is_intl else config.US_MIN_HOURS_TO_PEAK
+        if min_htp > 0 and hours_to_peak < min_htp:
+            summary["skipped"].append(
+                f"{city}: hours-to-peak gate ({hours_to_peak:.1f}h < {min_htp}h)"
+            )
+            continue
 
         # Generate signal
         try:
@@ -403,6 +424,9 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
                     min_edge=0.03,
                     city=city,
                     lead_hours=0,
+                    local_hour=local_hour,
+                    hours_to_peak=hours_to_peak,
+                    local_lead=local_lead,
                 )
                 if order and order.get("status") in ("placed", "dry_run"):
                     summary["orders"].append(

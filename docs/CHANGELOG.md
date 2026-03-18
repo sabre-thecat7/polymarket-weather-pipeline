@@ -4,6 +4,46 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-18c] — Dedup Audit, Backtester °C Fix, Order Cleanup, XGBoost Shadow Analysis
+
+### Bug Fixes
+- **Live tracker missing validation metrics**: `autoexec.py` Step 4b (live tracker loop) called `execute_signal()` without `local_hour`, `hours_to_peak`, `local_lead`. Was the 6th and final call site missing metrics. Now all 6/6 call sites pass all 3 metrics.
+- **Backtester °C unit fix**: `scripts/backtester.py` station_daily path always read `max_temp_f` for all cities. INTL cities predict in °C, causing unit mismatch. Fixed with COALESCE branch: `max_temp_c` preferred, `(max_temp_f - 32) * 5/9` fallback. In practice no INTL cities have station_daily data (all use WU), so this is defensive. Verified: NYC 45% hit / 2.19°F MAE (no regression), Tokyo WU 95% hit / 1.14°C MAE.
+
+### Operational
+- **Order cleanup**: Resolved 176 noise entries (cancelled/error/blocked → resolved=1, pnl=0). Resolved 19 past-date live orders against WU actuals (net P&L -$63.72). Cancelled 25 stale "placed" orders (past-date, no fills). 3 filled live orders (Ankara/London/Shanghai Mar 18) left for natural resolution.
+- **Dedup audit (E1a)**: Traced 4-layer dedup in `execute_signal()`: (1) Data API position check (live only), (2) DB positions table, (3) order_log active check, (4) opposing position check. Plus atomic INSERT OR IGNORE with partial unique index for dry-run. No gaps found. Cross-lead dedup works via order_log key (no lead_hours in key = blocks second lead on same bucket).
+
+### Analysis
+- **XGBoost shadow data**: 2 resolved dates (Mar 16-17), 1,803 resolved signals, +$23.6K total P&L.
+- **Core (≥$0.10 entry)**: 1,321 signals, 63.4% WR, +$27.8K P&L, 41% ROI. NO side: 76.6% WR, +$15.2K. YES side: 27.7% WR, +$12.5K. Consistent both dates.
+- **Lotto (<$0.10 entry)**: 482 signals, 5.4% WR, -$4.1K P&L. Expected on 2 dates — need volume for asymmetric payouts.
+- **XGB decorrelation**: 52% side agreement (near coin-flip). XGB standalone (OLS null): 65.1% WR, +$10.5K — real value-add on core trades OLS misses.
+- **Insufficient data**: Need 5+ resolved dates (have 2). Wait until ~Mar 20 before any ensemble weight decisions.
+
+### Files Changed
+- `trading/autoexec.py` — live tracker: added validation metrics
+- `scripts/backtester.py` — station_daily °C COALESCE fix for INTL cities
+
+---
+
+## [2026-03-18b] — Harden All execute_signal Call Sites
+
+### Bug Fixes
+- **`run_d0_fast()` missing validation metrics**: D-0 fast loop (every 5 min, scheduler.py) called `execute_signal()` without `local_hour`, `hours_to_peak`, `local_lead`, or `lead_hours`. Caused Buenos Aires 12:02 UTC order with all metrics NULL and uncapped 39% edge. Now computes metrics per city using city-local timezone (same formula as autoexec).
+- **`run_d0_fast()` missing INTL gate**: No hours-to-peak gate — INTL cities could place confirmed-outcome orders within 6h of peak. Now enforces `INTL_MIN_HOURS_TO_PEAK`.
+- **`run_hrrr_morning()` missing validation metrics**: HRRR morning play (cron 8-12 ET, hrrr_morning.py) called `execute_signal()` without metrics. Now computes per city + enforces INTL gate. Skip reason logged to summary.
+- **`run_model_signals()` missing validation metrics**: CLI function (executor.py) called `execute_signal()` without metrics. Now computes once before signal loop. Supports D-0 and D-1 via date delta.
+- **`run_tracker_signals()` missing validation metrics**: CLI live-tracker function (executor.py) called `execute_signal()` without metrics or `lead_hours`. Now computes per city + enforces INTL gate.
+- **Cleaned up `__import__` hacks**: `run_d0_fast()` used `__import__("zoneinfo")` and `__import__("datetime")` inline. Replaced with proper imports at function scope.
+
+### Files Changed
+- `scheduler.py` — `run_d0_fast()`: metrics + INTL gate + proper imports
+- `trading/hrrr_morning.py` — `run_hrrr_morning()`: metrics + INTL gate
+- `trading/executor.py` — `run_model_signals()`: metrics; `run_tracker_signals()`: metrics + INTL gate
+
+---
+
 ## [2026-03-18a] — Timezone Lead Fix, D-2+ Kill, INTL Hours-to-Peak Gate, Validation Metrics
 
 ### Trading Logic

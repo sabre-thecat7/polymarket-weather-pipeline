@@ -1,6 +1,6 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-18b
+> Updated: 2026-03-18d
 > Status: Phase 0 (Validate Fixes) → Phase 1 (Harden Execution) → Phase 2 (Small Test) → Phase 3 (Expand) → Phase 4 (Full Scale) → Phase 5 (V2 Cutover)
 > Goal: Bug-free execution pipeline, then small-scale live test, then scale up.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
@@ -15,14 +15,16 @@
 ## Roadmap — Phases to Live
 
 ### Phase 0 — Validate Current Fixes (Mar 18–20) ⬅ CURRENT
-48h dry-run with new code. No regressions.
+48h dry-run with new code. No regressions. Started 2026-03-18 05:41 UTC.
 
-- [ ] All new orders have `local_hour`, `hours_to_peak`, `local_lead` populated
-- [ ] Zero D-2+ orders placed
-- [ ] INTL APAC cities blocked during afternoon/evening (hours-to-peak gate)
-- [ ] Same or better P&L trajectory
+- [x] Zero D-2+ orders placed — **PASS** (0 found in post-fix data)
+- [x] INTL APAC cities blocked during afternoon/evening — **PASS** (0 orders with h2peak < 6h)
+- [x] Bug: `run_d0_fast` + `hrrr_morning` + CLI trackers missing metrics — **FIXED** (2026-03-18b)
+- [ ] All new orders have `local_hour`, `hours_to_peak`, `local_lead` populated — verify after 2026-03-18b restart
+- [ ] Same or better P&L trajectory — Mar 17 -$2.7K, Mar 18 -$472 (14/33 resolved). Need full 48h.
+- [ ] V2 #25 validation: 48h continuous comparison — ~12h in / 48h
 
-**Exit criteria**: 2 full days of clean dry-run data.
+**Exit criteria**: 2 full days of clean dry-run data. Target: Mar 20 ~06:00 UTC.
 
 ### Phase 1 — Execution Pipeline Hardening (Mar 20–28)
 Fix every known bug in the live trading path. See detailed tasks below (E1–E6).
@@ -364,7 +366,7 @@ Critical bugs found during comprehensive trading code audit. All fixed.
 - **Priority**: HIGH — gates ensemble decision
 - **Blocked by**: #49 (shadow logging must be running), #51 ✅
 - **Status**: IN PROGRESS (shadow logging active since 2026-03-16d. Feature improvements in progress.)
-- **Shadow status (2026-03-17)**: 15,114 signals across 5 dates, 354 resolved (Mar 16 only), +$18,704 hypothetical P&L (32% WR). Model state in DB (xgb_v2_20260316_044601, 7611 samples, residual_std=2.26).
+- **Shadow status (2026-03-18)**: 36,905 signals across 5 dates, 1,803 resolved (Mar 16+17). Core (≥10¢): 63.4% WR, +$27.8K, 41% ROI. Lotto (<10¢): 5.4% WR, -$4.1K (expected on 2 dates). XGB standalone (OLS null): 65.1% WR, +$10.5K. 52% side agreement confirms decorrelation. Need 5+ resolved dates (have 2) — wait until ~Mar 20.
 - **Bug**: `predict_from_db()` has type error (`lead_hours` str vs int comparison at line 702). Shadow logging works via different code path but standalone predict is broken.
 - **Feature improvements (2026-03-17)**:
   - **Dead features found**: `forecast_revision` (6% coverage — needs multi-fetch GFS, only live data has it) and `ensemble_spread` (12% coverage — ensemble collection only started Mar 4, can't backfill) both have 0.0 feature importance. 90%+ NaN in training.
@@ -427,7 +429,7 @@ Goal: Orders placed correctly, no duplicates, no phantom orders.
 
 | # | Priority | Task | File(s) | Notes |
 |---|----------|------|---------|-------|
-| E1a | CRIT | Audit order dedup logic end-to-end | `executor.py`, `autoexec.py` | Verify no duplicate orders for same city/date/bucket/side. Check dedup key, race conditions between 30-min runs |
+| E1a | CRIT | ✅ Audit order dedup logic end-to-end | `executor.py`, `autoexec.py` | DONE (2026-03-18c). 4-layer dedup solid: Data API → positions → order_log → opposing. Atomic INSERT OR IGNORE for dry. No gaps. Fixed live tracker missing metrics (6th call site). |
 | E1b | CRIT | Audit order_log integrity | `executor.py` | Every CLOB order must have matching order_log entry. No orphan CLOB orders without DB record |
 | E1c | HIGH | Fix spread logging (`book={}` always falsy) | `executor.py` | Live spread data needed for slippage analysis |
 | E1d | HIGH | Audit CLOB order builder | `executor.py` | Tick size, price rounding, neg-risk token selection, signature. Validate against CLOB API spec |
@@ -451,7 +453,7 @@ Goal: Accurate real-time P&L. Know our equity at all times.
 |---|----------|------|---------|-------|
 | E3a | CRIT | Fix live P&L — $0 cost_basis on closed positions | `positions.py` | Live P&L tracking completely broken. Can't compute equity, daily loss cap flies blind |
 | E3b | HIGH | Fix dry/live budget isolation | `risk.py:698,719` | `check_city_budget()` and `correlation_discount()` read live positions for dry-run |
-| E3c | HIGH | Clean 176 stale order_log entries | SQL + `autoexec.py` | cancelled/error entries pollute deployed capital queries |
+| E3c | HIGH | ✅ Clean 176 stale order_log entries | SQL + `autoexec.py` | DONE (2026-03-18c). 176 noise → resolved. 19 past-date live → resolved (P&L -$63.72). 25 stale placed → cancelled. Note: noise entries never affected dry budget (`_load_deployed_capital` only counts dry_run status). |
 | E3d | HIGH | Audit equity tracking | `equity.py` | Compounding bankroll from wallet USDC + realized P&L. Verify math, edge cases (negative equity, redemption proceeds) |
 | E3e | MED | Data API as P&L source of truth | `data_api.py` | Use Data API activity/profit endpoints for live P&L instead of broken DB tracking |
 
@@ -483,7 +485,7 @@ Goal: End-to-end confidence.
 | E6a | CRIT | Full code audit of trading/ directory | Every file in trading/ audited for bugs, edge cases, race conditions |
 | E6b | HIGH | Simulate 100-order batch | Dry-run with logging: verify dedup, budget caps, fill tracking, exit logic |
 | E6c | HIGH | Reconciliation script | Compare DB state vs Data API state. Run daily. Alert on drift |
-| E6d | MED | Backtester °C unit fix | `scripts/backtester.py` — INTL MAE inflated (32-57°C) |
+| E6d | MED | ✅ Backtester °C unit fix | `scripts/backtester.py` | DONE (2026-03-18c). station_daily path now reads native °C for INTL via COALESCE. In practice all INTL use WU (no station_daily data). NYC 45%/2.19°F, Tokyo 95%/1.14°C verified. |
 | E6e | MED | Document execution flow | End-to-end diagram: signal → order → fill → position → exit → redeem |
 
 ### Execution Pipeline Dependencies
@@ -537,10 +539,21 @@ V1 keeps running unchanged. V2 components stand up alongside, read-only.
 - **Remaining validation**:
   - [x] **Fix V2 event loop stalling** — App Nap root cause, launchd plist fix (2026-03-17c)
   - [x] Fix London/Seoul model fitting failures — missing `use_wu=True` in model_trainer.py
-  - [ ] V2 intraday signals match V1 for same obs data
+  - [x] V2 intraday signals match V1 for same obs data — **CONFIRMED (2026-03-18)**. V1 fires EXIT_YES (position exit), V2 fires trading signals (edge computation). Different output types, same underlying obs. Seoul: V1 EXIT_YES 7°C at 06:12:20, V2 YES 7°C edge=+17% at 05:37:28 (both saw max=7.0°C). V2 generates 33 signals per city-date vs V1's 1-3 exits — V2 is more granular (every obs update), V1 only on exit triggers. Both read same `station_obs_hourly` data. Timestamp format differs (V1 naive UTC, V2 ISO+TZ offset) but events align within minutes.
   - [ ] V2 signal latency < 5s from data event to signal
-  - [ ] Run V2 with intraday for 48h, compare signal output quality
-- **Target validation complete**: TBD (blocked by stalling fix)
+  - [ ] Run V2 with intraday for 48h, compare signal output quality — **8h in / 48h (started 2026-03-18 06:00 UTC)**
+- **V2 data storage confirmed (2026-03-18)**: `v2_signals` table in SQLite (267K rows). 15 columns: id, ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event. Trigger types: `forecast_sync` (scheduled), `station_sync` (sync bridge), `intraday(max=X)` (obs update). ~1,600 signals/day.
+- **V1 vs V2 signal comparison (2026-03-18)**:
+  - **Volume**: V2 generates 8,933 signals (7,964 forecast_sync + 960 intraday + 9 station_sync) vs V1's 69 orders for Mar 18. V2 logs all passing signals; V1 applies execution-layer filters (spread, CLOB re-pricing, budget across runs).
+  - **Coverage**: Both cover all 21 cities. V2 forecast_sync fires 00:29–06:02 UTC then P2 dedup blocks re-emission (requires >5% market move). V2 intraday fires all day. V1 autoexec fires every 30 min all day.
+  - **Edge comparison (8 matched city-date-bucket-side)**:
+    - Very close (Δ<3%): Munich YES 11°C (0.6%), NYC YES 38-39°F (1.2%), Tel Aviv NO 23°C (2.2%)
+    - Moderate (Δ 3-4%): Atlanta NO 58-59°F (3.8%), Buenos Aires NO 30°C (3.4%)
+    - Diverged (Δ 8-25%): Munich NO 13°C (7.9%), Singapore NO 32°C (11.9%), Miami NO 70-71°F (25.3%)
+    - Divergences explained by hours of market price drift between V2 signal (~06:00 UTC) and V1 order (~08:30+ UTC)
+  - **Gap: forecast_sync dedup too aggressive for continuous trading**. After morning cycle, V2 only generates intraday narrowed signals. V1 re-evaluates fresh forecast signals all day with current market prices. This is a known limitation — Wave 6 #27 (smart polling) and Wave 7 (CLOB websocket) will enable V2 to react to market price changes.
+  - **Conclusion**: Signal quality matches where timestamps align. Too early to judge performance parity — need V2 execution layer for fair comparison.
+- **Target validation complete**: ~Mar 20 (48h from restart)
 
 ---
 
@@ -587,6 +600,7 @@ V2 starts placing dry-run orders alongside V1.
 - **Priority**: CRITICAL
 - **Blocked by**: #25
 - **Action**: Order lifecycle: NEW → SENT → ACKED → PARTIAL → FILLED/CANCELLED. Track all orders with trace IDs (`signal_id` → `order_id` → `fill_id` → `position_id`). Handle partial fills. Dry-run mode first.
+- **Note**: Must add INTL hours-to-peak gate + validation metrics (`local_hour`, `hours_to_peak`, `local_lead`) to V2 execution path. V2 signal_engine currently logs to `v2_signals` without these columns. V1 has them on all 5 `execute_signal` call sites as of 2026-03-18b.
 
 ### #31. Build execution algorithms (taker, limit, iceberg)
 - **Priority**: HIGH

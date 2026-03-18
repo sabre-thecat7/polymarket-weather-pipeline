@@ -197,13 +197,23 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False, model_type="bayes
             ).fetchall():
                 actuals[r["date"]] = r["max_temp"]
         else:
-            for r in conn.execute(
-                "SELECT date, max_temp_f FROM station_daily "
-                "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
-                "AND max_temp_f IS NOT NULL",
-                [station],
-            ).fetchall():
-                actuals[r["date"]] = r["max_temp_f"]
+            if is_celsius:
+                for r in conn.execute(
+                    "SELECT date, COALESCE(max_temp_c, ROUND((max_temp_f - 32) * 5.0 / 9.0, 2)) as temp "
+                    "FROM station_daily "
+                    "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
+                    "AND (max_temp_c IS NOT NULL OR max_temp_f IS NOT NULL)",
+                    [station],
+                ).fetchall():
+                    actuals[r["date"]] = r["temp"]
+            else:
+                for r in conn.execute(
+                    "SELECT date, max_temp_f FROM station_daily "
+                    "WHERE station = ? AND source IN ('iem', 'obs_rollup', 'open_meteo') "
+                    "AND max_temp_f IS NOT NULL",
+                    [station],
+                ).fetchall():
+                    actuals[r["date"]] = r["max_temp_f"]
 
         # Get all forecast data grouped by (date, lead, model)
         forecasts_raw = conn.execute(
