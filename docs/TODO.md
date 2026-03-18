@@ -1,24 +1,75 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-18a
-> Status: Stage 6 (Online Validation / Dry-Run) → V2 build + XGBoost A/B → Stage 7 (Go-Live)
-> Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, prove XGBoost decorrelation, go live.
+> Updated: 2026-03-18b
+> Status: Phase 0 (Validate Fixes) → Phase 1 (Harden Execution) → Phase 2 (Small Test) → Phase 3 (Expand) → Phase 4 (Full Scale) → Phase 5 (V2 Cutover)
+> Goal: Bug-free execution pipeline, then small-scale live test, then scale up.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
-> **Progress**: Waves 1-4e COMPLETE (36/52 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 36/52 tasks done, 16 remaining.
-> **Live pilot PAUSED**: P0.5 tz lead bug FIXED (2026-03-18a). Awaiting 48h validation before live restart. Dry-run ($10K, 472 orders) continues.
-> **Timezone lead fix (2026-03-18a)**: Lead calc now uses city local timezone. D-2+ killed (MAX_LEAD_HOURS=24). INTL hours-to-peak gate at 6h. Validation metrics (local_hour, hours_to_peak, local_lead) logged per order. Live CLOB min_edge bug fixed. Toronto NBM removed.
-> **Data API migration COMPLETE (2026-03-16s)**: Live trading reads from Polymarket Data API. DB only for dry-run.
-> **CLOB live pricing (2026-03-17a)**: Live orders use CLOB `/price` endpoint for real neg-risk-aware pricing. Stale snapshots eliminated.
-> **Operational scripts updated (2026-03-17a)**: health_check, health_ops, integration_test, code_audit, edge_analysis all aligned with Data API architecture.
-> **Daily loss cap flat $500 (2026-03-17b)**: Live daily loss cap changed from dynamic 8% of equity to flat -$500 for stress testing.
-> **V2 App Nap fix (2026-03-17c)**: V2 stalling caused by macOS App Nap on watchdog-launched processes. Created `com.polymarket.v2.plist` with KeepAlive. 21/21 cities fitting.
-> **XGBoost Model B (2026-03-16d)**: Shadow logging active, 22K+ signals. Weekly Sunday retrain. Atmospheric features + rolling bias for decorrelation.
-> **Risk gate fix (2026-03-17c)**: MAX_OPEN_POSITIONS 20→80, dry-run bypass, avoid-hours gate, redemption spam disabled.
-> **Unified dry+live execution (2026-03-16m)**: Single `autoexec_unified` scheduler job. Models fitted once per city, reused for both modes.
-> **Timezone audit (2026-03-16c)**: 14 CRITICAL/HIGH timezone bugs fixed across 12 files. All `datetime.now()` → timezone-aware.
-> **Edge hardening (2026-03-16b)**: International D-0 min edge raised to 12%. Buenos Aires demoted to T4. Dallas promoted to T1.
-> **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models, pre-regression debiasing, HRRR 50% threshold, WU outlier cleanup.
+> **Signal pipeline**: PROVEN. +$29K dry P&L, 44% ROI, 472 orders across 21 cities.
+> **Execution pipeline**: FRAGILE. Live pilot lost 28%, bugs in fills/P&L/exits/redemption.
+> **Current phase**: Phase 0 — validating tz lead fix, INTL gate, D-2+ kill (48h, ends Mar 20).
+> **δ calibration**: NYC only (δ=0.500). 20 cities on default δ=0.15. INTL ~5-6 days to calibrate, US ~14 days.
+
+---
+
+## Roadmap — Phases to Live
+
+### Phase 0 — Validate Current Fixes (Mar 18–20) ⬅ CURRENT
+48h dry-run with new code. No regressions.
+
+- [ ] All new orders have `local_hour`, `hours_to_peak`, `local_lead` populated
+- [ ] Zero D-2+ orders placed
+- [ ] INTL APAC cities blocked during afternoon/evening (hours-to-peak gate)
+- [ ] Same or better P&L trajectory
+
+**Exit criteria**: 2 full days of clean dry-run data.
+
+### Phase 1 — Execution Pipeline Hardening (Mar 20–28)
+Fix every known bug in the live trading path. See detailed tasks below (E1–E6).
+
+- **1A Orders & Dedup** (2 days): No duplicates, no orphans, spread logging works
+- **1B Fill Tracking** (2 days): Accurate fills, atomic cancel-replace, reconciliation
+- **1C Positions & P&L** (2 days): Fix $0 cost_basis, budget isolation, equity tracking
+- **1D Exits & Redemption** (2 days): TP/SL both sides, redemption with guards
+- **1E Full Audit** (2 days): Code audit all trading/, backtester °C fix, 100-order sim
+
+**Exit criteria**: Zero known bugs. Reconciliation shows DB matches Data API.
+
+### Phase 2 — Small-Scale Live Test (Mar 28 – Apr 7)
+$500 bankroll, 5 cities (NYC, Chicago, Miami, London, Seoul), D-0 only, 10 days.
+
+- [ ] Fill rate > 80%
+- [ ] Slippage < 3%
+- [ ] P&L tracking error < $1 vs Data API
+- [ ] Zero orphan orders or positions
+- [ ] Zero duplicate orders
+- [ ] Daily reconciliation clean
+
+**Exit criteria**: 10 days clean, all KPIs green.
+
+### Phase 3 — Expand Live (Apr 7–21)
+$2,000 bankroll, all 21 cities, D-0 + D-1. δ calibration complete for INTL by ~Mar 23.
+
+- [ ] 2 weeks positive P&L with clean execution
+- [ ] Live P&L trajectory tracks dry-run trajectory
+- [ ] All cities calibrated (δ_N ≥ 30)
+
+**Exit criteria**: 2 weeks at $2K, positive P&L, clean execution.
+
+### Phase 4 — Full Scale (Apr 21+)
+$4K+ bankroll, compounding with 6x profit-taking, full TP/SL, intraday management.
+
+- [ ] Enable compounding + 6x profit-taking ($60K trigger, take 50%)
+- [ ] Enable TP/SL exit strategy
+- [ ] Consider XGBoost ensemble if shadow data supports it
+- [ ] Consider new cities (Madrid, Milan, Taipei, Warsaw)
+
+### Phase 5 — V2 Cutover (May+)
+Only after V1 execution is bulletproof.
+
+- [ ] V2 Waves 6-8 (async collectors, OMS, execution algos, observability)
+- [ ] V2 shadow-trades alongside V1 for 2 weeks
+- [ ] V2 takes over, V1 decommissioned
 
 ---
 
