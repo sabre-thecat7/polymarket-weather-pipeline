@@ -364,18 +364,86 @@ Critical bugs found during comprehensive trading code audit. All fixed.
 
 ---
 
-## Backlog — Follow-up Fixes
+## Execution Pipeline Hardening — PRIORITY (must complete before V2 cutover)
 
-| # | Priority | Issue | File | Notes |
-|---|----------|-------|------|-------|
-| B1 | HIGH | Spread logging never fires (`book={}` always falsy) | `trading/executor.py` | Live spread data not captured |
-| B2 | HIGH | Cancel-and-replace orphan risk | `trading/fills.py` | Needs atomic cancel+replace |
-| B3 | MED | TP/SL hardcoded "YES" side | `trading/fills.py` | NO exits may use wrong side |
-| B4 | MED | Backtester °C unit mismatch | `scripts/backtester.py` | INTL MAE inflated (32-57°C), comparing °F prediction vs °C actual |
-| B5 | LOW | `check_city_budget()` reads live positions for dry-run | `trading/risk.py:698` | Dry gets wrong city exposure |
-| B6 | LOW | `correlation_discount()` reads live positions for dry-run | `trading/risk.py:719` | Same isolation issue |
-| B7 | MED | Live P&L $0 cost_basis/pnl on closed positions | `trading/positions.py` | Live P&L tracking broken |
-| B8 | LOW | 176 stale order_log entries (cancelled/error) | SQL cleanup | Pollutes deployed capital queries |
+> The signal pipeline is proven (+$29K dry P&L). The execution pipeline is fragile.
+> Live pilot lost 28% and exposed multiple bugs. Every layer from order placement
+> through fill tracking, position management, exit strategy, and redemption needs
+> audit and hardening. **No V2 execution work until V1 execution is bug-free.**
+
+### Phase E1 — Order Placement & Dedup (CRITICAL)
+Goal: Orders placed correctly, no duplicates, no phantom orders.
+
+| # | Priority | Task | File(s) | Notes |
+|---|----------|------|---------|-------|
+| E1a | CRIT | Audit order dedup logic end-to-end | `executor.py`, `autoexec.py` | Verify no duplicate orders for same city/date/bucket/side. Check dedup key, race conditions between 30-min runs |
+| E1b | CRIT | Audit order_log integrity | `executor.py` | Every CLOB order must have matching order_log entry. No orphan CLOB orders without DB record |
+| E1c | HIGH | Fix spread logging (`book={}` always falsy) | `executor.py` | Live spread data needed for slippage analysis |
+| E1d | HIGH | Audit CLOB order builder | `executor.py` | Tick size, price rounding, neg-risk token selection, signature. Validate against CLOB API spec |
+| E1e | MED | Add order placement integration test | `tests/` | Place → verify on CLOB → cancel. Roundtrip test on testnet or with tiny amounts |
+
+### Phase E2 — Fill Tracking & Partial Fills (CRITICAL)
+Goal: Accurate fill state. Know exactly what we own.
+
+| # | Priority | Task | File(s) | Notes |
+|---|----------|------|---------|-------|
+| E2a | CRIT | Audit fill tracking end-to-end | `fills.py` | `size_matched` polling, status transitions (placed→partial→filled→cancelled). Verify against Data API positions |
+| E2b | CRIT | Fix cancel-and-replace orphan risk | `fills.py` | Cancel can succeed, replace can fail = lost position. Need atomic or rollback logic |
+| E2c | HIGH | Reconcile DB positions vs Data API | `fills.py`, `data_api.py` | Periodic check: do our DB positions match what Polymarket sees? Alert on mismatch |
+| E2d | HIGH | Audit repricing logic | `fills.py` | `reprice_stale_orders()` — verify edge re-check, price bounds, no infinite reprice loops |
+| E2e | MED | Add fill tracking integration test | `tests/` | Place order → poll fills → verify DB state matches CLOB state |
+
+### Phase E3 — Position Management & P&L (HIGH)
+Goal: Accurate real-time P&L. Know our equity at all times.
+
+| # | Priority | Task | File(s) | Notes |
+|---|----------|------|---------|-------|
+| E3a | CRIT | Fix live P&L — $0 cost_basis on closed positions | `positions.py` | Live P&L tracking completely broken. Can't compute equity, daily loss cap flies blind |
+| E3b | HIGH | Fix dry/live budget isolation | `risk.py:698,719` | `check_city_budget()` and `correlation_discount()` read live positions for dry-run |
+| E3c | HIGH | Clean 176 stale order_log entries | SQL + `autoexec.py` | cancelled/error entries pollute deployed capital queries |
+| E3d | HIGH | Audit equity tracking | `equity.py` | Compounding bankroll from wallet USDC + realized P&L. Verify math, edge cases (negative equity, redemption proceeds) |
+| E3e | MED | Data API as P&L source of truth | `data_api.py` | Use Data API activity/profit endpoints for live P&L instead of broken DB tracking |
+
+### Phase E4 — Exit Strategy & TP/SL (HIGH)
+Goal: Exits fire correctly for both sides, no phantom exits.
+
+| # | Priority | Task | File(s) | Notes |
+|---|----------|------|---------|-------|
+| E4a | CRIT | Fix TP/SL hardcoded "YES" side | `fills.py` | NO exits may use wrong token/side. Audit all exit paths |
+| E4b | HIGH | Audit exit dedup | `fills.py`, `positions.py` | Duplicate exits bug was fixed (2026-03-16n) but needs re-verification after fills.py changes |
+| E4c | HIGH | Audit intraday exit logic | `autoexec.py`, `fills.py` | YES_truncated active, NO_floor disabled. Verify exit signals actually fire and execute correctly |
+| E4d | MED | Exit integration test | `tests/` | Open position → trigger TP/SL → verify exit order placed → verify position closed |
+
+### Phase E5 — Redemption & Settlement (MED)
+Goal: Winning positions automatically redeemed for USDC.
+
+| # | Priority | Task | File(s) | Notes |
+|---|----------|------|---------|-------|
+| E5a | HIGH | Fix redemption spam ($0 entries) | `redeem.py`, `autoexec.py` | Was generating 500+ $0 REDEEM entries. Currently disabled |
+| E5b | HIGH | Handle neg-risk redemption | `redeem.py` | 36 conditions stuck with `no_payout`. Neg-risk may return wrapped tokens |
+| E5c | MED | Re-enable redemption with guards | `autoexec.py` | Only redeem when position.winner=True AND balance > 0. Rate limit to 1x/hour |
+| E5d | MED | Redemption integration test | `tests/` | Resolve market → detect winner → redeem → verify USDC received |
+
+### Phase E6 — Full Pipeline Audit & Stress Test (before live restart)
+Goal: End-to-end confidence.
+
+| # | Priority | Task | Notes |
+|---|----------|------|-------|
+| E6a | CRIT | Full code audit of trading/ directory | Every file in trading/ audited for bugs, edge cases, race conditions |
+| E6b | HIGH | Simulate 100-order batch | Dry-run with logging: verify dedup, budget caps, fill tracking, exit logic |
+| E6c | HIGH | Reconciliation script | Compare DB state vs Data API state. Run daily. Alert on drift |
+| E6d | MED | Backtester °C unit fix | `scripts/backtester.py` — INTL MAE inflated (32-57°C) |
+| E6e | MED | Document execution flow | End-to-end diagram: signal → order → fill → position → exit → redeem |
+
+### Execution Pipeline Dependencies
+
+```
+E1 (Orders) → E2 (Fills) → E3 (Positions/P&L) → E4 (Exits) → E5 (Redemption)
+                                                                      ↓
+                                                              E6 (Full Audit)
+                                                                      ↓
+                                                              Live Restart
+```
 
 ---
 
