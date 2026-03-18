@@ -1,6 +1,6 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-17b
+> Updated: 2026-03-17c
 > Status: Stage 6 (Online Validation / Dry-Run) → V2 build + XGBoost A/B → Stage 7 (Go-Live)
 > Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, prove XGBoost decorrelation, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
@@ -12,6 +12,9 @@
 > **Operational scripts updated (2026-03-17a)**: health_check, health_ops, integration_test, code_audit, edge_analysis all aligned with Data API architecture.
 > **Daily loss cap flat $500 (2026-03-17b)**: Live daily loss cap changed from dynamic 8% of equity to flat -$500 for stress testing.
 > **Dashboard cleanup (2026-03-17b)**: Removed `dashboard_live.py` (replaced by `polymarket_dashboard.html` + `serve_dashboard.py` on :8062).
+> **V2 App Nap fix (2026-03-17c)**: V2 stalling caused by macOS App Nap on watchdog-launched processes. Created `com.polymarket.v2.plist` with KeepAlive. London/Seoul model fitting fixed (missing `use_wu=True`). 21/21 cities fitting.
+> **XGBoost feature improvements (2026-03-17c)**: Dead features replaced (forecast_drift, rolling_bias). Weekly Sunday retrain. save_state instance update fix.
+> **Risk gate fix (2026-03-17c)**: MAX_OPEN_POSITIONS 20→80, dry-run bypass, avoid-hours gate, redemption spam disabled.
 > **Skip forecasts on restart (2026-03-16p)**: `run_all_once()` no longer fires `collect_forecasts()` on startup — saves 201 API calls per restart, prevents Open-Meteo 429 rate limiting. Use `--with-forecasts` to override.
 > **Unified dry+live execution (2026-03-16m)**: Single `autoexec_unified` scheduler job replaces separate dry/live jobs. Models fitted once per city, reused for both modes. 114/114 D-0+D-1 signals have identical edges. Full mode isolation verified (budget, dedup, risk gates). CLI: `python -m trading.autoexec --unified`.
 > **Duplicate exits bug fix (2026-03-16n)**: `record_exit()` allowed re-exiting closed positions. 48 phantom exits inflated daily loss by $904, falsely blocking risk gate. Fixed with status/shares guard.
