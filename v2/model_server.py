@@ -165,7 +165,7 @@ class ModelServer:
             city: City name
             forecasts: {model_name: temp_f} dict
             target_date: YYYY-MM-DD
-            lead_hours: 0, 24, 48
+            lead_hours: 0, 24
             ensemble_spread: Ensemble spread in °F (optional)
             buckets: List of (label, lo, hi) tuples (optional)
 

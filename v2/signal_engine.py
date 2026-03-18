@@ -44,9 +44,9 @@ from v2 import config as v2cfg
 log = logging.getLogger(__name__)
 
 # Minimum edge thresholds by lead
-MIN_EDGE = {0: 0.05, 24: 0.08, 48: 0.05}
+MIN_EDGE = {0: 0.05, 24: 0.08}  # D-0 + D-1 only (D-2+ killed)
 # International D-0 raised: 26% win rate, -$3,597. No edge at D-0 for 1°C buckets.
-INTL_MIN_EDGE = {0: 0.12, 24: 0.08, 48: 0.05}
+INTL_MIN_EDGE = {0: 0.12, 24: 0.08}  # D-0 + D-1 only
 
 # Intraday narrowing: minimum edge to emit a narrowed signal
 _INTRADAY_MIN_EDGE = 0.01
@@ -209,6 +209,8 @@ class SignalEngine:
             return
         delta_days = (target_dt.date() - now_local.date()).days
         lead_hours = max(0, delta_days * 24)
+        if lead_hours > 24:  # D-2+ killed — only trade D-0 and D-1
+            return
 
         edge_table = INTL_MIN_EDGE if _is_international(city) else MIN_EDGE
         min_edge = edge_table.get(lead_hours, 0.05)

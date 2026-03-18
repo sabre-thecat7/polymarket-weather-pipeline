@@ -38,18 +38,16 @@ log = logging.getLogger(__name__)
 # D-1 core 16% win. Only expensive NOs profitable at D-1.
 # D-3 disabled — confirmed zero edge (-0.2%).
 EDGE_BY_LEAD = {
-    48: 0.05,  # D-2: 5% — tighter than before, unproven lead time
     24: 0.08,  # D-1: 8% — raised from 3%, cuts losing lottos/core
     0: 0.05,  # D-0: 5% — primary trading window, proven edge
 }
 # International D-0 raised to 12%: intl D-0 is 26% win rate, -$3,597.
 # Model has no edge over market at D-0 for 1°C buckets.
 INTL_EDGE_BY_LEAD = {
-    48: 0.05,
     24: 0.08,
     0: 0.12,  # D-0: 12% for international (vs 5% US)
 }
-MAX_LEAD_HOURS = 48  # Don't trade beyond D-2
+MAX_LEAD_HOURS = 24  # D-0 + D-1 only. D-2+ is net negative (-$2,148, -9% ROI).
 
 
 @dataclass
@@ -58,7 +56,7 @@ class TradeConfig:
 
     mode: str = "dry"  # "dry" or "live"
     bankroll: float = 10_000.0  # effective bankroll for sizing
-    max_lead_hours: int = 48  # 48 for dry, 24 for live
+    max_lead_hours: int = 24  # D-0 + D-1 only (D-2+ killed, net negative)
     excluded_cities: set = field(default_factory=set)
     daily_loss_cap: float = -500.0  # -500 for dry, dynamic for live
     log_spreads: bool = False  # True for live (spread_log)
@@ -84,7 +82,6 @@ def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> lis
 
         today = city_now.strftime("%Y-%m-%d")
         tomorrow = (city_now + timedelta(days=1)).strftime("%Y-%m-%d")
-        day_after = (city_now + timedelta(days=2)).strftime("%Y-%m-%d")
 
         rows = conn.execute(
             """
@@ -93,11 +90,11 @@ def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> lis
                    COUNT(DISTINCT bucket_label) as n_buckets
             FROM market_snapshots
             WHERE city = ?
-              AND market_date IN (?, ?, ?)
+              AND market_date IN (?, ?)
             GROUP BY market_date
             ORDER BY market_date
         """,
-            [city, today, tomorrow, day_after],
+            [city, today, tomorrow],
         ).fetchall()
 
         dates = []
@@ -108,7 +105,7 @@ def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> lis
             # Compute appropriate lead_hours for the model
             lead_hours = max(0, delta * 24)
 
-            # Skip D-3+ (confirmed zero edge, Polymarket only has D-0/D-1/D-2)
+            # Skip leads beyond MAX_LEAD_HOURS (D-2+ killed — net negative)
             if lead_hours > MAX_LEAD_HOURS:
                 continue
 
@@ -506,7 +503,7 @@ def auto_execute(
     tc_bankroll = trade_config.bankroll
 
     from models.bayesian_temp import BayesianTempModel
-    from models.signals import _load_city_deployed_capital, generate_signals
+    from models.signals import _is_international, _load_city_deployed_capital, generate_signals
     from trading.executor import _get_clob_client, execute_signal
 
     client = clob_client
@@ -536,6 +533,32 @@ def auto_execute(
         lead_hours = date_info["lead_hours"]
         city = date_info["city"]
 
+        # ── Compute validation metrics (local_hour, hours_to_peak, local_lead) ──
+        tz_name = config.CITIES.get(city, {}).get("tz", "America/New_York")
+        city_now = datetime.now(ZoneInfo(tz_name))
+        local_hour = city_now.hour
+        peak_hour = getattr(config, "DEFAULT_PEAK_HOUR_LOCAL", 15)
+        mkt_date = datetime.strptime(target_date, "%Y-%m-%d").replace(
+            hour=peak_hour, tzinfo=ZoneInfo(tz_name)
+        )
+        hours_to_peak = round((mkt_date - city_now).total_seconds() / 3600, 1)
+        local_delta = (datetime.strptime(target_date, "%Y-%m-%d").date() - city_now.date()).days
+        local_lead = max(0, local_delta * 24)
+
+        # ── INTL hours-to-peak gate ──
+        is_intl = _is_international(city)
+        min_htp = config.INTL_MIN_HOURS_TO_PEAK if is_intl else config.US_MIN_HOURS_TO_PEAK
+        if min_htp > 0 and hours_to_peak < min_htp:
+            log.info(
+                "Hours-to-peak gate: %s %s blocked (%.1fh < %dh min, local_hour=%d)",
+                city,
+                target_date,
+                hours_to_peak,
+                min_htp,
+                local_hour,
+            )
+            continue
+
         # Global budget gate: cap spend per loop.
         # Matches MAX_PORTFOLIO_EXPOSURE so all cities can fire in a single run.
         # Tune down for live if needed — dry-run stress tests this.
@@ -562,9 +585,7 @@ def auto_execute(
 
         cached_model = model_cache.get(city)
 
-        from models.signals import _is_international
-
-        edge_table = INTL_EDGE_BY_LEAD if _is_international(city) else EDGE_BY_LEAD
+        edge_table = INTL_EDGE_BY_LEAD if is_intl else EDGE_BY_LEAD
         min_edge = edge_table.get(lead_hours, 0.08)
         log.info(
             "Signals for %s %s (%s, lead=%dh, min_edge=%.0f%%)",
@@ -653,6 +674,9 @@ def auto_execute(
                     lead_hours=lead_hours,
                     log_spreads=trade_config.log_spreads,
                     bankroll=trade_config.bankroll,
+                    local_hour=local_hour,
+                    hours_to_peak=hours_to_peak,
+                    local_lead=local_lead,
                 )
                 if order and order.get("status") in ("placed", "dry_run"):
                     summary["orders"].append(

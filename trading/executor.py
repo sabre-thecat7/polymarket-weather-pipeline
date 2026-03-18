@@ -192,7 +192,19 @@ def _get_clob_client():
 
 
 def _log_order(
-    target_date, bucket, side, price, size, order_id, status, city="NYC", edge=None, lead_hours=None
+    target_date,
+    bucket,
+    side,
+    price,
+    size,
+    order_id,
+    status,
+    city="NYC",
+    edge=None,
+    lead_hours=None,
+    local_hour=None,
+    hours_to_peak=None,
+    local_lead=None,
 ):
     """Log order to database for tracking."""
     with open_db() as conn:
@@ -209,14 +221,21 @@ def _log_order(
                 status TEXT
             )
         """)
-        # Ensure city, edge, lead_hours columns exist
+        # Ensure all tracking columns exist
         cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}
-        if "city" not in cols:
-            conn.execute("ALTER TABLE order_log ADD COLUMN city TEXT DEFAULT 'NYC'")
-        if "edge" not in cols:
-            conn.execute("ALTER TABLE order_log ADD COLUMN edge REAL")
-        if "lead_hours" not in cols:
-            conn.execute("ALTER TABLE order_log ADD COLUMN lead_hours INTEGER")
+        for col, typ, default in [
+            ("city", "TEXT", "'NYC'"),
+            ("edge", "REAL", None),
+            ("lead_hours", "INTEGER", None),
+            ("local_hour", "INTEGER", None),
+            ("hours_to_peak", "REAL", None),
+            ("local_lead", "INTEGER", None),
+        ]:
+            if col not in cols:
+                stmt = f"ALTER TABLE order_log ADD COLUMN {col} {typ}"
+                if default:
+                    stmt += f" DEFAULT {default}"
+                conn.execute(stmt)
 
         # Atomic dedup: CREATE UNIQUE INDEX IF NOT EXISTS, then INSERT OR IGNORE
         # for dry_run orders. Prevents race condition where two concurrent runs
@@ -227,22 +246,39 @@ def _log_order(
             "WHERE status = 'dry_run'"
         )
 
+        insert_cols = (
+            "market_date, bucket, side, price, size_usd, order_id, status, "
+            "city, edge, lead_hours, local_hour, hours_to_peak, local_lead"
+        )
+        placeholders = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+        values = [
+            target_date,
+            bucket,
+            side,
+            price,
+            size,
+            order_id,
+            status,
+            city,
+            edge,
+            lead_hours,
+            local_hour,
+            hours_to_peak,
+            local_lead,
+        ]
+
         if status == "dry_run":
             cur = conn.execute(
-                "INSERT OR IGNORE INTO order_log (market_date, bucket, side, price, size_usd, "
-                "order_id, status, city, edge, lead_hours) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [target_date, bucket, side, price, size, order_id, status, city, edge, lead_hours],
+                f"INSERT OR IGNORE INTO order_log ({insert_cols}) VALUES ({placeholders})",
+                values,
             )
             conn.commit()
             if cur.rowcount == 0:
                 return  # Already logged this signal (dedup)
         else:
             conn.execute(
-                "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
-                "order_id, status, city, edge, lead_hours) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [target_date, bucket, side, price, size, order_id, status, city, edge, lead_hours],
+                f"INSERT INTO order_log ({insert_cols}) VALUES ({placeholders})",
+                values,
             )
             conn.commit()
 
@@ -374,6 +410,9 @@ def execute_signal(
     lead_hours=None,
     log_spreads=False,
     bankroll=None,
+    local_hour=None,
+    hours_to_peak=None,
+    local_lead=None,
 ):
     """
     Place a single order based on a signal.
@@ -532,10 +571,12 @@ def execute_signal(
                 else:
                     live_edge = (1 - model_prob) - live_price
 
-                min_edge = signal.get("min_edge", 0.03)
-                if live_edge < min_edge:
+                _min_edge = (
+                    min_edge if min_edge is not None else 0.08
+                )  # use per-lead threshold from autoexec
+                if live_edge < _min_edge:
                     print(
-                        f"  SKIP {side} {bucket}: live edge {live_edge:+.1%} < {min_edge:.0%} "
+                        f"  SKIP {side} {bucket}: live edge {live_edge:+.1%} < {_min_edge:.0%} "
                         f"(price moved from ${mkt_prob:.3f} to ${live_price:.3f})"
                     )
                     return None
@@ -607,6 +648,9 @@ def execute_signal(
             city=city,
             edge=edge,
             lead_hours=lead_hours,
+            local_hour=local_hour,
+            hours_to_peak=hours_to_peak,
+            local_lead=local_lead,
         )
         return {
             "status": "dry_run",
@@ -658,6 +702,9 @@ def execute_signal(
             city=city,
             edge=edge,
             lead_hours=lead_hours,
+            local_hour=local_hour,
+            hours_to_peak=hours_to_peak,
+            local_lead=local_lead,
         )
 
         # Create position tracking.
@@ -725,6 +772,9 @@ def execute_signal(
             city=city,
             edge=edge,
             lead_hours=lead_hours,
+            local_hour=local_hour,
+            hours_to_peak=hours_to_peak,
+            local_lead=local_lead,
         )
         return {"status": "error", "error": str(e)}
 

@@ -4,6 +4,35 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-18a] — Timezone Lead Fix, D-2+ Kill, INTL Hours-to-Peak Gate, Validation Metrics
+
+### Trading Logic
+- **Fixed timezone lead calculation**: Lead hours now computed using each city's local timezone instead of ET. Prevents mislabeling D-0 as D-1 for international cities placed in evening ET. `get_tradeable_dates()` returns only today + tomorrow (2 dates, not 3).
+- **Killed D-2+ trading**: `MAX_LEAD_HOURS` reduced from 48 to 24. D-2+ was net -$2,143 / -9% ROI. Only D-0 and D-1 signals generated. `EDGE_BY_LEAD` and `INTL_EDGE_BY_LEAD` dictionaries cleaned of lead=48 entries.
+- **INTL hours-to-peak gate**: International orders blocked when placed < 6h before peak temperature (market already knows the outcome, true INTL D-0 was -55% ROI / -$3,836). US has no gate (profitable even after peak due to lotto edge). Configurable via `config.INTL_MIN_HOURS_TO_PEAK` / `config.US_MIN_HOURS_TO_PEAK`.
+- **Validation metrics logged**: Every order now records `local_hour`, `hours_to_peak`, and `local_lead` in `order_log` for post-hoc analysis. Schema auto-migrates.
+
+### Bug Fixes
+- **CRITICAL: Live CLOB re-check min_edge**: `executor.py` live CLOB re-check was using `signal.get("min_edge", 0.03)` — hardcoded 3% fallback instead of the per-lead threshold (5-12%). Now uses the `min_edge` function parameter passed from autoexec, falling back to 8% (most conservative).
+- **Toronto NWP model**: Removed `ncep_nbm_conus` (US-only CONUS model) from Toronto's NWP model list. Toronto is Canadian — NBM doesn't cover it.
+- **US afternoon orders not blocked**: Fixed gate condition from `hours_to_peak < min_htp` to `min_htp > 0 and hours_to_peak < min_htp` — prevents negative hours_to_peak from blocking US orders when US gate is 0.
+
+### V2 Consistency
+- **V2 signal_engine**: Removed lead=48 from `MIN_EDGE` and `INTL_MIN_EDGE` dictionaries. Added `lead_hours > 24` early return to skip D-2+ forecasts.
+- **V2 model_server**: Updated docstring — `lead_hours: 0, 24` (was `0, 24, 48`).
+
+### Tests
+- Updated `test_wave1.py` assertions: `MAX_LEAD_HOURS == 24`, D-2+ lead filtering, `EDGE_BY_LEAD` no longer contains key 48.
+
+### Analysis (see docs/FINDINGS_2026-03-17.md)
+- US vs INTL deep dive: US +$30K (65% ROI) vs INTL +$713 (4% ROI)
+- True INTL D-0: 26% WR, -55% ROI — orders placed after peak are worthless
+- INTL hours-to-peak gate simulation: blocking <6h saves $3,836 with zero impact on profitable trades
+- Compounding simulation: 6x profit-taking chosen ($60K trigger, take 50% gains, $111K total value)
+- Core strategy (10-50c) performs independently: $19,767 P&L, 91% ROI, PF 2.43
+
+---
+
 ## [2026-03-17c] — V2 App Nap Fix + WS Noise Reduction
 
 ### V2 Infrastructure

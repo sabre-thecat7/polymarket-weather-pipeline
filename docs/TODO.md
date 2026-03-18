@@ -1,30 +1,23 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-17c
+> Updated: 2026-03-18a
 > Status: Stage 6 (Online Validation / Dry-Run) → V2 build + XGBoost A/B → Stage 7 (Go-Live)
 > Goal: Fix V1 bugs, validate edge honestly, build V2 infrastructure, prove XGBoost decorrelation, go live.
 > Constraint: V1 scheduler.py keeps running throughout. Data collection never stops.
 >
 > **Progress**: Waves 1-4e COMPLETE (36/52 tasks). Wave 5: #20-24 COMPLETE, #25 IN PROGRESS. #28 (native °C) COMPLETE early. 36/52 tasks done, 16 remaining.
-> **Live pilot running**: $4K compounding (increased from $3K on 2026-03-17), 20 cities, D-0/D-1. Dry-run ($10K) continues in parallel.
+> **Live pilot PAUSED**: P0.5 tz lead bug FIXED (2026-03-18a). Awaiting 48h validation before live restart. Dry-run ($10K, 472 orders) continues.
+> **Timezone lead fix (2026-03-18a)**: Lead calc now uses city local timezone. D-2+ killed (MAX_LEAD_HOURS=24). INTL hours-to-peak gate at 6h. Validation metrics (local_hour, hours_to_peak, local_lead) logged per order. Live CLOB min_edge bug fixed. Toronto NBM removed.
 > **Data API migration COMPLETE (2026-03-16s)**: Live trading reads from Polymarket Data API. DB only for dry-run.
 > **CLOB live pricing (2026-03-17a)**: Live orders use CLOB `/price` endpoint for real neg-risk-aware pricing. Stale snapshots eliminated.
 > **Operational scripts updated (2026-03-17a)**: health_check, health_ops, integration_test, code_audit, edge_analysis all aligned with Data API architecture.
 > **Daily loss cap flat $500 (2026-03-17b)**: Live daily loss cap changed from dynamic 8% of equity to flat -$500 for stress testing.
-> **Dashboard cleanup (2026-03-17b)**: Removed `dashboard_live.py` (replaced by `polymarket_dashboard.html` + `serve_dashboard.py` on :8062).
-> **V2 App Nap fix (2026-03-17c)**: V2 stalling caused by macOS App Nap on watchdog-launched processes. Created `com.polymarket.v2.plist` with KeepAlive. London/Seoul model fitting fixed (missing `use_wu=True`). 21/21 cities fitting.
-> **XGBoost feature improvements (2026-03-17c)**: Dead features replaced (forecast_drift, rolling_bias). Weekly Sunday retrain. save_state instance update fix.
+> **V2 App Nap fix (2026-03-17c)**: V2 stalling caused by macOS App Nap on watchdog-launched processes. Created `com.polymarket.v2.plist` with KeepAlive. 21/21 cities fitting.
+> **XGBoost Model B (2026-03-16d)**: Shadow logging active, 22K+ signals. Weekly Sunday retrain. Atmospheric features + rolling bias for decorrelation.
 > **Risk gate fix (2026-03-17c)**: MAX_OPEN_POSITIONS 20→80, dry-run bypass, avoid-hours gate, redemption spam disabled.
-> **Skip forecasts on restart (2026-03-16p)**: `run_all_once()` no longer fires `collect_forecasts()` on startup — saves 201 API calls per restart, prevents Open-Meteo 429 rate limiting. Use `--with-forecasts` to override.
-> **Unified dry+live execution (2026-03-16m)**: Single `autoexec_unified` scheduler job replaces separate dry/live jobs. Models fitted once per city, reused for both modes. 114/114 D-0+D-1 signals have identical edges. Full mode isolation verified (budget, dedup, risk gates). CLI: `python -m trading.autoexec --unified`.
-> **Duplicate exits bug fix (2026-03-16n)**: `record_exit()` allowed re-exiting closed positions. 48 phantom exits inflated daily loss by $904, falsely blocking risk gate. Fixed with status/shares guard.
-> **V2 noise filters (2026-03-16o)**: 7 filters (P1-P7) reduce V2 signals from 93K/day to 69 (99.9% noise cut). Dedup, budget caps, consensus, phantom edge.
-> **Tick size fix (2026-03-16l)**: Default 0.001→0.01 in `_build_and_sign_order()`. 49 live orders were rejected, $1,882 prevented from deploying.
-> **XGBoost Model B (2026-03-16d)**: Full implementation, shadow logging active, dashboard tab built. 8 audit bugs fixed (C1-C3 critical, H3/H5 high, M1-M3 medium). Walk-forward A/B: OLS MAE 1.02 vs XGBoost 1.17, r=0.734. OLS wins all 21 cities — XGBoost needs atmospheric features to unlock nonlinear advantage.
-> **Atmospheric backfill COMPLETE (2026-03-16f)**: 137K/179K nwp_forecasts rows backfilled with atmospheric data (76.5% coverage, 21 cities). XGBoost retrained: residual_std 2.34→2.26, error correlation r=0.726→0.607 (below 0.7 threshold). Decorrelation achieved — ensemble strategy now viable.
+> **Unified dry+live execution (2026-03-16m)**: Single `autoexec_unified` scheduler job. Models fitted once per city, reused for both modes.
 > **Timezone audit (2026-03-16c)**: 14 CRITICAL/HIGH timezone bugs fixed across 12 files. All `datetime.now()` → timezone-aware.
 > **Edge hardening (2026-03-16b)**: International D-0 min edge raised to 12%. Buenos Aires demoted to T4. Dallas promoted to T1.
-> **Executor bug fixes (2026-03-15)**: CRITICAL — autoexec was placing 0 orders (4 bugs fixed). 117 orders across 20/21 active cities.
 > **Model improvements (2026-03-15)**: NWP backfill 3→10-11 models, pre-regression debiasing, HRRR 50% threshold, WU outlier cleanup.
 
 ---
@@ -368,6 +361,21 @@ Critical bugs found during comprehensive trading code audit. All fixed.
   - +2-4 weeks: ~10K samples. XGB MAE toward 1.4-1.5. Run 4-strategy comparison on 10+ resolved dates.
   - +4-8 weeks: ~12K+ samples. Spring transition data. Decide approach, deploy to shadow.
   - +8-12 weeks: Validated on live shadow. Switch live if it beats OLS.
+
+---
+
+## Backlog — Follow-up Fixes
+
+| # | Priority | Issue | File | Notes |
+|---|----------|-------|------|-------|
+| B1 | HIGH | Spread logging never fires (`book={}` always falsy) | `trading/executor.py` | Live spread data not captured |
+| B2 | HIGH | Cancel-and-replace orphan risk | `trading/fills.py` | Needs atomic cancel+replace |
+| B3 | MED | TP/SL hardcoded "YES" side | `trading/fills.py` | NO exits may use wrong side |
+| B4 | MED | Backtester °C unit mismatch | `scripts/backtester.py` | INTL MAE inflated (32-57°C), comparing °F prediction vs °C actual |
+| B5 | LOW | `check_city_budget()` reads live positions for dry-run | `trading/risk.py:698` | Dry gets wrong city exposure |
+| B6 | LOW | `correlation_discount()` reads live positions for dry-run | `trading/risk.py:719` | Same isolation issue |
+| B7 | MED | Live P&L $0 cost_basis/pnl on closed positions | `trading/positions.py` | Live P&L tracking broken |
+| B8 | LOW | 176 stale order_log entries (cancelled/error) | SQL cleanup | Pollutes deployed capital queries |
 
 ---
 

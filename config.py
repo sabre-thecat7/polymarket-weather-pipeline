@@ -27,6 +27,14 @@ LIVE_MAX_LEAD_HOURS = 24  # D-0 + D-1 only
 LIVE_EXCLUDED_CITIES = {"Hong Kong"}  # No live market
 LIVE_AVOID_HOURS_ET = [11, 15, 17, 23]  # Skip live signal gen at these ET hours (PF < 1.0)
 
+# Hours-to-peak gate: block orders placed too close to peak temperature.
+# Peak temp occurs ~13-16h local; we use 15:00 local as default.
+# INTL D-0 loses -$3,836 when placed < 6h before peak (market already knows outcome).
+# US is profitable even after peak (lotto edge), so no gate needed.
+INTL_MIN_HOURS_TO_PEAK = 6  # Block INTL orders < 6h before peak temp
+US_MIN_HOURS_TO_PEAK = 0  # No gate for US (profitable across all hours)
+DEFAULT_PEAK_HOUR_LOCAL = 15  # 3 PM local — observed range is 13-16h
+
 # Intraday position management
 INTRADAY_NO_FLOOR_EXIT = False  # Disabled: simulation shows NO_floor exits are -EV
 
@@ -216,7 +224,6 @@ CITIES = {
         "nwp_models": [
             "gfs_seamless",
             "ecmwf_ifs025",
-            "ncep_nbm_conus",
             "icon_seamless",
             "gem_seamless",
             "ukmo_seamless",

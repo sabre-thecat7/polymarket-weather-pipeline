@@ -572,7 +572,7 @@ for r in sorted_results:
     for label, model_p in r["bucket_probs"].items():
         clim_p = r["clim_probs"].get(label, 0)
         edge = model_p - clim_p
-        min_edge = {0: 0.08, 24: 0.05, 48: 0.03, 72: 0.03}.get(r["lead_hours"], 0.05)
+        min_edge = {0: 0.05, 24: 0.08}.get(r["lead_hours"], 0.08)
 
         if abs(edge) < min_edge:
             continue

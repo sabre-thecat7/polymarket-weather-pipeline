@@ -111,10 +111,10 @@ class TestD3Disabled:
     def test_max_lead_hours_constant(self):
         from trading.autoexec import MAX_LEAD_HOURS
 
-        assert MAX_LEAD_HOURS == 48
+        assert MAX_LEAD_HOURS == 24  # D-0 + D-1 only (D-2+ killed)
 
-    def test_d3_dates_filtered_out(self, tmp_db):
-        """Dates with lead > 48h should not appear in tradeable dates."""
+    def test_d2_plus_dates_filtered_out(self, tmp_db):
+        """Dates with lead > 24h should not appear in tradeable dates."""
         from trading.autoexec import get_tradeable_dates
 
         nyc_now = datetime.now(ZoneInfo("America/New_York"))
@@ -127,12 +127,13 @@ class TestD3Disabled:
 
         dates = get_tradeable_dates("NYC", db_path=tmp_db)
         lead_hours_list = [d["lead_hours"] for d in dates]
-        assert all(lh <= 48 for lh in lead_hours_list), f"Found D-3+: {lead_hours_list}"
+        assert all(lh <= 24 for lh in lead_hours_list), f"Found D-2+: {lead_hours_list}"
 
-    def test_edge_by_lead_no_d3(self):
-        """EDGE_BY_LEAD should not have a 72-hour entry."""
+    def test_edge_by_lead_no_d2_plus(self):
+        """EDGE_BY_LEAD should not have 48 or 72 hour entries."""
         from trading.autoexec import EDGE_BY_LEAD
 
+        assert 48 not in EDGE_BY_LEAD
         assert 72 not in EDGE_BY_LEAD
 
 

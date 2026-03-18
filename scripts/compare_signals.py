@@ -33,7 +33,7 @@ from models.signals import (
     tier_cap,
 )
 
-EDGE_BY_LEAD = {48: 0.02, 24: 0.03, 0: 0.05}
+EDGE_BY_LEAD = {24: 0.08, 0: 0.05}
 MAX_EDGE = 0.10
 BANKROLL = config.BANKROLL
 
