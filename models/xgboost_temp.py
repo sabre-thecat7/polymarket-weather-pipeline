@@ -12,13 +12,14 @@ Key differences from OLS model:
 - Quantile regression for calibrated uncertainty (no Gaussian assumption)
 - Atmospheric features (radiation, sunshine, ET0) that OLS doesn't use
 - Autoregressive signal (yesterday's actual temp)
-- Forecast revision and ensemble spread features
+- Forecast drift (cross-lead D-1 vs D-0 revision) and rolling model bias features
 """
 
 import json
 import logging
 import sqlite3
 import sys
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -81,8 +82,8 @@ def _build_feature_names() -> list[str]:
             "wind_dir_dominant",
         ]
     )
-    # DB-derived — no new collection needed (3): autoregressive + uncertainty
-    names.extend(["yesterday_actual", "forecast_revision", "ensemble_spread"])
+    # DB-derived — no new collection needed (4): autoregressive + drift + rolling bias
+    names.extend(["yesterday_actual", "forecast_drift", "avg_rolling_bias", "max_abs_rolling_bias"])
     return names
 
 
@@ -115,6 +116,7 @@ class XGBoostTempModel:
         self.feature_importances: dict[str, float] = {}
         self.train_metrics: dict = {}
         self.is_fitted = False
+        self.last_updated: Optional[str] = None  # ISO timestamp of last training
         self._era5_models: dict[str, BayesianTempModel] = {}  # cache for priors
 
     # ------------------------------------------------------------------
@@ -191,53 +193,35 @@ class XGBoostTempModel:
             }
         return result
 
-    def _load_forecast_revisions(self, as_of_date: Optional[str] = None) -> dict:
+    def _load_forecast_drift(self, as_of_date: Optional[str] = None) -> dict:
         """
-        GFS forecast revision range (max - min across fetches), keyed by (city, date, lead).
+        Cross-lead forecast drift: how much each model revised its prediction
+        from D-1 (lead=24) to D-0 (lead=0) for the same target date.
 
-        High revision = model uncertainty / weather regime change.
-        OLS doesn't see this -> decorrelating signal for XGBoost.
-        """
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
-        try:
-            q = "AND valid_date < ?" if as_of_date else ""
-            p = [as_of_date] if as_of_date else []
-            rows = conn.execute(
-                f"""
-                SELECT city, valid_date, lead_hours,
-                       MAX(high_f) - MIN(high_f) as revision_range
-                FROM nwp_forecasts
-                WHERE model = 'gfs_seamless' AND high_f IS NOT NULL {q}
-                GROUP BY city, valid_date, lead_hours
-                HAVING COUNT(*) >= 2
-            """,
-                p,
-            ).fetchall()
-        finally:
-            conn.close()
+        Returns average abs drift across all models, keyed by (city, date).
+        100% coverage from existing nwp_forecasts data.
 
-        return {(r[0], r[1], r[2]): r[3] for r in rows if r[3] is not None}
-
-    def _load_ensemble_spreads(self, as_of_date: Optional[str] = None) -> dict:
-        """
-        True ensemble spread from ensemble_forecasts, keyed by (city, date).
-
-        Different from ens_std (computed from NWP point forecasts) — this uses
-        actual ensemble member spread from GFS/ECMWF/ICON ensembles.
+        High drift = models changed their minds as event approached = higher uncertainty.
+        OLS uses static debiasing and doesn't see this temporal revision signal.
         """
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA busy_timeout=5000")
         try:
-            q = "AND valid_date < ?" if as_of_date else ""
+            q = "AND a.valid_date < ?" if as_of_date else ""
             p = [as_of_date] if as_of_date else []
             rows = conn.execute(
                 f"""
-                SELECT city, valid_date,
-                       AVG(high_spread_f) as avg_spread
-                FROM ensemble_forecasts
-                WHERE high_spread_f IS NOT NULL {q}
-                GROUP BY city, valid_date
+                SELECT a.city, a.valid_date,
+                       AVG(ABS(a.high_f - b.high_f)) as avg_drift
+                FROM nwp_forecasts a
+                JOIN nwp_forecasts b
+                    ON a.city = b.city
+                    AND a.valid_date = b.valid_date
+                    AND a.model = b.model
+                    AND a.lead_hours = 0 AND b.lead_hours = 24
+                WHERE a.high_f IS NOT NULL AND b.high_f IS NOT NULL {q}
+                GROUP BY a.city, a.valid_date
+                HAVING COUNT(*) >= 3
             """,
                 p,
             ).fetchall()
@@ -245,6 +229,90 @@ class XGBoostTempModel:
             conn.close()
 
         return {(r[0], r[1]): r[2] for r in rows if r[2] is not None}
+
+    def _load_rolling_bias(self, as_of_date: Optional[str] = None) -> dict:
+        """
+        Rolling 7-day model bias per city: how far off NWP forecasts have been
+        from WU actuals over the prior 7 days.
+
+        Returns two values keyed by (city, date):
+          - avg_bias: mean signed error across all models (positive = overshooting)
+          - max_abs_bias: largest absolute bias from any single model
+
+        100% coverage for any city with 7+ days of history.
+        OLS uses static mean debiasing from training; this captures dynamic regime shifts.
+        """
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
+        try:
+            q = "AND n.valid_date < ?" if as_of_date else ""
+            p = [as_of_date] if as_of_date else []
+            # Join D-0 forecasts with WU actuals, compute per-model per-day error
+            rows = conn.execute(
+                f"""
+                SELECT n.city, n.valid_date, n.model,
+                       n.high_f - w.max_temp as error
+                FROM nwp_forecasts n
+                JOIN wu_daily w ON n.city = w.city AND n.valid_date = w.date
+                WHERE n.lead_hours = 0
+                  AND n.high_f IS NOT NULL
+                  AND w.max_temp IS NOT NULL
+                  {q}
+                ORDER BY n.city, n.valid_date
+            """,
+                p,
+            ).fetchall()
+        finally:
+            conn.close()
+
+        # Build per-city per-date per-model error lookup
+        # errors[(city, date)] = [(model, error), ...]
+        daily_errors = defaultdict(list)
+        for city, date, model, error in rows:
+            daily_errors[(city, date)].append((model, error))
+
+        # For each (city, date), compute 7-day rolling bias from prior dates
+        result = {}
+        # Get sorted dates per city
+        city_dates = defaultdict(list)
+        for city, date in daily_errors:
+            city_dates[city].append(date)
+        for city in city_dates:
+            city_dates[city] = sorted(set(city_dates[city]))
+
+        for city, dates in city_dates.items():
+            for i, date in enumerate(dates):
+                # Collect errors from prior 7 calendar days (exclusive of current date)
+                # Use calendar-based window to match predict_from_db() behavior
+                cutoff = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=7)).strftime(
+                    "%Y-%m-%d"
+                )
+                window_errors = []
+                model_errors = defaultdict(list)
+                for prior_date in dates[:i]:
+                    if prior_date < cutoff:
+                        continue
+                    for model, error in daily_errors.get((city, prior_date), []):
+                        window_errors.append(error)
+                        model_errors[model].append(error)
+
+                if len(window_errors) < 5:
+                    continue  # need minimum data for reliable bias
+
+                avg_bias = sum(window_errors) / len(window_errors)
+                # Max absolute per-model average bias
+                max_abs_bias = 0.0
+                for model, errs in model_errors.items():
+                    model_avg = abs(sum(errs) / len(errs))
+                    if model_avg > max_abs_bias:
+                        max_abs_bias = model_avg
+
+                result[(city, date)] = {
+                    "avg_bias": avg_bias,
+                    "max_abs_bias": max_abs_bias,
+                }
+
+        return result
 
     @staticmethod
     def _compute_yesterday_actuals(data: list[dict]) -> dict:
@@ -271,8 +339,8 @@ class XGBoostTempModel:
         row: dict,
         wind_precip: Optional[dict] = None,
         yesterday_actuals: Optional[dict] = None,
-        forecast_revisions: Optional[dict] = None,
-        ensemble_spreads: Optional[dict] = None,
+        forecast_drift: Optional[dict] = None,
+        rolling_bias: Optional[dict] = None,
     ) -> list:
         """
         Build a single feature vector from a training row.
@@ -343,18 +411,20 @@ class XGBoostTempModel:
         else:
             features.append(nan)
 
-        # Forecast revision (GFS volatility — OLS doesn't have this)
-        if forecast_revisions and key in forecast_revisions:
-            features.append(forecast_revisions[key])
+        # Forecast drift: avg abs change from D-1 to D-0 across models (OLS doesn't see this)
+        city_date = (city, row.get("date", ""))
+        if forecast_drift and city_date in forecast_drift:
+            features.append(forecast_drift[city_date])
         else:
             features.append(nan)
 
-        # True ensemble spread (from ensemble models, not NWP point forecasts)
-        city_date = (city, row.get("date", ""))
-        if ensemble_spreads and city_date in ensemble_spreads:
-            features.append(ensemble_spreads[city_date])
+        # Rolling 7-day model bias (OLS uses static debiasing, this is dynamic)
+        if rolling_bias and city_date in rolling_bias:
+            rb = rolling_bias[city_date]
+            features.append(rb["avg_bias"])
+            features.append(rb["max_abs_bias"])
         else:
-            features.append(nan)
+            features.extend([nan] * 2)
 
         return features
 
@@ -363,8 +433,8 @@ class XGBoostTempModel:
         data: list[dict],
         wind_precip: Optional[dict] = None,
         yesterday_actuals: Optional[dict] = None,
-        forecast_revisions: Optional[dict] = None,
-        ensemble_spreads: Optional[dict] = None,
+        forecast_drift: Optional[dict] = None,
+        rolling_bias: Optional[dict] = None,
     ) -> tuple:
         """
         Build feature matrix X and target vector y from training data.
@@ -382,8 +452,8 @@ class XGBoostTempModel:
                 row,
                 wind_precip,
                 yesterday_actuals,
-                forecast_revisions,
-                ensemble_spreads,
+                forecast_drift,
+                rolling_bias,
             )
             X_rows.append(features)
             y_rows.append(row["actual"])
@@ -425,15 +495,15 @@ class XGBoostTempModel:
         # Load all auxiliary data
         wind_precip = self._load_wind_precip(as_of_date=as_of_date)
         yesterday_actuals = self._compute_yesterday_actuals(raw_data)
-        forecast_revisions = self._load_forecast_revisions(as_of_date=as_of_date)
-        ensemble_spreads = self._load_ensemble_spreads(as_of_date=as_of_date)
+        forecast_drift = self._load_forecast_drift(as_of_date=as_of_date)
+        rolling_bias = self._load_rolling_bias(as_of_date=as_of_date)
 
         X, y, meta = self._build_feature_matrix(
             raw_data,
             wind_precip,
             yesterday_actuals,
-            forecast_revisions,
-            ensemble_spreads,
+            forecast_drift,
+            rolling_bias,
         )
         self.n_samples = len(y)
 
@@ -562,7 +632,8 @@ class XGBoostTempModel:
         Same interface and return format as BayesianTempModel.predict().
 
         aux_features: optional dict with keys like 'yesterday_actual',
-            'forecast_revision', 'ensemble_spread', 'shortwave', etc.
+            'forecast_drift', 'avg_rolling_bias', 'max_abs_rolling_bias',
+            'shortwave', etc.
         """
         if not self.is_fitted:
             raise RuntimeError("Model must be fit() before predict().")
@@ -585,8 +656,8 @@ class XGBoostTempModel:
         # Build auxiliary data dicts from aux_features
         wind_precip = None
         yesterday_actuals = None
-        forecast_revisions = None
-        ensemble_spreads = None
+        forecast_drift = None
+        rolling_bias = None
 
         if aux_features:
             key = (city, target_date, lead_hours)
@@ -607,17 +678,22 @@ class XGBoostTempModel:
                     datetime.strptime(target_date, "%Y-%m-%d") - timedelta(days=1)
                 ).strftime("%Y-%m-%d")
                 yesterday_actuals = {(city, yesterday): aux_features["yesterday_actual"]}
-            if aux_features.get("forecast_revision") is not None:
-                forecast_revisions = {key: aux_features["forecast_revision"]}
-            if aux_features.get("ensemble_spread") is not None:
-                ensemble_spreads = {(city, target_date): aux_features["ensemble_spread"]}
+            if aux_features.get("forecast_drift") is not None:
+                forecast_drift = {(city, target_date): aux_features["forecast_drift"]}
+            if aux_features.get("avg_rolling_bias") is not None:
+                rolling_bias = {
+                    (city, target_date): {
+                        "avg_bias": aux_features["avg_rolling_bias"],
+                        "max_abs_bias": aux_features.get("max_abs_rolling_bias", 0.0),
+                    }
+                }
 
         features = self._build_feature_vector(
             row,
             wind_precip,
             yesterday_actuals,
-            forecast_revisions,
-            ensemble_spreads,
+            forecast_drift,
+            rolling_bias,
         )
         X = np.array([features], dtype=np.float32)
 
@@ -770,32 +846,47 @@ class XGBoostTempModel:
                     if sd_row and sd_row[0] is not None:
                         yesterday_actual = sd_row[0]
 
-            # Forecast revision for this date
-            revision = None
-            rev_row = conn.execute(
+            # Forecast drift: avg abs change from D-1 to D-0 across models
+            drift = None
+            drift_row = conn.execute(
                 """
-                SELECT MAX(high_f) - MIN(high_f)
-                FROM nwp_forecasts
-                WHERE model = 'gfs_seamless' AND city = ? AND valid_date = ?
-                  AND high_f IS NOT NULL
-                HAVING COUNT(*) >= 2
+                SELECT AVG(ABS(a.high_f - b.high_f))
+                FROM nwp_forecasts a
+                JOIN nwp_forecasts b
+                    ON a.city = b.city AND a.valid_date = b.valid_date
+                    AND a.model = b.model
+                    AND a.lead_hours = 0 AND b.lead_hours = 24
+                WHERE a.city = ? AND a.valid_date = ?
+                  AND a.high_f IS NOT NULL AND b.high_f IS NOT NULL
+                HAVING COUNT(*) >= 3
             """,
                 [city, target_date],
             ).fetchone()
-            if rev_row and rev_row[0] is not None:
-                revision = rev_row[0]
+            if drift_row and drift_row[0] is not None:
+                drift = drift_row[0]
 
-            # Ensemble spread
-            spread = None
-            sp_row = conn.execute(
+            # Rolling 7-day model bias
+            avg_bias = None
+            max_abs_bias = None
+            bias_rows = conn.execute(
                 """
-                SELECT AVG(high_spread_f) FROM ensemble_forecasts
-                WHERE city = ? AND valid_date = ? AND high_spread_f IS NOT NULL
+                SELECT n.model, n.high_f - w.max_temp as error
+                FROM nwp_forecasts n
+                JOIN wu_daily w ON n.city = w.city AND n.valid_date = w.date
+                WHERE n.city = ? AND n.lead_hours = 0
+                  AND n.high_f IS NOT NULL AND w.max_temp IS NOT NULL
+                  AND n.valid_date >= date(?, '-7 days') AND n.valid_date < ?
             """,
-                [city, target_date],
-            ).fetchone()
-            if sp_row and sp_row[0] is not None:
-                spread = sp_row[0]
+                [city, target_date, target_date],
+            ).fetchall()
+            if len(bias_rows) >= 5:
+                errors = [r[1] for r in bias_rows]
+                avg_bias = sum(errors) / len(errors)
+                # Per-model average bias
+                model_errs = defaultdict(list)
+                for model, error in bias_rows:
+                    model_errs[model].append(error)
+                max_abs_bias = max(abs(sum(errs) / len(errs)) for errs in model_errs.values())
 
         finally:
             conn.close()
@@ -815,8 +906,9 @@ class XGBoostTempModel:
             "et0": atmo[6] if atmo else None,
             "wind_dir": atmo[7] if atmo else None,
             "yesterday_actual": yesterday_actual,
-            "forecast_revision": revision,
-            "ensemble_spread": spread,
+            "forecast_drift": drift,
+            "avg_rolling_bias": avg_bias,
+            "max_abs_rolling_bias": max_abs_bias,
         }
 
         return self.predict(
@@ -865,6 +957,7 @@ class XGBoostTempModel:
                 )
             """)
 
+            now_str = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%dT%H:%M:%S%z")
             conn.execute(
                 """
                 INSERT OR REPLACE INTO xgb_calibration_state
@@ -886,10 +979,11 @@ class XGBoostTempModel:
                     json.dumps({str(k): v for k, v in self.residual_std_by_lead.items()}),
                     json.dumps(self.feature_importances),
                     json.dumps(self.train_metrics),
-                    datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    now_str,
                 ],
             )
             conn.commit()
+            self.last_updated = now_str
             log.info("XGBoost state saved: %s (%d samples)", model_version, self.n_samples)
         finally:
             conn.close()
@@ -939,10 +1033,12 @@ class XGBoostTempModel:
             setattr(self, attr, model)
 
         self.is_fitted = True
+        self.last_updated = row["last_updated"]
         log.info(
-            "XGBoost state loaded: %d samples, version=%s",
+            "XGBoost state loaded: %d samples, version=%s, updated=%s",
             self.n_samples,
             row["model_version"],
+            self.last_updated,
         )
         return True
 

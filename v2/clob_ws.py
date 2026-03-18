@@ -51,6 +51,11 @@ class ClobWebsocket:
                 await self._connect_and_listen()
             except asyncio.CancelledError:
                 break
+            except websockets.exceptions.ConnectionClosedError:
+                # Polymarket drops WS connections every ~10 min (server-side).
+                # This is expected — just reconnect quietly.
+                log.debug("Websocket closed by server, reconnecting...")
+                await asyncio.sleep(v2cfg.WS_RECONNECT_BASE)
             except Exception:
                 log.exception(
                     "Websocket error, reconnecting in %ds",
@@ -87,7 +92,7 @@ class ClobWebsocket:
                     log.exception("Error handling websocket message")
 
         self._ws = None
-        log.warning("CLOB websocket disconnected")
+        log.debug("CLOB websocket disconnected")
 
     async def _subscribe_active_tokens(self):
         """Load active token IDs from Redis and subscribe."""

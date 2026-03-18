@@ -4,6 +4,21 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-17c] — V2 App Nap Fix + WS Noise Reduction
+
+### V2 Infrastructure
+- **Root cause found for V2 stalling bug**: macOS App Nap was suspending the V2 process. The watchdog launched V2 via `subprocess.Popen` — child processes don't inherit launchd App Nap protection. Process state went `SN` (suspended), freezing the entire asyncio event loop (heartbeat, Redis writes, signals).
+- **Fix**: Created `com.polymarket.v2.plist` — V2 now managed directly by launchd with `KeepAlive=true` and `ProcessType=Interactive`, same as V1 scheduler. Process state is now `S` (healthy), heartbeat writing, all 21 models + obs keys in Redis.
+- **Killed orphan V2 process** (duplicate from prior watchdog restart).
+
+### V2 Model Trainer
+- **Fixed London/Seoul model fitting**: `model_trainer.py` created `BayesianTempModel(city=city)` without `use_wu=True`. London/Seoul only had 6 station samples (need 22 for regression). Fixed to use `config.WU_TRAIN_ENABLED`. All 21 cities now fit successfully.
+
+### CLOB Websocket
+- **Reduced WS disconnect noise**: Polymarket drops websocket connections every ~10 min (server-side timeout). Downgraded `ConnectionClosedError` from ERROR to DEBUG — these are expected reconnects, not errors. Real errors still log at ERROR with backoff.
+
+---
+
 ## [2026-03-17b] — Daily Loss Cap + Dashboard Cleanup
 
 ### Risk

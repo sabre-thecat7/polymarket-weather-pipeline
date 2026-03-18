@@ -313,29 +313,58 @@ Critical bugs found during comprehensive trading code audit. All fixed.
 - **Result**: Error correlation r=0.726 → 0.607 (below 0.7 threshold). Residual std 2.34 → 2.26. Decorrelation achieved.
 - **Bug fix**: `models_used` attribute added to `XGBoostTempModel` for backtester compatibility.
 
-### #52. 48h shadow data validation — IN PROGRESS
+### #52. XGBoost shadow validation & feature improvements — IN PROGRESS
 - **Priority**: HIGH — gates ensemble decision
 - **Blocked by**: #49 (shadow logging must be running), #51 ✅
-- **Status**: IN PROGRESS (shadow logging active since 2026-03-16d, collecting data. Decorrelation criterion met.)
+- **Status**: IN PROGRESS (shadow logging active since 2026-03-16d. Feature improvements in progress.)
+- **Shadow status (2026-03-17)**: 15,114 signals across 5 dates, 354 resolved (Mar 16 only), +$18,704 hypothetical P&L (32% WR). Model state in DB (xgb_v2_20260316_044601, 7611 samples, residual_std=2.26).
+- **Bug**: `predict_from_db()` has type error (`lead_hours` str vs int comparison at line 702). Shadow logging works via different code path but standalone predict is broken.
+- **Feature improvements (2026-03-17)**:
+  - **Dead features found**: `forecast_revision` (6% coverage — needs multi-fetch GFS, only live data has it) and `ensemble_spread` (12% coverage — ensemble collection only started Mar 4, can't backfill) both have 0.0 feature importance. 90%+ NaN in training.
+  - **Fix 1**: Replace `forecast_revision` with `forecast_drift` — cross-lead D-1 vs D-0 revision per model, averaged. 100% coverage from existing `nwp_forecasts` data. Captures genuine forecast revision as event approaches.
+  - **Fix 2**: Replace `ensemble_spread` with `avg_rolling_bias` (mean 7-day model error per city) + `max_abs_rolling_bias` (worst single model). 100% coverage from `nwp_forecasts` + `wu_daily`. Captures dynamic model bias that OLS static debiasing misses.
+  - **Fix 3**: Add weekly auto-retrain (Sunday after WU collection). Model currently static since Mar 16.
+- **XGB vs OLS agreement analysis (2026-03-17)**: Only 8% of OLS dry-run trades have a matching XGB signal. Agreement filter would destroy P&L ($30K → $184). Models see fundamentally different opportunities — confirms weighted averaging (#53), not confirmation gating.
+- **Decorrelation**: Training r=0.607 (reliable, 7611 samples). Live r=0.113 (unreliable — 1 resolved date, all D-0). Need 5+ resolved dates to confirm.
 - **Validation criteria**:
-  - [ ] XGBoost shadow signals accumulating correctly (count, cities, leads)
-  - [ ] Resolution pipeline matching OLS for same market-dates
+  - [x] XGBoost shadow signals accumulating correctly (15K+ signals, all cities/leads) ✅
+  - [ ] Resolution pipeline matching OLS for same market-dates (need more resolved dates)
   - [x] Error correlation with OLS < 0.7 (with atmospheric features) — **r=0.607, PASSED**
-  - [ ] XGBoost win rate within 5% of OLS on overlapping signals
-- **Decision gate**: Decorrelation confirmed (r=0.607 < 0.7). Remaining: validate shadow signal quality over 48h window, then proceed to #53 ensemble.
-- **Note**: XGBoost raw MAE rose 1.17→1.68 due to walk-forward distribution shift (early dates trained without atmospheric data). Expected to stabilize as atmospheric coverage matures. Monitor over validation window.
+  - [ ] XGBoost win rate within 5% of OLS on overlapping signals (insufficient data)
+  - [ ] Fix `predict_from_db()` lead_hours type bug
+  - [ ] Replace dead features (forecast_revision, ensemble_spread) with high-coverage alternatives
+  - [ ] Retrain model with new features, verify nonzero importance
+  - [ ] Weekly auto-retrain mechanism
+- **Decision gate**: Decorrelation confirmed (r=0.607 < 0.7). Feature fixes in progress. After retrain with new features + 5 resolved dates, proceed to #53 ensemble.
 
 ### #53. Implement weighted OLS+XGBoost ensemble
 - **Priority**: HIGH — potential 10-15% accuracy boost from decorrelated models
-- **Blocked by**: #52 (must prove decorrelation first)
+- **Blocked by**: #52 (must validate shadow quality + feature improvements first)
 - **Status**: PENDING
+- **Approach**: Weighted prediction averaging (NOT confirmation gate — 8% signal overlap too low for gating). OLS is the workhorse, XGBoost adds decorrelated signal on top.
 - **Design**:
   - Weighted average: `ensemble_pred = w_ols * ols_pred + w_xgb * xgb_pred`
-  - Initial weights: 60/40 OLS/XGBoost (OLS has lower MAE)
+  - Initial weights: 90/10 OLS/XGBoost (simulation shows optimal at current MAE gap). Shift toward 80/20 as XGB improves.
   - Adaptive: reweight monthly based on rolling 30-day MAE per city
   - Ensemble bucket probabilities from combined residual distribution
   - A/B: run ensemble shadow alongside OLS+XGBoost for 1 week before switching
-- **Success criteria**: Ensemble MAE < OLS MAE on walk-forward, with improved calibration on edge buckets (5-10% range)
+- **Disagreement-as-confidence signal** (analyze before committing to pure averaging):
+  - Model disagreement (`abs(ols_pred - xgb_pred)`) as position sizing modulator
+  - Models agree (< 1°F gap): full size. Models disagree (> 3°F gap): reduce size or widen residual std
+  - Avoids the "overfitting the average" problem — when one model is right and the other wrong, averaging dilutes the correct signal. Disagreement sizing preserves each model's prediction while using divergence to modulate confidence.
+  - **Pre-decision analysis**: compare 4 strategies on resolved shadow data before choosing:
+    1. OLS alone (baseline)
+    2. Weighted average (60/40)
+    3. OLS + disagreement sizing (OLS prediction, size modulated by XGB agreement)
+    4. Weighted average + disagreement sizing (both combined)
+  - Pick whichever performs best on P&L, ROI, and risk-adjusted metrics
+- **Weight simulation (2026-03-17, 4,401 paired walk-forward)**: Best ensemble 90/10 = MAE 1.223 (-0.9% vs OLS 1.234). XGB adds more at longer leads: D-2 -1.8% at 85/15, D-3 -1.6% at 80/20. 60/40 was too aggressive (+6.7% vs OLS) — XGB MAE gap too large.
+- **Success criteria**: Chosen ensemble approach beats OLS-alone MAE on walk-forward, with improved calibration on edge buckets (5-10% range)
+- **Timeline**:
+  - Now: Shadow only. r=0.516, best ensemble 90/10 = -0.9% vs OLS.
+  - +2-4 weeks: ~10K samples. XGB MAE toward 1.4-1.5. Run 4-strategy comparison on 10+ resolved dates.
+  - +4-8 weeks: ~12K+ samples. Spring transition data. Decide approach, deploy to shadow.
+  - +8-12 weeks: Validated on live shadow. Switch live if it beats OLS.
 
 ---
 
@@ -366,15 +395,22 @@ V1 keeps running unchanged. V2 components stand up alongside, read-only.
 ### #25. Validate V2 Phase 1 — IN PROGRESS
 - **Priority**: CRITICAL — gates Phase 2
 - **Blocked by**: #22, #24
-- **Status**: V2 running, actively producing signals. 116K+ signals in v2_signals table. Process healthy (heartbeat 20s age, SN state = normal macOS I/O sleep).
+- **Status**: V2 stalling bug FIXED (2026-03-17c). Validation can now proceed.
+- **V2 stalling bug — RESOLVED (2026-03-17c)**:
+  - **Root cause**: macOS App Nap. Watchdog launched V2 via `subprocess.Popen` — child processes don't inherit launchd App Nap protection. Process state went `SN` (suspended), freezing the entire asyncio event loop.
+  - **Fix**: Created `com.polymarket.v2.plist` with `KeepAlive=true` + `ProcessType=Interactive`. V2 now managed directly by launchd (same as V1 scheduler). Process state is `S` (healthy), heartbeat writing, 21/21 models in Redis.
+  - **WS noise**: CLOB websocket disconnects every ~10 min (Polymarket server-side timeout). Downgraded to DEBUG level. Not a bug.
+  - London/Seoul model fitting — FIXED (2026-03-17c). Root cause: `model_trainer.py` created `BayesianTempModel(city=city)` without `use_wu=True`. London/Seoul only have 6 station samples (need 22). V1 uses `config.WU_TRAIN_ENABLED=True`. Fixed to pass `use_wu=config.WU_TRAIN_ENABLED`.
 - **V1 vs V2 coefficient comparison (2026-03-15)**: All 21 cities compared. Model set matches 20/21 (Seattle: V1 has HRRR in global, V2 doesn't — marginal 49.5% vs 50% threshold, both have HRRR in per-lead D-0). Intercept Δ mean=1.35, residual_std Δ mean=0.30, delta identical. Differences from V2 having ~7% more training data.
 - **V1 vs V2 prediction comparison (Mar 15 D-0)**: 13/14 cities within 2°, mean μ diff=1.11°. Same top bucket for all international cities. US cities: occasional 1-bucket shift (normal coefficient drift). Singapore only outlier (2.33°C) — same top bucket regardless.
 - **Intraday narrowing**: Added to V2 signal engine (2026-03-15). Station events now trigger `narrow_posterior()` with obs data from Redis.
 - **Remaining validation**:
+  - [x] **Fix V2 event loop stalling** — App Nap root cause, launchd plist fix (2026-03-17c)
+  - [x] Fix London/Seoul model fitting failures — missing `use_wu=True` in model_trainer.py
   - [ ] V2 intraday signals match V1 for same obs data
   - [ ] V2 signal latency < 5s from data event to signal
   - [ ] Run V2 with intraday for 48h, compare signal output quality
-- **Target validation complete**: ~2026-03-18
+- **Target validation complete**: TBD (blocked by stalling fix)
 
 ---
 
@@ -589,25 +625,42 @@ XGBoost track (#48-53) runs in PARALLEL with V2 Waves 5-6.
 | **8** | #35,36 | Week of Apr 14 | V2 Phase 4: observability + deployment |
 | **9** | #37 | Week of Apr 21 | **GO LIVE** |
 
-### Recommended Priority Order (as of 2026-03-16)
+### Recommended Priority Order (as of 2026-03-17)
 
 ```
-NOW (parallel):
-  1. #52 48h shadow data validation (decorrelation achieved r=0.607, validating signal quality)
-  2. #25 V2 Phase 1 validation (48h remaining)
+P0 — Unblock Trading (V1):
+  A. ✅ Raise MAX_OPEN_POSITIONS to 80
+  B. ✅ Dry-run: skip position count check
+  C. ✅ Avoid-hours gate (11,15,17,23 ET)
+  D. Commit P0 changes and restart scheduler — DONE (2026-03-17 evening)
 
-NEXT (after shadow validation):
-  3. #53 Weighted OLS+XGBoost ensemble (decorrelation confirmed — proceed)
-  4. #26 V2 Phase 2: async collectors
-  5. #27 Smart polling
+P0.5 — BLOCKING live restart:
+  N. Fix lead calc to use city local tz (INTL D-0 = -55% ROI)
+  O. Block INTL D-0 when local hour > 6-8 AM
+  P. Re-evaluate INTL D-0 edge threshold
+
+P1 — Fix Live P&L:
+  E. Fix position close zeroing cost_basis
+  F. Fix order_log resolution (pnl=0 bug)
+  G. Mark 176 stale order_log entries as resolved
+
+NOW (parallel):
+  1. #25 Fix V2 event loop stalling (blocks all V2 validation)
+  2. #52 XGBoost shadow validation (14K+ signals, analyze OLS vs XGB agreement)
+  3. #52 Fix predict_from_db() lead_hours type bug
+
+NEXT:
+  4. #53 Weighted OLS+XGBoost ensemble (decorrelation confirmed r=0.607)
+  5. #26 V2 Phase 2: async collectors
+  6. #27 Smart polling
 
 LATER:
-  6. #30-34 V2 Phase 3: OMS + execution layer
-  7. #35-36 V2 Phase 4: observability + deployment
-  8. #37 Go-live (V2 fully replaces V1)
+  7. #30-34 V2 Phase 3: OMS + execution layer
+  8. #35-36 V2 Phase 4: observability + deployment
+  9. #37 Go-live (V2 fully replaces V1)
 ```
 
-**Rationale**: Atmospheric backfill (#51) is done and decorrelation achieved (r=0.607 < 0.7). The ensemble (#53) is now the highest-leverage item — it could boost accuracy 10-15% with decorrelated models. Shadow validation (#52) gates this decision; monitor XGBoost shadow win rate over the next 48h to confirm signal quality before building the ensemble. V2 infrastructure runs in parallel.
+**Rationale**: V2 stalling blocks all Phase 1 validation — must fix first. XGBoost shadow data is mature (14K signals, 354 resolved, +$18.7K hypothetical). Ensemble (#53) is highest-leverage once shadow quality is confirmed. P0.5 timezone fix blocks live trading restart. P1 live P&L tracking is flying blind.
 
 ### Critical Path
 

@@ -192,6 +192,29 @@ def _run_xgb_shadow(run_id: str, all_dates: list, ols_results: dict):
             conn.close()
             return
 
+    # Weekly retrain: if model is >7 days old and it's Sunday, retrain
+    now_et = datetime.now(ZoneInfo("America/New_York"))
+    needs_retrain = False
+    if xgb.last_updated:
+        try:
+            updated = datetime.fromisoformat(xgb.last_updated)
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=ZoneInfo("America/New_York"))
+            age_days = (now_et - updated).total_seconds() / 86400
+            if age_days >= 7 and now_et.weekday() == 6:  # Sunday = 6
+                needs_retrain = True
+                log.info("XGBoost model is %.1f days old (Sunday) — retraining", age_days)
+        except (ValueError, TypeError):
+            pass  # can't parse timestamp, skip retrain check
+
+    if needs_retrain:
+        try:
+            xgb.fit()
+            xgb.save_state()
+            log.info("XGBoost weekly retrain complete: %d samples", xgb.n_samples)
+        except Exception as e:
+            log.warning("XGBoost retrain failed (will use stale model): %s", e)
+
     # Deduplicate: one run per (city, market_date, lead_hours)
     seen = set()
     rows_to_insert = []
@@ -365,28 +388,10 @@ def auto_execute(
         # reconcile.py kept as diagnostic-only CLI tool.
 
         # Step 2b: Redeem winning positions (live mode only)
-        # Now uses Data API redeemable discovery (see redeem.py)
-        if not dry_run:
-            try:
-                from trading.redeem import redeem_all
-
-                redeem_result = redeem_all(dry_run=False)
-                summary["redemptions"] = {
-                    "n_redeemable": redeem_result["n_redeemable"],
-                    "n_redeemed": sum(
-                        1
-                        for r in redeem_result.get("results", [])
-                        if r.get("status") == "confirmed"
-                    ),
-                }
-                if redeem_result["n_redeemable"]:
-                    log.info(
-                        "Redemptions: %d redeemable, %d confirmed",
-                        redeem_result["n_redeemable"],
-                        summary["redemptions"]["n_redeemed"],
-                    )
-            except Exception as e:
-                log.error("Redemption check failed: %s", e)
+        # DISABLED — manual redemption for now. Automated redeem was spamming
+        # the activity log with no-op redeemPositions() calls every 30 min.
+        # Re-enable once neg-risk redemption flow is fixed.
+        # See: trading/redeem.py
 
         # Step 3: Risk monitor — TP/SL/trailing on open positions
         # Live: reads Data API positions. Dry: reads DB positions.
@@ -789,16 +794,11 @@ def auto_execute_unified() -> dict:
     except Exception as e:
         log.error("Fill check failed: %s", e)
 
-    # Redemption (live only) — uses Data API redeemable discovery
-    if live_enabled and client:
-        try:
-            from trading.redeem import redeem_all
-
-            redeem_result = redeem_all(dry_run=False)
-            if redeem_result["n_redeemable"]:
-                log.info("Redemptions: %d redeemable", redeem_result["n_redeemable"])
-        except Exception as e:
-            log.error("Redemption failed: %s", e)
+    # Redemption (live only) — DISABLED, manual redemption for now.
+    # Automated redeem was spamming activity log with no-op calls.
+    # if live_enabled and client:
+    #     from trading.redeem import redeem_all
+    #     redeem_result = redeem_all(dry_run=False)
 
     # Risk monitor — live reads Data API positions, dry reads DB
     try:
@@ -866,30 +866,46 @@ def auto_execute_unified() -> dict:
                 equity["daily_loss_cap"],
             )
 
-            live_config = TradeConfig(
-                mode="live",
-                bankroll=equity["effective_bankroll"],
-                max_lead_hours=config.LIVE_MAX_LEAD_HOURS,
-                excluded_cities=config.LIVE_EXCLUDED_CITIES,
-                daily_loss_cap=equity["daily_loss_cap"],
-                log_spreads=True,
-            )
-            log.info("Running LIVE signals+orders...")
-            result["live"] = auto_execute(
-                "live",
-                trade_config=live_config,
-                model_cache=shared_model_cache,
-                skip_shared_steps=True,
-                clob_client=client,
-            )
-            live_orders = len(result["live"].get("orders", []))
-            log.info("LIVE complete: %d orders", live_orders)
+            # Avoid-hours gate: skip live signal generation during historically losing hours
+            now_et = datetime.now(ZoneInfo("America/New_York"))
+            avoid_hours = getattr(config, "LIVE_AVOID_HOURS_ET", [])
+            if now_et.hour in avoid_hours:
+                log.info(
+                    "LIVE skipped: hour %d ET is in LIVE_AVOID_HOURS_ET %s",
+                    now_et.hour,
+                    avoid_hours,
+                )
+                result["live"] = {
+                    "mode": "live",
+                    "skipped": True,
+                    "reason": f"avoid_hour_{now_et.hour}_ET",
+                }
+            else:
+                live_config = TradeConfig(
+                    mode="live",
+                    bankroll=equity["effective_bankroll"],
+                    max_lead_hours=config.LIVE_MAX_LEAD_HOURS,
+                    excluded_cities=config.LIVE_EXCLUDED_CITIES,
+                    daily_loss_cap=equity["daily_loss_cap"],
+                    log_spreads=True,
+                )
+                log.info("Running LIVE signals+orders...")
+                result["live"] = auto_execute(
+                    "live",
+                    trade_config=live_config,
+                    model_cache=shared_model_cache,
+                    skip_shared_steps=True,
+                    clob_client=client,
+                )
+            if not result["live"].get("skipped"):
+                live_orders = len(result["live"].get("orders", []))
+                log.info("LIVE complete: %d orders", live_orders)
         except Exception as e:
             log.error("Live execution failed: %s", e)
             result["live"] = {"mode": "live", "error": str(e)}
 
     # ── Step 5: Audit — compare dry vs live for consistency ───────────
-    if result.get("live") and not result["live"].get("error"):
+    if result.get("live") and not result["live"].get("error") and not result["live"].get("skipped"):
         _audit_unified_orders(result["dry"], result["live"])
 
     log.info(

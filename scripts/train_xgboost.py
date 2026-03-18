@@ -70,8 +70,8 @@ def walk_forward(city_filter=None, min_train_days=30):
         yesterday_actuals = wf_model._compute_yesterday_actuals(
             [r for r in all_data if r["date"] < eval_date]
         )
-        forecast_revisions = wf_model._load_forecast_revisions(as_of_date=eval_date)
-        ensemble_spreads = wf_model._load_ensemble_spreads(as_of_date=eval_date)
+        forecast_drift = wf_model._load_forecast_drift(as_of_date=eval_date)
+        rolling_bias = wf_model._load_rolling_bias(as_of_date=eval_date)
 
         # Predict on all rows for this date
         eval_rows = [r for r in all_data if r["date"] == eval_date]
@@ -85,8 +85,8 @@ def walk_forward(city_filter=None, min_train_days=30):
                 row,
                 wind_precip,
                 yesterday_actuals,
-                forecast_revisions,
-                ensemble_spreads,
+                forecast_drift,
+                rolling_bias,
             )
             X = np.array([features], dtype=np.float32)
 
@@ -189,8 +189,8 @@ def compare_models(city_filter=None):
         yesterday_actuals = xgb_model._compute_yesterday_actuals(
             [r for r in all_data if r["date"] < eval_date]
         )
-        forecast_revisions = xgb_model._load_forecast_revisions(as_of_date=eval_date)
-        ensemble_spreads = xgb_model._load_ensemble_spreads(as_of_date=eval_date)
+        forecast_drift = xgb_model._load_forecast_drift(as_of_date=eval_date)
+        rolling_bias = xgb_model._load_rolling_bias(as_of_date=eval_date)
 
         eval_rows = [r for r in all_data if r["date"] == eval_date]
         for row in eval_rows:
@@ -205,8 +205,8 @@ def compare_models(city_filter=None):
                 row,
                 wind_precip,
                 yesterday_actuals,
-                forecast_revisions,
-                ensemble_spreads,
+                forecast_drift,
+                rolling_bias,
             )
             X = np.array([features], dtype=np.float32)
             xgb_pred = float(xgb_model.model_q50.predict(X)[0])

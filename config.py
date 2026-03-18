@@ -25,6 +25,7 @@ LIVE_MAX_EXPOSURE = 0.80
 LIVE_DAILY_LOSS_PCT = 0.08  # 8% of current equity
 LIVE_MAX_LEAD_HOURS = 24  # D-0 + D-1 only
 LIVE_EXCLUDED_CITIES = {"Hong Kong"}  # No live market
+LIVE_AVOID_HOURS_ET = [11, 15, 17, 23]  # Skip live signal gen at these ET hours (PF < 1.0)
 
 # Intraday position management
 INTRADAY_NO_FLOOR_EXIT = False  # Disabled: simulation shows NO_floor exits are -EV

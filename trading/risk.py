@@ -547,7 +547,7 @@ class RiskLimits:
 
     # Configurable limits
     MAX_DAILY_LOSS = -500.0  # Stop trading after -$500 realized loss in a day
-    MAX_OPEN_POSITIONS = 20  # Max concurrent open positions
+    MAX_OPEN_POSITIONS = 80  # Max concurrent open positions (live only)
     CONSECUTIVE_SL_LIMIT = 3  # Pause after 3 consecutive SL exits
     COOLDOWN_HOURS = 1  # Hours to pause after hitting SL limit
 
@@ -574,10 +574,11 @@ class RiskLimits:
         if not ok:
             return False, reason
 
-        # Check 2: Max open positions
-        ok, reason = self.check_max_positions()
-        if not ok:
-            return False, reason
+        # Check 2: Max open positions (live only — dry-run collects data freely)
+        if mode == "live":
+            ok, reason = self.check_max_positions()
+            if not ok:
+                return False, reason
 
         # Check 3: Consecutive SL cooldown
         ok, reason = self.check_cooldown()

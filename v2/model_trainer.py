@@ -27,7 +27,7 @@ def _fit_city(city: str) -> dict | None:
     Returns Redis HASH data dict on success, None on failure.
     """
     try:
-        model = BayesianTempModel(city=city)
+        model = BayesianTempModel(city=city, use_wu=config.WU_TRAIN_ENABLED)
         model.fit()
         model.save_state()  # Write to SQLite (canonical)
 

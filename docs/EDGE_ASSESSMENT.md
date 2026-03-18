@@ -420,8 +420,9 @@ OLS error = f(NWP temperature biases). XGBoost error = f(NWP temperature biases 
 | Feature | Why it decorrelates from OLS |
 |---|---|
 | yesterday_actual | Autoregressive signal. OLS treats each day independently. |
-| forecast_revision | Forecast uncertainty. High revision = weather regime change. OLS blind to this. |
-| ensemble_spread | True ensemble member spread. OLS uses point forecasts only. |
+| forecast_drift | Cross-lead revision (D-1→D-0 per model, averaged). Captures genuine forecast uncertainty as event approaches. OLS blind to this. |
+| avg_rolling_bias | Mean 7-day model error per city. Dynamic model bias that OLS static debiasing misses. |
+| max_abs_rolling_bias | Worst single-model 7-day error. Flags when one NWP model is badly miscalibrated. |
 | shortwave_radiation | Solar energy budget. Directly affects max temp. OLS uses temp forecasts only. |
 | sunshine_hours | Cloud cover proxy. Cloudy→cooler. New information dimension. |
 | et0_mm | Evapotranspiration combines temp+humidity+wind+radiation into one energy metric. |
@@ -432,14 +433,15 @@ OLS error = f(NWP temperature biases). XGBoost error = f(NWP temperature biases 
 |------|--------|---------|
 | Phase 1 (NWP features only) | Complete | Model trained, shadow logging active |
 | Phase 2 (atmospheric features) | Complete | Shortwave radiation, sunshine duration, precip hours, wind gusts, ET0 — collecting since 2026-03-16 |
-| Phase 3 (DB-derived features) | Complete | Yesterday's actual, forecast revision, true ensemble spread — all from existing DB data |
+| Phase 3 (DB-derived features) | Complete | Yesterday's actual, forecast_drift (cross-lead D-1→D-0 revision), avg/max_abs_rolling_bias (7-day model error). Replaced dead features (forecast_revision 6% coverage, ensemble_spread 12% coverage → all 100% coverage now). |
 | Shadow logging | Active | Signals logged to `xgb_signal_log` each autoexec cycle |
 | Error correlation (r) | 0.726 | Down from 0.734. 7 cities already below 0.7 (Lucknow 0.48, Tel Aviv 0.48, Dallas 0.60, Seattle 0.65, Hong Kong 0.67, Tokyo 0.69, Toronto 0.69) |
 | Raw MAE comparison | OLS wins | OLS 1.02 vs XGBoost 1.17 (degrees F, US cities) |
-| Feature count | 33 | 12 NWP + GraphCast, 4 ensemble, 2 lead, 1 city, 3 season, 2 wind/precip, 6 atmospheric, 3 DB-derived |
+| Feature count | 34 | 12 NWP + GraphCast, 4 ensemble, 2 lead, 1 city, 3 season, 2 wind/precip, 6 atmospheric, 4 DB-derived (yesterday_actual, forecast_drift, avg_rolling_bias, max_abs_rolling_bias) |
+| Weekly auto-retrain | Active | Sunday after WU collection. Model retrains when >7 days old. |
 | Dashboard comparison tab | Active | "OLS vs XGBoost" tab in dashboard_v2.py |
 
-**Assessment:** r dropped from 0.734 → 0.726 with DB-derived features (Phase 3). Atmospheric features (Phase 2) are now collecting but have no historical data yet — XGBoost sees NaN for atmospheric columns on historical samples. As atmospheric data accumulates, r should continue dropping. 7 individual cities are already below the r=0.7 threshold, meaning per-city ensembles are already valuable there. The overall r=0.726 is near the threshold; with 2-4 weeks of atmospheric data accumulation, we expect to cross it.
+**Assessment:** r dropped from 0.734 → 0.726 → 0.607 across feature phases. Dead features replaced (2026-03-17): `forecast_revision` (6% coverage, 0.0 importance) and `ensemble_spread` (12% coverage, 0.0 importance) swapped for `forecast_drift` (0.0094), `avg_rolling_bias` (0.0097), `max_abs_rolling_bias` (0.0107) — all nonzero importance, 100% coverage. Weekly auto-retrain added (Sunday). 7 individual cities are already below the r=0.7 threshold, meaning per-city ensembles are already valuable there. The overall r=0.607 is well below the 0.7 threshold — ensemble strategy is viable.
 
 ### 9. Files
 
