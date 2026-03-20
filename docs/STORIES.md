@@ -1,7 +1,7 @@
 # Phase: Wave 6 — V2 Async Collectors & Smart Polling
 Mode: batch
 Started: 2026-03-20
-Last updated: 2026-03-20
+Last updated: 2026-03-20 (Batch 1 done, starting Batch 2)
 
 Decisions:
 - Same SQLite tables as V1 (no separate tables) + parsed-field fingerprint dedup
@@ -14,26 +14,29 @@ Decisions:
 ---
 
 ## Story 1: Async Collector Base Class
-Status: pending
+Status: done
 
 As the V2 collector framework, I want a shared async base class so that all
 collectors follow the same dual-write (SQLite → Redis → event publish) pattern
 with parsed-field fingerprint dedup and structured error handling.
 
 Acceptance criteria:
-- [ ] Abstract base with: fetch(), parse(), store_sqlite(), store_redis(), fingerprint()
-- [ ] Concrete: async httpx client with retry, dual-write orchestration, event publish
-- [ ] Parsed-field fingerprint (SHA256 of data fields, not metadata)
-- [ ] Structured error collection logged to collector_log
-- [ ] Unit tests: mock API, verify dual-write, verify fingerprint dedup, verify error handling
+- [x] Abstract base with: fetch(), parse(), store_sqlite(), store_redis(), fingerprint()
+- [x] Concrete: async httpx client with retry, dual-write orchestration, event publish
+- [x] Parsed-field fingerprint (SHA256 of data fields, not metadata)
+- [x] Structured error collection logged to collector_log
+- [x] Unit tests: mock API, verify dual-write, verify fingerprint dedup, verify error handling
 
 ### Chunks:
-- [ ] Chunk 1: Base class skeleton + async httpx client with retry + fingerprint logic
-- [ ] Chunk 2: Dual-write orchestration (SQLite → Redis → event publish) + error handling
-- [ ] Chunk 3: Unit tests for base class
+- [x] Chunk 1: Base class skeleton + async httpx client with retry + fingerprint logic — unit tests passing
+- [x] Chunk 2: Dual-write orchestration (SQLite → Redis → event publish) + error handling — merged into Chunk 1 (natural fit)
+- [x] Chunk 3: Unit tests for base class (20 tests passing)
 
-E2e tests: not yet written
-Docs updated: no
+Note: Chunks 1+2 merged — dual-write orchestration was integral to base class design, not separable.
+
+E2e tests: deferred to Story 7 (integration)
+Docs updated: yes (STORIES.md)
+PR: #2 (merged)
 
 ---
 

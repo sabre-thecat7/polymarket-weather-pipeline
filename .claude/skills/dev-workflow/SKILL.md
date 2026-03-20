@@ -30,6 +30,32 @@ user confirmation. Present the work (stories, decomposition, implementation, tes
 and wait for sign-off before moving forward. If the user requests changes, incorporate them
 and re-present for approval.
 
+## Skill System Overview
+
+`dev-workflow` is the orchestrator. It governs the full development lifecycle and calls
+three companion skills at specific moments. All four skills work as a coordinated system:
+
+```
+dev-workflow (orchestrator — you are here)
+  │
+  ├── git-workflow     Branch management, sync hygiene, merge flow.
+  │                    Called at: story start, session start, pre-PR, post-merge.
+  │
+  ├── commit-writer    Per-chunk audit and commit messages.
+  │                    Called at: after each chunk completes (Step 4).
+  │
+  └── pr-writer        Collective audit and PR description.
+                       Called at: after a story or phase completes (after Step 5).
+```
+
+**When this skill triggers, also read `git-workflow`** to handle branch setup and sync
+before any code is written. The other two skills are called at their specific trigger
+points during the workflow — they do not need to be read upfront.
+
+**If the companion skills are not available,** follow the principles described in each
+step (commit after each chunk, audit before merging) — the orchestration guidance still
+applies even without the full skill files.
+
 ## Operating Modes
 
 At the start of each phase, the user selects an operating mode that controls how much
@@ -147,6 +173,17 @@ Status: pending
 
 ---
 
+### Step 0: Session Start — Sync and Branch Setup
+
+Before any planning or coding, ensure the git state is clean and current.
+**Follow the `git-workflow` skill** for this step.
+
+- Run the session start sync checklist (fetch, check branch, check staleness).
+- If starting a new story, create a feature branch from the correct base branch.
+- If resuming work, verify the existing feature branch is up to date with upstream.
+
+This step is mandatory at the start of every session, regardless of operating mode.
+
 ### Step 1: Write User Stories
 
 Before touching any code, write a concise user story for each feature or unit of work.
@@ -242,6 +279,10 @@ on the active operating mode (set during Step 1).
   last chunk. The user reviews once at story completion.
 - Hard gate — do not start the next story until the user approves.
 
+**After each chunk (or batch/story, depending on mode) is approved:**
+Follow the `commit-writer` skill to audit staged changes and write a clean commit.
+Every chunk gets its own commit with a story/chunk reference in the body.
+
 ### Step 5: Test Each Piece
 
 Every user story requires automated testing — both at the chunk level and at the integration level.
@@ -304,6 +345,23 @@ incompatible patterns.
 If architecture documentation does not exist or is outdated, flag this to the user — it is
 a risk that should be addressed before continuing.
 
+### Step 7: PR, Merge, and Cleanup
+
+After a story is complete (all chunks committed, e2e tests passing, docs updated),
+bring the work to its conclusion.
+
+**Open the PR:** Follow the `pr-writer` skill to run the collective audit and write
+the PR description with What/Why/How, tech stack, risks, and testing summary.
+
+**Pre-PR sync:** Follow the `git-workflow` skill to rebase the feature branch on
+the latest base branch and verify all tests still pass after rebase.
+
+**After PR approval and merge:** Follow the `git-workflow` skill to clean up the
+feature branch (delete local and remote) and return to the base branch.
+
+**If starting the next story immediately:** Create a new feature branch from the
+freshly updated base branch. Do not reuse the old branch.
+
 ---
 
 ## When to Pause and Re-Scope
@@ -325,17 +383,35 @@ no longer fits.
 Use this as a gate before and during any piece of work:
 
 ```
-[ ] Architecture docs, STORIES.md, and TODO.md read before starting
+SETUP (Step 0)
+[ ] git-workflow: fetch, sync, verify branch is current
+[ ] git-workflow: feature branch created from correct base (new story)
+[ ] Architecture docs, STORIES.md, and TODO.md read
+
+PLANNING (Steps 1–3)
 [ ] Operating mode selected (tight / batch / story)
 [ ] User stories written with acceptance criteria
 [ ] Stories decomposed into small, ordered chunks
 [ ] Clarifying questions asked and answered — plan approved by user
 [ ] docs/STORIES.md created with all stories, chunks, and mode
+
+BUILD (Step 4)
 [ ] Building sequentially — review cadence follows the active mode
+[ ] commit-writer: audit and commit after each completed chunk
 [ ] STORIES.md updated after each chunk/batch/story completion
+
+TEST (Step 5)
 [ ] Unit tests written for each chunk
 [ ] E2e tests written for each completed story
 [ ] All existing tests pass (regression check)
+
+DOCS (Step 6)
 [ ] Architecture docs, STORIES.md, and TODO.md updated to reflect completed work
+
+SHIP (Step 7)
+[ ] git-workflow: rebase on latest base branch, all tests pass after rebase
+[ ] pr-writer: collective audit passed, PR description written
+[ ] PR approved and merged
+[ ] git-workflow: feature branch deleted, returned to base branch
 [ ] Completed phase archived — STORIES.md cleared for next phase
 ```
