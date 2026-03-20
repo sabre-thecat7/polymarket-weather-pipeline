@@ -266,12 +266,25 @@ def rollup_daily():
             updated = _update_stale_rollups(conn, et_offset)
             return updated
 
+        # Add max_temp_c and min_temp_c conversions for international cities
+        rows_with_c = [
+            (
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                r[4],
+                round((r[2] - 32) * 5.0 / 9.0, 2) if r[2] is not None else None,
+                round((r[3] - 32) * 5.0 / 9.0, 2) if r[3] is not None else None,
+            )
+            for r in rows
+        ]
         cur = conn.executemany(
             "INSERT OR IGNORE INTO station_daily "
             "(station, date, max_temp_f, min_temp_f, max_wind_kt, "
-            "dominant_wind_dir, total_precip_in, source) "
-            "VALUES (?, ?, ?, ?, ?, NULL, NULL, 'obs_rollup')",
-            rows,
+            "dominant_wind_dir, total_precip_in, source, max_temp_c, min_temp_c) "
+            "VALUES (?, ?, ?, ?, ?, NULL, NULL, 'obs_rollup', ?, ?)",
+            rows_with_c,
         )
         conn.commit()
         inserted = cur.rowcount
@@ -319,9 +332,10 @@ def _update_stale_rollups(conn, et_offset):
         return 0
 
     for row_id, new_max in rows:
+        new_max_c = round((new_max - 32) * 5.0 / 9.0, 2) if new_max is not None else None
         conn.execute(
-            "UPDATE station_daily SET max_temp_f = ? WHERE id = ?",
-            [new_max, row_id],
+            "UPDATE station_daily SET max_temp_f = ?, max_temp_c = ? WHERE id = ?",
+            [new_max, new_max_c, row_id],
         )
     conn.commit()
     if rows:
