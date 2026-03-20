@@ -430,6 +430,16 @@ def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
     )
 
 
+# Re-export from utils.py for backward compatibility.
+# New code should import directly from utils.
+from utils import (  # noqa: E402, F401
+    compute_lead_hours,
+    kmh_to_kt,
+    nws_extract,
+    parse_float,
+    parse_int,
+)
+
 if __name__ == "__main__":
     init_db()
     print(f"Database initialized at {DB_PATH}")

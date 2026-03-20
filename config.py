@@ -693,11 +693,7 @@ def is_celsius_city(city: str) -> bool:
     return CITIES.get(city, {}).get("temperature_unit") == "celsius"
 
 
-def _f_to_c(f: float) -> float:
-    """Fahrenheit → Celsius."""
-    return round((f - 32) * 5 / 9, 2)
-
-
-def _c_to_f(c: float) -> float:
-    """Celsius → Fahrenheit."""
-    return round(c * 9 / 5 + 32, 2)
+# Re-export from utils.py for backward compatibility.
+# New code should import directly from utils.
+from utils import c_to_f as _c_to_f  # noqa: E402, F401
+from utils import f_to_c as _f_to_c  # noqa: E402, F401
