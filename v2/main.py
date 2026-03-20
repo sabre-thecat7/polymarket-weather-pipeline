@@ -1,15 +1,17 @@
 """V2 process entry point: async event loop running alongside V1 scheduler.py.
 
 Starts all V2 components as concurrent asyncio tasks:
-  - Sync bridge (SQLite → Redis, every 60s)
+  - Async collectors (forecast, station, ensemble, market) with smart polling
+  - Sync bridge (SQLite → Redis, every 60s) — disabled when collectors are active
   - Model trainer (refit every 6h)
   - Model server (in-memory predictions)
   - CLOB websocket (real-time price feed)
 
 Usage:
     python -m v2.main
-    python -m v2.main --no-trainer   # Skip model training (use existing state)
-    python -m v2.main --no-ws        # Skip websocket (REST prices only)
+    python -m v2.main --no-trainer      # Skip model training
+    python -m v2.main --no-ws           # Skip websocket
+    python -m v2.main --no-collectors   # Disable V2 collectors, keep sync bridge
 """
 
 import asyncio
@@ -23,6 +25,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from v2 import config as v2cfg
 from v2.clob_ws import ClobWebsocket, ws_refresh_loop
+from v2.collector_runner import (
+    run_ensemble_collector,
+    run_forecast_collector,
+    run_market_collector,
+    run_station_collector,
+)
+from v2.collectors.smart_poller import SmartPoller
 from v2.event_bus import EventBus
 from v2.model_server import ModelServer
 from v2.model_trainer import trainer_loop
@@ -64,7 +73,11 @@ async def _model_reload_loop(bus, model_server, redis):
     )
 
 
-async def main(skip_trainer: bool = False, skip_ws: bool = False):
+async def main(
+    skip_trainer: bool = False,
+    skip_ws: bool = False,
+    skip_collectors: bool = False,
+):
     """V2 event loop. Runs alongside V1 scheduler.py."""
     config.setup_logging()
     log.info("V2 process starting...")
@@ -96,13 +109,30 @@ async def main(skip_trainer: bool = False, skip_ws: bool = False):
     bridge = SyncBridge(redis, bus)
     ws_client = ClobWebsocket(redis, bus)
     signal_engine = SignalEngine(model_server, redis, bus)
+    poller = SmartPoller()
 
     tasks = [
-        asyncio.create_task(bridge.run(), name="sync_bridge"),
         asyncio.create_task(signal_engine.run(bus), name="signal_engine"),
         asyncio.create_task(_model_reload_loop(bus, model_server, redis), name="model_reload"),
         asyncio.create_task(_heartbeat_loop(redis), name="heartbeat"),
     ]
+
+    # Collectors replace the sync bridge — run one or the other
+    if not skip_collectors:
+        tasks.extend(
+            [
+                asyncio.create_task(
+                    run_forecast_collector(redis, bus, poller), name="collector_forecast"
+                ),
+                asyncio.create_task(run_station_collector(redis, bus), name="collector_station"),
+                asyncio.create_task(run_ensemble_collector(redis, bus), name="collector_ensemble"),
+                asyncio.create_task(run_market_collector(redis, bus), name="collector_market"),
+            ]
+        )
+        log.info("V2 collectors active — sync bridge disabled")
+    else:
+        tasks.append(asyncio.create_task(bridge.run(), name="sync_bridge"))
+        log.info("V2 collectors disabled — sync bridge active")
 
     if not skip_trainer:
         tasks.append(asyncio.create_task(trainer_loop(redis, bus), name="trainer"))
@@ -132,11 +162,17 @@ async def main(skip_trainer: bool = False, skip_ws: bool = False):
 
     # Map task names to their factory functions for auto-restart
     task_factories = {
-        "sync_bridge": lambda: bridge.run(),
         "signal_engine": lambda: signal_engine.run(bus),
         "model_reload": lambda: _model_reload_loop(bus, model_server, redis),
         "heartbeat": lambda: _heartbeat_loop(redis),
     }
+    if not skip_collectors:
+        task_factories["collector_forecast"] = lambda: run_forecast_collector(redis, bus, poller)
+        task_factories["collector_station"] = lambda: run_station_collector(redis, bus)
+        task_factories["collector_ensemble"] = lambda: run_ensemble_collector(redis, bus)
+        task_factories["collector_market"] = lambda: run_market_collector(redis, bus)
+    else:
+        task_factories["sync_bridge"] = lambda: bridge.run()
     if not skip_trainer:
         task_factories["trainer"] = lambda: trainer_loop(redis, bus)
     if not skip_ws:
@@ -218,4 +254,5 @@ async def main(skip_trainer: bool = False, skip_ws: bool = False):
 if __name__ == "__main__":
     skip = "--no-trainer" in sys.argv
     no_ws = "--no-ws" in sys.argv
-    asyncio.run(main(skip_trainer=skip, skip_ws=no_ws))
+    no_collectors = "--no-collectors" in sys.argv
+    asyncio.run(main(skip_trainer=skip, skip_ws=no_ws, skip_collectors=no_collectors))
