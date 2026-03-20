@@ -510,6 +510,23 @@ class XGBoostTempModel:
         if self.n_samples < 50:
             raise RuntimeError(f"Only {self.n_samples} samples — need at least 50.")
 
+        # Guard against NaN/Inf in features or targets (causes XGBoost C++ crash)
+        nan_rows = np.isnan(y).sum()
+        if nan_rows > 0:
+            valid = ~np.isnan(y)
+            X, y = X[valid], y[valid]
+            meta = [m for m, v in zip(meta, valid) if v]
+            self.n_samples = len(y)
+            log.warning("Dropped %d NaN target rows, %d remaining", nan_rows, self.n_samples)
+            if self.n_samples < 50:
+                raise RuntimeError(f"Only {self.n_samples} samples after NaN removal — need 50.")
+
+        nan_features = np.isnan(X).any(axis=1).sum()
+        if nan_features > self.n_samples * 0.5:
+            raise RuntimeError(
+                f"{nan_features}/{self.n_samples} rows have NaN features — data too sparse."
+            )
+
         log.info("XGBoost training: %d samples, %d features", self.n_samples, X.shape[1])
 
         # Temporal train/val split (last 20% by date for early stopping)

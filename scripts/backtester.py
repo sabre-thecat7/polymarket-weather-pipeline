@@ -268,6 +268,7 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False, model_type="bayes
 
     results = []
     _last_wf_date = None  # Track last walk-forward fit date to avoid redundant refits
+    _wf_skip_count = 0  # Count walk-forward fit failures (log first, suppress rest)
     for (date, lead_hours), fc in sorted(forecast_map.items()):
         if date not in actuals:
             continue
@@ -277,8 +278,11 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False, model_type="bayes
             _last_wf_date = date
             try:
                 model.fit(as_of_date=date)
-            except RuntimeError:
-                # Not enough training data before this date — skip
+            except Exception as e:
+                # Not enough training data, NaN features, or XGBoost internal error — skip date
+                if _wf_skip_count == 0:
+                    print(f"    [walk-forward] {city} skipping {date}: {type(e).__name__}: {e}")
+                _wf_skip_count += 1
                 continue
 
         # Check that at least the global models are present
@@ -384,6 +388,9 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False, model_type="bayes
                 "used_real_buckets": date in real_buckets_map,
             }
         )
+
+    if _wf_skip_count > 0:
+        print(f"    [walk-forward] {city}: {_wf_skip_count} dates skipped due to fit errors")
 
     return results
 
