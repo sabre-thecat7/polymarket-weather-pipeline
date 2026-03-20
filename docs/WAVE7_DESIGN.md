@@ -1,7 +1,8 @@
 # Wave 7 Design — Execution Layer + Region Routing
 
-> Status: DESIGN PHASE — questions need answers before user stories
+> Status: DESIGN REFINED — ready for user story decomposition
 > Created: 2026-03-20
+> Last updated: 2026-03-20
 
 ---
 
@@ -23,54 +24,75 @@ Signal → NEW → SENT → ACKED → PARTIAL → FILLED → RESOLVED
               REJECTED  CANCELLED
 ```
 
+State definitions:
+- **NEW**: Signal passed risk gate, order created
+- **SENT**: `post_order()` called to CLOB API
+- **ACKED**: CLOB responded with `order_id` — order is on the book
+- **PARTIAL**: Some shares filled, order still open
+- **FILLED**: All shares filled
+- **RESOLVED**: Market settled (price ≥0.95 or ≤0.05), P&L computed
+- **REJECTED**: Pre-flight or risk gate failed
+- **CANCELLED**: Order removed from book (timeout, manual, or repricing)
+
 **What it does:**
 - Receives signals from signal engine
 - Routes to correct model via Strategy G (OLS for US, XGB for INTL)
 - Applies config gates (kill D-2, kill OLS expensive, forecast drift)
 - Creates order with trace ID linking signal → order → fill → position
-- Tracks state transitions
+- Tracks state transitions via enum (not free-text)
 - Handles partial fills
 
-**Questions:**
+**Decisions:**
 
-1. Should V2 OMS start in **dry-run mode only** (log what it *would* order, don't hit CLOB), then flip to live after validation? Or build both paths from the start?
+1. **Mode**: Single code path with a `mode` switch (`V2_TRADE_MODE=dry|live`). Dry mode runs the full pipeline (signal → risk gate → execution algo → order creation) but skips the final `post_order()` CLOB call. Same state machine, same logging, same trace chain. Not wasteful — the if/else is at the last step only. Both modes write to `v2_orders`.
 
-2. The trace chain `signal_id → order_id → fill_id → position_id` — should this be a **new table** or extend the existing `order_log`?
+2. **Schema**: New normalized tables (not extending V1 `order_log`):
+   - `v2_orders` — order lifecycle with enum status, trace chain
+   - `v2_fills` — individual fill events from CLOB notifications
+   - `v2_positions` — aggregated positions with TP/SL levels
+   - FK relationships: `v2_orders.signal_id → v2_signals.id`, `v2_fills.order_id → v2_orders.id`, `v2_positions.order_id → v2_orders.id`
+   - V1 `order_log` becomes read-only historical data
 
 ---
 
 ## #31. Execution Algorithms
 
-Different order types for different situations:
+All 4 algorithms from day one (dry-run validates them before live scaling).
 
-| Algo | When | How |
-|------|------|-----|
-| **AggressiveTaker** | D-0 intraday, high edge | Market order, take best ask |
-| **LimitWithEscalation** | Large edge, not urgent | Limit at mid, escalate to ask after N seconds |
-| **PassiveLimit** | Small edge | Limit at bid+1 tick, cancel if not filled in 5 min |
-| **IcebergOrder** | Large size (>$200) | Split into chunks, drip-feed |
+| Algo | When | How | Edge Threshold |
+|------|------|-----|---------------|
+| **AggressiveTaker** | D-0 intraday, high edge | Take best ask immediately | edge > 8% |
+| **LimitWithEscalation** | Large edge, not urgent | Limit at mid, escalate to ask after 60s | edge 5-8% |
+| **PassiveLimit** | Small edge | Limit at bid+1 tick, cancel if not filled in 5 min | edge 3-5% |
+| **IcebergOrder** | Large size (>$200) | Split into chunks, drip-feed over N minutes | any edge, size-triggered |
 
-**Questions:**
+**Decisions:**
 
-3. Do we need all 4 from day one, or start with just **AggressiveTaker** (simplest) and add the others later?
+3. **Cancelled orders**: Yes, logged with status `CANCELLED` and reason (e.g., "timeout_5min", "repriced", "manual"). Cancelled orders are valuable data for fill rate analysis.
+
+4. **Small edge**: 3-5% (MIN_EDGE to tier threshold). PassiveLimit for these — they're marginal signals where paying spread would kill the edge.
+
+5. **Additional algo considered**: TWAP (time-weighted average price) for very large orders. Deferred — iceberg covers most cases. Add later if fill analysis shows market impact.
 
 ---
 
 ## #32. Position Management (TP/SL)
 
-Event-driven, replaces V1's 30-min polling:
-- On fill → create position with TP/SL levels in Redis
-- On price tick (from CLOB websocket) → check TP/SL
-- TP: sell 75% when edge hits 60%
-- SL: full exit at 30% loss (core) or 50% loss (expensive)
-- Lotto: no TP/SL, hold to resolution
+Event-driven, replaces V1's 30-min polling.
 
-**Questions:**
+**Decisions:**
 
-4. V1 exit strategy analysis showed **hold beats TP/SL by $12K** (lotto winners get cut early by TP/SL). Should we keep the same TP/SL logic or simplify? Options:
-   - A) Same as V1 (lotto no TP/SL, core SL 30%, expensive SL 50%, TP at 60% edge)
-   - B) Simplified (SL only, no TP — let winners ride to resolution)
-   - C) Tier-dependent (lottos hold, core/expensive get SL only)
+6. **Exit strategy by tier:**
+
+| Tier | Profit Taking | Stop Loss | Emergency Exit |
+|------|--------------|-----------|----------------|
+| **Lotto (<10c)** | Take 50% at 2-8x (configurable multiplier) | None — hold to resolution | Yes |
+| **Core (10-50c)** | Trailing profit (ratchet high, exit on 20% pullback from peak) | 30% of entry | Yes |
+| **Expensive (>50c)** | Trailing profit (same) | 50% of entry | Yes |
+
+- **Emergency exit**: Full exit when new information makes a bucket "dead" — weather revision or NWS alert causes model probability to drop below 5% for the held bucket. Exit at any price to stop burning money.
+- **Trailing profit**: Track peak market value. If price drops 20% from peak, take profit on full position. Better than fixed TP because it lets winners run during momentum.
+- **Lotto multiplier profit-take**: When position value reaches 2x-8x entry cost, sell 50%. Remaining 50% rides to resolution. Captures windfall while keeping upside.
 
 ---
 
@@ -78,64 +100,126 @@ Event-driven, replaces V1's 30-min polling:
 
 In-memory checks before every order (<1ms, all from Redis):
 
-| Check | Action |
-|-------|--------|
-| Daily loss cap (-$500) | Hard block |
-| Max open positions | Hard block |
-| Per-city budget | Hard block |
-| Ensemble spread sizing (6-10°F sweet spot) | Reduce size to 50% outside sweet spot |
-| Spread check (bid/ask too wide) | Hard block |
-| Dedup (same bucket already ordered) | Hard block |
-| Stale data (<30s freshness) | Hard block |
-| Forecast drift D-1 gate (\|drift\| > 3°F) | Prefer D-0, skip D-1 |
-| NWP model range > 15°F | Skip expensive tier |
+| Check | Action | Config |
+|-------|--------|--------|
+| Daily loss cap | Hard block | `DAILY_LOSS_CAP` (adjustable, default -$500) |
+| Max open positions | Hard block | `MAX_OPEN_POSITIONS` (default 80) |
+| Per-city budget | Hard block | `CITY_ALLOCATIONS × BANKROLL` |
+| Ensemble spread sizing | Continuous scale (see below) | `SPREAD_SWEET_SPOT`, `SPREAD_FLOOR` |
+| Bid/ask spread too wide | Hard block when spread > 5% of price | `MAX_SPREAD_PCT` (default 0.05) |
+| Dedup (same bucket ordered) | Hard block | — |
+| Stale data (>30s) | Hard block | `MAX_DATA_AGE_S` (default 30) |
+| Forecast drift D-1 gate | Soft — prefer D-0, skip D-1 | `DRIFT_D1_GATE` (default 3.0°) |
+| NWP model range > threshold | Skip expensive tier | 15°F US / 8.3°C INTL (native units) |
 
-**Questions:**
+**Decisions:**
 
-5. Should the risk gate be a **hard block** (reject order entirely) or **soft** (log warning + reduce size)? The table above shows my recommendation per check — some hard, some soft. Does this look right?
+7. **Ensemble spread — continuous scale:**
+```
+spread <= 3°F   → 50% size
+3-6°F           → linear ramp 50% → 100%
+6-10°F          → 100% size (sweet spot)
+10-15°F         → linear ramp 100% → 50%
+spread > 15°F   → 50% size
+```
+Uses native units per city (°F for US, °C for INTL with thresholds scaled: 3°F ≈ 1.7°C, etc.).
 
-6. The ensemble spread sizing — should this be binary (full size vs 50%) or a **continuous scale** (e.g., linear interpolation from 50% at spread=2°F to 100% at spread=6°F)?
+8. **Forecast drift D-1 explanation**: D-1 performs well on average, but when the D-1→D-0 forecast shifts by >3°F for the same target date, it means models are revising fast. The D-1 signal is based on a forecast that's already outdated. We don't kill D-1 — we just prefer D-0 signals when drift is high. D-1 still fires when drift is small (<3°F).
+
+9. **NWP model range threshold**: 15°F for US cities, 8.3°C for INTL (equivalent). Data confirms: expensive tier at >15°F model range has PF 0.66 (losing) vs PF 0.96 at <=15°F.
+
+10. **Bid/ask spread**: For thin weather markets, block when spread > 5% of the YES price. E.g., if YES = 10c, block if spread > 0.5c. If YES = 50c, block if spread > 2.5c. This is more adaptive than a fixed spread threshold.
 
 ---
 
 ## #34. Validation
 
-1-week parallel V2 dry-run alongside V1. Compare order decisions.
+1-week parallel V2 dry-run alongside V1.
 
-**Questions:**
-
-7. What's the go/no-go criteria? Suggestions:
-   - V2 dry-run orders match V1 within 1 signal per city-date
-   - V2 reacts faster (measure latency: signal timestamp vs V1 signal timestamp)
-   - Position management tracks correctly (TP/SL triggers match expected)
-   - Zero orphan orders or positions
-
----
-
-## Build Order (proposed)
-
-```
-#30 OMS (state machine + Strategy G routing) — foundation, everything depends on this
-  ↓
-#33 Risk gate — must exist before OMS can place orders
-  ↓
-#31 Execution algos — how orders are placed (start with AggressiveTaker)
-  ↓
-#32 Position management — TP/SL after fills
-  ↓
-#34 Validation — 1 week parallel run
-```
+**Go/no-go criteria (all must pass):**
+- V2 dry-run orders match V1 within 1 signal per city-date
+- V2 reacts faster (measure signal → order latency vs V1)
+- Position management tracks correctly (TP/SL triggers match expected)
+- Zero orphan orders or positions
+- Redemption: winning positions redeem correctly via CTF. Losing resolved positions are marked resolved and their budget freed (no redemption attempt — tokens are worthless). Budget tracking must account for both.
 
 ---
 
-## Strategy G Config (from STRATEGY_ANALYSIS_2026-03-20.md)
+## Build Order
+
+```
+#30 OMS (state machine + Strategy G routing + v2_orders schema)
+  ↓
+#33 Risk gate (all checks, continuous spread sizing)
+  ↓
+#31 Execution algos (all 4: taker, limit+escalation, passive, iceberg)
+  ↓
+#32 Position management (trailing profit, SL, emergency exit)
+  ↓
+#34 Validation (1 week parallel dry-run)
+```
+
+---
+
+## Strategy G Config
 
 ```python
+# Region routing
 REGION_ROUTING = True              # OLS for US, XGB for INTL
 OLS_MAX_PRICE = 0.50               # Kill OLS expensive
-XGB_ENABLED_REGIONS = ["INTL"]     # XGB for international cities
 MAX_LEAD_HOURS = 36                # D-0 + D-1 only, no D-2
-ENSEMBLE_SPREAD_SWEET_SPOT = (6, 10)  # Full size in this range (°F)
-ENSEMBLE_SPREAD_REDUCE = 0.5          # 50% size outside sweet spot
-FORECAST_DRIFT_D1_GATE = 3.0         # Prefer D-0 when |drift| > 3°F
+
+# Execution
+V2_TRADE_MODE = "dry"              # dry | live
+MAX_SPREAD_PCT = 0.05              # Block when bid/ask spread > 5% of price
+LOTTO_PROFIT_TAKE_MULTIPLIER = 4   # Take 50% at 4x (configurable 2-8x)
+TRAILING_PROFIT_PULLBACK = 0.20    # Exit on 20% pullback from peak
+
+# Risk gate
+DAILY_LOSS_CAP = -500              # Adjustable, flat dollar amount
+MAX_OPEN_POSITIONS = 80
+MAX_DATA_AGE_S = 30                # Stale data threshold
+DRIFT_D1_GATE = 3.0                # °F — prefer D-0 when drift exceeds this
+
+# Ensemble spread sizing (continuous scale, native units)
+SPREAD_SWEET_SPOT = (6.0, 10.0)    # °F — full size in this range
+SPREAD_FLOOR = 0.50                # Minimum sizing multiplier at extremes
+SPREAD_RAMP_LOW = 3.0              # °F — start ramp up from floor
+SPREAD_RAMP_HIGH = 15.0            # °F — start ramp down to floor
+
+# NWP model range gate
+NWP_RANGE_EXPENSIVE_GATE_F = 15.0  # °F — skip expensive when range exceeds
+NWP_RANGE_EXPENSIVE_GATE_C = 8.3   # °C — same for international
 ```
+
+---
+
+## API Documentation Needed
+
+The following API docs are needed to build the execution layer. Please provide links or paste documentation into this section:
+
+1. **Polymarket CLOB REST API** — for order placement, cancellation, and status
+   - `POST /order` — place a new order (params: token_id, side, size, price, order_type)
+   - `DELETE /order/{id}` — cancel an order
+   - `GET /order/{id}` — check order status
+   - `GET /orders` — list open orders
+   - Authentication: API key + signature
+
+2. **Polymarket CLOB Notifications/WebSocket** — for fill detection
+   - How to subscribe to fill events for our orders
+   - Notification payload format (fill_id, shares_filled, price, timestamp)
+   - Already partially built in `v2/clob_ws.py` (price feed), needs order fill subscription
+
+3. **Polymarket Data API** — for position reconciliation
+   - `GET /positions` — current token holdings
+   - `GET /balance` — USDC wallet balance
+   - Already wrapped in `trading/data_api.py`
+
+4. **CTF Redemption API** — for settling winning positions
+   - `redeemPositions()` via Builder Relayer
+   - Already wrapped in `trading/redeem.py`
+   - Need: how to detect resolved markets (tokens[].winner field)
+
+> **Paste API docs, SDK examples, or links below this line:**
+
+---

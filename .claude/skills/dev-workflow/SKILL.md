@@ -101,6 +101,10 @@ and update them when work changes the system's structure, behavior, or roadmap.
 **Convention — look for these files at the project root:**
 - `docs/ARCHITECTURE.md` (or versioned, e.g., `docs/ARCHITECTURE_V2.md`) — system design,
   data flow, component responsibilities, integration points, and patterns.
+- `docs/WAVE{N}_DESIGN.md` — design doc for the current wave/phase. Created during the
+  design step (before Step 1). Contains task breakdowns, questions, decisions, API docs,
+  and config. Iterated between Claude and the user until refined. Becomes the reference
+  for writing user stories.
 - `docs/STORIES.md` — active user stories, chunks, progress tracking, and operating mode
   for the current phase. This is Claude's working memory across sessions.
 - `TODO.md` — current roadmap, backlog, and task tracking.
@@ -183,6 +187,29 @@ Before any planning or coding, ensure the git state is clean and current.
 - If resuming work, verify the existing feature branch is up to date with upstream.
 
 This step is mandatory at the start of every session, regardless of operating mode.
+
+### Pre-Step: Design Doc (for complex phases)
+
+For phases with multiple tasks, architectural decisions, or API integrations, create a
+design doc **before** writing user stories. This is the "compare notes" phase where
+Claude and the user align on approach before committing to implementation.
+
+**Create `docs/WAVE{N}_DESIGN.md`** with:
+- Task-by-task breakdown with what each task does
+- Questions for the user (numbered, specific, with options where possible)
+- Proposed config values and schema designs
+- API documentation needed (list what's required, user fills in)
+- Build order (dependency graph)
+
+**Iterate**: The user answers questions, adds context, and edits the doc directly.
+Claude updates the doc with decisions, clarifications, and refined designs. Repeat
+until both sides are aligned. Only then proceed to Step 1 (user stories).
+
+**When to use**: Any phase with >2 tasks, external API integration, or schema design.
+Skip for simple phases where the work is straightforward.
+
+**The design doc persists** as a reference throughout the phase. User stories in
+`docs/STORIES.md` reference back to it for context.
 
 ### Step 1: Write User Stories
 
