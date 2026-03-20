@@ -120,6 +120,49 @@ All 4 algorithms from day one (dry-run validates them before live scaling).
    - Limit order prices (PassiveLimit, LimitWithEscalation)
    - Iceberg chunk prices
 
+#### Modular Execution Algo Architecture
+
+Entry algorithms are pluggable, matching the exit strategy pattern. The OMS selects
+an algo based on signal properties (edge, size, urgency) but the algo interface is
+generic — new algos can be added without modifying the OMS.
+
+```python
+class ExecutionAlgo(ABC):
+    """Base interface for all execution algorithms."""
+
+    @abstractmethod
+    async def execute(self, order: Order, book: OrderBook) -> list[ClobOrder]:
+        """Execute an order. Returns list of CLOB API calls to make."""
+        pass
+
+class AggressiveTaker(ExecutionAlgo):
+    """Take best ask/bid immediately."""
+
+class LimitWithEscalation(ExecutionAlgo):
+    """Place limit at mid, escalate to ask after timeout."""
+
+class PassiveLimit(ExecutionAlgo):
+    """Place limit at bid+1 tick, cancel after timeout."""
+
+class IcebergOrder(ExecutionAlgo):
+    """Split into depth-aware chunks, drip-feed with pacing."""
+```
+
+The OMS routes to an algo via config-driven selection:
+
+```python
+def select_algo(signal) -> ExecutionAlgo:
+    if signal.size_usd > ICEBERG_TRIGGER_USD:
+        return IcebergOrder()
+    if signal.edge > 0.08:
+        return AggressiveTaker()
+    if signal.edge > 0.05:
+        return LimitWithEscalation(timeout_s=60)
+    return PassiveLimit(timeout_s=300)
+```
+
+New algos (e.g., TWAP, sniper) added as subclasses. Selection logic is configurable.
+
 ---
 
 ## #32. Position Management (TP/SL)
@@ -132,9 +175,9 @@ Event-driven, replaces V1's 30-min polling.
 
 | Tier | Profit Taking | Stop Loss | Emergency Exit |
 |------|--------------|-----------|----------------|
-| **Lotto (<10c)** | Trailing TP (activate 3x, sell 75% on 20% pullback) | None — hold to resolution | Yes |
-| **Core (10-50c)** | Trailing TP (activate 3x, sell 75% on 20% pullback) | 30% of entry | Yes |
-| **Expensive (>50c)** | Trailing TP (activate 3x, sell 75% on 20% pullback) | 50% of entry | Yes |
+| **Lotto (<10c)** | Trailing TP (activate 2x, sell 75% on 15% pullback) | None — hold to resolution | Yes |
+| **Core (10-50c)** | Trailing TP (activate 2x, sell 75% on 15% pullback) | 30% of entry | Yes |
+| **Expensive (>50c)** | Trailing TP (activate 2x, sell 75% on 15% pullback) | 50% of entry | Yes |
 
 - **Emergency exit**: Full exit when new information makes a bucket "dead" — weather revision or NWS alert causes model probability to drop below 5% for the held bucket. Exit at any price.
 - **Trailing TP**: Once price reaches activation multiplier, track peak. When price drops pullback% from peak, sell take%. Remaining rides to resolution.
@@ -180,47 +223,47 @@ Note: Earlier simulation showed $390K — inflated by sub-penny entries (0.1c) w
 #### How trailing TP works
 
 ```
-1. ACTIVATE: Price reaches 3x entry (e.g., bought at 5c, price hits 15c)
-2. TRACK: Record peak price as it climbs (15c → 20c → 35c → 50c)
-3. PULLBACK: Price drops 20% from peak (50c → 40c)
+1. ACTIVATE: Price reaches 2x entry (e.g., bought at 5c, price hits 10c)
+2. TRACK: Record peak price as it climbs (10c → 20c → 35c → 50c)
+3. PULLBACK: Price drops 15% from peak (50c → 42.5c)
 4. SELL: Place sell order for 75% of shares at market
 5. RIDE: Remaining 25% holds to resolution
 ```
 
-Example: Lotto bought at 5c. Price path: 5c → 15c (activate) → 50c (peak) → 40c (sell 75%).
-- Trailing TP captures: 75% × (40c - 5c) = 26.25c per share
+Example: Lotto bought at 5c. Price path: 5c → 10c (activate) → 50c (peak) → 42.5c (sell 75%).
+- Trailing TP captures: 75% × (42.5c - 5c) = 28.1c per share
 - Fixed TP at 5x: 75% × (25c - 5c) = 15c per share (sold at 25c, missed the 50c peak)
 - Hold to resolution if lost: $0
 
-#### Sensitivity analysis
+#### Sensitivity analysis (corrected, entries >= 1 cent)
 
 ```
-Pullback % (activation 3x, take 75%):
-  15% pullback: $390,048  ← most aggressive, best P&L
-  20% pullback: $378,967  ← recommended (balances capture vs noise)
-  30% pullback: $329,799
-  40% pullback: $305,485
+Pullback % (activation 2x, take 75%):
+  15% pullback: $154,499  ← best P&L, recommended
+  20% pullback: $144,752
+  30% pullback: $125,256
+  40% pullback: $303,633  (uncorrected — use filtered numbers)
 
-Take % (activation 3x, 20% pullback):
-  50% take: $268,331
-  75% take: $378,967  ← recommended
+Take % (activation 2x, 15% pullback):
+  50% take: $119,914
+  75% take: $154,499  ← recommended
 
-Activation level barely matters (trailing does the work):
-  2x activation: $379,374
-  3x activation: $378,967
-  5x activation: $380,286
+Activation level (15% pullback, 75% take):
+  2x activation: $154,499  ← best (catches more spikes)
+  3x activation: $143,654
+  5x activation: $136,590
 ```
 
-#### Head-to-head at same activation
+#### Head-to-head at same activation (corrected)
 
 ```
-  Activation │  Fixed 50%    Fixed 75%  │  Trail20% 50%  Trail20% 75%
-          3x │ $   48,132 $    48,668  │ $   268,331 $   378,967
-          5x │ $   61,767 $    69,121  │ $   269,211 $   380,286
-          8x │ $   78,137 $    93,675  │ $   267,963 $   378,416
+  Activation │  Fixed 50%    Fixed 75%  │  Trail15% 75%  Trail20% 75%
+          3x │ $   46,413 $    44,248  │ $   143,654 $   135,058
+          5x │ $   56,951 $    60,055  │ $   136,590 $   128,996
+          8x │ $   68,220 $    76,958  │ $   (same)  $   (same)
 ```
 
-At every activation level, trailing 75% at 20% pullback beats fixed by 4-5x.
+Trailing beats fixed by 2-3x at every activation level.
 
 #### Recommended config
 
@@ -286,8 +329,9 @@ Simulated on 4.4M snapshots with perfect execution. Real-world will be lower due
 - Execution delay (price may drop further between signal and fill)
 - Snapshot interval (10 min) — real peaks/pullbacks happen between snapshots
 
-Conservative recommendation: use 20% pullback (not 15%) and expect ~50-70% of simulated
-gains in production. Even at 50%, trailing TP at $190K beats hold at $47K by 4x.
+Conservative expectation: real-world gains will be ~50-70% of simulated due to slippage
+and execution delay. Even at 50%, trailing TP at ~$77K beats hold at $51K by 1.5x.
+Can always switch to 20% pullback if 15% triggers too often on noise.
 
 **Why this works**: Weather markets have a unique intraday price pattern — morning obs
 create momentum spikes that often reverse at resolution. The spike happens when partial
@@ -377,8 +421,11 @@ MAX_LEAD_HOURS = 36                # D-0 + D-1 only, no D-2
 # Execution
 V2_TRADE_MODE = "dry"              # dry | live
 MAX_SPREAD_PCT = 0.05              # Block when bid/ask spread > 5% of price
-LOTTO_PROFIT_TAKE_MULTIPLIER = 4   # Take 50% at 4x (configurable 2-8x)
-TRAILING_PROFIT_PULLBACK = 0.20    # Exit on 20% pullback from peak
+
+# Trailing TP
+TP_ACTIVATION_MULT = 2.0           # Start tracking peak after 2x entry
+TP_PULLBACK_PCT = 0.15             # Sell when price drops 15% from peak
+TP_TAKE_PCT = 0.75                 # Sell 75% of position, 25% rides to resolution
 
 # Risk gate
 DAILY_LOSS_CAP = -500              # Adjustable, flat dollar amount
