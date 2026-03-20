@@ -521,11 +521,8 @@ class XGBoostTempModel:
             if self.n_samples < 50:
                 raise RuntimeError(f"Only {self.n_samples} samples after NaN removal — need 50.")
 
-        nan_features = np.isnan(X).any(axis=1).sum()
-        if nan_features > self.n_samples * 0.5:
-            raise RuntimeError(
-                f"{nan_features}/{self.n_samples} rows have NaN features — data too sparse."
-            )
+        # Note: NaN features are OK — XGBoost handles missing values natively
+        # (learns optimal split direction for missing). Only NaN targets are fatal.
 
         log.info("XGBoost training: %d samples, %d features", self.n_samples, X.shape[1])
 
