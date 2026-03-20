@@ -1,0 +1,333 @@
+"""Unit tests for V2 async station collector.
+
+Tests: IEM/NWS/Open-Meteo parsing, fingerprint dedup, dual-write,
+°F/°C handling, Redis max tracking, and rollup delegation.
+"""
+
+import sqlite3
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+
+from v2.collectors.base import ParsedRecord
+from v2.collectors.station import AsyncStationCollector
+
+# ── Mock API responses ─────────────────────────────────────────────────
+
+MOCK_IEM_CSV = """station,valid,tmpf,dwpf,drct,sknt,gust,p01i,vsby,skyc1,mslp
+KLGA,2026-03-20 14:51,72.0,55.0,180,10,15,0.00,10.0,CLR,1015.2
+KLGA,2026-03-20 13:51,70.0,54.0,190,8,,0.00,10.0,FEW,1015.5
+"""
+
+MOCK_NWS_RESPONSE = {
+    "properties": {
+        "timestamp": "2026-03-20T14:45:00+00:00",
+        "temperature": {"value": 22.0, "unitCode": "wmoUnit:degC"},
+        "dewpoint": {"value": 12.0, "unitCode": "wmoUnit:degC"},
+        "windDirection": {"value": 180, "unitCode": "wmoUnit:degree_(angle)"},
+        "windSpeed": {"value": 18.0, "unitCode": "wmoUnit:km_h-1"},
+        "windGust": {"value": 30.0, "unitCode": "wmoUnit:km_h-1"},
+        "barometricPressure": {"value": 101520, "unitCode": "wmoUnit:Pa"},
+        "visibility": {"value": 16000, "unitCode": "wmoUnit:m"},
+        "cloudLayers": [{"amount": "CLR"}],
+        "precipitationLastHour": None,
+    }
+}
+
+MOCK_OPEN_METEO_HOURLY = {
+    "hourly": {
+        "time": [
+            "2026-03-20T10:00",
+            "2026-03-20T11:00",
+            "2026-03-20T12:00",
+        ],
+        "temperature_2m": [18.0, 20.0, 22.0],
+    }
+}
+
+
+# ── Test IEM parsing ───────────────────────────────────────────────────
+
+
+class TestIEMFetch:
+    @pytest.mark.asyncio
+    async def test_fetch_iem_hourly(self):
+        """Parse IEM CSV response into obs dicts."""
+        collector = AsyncStationCollector()
+        mock_resp = MagicMock(spec=httpx.Response)
+        mock_resp.status_code = 200
+        mock_resp.text = MOCK_IEM_CSV
+        mock_resp.raise_for_status = MagicMock()
+
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.get = AsyncMock(return_value=mock_resp)
+
+        rows = await collector._fetch_iem_hourly(client, "KLGA", "KLGA")
+
+        assert len(rows) == 2
+        assert rows[0]["station"] == "KLGA"
+        assert rows[0]["temp_f"] == 72.0
+        assert rows[0]["source"] == "iem"
+        assert rows[0]["temp_c"] is None
+
+
+# ── Test NWS parsing ───────────────────────────────────────────────────
+
+
+class TestNWSFetch:
+    @pytest.mark.asyncio
+    async def test_fetch_nws_latest(self):
+        """Parse NWS JSON response into obs dict."""
+        collector = AsyncStationCollector()
+        mock_resp = MagicMock(spec=httpx.Response)
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = MOCK_NWS_RESPONSE
+        mock_resp.raise_for_status = MagicMock()
+
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.get = AsyncMock(return_value=mock_resp)
+
+        rows = await collector._fetch_nws_latest(client, "KLGA")
+
+        assert len(rows) == 1
+        obs = rows[0]
+        assert obs["station"] == "KLGA"
+        assert obs["temp_c"] == 22.0
+        assert obs["temp_f"] == pytest.approx(71.6, abs=0.1)
+        assert obs["source"] == "nws"
+        assert obs["wind_speed_kt"] == pytest.approx(9.7, abs=0.1)
+
+
+# ── Test Open-Meteo parsing ───────────────────────────────────────────
+
+
+class TestOpenMeteoFetch:
+    @pytest.mark.asyncio
+    async def test_fetch_open_meteo_hourly(self):
+        """Parse Open-Meteo hourly response for INTL city."""
+        collector = AsyncStationCollector()
+        mock_resp = MagicMock(spec=httpx.Response)
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = MOCK_OPEN_METEO_HOURLY
+        mock_resp.raise_for_status = MagicMock()
+
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.get = AsyncMock(return_value=mock_resp)
+
+        city_cfg = {
+            "lat": 35.68,
+            "lon": 139.69,
+            "tz": "Asia/Tokyo",
+            "temperature_unit": "celsius",
+            "primary_station": "RJTT",
+        }
+        rows = await collector._fetch_open_meteo_hourly(client, "Tokyo", city_cfg)
+
+        assert len(rows) == 3
+        assert rows[0]["temp_c"] == 18.0
+        assert rows[0]["temp_f"] == pytest.approx(64.4, abs=0.1)
+        assert rows[0]["source"] == "open_meteo"
+        assert rows[2]["temp_c"] == 22.0  # max
+
+
+# ── Test parse ─────────────────────────────────────────────────────────
+
+
+class TestStationParse:
+    def test_parse_filters_null_temps(self):
+        """Records with no temp_f and no temp_c are filtered out."""
+        collector = AsyncStationCollector()
+        raw = [
+            {
+                "station": "KLGA",
+                "obs_time": "2026-03-20 14:00",
+                "temp_f": 72.0,
+                "temp_c": None,
+                "source": "iem",
+            },
+            {
+                "station": "KLGA",
+                "obs_time": "2026-03-20 15:00",
+                "temp_f": None,
+                "temp_c": None,
+                "source": "iem",
+            },
+        ]
+        records = collector.parse("NYC", raw, "2026-03-20T14:00:00Z")
+        assert len(records) == 1
+
+    def test_parse_fingerprint_uses_station_time_source(self):
+        """Fingerprint based on station+obs_time+source+temp_f."""
+        collector = AsyncStationCollector()
+        raw = [
+            {
+                "station": "KLGA",
+                "obs_time": "2026-03-20 14:00",
+                "temp_f": 72.0,
+                "temp_c": None,
+                "source": "iem",
+            },
+        ]
+        records = collector.parse("NYC", raw, "2026-03-20T14:00:00Z")
+        r = records[0]
+        assert r.fields["station"] == "KLGA"
+        assert r.fields["obs_time"] == "2026-03-20 14:00"
+        assert r.fields["source"] == "iem"
+        # Meta should not affect fingerprint
+        fp1 = r.fingerprint()
+        r2 = ParsedRecord(fields=dict(r.fields), meta={"fetch_ts": "different"})
+        assert r2.fingerprint() == fp1
+
+
+# ── Test store_redis ───────────────────────────────────────────────────
+
+
+class TestStationStoreRedis:
+    @pytest.mark.asyncio
+    async def test_store_redis_tracks_max(self):
+        """Redis stores the max temp across all obs in the batch."""
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {"temperature_unit": "fahrenheit", "primary_station": "KLGA"}
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hget = AsyncMock(return_value=None)
+
+        records = [
+            ParsedRecord(
+                fields={"station": "KLGA", "obs_time": "14:00", "source": "iem", "temp_f": 70.0},
+                meta={"temp_c": None},
+            ),
+            ParsedRecord(
+                fields={"station": "KLGA", "obs_time": "15:00", "source": "iem", "temp_f": 72.0},
+                meta={"temp_c": None},
+            ),
+        ]
+
+        await collector.store_redis(redis, "NYC", records)
+
+        redis.hset.assert_called_once()
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "72.0"
+
+    @pytest.mark.asyncio
+    async def test_store_redis_preserves_existing_higher_max(self):
+        """If Redis already has a higher max, don't overwrite it."""
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {"temperature_unit": "fahrenheit", "primary_station": "KLGA"}
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hget = AsyncMock(return_value="75.0")  # existing max is higher
+
+        records = [
+            ParsedRecord(
+                fields={"station": "KLGA", "obs_time": "14:00", "source": "iem", "temp_f": 70.0},
+                meta={"temp_c": None},
+            ),
+        ]
+
+        await collector.store_redis(redis, "NYC", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "75.0"  # preserved existing
+
+    @pytest.mark.asyncio
+    async def test_store_redis_celsius_city(self):
+        """INTL city stores °C max in Redis."""
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "Tokyo": {"temperature_unit": "celsius", "primary_station": "RJTT"}
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hget = AsyncMock(return_value=None)
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "RJTT",
+                    "obs_time": "10:00",
+                    "source": "open_meteo",
+                    "temp_f": 64.4,
+                },
+                meta={"temp_c": 18.0},
+            ),
+            ParsedRecord(
+                fields={
+                    "station": "RJTT",
+                    "obs_time": "12:00",
+                    "source": "open_meteo",
+                    "temp_f": 71.6,
+                },
+                meta={"temp_c": 22.0},
+            ),
+        ]
+
+        await collector.store_redis(redis, "Tokyo", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "22.0"  # °C, not °F
+
+
+# ── Test collect_city integration ──────────────────────────────────────
+
+
+class TestStationCollectCity:
+    @pytest.mark.asyncio
+    async def test_collect_us_city(self):
+        """US city fetches from IEM+NWS, writes to SQLite+Redis."""
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "lat": 40.77,
+                "lon": -73.97,
+                "tz": "America/New_York",
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "stations": {"KLGA": {"iem_id": "KLGA", "iem_network": "NY_ASOS"}},
+            }
+        }
+
+        # Mock both IEM and NWS responses
+        iem_resp = MagicMock(spec=httpx.Response)
+        iem_resp.status_code = 200
+        iem_resp.text = MOCK_IEM_CSV
+        iem_resp.raise_for_status = MagicMock()
+
+        nws_resp = MagicMock(spec=httpx.Response)
+        nws_resp.status_code = 200
+        nws_resp.json.return_value = MOCK_NWS_RESPONSE
+        nws_resp.raise_for_status = MagicMock()
+
+        client = AsyncMock(spec=httpx.AsyncClient)
+        # First call = IEM, second = NWS
+        client.get = AsyncMock(side_effect=[iem_resp, nws_resp])
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hget = AsyncMock(return_value=None)
+
+        bus = AsyncMock()
+        bus.publish = AsyncMock(return_value="msg-id")
+        seen = set()
+
+        mock_conn = MagicMock(spec=sqlite3.Connection)
+        mock_conn.executemany = MagicMock(return_value=MagicMock(rowcount=3))
+
+        with patch("v2.collectors.base.get_db", return_value=mock_conn):
+            rows, skipped = await collector.collect_city(client, redis, bus, "NYC", seen)
+
+        assert rows == 3  # 2 IEM + 1 NWS
+        bus.publish.assert_called_once()
+        assert "pm:stream:station:NYC" in bus.publish.call_args[0][0]
