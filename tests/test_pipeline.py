@@ -50,7 +50,7 @@ class TestConfigIntegrity:
     """Verify CITIES config is complete and consistent."""
 
     def test_all_cities_present(self):
-        assert len(config.CITIES) == 21
+        assert len(config.CITIES) == 25
 
     def test_expected_city_names(self):
         expected = {
@@ -75,6 +75,10 @@ class TestConfigIntegrity:
             "Singapore",
             "Shanghai",
             "Hong Kong",
+            "Madrid",
+            "Milan",
+            "Taipei",
+            "Warsaw",
         }
         assert set(config.CITIES.keys()) == expected
 

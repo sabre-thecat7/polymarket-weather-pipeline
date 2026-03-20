@@ -24,7 +24,13 @@ LIVE_COMPOUNDING = True
 LIVE_MAX_EXPOSURE = 0.80
 LIVE_DAILY_LOSS_PCT = 0.08  # 8% of current equity
 LIVE_MAX_LEAD_HOURS = 24  # D-0 + D-1 only
-LIVE_EXCLUDED_CITIES = {"Hong Kong"}  # No live market
+LIVE_EXCLUDED_CITIES = {
+    "Hong Kong",
+    "Madrid",
+    "Milan",
+    "Taipei",
+    "Warsaw",
+}  # HK: no live market; new cities: unvalidated
 LIVE_AVOID_HOURS_ET = [11, 15, 17, 23]  # Skip live signal gen at these ET hours (PF < 1.0)
 
 # Hours-to-peak gate: block orders placed too close to peak temperature.
@@ -551,6 +557,108 @@ CITIES = {
         "trade_enabled": True,
         "stations": {},
     },
+    "Madrid": {
+        "lat": 40.4168,
+        "lon": -3.7038,
+        "tz": "Europe/Madrid",
+        "temperature_unit": "celsius",
+        "primary_station": "LEMD",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+            "gfs_graphcast025",
+            "icon_eu",
+            "arome_seamless",
+            "metno_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,
+        "stations": {},
+    },
+    "Milan": {
+        "lat": 45.4642,
+        "lon": 9.1900,
+        "tz": "Europe/Rome",
+        "temperature_unit": "celsius",
+        "primary_station": "LIMC",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+            "gfs_graphcast025",
+            "icon_eu",
+            "icon_d2",
+            "arome_seamless",
+            "knmi_harmonie_arome_europe",
+            "ukmo_uk_deterministic_2km",
+            "metno_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,
+        "stations": {},
+    },
+    "Taipei": {
+        "lat": 25.0330,
+        "lon": 121.5654,
+        "tz": "Asia/Taipei",
+        "temperature_unit": "celsius",
+        "primary_station": "RCTP",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+            "gfs_graphcast025",
+            "metno_seamless",
+            "jma_msm",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,
+        "stations": {},
+    },
+    "Warsaw": {
+        "lat": 52.2297,
+        "lon": 21.0122,
+        "tz": "Europe/Warsaw",
+        "temperature_unit": "celsius",
+        "primary_station": "EPWA",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+            "gfs_graphcast025",
+            "icon_eu",
+            "knmi_harmonie_arome_europe",
+            "metno_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,
+        "stations": {},
+    },
 }
 
 # Backward-compatible: KLGA coordinates and flat STATIONS dict
@@ -624,13 +732,13 @@ GAMMA_API = "https://gamma-api.polymarket.com"
 # Tiers based on hit rate + MAE. Sum = 1.00.
 CITY_ALLOCATIONS = {
     # Tier 1 — High conviction (D-0 hit ≥70% + MAE <1.0°C)
-    "Shanghai": 0.09,  # 84% hit, 0.28°C MAE (limited history)
-    "London": 0.10,  # 86% hit, 0.41 MAE
-    "Paris": 0.10,  # 78% hit, 0.59 MAE
-    "Dallas": 0.08,  # 70% hit, 0.83 MAE
+    "Shanghai": 0.08,  # 84% hit, 0.28°C MAE (limited history)
+    "London": 0.08,  # 86% hit, 0.41 MAE
+    "Paris": 0.08,  # 78% hit, 0.59 MAE
+    "Dallas": 0.07,  # 70% hit, 0.83 MAE
     # Tier 2 — Standard (D-0 hit 65-75%)
-    "Hong Kong": 0.06,  # 70% D-0 hit, 0.32°C MAE
-    "Toronto": 0.06,  # 75% hit, 1.08 MAE
+    "Hong Kong": 0.05,  # 70% D-0 hit, 0.32°C MAE
+    "Toronto": 0.05,  # 75% hit, 1.08 MAE
     "Chicago": 0.06,  # 70% hit, 1.08 MAE
     "Munich": 0.06,  # 69% hit, 0.98 MAE
     "Tel Aviv": 0.06,  # 69% hit, 0.75 MAE
@@ -642,12 +750,16 @@ CITY_ALLOCATIONS = {
     "Seoul": 0.03,  # 61% hit, 1.23 MAE
     "Sao Paulo": 0.03,  # 61% hit, 1.24 MAE
     "Wellington": 0.03,  # 60% hit, 0.79 MAE
-    # Tier 4 — Minimal (D-0 hit <60%)
+    # Tier 4 — Minimal (D-0 hit <60% or new/unvalidated)
     "NYC": 0.03,  # 48% hit, 1.87 MAE — top P&L city (+$16K), raised from 0.02
     "Buenos Aires": 0.02,  # Demoted from T2: -$1,575 P&L, systematic NWP cold bias, 1W/5L
     "Atlanta": 0.01,  # 34.7% hit (below random), -$3,308 P&L. Watchlist — review at 30 days.
     "Seattle": 0.02,  # 51% hit, 1.13 MAE
     "Singapore": 0.02,  # 49% D-0 hit, tropical narrow range
+    "Madrid": 0.02,  # New — 13 NWP models, European regional coverage
+    "Milan": 0.02,  # New — 16 NWP models, best European coverage
+    "Taipei": 0.02,  # New — 12 models, jma_msm regional
+    "Warsaw": 0.02,  # New — 13 models, European regional coverage
 }
 
 USER_AGENT = "PolymarketWeatherBot/3.0"
@@ -685,6 +797,10 @@ WU_COUNTRY_CODES = {
     "WSSS": "SG",
     "ZSPD": "CN",
     "VHHH": "HK",
+    "LEMD": "ES",
+    "LIMC": "IT",
+    "RCTP": "TW",
+    "EPWA": "PL",
 }
 
 

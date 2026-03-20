@@ -645,11 +645,11 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 
 ---
 
-## Wave 8 — V2 Phase 4: Observability & Deployment (blocked by Phase 3 validation)
+## Wave 8 — V2 Phase 4: Observability, Packaging & Deployment (blocked by Phase 3 validation)
 
 ### #35. Add observability: structlog, Prometheus metrics, alerts — PARTIALLY DONE
 - **Priority**: HIGH
-- **Blocked by**: #25
+- **Blocked by**: #25 ✅
 - **Done (2026-03-15)**:
   - V2 heartbeat (`_heartbeat_loop()` in `v2/main.py`) — writes to Redis every 30s
   - V2 task supervisor — auto-restarts crashed tasks with exponential backoff (max 5 retries)
@@ -663,7 +663,30 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 ### #36. Deployment packaging and V1 shutdown
 - **Priority**: HIGH
 - **Blocked by**: #34, #35
-- **Action**: Package V2 for reliable deployment (Docker Compose or launchd update). Replace V1 scheduler.py plist. Verify auto-restart. Shut down V1 entirely. SQLite remains canonical, Redis is cache.
+- **Action**: Package V2 for reliable deployment. Replace V1 scheduler.py plist. Verify auto-restart. Shut down V1 entirely. SQLite remains canonical, Redis is cache.
+- **Packaging**:
+  - uv for dependency management (pyproject.toml + uv.lock already in place)
+  - Docker Compose for VPS deployment: Python app + Redis, single `docker compose up`
+  - Dockerfile: multi-stage build (uv install → slim runtime)
+  - Environment config: .env file for secrets (API keys, wallet), env vars for runtime (REDIS_URL, DB_PATH)
+  - Health check endpoint: FastAPI /health for Docker healthcheck
+  - Launchd plist update for local Mac deployment (current setup)
+- **VPS prep**:
+  - Evaluate providers: Hetzner, DigitalOcean, or Railway for low-latency US East Coast
+  - Redis persistence: RDB snapshots + AOF for crash recovery
+  - SQLite backup: daily rsync or litestream for continuous replication
+  - Log rotation: logrotate or Docker log driver
+  - Monitoring: Uptime Kuma or similar for external health checks
+
+### #38. Onboard new Polymarket cities
+- **Priority**: MEDIUM
+- **Blocked by**: #29 (validation) — want stable collectors before adding cities
+- **Detected (2026-03-20)**: 10 new cities on Polymarket not yet in config:
+  - **US (high value — HRRR/NBM/GraphCast coverage)**: Austin, Denver, Houston, Los Angeles, San Francisco
+  - **China**: Beijing, Chengdu, Chongqing, Shenzhen, Wuhan
+- **Per-city onboarding**: Use `/new-market` skill — research, config, backfill WU/NWP/ERA5, backtest, edge analysis
+- **Priority order**: US cities first (OLS model strongest), then China cities
+- **Note**: Madrid, Milan, Taipei, Warsaw already onboarded (config.py, 2026-03-19) but excluded from live until validated
 
 ---
 

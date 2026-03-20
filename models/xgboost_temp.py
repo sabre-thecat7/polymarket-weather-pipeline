@@ -1032,6 +1032,15 @@ class XGBoostTempModel:
             model.load_model(bytearray(raw_bytes))
             setattr(self, attr, model)
 
+        # Restore the city encoding that was used during training.
+        # Adding new cities to config shifts alphabetical indices, breaking
+        # inference for ALL existing cities if we use the runtime encoding.
+        saved_encoding = row["city_encoding"]
+        if saved_encoding:
+            global CITY_ENCODING
+            CITY_ENCODING = json.loads(saved_encoding)
+            log.info("Restored saved city_encoding (%d cities)", len(CITY_ENCODING))
+
         self.is_fitted = True
         self.last_updated = row["last_updated"]
         log.info(
