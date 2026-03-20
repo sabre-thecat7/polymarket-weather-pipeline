@@ -74,6 +74,27 @@ All 4 algorithms from day one (dry-run validates them before live scaling).
 
 5. **Additional algo considered**: TWAP (time-weighted average price) for very large orders. Deferred — iceberg covers most cases. Add later if fill analysis shows market impact.
 
+6. **Tick size handling**: All execution algos must respect the market's minimum tick size.
+   - Polymarket default: $0.01 (1 cent). Some markets may differ.
+   - V1 had 47 order failures from `"invalid tick size (0.001), minimum is 0.01"`.
+   - **Fetch**: Query tick size per market from CLOB API during market discovery (market collector).
+   - **Store**: Add `min_tick` column to market snapshot data and Redis cache (`pm:market:{city}:{date}`).
+   - **Round**: All order prices rounded to nearest valid tick *before* submission: `price = round(price / tick) * tick`
+   - **Validate**: Risk gate rejects any order where price is not a multiple of tick size.
+   - **Config**: `DEFAULT_TICK_SIZE = 0.01` fallback if API doesn't return tick size.
+
+   ```python
+   def round_to_tick(price: float, tick: float = 0.01) -> float:
+       """Round price to nearest valid tick size."""
+       return round(round(price / tick) * tick, 10)  # avoid float drift
+   ```
+
+   This applies to:
+   - Entry prices (execution algos)
+   - TP/SL exit prices (position manager)
+   - Limit order prices (PassiveLimit, LimitWithEscalation)
+   - Iceberg chunk prices
+
 ---
 
 ## #32. Position Management (TP/SL)
