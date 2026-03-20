@@ -1,6 +1,6 @@
 # Wave 7 Design — Execution Layer + Region Routing
 
-> Status: DESIGN REFINED — ready for user story decomposition
+> Status: DESIGN FINALIZED — ready for user story decomposition
 > Created: 2026-03-20
 > Last updated: 2026-03-20
 
