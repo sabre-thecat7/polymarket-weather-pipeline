@@ -16,7 +16,8 @@ import httpx
 import redis.asyncio as aioredis
 
 import config as app_cfg
-from collectors.db import compute_lead_hours, store_raw_response
+from collectors.db import store_raw_response
+from utils import c_to_f, compute_lead_hours, is_celsius_city
 from v2 import config as v2cfg
 from v2.collectors.base import AsyncCollector, ParsedRecord
 
@@ -116,10 +117,8 @@ class AsyncForecastCollector(AsyncCollector):
                 raw_low = _get(lows, i)
                 lead = compute_lead_hours(fetch_dt, valid_date, city_cfg["tz"])
 
-                high_f = (
-                    app_cfg._c_to_f(raw_high) if is_celsius and raw_high is not None else raw_high
-                )
-                low_f = app_cfg._c_to_f(raw_low) if is_celsius and raw_low is not None else raw_low
+                high_f = c_to_f(raw_high) if is_celsius and raw_high is not None else raw_high
+                low_f = c_to_f(raw_low) if is_celsius and raw_low is not None else raw_low
                 high_c = raw_high if is_celsius else None
                 low_c = raw_low if is_celsius else None
 
@@ -217,7 +216,7 @@ class AsyncForecastCollector(AsyncCollector):
             valid_date = rec.fields["valid_date"]
             model = rec.fields["model"]
             # Use native temp for Redis (same as hydration logic)
-            if app_cfg.is_celsius_city(city):
+            if is_celsius_city(city):
                 temp = rec.fields["high_c"]
                 if temp is None and rec.fields["high_f"] is not None:
                     temp = round((rec.fields["high_f"] - 32) * 5.0 / 9.0, 2)

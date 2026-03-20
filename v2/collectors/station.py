@@ -20,7 +20,7 @@ import httpx
 import redis.asyncio as aioredis
 
 import config as app_cfg
-from collectors.db import kmh_to_kt, nws_extract, parse_float, parse_int
+from utils import c_to_f, kmh_to_kt, nws_extract, parse_float, parse_int
 from v2 import config as v2cfg
 from v2.collectors.base import AsyncCollector, ParsedRecord
 
@@ -133,9 +133,9 @@ class AsyncStationCollector(AsyncCollector):
             return []
 
         temp_c = nws_extract(props, "temperature")
-        temp_f = app_cfg._c_to_f(temp_c) if temp_c is not None else None
+        temp_f = c_to_f(temp_c) if temp_c is not None else None
         dewp_c = nws_extract(props, "dewpoint")
-        dewp_f = app_cfg._c_to_f(dewp_c) if dewp_c is not None else None
+        dewp_f = c_to_f(dewp_c) if dewp_c is not None else None
         wind_dir = nws_extract(props, "windDirection")
         wind_kmh = nws_extract(props, "windSpeed")
         gust_kmh = nws_extract(props, "windGust")
@@ -197,7 +197,7 @@ class AsyncStationCollector(AsyncCollector):
                 {
                     "station": station,
                     "obs_time": obs_time,
-                    "temp_f": app_cfg._c_to_f(raw_temp) if is_celsius else raw_temp,
+                    "temp_f": c_to_f(raw_temp) if is_celsius else raw_temp,
                     "temp_c": raw_temp if is_celsius else None,
                     "dewpoint_f": None,
                     "wind_dir": None,

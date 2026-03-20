@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from collectors.db import compute_lead_hours
+from utils import compute_lead_hours
 from v2.collectors.base import ParsedRecord
 from v2.collectors.forecast import AsyncForecastCollector
 
