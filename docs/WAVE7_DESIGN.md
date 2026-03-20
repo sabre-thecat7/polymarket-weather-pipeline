@@ -84,15 +84,72 @@ Event-driven, replaces V1's 30-min polling.
 
 6. **Exit strategy by tier:**
 
-| Tier                 | Profit Taking                                                  | Stop Loss                 | Emergency Exit |
-| -------------------- | -------------------------------------------------------------- | ------------------------- | -------------- |
-| **Lotto (<10c)**     | Take 50% at 2-8x (configurable multiplier)                     | None — hold to resolution | Yes            |
-| **Core (10-50c)**    | Trailing profit (ratchet high, exit on 20% pullback from peak) | 30% of entry              | Yes            |
-| **Expensive (>50c)** | Trailing profit (same)                                         | 50% of entry              | Yes            |
+| Tier                 | Profit Taking                        | Stop Loss                 | Emergency Exit |
+| -------------------- | ------------------------------------ | ------------------------- | -------------- |
+| **Lotto (<10c)**     | Take 50% at 5x (configurable)       | None — hold to resolution | Yes            |
+| **Core (10-50c)**    | Take 50% at 3x                      | 30% of entry              | Yes            |
+| **Expensive (>50c)** | Take 50% at 3x                      | 50% of entry              | Yes            |
 
 - **Emergency exit**: Full exit when new information makes a bucket "dead" — weather revision or NWS alert causes model probability to drop below 5% for the held bucket. Exit at any price to stop burning money.
-- **Trailing profit**: Track peak market value. If price drops 20% from peak, take profit on full position. Better than fixed TP because it lets winners run during momentum.
-- **Lotto multiplier profit-take**: When position value reaches 2x-8x entry cost, sell 50%. Remaining 50% rides to resolution. Captures windfall while keeping upside.
+- **Profit-taking**: Take a percentage of position when intraday price reaches Nx entry cost. Remaining rides to resolution.
+
+### Profit-Taking Analysis (2026-03-20, actual market snapshot price paths)
+
+**Key finding: profit-taking on actual price paths BEATS hold by 2x.**
+
+Previous simulation using resolution-only outcomes showed hold winning. But actual intraday
+price paths tell a different story — **80% of positions that spike to 4x+ later resolve as
+losses.** The price spikes when partial intraday data looks favorable (morning obs match the
+bucket), then the final temperature lands in a different bucket and the position goes to zero.
+
+**Simulation results (Strategy G, take 50% at Nx):**
+
+```
+  Mult │        P&L    vs Hold  TP Fired  Save Rate
+  HOLD │ $   47,059   baseline
+  2.0x │ $   42,451 $   -4,609      363       80%
+  3.0x │ $   48,132 $   +1,072      280       79%    ← breakeven
+  4.0x │ $   56,512 $   +9,452      227       81%    ← sweet spot
+  5.0x │ $   61,767 $  +14,708      190       81%
+  8.0x │ $   78,137 $  +31,077      138       83%
+ 10.0x │ $   80,484 $  +33,424      112       85%
+ 20.0x │ $   95,964 $  +48,904       63       86%
+```
+
+"Save Rate" = percentage of TP triggers where the position later resolved as a loss.
+At 4x, 185 out of 227 triggers saved us from a total loss. Only 42 cut a winner early.
+
+**Take percentage analysis (actual paths):**
+
+```
+  Mult │ Take25%   Take50%   Take75%
+  3.0x │ $47,596   $48,132   $48,668
+  4.0x │ $51,786   $56,512   $61,238
+  5.0x │ $54,413   $61,767   $69,121
+  8.0x │ $62,598   $78,137   $93,675
+```
+
+Higher take % is better because most spikes are temporary. Taking 75% at 8x yields
+$93,675 — double the hold P&L. But higher multipliers trigger less often (138 vs 280).
+
+**Recommended defaults:**
+
+```python
+LOTTO_TP_MULTIPLIER = 5.0      # Take profit at 5x entry
+LOTTO_TP_TAKE_PCT = 0.50       # Sell 50% of position
+CORE_TP_MULTIPLIER = 3.0       # Lower threshold for core (smaller swings)
+CORE_TP_TAKE_PCT = 0.50
+EXPENSIVE_TP_MULTIPLIER = 3.0
+EXPENSIVE_TP_TAKE_PCT = 0.50
+```
+
+Conservative start (50% at 3-5x). Can tune up to 75% take or higher multipliers
+based on live performance. All configurable per tier.
+
+**Why this works**: Weather markets have a unique price pattern — intraday obs create
+momentum spikes that often reverse at resolution. The spike happens when partial data
+favors a bucket, but the final high temperature is uncertain until late afternoon.
+Profit-taking captures the spike; holding risks the reversal.
 
 ---
 
