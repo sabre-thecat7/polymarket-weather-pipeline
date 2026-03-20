@@ -1,0 +1,341 @@
+---
+name: dev-workflow
+description: >
+  Enforces a disciplined, incremental development workflow for all feature work, phase transitions,
+  and system changes. Trigger this skill at the start of any new phase, feature, task, or piece of
+  implementation work — before writing any code. Also trigger when the user says things like
+  "let's start building", "next phase", "new feature", "let's implement", "begin work on",
+  or references a roadmap, backlog, or architecture plan. This skill ensures every piece of work
+  is scoped via user stories, decomposed into manageable chunks, clarified with the user,
+  built sequentially, tested individually and collectively, and aligned with the overall system
+  architecture. Use this skill even for seemingly small tasks — skipping steps on small work
+  is how systems drift out of alignment.
+---
+
+# Dev Workflow
+
+A process framework for disciplined, incremental development. Follow this workflow for every
+piece of work — features, phases, refactors, migrations, bug fixes, and infrastructure changes.
+The goal is to prevent scope drift, catch misunderstandings early, and ensure every piece
+contributes coherently to the larger system.
+
+## Core Principles
+
+All work builds toward a bigger picture. Nothing is built in isolation. Every decision should
+be checked against the architecture documentation and the system's current state so that
+individual pieces work correctly both on their own and as part of the whole.
+
+**User approval is a hard gate.** Do not proceed from one step to the next without explicit
+user confirmation. Present the work (stories, decomposition, implementation, test results)
+and wait for sign-off before moving forward. If the user requests changes, incorporate them
+and re-present for approval.
+
+## Operating Modes
+
+At the start of each phase, the user selects an operating mode that controls how much
+autonomy Claude has between review gates. Ask the user which mode to use if they don't
+specify one. Default to **tight** for new or complex work.
+
+**Tight mode** — review every chunk individually.
+- Claude builds one chunk, presents it with test results, and waits for approval.
+- Best for: complex work, unfamiliar systems, high-risk changes, early phases where
+  the architecture is still taking shape.
+
+**Batch mode** — review chunks in small groups.
+- Claude builds a logical group of chunks (typically 2–4 related chunks), then presents
+  the batch for review. Unit tests must pass for each chunk before moving to the next
+  within the batch, but the user reviews the group together.
+- Best for: straightforward implementation where the plan is clear and chunks are
+  closely related (e.g., "build the three API endpoints for this resource").
+
+**Story mode** — review at the story level.
+- Claude works through all chunks in a story autonomously, writing unit tests as it goes.
+  The user reviews once at story completion, after e2e tests pass.
+- Best for: low-risk work the user is confident about, well-defined stories with
+  unambiguous acceptance criteria, or follow-up work on established patterns.
+
+**Rules across all modes:**
+- The user can switch modes at any time mid-phase ("switch to tight for this next story").
+- Regardless of mode, Claude must stop and ask the user if: a chunk reveals unexpected
+  complexity, tests fail in a way that suggests a design problem, or the architecture
+  docs conflict with the current plan.
+- Steps 1–3 (story writing, decomposition, clarification) always require user approval
+  before any code is written, in every mode. The modes only govern the review cadence
+  during Step 4 (building).
+
+Record the active mode in `docs/STORIES.md` so it persists across sessions.
+
+---
+
+## Architecture & Planning Docs
+
+Every project should maintain these living documents. Read them at the start of every task
+and update them when work changes the system's structure, behavior, or roadmap.
+
+**Convention — look for these files at the project root:**
+- `docs/ARCHITECTURE.md` (or versioned, e.g., `docs/ARCHITECTURE_V2.md`) — system design,
+  data flow, component responsibilities, integration points, and patterns.
+- `docs/STORIES.md` — active user stories, chunks, progress tracking, and operating mode
+  for the current phase. This is Claude's working memory across sessions.
+- `TODO.md` — current roadmap, backlog, and task tracking.
+
+**Rules:**
+- Read all three documents before starting Step 1. They provide the context needed to write
+  accurate user stories, avoid duplicate work, and decompose correctly.
+- After completing a story or phase, update these documents to reflect what was built,
+  what changed, and what comes next. Architecture docs that fall behind the code are a
+  liability — treat keeping them current as part of the definition of done.
+- If these files do not exist in a project, flag it to the user and offer to create them
+  before proceeding. Working without architecture documentation is working blind.
+
+---
+
+## Story Tracking (`docs/STORIES.md`)
+
+Claude creates and maintains `docs/STORIES.md` as the working progress tracker for the
+current phase. This file is the single source of truth for what has been planned, what is
+in progress, and what is done. Claude reads it at the start of every session to pick up
+where work left off.
+
+**Create this file during Step 1** (after the user approves the stories and plan).
+**Update it after every chunk or story completion.**
+
+**Format:**
+```markdown
+# Phase: [Phase Name]
+Mode: tight | batch | story
+Started: YYYY-MM-DD
+Last updated: YYYY-MM-DD
+
+---
+
+## Story 1: [Title]
+Status: done | in-progress | pending
+
+As a [user/system/component], I want [capability] so that [outcome/value].
+
+Acceptance criteria:
+- [x] Criterion 1
+- [x] Criterion 2
+- [ ] Criterion 3
+
+### Chunks:
+- [x] Chunk 1: [Description] — unit tests passing
+- [x] Chunk 2: [Description] — unit tests passing
+- [ ] Chunk 3: [Description]
+- [ ] Chunk 4: [Description]
+
+E2e tests: pending | passing | not yet written
+Docs updated: yes | no
+
+---
+
+## Story 2: [Title]
+Status: pending
+...
+```
+
+**Rules:**
+- Mark chunks with `[x]` only after unit tests pass and user approves (in tight/batch mode)
+  or after unit tests pass (in story mode).
+- Mark a story as `done` only after: all chunks checked off, e2e tests passing, regression
+  suite passing, and architecture docs updated.
+- Add notes under any chunk or story if scope changed, blockers appeared, or decisions
+  were made during implementation. These notes preserve context for future sessions.
+- When a phase is fully complete, archive the stories (move to `docs/STORIES_ARCHIVE.md`
+  or a dated file) and start fresh for the next phase.
+
+---
+
+### Step 1: Write User Stories
+
+Before touching any code, write a concise user story for each feature or unit of work.
+
+**Format:**
+```
+As a [user/system/component], I want [capability] so that [outcome/value].
+```
+
+**Requirements:**
+- Each story should be specific and self-contained — one clear deliverable per story.
+- Include acceptance criteria: what does "done" look like?
+- If the phase has multiple features, write one story per feature. Do not combine unrelated work into a single story.
+
+**After user approval**, create `docs/STORIES.md` with all approved stories, their
+decomposed chunks, and the selected operating mode. This becomes the working tracker
+for the rest of the phase.
+
+**Example:**
+```
+As a user of the notification service, I want to receive email alerts
+when a monitored threshold is breached so that I can respond promptly.
+
+Acceptance criteria:
+- Threshold config stored per user in the database
+- Breach detection runs on each new data ingestion cycle
+- Email sent within 60 seconds of detection
+- Unit tests cover breach logic with edge cases (exactly at threshold, missing data)
+- E2e test confirms full flow from ingestion → detection → email delivery
+```
+
+### Step 2: Decompose Into Small Chunks
+
+Break each user story into the smallest meaningful units of work — tasks that can be
+implemented, reviewed, and tested independently.
+
+**Why this matters:** Large stories hide ambiguity. Small chunks surface edge cases and
+misunderstandings before they compound. Each chunk should take roughly one focused session
+to complete.
+
+**How to decompose:**
+- Identify the data, logic, and interface boundaries within each story.
+- Separate infrastructure changes (new tables, configs, dependencies) from business logic.
+- Separate integration work (connecting components) from unit-level implementation.
+- Number the chunks in dependency order — what must exist before the next piece can work?
+
+### Step 3: Clarify Before Building
+
+For each story and its chunks, ask the user clarifying questions before starting implementation.
+
+**What to clarify:**
+- Ambiguous requirements or acceptance criteria.
+- Assumptions about data formats, APIs, schemas, or external dependencies.
+- Interactions with existing components — will this change affect anything already built?
+- Edge cases: what happens on failure, empty data, unexpected input?
+- Priority and order: is this the right thing to build next?
+
+**Do not skip this step.** Even if the task seems straightforward, surface your assumptions
+and let the user confirm or correct them. A 30-second clarification prevents hours of rework.
+
+**Hard gate:** Present all stories, their decomposed chunks, and your clarifying questions
+together. Wait for the user to approve the plan before writing any code. Do not proceed
+on assumption of approval.
+
+### Step 4: Build Sequentially
+
+Work through each chunk one at a time, in dependency order. The review cadence depends
+on the active operating mode (set during Step 1).
+
+**Rules (all modes):**
+- Complete one chunk before starting the next.
+- Write unit tests for each chunk before considering it complete.
+- Update `docs/STORIES.md` after each chunk — check off completed chunks, add notes
+  on decisions or scope changes, update the `Last updated` date.
+- If a chunk reveals unexpected complexity, failing tests that suggest a design issue,
+  or a conflict with the architecture docs, **stop and consult the user regardless of mode.**
+- Do not parallelize unrelated work within the same phase — sequential focus reduces
+  context-switching errors and keeps the user aligned on progress.
+
+**Tight mode:**
+- After finishing each chunk, summarize what was built and present it for user review.
+- Hard gate — do not start the next chunk until the user approves.
+
+**Batch mode:**
+- Build a logical group of related chunks (typically 2–4). Each chunk must have passing
+  unit tests before moving to the next within the batch.
+- After the batch is complete, summarize the group and present it for user review.
+- Hard gate — do not start the next batch until the user approves.
+
+**Story mode:**
+- Work through all chunks in the story autonomously, writing unit tests as you go.
+- Present the completed story (with all unit test results) for user review after the
+  last chunk. The user reviews once at story completion.
+- Hard gate — do not start the next story until the user approves.
+
+### Step 5: Test Each Piece
+
+Every user story requires automated testing — both at the chunk level and at the integration level.
+Tests are not optional and are part of the definition of done for every chunk and story.
+
+**Unit tests (per chunk):**
+- Write unit tests for every chunk of work. Each function, module, or component should have
+  corresponding test coverage.
+- Test with realistic inputs, edge cases, boundary conditions, and failure scenarios.
+- If the chunk produces data or output, validate it against a known-good reference.
+- Use the project's existing test framework (e.g., pytest). If none exists, set one up
+  before writing implementation code.
+
+**End-to-end tests (per completed story):**
+- After all chunks for a story are complete, write comprehensive e2e tests that exercise
+  the full flow the story describes.
+- E2e tests should target the orchestrator, entry point, or main functionality to verify
+  the system works correctly as a whole.
+- Confirm the new work does not break existing functionality.
+
+**When to write e2e tests:**
+- E2e tests are written or updated once a workflow or story is considered done — not
+  during chunk-level work. This avoids churn from incomplete integrations.
+- If the story changes the system's entry point or orchestration layer, e2e tests for
+  that layer must be updated.
+
+**Regression awareness:**
+- Before marking a story done, run all existing tests (unit and e2e) to confirm nothing
+  is broken.
+- If the project has no existing test suite, flag this as technical debt and begin building
+  one incrementally — starting with the current story.
+
+### Step 6: Reference and Update Architecture Docs
+
+At every step, cross-reference the architecture documentation and existing system state.
+After completing work, update the docs to reflect changes.
+
+**Why:** Individual pieces that work in isolation can still break the system if they
+conflict with the intended architecture, duplicate existing functionality, or introduce
+incompatible patterns.
+
+**Before building — read:**
+- `docs/ARCHITECTURE.md` (or the current versioned file) for system design context.
+- `TODO.md` for roadmap context and to confirm priorities.
+
+**During building — check:**
+- Does this change align with the documented architecture and data flow?
+- Does it use the same patterns, naming conventions, and interfaces as the rest of the system?
+- Are there existing utilities, configs, or modules that should be reused rather than rebuilt?
+- Will this change require updates to other components downstream?
+
+**After completing a story — update:**
+- Update `docs/ARCHITECTURE.md` if the system's structure, data flow, components, or
+  integration points changed.
+- Update `TODO.md` to mark completed work and add any newly discovered tasks or debt.
+- Update `docs/STORIES.md` to mark the story as `done`, confirm e2e and docs status.
+- Treat doc updates as part of the definition of done — a story is not finished until
+  the docs reflect the current state of the system.
+
+If architecture documentation does not exist or is outdated, flag this to the user — it is
+a risk that should be addressed before continuing.
+
+---
+
+## When to Pause and Re-Scope
+
+The workflow is not purely linear. Pause and loop back when:
+
+- A chunk reveals that the user story was under-specified → return to Step 1.
+- Clarification changes the scope or approach → return to Step 2.
+- Testing exposes a design flaw → return to Step 3 to discuss before fixing.
+- Architecture review shows a conflict → stop and resolve before continuing.
+
+The goal is forward progress with course corrections, not rigid adherence to a plan that
+no longer fits.
+
+---
+
+## Summary Checklist (Quick Reference)
+
+Use this as a gate before and during any piece of work:
+
+```
+[ ] Architecture docs, STORIES.md, and TODO.md read before starting
+[ ] Operating mode selected (tight / batch / story)
+[ ] User stories written with acceptance criteria
+[ ] Stories decomposed into small, ordered chunks
+[ ] Clarifying questions asked and answered — plan approved by user
+[ ] docs/STORIES.md created with all stories, chunks, and mode
+[ ] Building sequentially — review cadence follows the active mode
+[ ] STORIES.md updated after each chunk/batch/story completion
+[ ] Unit tests written for each chunk
+[ ] E2e tests written for each completed story
+[ ] All existing tests pass (regression check)
+[ ] Architecture docs, STORIES.md, and TODO.md updated to reflect completed work
+[ ] Completed phase archived — STORIES.md cleared for next phase
+```

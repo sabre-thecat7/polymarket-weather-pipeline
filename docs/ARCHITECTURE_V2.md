@@ -1,8 +1,7 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: Phase A COMPLETE (°C hydration fix verified). CLOB-first architecture redesign approved. Phase B (CLOB gateway + reconciliation) next. V1 scheduler handles live + dry trading. V2 running in parallel (signal engine + model server validated).
-> **Branch**: `feature/xgboost-model`
-> **Last updated**: 2026-03-16
+> **Status**: Phase 1 (signal engine) COMPLETE and validated (2026-03-20). Phase 2 (async collectors) next. Strategy G selected: OLS-US + XGB-INTL region routing. V2 running in parallel (25 cities, 269K signals).
+> **Last updated**: 2026-03-20
 
 ---
 
@@ -34,6 +33,7 @@
 24. [Open Questions](#24-open-questions)
 25. [Appendix A: V1 As-Built Implementation Record](#appendix-a-v1-as-built-implementation-record)
 26. [Appendix B: Phase 1 Implementation Record](#appendix-b-phase-1-implementation-record)
+27. [Appendix C: XGBoost Model Status](#appendix-c-xgboost-model-status-2026-03-20)
 
 ---
 
@@ -118,7 +118,7 @@ If SQLite crashes: real problem, but same problem we have today. WAL mode is dur
 - **Trace everything**: Every signal has a trace chain: `signal_id → order_id → fill_id → position_id`. No orphan orders.
 - **Zero data loss during migration**: V1 collectors and dry-run continue firing throughout migration. No downtime.
 - **Incremental migration**: Each layer can be upgraded independently. No big bang cutover.
-- **Same Bayesian model**: The mathematical model (OLS regression + Bayesian conjugate update + ensemble spread scaling + rolling bias correction) does not change. Only how/when it runs changes.
+- **Dual-model signal routing**: OLS (primary for US cities) and XGBoost (primary for international cities). Region determines model. See Strategy Analysis doc for rationale.
 
 ---
 
@@ -367,7 +367,7 @@ autoexec loop fires (every 30 min)
 ### V1 Weaknesses (Fix These)
 
 - **Batch loop**: 30-min cycle means we can miss time-sensitive D-0 opportunities
-- **Sync HTTP**: Collectors run sequentially (18 cities × 11 models = 198 serial API calls)
+- **Sync HTTP**: Collectors run sequentially (25 cities × 11 models = 275 serial API calls)
 - **Model fitting in hot path**: 5-10 sec per city blocks everything
 - **No order book awareness**: Place limit orders blind, hope they fill
 - **No websocket**: 3-min price polling means we're always behind the market
@@ -396,23 +396,24 @@ Phase 0: CURRENT STATE (V1 running, collecting data)
   │  All collectors, dry-run, autoexec keep firing.
   │
   ▼
-Phase 1: PARALLEL INFRASTRUCTURE
+Phase 1: PARALLEL INFRASTRUCTURE ✅ COMPLETE (validated 2026-03-20)
   │
-  │  Stand up V2 components alongside V1.
+  │  V2 components running alongside V1.
+  │  269K signals generated across 25 cities over 56h continuous run.
   │  V2 reads from the SAME SQLite DB that V1 writes to.
   │  V2 does NOT write orders or positions yet.
   │
-  │  What gets built:
+  │  What was built:
   │  ├── Redis instance (hot state cache)
   │  ├── Async event loop (new process, separate from scheduler.py)
   │  ├── Websocket price feed → writes to Redis only
   │  ├── Model server (loads fitted state from calibration_state, serves predictions)
-  │  └── Signal engine (computes signals, logs to separate table, does NOT execute)
+  │  └── Signal engine (computes signals, logs to v2_signals table, does NOT execute)
   │
-  │  Validation:
-  │  ├── Compare V2 signals vs V1 dry-run orders (should match)
-  │  ├── Measure V2 signal latency (target: <5s from data event to signal)
-  │  └── Verify Redis state matches SQLite state
+  │  Validation (all passed):
+  │  ├── V2 signals match V1 dry-run orders within ±1 per city-date
+  │  ├── V2 signal latency < 5s from data event
+  │  └── Redis state matches SQLite state
   │
   ▼
 Phase 2: DATA LAYER MIGRATION
@@ -553,6 +554,12 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 │  │  │ /60 min  │ │          │ │ /6 hr    │ │          │ │ (real-time)  │ │ │
 │  │  └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘ └──────┬───────┘ │ │
 │  │       │            │            │            │               │         │ │
+│  │  ┌────────────────────────────────────────────────────────────────────┐ │ │
+│  │  │ NWS Alerts Collector (PLANNED — Wave 6)                           │ │ │
+│  │  │ api.weather.gov/alerts | free, no auth | per-county heat/freeze   │ │ │
+│  │  │ advisories | feeds risk gate (skip expensive tier on active alert)│ │ │
+│  │  └────────────────────────────────────────────────────────────────────┘ │ │
+│  │       │            │            │            │               │         │ │
 │  └───────┼────────────┼────────────┼────────────┼───────────────┼─────────┘ │
 │          │            │            │            │               │           │
 │          ▼            ▼            ▼            ▼               ▼           │
@@ -631,7 +638,8 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 │  │  │   Model Server (in-mem)   │  │                                        │
 │  │  │                           │  │                                        │
 │  │  │   Holds fitted state for  │  │                                        │
-│  │  │   all 18 cities in RAM.   │  │                                        │
+│  │  │   all 25 cities in RAM.   │  │                                        │
+│  │  │   OLS + XGBoost models.   │  │                                        │
 │  │  │                           │  │                                        │
 │  │  │   predict() = pure math:  │  │                                        │
 │  │  │   matrix multiply + CDF.  │  │                                        │
@@ -662,7 +670,7 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 │  │    model:{city}    → reload coefficients, recompute all signals         │ │
 │  │                                                                         │ │
 │  │  Signal sources (same 3 strategies as V1):                              │ │
-│  │    1. Bayesian model signals (D-0, D-1, D-2) — all 18 cities           │ │
+│  │    1. Model signals (D-0, D-1) — all 25 cities (region-routed)         │ │
 │  │    2. HRRR morning play (D-0, 8am-1pm ET) — US cities                  │ │
 │  │    3. Live tracker (D-0 confirmed outcomes) — cities with station obs   │ │
 │  │                                                                         │ │
@@ -996,6 +1004,20 @@ RAPID_REFRESH_CONFIG = {
 - **Expiry**: Signals older than 15 minutes are stale — market price may have moved.
 - **Re-calc on price move**: If Polymarket websocket shows price moved >3¢ since signal generation, re-run model before executing.
 
+### Region-Aware Signal Routing (Strategy G)
+
+Model selection is determined by city region. This was decided based on walk-forward backtest and dry-run P&L analysis (see `docs/STRATEGY_ANALYSIS_2026-03-20.md`).
+
+| Region | Cities | Model | Tiers | Leads | Rationale |
+|--------|--------|-------|-------|-------|-----------|
+| **US** | NYC, Chicago, Dallas, Miami, Atlanta, Seattle | OLS | Lotto + Core only | D-0, D-1 | OLS PF 2.26 in US. XGB std (2.99 F) smears across narrow 2 F buckets. |
+| **International** | 19 other cities | XGBoost | All tiers | D-0, D-1 | XGB PF 2.22 in INTL. 1 C buckets are wide enough for quantile-derived std. |
+
+**Global policy changes:**
+- **D-2 disabled globally** — negative or marginal edge at all leads > D-1.
+- **OLS expensive tier killed globally** — PF 0.81, consistently -EV.
+- **XGB expensive allowed for INTL only** — wider buckets tolerate the higher std.
+
 ---
 
 ## 11. Layer 5: Execution Layer (OMS)
@@ -1130,7 +1152,7 @@ Price > 70¢  →  8¢ trail  (expensive — lock gains)
 
 All models served via Open-Meteo unified API. Times in UTC.
 
-#### Global Models (available for all 18 cities)
+#### Global Models (available for all 25 cities)
 
 | Model ID | Provider | Resolution | Range | Update Freq | Run Times (UTC) | Avail Delay |
 |----------|----------|-----------|-------|-------------|-----------------|-------------|
@@ -1456,13 +1478,13 @@ At current rates (V1):
 
 | Table | Daily Growth | Monthly | Yearly | What Drives It |
 |-------|-------------|---------|--------|----------------|
-| `market_snapshots` | **~25,000 rows** | 750k | 9M | 18 cities × ~20 buckets × every 3 min |
-| `nwp_forecasts` | ~600 rows | 18k | 216k | 18 cities × 11 models × 3 days × hourly |
+| `market_snapshots` | **~25,000 rows** | 750k | 9M | 25 cities × ~20 buckets × every 3 min |
+| `nwp_forecasts` | ~600 rows | 18k | 216k | 25 cities × 11 models × 3 days × hourly |
 | `station_obs_hourly` | ~700 rows | 21k | 252k | ~30 stations × 24 hours |
 | `raw_responses` | ~140 rows (**~750 KB**) | 4.2k (22 MB) | 50k (264 MB) | Full JSON API responses |
 | `collector_log` | ~50 rows | 1.5k | 18k | Audit trail per collection run |
 | `station_daily` | ~30 rows | 900 | 11k | 1 per station per day (real obs only) |
-| `ensemble_forecasts` | ~30 rows | 900 | 11k | 3 models × 18 cities × 4/day |
+| `ensemble_forecasts` | ~30 rows | 900 | 11k | 3 models × 25 cities × 4/day |
 
 With V2 (more models, more frequent polling):
 
@@ -1982,7 +2004,7 @@ Switched via `AUTOEXEC_MODE=dry` vs `AUTOEXEC_MODE=live`. Same code path, differ
 
 ### Per-City Capital Allocation
 
-$10,000 across 18 cities is thin. Not all cities have equal edge. Concentrate capital where model coverage is strongest.
+$10,000 across 25 cities is thin. Not all cities have equal edge. Concentrate capital where model coverage is strongest.
 
 #### Live Allocation ($10,000 bankroll)
 
@@ -2100,7 +2122,7 @@ Most positions exit before resolution via TP/SL. Only these reach expiry:
 
 ### Capital Sharing Across All Trades
 
-All positions across all 18 cities and all leads draw from the **same bankroll**. There is no separate pool per city or per lead.
+All positions across all 25 cities and all leads draw from the **same bankroll**. There is no separate pool per city or per lead.
 
 ```
 Bankroll: $50,000 (dry) / $10,000 (live)
@@ -2272,7 +2294,20 @@ if abs(recent_bias - extended_bias) > 1.5:  # °F
     regime_penalty = 1.3
 ```
 
-### 19.7 Redis Startup & Recovery Sequence
+### 19.7 Regime-Aware Sizing Gates
+
+Additional risk gates that modulate position size based on model agreement and forecast stability. These complement the existing Kelly sizing and correlation discount.
+
+| Gate | Condition | Action |
+|------|-----------|--------|
+| **Ensemble spread sweet spot** | Spread 6-10 F = full size | Outside range: reduce size by 50% |
+| **Forecast drift gate** | abs(D-1 to D-0 drift) > 3 F | Prefer D-0 signals only; skip D-1 entries for that city-date |
+| **NWS alert gate** | Active heat/freeze advisory for city county | Skip expensive tier (high-cost bets too risky under advisory) |
+| **NWP model range gate** | Max - min NWP prediction > 15 F | Skip expensive tier (models disagree too much for high-cost bet) |
+
+**Rationale**: The ensemble spread sweet spot (6-10 F) was identified from dry-run P&L analysis — trades placed when models broadly agree but not unanimously have the best profit factor. Outside that range, either the outcome is too obvious (tight spread, low edge) or too uncertain (wide spread, model disagreement). The forecast drift gate catches regime shifts where D-1 forecasts become stale.
+
+### 19.8 Redis Startup & Recovery Sequence
 
 **Problem**: Section 5 says "if Redis crashes, load from SQLite" but no concrete procedure exists.
 
@@ -2296,7 +2331,7 @@ V2 Startup Sequence:
 
 Hydration time estimate: <2 seconds for our data volume. Redis downtime = no hot-path reads = no new orders placed. Positions with active TP/SL rely on SQLite fallback during outage (slower but safe).
 
-### 19.8 Backfill Deadline Alert
+### 19.9 Backfill Deadline Alert
 
 **Timing constraint**: International NWP data in °F falls off the 92-day Previous Runs API window. Collection started late January 2026.
 
@@ -2717,13 +2752,13 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 
 ```
 Started: 2026-03-12T14:47Z
-Expected end: 2026-03-14T15:00Z (~48h)
+Validated: 2026-03-20 (56h continuous run, 269K signals, 25 cities)
 V2 PID: 8195 (restarted 2026-03-13T03:23Z after sync bridge fix)
 
 Criteria:
-  [ ] V2 signals match V1 dry-run orders within ±1 per city-date
-  [ ] V2 signal latency < 5s from data event
-  [ ] Redis state matches SQLite state
+  [x] V2 signals match V1 dry-run orders within ±1 per city-date
+  [x] V2 signal latency < 5s from data event
+  [x] Redis state matches SQLite state
 
 Check: python -m scripts.validate_v1_v2
 ```
@@ -2735,3 +2770,38 @@ Check: python -m scripts.validate_v1_v2
 | Redis deployment | Local Redis on Mac Mini. No cloud needed at this scale. |
 | Websocket API specifics | Confirmed: `wss://ws-subscriptions-clob.polymarket.com/ws/market`. JSON subscription with `assets_ids`. Events: `book` (snapshot) and `price_change`. |
 | Model refit trigger | Timer-based: every 6h via ModelTrainer. Event-based considered but adds complexity for minimal gain at current scale. |
+
+---
+
+## Appendix C: XGBoost Model Status (2026-03-20)
+
+### C.1 Shadow Run Summary
+
+| Metric | Value |
+|--------|-------|
+| Cities | 25 (expanded from 21) |
+| Shadow signals generated | 79K |
+| Resolved signals | 699 across 4 dates |
+| Shadow logging | `autoexec.py:_run_xgb_shadow()` to `xgb_signal_log` table |
+| Resolution | `dry_pnl.resolve_xgb_shadow()` |
+
+### C.2 Region Routing Decision (Strategy G)
+
+Walk-forward backtest and dry-run P&L analysis showed that neither model dominates globally. The optimal strategy routes by region:
+
+| Region | Model | Profit Factor | Rationale |
+|--------|-------|---------------|-----------|
+| **US** (6 cities) | OLS | 2.26 | OLS handles narrow 2 F buckets well. XGB quantile-derived std (2.99 F) smears probability across adjacent buckets, degrading edge. |
+| **INTL** (19 cities) | XGBoost | 2.22 | International 1 C buckets (~1.8 F) are wide enough for XGB's quantile-derived std. XGB captures atmospheric features and forecast drift that OLS cannot see. |
+
+### C.3 Known Issues
+
+- **XGB std in US**: Quantile-derived std (q90-q10)/2 averages 2.99 F across US cities. For 2 F bucket widths, this smears probability too broadly, reducing peak-bucket confidence. OLS std is tighter (learned from residuals), giving sharper signals.
+- **Ensemble not viable**: OLS/XGB training error correlation r=0.516 (below 0.7 threshold). Best ensemble weight (90/10 OLS/XGB) gives only -0.9% MAE improvement — not worth the complexity.
+
+### C.4 Architecture
+
+- **Model**: Global XGBoost with quantile regression (q10/q50/q90), 34 features
+- **Features**: 12 NWP forecasts + GraphCast, ensemble stats (4), lead/city/season (6), wind/precip (2), atmospheric (6), DB-derived (4: yesterday_actual, forecast_drift, avg_rolling_bias, max_abs_rolling_bias)
+- **Training**: Weekly (Sunday after WU collection). `python -m scripts.train_xgboost [--walk-forward] [--compare] [--save]`
+- **Dashboard**: "OLS vs XGBoost" tab in `dashboard_v2.py`
