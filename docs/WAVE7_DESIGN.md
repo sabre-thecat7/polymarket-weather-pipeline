@@ -59,12 +59,12 @@ State definitions:
 
 All 4 algorithms from day one (dry-run validates them before live scaling).
 
-| Algo | When | How | Edge Threshold |
-|------|------|-----|---------------|
-| **AggressiveTaker** | D-0 intraday, high edge | Take best ask immediately | edge > 8% |
-| **LimitWithEscalation** | Large edge, not urgent | Limit at mid, escalate to ask after 60s | edge 5-8% |
-| **PassiveLimit** | Small edge | Limit at bid+1 tick, cancel if not filled in 5 min | edge 3-5% |
-| **IcebergOrder** | Large size (>$200) | Split into chunks, drip-feed over N minutes | any edge, size-triggered |
+| Algo                    | When                    | How                                                | Edge Threshold           |
+| ----------------------- | ----------------------- | -------------------------------------------------- | ------------------------ |
+| **AggressiveTaker**     | D-0 intraday, high edge | Take best ask immediately                          | edge > 8%                |
+| **LimitWithEscalation** | Large edge, not urgent  | Limit at mid, escalate to ask after 60s            | edge 5-8%                |
+| **PassiveLimit**        | Small edge              | Limit at bid+1 tick, cancel if not filled in 5 min | edge 3-5%                |
+| **IcebergOrder**        | Large size (>$200)      | Split into chunks, drip-feed over N minutes        | any edge, size-triggered |
 
 **Decisions:**
 
@@ -84,11 +84,11 @@ Event-driven, replaces V1's 30-min polling.
 
 6. **Exit strategy by tier:**
 
-| Tier | Profit Taking | Stop Loss | Emergency Exit |
-|------|--------------|-----------|----------------|
-| **Lotto (<10c)** | Take 50% at 2-8x (configurable multiplier) | None — hold to resolution | Yes |
-| **Core (10-50c)** | Trailing profit (ratchet high, exit on 20% pullback from peak) | 30% of entry | Yes |
-| **Expensive (>50c)** | Trailing profit (same) | 50% of entry | Yes |
+| Tier                 | Profit Taking                                                  | Stop Loss                 | Emergency Exit |
+| -------------------- | -------------------------------------------------------------- | ------------------------- | -------------- |
+| **Lotto (<10c)**     | Take 50% at 2-8x (configurable multiplier)                     | None — hold to resolution | Yes            |
+| **Core (10-50c)**    | Trailing profit (ratchet high, exit on 20% pullback from peak) | 30% of entry              | Yes            |
+| **Expensive (>50c)** | Trailing profit (same)                                         | 50% of entry              | Yes            |
 
 - **Emergency exit**: Full exit when new information makes a bucket "dead" — weather revision or NWS alert causes model probability to drop below 5% for the held bucket. Exit at any price to stop burning money.
 - **Trailing profit**: Track peak market value. If price drops 20% from peak, take profit on full position. Better than fixed TP because it lets winners run during momentum.
@@ -100,17 +100,17 @@ Event-driven, replaces V1's 30-min polling.
 
 In-memory checks before every order (<1ms, all from Redis):
 
-| Check | Action | Config |
-|-------|--------|--------|
-| Daily loss cap | Hard block | `DAILY_LOSS_CAP` (adjustable, default -$500) |
-| Max open positions | Hard block | `MAX_OPEN_POSITIONS` (default 80) |
-| Per-city budget | Hard block | `CITY_ALLOCATIONS × BANKROLL` |
-| Ensemble spread sizing | Continuous scale (see below) | `SPREAD_SWEET_SPOT`, `SPREAD_FLOOR` |
-| Bid/ask spread too wide | Hard block when spread > 5% of price | `MAX_SPREAD_PCT` (default 0.05) |
-| Dedup (same bucket ordered) | Hard block | — |
-| Stale data (>30s) | Hard block | `MAX_DATA_AGE_S` (default 30) |
-| Forecast drift D-1 gate | Soft — prefer D-0, skip D-1 | `DRIFT_D1_GATE` (default 3.0°) |
-| NWP model range > threshold | Skip expensive tier | 15°F US / 8.3°C INTL (native units) |
+| Check                       | Action                               | Config                                       |
+| --------------------------- | ------------------------------------ | -------------------------------------------- |
+| Daily loss cap              | Hard block                           | `DAILY_LOSS_CAP` (adjustable, default -$500) |
+| Max open positions          | Hard block                           | `MAX_OPEN_POSITIONS` (default 80)            |
+| Per-city budget             | Hard block                           | `CITY_ALLOCATIONS × BANKROLL`                |
+| Ensemble spread sizing      | Continuous scale (see below)         | `SPREAD_SWEET_SPOT`, `SPREAD_FLOOR`          |
+| Bid/ask spread too wide     | Hard block when spread > 5% of price | `MAX_SPREAD_PCT` (default 0.05)              |
+| Dedup (same bucket ordered) | Hard block                           | —                                            |
+| Stale data (>30s)           | Hard block                           | `MAX_DATA_AGE_S` (default 30)                |
+| Forecast drift D-1 gate     | Soft — prefer D-0, skip D-1          | `DRIFT_D1_GATE` (default 3.0°)               |
+| NWP model range > threshold | Skip expensive tier                  | 15°F US / 8.3°C INTL (native units)          |
 
 **Decisions:**
 
@@ -128,7 +128,11 @@ Uses native units per city (°F for US, °C for INTL with thresholds scaled: 3°
 
 9. **NWP model range threshold**: 15°F for US cities, 8.3°C for INTL (equivalent). Data confirms: expensive tier at >15°F model range has PF 0.66 (losing) vs PF 0.96 at <=15°F.
 
-10. **Bid/ask spread**: For thin weather markets, block when spread > 5% of the YES price. E.g., if YES = 10c, block if spread > 0.5c. If YES = 50c, block if spread > 2.5c. This is more adaptive than a fixed spread threshold.
+10. **Bid/ask spread**: Continuous scaling, not binary block:
+    - Spread > 10% of price → hard block (no liquidity, market is dead)
+    - Spread 5-10% → 50% size + PassiveLimit algo (wait for book to come to us)
+    - Spread < 5% → full size, any algo
+    This matches the thin weather market reality — complete blocking at 5% would miss too many opportunities.
 
 ---
 

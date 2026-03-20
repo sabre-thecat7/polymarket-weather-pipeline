@@ -211,6 +211,13 @@ Skip for simple phases where the work is straightforward.
 **The design doc persists** as a reference throughout the phase. User stories in
 `docs/STORIES.md` reference back to it for context.
 
+**Archiving**: When the design is finalized and the phase begins, move the design doc
+to `docs/design_refinement_archive/` (e.g., `WAVE7_DESIGN.md` → `docs/design_refinement_archive/WAVE7_DESIGN.md`).
+This serves as an **Architecture Decision Record (ADR)** — preserving the questions,
+answers, trade-offs, and rationale behind each design choice. The archived doc should
+never be edited after archival. If the design changes during implementation, update
+`docs/ARCHITECTURE.md` and add a note in `docs/STORIES.md`, not the archived design doc.
+
 ### Step 1: Write User Stories
 
 Before touching any code, write a concise user story for each feature or unit of work.
