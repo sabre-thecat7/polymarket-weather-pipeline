@@ -5,6 +5,7 @@ import os
 import sqlite3
 import time
 from contextlib import contextmanager
+from datetime import datetime
 
 from config import DB_PATH
 
@@ -428,6 +429,55 @@ def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
         request=resp.request,
         response=resp,
     )
+
+
+# ── Shared parsing helpers (used by V1 collectors, V2 collectors, scripts) ──
+
+
+def parse_float(val):
+    """Safely parse a value to float. Returns None for None, '', or 'M' (IEM missing)."""
+    if val is None or val == "" or val == "M":
+        return None
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_int(val):
+    """Safely parse a value to int. Handles float strings like '180.0'."""
+    if val is None or val == "" or val == "M":
+        return None
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return None
+
+
+def nws_extract(props, key):
+    """Extract value from NWS API nested {'value': X, 'unitCode': ...} fields."""
+    obj = props.get(key)
+    if isinstance(obj, dict):
+        return obj.get("value")
+    return obj
+
+
+def kmh_to_kt(kmh):
+    """Convert km/h to knots."""
+    return round(kmh / 1.852, 1) if kmh is not None else None
+
+
+def compute_lead_hours(fetch_dt, valid_date_str, tz_name):
+    """Compute lead hours from fetch time to noon local of the valid date.
+
+    Uses the city's timezone for noon calculation, not UTC.
+    """
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo(tz_name)
+    valid_noon = datetime.strptime(valid_date_str, "%Y-%m-%d").replace(hour=12, tzinfo=tz)
+    delta_hours = (valid_noon - fetch_dt.astimezone(tz)).total_seconds() / 3600
+    return max(0, round(delta_hours))
 
 
 if __name__ == "__main__":

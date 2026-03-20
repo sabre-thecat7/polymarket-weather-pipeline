@@ -11,13 +11,12 @@ import logging
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 import redis.asyncio as aioredis
 
 import config as app_cfg
-from collectors.db import store_raw_response
+from collectors.db import compute_lead_hours, store_raw_response
 from v2 import config as v2cfg
 from v2.collectors.base import AsyncCollector, ParsedRecord
 
@@ -40,14 +39,6 @@ _TEMP_ONLY_MODELS = {
     "arome_france",
     "knmi_harmonie_arome_europe",
 }
-
-
-def _compute_lead_hours(fetch_dt: datetime, valid_date_str: str, tz_name: str) -> int:
-    """Compute lead hours from fetch time to noon local of the valid date."""
-    tz = ZoneInfo(tz_name)
-    valid_noon = datetime.strptime(valid_date_str, "%Y-%m-%d").replace(hour=12, tzinfo=tz)
-    delta_hours = (valid_noon - fetch_dt.astimezone(tz)).total_seconds() / 3600
-    return max(0, round(delta_hours))
 
 
 class AsyncForecastCollector(AsyncCollector):
@@ -123,7 +114,7 @@ class AsyncForecastCollector(AsyncCollector):
             for i, valid_date in enumerate(dates):
                 raw_high = _get(highs, i)
                 raw_low = _get(lows, i)
-                lead = _compute_lead_hours(fetch_dt, valid_date, city_cfg["tz"])
+                lead = compute_lead_hours(fetch_dt, valid_date, city_cfg["tz"])
 
                 high_f = (
                     app_cfg._c_to_f(raw_high) if is_celsius and raw_high is not None else raw_high

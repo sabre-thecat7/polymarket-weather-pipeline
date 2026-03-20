@@ -11,11 +11,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from collectors.db import compute_lead_hours
 from v2.collectors.base import ParsedRecord
-from v2.collectors.forecast import (
-    AsyncForecastCollector,
-    _compute_lead_hours,
-)
+from v2.collectors.forecast import AsyncForecastCollector
 
 # ── Test lead hour computation ─────────────────────────────────────────
 
@@ -24,19 +22,19 @@ class TestComputeLeadHours:
     def test_same_day_morning(self):
         """D-0 fetch at 08:00 UTC for NYC (noon ET = 16:00 UTC) → ~8h lead."""
         fetch_dt = datetime(2026, 3, 20, 8, 0, tzinfo=timezone.utc)
-        lead = _compute_lead_hours(fetch_dt, "2026-03-20", "America/New_York")
+        lead = compute_lead_hours(fetch_dt, "2026-03-20", "America/New_York")
         assert 7 <= lead <= 9  # ~8h depending on DST
 
     def test_next_day(self):
         """D-1 fetch at 08:00 UTC for tomorrow → ~32h lead."""
         fetch_dt = datetime(2026, 3, 20, 8, 0, tzinfo=timezone.utc)
-        lead = _compute_lead_hours(fetch_dt, "2026-03-21", "America/New_York")
+        lead = compute_lead_hours(fetch_dt, "2026-03-21", "America/New_York")
         assert 30 <= lead <= 34
 
     def test_international_timezone(self):
         """Tokyo (JST = UTC+9) noon local = 03:00 UTC."""
         fetch_dt = datetime(2026, 3, 20, 0, 0, tzinfo=timezone.utc)
-        lead = _compute_lead_hours(fetch_dt, "2026-03-20", "Asia/Tokyo")
+        lead = compute_lead_hours(fetch_dt, "2026-03-20", "Asia/Tokyo")
         assert 2 <= lead <= 4
 
 

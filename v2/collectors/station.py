@@ -20,6 +20,7 @@ import httpx
 import redis.asyncio as aioredis
 
 import config as app_cfg
+from collectors.db import kmh_to_kt, nws_extract, parse_float, parse_int
 from v2 import config as v2cfg
 from v2.collectors.base import AsyncCollector, ParsedRecord
 
@@ -27,36 +28,6 @@ log = logging.getLogger(__name__)
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-
-
-def _float(val):
-    if val is None or val == "" or val == "M":
-        return None
-    try:
-        return float(val)
-    except (ValueError, TypeError):
-        return None
-
-
-def _int(val):
-    if val is None or val == "" or val == "M":
-        return None
-    try:
-        return int(float(val))
-    except (ValueError, TypeError):
-        return None
-
-
-def _nested_val(props, key):
-    """Extract value from NWS {'value': X, 'unitCode': ...} fields."""
-    obj = props.get(key)
-    if isinstance(obj, dict):
-        return obj.get("value")
-    return obj
-
-
-def _kmh_to_kt(kmh):
-    return round(kmh / 1.852, 1) if kmh is not None else None
 
 
 class AsyncStationCollector(AsyncCollector):
@@ -136,16 +107,16 @@ class AsyncStationCollector(AsyncCollector):
                 {
                     "station": station_icao,
                     "obs_time": obs_time,
-                    "temp_f": _float(rec.get("tmpf")),
+                    "temp_f": parse_float(rec.get("tmpf")),
                     "temp_c": None,
-                    "dewpoint_f": _float(rec.get("dwpf")),
-                    "wind_dir": _int(rec.get("drct")),
-                    "wind_speed_kt": _float(rec.get("sknt")),
-                    "wind_gust_kt": _float(rec.get("gust")),
-                    "pressure_mb": _float(rec.get("mslp")),
-                    "visibility_mi": _float(rec.get("vsby")),
+                    "dewpoint_f": parse_float(rec.get("dwpf")),
+                    "wind_dir": parse_int(rec.get("drct")),
+                    "wind_speed_kt": parse_float(rec.get("sknt")),
+                    "wind_gust_kt": parse_float(rec.get("gust")),
+                    "pressure_mb": parse_float(rec.get("mslp")),
+                    "visibility_mi": parse_float(rec.get("vsby")),
                     "sky_condition": rec.get("skyc1"),
-                    "precip_1hr_in": _float(rec.get("p01i")),
+                    "precip_1hr_in": parse_float(rec.get("p01i")),
                     "source": "iem",
                 }
             )
@@ -161,19 +132,19 @@ class AsyncStationCollector(AsyncCollector):
         if not obs_time:
             return []
 
-        temp_c = _nested_val(props, "temperature")
+        temp_c = nws_extract(props, "temperature")
         temp_f = app_cfg._c_to_f(temp_c) if temp_c is not None else None
-        dewp_c = _nested_val(props, "dewpoint")
+        dewp_c = nws_extract(props, "dewpoint")
         dewp_f = app_cfg._c_to_f(dewp_c) if dewp_c is not None else None
-        wind_dir = _nested_val(props, "windDirection")
-        wind_kmh = _nested_val(props, "windSpeed")
-        gust_kmh = _nested_val(props, "windGust")
-        press_pa = _nested_val(props, "barometricPressure")
-        vis_m = _nested_val(props, "visibility")
+        wind_dir = nws_extract(props, "windDirection")
+        wind_kmh = nws_extract(props, "windSpeed")
+        gust_kmh = nws_extract(props, "windGust")
+        press_pa = nws_extract(props, "barometricPressure")
+        vis_m = nws_extract(props, "visibility")
 
         cloud_layers = props.get("cloudLayers") or []
         sky = cloud_layers[0].get("amount") if cloud_layers else None
-        precip_mm = _nested_val(props, "precipitationLastHour")
+        precip_mm = nws_extract(props, "precipitationLastHour")
 
         return [
             {
@@ -182,9 +153,9 @@ class AsyncStationCollector(AsyncCollector):
                 "temp_f": temp_f,
                 "temp_c": temp_c,
                 "dewpoint_f": dewp_f,
-                "wind_dir": _int(wind_dir),
-                "wind_speed_kt": _kmh_to_kt(wind_kmh) if wind_kmh else None,
-                "wind_gust_kt": _kmh_to_kt(gust_kmh) if gust_kmh else None,
+                "wind_dir": parse_int(wind_dir),
+                "wind_speed_kt": kmh_to_kt(wind_kmh) if wind_kmh else None,
+                "wind_gust_kt": kmh_to_kt(gust_kmh) if gust_kmh else None,
                 "pressure_mb": round(press_pa / 100, 1) if press_pa else None,
                 "visibility_mi": round(vis_m / 1609.344, 1) if vis_m else None,
                 "sky_condition": sky,
