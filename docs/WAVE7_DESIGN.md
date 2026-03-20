@@ -74,6 +74,31 @@ All 4 algorithms from day one (dry-run validates them before live scaling).
 
 5. **Additional algo considered**: TWAP (time-weighted average price) for very large orders. Deferred — iceberg covers most cases. Add later if fill analysis shows market impact.
 
+   **IcebergOrder — order book depth check**:
+
+   Iceberg must size each chunk relative to visible liquidity, not just split evenly.
+   Dropping a $50 chunk into a book with $20 of visible depth moves the price against us.
+
+   ```
+   1. READ: Get L2 order book from CLOB websocket (already streaming via v2/clob_ws.py)
+   2. MEASURE: Sum visible liquidity at/near target price level
+      - For BUY: sum ask-side depth within 2 ticks of target price
+      - For SELL: sum bid-side depth within 2 ticks of target price
+   3. SIZE: Each chunk <= 25% of visible liquidity at that level
+      - e.g., $80 visible at ask → max chunk = $20
+      - Minimum chunk = 5 shares ($5 at Polymarket minimum)
+   4. PACE: Wait for book to replenish between chunks (configurable delay, default 30s)
+   5. ADAPT: If liquidity dries up mid-execution, pause and wait. Resume when depth returns.
+   ```
+
+   Config:
+   ```python
+   ICEBERG_MAX_BOOK_PCT = 0.25     # Max chunk = 25% of visible depth
+   ICEBERG_MIN_CHUNK_USD = 5.0     # Minimum chunk size (Polymarket 5 share minimum)
+   ICEBERG_CHUNK_DELAY_S = 30      # Seconds between chunks
+   ICEBERG_TRIGGER_USD = 200       # Orders above this use iceberg
+   ```
+
 6. **Tick size handling**: All execution algos must respect the market's minimum tick size.
    - Polymarket default: $0.01 (1 cent). Some markets may differ.
    - V1 had 47 order failures from `"invalid tick size (0.001), minimum is 0.01"`.
