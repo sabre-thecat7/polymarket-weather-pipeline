@@ -797,13 +797,97 @@ At any phase, we can kill the V2 process and V1 continues as-is.
 
 ## 7. Layer 1: Data Ingestion
 
-> TODO: Flesh out in next iteration. Key topics:
-> - Async collector design (aiohttp vs httpx async)
-> - Per-model fetch scheduling (rapid-refresh models more frequent)
-> - Websocket connection lifecycle (connect, subscribe, heartbeat, reconnect)
-> - Event publishing protocol (Redis Streams vs Pub/Sub)
-> - Error handling and retry policy
-> - Dual-write to SQLite + Redis during migration
+V2 collectors are async (httpx), dual-write (SQLite → Redis → event), and config-driven (new cities auto-collected). All extend `AsyncCollector` base class (`v2/collectors/base.py`).
+
+### 7.1 Collector Inventory
+
+| Collector | Source | Frequency | V2 File | Redis Key |
+|-----------|--------|-----------|---------|-----------|
+| **Forecast** | Open-Meteo NWP API | 60 min (smart polling in Wave 6) | `v2/collectors/forecast.py` | `pm:forecasts:{city}:{date}` |
+| **Station** | IEM ASOS + NWS + Open-Meteo + METAR | 15 min | `v2/collectors/station.py` | `pm:obs:{city}` |
+| **Ensemble** | Open-Meteo Ensemble API | 6 hours | `v2/collectors/ensemble.py` | `pm:ensemble:{city}:{date}` |
+| **Market** | Gamma REST API (Polymarket) | 3 min | `v2/collectors/market.py` | `pm:market:{city}:{date}` |
+
+### 7.2 Dual-Write Pattern
+
+Every collector follows the same write path, implemented in the base class:
+
+```
+1. FETCH:   async HTTP GET with retry/backoff (3 attempts, exponential)
+2. PARSE:   raw API response → list of ParsedRecord (data fields + metadata)
+3. DEDUP:   SHA256 fingerprint on data fields — skip if unchanged from last cycle
+4. SQLITE:  INSERT OR IGNORE into canonical table (durable, source of truth)
+5. REDIS:   HSET latest values into cache key (hot path for signal engine)
+6. EVENT:   XADD to Redis Stream (triggers signal engine recomputation)
+```
+
+Fingerprint is computed on **parsed data fields only** (not metadata like fetch_ts), so unchanged forecasts are skipped even across different fetch cycles. Market collector uses full-response fingerprint since all fields are meaningful.
+
+### 7.3 Ensemble Spread Pipeline
+
+Ensemble spread is a critical input to the trading system — it measures **how much a weather model's own simulations disagree**, which directly controls position sizing.
+
+```
+OPEN-METEO ENSEMBLE API
+│
+│  Returns N members per model, each a different simulation:
+│    GFS:   31 members
+│    ECMWF: 51 members
+│    ICON:  40 members
+│
+│  Example: GFS NYC 2026-03-20
+│    member00: 70°F, member01: 72°F, member02: 74°F, ... member30: 69°F
+│
+▼
+ENSEMBLE COLLECTOR (v2/collectors/ensemble.py)
+│
+│  Aggregates members into stats per model/city/date:
+│
+│    mean   = Σ(members) / N                    → 71.5°F
+│    spread = max(members) - min(members)       → 5.0°F   ← key metric
+│    std    = sqrt( Σ(x - mean)² / N )          → 1.8°F
+│
+│  Individual member values are NOT stored — only aggregated stats.
+│  Raw JSON saved in raw_responses for audit trail.
+│
+▼
+SQLITE: ensemble_forecasts (one row per model/city/date)
+│  ┌──────────┬────────────┬──────┬───────┬────────┬─────┐
+│  │ model    │ valid_date │ city │ mean  │ spread │ std │
+│  │ gfs      │ 2026-03-20 │ NYC  │ 71.5  │  5.0   │ 1.8 │
+│  │ ecmwf    │ 2026-03-20 │ NYC  │ 72.1  │  4.2   │ 1.5 │
+│  └──────────┴────────────┴──────┴───────┴────────┴─────┘
+│
+▼
+REDIS: pm:ensemble:{city}:{date}
+│  { spread: "5.0", mean: "71.5", ts: "2026-03-20T08:00:00Z" }
+│
+▼
+CONSUMED BY:
+│
+├─ MODEL (Stage 2 — δ calibration):
+│    σ = σ_base × (1 + δ × spread / mean_spread)
+│    High spread → wider σ → flatter bucket probabilities → smaller bets
+│
+└─ RISK GATE (regime-aware sizing, Strategy G):
+     spread 6-10°F  → full position size   (sweet spot: +$24K P&L in backtest)
+     spread <3°F    → 50% size             (too certain, low edge)
+     spread >15°F   → 50% size             (too uncertain, models disagree wildly)
+```
+
+**Why ensemble spread matters more than NWP model disagreement**: Ensemble spread is *within* a single model's uncertainty (31 versions of GFS). NWP range is *across* different models (GFS vs ECMWF vs HRRR). Ensemble spread is a purer signal of forecast confidence because it holds the model constant and varies only the initial conditions.
+
+### 7.4 Shared Utilities
+
+All collectors use shared helpers from `utils.py` (project root):
+- `c_to_f()`, `f_to_c()`, `is_celsius_city()` — temperature conversion
+- `parse_float()`, `parse_int()` — safe parsing for messy API data
+- `nws_extract()` — unwrap NWS nested `{value, unitCode}` fields
+- `kmh_to_kt()` — wind unit conversion
+- `compute_lead_hours()` — lead time from fetch time to city-local noon
+- `fetch_with_retry()` — sync HTTP with exponential backoff (V1 collectors)
+
+These were consolidated from 4+ duplicated copies across the codebase into a single source of truth.
 
 ---
 
