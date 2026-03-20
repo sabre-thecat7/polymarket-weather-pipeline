@@ -48,10 +48,10 @@ class AsyncStationCollector(AsyncCollector):
         Returns dict with keys: 'hourly_obs' (list of tuples), 'source' (str).
         """
         city_cfg = self.get_cities()[city]
-        has_stations = bool(city_cfg.get("stations"))
+        is_us = city_cfg.get("temperature_unit", "fahrenheit") == "fahrenheit"
         results = []
 
-        if has_stations:
+        if is_us:
             # US city — fetch from IEM + NWS
             for icao, info in city_cfg.get("stations", {}).items():
                 # IEM hourly
