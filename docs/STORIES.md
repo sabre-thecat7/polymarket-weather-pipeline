@@ -198,9 +198,9 @@ Docs updated: no
 
 | Batch | Stories | Branch | Chunks |
 |-------|---------|--------|--------|
-| 1 | Story 1 (base class) | `wave6/batch1-base-class` | 1-3 |
-| 2 | Story 2 + 3 (forecast + station) | `wave6/batch2-forecast-station` | 4-8 |
-| 3 | Story 4 + 5 (ensemble + market) | `wave6/batch3-ensemble-market` | 9-12 |
-| 4 | Story 6 (smart polling) | `wave6/batch4-smart-polling` | 13-15 |
-| 5 | Story 7 (integration) | `wave6/batch5-integration` | 16-17 |
-| 6 | Story 8 (validation) | `wave6/batch6-validation` | 18-19 |
+| 1 | Story 1 (base class) | `feat/async-collector-base` | 1-3 |
+| 2 | Story 2 + 3 (forecast + station) | `feat/async-forecast-station` | 4-8 |
+| 3 | Story 4 + 5 (ensemble + market) | `feat/async-ensemble-market` | 9-12 |
+| 4 | Story 6 (smart polling) | `feat/smart-polling` | 13-15 |
+| 5 | Story 7 (integration) | `feat/v2-collector-wiring` | 16-17 |
+| 6 | Story 8 (validation) | `chore/v2-collector-validation` | 18-19 |
