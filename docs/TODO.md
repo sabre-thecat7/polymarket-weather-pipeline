@@ -562,35 +562,40 @@ V1 keeps running unchanged. V2 components stand up alongside, read-only.
 
 V1 collectors keep running. V2 async collectors run in parallel (dual-write).
 
-### #26. Build async collectors with dual-write (SQLite + Redis)
+### #26. Build async collectors with dual-write (SQLite + Redis) ✅ COMPLETE (2026-03-20)
 - **Priority**: CRITICAL
 - **Blocked by**: #20, #21, #25 ✅
-- **Action**: Async versions of forecast, station, ensemble, market collectors (httpx async). Write to SQLite first (durable), then Redis (cache), then publish event. Run alongside V1 collectors. Add response fingerprinting (SHA256) to skip unchanged data.
-- **New**: Add NWS alerts collector (`api.weather.gov/alerts`) — binary regime flag for extreme temp events (heat advisories, freeze warnings). Gates expensive tier. Free API, no auth, real-time, per-county. See docs/STRATEGY_ANALYSIS_2026-03-20.md Section 5 for design.
+- **Result**: 4 async collectors (forecast, station, ensemble, market) extending `AsyncCollector` base class. Dual-write: SQLite → Redis → event publish. Parsed-field fingerprint dedup. Shared `utils.py` for DRY. 94 tests. PRs #2-7 merged.
+- **Files**: `v2/collectors/base.py`, `v2/collectors/forecast.py`, `v2/collectors/station.py`, `v2/collectors/ensemble.py`, `v2/collectors/market.py`, `v2/collector_runner.py`, `utils.py`, `scripts/validate_v2_collectors.py`
+- **Hotfix**: Station collector routed London/Seoul through IEM/NWS (wrong). Fixed to route by `temperature_unit` (°F=US, °C=INTL).
+- **NWS alerts**: Deferred to Wave 7 (not needed until risk gate is built).
 
-### #27. Implement tiered smart polling for NWP models
+### #27. Implement tiered smart polling for NWP models ✅ COMPLETE (2026-03-20)
 - **Priority**: HIGH
-- **Blocked by**: #26
-- **Action**: Replace flat 3-min polling with schedule-aware tiers:
-  - RAPID (5min): HRRR, NBM, JMA MSM
-  - STANDARD (15min): GFS, ECMWF, ICON, UKMO, etc.
-  - SLOW (30min): GEM
-  - BACKGROUND (60min): AI models (AIFS, GraphCast)
-- Add availability windows per model. Reduces API calls from ~280/hr to ~80/hr.
+- **Blocked by**: #26 ✅
+- **Result**: `v2/collectors/smart_poller.py` — 4 tiers (RAPID 5min, STANDARD 15min, SLOW 30min, BACKGROUND 60min). Per-model run_hours_utc + processing_delay_h. Availability windows prevent polling when no data expected. Exponential backoff on unchanged results. 22 tests. PR #5 merged.
 
 ### #28. Migrate international cities to native °C ✅
 - **Priority**: HIGH
 - **Status**: COMPLETE (2026-03-12)
 - **Result**: All 15 international cities collect, store, model, and predict in native °C. DB has parallel `_c` columns (`max_temp_c`, `high_c`). Collectors dual-write (°C native + °F backward compat). Model reads via COALESCE. `parse_bucket_boundaries()` returns native units. Migration script: `scripts/migrate_celsius_columns.py`.
 
-### #29. Validate V2 Phase 2
+### #29. Validate V2 Phase 2 — IN PROGRESS
 - **Priority**: CRITICAL — gates Phase 3
-- **Blocked by**: #26 (✅ #28 done)
-- **Validation (48 hours)**:
+- **Blocked by**: #26 ✅, #27 ✅, #28 ✅
+- **Status**: 48h parallel run started 2026-03-20 14:45 UTC. Target sign-off: 2026-03-22 ~15:00 UTC.
+- **Validation script**: `python -m scripts.validate_v2_collectors --hours 48` (PR #7)
+- **First cycle results** (2026-03-20 14:45 UTC):
+  - Forecast: 666 rows, 21/21 cities ✓
+  - Station: 107 rows, 21/21 cities ✓
+  - Ensemble: 189 rows, 21/21 cities ✓
+  - Market: 1,628 rows, 148 events ✓
+- **Validation checklist**:
   - [ ] V2 async collectors produce identical rows to V1 sync collectors
   - [ ] Redis state matches SQLite latest values
   - [ ] Fingerprinting correctly detects new vs unchanged data
-- **Cutover**: Disable V1 collectors. V2 async collectors become primary.
+  - [ ] Zero discrepancies over 48h
+- **Cutover plan**: Soft — V2 primary + V1 backup (48h), then V1 collectors off.
 
 ---
 

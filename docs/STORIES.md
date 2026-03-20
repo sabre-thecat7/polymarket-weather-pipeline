@@ -1,7 +1,7 @@
 # Phase: Wave 6 — V2 Async Collectors & Smart Polling
 Mode: batch
 Started: 2026-03-20
-Last updated: 2026-03-20 (Batches 1-5 done, Batch 6 next)
+Last updated: 2026-03-20 (All code complete. 48h validation running, target Mar 22 15:00 UTC)
 
 Decisions:
 - Same SQLite tables as V1 (no separate tables) + parsed-field fingerprint dedup
@@ -183,24 +183,36 @@ PR: #6 (merged)
 ---
 
 ## Story 8: Phase 2 Validation
-Status: pending
+Status: in-progress
 
 As the system operator, I want a comparison script and 48h parallel run so that
 I can confirm V2 collectors produce identical data before soft cutover.
 
 Acceptance criteria:
-- [ ] Comparison script: per-collector row counts V1 vs V2 per hour
-- [ ] Redis state matches SQLite latest values for all key types
+- [x] Comparison script: per-collector row counts V1 vs V2 per hour
+- [x] Redis state matches SQLite latest values for all key types
 - [ ] Fingerprint skip rate logged (should be >0, proving dedup works)
 - [ ] Zero discrepancies over 48h → Phase 2 signed off
 - [ ] Soft cutover: V2 primary + V1 backup for 48h, then V1 off
 
 ### Chunks:
-- [ ] Chunk 18: Comparison script + validation harness
-- [ ] Chunk 19: Run 48h parallel, analyze results, sign off
+- [x] Chunk 18: Comparison script + validation harness — PR #7 merged
+- [ ] Chunk 19: 48h parallel run — **STARTED 2026-03-20 14:45 UTC**
 
-E2e tests: per-story validation
-Docs updated: no
+Hotfix applied: station collector routed London/Seoul to IEM/NWS (wrong path).
+Fixed to route by temperature_unit (°F=US, °C=INTL). Commit 1a3914a.
+
+First cycle output (all clean):
+- Forecast: 666 rows, 21/21 cities
+- Station: 107 rows, 21/21 cities (was 1 before fix)
+- Ensemble: 189 rows, 21/21 cities
+- Market: 1,628 rows, 148 events
+
+Validation target: 2026-03-22 ~15:00 UTC
+Command: `python -m scripts.validate_v2_collectors --hours 48`
+
+E2e tests: per-story validation (script-based)
+Docs updated: yes
 
 ---
 
