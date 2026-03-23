@@ -168,6 +168,42 @@ class OMS:
         self.position_manager = position_manager
         self._ensure_tables()
 
+    def _is_duplicate(self, signal: dict) -> bool:
+        """Check if we already have an active order on this city+date+bucket+side."""
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            row = conn.execute(
+                """SELECT id FROM v2_orders
+                WHERE city = ? AND market_date = ? AND bucket = ? AND side = ?
+                  AND status IN ('new', 'sent', 'acked', 'partial', 'filled')
+                LIMIT 1""",
+                [
+                    signal.get("city", ""),
+                    signal.get("market_date", ""),
+                    signal.get("bucket", ""),
+                    signal.get("side", ""),
+                ],
+            ).fetchone()
+            if row:
+                log.debug(
+                    "OMS dedup: skipping %s %s %s %s (order %d exists)",
+                    signal.get("city"),
+                    signal.get("market_date"),
+                    signal.get("bucket"),
+                    signal.get("side"),
+                    row[0],
+                )
+                return True
+            return False
+        except Exception:
+            log.exception("OMS dedup check failed — allowing order")
+            return False
+        finally:
+            if conn:
+                conn.close()
+
     def _ensure_tables(self):
         """Create v2_orders/fills/positions tables if they don't exist."""
         conn = None
@@ -203,6 +239,10 @@ class OMS:
         now = datetime.now(timezone.utc).isoformat()
         entry_price = signal.get("price", 0)
         size = signal.get("size_usd", 0)
+
+        # Dedup: skip if we already have an active order on this bucket
+        if self._is_duplicate(signal):
+            return None
 
         # Pre-trade risk gate
         if self.risk_gate is not None:

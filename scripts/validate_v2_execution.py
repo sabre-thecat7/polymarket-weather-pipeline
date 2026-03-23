@@ -100,17 +100,24 @@ def run_validation(hours: int = 48):
     # ── 2. Latency measurement ───────────────────────────────
     print("\n── 2. SIGNAL → ORDER LATENCY ──")
 
+    # Normalize timestamps: v2_signals.ts is ISO with tz, v2_orders.created_at is ISO UTC
+    # Use REPLACE to strip timezone suffix for julianday compatibility
     latencies = conn.execute(
         """SELECT
             o.city, o.market_date,
-            ROUND((julianday(o.created_at) - julianday(s.ts)) * 86400, 1) as latency_s
+            ROUND(
+                (julianday(REPLACE(o.created_at, '+00:00', ''))
+                 - julianday(REPLACE(REPLACE(s.ts, '+00:00', ''), 'Z', '')))
+                * 86400, 1
+            ) as latency_s
         FROM v2_orders o
         JOIN v2_signals s ON o.signal_id = s.id
         WHERE o.ts > datetime('now', ?)
           AND o.signal_id IS NOT NULL
+          AND o.created_at > datetime('now', ?)
         ORDER BY latency_s DESC
         LIMIT 100""",
-        [f"-{hours} hours"],
+        [f"-{hours} hours", f"-{hours} hours"],
     ).fetchall()
 
     if latencies:

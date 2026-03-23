@@ -94,8 +94,8 @@ class TestDryModeSafety:
         signal = {
             "signal_id": 1,
             "city": "Tokyo",
-            "market_date": "2026-03-23",
-            "bucket": "15°C",
+            "market_date": "2099-01-01",
+            "bucket": "test_dry",
             "side": "YES",
             "price": 0.25,
             "size_usd": 50.0,
@@ -132,8 +132,8 @@ class TestDryModeSafety:
         signal = {
             "signal_id": 2,
             "city": "NYC",
-            "market_date": "2026-03-23",
-            "bucket": "56-57",
+            "market_date": "2099-01-02",
+            "bucket": "test_live",
             "side": "NO",
             "price": 0.60,
             "size_usd": 30.0,
