@@ -153,6 +153,44 @@
         </div>
     </div>
 
+    <!-- Trades Table (full position book) -->
+    <div class="card p-4 mb-6">
+        <div class="flex justify-between items-center mb-3">
+            <div class="card-header">Trade Book <span id="trades-count" class="text-white"></span></div>
+            <div class="flex gap-4 text-sm">
+                <span>Cost: <span id="trades-cost" class="text-white"></span></span>
+                <span>Realized: <span id="trades-realized"></span></span>
+                <span>Unrealized: <span id="trades-unrealized"></span></span>
+                <span>Total: <span id="trades-total"></span></span>
+            </div>
+        </div>
+        <div class="overflow-x-auto max-h-96 overflow-y-auto">
+            <table class="w-full text-xs">
+                <thead class="text-slate-500 sticky top-0 bg-dark-800">
+                    <tr>
+                        <th class="text-left p-2">City</th>
+                        <th class="text-left p-2">Date</th>
+                        <th class="text-left p-2">Bucket</th>
+                        <th class="text-center p-2">Side</th>
+                        <th class="text-center p-2">Lead</th>
+                        <th class="text-center p-2">Source</th>
+                        <th class="text-right p-2">Entry</th>
+                        <th class="text-right p-2">Current</th>
+                        <th class="text-right p-2">Shares</th>
+                        <th class="text-right p-2">Cost</th>
+                        <th class="text-right p-2">Edge</th>
+                        <th class="text-right p-2">Unrlzd</th>
+                        <th class="text-right p-2">Realized</th>
+                        <th class="text-right p-2">Total P&L</th>
+                        <th class="text-center p-2">Exit</th>
+                        <th class="text-center p-2">Status</th>
+                    </tr>
+                </thead>
+                <tbody id="trades-body"></tbody>
+            </table>
+        </div>
+    </div>
+
     <script>
     let equityChart = null;
 
@@ -342,9 +380,45 @@
         }).join('');
     }
 
+    function updateTrades(data) {
+        document.getElementById('trades-count').textContent = `(${data.summary.open} open, ${data.summary.closed} closed)`;
+        document.getElementById('trades-cost').textContent = fmt(data.summary.total_cost);
+        document.getElementById('trades-realized').innerHTML = `<span class="${pnlClass(data.summary.realized_pnl)}">${fmt(data.summary.realized_pnl)}</span>`;
+        document.getElementById('trades-unrealized').innerHTML = `<span class="${pnlClass(data.summary.unrealized_pnl)}">${fmt(data.summary.unrealized_pnl)}</span>`;
+        document.getElementById('trades-total').innerHTML = `<span class="${pnlClass(data.summary.total_pnl)}">${fmt(data.summary.total_pnl)}</span>`;
+
+        const tbody = document.getElementById('trades-body');
+        tbody.innerHTML = data.trades.map(t => {
+            const plClass = pnlClass(t.total_pnl);
+            const srcPill = t.source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
+            const exitPill = t.exit_strategy === 'hold'
+                ? '<span class="pill pill-hold">HOLD</span>'
+                : `<span class="pill pill-trail">${t.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}${t.tp_activated ? ' ✦' : ''}</span>`;
+            const statusColor = t.status === 'open' ? 'text-green-400' : 'text-slate-500';
+            return `<tr class="table-row border-b border-dark-700">
+                <td class="p-2 text-white">${t.city}</td>
+                <td class="p-2">${t.market_date.slice(5)}</td>
+                <td class="p-2 font-mono">${t.bucket}</td>
+                <td class="p-2 text-center"><span class="${t.side === 'YES' ? 'positive' : 'text-blue-400'}">${t.side}</span></td>
+                <td class="p-2 text-center">${t.lead}</td>
+                <td class="p-2 text-center">${srcPill}</td>
+                <td class="p-2 text-right font-mono">${t.entry_price.toFixed(3)}</td>
+                <td class="p-2 text-right font-mono">${t.current_price ? t.current_price.toFixed(3) : t.exit_price ? t.exit_price.toFixed(3) : '—'}</td>
+                <td class="p-2 text-right">${t.shares}</td>
+                <td class="p-2 text-right">${fmt(t.cost_basis)}</td>
+                <td class="p-2 text-right font-mono">${(t.edge * 100).toFixed(1)}%</td>
+                <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
+                <td class="p-2 text-right font-mono ${pnlClass(t.realized_pnl)}">${fmt(t.realized_pnl)}</td>
+                <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}</td>
+                <td class="p-2 text-center">${exitPill}</td>
+                <td class="p-2 text-center ${statusColor}">${t.status.toUpperCase()}</td>
+            </tr>`;
+        }).join('');
+    }
+
     async function refresh() {
         try {
-            const [summary, equity, positions, risk, trailing, orders, cities] = await Promise.all([
+            const [summary, equity, positions, risk, trailing, orders, cities, trades] = await Promise.all([
                 fetch('/api/summary').then(r => r.json()),
                 fetch('/api/equity').then(r => r.json()),
                 fetch('/api/positions').then(r => r.json()),
@@ -352,6 +426,7 @@
                 fetch('/api/trailing').then(r => r.json()),
                 fetch('/api/orders').then(r => r.json()),
                 fetch('/api/cities').then(r => r.json()),
+                fetch('/api/trades').then(r => r.json()),
             ]);
             updateKPIs(summary);
             updateEquity(equity);
@@ -360,6 +435,7 @@
             updateTrailing(trailing);
             updateOrders(orders);
             updateCities(cities);
+            updateTrades(trades);
             document.getElementById('last-update').textContent = `Updated: ${new Date().toLocaleTimeString()}`;
         } catch (e) {
             document.getElementById('last-update').textContent = `Error: ${e.message}`;

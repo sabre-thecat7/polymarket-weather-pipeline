@@ -439,6 +439,96 @@ async def cities():
         conn.close()
 
 
+@app.get("/api/trades")
+async def trades():
+    """All positions (open + closed) with avg entry, cost, P&L, lead."""
+    conn = _get_db()
+    r = _get_redis()
+    try:
+        rows = conn.execute(
+            """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
+                      p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
+                      p.tp_activation, p.tp_activated, p.trail_peak,
+                      p.status, p.exit_price, p.pnl,
+                      o.lead_hours, o.signal_source, o.edge, o.ts as order_ts
+            FROM v2_positions p
+            LEFT JOIN v2_orders o ON p.order_id = o.id
+            ORDER BY p.status ASC, p.market_date DESC, p.city"""
+        ).fetchall()
+
+        all_trades = []
+        total_cost = 0
+        total_pnl_realized = 0
+        total_pnl_unrealized = 0
+
+        for pos in rows:
+            entry = pos["entry_price"]
+            shares = pos["shares"]
+            cost = pos["cost_basis"]
+            lead = f"D-{(pos['lead_hours'] or 0) // 24}"
+            realized_pnl = pos["pnl"] or 0
+
+            # Mark-to-market for open positions
+            unrealized = 0
+            current_price = None
+            if pos["status"] == "open":
+                market_key = v2cfg.KEY_MARKET.format(city=pos["city"], date=pos["market_date"])
+                market_data = r.hgetall(market_key)
+                from models.signals import _short_label
+
+                for label, price_str in market_data.items():
+                    if _short_label(label) == pos["bucket"]:
+                        yp = float(price_str)
+                        current_price = yp if pos["side"] == "YES" else (1.0 - yp)
+                        unrealized = round((current_price - entry) * shares, 2)
+                        break
+
+            total_cost += cost
+            total_pnl_realized += realized_pnl
+            total_pnl_unrealized += unrealized
+
+            all_trades.append(
+                {
+                    "id": pos["id"],
+                    "city": pos["city"],
+                    "market_date": pos["market_date"],
+                    "bucket": pos["bucket"],
+                    "side": pos["side"],
+                    "lead": lead,
+                    "source": pos["signal_source"] or "ols",
+                    "entry_price": round(entry, 3),
+                    "current_price": round(current_price, 3) if current_price else None,
+                    "shares": round(shares, 0),
+                    "cost_basis": round(cost, 2),
+                    "edge": round(pos["edge"] or 0, 3),
+                    "realized_pnl": round(realized_pnl, 2),
+                    "unrealized_pnl": unrealized,
+                    "total_pnl": round(realized_pnl + unrealized, 2),
+                    "exit_strategy": pos["exit_strategy"],
+                    "tp_activated": bool(pos["tp_activated"]),
+                    "status": pos["status"],
+                    "exit_price": pos["exit_price"],
+                    "order_time": pos["order_ts"],
+                }
+            )
+
+        return {
+            "trades": all_trades,
+            "summary": {
+                "total_positions": len(all_trades),
+                "open": sum(1 for t in all_trades if t["status"] == "open"),
+                "closed": sum(1 for t in all_trades if t["status"] == "closed"),
+                "total_cost": round(total_cost, 2),
+                "realized_pnl": round(total_pnl_realized, 2),
+                "unrealized_pnl": round(total_pnl_unrealized, 2),
+                "total_pnl": round(total_pnl_realized + total_pnl_unrealized, 2),
+            },
+        }
+    finally:
+        conn.close()
+        r.close()
+
+
 @app.get("/api/buckets/{city}/{market_date}")
 async def city_buckets(city: str, market_date: str):
     """Bucket distribution for a specific city+date with positions overlay."""
