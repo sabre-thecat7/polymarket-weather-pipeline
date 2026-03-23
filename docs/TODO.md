@@ -611,24 +611,14 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 - **Built**: `v2/oms.py` (state machine, signal→order, dry/live mode), `v2/exchange.py` (CLOB adapter), Strategy G routing in signal engine (OLS-US/XGB-INTL + shadow), v2_signals schema extended (4 columns), XGB weekly retrain in model_trainer.
 - **Verified**: 79 dry orders flowing, 16 unit tests (state transitions + dry mode safety), Strategy G routing confirmed (xgb for INTL, ols for US + shadows).
 
-### #31. Build execution algorithms (taker, limit, iceberg)
-- **Priority**: HIGH
-- **Blocked by**: #22, #30
-- **Action**: Route by signal type:
-  - Live tracker → AggressiveTaker
-  - Large edge → LimitWithEscalation
-  - Small edge → PassiveLimit
-  - Large size → IcebergOrder
-- Build local order book mirror from websocket (L2, best bid/ask, spread, depth, impact price).
+### #31. Build execution algorithms — COMPLETE ✅
+- **Status**: DONE 2026-03-23. 4 algos: AggressiveTaker (>8%), LimitWithEscalation (5-8%), PassiveLimit (3-5%), IcebergOrder (>$200). select_algo() routes in both dry/live. 16 tests.
 
-### #32+#33. Position Management + Risk Gate — IN PROGRESS
-- **Priority**: CRITICAL
-- **Blocked by**: #30 ✅
-- **Building together**: Risk gate needs effective bankroll from compounding. Position exits feed realized P&L back to bankroll. Full loop: signal → risk gate → order → position → exit → P&L → bankroll.
-- **#33 Risk gate**: Pre-trade checks (<1ms): daily_loss_cap, max_positions, bid_ask_spread, stale_data, ensemble_spread_sizing. WARNING logs on every rejection.
-- **#32 Position mgmt**: Hybrid exit (3 trail segments + hold default + emergency). Position created on fill, resolved at binary outcome. P&L logged.
-- **Compounding**: Optional toggle (`COMPOUNDING=True|False`). When True, effective_bankroll grows with realized P&L. When False, fixed at BANKROLL_START.
-- **Exit strategy corrected (2026-03-21)**: Hold-to-resolution is optimal for binary markets. Selective trailing TP only on 3 low-WR segments. See WAVE7_DESIGN.md #32.
+### #32+#33. Position Management + Risk Gate — COMPLETE ✅
+- **Status**: DONE 2026-03-23.
+- **#33 Risk gate**: 5 checks (daily loss 20%, max positions, bid/ask spread, stale data, ensemble sizing). WARNING logs. 15 tests.
+- **#32 Position mgmt**: Hybrid exit (3 trail + hold), trailing TP monitor, partial exit, position resolver (WU actuals), lifecycle loop (5 min). Compounding with 10% floor. 15 + 5 tests.
+- **Bug fixed**: INTL hours-to-peak gate was missing — added 2026-03-23.
 
 ### #34. Validate V2 Phase 3
 - **Priority**: CRITICAL — gates Phase 4

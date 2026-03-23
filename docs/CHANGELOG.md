@@ -4,6 +4,55 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-23] — Wave 7 Complete (#30-#33), Dashboard, $1K Bankroll
+
+### Wave 7 Execution Layer
+- **Pre-#30**: v2_signals 4 new columns, XGBoost in ModelServer, Strategy G routing (OLS-US/XGB-INTL), shadow signal logging, XGB weekly retrain with hot reload
+- **#30 OMS**: order state machine (8 states), signal→order pipeline via direct call, dry/live mode switch, Exchange adapter wrapping V1 ClobClient, OMS dedup (prevents duplicate orders)
+- **#31 Execution**: 4 pluggable algos (AggressiveTaker >8%, LimitWithEscalation 5-8%, PassiveLimit 3-5%, IcebergOrder >$200), select_algo() routing in both dry/live mode
+- **#32 Position Management**: hybrid exit strategy assignment (3 trailing segments + hold), trailing TP monitor with partial exit (75% sell, 25% holds), position resolver (WU actuals vs bucket), position lifecycle loop (every 5 min)
+- **#33 Risk Gate**: 5 composable pre-trade checks (daily loss cap 20% of bankroll, max positions 80, bid/ask spread, stale data 300s, ensemble spread sizing), WARNING logs on every rejection
+- **Compounding**: optional toggle (V2_COMPOUNDING), effective_bankroll() with 10% floor
+
+### Bug Fixes
+- **INTL hours-to-peak gate missing**: V2 signal engine was not enforcing h2p < 6h gate for INTL cities. Hong Kong D-0 (h2p=4), Seoul (h2p=3), Wellington (h2p=-1) were getting through. Fixed.
+- **Token IDs in Redis**: market collector reads from rec.meta not rec.fields. 146 token keys now populated for <1ms OMS lookup.
+- **OMS dedup**: 163 duplicate orders found and cleaned. _is_duplicate() prevents repeat orders on same city+date+bucket+side.
+- **Audit fixes**: XGB city race condition (shallow copy), budget reset ET timezone, signal logging busy_timeout, stale threshold 30s→300s, sync bridge auto-restart, shares mismatch (round_to_tick), signal_id trace chain, intraday bankroll, avoid-hours filter.
+
+### Dashboard
+- **V2 Trading Dashboard**: FastAPI + Tailwind dark theme (port 8070)
+- 8 API endpoints: summary, positions, equity, orders, risk, trailing, cities, trades
+- Live mark-to-market P&L from Redis (10s auto-refresh)
+- KPI cards, equity curve, trade book, risk gate progress bars, city P&L, algo distribution
+
+### Config
+- **Bankroll**: $10K → $1K (matching planned live deployment)
+- **Daily loss cap**: fixed $500 → dynamic 20% of effective bankroll ($1K → -$200)
+- **All $10K orders cleaned**: 73 orders + 80 positions marked legacy
+
+### Documentation
+- Layer 2 data storage: SQLite/Redis architecture + 6 scaling concerns + PostgreSQL migration criteria
+- Complete trade + position pipeline diagram in WAVE7_DESIGN.md
+- Execution algo table with market conditions and rationale
+- XGB decomposition timeline (regional split ~Apr, per-city ~Aug)
+- 9 memory files archived, MEMORY.md updated
+
+### Tests: 67 passing
+- 16 OMS (state transitions + dry mode safety)
+- 16 execution (algo selection + mid price + chunk sizing)
+- 15 risk gate (spread calc + ensemble sizing)
+- 15 position manager (exit strategy assignment + P&L)
+- 5 bankroll (fixed vs compound modes)
+
+### Files Created
+- `v2/oms.py`, `v2/exchange.py`, `v2/risk_gate.py`, `v2/position_manager.py`, `v2/bankroll.py`, `v2/execution.py`
+- `dashboard_v2_api.py`, `static/dashboard.html`
+- `scripts/validate_v2_execution.py`
+- `tests/test_oms.py`, `tests/test_risk_gate.py`, `tests/test_position_manager.py`, `tests/test_bankroll.py`, `tests/test_execution.py`
+
+---
+
 ## [2026-03-22] — #29 Phase 2 Validated, Wave 7 Ready
 
 ### Validation

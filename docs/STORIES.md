@@ -237,7 +237,7 @@ Docs updated: yes
 # Phase: Pre-#30 Prep — Signal Schema + XGBoost in V2
 Mode: batch
 Started: 2026-03-22
-Last updated: 2026-03-22
+Last updated: 2026-03-23
 
 Prerequisites for Wave 7 OMS (#30). Unblocks Strategy G routing and avoid-hours filtering.
 Reference: `WAVE7_DESIGN.md` (Pre-#30 Prep section), `MODEL_REFACTOR_PLAN.md`.
@@ -323,7 +323,7 @@ Acceptance criteria:
 # Phase: Wave 7 #30 — Order Management System
 Mode: batch
 Started: 2026-03-22
-Last updated: 2026-03-22
+Last updated: 2026-03-23
 
 Reference: `WAVE7_DESIGN.md` #30, `ARCHITECTURE_V2.md` Layer 5.
 
@@ -386,7 +386,7 @@ Acceptance criteria:
 # Phase: Wave 7 #32+#33 — Risk Gate + Position Management + Compounding
 Mode: batch
 Started: 2026-03-22
-Last updated: 2026-03-22
+Last updated: 2026-03-23
 
 Built together because compounding (bankroll from exits) feeds the risk gate (budget caps).
 Reference: `WAVE7_DESIGN.md` #32, #33.
