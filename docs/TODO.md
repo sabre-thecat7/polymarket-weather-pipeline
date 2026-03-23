@@ -614,14 +614,14 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 ### #31. Build execution algorithms — COMPLETE ✅
 - **Status**: DONE 2026-03-23. 4 algos: AggressiveTaker (>8%), LimitWithEscalation (5-8%), PassiveLimit (3-5%), IcebergOrder (>$200). select_algo() routes in both dry/live. 16 tests.
 
-### #31b. Order book depth integration — PLANNED
-- **Priority**: HIGH — execution algos run blind without book data. Must wire before live.
-- **Blocked by**: #34 (don't modify execution layer mid-validation)
-- **Status**: PLANNED. API research complete. Design in WAVE7_DESIGN.md #31b.
-- **Problem**: IcebergOrder always receives `book_depth=0` (fixed 4-way split). Dry fills assume instant execution at target price. On thin weather markets (~$50 depth), this is unrealistic.
-- **Solution**: Subscribe WebSocket with `level=2`, maintain in-memory book, write depth to Redis `pm:depth:{token}`, feed to algos. Dry mode walks book for simulated fill price.
-- **Files**: `v2/clob_ws.py` (L2 subscription + in-memory book), `v2/config.py` (KEY_DEPTH), `v2/oms.py` (read depth), `v2/execution.py` (depth-aware sizing + fill sim)
-- **Timeline**: Build after #34 completes (~Mar 30). 2-3 days. Required before Phase 2 go-live.
+### #31b. Order book depth + Polymarket resolution — BUILT ✅
+- **Status**: DONE 2026-03-23. Branch `feat/31b-order-book-depth`, merge after #34 completes.
+- **4 stories (108 tests passing)**:
+  - S1: L2 WebSocket (`level=2, custom_feature_enabled`), in-memory book, `pm:depth:{token}` Redis
+  - S2: OMS reads depth → IcebergOrder real chunk sizing, AggressiveTaker depth warning, PassiveLimit queue skip
+  - S3: Dry fill sim — `walk_book()` size-weighted avg fill → `entry_price`. Dashboard slippage KPI.
+  - S4: Polymarket resolution via `market_resolved` WS event → Redis → resolver (PM first, WU fallback). `resolution_source` tracked. Modular for Kalshi.
+- **Bug fixed**: PassiveLimit skip `target_price=0` → division by zero. Now routes to REJECTED.
 
 ### #32+#33. Position Management + Risk Gate — COMPLETE ✅
 - **Status**: DONE 2026-03-23.

@@ -1287,7 +1287,8 @@ Signal Engine (v2/signal_engine.py)
   → Exchange adapter: post_order() via CLOB REST API
   → Fill detection: WSS User Channel (real-time) or GET /orders (polling fallback)
   → Position manager (#32): hybrid exit (hold + selective trailing TP)
-  → Resolution: binary outcome → P&L → redeem via Builder Relayer
+  → Resolution: Polymarket WS market_resolved (primary) → WU daily temps (fallback)
+  → P&L feeds effective_bankroll() (compounding) → redeem via Builder Relayer
 ```
 
 ### Execution Modes
@@ -1313,63 +1314,91 @@ Signal Engine (v2/signal_engine.py)
 
 ## 12. Layer 6: Risk & Position Management
 
-### Exit Strategy — NOT Hold-to-Resolution
+### Exit Strategy — Hybrid (Hold + Selective Trailing TP)
 
-Core design: **take profits early, let runners ride**. Only cheap NO positions and runners reach resolution.
+Core design: **hold to binary resolution by default**. Binary markets pay $1 on win —
+trailing TP cuts winners early. Selective trailing TP applied only to 3 low-win-rate
+segments where early exit has positive expectancy.
 
-| Exit Type | Trigger | Action |
-|-----------|---------|--------|
-| **Take Profit** | Price captures 60% of edge | Sell 75%, keep 25% as runners |
-| **Stop Loss** | 50% loss on entry price | Full exit (100%) |
-| **Trailing Stop** | New high after +5¢ profit | Move SL to breakeven, trail at 5-10¢ |
-| **Time Exit** | D-0 morning, stale position | Close at market price |
-| **Resolution** | Market settles (price → 0 or 1) | Auto-close, record P&L |
+| Segment | Condition | Strategy | Activation | Pullback | Action |
+|---------|-----------|----------|------------|----------|--------|
+| `yes_edge_5_10` | YES, edge 5-10% | Trailing TP | 3× entry | 15% from peak | Sell 75%, hold 25% |
+| `yes_lotto_tail` | YES, lotto (<10¢), tail bucket | Trailing TP | 8× entry | 15% from peak | Sell 75%, hold 25% |
+| `no_core` | NO, core (10-50¢) | Trailing TP | 1.5× entry | 15% from peak | Sell 75%, hold 25% |
+| Everything else | All other positions | Hold | — | — | Hold to $1 or $0 |
 
-### Trailing Stop Distance (Price-Adaptive)
+### Position Resolution — Multi-Source Priority
 
-```
-Price < 30¢  →  5¢ trail  (lotto — tight)
-Price 30-70¢ →  10¢ trail (core — standard)
-Price > 70¢  →  8¢ trail  (expensive — lock gains)
-```
-
-### Position State Machine
+Positions resolve through a priority chain. The fastest available source wins.
+Modular design — additional sources (e.g., Kalshi/NWS) plug into the same interface.
 
 ```
-                    ┌─────────────┐
-                    │   PENDING    │  ← order placed, awaiting fill
-                    └──────┬──────┘
-                           │ fill
-                    ┌──────▼──────┐
-                    │    OPEN     │  ← active position, TP/SL set
-                    └──────┬──────┘
-                           │
-              ┌────────────┼────────────┐
-              │            │            │
-       ┌──────▼──────┐    │     ┌──────▼──────┐
-       │ PARTIAL_EXIT │    │     │   CLOSED    │  ← SL or full TP
-       │ (25% runner) │    │     └─────────────┘
-       └──────┬──────┘    │
-              │            │
-       ┌──────▼──────┐    │
-       │   CLOSED    │    │
-       │ (runner TP) │    │
-       └─────────────┘    │
-                    ┌──────▼──────┐
-                    │  RESOLVED   │  ← market settled at 0 or 1
-                    └─────────────┘
+Polymarket CLOB WebSocket                    WU Daily API
+  │                                            │
+  │  market_resolved event                     │  08:00 UTC daily collection
+  │  {condition_id, winning_asset_id}          │  {city, date, max_temp}
+  │                                            │
+  ▼                                            ▼
+clob_ws._handle_market_resolved()         wu_collector (scheduler)
+  │                                            │
+  │  writes to Redis                           │  writes to SQLite
+  │  pm:resolved:{condition_id}                │  wu_daily table
+  │  {winning_token_id, outcome, ts}           │
+  │                                            │
+  └──────────────┐    ┌────────────────────────┘
+                 │    │
+                 ▼    ▼
+    Position Lifecycle Loop (every 5 min)
+      │
+      │  _fetch_polymarket_resolutions()  ← scan Redis pm:resolved:*
+      │
+      ▼
+    resolve_expired_positions(pm_resolutions)
+      │
+      ├─ Source 1: POLYMARKET (fastest — minutes after settlement)
+      │   Match position's condition_id + clob_token_id
+      │   to pm_resolutions[condition_id].winning_token_id
+      │   → won = (our_token == winning_token)
+      │
+      ├─ Source 2: WU DAILY (fallback — next day ~08:00 UTC)
+      │   Query wu_daily for actual temp
+      │   Compare to bucket via _check_bucket_match()
+      │   → won = temp_in_bucket (YES) or not_in_bucket (NO)
+      │
+      └─ Neither available → skip, retry next cycle
+
+      resolution_source tracked per position: "polymarket" | "wu"
+
+      Future: "kalshi" | "nws" sources plug into same pm_resolutions dict
 ```
 
-### Risk Limits
+### Position Lifecycle
 
-| Limit | Dry Run | Live |
-|-------|---------|------|
-| Daily loss cap | -$2,500 | -$500 |
-| Max open positions | 40 | 20 |
-| Consecutive SL cooldown | 5 SLs → 1h pause | 3 SLs → 1h pause |
-| Max portfolio exposure | 60% ($30,000) | 40% ($4,000) |
+```
+OPEN  ──────────────────────────────────────────── CLOSED
+  │                                                   ▲
+  │  Trailing TP check (every 5 min):                 │
+  │    price ≥ entry × activation → ACTIVATED         │
+  │    price ≤ peak × (1 - pullback) → SELL 75%  ────┘
+  │    remaining 25% → converts to hold               │
+  │                                                   │
+  │  Resolution check (every 5 min):                  │
+  │    Polymarket resolved? → close at $1/$0  ────────┘
+  │    WU actual available? → close at $1/$0  ────────┘
+```
 
-> Event-driven TP/SL defined in B036. Implementation in Phase D (v2/risk/risk_engine.py). Websocket price pushes trigger TP/SL checks — no polling.
+### Risk Gate — Pre-Trade Checks (#33)
+
+| Check | Threshold | Action | Scoped to Mode |
+|-------|-----------|--------|----------------|
+| Daily loss cap | -20% of effective bankroll | Hard block | Yes (dry/live independent) |
+| Max open positions | 150 | Hard block | Yes |
+| Bid/ask spread | >10% hard block, 5-10% half size | Continuous | — |
+| Stale data | >300s | Hard block | — |
+| Ensemble spread | 3-15°F sweet spot | Continuous sizing | — |
+
+All checks run from Redis (<1ms). Rejections logged as WARNING with values.
+Daily loss cap and position count scoped to `mode` — dry and live are independent.
 
 ---
 
