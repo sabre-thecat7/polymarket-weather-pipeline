@@ -26,6 +26,40 @@ import config
 
 log = logging.getLogger(__name__)
 
+
+def _check_bucket_match(short_label: str, actual_temp: float, is_celsius: bool) -> bool:
+    """Check if actual temp falls in a short bucket label.
+
+    Short labels: "60-61", "≤35", "≥68", "14°C", "≤9°C", "≥21°C"
+    """
+    import re
+
+    label = short_label.strip()
+
+    # "≤N" or "≤N°C" — at or below
+    m = re.match(r"[≤<]=?\s*(-?\d+)", label)
+    if m:
+        return actual_temp <= int(m.group(1))
+
+    # "≥N" or "≥N°C" — at or above
+    m = re.match(r"[≥>]=?\s*(-?\d+)", label)
+    if m:
+        return actual_temp >= int(m.group(1))
+
+    # "N-M" or "N-M°C" — range (inclusive both ends)
+    m = re.match(r"(-?\d+)-(-?\d+)", label)
+    if m:
+        return int(m.group(1)) <= actual_temp <= int(m.group(2))
+
+    # "N°C" — exact (1°C bucket, matches if temp rounds to N)
+    m = re.match(r"(-?\d+)°C", label)
+    if m:
+        return round(actual_temp) == int(m.group(1))
+
+    log.warning("Unparseable bucket label for resolution: '%s'", short_label)
+    return False
+
+
 # ── Exit Strategy Config (from WAVE7_DESIGN.md) ──────────────
 
 EXIT_RULES = {
@@ -425,10 +459,9 @@ class PositionManager:
                     continue
 
                 # Check if actual temp falls in position's bucket
-                from models.signals import parse_bucket_boundaries
-
-                lo, hi = parse_bucket_boundaries(pos["bucket"], None)
-                won_bucket = lo <= actual_temp <= hi if (lo or hi) else False
+                # pos["bucket"] is a short label (e.g., "60-61", "≤35", "14°C")
+                # parse_bucket_boundaries expects full question text — use direct parsing
+                won_bucket = _check_bucket_match(pos["bucket"], actual_temp, is_celsius)
 
                 # For NO side, winning means the temp did NOT land in the bucket
                 won = won_bucket if pos["side"] == "YES" else not won_bucket

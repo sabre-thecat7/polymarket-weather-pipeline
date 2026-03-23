@@ -47,7 +47,7 @@ SPREAD_FLOOR = 0.50  # Minimum sizing multiplier
 def check_daily_loss(db_path: str = None) -> tuple[bool, str]:
     """Check if today's realized P&L exceeds loss cap.
 
-    Loss cap scales with effective bankroll: 8% (e.g., $1K → -$80).
+    Loss cap scales with effective bankroll: 20% (e.g., $1K → -$200).
     """
     from v2.bankroll import effective_bankroll
 
@@ -55,9 +55,11 @@ def check_daily_loss(db_path: str = None) -> tuple[bool, str]:
     loss_cap = -(effective_bankroll() * DAILY_LOSS_CAP_PCT)
 
     try:
+        from zoneinfo import ZoneInfo
+
         conn = sqlite3.connect(path)
         conn.execute("PRAGMA busy_timeout=5000")
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
         row = conn.execute(
             """SELECT COALESCE(SUM(p.pnl), 0) as daily_pnl
             FROM v2_positions p

@@ -594,6 +594,25 @@ class SignalEngine:
                     token_info = token_map.get(s["label"], {})
                     signal_id = signal_ids[i] if i < len(signal_ids) else None
 
+                    # Look up bid/ask from Redis CLOB prices
+                    bid, ask = 0.0, 0.0
+                    tok_id = token_info.get(
+                        "clob_token_yes" if s["side"] == "YES" else "clob_token_no"
+                    )
+                    if tok_id:
+                        price_key = v2cfg.KEY_PRICES.format(token_id=tok_id)
+                        price_data = await self.redis.hgetall(price_key)
+                        if price_data:
+                            try:
+                                bid = float(price_data.get("bid", 0))
+                                ask = float(price_data.get("ask", 0))
+                            except (ValueError, TypeError):
+                                pass
+
+                    # Forecast timestamp for stale data check
+                    forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
+                    data_ts = await self.redis.hget(forecast_key, "ts") or ""
+
                     try:
                         await self.oms.on_signal(
                             {
@@ -610,10 +629,11 @@ class SignalEngine:
                                 "local_hour": local_hour,
                                 "hours_to_peak": hours_to_peak,
                                 "ensemble_spread": ensemble_spread,
+                                "bid": bid,
+                                "ask": ask,
+                                "data_ts": data_ts,
                                 "condition_id": token_info.get("condition_id"),
-                                "clob_token_id": token_info.get(
-                                    "clob_token_yes" if s["side"] == "YES" else "clob_token_no"
-                                ),
+                                "clob_token_id": tok_id,
                             }
                         )
                     except Exception:
@@ -993,26 +1013,28 @@ class SignalEngine:
         """Load deployed capital from v2_orders (DB-backed, survives restarts).
 
         Returns (total_deployed, city_date_deployed).
-        Matches V1's _load_deployed_capital pattern.
+        Uses current trade mode (dry/live) to count only relevant orders.
         """
         try:
+            from v2 import config as v2cfg
+
+            mode = v2cfg.V2_TRADE_MODE
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
 
-            # Total deployed across all cities/dates (for portfolio cap)
             total = conn.execute(
                 """SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
                 WHERE status IN ('filled', 'new', 'sent', 'acked', 'partial')
-                  AND mode = 'dry'"""
+                  AND mode = ?""",
+                [mode],
             ).fetchone()[0]
 
-            # Per-city-date deployed (for city budget cap)
             city_total = conn.execute(
                 """SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
                 WHERE city = ? AND market_date = ?
                   AND status IN ('filled', 'new', 'sent', 'acked', 'partial')
-                  AND mode = 'dry'""",
-                [city, target_date],
+                  AND mode = ?""",
+                [city, target_date, mode],
             ).fetchone()[0]
 
             conn.close()
