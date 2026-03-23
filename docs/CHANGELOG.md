@@ -4,6 +4,45 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-23c] — Audit Fixes, New Cities Onboarded, Dashboard Analytics
+
+### Critical Audit Fixes
+- **Bucket parsing (CRITICAL)**: Position resolver passed short labels ("60-61", "≤35") to `parse_bucket_boundaries()` which returned (0,0) for all — every YES resolved as lost, every NO as won. Fixed with `_check_bucket_match()` that parses short labels directly.
+- **Live budget cap (CRITICAL)**: `_load_deployed_capital` hardcoded `mode='dry'` — live mode had no portfolio budget cap. Fixed to use `V2_TRADE_MODE`.
+- **Bid/ask passthrough (CRITICAL)**: Signal engine never passed bid/ask to OMS — risk gate spread check was dead, execution algos degraded to entry price. Fixed: reads `best_bid`/`best_ask` from `pm:prices:{token_id}` in Redis.
+- **Daily loss cap timezone**: UTC midnight → ET midnight (matches V1).
+- **Position cap**: 80 → 150 (portfolio cap is the real constraint).
+- **Latency tracking**: `latency_ms` column in v2_orders, computed at order creation, displayed in dashboard.
+
+### New Cities Onboarded (data collection only)
+- **US**: Austin (KAUS), Denver (KDEN), Houston (KIAH), Los Angeles (KLAX), San Francisco (KSFO)
+- **China**: Beijing (ZBAA), Chengdu (ZUUU), Chongqing (ZUCK), Shenzhen (ZGSZ), Wuhan (ZHHH)
+- All `trade_enabled=False`, allocation=0%. WU backfill complete (90 days each). NWP backfill in progress.
+- Config: 35 cities total (25 active + 10 collecting).
+
+### Dashboard Improvements
+- Lead day distribution (D-0/D-1 pills with wagered amounts)
+- Tier distribution (T1-T4 by OLS/XGB source)
+- Lead column in orders table
+- Latency KPI card (avg + P95)
+
+### Documentation
+- **STATIONS.md revamped**: unified format, all 35 cities in regional tables (US/Europe/Asia-Pacific/Americas), resolution details, NWP model inventory, onboarding pipeline stages
+- **new-market skill**: Step 8 now mandatory doc updates (STATIONS.md, CHANGELOG.md, MEMORY.md)
+- CHANGELOG updated through current changes
+
+### Files Changed
+- `v2/signal_engine.py` — bid/ask from Redis, h2p gate, budget mode-aware
+- `v2/oms.py` — opposing positions, trade_enabled, size cap 8%, latency_ms, position cap 150
+- `v2/risk_gate.py` — ET daily loss cap, position cap 150
+- `v2/position_manager.py` — `_check_bucket_match()` for short labels
+- `dashboard_v2_api.py` — lead/tier distribution, latency KPIs
+- `static/dashboard.html` — lead/tier pills, latency card, lead column
+- `config.py` — 10 new cities, WU country codes
+- `docs/STATIONS.md` — full revamp
+
+---
+
 ## [2026-03-23b] — V1 Parity Fixes, Budget from DB, New Cities Discovered
 
 ### V1 Parity Fixes (HIGH severity)
