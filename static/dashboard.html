@@ -53,7 +53,8 @@
     </div>
 
     <!-- KPI Cards -->
-    <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3 mb-6" id="kpi-grid">
+    <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-6" id="kpi-grid">
+        <div class="card p-4" id="kpi-portfolio"><div class="card-header">Portfolio Value</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pnl"><div class="card-header">Net P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-wr"><div class="card-header">Win Rate</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pf"><div class="card-header">Profit Factor</div><div class="kpi-value neutral">—</div></div>
@@ -165,6 +166,7 @@
             <div class="card-header">Trade Book <span id="trades-count" class="text-white"></span></div>
             <div class="flex gap-4 text-sm">
                 <span>Cost: <span id="trades-cost" class="text-white"></span></span>
+                <span>Value: <span id="trades-value" class="text-white"></span></span>
                 <span>Realized: <span id="trades-realized"></span></span>
                 <span>Unrealized: <span id="trades-unrealized"></span></span>
                 <span>Total: <span id="trades-total"></span></span>
@@ -174,20 +176,20 @@
             <table class="w-full text-xs">
                 <thead class="text-slate-500 sticky top-0 bg-dark-800">
                     <tr>
-                        <th class="text-left p-2">City</th>
-                        <th class="text-left p-2">Date</th>
+                        <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortTrades('city')">City ⇅</th>
+                        <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortTrades('market_date')">Date ⇅</th>
                         <th class="text-left p-2">Bucket</th>
                         <th class="text-center p-2">Side</th>
                         <th class="text-center p-2">Lead</th>
                         <th class="text-center p-2">Source</th>
-                        <th class="text-right p-2">Entry</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('entry_price')">Entry ⇅</th>
                         <th class="text-right p-2">Current</th>
-                        <th class="text-right p-2">Shares</th>
-                        <th class="text-right p-2">Cost</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('shares')">Shares ⇅</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('cost_basis')">Cost ⇅</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('value')">Value ⇅</th>
                         <th class="text-right p-2">Edge</th>
-                        <th class="text-right p-2">Unrlzd</th>
-                        <th class="text-right p-2">Realized</th>
-                        <th class="text-right p-2">Total P&L</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('unrealized_pnl')">Unrlzd ⇅</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('total_pnl')">Total P&L ⇅</th>
                         <th class="text-center p-2">Exit</th>
                         <th class="text-center p-2">Status</th>
                     </tr>
@@ -209,8 +211,18 @@
     function fmtPct(n) { return n !== null ? `${n > 0 ? '+' : ''}${n.toFixed(1)}%` : '—'; }
     function pnlClass(n) { return n > 0 ? 'positive' : n < 0 ? 'negative' : 'neutral'; }
 
+    // Sort state
+    let tradeSortCol = 'total_pnl';
+    let tradeSortDir = -1; // -1 = desc
+
     function updateKPIs(data) {
+        // Portfolio value = bankroll + unrealized P&L (from positions endpoint)
+        // Will be updated after positions load
+        window._kpiData = data;
+
+        const roi = data.bankroll > 0 ? ((data.total_pnl / 1000) * 100).toFixed(1) : '0';
         const kpis = [
+            ['kpi-portfolio', fmt(data.bankroll), 'text-white', `ROI: ${roi}%`],
             ['kpi-pnl', fmt(data.total_pnl), pnlClass(data.total_pnl)],
             ['kpi-wr', `${data.win_rate}%`, data.win_rate > 50 ? 'positive' : 'neutral',
              `${data.wins}W / ${data.losses}L (${data.trades})`],
@@ -271,6 +283,19 @@
         document.getElementById('pos-count').textContent = `(${data.count})`;
         const totalClass = pnlClass(data.total_unrealized);
         document.getElementById('unrealized-total').innerHTML = `Unrealized: <span class="${totalClass}">${fmt(data.total_unrealized)}</span>`;
+
+        // Update portfolio value KPI with unrealized
+        if (window._kpiData) {
+            const portfolioValue = window._kpiData.bankroll + data.total_unrealized;
+            const totalPnl = (window._kpiData.total_pnl || 0) + data.total_unrealized;
+            const roi = ((portfolioValue - 1000) / 1000 * 100).toFixed(1);
+            const el = document.getElementById('kpi-portfolio');
+            el.querySelector('.kpi-value').textContent = fmt(portfolioValue);
+            el.querySelector('.kpi-value').className = `kpi-value ${pnlClass(portfolioValue - 1000)}`;
+            let subEl = el.querySelector('.kpi-sub');
+            if (!subEl) { subEl = document.createElement('div'); subEl.className = 'kpi-sub text-xs text-slate-500 mt-1'; el.appendChild(subEl); }
+            subEl.textContent = `ROI: ${roi}%`;
+        }
 
         const tbody = document.getElementById('positions-body');
         tbody.innerHTML = data.positions.map(p => {
@@ -409,20 +434,44 @@
     }
 
     function updateTrades(data) {
+        // Compute value for each trade + store for sorting
+        window._tradesData = data;
+        data.trades.forEach(t => {
+            const cp = t.current_price || t.exit_price || t.entry_price;
+            t.value = Math.round(cp * t.shares);
+        });
+
+        const totalValue = data.trades.reduce((s, t) => s + (t.value || 0), 0);
         document.getElementById('trades-count').textContent = `(${data.summary.open} open, ${data.summary.closed} closed)`;
         document.getElementById('trades-cost').textContent = fmt(data.summary.total_cost);
+        document.getElementById('trades-value').textContent = fmt(totalValue);
         document.getElementById('trades-realized').innerHTML = `<span class="${pnlClass(data.summary.realized_pnl)}">${fmt(data.summary.realized_pnl)}</span>`;
         document.getElementById('trades-unrealized').innerHTML = `<span class="${pnlClass(data.summary.unrealized_pnl)}">${fmt(data.summary.unrealized_pnl)}</span>`;
         document.getElementById('trades-total').innerHTML = `<span class="${pnlClass(data.summary.total_pnl)}">${fmt(data.summary.total_pnl)}</span>`;
 
+        // Sort
+        data.trades.sort((a, b) => {
+            const va = a[tradeSortCol] ?? '';
+            const vb = b[tradeSortCol] ?? '';
+            if (typeof va === 'string') return tradeSortDir * va.localeCompare(vb);
+            return tradeSortDir * (va - vb);
+        });
+
+        renderTrades(data.trades);
+    }
+
+    function renderTrades(trades) {
         const tbody = document.getElementById('trades-body');
-        tbody.innerHTML = data.trades.map(t => {
+        tbody.innerHTML = trades.map(t => {
             const plClass = pnlClass(t.total_pnl);
             const srcPill = t.source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
             const exitPill = t.exit_strategy === 'hold'
                 ? '<span class="pill pill-hold">HOLD</span>'
                 : `<span class="pill pill-trail">${t.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}${t.tp_activated ? ' ✦' : ''}</span>`;
             const statusColor = t.status === 'open' ? 'text-green-400' : 'text-slate-500';
+            const cp = t.current_price || t.exit_price || t.entry_price;
+            const value = Math.round(cp * t.shares);
+            const valueClass = value > t.cost_basis ? 'positive' : value < t.cost_basis ? 'negative' : 'neutral';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-2 text-white">${t.city}</td>
                 <td class="p-2">${t.market_date.slice(5)}</td>
@@ -434,14 +483,32 @@
                 <td class="p-2 text-right font-mono">${t.current_price ? t.current_price.toFixed(3) : t.exit_price ? t.exit_price.toFixed(3) : '—'}</td>
                 <td class="p-2 text-right">${t.shares}</td>
                 <td class="p-2 text-right">${fmt(t.cost_basis)}</td>
+                <td class="p-2 text-right font-mono ${valueClass}">${fmt(value)}</td>
                 <td class="p-2 text-right font-mono">${(t.edge * 100).toFixed(1)}%</td>
                 <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
-                <td class="p-2 text-right font-mono ${pnlClass(t.realized_pnl)}">${fmt(t.realized_pnl)}</td>
                 <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}</td>
                 <td class="p-2 text-center">${exitPill}</td>
                 <td class="p-2 text-center ${statusColor}">${t.status.toUpperCase()}</td>
             </tr>`;
         }).join('');
+    }
+
+    function sortTrades(col) {
+        if (tradeSortCol === col) {
+            tradeSortDir *= -1; // toggle direction
+        } else {
+            tradeSortCol = col;
+            tradeSortDir = -1; // default desc
+        }
+        if (window._tradesData) {
+            window._tradesData.trades.sort((a, b) => {
+                const va = a[col] ?? '';
+                const vb = b[col] ?? '';
+                if (typeof va === 'string') return tradeSortDir * va.localeCompare(vb);
+                return tradeSortDir * (va - vb);
+            });
+            renderTrades(window._tradesData.trades);
+        }
     }
 
     async function refresh() {
