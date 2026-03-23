@@ -331,22 +331,32 @@ async def orders():
             GROUP BY lead"""
         ).fetchall()
 
-        # Tier distribution (from city allocations)
-        tier_dist = conn.execute(
-            """SELECT
-                CASE
-                    WHEN size_usd > 60 THEN 'T1'
-                    WHEN size_usd > 30 THEN 'T2'
-                    WHEN size_usd > 15 THEN 'T3'
-                    ELSE 'T4'
-                END as tier,
-                COUNT(*) as n,
-                ROUND(SUM(size_usd), 0) as wagered,
-                signal_source
-            FROM v2_orders WHERE status = 'filled'
-            GROUP BY tier, signal_source
-            ORDER BY tier"""
+        # Tier distribution (from actual city allocation in config)
+        tier_rows = conn.execute(
+            "SELECT city, signal_source, COUNT(*) as n, ROUND(SUM(size_usd), 0) as wagered FROM v2_orders WHERE status = 'filled' GROUP BY city, signal_source"
         ).fetchall()
+        tier_map = {}
+        for r in tier_rows:
+            alloc = config.CITY_ALLOCATIONS.get(r["city"], 0.02)
+            if alloc >= 0.08:
+                tier = "T1"
+            elif alloc >= 0.05:
+                tier = "T2"
+            elif alloc >= 0.03:
+                tier = "T3"
+            else:
+                tier = "T4"
+            key = (tier, r["signal_source"])
+            if key not in tier_map:
+                tier_map[key] = {
+                    "tier": tier,
+                    "signal_source": r["signal_source"],
+                    "n": 0,
+                    "wagered": 0,
+                }
+            tier_map[key]["n"] += r["n"]
+            tier_map[key]["wagered"] += r["wagered"] or 0
+        tier_dist = sorted(tier_map.values(), key=lambda x: x["tier"])
 
         return {
             "orders": orders,
