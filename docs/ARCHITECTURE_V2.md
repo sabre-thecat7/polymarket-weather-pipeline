@@ -893,13 +893,134 @@ These were consolidated from 4+ duplicated copies across the codebase into a sin
 
 ## 8. Layer 2: Data Storage
 
-> TODO: Flesh out in next iteration. Key topics:
-> - Redis schema design (key naming, hash structures, TTLs, persistence config)
-> - Write-through pattern: collector writes to SQLite first, then publishes to Redis
-> - Which reads hit Redis (hot path: signal engine, risk gate, position mgr)
-> - Which reads hit SQLite (cold path: backtester, dashboard historical, calibration)
-> - Redis persistence (RDB snapshots + AOF) for crash recovery
-> - SQLite backup strategy (daily copy, or rely on WAL durability)
+### Dual-Store Architecture
+
+```
+HOT PATH (Redis, <1ms):                    COLD PATH (SQLite, 1-10ms):
+  Signal engine reads forecasts              Backtester reads 3 months of data
+  Risk gate reads positions/P&L              Dashboard historical charts
+  OMS reads token IDs                        Model trainer reads training data
+  Position manager reads prices              Calibration state load/save
+  Trailing TP reads current market           Validation scripts
+```
+
+### SQLite (Source of Truth)
+
+Single WAL-mode database: `data/weather_trading.db` (~5GB).
+
+**Write path**: Every write sets `PRAGMA busy_timeout=5000` to handle contention.
+No connection pooling — each operation opens/closes its own connection.
+
+**Current writers**: V1 scheduler (collectors + autoexec) + V2 process
+(collectors + signal engine + OMS + position manager + model trainer).
+
+**Concurrency model**: WAL mode allows unlimited concurrent readers + one writer
+at a time. Multiple writers serialize via SQLite's internal lock with busy_timeout
+as the retry window. Works for 2 writers (V1 + V2); breaks at 3+ sustained writers.
+
+### Redis (Hot Cache)
+
+Keys prefixed `pm:`. TTLs on forecast/ensemble data (2h). Sync bridge re-hydrates
+from SQLite every 60s as safety net (see REDIS_ISSUES_2026-03-21.md).
+
+No persistence configured — Redis is purely a cache. If Redis dies, it's rebuilt
+from SQLite on restart via `hydrate_from_sqlite()`. No data loss.
+
+### Database Scaling Concerns
+
+**What to watch as we scale (more cities, faster cycles, eventually live trading):**
+
+#### 1. Write Contention (SQLite Single-Writer Lock)
+
+```
+Risk level:  LOW now (2 writers), MEDIUM after V1 removed (1 writer, higher throughput)
+Trigger:     Multiple V2 instances, or sub-second write cycles
+Symptom:     "database is locked" errors in logs, PRAGMA busy_timeout exhausted
+Current:     V2 uses asyncio.to_thread() — serializes writes through thread pool
+When V1 dies: Problem shrinks. One process, one thread pool, natural serialization.
+```
+
+**Scaling path**:
+- 25→50 cities: fine. 2x volume but same writer count.
+- 50→100 cities: monitor busy_timeout errors. If >1% of writes fail, add connection pooling.
+- Multiple V2 instances: migrate to PostgreSQL (WAL can't handle multiple process writers reliably).
+
+#### 2. Read Contention (Dashboard vs Trading)
+
+```
+Risk level:  LOW
+Trigger:     Heavy dashboard queries during peak trading
+Symptom:     Signal engine slows because dashboard is scanning 7M market_snapshots rows
+Current:     WAL mode allows concurrent reads, so readers never block writers
+```
+
+**Scaling path**:
+- Add indexes for dashboard queries (most already exist)
+- If dashboard latency matters: read replica (copy DB to separate file, dashboard reads from copy)
+- Or move dashboard to PostgreSQL read-only connection
+
+#### 3. DB Size Growth
+
+```
+Risk level:  MEDIUM (5GB and growing)
+Trigger:     market_snapshots grows ~700K rows/day = ~200MB/day
+Symptom:     Queries slow, backup takes too long, disk fills
+Current:     No archival or cleanup. DB will hit 20GB in ~3 months.
+```
+
+**Scaling path**:
+- Archive market_snapshots older than 30 days to a separate file
+- Keep nwp_forecasts, order_log, v2_orders permanent (small)
+- Automated backup every 6h (see WAVE7_DESIGN.md #35)
+- Monitor: `PRAGMA page_count * PRAGMA page_size` for actual size
+
+#### 4. Connection Churn
+
+```
+Risk level:  LOW
+Trigger:     500+ connection open/close cycles per signal batch (OMS + risk gate + position mgr)
+Symptom:     File descriptor exhaustion, slow writes from connection overhead
+Current:     Each DB operation opens a fresh connection. Works but wasteful.
+```
+
+**Scaling path**:
+- Connection pooling (reuse connections within V2 process)
+- Single long-lived connection per asyncio.to_thread worker
+- Not urgent until >100 cities or sub-10s signal cycles
+
+#### 5. Race Conditions (Concurrent Reads + Writes)
+
+```
+Risk level:  LOW (WAL handles this) but watch for:
+```
+
+| Scenario | Risk | Mitigation |
+|----------|------|------------|
+| OMS reads budget while signal engine writes | None — WAL snapshot isolation | Readers see consistent state |
+| Position resolver closes position while trailing TP checks it | LOW — both check `status='open'` before acting | First writer wins, second sees updated status |
+| Model trainer saves state while signal engine predicts | MEDIUM — `model_server._xgb` replaced mid-prediction | Fixed: shallow copy per prediction (v2/model_server.py) |
+| V1 + V2 both write to order_log | None — V2 writes to v2_orders (separate table) | Isolated by design |
+| Compounding reads P&L while resolver writes P&L | LOW — effective_bankroll() is a point-in-time snapshot | At worst, bankroll is 1 cycle stale |
+
+#### 6. Test Isolation
+
+```
+Risk level:  LOW (annoyance, not production risk)
+Current:     Tests write to production DB → conflict with running V2
+Fix:         Mock DB operations in tests (done for OMS dry/live tests)
+Future:      Use :memory: or temp file for test DB (cleanup task, not blocker)
+```
+
+### When to Migrate to PostgreSQL
+
+SQLite is the right choice until ANY of these are true:
+- Multiple V2 instances needed (horizontal scaling)
+- Sub-second signal cycles required (high-frequency)
+- Dashboard needs real-time queries on 100M+ rows
+- Team grows beyond 1 person (concurrent dev + prod access)
+
+None are on the roadmap. SQLite handles our scale (25-50 cities, 1 process, $1-10K bankroll)
+comfortably. The migration path is clean: same SQL, same schema, add connection string.
 
 ---
 
