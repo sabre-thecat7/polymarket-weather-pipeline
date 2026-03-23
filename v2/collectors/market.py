@@ -285,9 +285,10 @@ class AsyncMarketCollector(AsyncCollector):
                 by_date[market_date][bucket] = str(yes_price)
 
                 # Store token IDs: "condition_id|clob_token_yes|clob_token_no"
-                cond = rec.fields.get("condition_id", "")
-                tok_yes = rec.fields.get("clob_token_yes", "")
-                tok_no = rec.fields.get("clob_token_no", "")
+                # Token IDs are in rec.meta (not rec.fields)
+                cond = rec.meta.get("condition_id", "")
+                tok_yes = rec.meta.get("clob_token_yes", "")
+                tok_no = rec.meta.get("clob_token_no", "")
                 if cond:
                     tokens_by_date[market_date][bucket] = f"{cond}|{tok_yes}|{tok_no}"
 
