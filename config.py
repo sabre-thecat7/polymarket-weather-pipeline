@@ -16,7 +16,7 @@ def setup_logging(level=logging.INFO):
 DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 
 MIN_CALIBRATION_SAMPLES = 30
-BANKROLL = 10_000.0
+BANKROLL = 1_000.0
 
 # ── Live trading pilot ─────────────────────────────────────────────
 LIVE_BANKROLL_START = 4000.0

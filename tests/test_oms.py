@@ -80,9 +80,8 @@ class TestDryModeSafety:
 
     def test_dry_mode_does_not_call_exchange(self):
         """OMS in dry mode must not call exchange.place_order()."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock, MagicMock, patch
 
-        # Create a mock exchange that tracks calls
         mock_exchange = MagicMock()
         mock_exchange.place_order = AsyncMock()
 
@@ -90,12 +89,14 @@ class TestDryModeSafety:
 
         oms = OMS(exchange=mock_exchange, mode="dry")
 
-        # Create a test signal
+        import asyncio
+        import uuid
+
         signal = {
             "signal_id": 1,
             "city": "Tokyo",
             "market_date": "2099-01-01",
-            "bucket": "test_dry",
+            "bucket": f"test_dry_{uuid.uuid4().hex[:6]}",
             "side": "YES",
             "price": 0.25,
             "size_usd": 50.0,
@@ -106,21 +107,23 @@ class TestDryModeSafety:
             "hours_to_peak": 5.0,
         }
 
-        import asyncio
+        # Mock DB operations to avoid production DB lock
+        with (
+            patch.object(oms, "_is_duplicate", return_value=False),
+            patch.object(oms, "_insert_order", return_value=999),
+            patch.object(oms, "_update_order_status"),
+            patch.object(oms, "_insert_fill"),
+        ):
+            result = asyncio.run(oms.on_signal(signal))
 
-        result = asyncio.run(oms.on_signal(signal))
-
-        # Exchange must NOT have been called
         mock_exchange.place_order.assert_not_called()
-
-        # Order should still be created and filled (simulated)
         assert result is not None
         assert result["status"] == "filled"
         assert result["mode"] == "dry"
 
     def test_live_mode_calls_exchange(self):
         """OMS in live mode MUST call exchange.place_order()."""
-        from unittest.mock import AsyncMock, MagicMock
+        from unittest.mock import AsyncMock, MagicMock, patch
 
         mock_exchange = MagicMock()
         mock_exchange.place_order = AsyncMock(return_value={"orderID": "test-order-123"})
@@ -129,15 +132,18 @@ class TestDryModeSafety:
 
         oms = OMS(exchange=mock_exchange, mode="live")
 
+        import asyncio
+        import uuid
+
         signal = {
             "signal_id": 2,
             "city": "NYC",
             "market_date": "2099-01-02",
-            "bucket": "test_live",
+            "bucket": f"test_live_{uuid.uuid4().hex[:6]}",
             "side": "NO",
             "price": 0.60,
             "size_usd": 30.0,
-            "edge": 0.09,  # >8% routes to AggressiveTaker (no async sleep)
+            "edge": 0.09,
             "signal_source": "ols",
             "lead_hours": 0,
             "local_hour": 14,
@@ -145,14 +151,15 @@ class TestDryModeSafety:
             "clob_token_id": "token_abc",
         }
 
-        import asyncio
+        with (
+            patch.object(oms, "_is_duplicate", return_value=False),
+            patch.object(oms, "_insert_order", return_value=999),
+            patch.object(oms, "_update_order_status"),
+            patch.object(oms, "_update_order_acked"),
+        ):
+            result = asyncio.run(oms.on_signal(signal))
 
-        result = asyncio.run(oms.on_signal(signal))
-
-        # Exchange MUST have been called
         mock_exchange.place_order.assert_called_once()
-
-        # Order should be ACKED (not FILLED — real fills come from websocket)
         assert result is not None
         assert result["status"] == "acked"
         assert result["mode"] == "live"

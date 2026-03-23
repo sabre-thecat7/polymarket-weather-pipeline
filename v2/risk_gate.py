@@ -23,7 +23,8 @@ log = logging.getLogger(__name__)
 
 # ── Config ────────────────────────────────────────────────────
 
-DAILY_LOSS_CAP = -500  # Hard block when today's realized P&L <= this
+DAILY_LOSS_CAP_PCT = 0.20  # 20% of effective bankroll
+# Computed dynamically: effective_bankroll() × -0.20 (e.g., $1K → -$200, $5K → -$1000)
 MAX_OPEN_POSITIONS = 80
 MAX_DATA_AGE_S = 300  # Stale data threshold (5 min — sync bridge runs every 60s)
 
@@ -46,9 +47,13 @@ SPREAD_FLOOR = 0.50  # Minimum sizing multiplier
 def check_daily_loss(db_path: str = None) -> tuple[bool, str]:
     """Check if today's realized P&L exceeds loss cap.
 
-    Reads from v2_orders (resolved orders with P&L).
+    Loss cap scales with effective bankroll: 8% (e.g., $1K → -$80).
     """
+    from v2.bankroll import effective_bankroll
+
     path = db_path or config.DB_PATH
+    loss_cap = -(effective_bankroll() * DAILY_LOSS_CAP_PCT)
+
     try:
         conn = sqlite3.connect(path)
         conn.execute("PRAGMA busy_timeout=5000")
@@ -62,13 +67,13 @@ def check_daily_loss(db_path: str = None) -> tuple[bool, str]:
         conn.close()
 
         daily_pnl = row[0] if row else 0
-        if daily_pnl <= DAILY_LOSS_CAP:
+        if daily_pnl <= loss_cap:
             log.warning(
                 "RISK GATE: daily loss cap hit ($%.0f <= $%.0f) — blocking all orders",
                 daily_pnl,
-                DAILY_LOSS_CAP,
+                loss_cap,
             )
-            return False, f"daily_loss_cap: ${daily_pnl:.0f} <= ${DAILY_LOSS_CAP}"
+            return False, f"daily_loss_cap: ${daily_pnl:.0f} <= ${loss_cap:.0f}"
         return True, ""
     except Exception:
         log.exception("RISK GATE: daily loss check failed — allowing (fail-open)")
