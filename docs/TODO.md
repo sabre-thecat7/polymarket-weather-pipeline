@@ -632,6 +632,26 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 
 ---
 
+## Backlog — New Cities Model Training
+
+### Train models for 10 new cities
+- **Cities**: Austin, Denver, Houston, Los Angeles, San Francisco (US), Beijing, Chengdu, Chongqing, Shenzhen, Wuhan (China)
+- **Data**: WU backfill complete (90 days each), NWP backfill complete (3-5K records each)
+- **Action**: Run walk-forward backtest per city, evaluate hit rate + MAE, assign tier if >55%
+- **Commands**:
+  - `python -m scripts.backtester --city "Austin" --walk-forward`
+  - Repeat for each city
+- **After backtest**: Set `trade_enabled=True` and assign T4 allocation (2%) for cities with >55% hit rate
+- **Priority**: LOW — not blocking validation or go-live. Do when current 25 cities are validated.
+
+### Evaluate XGB-INTL D-0 kill
+- **Finding (2026-03-23)**: XGB-INTL D-0 has -1.4% ROI (negative edge) at flat sizing. OLS-US D-0 is +75%.
+- **Action**: After 10+ resolved XGB dates, re-evaluate. If D-0 still negative, kill XGB-INTL D-0 and keep D-1 only.
+- **Config change**: Add `XGB_INTL_D0_ENABLED = False` to signal engine.
+- **Priority**: MEDIUM — monitor during #34 validation.
+
+---
+
 ## Wave 8 — V2 Phase 4: Observability, Packaging & Deployment (blocked by Phase 3 validation)
 
 ### #35. Add observability: structlog, Prometheus metrics, alerts — PARTIALLY DONE

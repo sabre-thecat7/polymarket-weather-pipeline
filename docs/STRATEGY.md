@@ -116,6 +116,20 @@ it saves. Selective trailing TP applied only to 3 low-win-rate segments.
 Hybrid exit adds +13% flat, +25% compounding vs pure hold. $10K → $71K with compounding
 over 6 days. Zero drawdown days (vs hold's 2 negative days). See `WAVE7_DESIGN.md #32`.
 
+## Potential Strategy Shifts (needs more data)
+
+**D-0 vs D-1 signal quality (2026-03-23 analysis, 6 dates):**
+At equal sizing, D-1 has 12x the ROI and 10x the expectancy of D-0.
+
+| Lead | ROI | Expectancy | Notes |
+|------|-----|------------|-------|
+| D-0 | +1.5% | $0.83/trade | XGB-INTL D-0 is -1.4% ROI (negative edge) |
+| D-1 | +18.4% | $8.66/trade | Strong edge, market hasn't fully priced forecast |
+
+OLS-US D-0 is still profitable (+75% ROI). The drag is XGB-INTL D-0 (-1.4%).
+Consider: kill XGB-INTL D-0, keep OLS-US D-0 + all D-1. Needs 10+ resolved dates to confirm.
+Currently monitoring — do not change until #34 validation provides more data.
+
 ## YES vs NO Trade Mix
 
 | Type | Expected Win Rate | Expected ROI | Role |
