@@ -139,6 +139,9 @@ def get_exit_config(segment: str) -> dict:
 class PositionManager:
     """Creates and manages positions from filled orders."""
 
+    def __init__(self, mode: str = "dry"):
+        self.mode = mode
+
     def create_position(self, order: dict) -> int | None:
         """Create a position from a filled order.
 
@@ -166,8 +169,8 @@ class PositionManager:
                 """INSERT INTO v2_positions
                 (order_id, city, market_date, bucket, side, entry_price, shares,
                  cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
-                 trail_peak, tp_activated, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'open', ?, ?)""",
+                 trail_peak, tp_activated, status, mode, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'open', ?, ?, ?)""",
                 [
                     order.get("id"),
                     order.get("city", ""),
@@ -182,6 +185,7 @@ class PositionManager:
                     exit_cfg["tp_pullback"],
                     exit_cfg["tp_take_pct"],
                     entry_price,  # trail_peak starts at entry
+                    order.get("mode", "dry"),
                     now,
                     now,
                 ],
@@ -285,11 +289,12 @@ class PositionManager:
             conn.execute("PRAGMA busy_timeout=5000")
             conn.row_factory = sqlite3.Row
 
-            # Get all open positions with trailing TP config
+            # Get all open positions with trailing TP config (scoped to mode)
             positions = conn.execute(
                 """SELECT * FROM v2_positions
-                WHERE status = 'open' AND exit_strategy != 'hold'
-                  AND tp_activation IS NOT NULL"""
+                WHERE status = 'open' AND mode = ? AND exit_strategy != 'hold'
+                  AND tp_activation IS NOT NULL""",
+                [self.mode],
             ).fetchall()
 
             now = datetime.now(timezone.utc).isoformat()
@@ -427,12 +432,12 @@ class PositionManager:
 
             today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
 
-            # Get open positions for past dates
+            # Get open positions for past dates (scoped to mode)
             positions = conn.execute(
                 """SELECT p.*, p.id as pos_id
                 FROM v2_positions p
-                WHERE p.status = 'open' AND p.market_date < ?""",
-                [today],
+                WHERE p.status = 'open' AND p.mode = ? AND p.market_date < ?""",
+                [self.mode, today],
             ).fetchall()
 
             if not positions:

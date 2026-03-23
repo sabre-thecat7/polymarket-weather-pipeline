@@ -44,15 +44,16 @@ SPREAD_FLOOR = 0.50  # Minimum sizing multiplier
 # ── Check Functions ───────────────────────────────────────────
 
 
-def check_daily_loss(db_path: str = None) -> tuple[bool, str]:
+def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]:
     """Check if today's realized P&L exceeds loss cap.
 
     Loss cap scales with effective bankroll: 20% (e.g., $1K → -$200).
+    Scoped to mode so dry and live loss caps are independent.
     """
     from v2.bankroll import effective_bankroll
 
     path = db_path or config.DB_PATH
-    loss_cap = -(effective_bankroll() * DAILY_LOSS_CAP_PCT)
+    loss_cap = -(effective_bankroll(mode=mode) * DAILY_LOSS_CAP_PCT)
 
     try:
         from zoneinfo import ZoneInfo
@@ -63,8 +64,8 @@ def check_daily_loss(db_path: str = None) -> tuple[bool, str]:
         row = conn.execute(
             """SELECT COALESCE(SUM(p.pnl), 0) as daily_pnl
             FROM v2_positions p
-            WHERE p.status = 'closed' AND DATE(p.exit_ts) = ?""",
-            [today],
+            WHERE p.status = 'closed' AND p.mode = ? AND DATE(p.exit_ts) = ?""",
+            [mode, today],
         ).fetchone()
         conn.close()
 
@@ -82,13 +83,16 @@ def check_daily_loss(db_path: str = None) -> tuple[bool, str]:
         return True, ""
 
 
-def check_max_positions(db_path: str = None) -> tuple[bool, str]:
-    """Check if open position count exceeds limit."""
+def check_max_positions(db_path: str = None, mode: str = "dry") -> tuple[bool, str]:
+    """Check if open position count exceeds limit. Scoped to mode."""
     path = db_path or config.DB_PATH
     try:
         conn = sqlite3.connect(path)
         conn.execute("PRAGMA busy_timeout=5000")
-        row = conn.execute("SELECT COUNT(*) FROM v2_positions WHERE status = 'open'").fetchone()
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ?",
+            [mode],
+        ).fetchone()
         conn.close()
 
         count = row[0] if row else 0
@@ -204,7 +208,8 @@ def ensemble_spread_sizing(spread: float, is_celsius: bool = False) -> float:
 class RiskGate:
     """Composable pre-trade risk gate. Runs all checks, returns verdict."""
 
-    def __init__(self):
+    def __init__(self, mode: str = "dry"):
+        self.mode = mode
         self._cycle_stats = {
             "checked": 0,
             "passed": 0,
@@ -261,15 +266,15 @@ class RiskGate:
         self._cycle_stats["checked"] += 1
         size_mult = 1.0
 
-        # 1. Daily loss cap
-        ok, reason = check_daily_loss()
+        # 1. Daily loss cap (scoped to mode)
+        ok, reason = check_daily_loss(mode=self.mode)
         if not ok:
             self._cycle_stats["rejected"] += 1
             self._cycle_stats["daily_loss_cap"] += 1
             return False, reason, 0.0
 
-        # 2. Max open positions
-        ok, reason = check_max_positions()
+        # 2. Max open positions (scoped to mode)
+        ok, reason = check_max_positions(mode=self.mode)
         if not ok:
             self._cycle_stats["rejected"] += 1
             self._cycle_stats["max_positions"] += 1

@@ -287,6 +287,13 @@ class SignalEngine:
         hours_to_peak = round((peak_dt - now_local).total_seconds() / 3600, 1)
         local_lead = max(0, delta_days * 24)
 
+        # Max hours-to-peak gate: 36h+ is -$1,186 on 125 V1 orders (-$9.5 avg).
+        # Timezone-normalized — prevents far-ahead cities (Wellington UTC+13) from
+        # trading D+2 (ET perspective) that passes the crude delta_days check.
+        if hours_to_peak > 36:
+            log.debug("H2P cap: %s %s blocked (%.1fh > 36h max)", city, target_date, hours_to_peak)
+            return
+
         # INTL hours-to-peak gate (match V1 autoexec.py:561-573)
         # Blocks signals when too close to or past peak — INTL D-0 is -55% ROI without this
         is_intl = _is_international(city)

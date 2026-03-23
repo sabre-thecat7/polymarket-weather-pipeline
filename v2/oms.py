@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS v2_positions (
     exit_price REAL,
     exit_ts TEXT,
     pnl REAL,
+    mode TEXT NOT NULL DEFAULT 'dry',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (order_id) REFERENCES v2_orders(id)
@@ -192,6 +193,7 @@ class OMS:
     def _is_duplicate(self, signal: dict) -> bool:
         """Check if we already have an active order on this city+date+bucket+side.
         Also blocks opposing positions (YES+NO on same bucket = guaranteed loss).
+        Scoped to self.mode so dry and live dedup independently.
         """
         conn = None
         try:
@@ -203,13 +205,14 @@ class OMS:
             bucket = signal.get("bucket", "")
             side = signal.get("side", "")
 
-            # Same side dedup
+            # Same side dedup (scoped to mode — dry and live are independent)
             row = conn.execute(
                 """SELECT id FROM v2_orders
                 WHERE city = ? AND market_date = ? AND bucket = ? AND side = ?
+                  AND mode = ?
                   AND status IN ('new', 'sent', 'acked', 'partial', 'filled')
                 LIMIT 1""",
-                [city, mdate, bucket, side],
+                [city, mdate, bucket, side, self.mode],
             ).fetchone()
 
             if not row:
@@ -218,9 +221,10 @@ class OMS:
                 row = conn.execute(
                     """SELECT id FROM v2_orders
                     WHERE city = ? AND market_date = ? AND bucket = ? AND side = ?
+                      AND mode = ?
                       AND status IN ('new', 'sent', 'acked', 'partial', 'filled')
                     LIMIT 1""",
-                    [city, mdate, bucket, opposite],
+                    [city, mdate, bucket, opposite, self.mode],
                 ).fetchone()
                 if row:
                     log.debug(

@@ -24,25 +24,28 @@ from v2 import config as v2cfg
 log = logging.getLogger(__name__)
 
 
-def effective_bankroll(compounding: bool = None) -> float:
+def effective_bankroll(compounding: bool = None, mode: str = None) -> float:
     """Compute effective bankroll based on compounding mode.
 
     Args:
         compounding: Override config. None = use V2_COMPOUNDING config.
+        mode: Trade mode ('dry'/'live'). None = use V2_TRADE_MODE config.
 
     Returns:
         Effective bankroll in USD.
     """
     if compounding is None:
         compounding = v2cfg.V2_COMPOUNDING
+    if mode is None:
+        mode = v2cfg.V2_TRADE_MODE
 
     base = config.BANKROLL
 
     if not compounding:
         return base
 
-    # Compounding: base + realized P&L from closed v2_positions
-    realized_pnl = _get_realized_pnl()
+    # Compounding: base + realized P&L from closed v2_positions (scoped to mode)
+    realized_pnl = _get_realized_pnl(mode=mode)
     effective = base + realized_pnl
 
     # Floor at 10% of base — never go below minimum viable bankroll
@@ -59,13 +62,14 @@ def effective_bankroll(compounding: bool = None) -> float:
     return effective
 
 
-def _get_realized_pnl() -> float:
-    """Sum realized P&L from closed v2_positions."""
+def _get_realized_pnl(mode: str = "dry") -> float:
+    """Sum realized P&L from closed v2_positions, scoped to mode."""
     try:
         conn = sqlite3.connect(config.DB_PATH)
         conn.execute("PRAGMA busy_timeout=5000")
         row = conn.execute(
-            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status = 'closed'"
+            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status = 'closed' AND mode = ?",
+            [mode],
         ).fetchone()
         conn.close()
         return row[0] if row else 0.0

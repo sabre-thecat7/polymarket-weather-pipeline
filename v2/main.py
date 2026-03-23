@@ -167,8 +167,8 @@ async def main(
     from v2.position_manager import PositionManager
     from v2.risk_gate import RiskGate
 
-    risk_gate = RiskGate()
-    pos_mgr = PositionManager()
+    risk_gate = RiskGate(mode=trade_mode)
+    pos_mgr = PositionManager(mode=trade_mode)
     oms = OMS(exchange=exchange, mode=trade_mode, risk_gate=risk_gate, position_manager=pos_mgr)
     signal_engine = SignalEngine(model_server, redis, bus, oms=oms)
     poller = SmartPoller()

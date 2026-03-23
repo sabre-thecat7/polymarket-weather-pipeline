@@ -55,11 +55,11 @@ async def index():
 
 
 @app.get("/api/summary")
-async def summary():
+async def summary(mode: str = "dry"):
     """KPIs: P&L, win rate, profit factor, Sharpe, max drawdown, Brier."""
     conn = _get_db()
     try:
-        # Closed positions
+        # Closed positions (scoped to mode)
         closed = conn.execute(
             """SELECT COUNT(*) as n,
                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
@@ -70,7 +70,8 @@ async def summary():
                       COALESCE(SUM(cost_basis), 0) as total_cost,
                       MAX(pnl) as max_win,
                       MIN(pnl) as max_loss
-            FROM v2_positions WHERE status = 'closed'"""
+            FROM v2_positions WHERE status = 'closed' AND mode = ?""",
+            [mode],
         ).fetchone()
 
         n = closed["n"] or 0
@@ -88,8 +89,9 @@ async def summary():
         # Daily P&L for Sharpe + max drawdown
         daily = conn.execute(
             """SELECT DATE(exit_ts) as d, SUM(pnl) as daily_pnl
-            FROM v2_positions WHERE status = 'closed' AND exit_ts IS NOT NULL
-            GROUP BY DATE(exit_ts) ORDER BY d"""
+            FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
+            GROUP BY DATE(exit_ts) ORDER BY d""",
+            [mode],
         ).fetchall()
 
         daily_returns = [r["daily_pnl"] for r in daily]
@@ -112,25 +114,26 @@ async def summary():
             if dd > mdd:
                 mdd = dd
 
-        # Open positions count
+        # Open positions count (scoped to mode)
         open_count = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open'"
+            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ?",
+            [mode],
         ).fetchone()[0]
 
-        # Bankroll
+        # Bankroll (scoped to mode)
         from v2.bankroll import effective_bankroll
 
-        bankroll = effective_bankroll()
+        bankroll = effective_bankroll(mode=mode)
 
         # Orders today
         today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
         orders_today = conn.execute(
-            "SELECT COUNT(*) FROM v2_orders WHERE DATE(ts) = ? AND status = 'filled'",
-            [today],
+            "SELECT COUNT(*) FROM v2_orders WHERE DATE(ts) = ? AND status = 'filled' AND mode = ?",
+            [today, mode],
         ).fetchone()[0]
         rejected_today = conn.execute(
-            "SELECT COUNT(*) FROM v2_orders WHERE DATE(ts) = ? AND status = 'rejected'",
-            [today],
+            "SELECT COUNT(*) FROM v2_orders WHERE DATE(ts) = ? AND status = 'rejected' AND mode = ?",
+            [today, mode],
         ).fetchone()[0]
 
         return {
@@ -155,8 +158,8 @@ async def summary():
             "compounding": v2cfg.V2_COMPOUNDING,
             "avg_latency_ms": round(
                 conn.execute(
-                    "SELECT AVG(latency_ms) FROM v2_orders WHERE latency_ms IS NOT NULL AND DATE(ts) = ?",
-                    [today],
+                    "SELECT AVG(latency_ms) FROM v2_orders WHERE latency_ms IS NOT NULL AND DATE(ts) = ? AND mode = ?",
+                    [today, mode],
                 ).fetchone()[0]
                 or 0,
                 1,
@@ -164,16 +167,16 @@ async def summary():
             "p95_latency_ms": round(
                 conn.execute(
                     """SELECT latency_ms FROM v2_orders
-                    WHERE latency_ms IS NOT NULL AND DATE(ts) = ?
+                    WHERE latency_ms IS NOT NULL AND DATE(ts) = ? AND mode = ?
                     ORDER BY latency_ms DESC LIMIT 1 OFFSET (
                         SELECT CAST(COUNT(*) * 0.05 AS INTEGER) FROM v2_orders
-                        WHERE latency_ms IS NOT NULL AND DATE(ts) = ?
+                        WHERE latency_ms IS NOT NULL AND DATE(ts) = ? AND mode = ?
                     )""",
-                    [today, today],
+                    [today, mode, today, mode],
                 ).fetchone()[0]
                 if conn.execute(
-                    "SELECT COUNT(*) FROM v2_orders WHERE latency_ms IS NOT NULL AND DATE(ts) = ?",
-                    [today],
+                    "SELECT COUNT(*) FROM v2_orders WHERE latency_ms IS NOT NULL AND DATE(ts) = ? AND mode = ?",
+                    [today, mode],
                 ).fetchone()[0]
                 > 0
                 else 0,
@@ -185,7 +188,7 @@ async def summary():
 
 
 @app.get("/api/positions")
-async def positions():
+async def positions(mode: str = "dry"):
     """Open positions with live mark-to-market from Redis."""
     conn = _get_db()
     r = _get_redis()
@@ -194,8 +197,9 @@ async def positions():
             """SELECT id, order_id, city, market_date, bucket, side,
                       entry_price, shares, cost_basis, exit_strategy,
                       tp_activation, tp_activated, trail_peak, pnl
-            FROM v2_positions WHERE status = 'open'
-            ORDER BY market_date, city"""
+            FROM v2_positions WHERE status = 'open' AND mode = ?
+            ORDER BY market_date, city""",
+            [mode],
         ).fetchall()
 
         positions = []
@@ -256,7 +260,7 @@ async def positions():
 
 
 @app.get("/api/equity")
-async def equity():
+async def equity(mode: str = "dry"):
     """Equity curve from closed positions."""
     conn = _get_db()
     try:
@@ -268,8 +272,9 @@ async def equity():
             """SELECT DATE(exit_ts) as d,
                       SUM(pnl) as daily_pnl,
                       COUNT(*) as trades
-            FROM v2_positions WHERE status = 'closed' AND exit_ts IS NOT NULL
-            GROUP BY DATE(exit_ts) ORDER BY d"""
+            FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
+            GROUP BY DATE(exit_ts) ORDER BY d""",
+            [mode],
         ).fetchall()
 
         curve = [{"date": "start", "equity": bankroll_start, "pnl": 0, "trades": 0}]
@@ -285,13 +290,13 @@ async def equity():
                 }
             )
 
-        return {"curve": curve, "current_equity": round(effective_bankroll(), 2)}
+        return {"curve": curve, "current_equity": round(effective_bankroll(mode=mode), 2)}
     finally:
         conn.close()
 
 
 @app.get("/api/orders")
-async def orders():
+async def orders(mode: str = "dry"):
     """Recent orders with algo selection."""
     conn = _get_db()
     try:
@@ -299,8 +304,9 @@ async def orders():
             """SELECT ts, city, market_date, bucket, side, price, size_usd,
                       shares, edge, signal_source, status, mode, lead_hours
             FROM v2_orders
-            WHERE status IN ('filled', 'rejected')
-            ORDER BY ts DESC LIMIT 50"""
+            WHERE status IN ('filled', 'rejected') AND mode = ?
+            ORDER BY ts DESC LIMIT 50""",
+            [mode],
         ).fetchall()
 
         orders = [dict(r) for r in rows]
@@ -315,8 +321,9 @@ async def orders():
                     ELSE 'passive'
                 END as algo,
                 COUNT(*) as n
-            FROM v2_orders WHERE status = 'filled'
-            GROUP BY algo"""
+            FROM v2_orders WHERE status = 'filled' AND mode = ?
+            GROUP BY algo""",
+            [mode],
         ).fetchall()
 
         # Lead day distribution
@@ -327,13 +334,15 @@ async def orders():
                      ELSE 'D-2+' END as lead,
                 COUNT(*) as n,
                 ROUND(SUM(size_usd), 0) as wagered
-            FROM v2_orders WHERE status = 'filled'
-            GROUP BY lead"""
+            FROM v2_orders WHERE status = 'filled' AND mode = ?
+            GROUP BY lead""",
+            [mode],
         ).fetchall()
 
         # Tier distribution (from actual city allocation in config)
         tier_rows = conn.execute(
-            "SELECT city, signal_source, COUNT(*) as n, ROUND(SUM(size_usd), 0) as wagered FROM v2_orders WHERE status = 'filled' GROUP BY city, signal_source"
+            "SELECT city, signal_source, COUNT(*) as n, ROUND(SUM(size_usd), 0) as wagered FROM v2_orders WHERE status = 'filled' AND mode = ? GROUP BY city, signal_source",
+            [mode],
         ).fetchall()
         tier_map = {}
         for r in tier_rows:
@@ -369,31 +378,32 @@ async def orders():
 
 
 @app.get("/api/risk")
-async def risk():
+async def risk(mode: str = "dry"):
     """Risk gate status."""
     conn = _get_db()
     try:
         from v2.bankroll import effective_bankroll
         from v2.risk_gate import DAILY_LOSS_CAP_PCT, MAX_OPEN_POSITIONS
 
-        bankroll = effective_bankroll()
+        bankroll = effective_bankroll(mode=mode)
         loss_cap = round(bankroll * DAILY_LOSS_CAP_PCT, 2)
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         daily_pnl = conn.execute(
             """SELECT COALESCE(SUM(pnl), 0) FROM v2_positions
-            WHERE status = 'closed' AND DATE(exit_ts) = ?""",
-            [today],
+            WHERE status = 'closed' AND mode = ? AND DATE(exit_ts) = ?""",
+            [mode, today],
         ).fetchone()[0]
 
         open_count = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open'"
+            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ?",
+            [mode],
         ).fetchone()[0]
 
         rejected = conn.execute(
             """SELECT COUNT(*) FROM v2_orders
-            WHERE status = 'rejected' AND DATE(ts) = ?""",
-            [today],
+            WHERE status = 'rejected' AND mode = ? AND DATE(ts) = ?""",
+            [mode, today],
         ).fetchone()[0]
 
         return {
@@ -411,26 +421,29 @@ async def risk():
 
 
 @app.get("/api/trailing")
-async def trailing():
+async def trailing(mode: str = "dry"):
     """Trailing TP activity."""
     conn = _get_db()
     try:
         activated = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1 AND status IN ('open', 'closed')"
+            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1 AND mode = ? AND status IN ('open', 'closed')",
+            [mode],
         ).fetchone()[0]
 
         exits = conn.execute(
             """SELECT COUNT(*) FROM v2_positions
             WHERE exit_strategy = 'hold' AND pnl IS NOT NULL AND pnl != 0
-              AND tp_activation IS NULL AND status IN ('open', 'closed')"""
+              AND tp_activation IS NULL AND mode = ? AND status IN ('open', 'closed')""",
+            [mode],
         ).fetchone()[0]
 
         # Strategy breakdown
         strategies = conn.execute(
             """SELECT exit_strategy, COUNT(*) as n,
                       SUM(CASE WHEN tp_activated = 1 THEN 1 ELSE 0 END) as activated
-            FROM v2_positions WHERE status = 'open'
-            GROUP BY exit_strategy"""
+            FROM v2_positions WHERE status = 'open' AND mode = ?
+            GROUP BY exit_strategy""",
+            [mode],
         ).fetchall()
 
         return {
@@ -443,35 +456,38 @@ async def trailing():
 
 
 @app.get("/api/cities")
-async def cities():
+async def cities(mode: str = "dry"):
     """P&L breakdown by city + model source."""
     conn = _get_db()
     try:
-        # From orders (all filled)
+        # From orders (all filled, scoped to mode)
         rows = conn.execute(
             """SELECT o.city, o.signal_source,
                       COUNT(*) as orders,
                       ROUND(SUM(o.size_usd), 0) as wagered
             FROM v2_orders o
-            WHERE o.status = 'filled'
+            WHERE o.status = 'filled' AND o.mode = ?
             GROUP BY o.city, o.signal_source
-            ORDER BY o.city"""
+            ORDER BY o.city""",
+            [mode],
         ).fetchall()
 
-        # From positions (closed with P&L)
+        # From positions (closed with P&L, scoped to mode)
         pnl_rows = conn.execute(
             """SELECT city, COUNT(*) as n,
                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
                       COALESCE(SUM(pnl), 0) as pnl
-            FROM v2_positions WHERE status = 'closed'
-            GROUP BY city ORDER BY pnl DESC"""
+            FROM v2_positions WHERE status = 'closed' AND mode = ?
+            GROUP BY city ORDER BY pnl DESC""",
+            [mode],
         ).fetchall()
 
-        # Open position count by city
+        # Open position count by city (scoped to mode)
         open_rows = conn.execute(
             """SELECT city, COUNT(*) as n
-            FROM v2_positions WHERE status = 'open'
-            GROUP BY city"""
+            FROM v2_positions WHERE status = 'open' AND mode = ?
+            GROUP BY city""",
+            [mode],
         ).fetchall()
 
         city_data = {}
@@ -508,7 +524,7 @@ async def cities():
 
 
 @app.get("/api/trades")
-async def trades():
+async def trades(mode: str = "dry"):
     """All positions (open + closed) with avg entry, cost, P&L, lead."""
     conn = _get_db()
     r = _get_redis()
@@ -521,8 +537,9 @@ async def trades():
                       o.lead_hours, o.signal_source, o.edge, o.ts as order_ts
             FROM v2_positions p
             LEFT JOIN v2_orders o ON p.order_id = o.id
-            WHERE p.status IN ('open', 'closed')
-            ORDER BY p.status ASC, p.market_date DESC, p.city"""
+            WHERE p.status IN ('open', 'closed') AND p.mode = ?
+            ORDER BY p.status ASC, p.market_date DESC, p.city""",
+            [mode],
         ).fetchall()
 
         all_trades = []
@@ -608,7 +625,7 @@ async def trades():
 
 
 @app.get("/api/buckets/{city}/{market_date}")
-async def city_buckets(city: str, market_date: str):
+async def city_buckets(city: str, market_date: str, mode: str = "dry"):
     """Bucket distribution for a specific city+date with positions overlay."""
     conn = _get_db()
     r = _get_redis()
@@ -632,12 +649,12 @@ async def city_buckets(city: str, market_date: str):
                 }
             )
 
-        # Overlay positions
+        # Overlay positions (scoped to mode)
         positions = conn.execute(
             """SELECT bucket, side, entry_price, shares, cost_basis, exit_strategy
             FROM v2_positions
-            WHERE city = ? AND market_date = ? AND status = 'open'""",
-            [city, market_date],
+            WHERE city = ? AND market_date = ? AND status = 'open' AND mode = ?""",
+            [city, market_date, mode],
         ).fetchall()
 
         pos_map = {}
