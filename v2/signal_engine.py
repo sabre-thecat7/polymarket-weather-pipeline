@@ -286,7 +286,24 @@ class SignalEngine:
         peak_dt = target_dt.replace(hour=_DEFAULT_PEAK_HOUR)
         hours_to_peak = round((peak_dt - now_local).total_seconds() / 3600, 1)
         local_lead = max(0, delta_days * 24)
-        edge_table = INTL_MIN_EDGE if _is_international(city) else MIN_EDGE
+
+        # INTL hours-to-peak gate (match V1 autoexec.py:561-573)
+        # Blocks signals when too close to or past peak — INTL D-0 is -55% ROI without this
+        is_intl = _is_international(city)
+        min_htp = (
+            config.INTL_MIN_HOURS_TO_PEAK if is_intl else getattr(config, "US_MIN_HOURS_TO_PEAK", 0)
+        )
+        if min_htp > 0 and hours_to_peak < min_htp:
+            log.debug(
+                "Hours-to-peak gate: %s %s blocked (%.1fh < %dh min)",
+                city,
+                target_date,
+                hours_to_peak,
+                min_htp,
+            )
+            return
+
+        edge_table = INTL_MIN_EDGE if is_intl else MIN_EDGE
         min_edge = edge_table.get(lead_hours, 0.05)
 
         # Load forecasts from Redis
