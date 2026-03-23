@@ -604,8 +604,8 @@ class SignalEngine:
                         price_data = await self.redis.hgetall(price_key)
                         if price_data:
                             try:
-                                bid = float(price_data.get("bid", 0))
-                                ask = float(price_data.get("ask", 0))
+                                bid = float(price_data.get("best_bid", 0))
+                                ask = float(price_data.get("best_ask", 0))
                             except (ValueError, TypeError):
                                 pass
 
