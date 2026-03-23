@@ -1,16 +1,16 @@
 # Wave 7 Design — Execution Layer + Region Routing
 
-> Status: DESIGN FINALIZED — #29 Phase 2 VALIDATED (2026-03-22). Pre-#30 prep next.
+> Status: #30-#33 BUILT, #34 VALIDATION RUNNING (started 2026-03-23), #31b PLANNED
 > Created: 2026-03-20
-> Last updated: 2026-03-22
-> Blockers: v2_signals missing 4 columns (local_hour, hours_to_peak, local_lead, signal_source). XGBoost not in V2 ModelServer.
+> Last updated: 2026-03-23
+> Pre-#30 blockers resolved. #31b (order book depth) added — execution algos run without book data.
 
 ---
 
 ## Overview
 
 Wave 7 builds the V2 execution layer. V2 goes from generating signals to placing orders.
-5 tasks: OMS (#30), execution algos (#31), position management (#32), risk gate (#33), validation (#34).
+6 tasks: OMS (#30), execution algos (#31), order book depth (#31b), position management (#32), risk gate (#33), validation (#34).
 
 ---
 
@@ -61,6 +61,10 @@ State definitions:
 All 4 algorithms built (`v2/execution.py`). OMS routes via `select_algo()` in both
 dry and live mode. Dry mode computes target price + logs selection without CLOB call.
 
+> **Gap identified (2026-03-23)**: All algos execute without order book data. `book_depth` is always 0.
+> IcebergOrder falls back to fixed 4-way split. Dry fills assume instant execution at target price
+> with no spread impact. See #31b below for the fix.
+
 | Algo | Threshold | When | Market Condition | Why |
 |------|-----------|------|------------------|-----|
 | **AggressiveTaker** | edge > 8% | D-0 intraday, high conviction | Price moving, strong edge — pay the ask now | Speed > price. Morning obs confirmed bucket, market hasn't repriced. Every second we wait, someone else takes liquidity. |
@@ -92,9 +96,10 @@ Risk Gate (v2/risk_gate.py) — pre-trade checks
   ▼
 OMS (v2/oms.py) — order lifecycle
   ├─ Create v2_orders row (NEW)
-  ├─ Select execution algo (select_algo)
-  ├─ Dry: algo.execute(exchange=None) → simulate FILLED
-  ├─ Live: algo.execute(exchange) → SENT → ACKED
+  ├─ Read pm:depth:{token} from Redis (#31b)
+  ├─ Select execution algo (select_algo) with book_depth
+  ├─ Dry: algo.execute() → walk book → simulated fill price → FILLED
+  ├─ Live: algo.execute(exchange) → depth-aware order → SENT → ACKED
   │
   ▼
 Position Manager (v2/position_manager.py) — on FILLED
@@ -219,6 +224,169 @@ def select_algo(signal) -> ExecutionAlgo:
 ```
 
 New algos (e.g., TWAP, sniper) added as subclasses. Selection logic is configurable.
+
+---
+
+## #31b. Order Book Depth Integration
+
+> Status: PLANNED (post-#34 validation, pre-go-live)
+> Added: 2026-03-23
+> Rationale: Execution algos were built without order book data. IcebergOrder receives
+> `book_depth=0` and falls back to fixed 4-way split. Dry fills assume instant execution
+> at target price. On thin weather markets (~$50 visible depth), this assumption is wrong.
+> Must be wired before live trading.
+
+### The Problem
+
+```
+Current flow (no book data):
+
+  Signal Engine → OMS → select_algo() → algo.execute()
+                                              │
+                                              ├─ DRY:  fill at target price (no spread sim)
+                                              └─ LIVE: cross at ask (no depth check)
+
+  clob_ws.py subscribes WITHOUT level=2
+    → only extracts best_bid / best_ask
+    → discards full book depth
+    → writes top-of-book to Redis: pm:prices:{token}
+
+  OMS passes book_depth=0 to all algos
+    → IcebergOrder: fixed 4-way split (designed for 25% of visible depth)
+    → AggressiveTaker: crosses at ask (doesn't know if $5 or $5K at that level)
+    → Risk gate spread check: reads BBO only (no size-weighted spread)
+```
+
+### Target Architecture
+
+```
+Polymarket CLOB
+  │
+  ├─ WebSocket (primary, real-time)          REST (fallback, on-demand)
+  │   wss://.../ws/market                    GET /book?token_id=X
+  │   level=2, custom_feature_enabled=true   Full snapshot, no auth
+  │                                          Known staleness issue (#180)
+  │
+  ▼
+clob_ws.py
+  │
+  ├─ On connect: subscribe with level=2, initial_dump=true
+  │              → receives full book snapshot (all bid/ask levels)
+  │
+  ├─ On 'book' event: rebuild in-memory book for token
+  │
+  ├─ On 'price_change' event: apply delta to in-memory book
+  │   {price, size, side}  — size=0 means level removed
+  │
+  ├─ On 'best_bid_ask' event: fast BBO update (custom feature)
+  │
+  ├─ In-memory state: dict[token_id → {bids: {price: size}, asks: {price: size}}]
+  │   ~200KB for 500 active tokens. Rebuilt on reconnect (every ~10 min).
+  │
+  └─ Write to Redis (on every update):
+      pm:prices:{token}  → best_bid, best_ask, mid, spread, ts    (exists today)
+      pm:depth:{token}   → depth_at_ask, depth_at_bid,             (NEW)
+                            total_ask_depth_5tick, total_bid_depth_5tick,
+                            levels, ts
+
+         ┌──────────────────────────────┐
+         │         Redis                │
+         │                              │
+         │  pm:prices:{token}           │ ◄── top-of-book (exists)
+         │  pm:depth:{token}            │ ◄── L2 depth summary (new)
+         └──────────────┬───────────────┘
+                        │
+                   read by OMS
+                        │
+                        ▼
+  OMS.on_signal()
+    ├─ dedup, risk gate, size cap         (unchanged)
+    ├─ Read pm:depth:{token} from Redis   (NEW)
+    ├─ Pass book_depth to select_algo()   (was always 0)
+    └─ algo.execute(book_depth=real_depth)
+                        │
+                        ▼
+  Execution Algos (what changes per algo):
+
+    AggressiveTaker (edge >8%):
+      Before: cross at ask
+      After:  walk book to compute fill price at our size
+              if book-walk slippage > 3% → log warning, reduce size
+
+    LimitWithEscalation (edge 5-8%):
+      Before: post at mid, escalate after 60s
+      After:  check bid vs ask depth imbalance
+              sellers dominate → escalate faster
+              buyers dominate → stay passive longer
+
+    PassiveLimit (edge 3-5%):
+      Before: post at bid+1 tick, cancel after 5 min
+      After:  check queue depth at bid — if >$500 ahead, skip
+              (fill probability too low on thin weather markets)
+
+    IcebergOrder (size >$200):
+      Before: fixed 4-way split (book_depth=0 fallback)
+      After:  chunk at 25% of visible depth at target level
+              if total depth < 2× our size → switch to aggressive
+
+    DRY MODE (all algos):
+      Before: instant fill at target price
+      After:  walk book snapshot → compute simulated_fill_price
+              log target_price vs simulated_fill_price
+              → calibrates our 2% slippage assumption with real data
+              → #34 validation produces realistic P&L
+```
+
+### API Reference
+
+| API | Type | Auth | Data | Use |
+|-----|------|------|------|-----|
+| `wss://.../ws/market` | WebSocket | None | Real-time book deltas (level=2) | Primary depth source. Subscribe per token. Heartbeat every 10s. |
+| `GET /book?token_id=X` | REST | None | Full book snapshot (all levels) | Fallback when WS stale. Pre-trade sanity check for large orders. Known staleness issue. |
+| `GET /price?token_id=X&side=BUY` | REST | None | Best executable price (neg-risk aware) | Already used. Source of truth for executable price. |
+| `GET /spread?token_id=X` | REST | None | Current spread | Risk gate (currently reads from Redis BBO). |
+| `POST /books` | REST | None | Bulk book snapshots | Batch depth check across portfolio. |
+
+WebSocket subscription message:
+```json
+{
+  "assets_ids": ["<token_id>", ...],
+  "type": "market",
+  "level": 2,
+  "initial_dump": true,
+  "custom_feature_enabled": true
+}
+```
+
+Key events: `book` (snapshot), `price_change` (delta — size=0 means level removed),
+`best_bid_ask` (fast BBO, requires custom_feature_enabled), `last_trade_price` (trade flow).
+All prices/sizes are **strings**. Timestamps are Unix milliseconds. Connection drops every ~10 min
+(server-side). Auto-reconnect with `initial_dump: true` rebuilds the book.
+
+### Files to Change
+
+| File | Change |
+|------|--------|
+| `v2/clob_ws.py` | Add `level: 2, custom_feature_enabled: true` to subscription. Maintain in-memory book dict. Compute depth summary. Write `pm:depth:{token}` to Redis on each update. |
+| `v2/config.py` | Add `KEY_DEPTH = "pm:depth:{token_id}"`, `TTL_DEPTH = 120`. |
+| `v2/oms.py` | Read `pm:depth:{token}` before algo dispatch. Pass `book_depth` (real value, not 0). |
+| `v2/execution.py` | Each algo uses `book_depth` for sizing/routing. Add book-walk fill simulation for dry mode. |
+| `dashboard_v2_api.py` | Add depth KPI (avg depth at fill level, spread distribution). |
+
+### Build Order
+
+1. **clob_ws.py**: L2 subscription + in-memory book + Redis depth keys
+2. **oms.py**: Read depth from Redis, pass to algos
+3. **execution.py**: Dry-mode fill simulation (walk book), algo-specific depth logic
+4. **dashboard**: Depth and slippage KPIs
+5. **Validation**: Compare simulated_fill_price vs target_price across #34 data
+
+### Success Criteria
+
+- IcebergOrder uses real `book_depth` (not fixed 4-way split)
+- Dry fills include realistic spread impact (simulated_fill_price logged)
+- Avg simulated slippage quantified (expect 1-3% on weather markets)
+- No orders placed when visible depth < our order size (for live mode)
 
 ---
 

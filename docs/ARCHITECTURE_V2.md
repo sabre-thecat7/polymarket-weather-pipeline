@@ -1248,7 +1248,9 @@ Model selection is determined by city region. This was decided based on walk-for
 │  V1 code: trading/executor.py, trading/fills.py, trading/risk.py    │
 │                                                                     │
 │  CLOB WebSocket — wss://ws-subscriptions-clob.polymarket.com        │
-│  ├─ Market channel → real-time bid/ask/last per token (BUILT)      │
+│  ├─ Market channel → real-time bid/ask/last + L2 depth (BUILT)     │
+│  │   level=2 subscription: full book depth per token (#31b)        │
+│  │   Events: book (snapshot), price_change (delta), best_bid_ask   │
 │  └─ User channel   → fill/cancel events for our orders (Wave 7)   │
 │  V2 code: v2/clob_ws.py (market channel)                            │
 │                                                                     │
@@ -1281,6 +1283,7 @@ Signal Engine (v2/signal_engine.py)
   → Risk gate (#33): loss cap, positions, budget, spread, dedup, staleness
   → OMS (#30): NEW state, trace chain (signal → order → fill → position)
   → Execution algo (#31): AggressiveTaker / Limit / Passive / Iceberg
+  → Book depth (#31b): L2 order book from WebSocket → depth-aware sizing + dry fill sim
   → Exchange adapter: post_order() via CLOB REST API
   → Fill detection: WSS User Channel (real-time) or GET /orders (polling fallback)
   → Position manager (#32): hybrid exit (hold + selective trailing TP)

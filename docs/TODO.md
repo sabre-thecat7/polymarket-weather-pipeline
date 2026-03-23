@@ -1,12 +1,12 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-20
+> Updated: 2026-03-23
 > Status: Phase 0-1 COMPLETE → V2 Build-Out (Waves 6-9) → Go Live
 > Goal: V2 execution layer with region routing, then small-scale live test, then scale up.
 >
-> **Signal pipeline**: PROVEN. +$27.8K dry P&L, 35% ROI, 719 orders across 25 cities.
-> **Execution pipeline**: V1 SKIPPED — V2 replaces architecturally. V2 Phase 1 validated (2026-03-20).
-> **Current phase**: Wave 6 — V2 async collectors + NWS alerts + smart polling
+> **Signal pipeline**: PROVEN. +$31.7K dry P&L, 868 resolved, 25 cities.
+> **Execution pipeline**: V2 Wave 7 COMPLETE. #34 validation running ($1K, 88 positions, +$13 unrealized).
+> **Current phase**: Wave 7 #34 validation (1-week parallel dry-run, check ~Mar 30)
 > **δ calibration**: NYC only (δ=0.500). 24 cities on default δ=0.15. INTL ~5-6 days to calibrate, US ~14 days.
 
 ---
@@ -614,21 +614,53 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 ### #31. Build execution algorithms — COMPLETE ✅
 - **Status**: DONE 2026-03-23. 4 algos: AggressiveTaker (>8%), LimitWithEscalation (5-8%), PassiveLimit (3-5%), IcebergOrder (>$200). select_algo() routes in both dry/live. 16 tests.
 
+### #31b. Order book depth integration — PLANNED
+- **Priority**: HIGH — execution algos run blind without book data. Must wire before live.
+- **Blocked by**: #34 (don't modify execution layer mid-validation)
+- **Status**: PLANNED. API research complete. Design in WAVE7_DESIGN.md #31b.
+- **Problem**: IcebergOrder always receives `book_depth=0` (fixed 4-way split). Dry fills assume instant execution at target price. On thin weather markets (~$50 depth), this is unrealistic.
+- **Solution**: Subscribe WebSocket with `level=2`, maintain in-memory book, write depth to Redis `pm:depth:{token}`, feed to algos. Dry mode walks book for simulated fill price.
+- **Files**: `v2/clob_ws.py` (L2 subscription + in-memory book), `v2/config.py` (KEY_DEPTH), `v2/oms.py` (read depth), `v2/execution.py` (depth-aware sizing + fill sim)
+- **Timeline**: Build after #34 completes (~Mar 30). 2-3 days. Required before Phase 2 go-live.
+
 ### #32+#33. Position Management + Risk Gate — COMPLETE ✅
 - **Status**: DONE 2026-03-23.
-- **#33 Risk gate**: 5 checks (daily loss 20%, max positions, bid/ask spread, stale data, ensemble sizing). WARNING logs. 15 tests.
+- **#33 Risk gate**: 5 checks (daily loss 20%, max positions, bid/ask spread, stale data, ensemble sizing). WARNING logs. 15 tests. All checks scoped to `mode` (dry/live independent).
 - **#32 Position mgmt**: Hybrid exit (3 trail + hold), trailing TP monitor, partial exit, position resolver (WU actuals), lifecycle loop (5 min). Compounding with 10% floor. 15 + 5 tests.
 - **Bug fixed**: INTL hours-to-peak gate was missing — added 2026-03-23.
+- **Mode isolation (2026-03-23)**: `v2_positions.mode` column added. All layers scoped: risk gate, bankroll, position manager, OMS dedup, dashboard. Dry and live are fully independent (no cross-contamination of loss caps, position counts, compounding P&L).
 
-### #34. Validate V2 Phase 3
+### #34. Validate V2 Phase 3 — IN PROGRESS
 - **Priority**: CRITICAL — gates Phase 4
-- **Blocked by**: #29, #30, #31, #32, #33
-- **Validation (1 week)**:
+- **Blocked by**: #29 ✅, #30 ✅, #31 ✅, #32 ✅, #33 ✅
+- **Started**: 2026-03-23. Check ~Mar 30 with: `python -m scripts.validate_v2_execution --hours 168`
+- **Config**: $1K bankroll, 25 cities, Strategy G (OLS-US + XGB-INTL), hybrid exit, compounding
+- **Status (Mar 23)**: 88 open positions, $687 deployed (71% utilization), +$13 unrealized, 3ms avg latency
+- **Bugs found and fixed during validation**:
+  - [x] D+2 timezone leak: Wellington (UTC+13) passed `lead_hours > 24` check — added `hours_to_peak > 36` gate (36h+ is -$1,186 on 125 V1 orders)
+  - [x] Live order dedup: 17 test orders from pre-dedup build — cleaned up, dedup now scoped to mode
+  - [x] Mode isolation: `v2_positions` had no `mode` column — added with full pipeline threading (risk gate, bankroll, position manager, dashboard all scoped to mode)
+- **Validation checklist**:
   - [ ] V2 dry-run orders match V1 within 1 signal
   - [ ] V2 reacts faster (measure latency gap)
   - [ ] Position management tracks correctly
   - [ ] TP/SL triggers work on real price movements
+  - [ ] No D+2 orders (h2p > 36 gate verified)
+  - [ ] Budget caps holding (<80% utilization)
+  - [ ] Position resolver resolves correctly when WU data arrives
 - **Cutover**: Disable V1 autoexec. V2 becomes the execution path. V1 scheduler.py reduced to collectors-only (if still needed).
+
+---
+
+## Wave 8 — Observability + Deployment
+
+### #35. Observability
+- Alerts (Slack/Discord webhook on CRIT events)
+- Daily summary email (09:00 ET)
+- DB archival (market_snapshots >7d)
+- DB backup launchd cron
+- Log rotation
+- Dashboard launchd plist
 
 ---
 
