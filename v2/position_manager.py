@@ -18,6 +18,7 @@ import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -233,3 +234,235 @@ class PositionManager:
         finally:
             if conn:
                 conn.close()
+
+    def check_trailing_exits(self, price_map: dict) -> list[dict]:
+        """Check all open trailing positions against current prices.
+
+        Args:
+            price_map: {(city, market_date, bucket_short): current_yes_price}
+
+        Returns:
+            List of exit events: [{position_id, exit_price, shares_sold, pnl}]
+        """
+        conn = None
+        exits = []
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+
+            # Get all open positions with trailing TP config
+            positions = conn.execute(
+                """SELECT * FROM v2_positions
+                WHERE status = 'open' AND exit_strategy != 'hold'
+                  AND tp_activation IS NOT NULL"""
+            ).fetchall()
+
+            now = datetime.now(timezone.utc).isoformat()
+
+            for pos in positions:
+                key = (pos["city"], pos["market_date"], pos["bucket"])
+                current_yes = price_map.get(key)
+                if current_yes is None:
+                    continue
+
+                # Token price depends on side
+                if pos["side"] == "YES":
+                    current_price = current_yes
+                else:
+                    current_price = 1.0 - current_yes
+
+                entry = pos["entry_price"]
+                activation = pos["tp_activation"]
+                pullback = pos["tp_pullback"]
+                take_pct = pos["tp_take_pct"]
+                trail_peak = pos["trail_peak"]
+                tp_activated = pos["tp_activated"]
+
+                # Check activation
+                if not tp_activated and current_price >= entry * activation:
+                    # ACTIVATE trailing
+                    conn.execute(
+                        "UPDATE v2_positions SET tp_activated = 1, trail_peak = ?, updated_at = ? WHERE id = ?",
+                        [current_price, now, pos["id"]],
+                    )
+                    tp_activated = 1
+                    trail_peak = current_price
+                    log.info(
+                        "TRAILING TP ACTIVATED: %s %s %s %s @ %.3f (entry=%.3f, act=%.1fx)",
+                        pos["city"],
+                        pos["market_date"],
+                        pos["bucket"],
+                        pos["side"],
+                        current_price,
+                        entry,
+                        activation,
+                    )
+
+                if tp_activated:
+                    # Update peak
+                    if current_price > trail_peak:
+                        trail_peak = current_price
+                        conn.execute(
+                            "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ?",
+                            [trail_peak, now, pos["id"]],
+                        )
+
+                    # Check pullback
+                    pullback_threshold = trail_peak * (1 - pullback)
+                    if current_price <= pullback_threshold:
+                        # TRIGGER: sell take_pct of shares
+                        shares_to_sell = pos["shares"] * take_pct
+                        remaining = pos["shares"] - shares_to_sell
+                        sell_revenue = shares_to_sell * current_price
+                        partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
+
+                        # Update position: reduce shares, record partial exit
+                        conn.execute(
+                            """UPDATE v2_positions
+                            SET shares = ?, cost_basis = ?,
+                                exit_strategy = 'hold', tp_activation = NULL,
+                                tp_pullback = NULL, tp_take_pct = NULL,
+                                tp_activated = 0, trail_peak = NULL,
+                                pnl = COALESCE(pnl, 0) + ?,
+                                updated_at = ?
+                            WHERE id = ?""",
+                            [
+                                remaining,
+                                pos["cost_basis"] * (1 - take_pct),
+                                round(partial_pnl, 2),
+                                now,
+                                pos["id"],
+                            ],
+                        )
+
+                        exits.append(
+                            {
+                                "position_id": pos["id"],
+                                "city": pos["city"],
+                                "market_date": pos["market_date"],
+                                "bucket": pos["bucket"],
+                                "side": pos["side"],
+                                "exit_price": current_price,
+                                "shares_sold": shares_to_sell,
+                                "shares_remaining": remaining,
+                                "partial_pnl": round(partial_pnl, 2),
+                                "peak": trail_peak,
+                            }
+                        )
+
+                        log.warning(
+                            "TRAILING TP EXIT: %s %s %s %s — sold %.0f shares @ %.3f "
+                            "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain (hold)",
+                            pos["city"],
+                            pos["market_date"],
+                            pos["bucket"],
+                            pos["side"],
+                            shares_to_sell,
+                            current_price,
+                            trail_peak,
+                            pullback * 100,
+                            partial_pnl,
+                            remaining,
+                        )
+
+            conn.commit()
+
+        except Exception:
+            log.exception("Failed to check trailing exits")
+        finally:
+            if conn:
+                conn.close()
+
+        return exits
+
+    def resolve_expired_positions(self) -> list[dict]:
+        """Resolve open positions whose market_date has passed using WU actuals.
+
+        Queries wu_daily for actual temperatures, compares to bucket,
+        resolves won/lost with P&L.
+
+        Returns list of resolution events.
+        """
+        conn = None
+        resolutions = []
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+
+            today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+            # Get open positions for past dates
+            positions = conn.execute(
+                """SELECT p.*, p.id as pos_id
+                FROM v2_positions p
+                WHERE p.status = 'open' AND p.market_date < ?""",
+                [today],
+            ).fetchall()
+
+            if not positions:
+                return []
+
+            for pos in positions:
+                # Look up actual temperature from wu_daily
+                actual = conn.execute(
+                    "SELECT max_temp_f, max_temp_c FROM wu_daily WHERE city = ? AND date = ?",
+                    [pos["city"], pos["market_date"]],
+                ).fetchone()
+
+                if not actual:
+                    continue  # WU data not yet available for this date
+
+                # Determine actual temp in correct units
+                is_celsius = config.CITIES.get(pos["city"], {}).get("temperature_unit") == "celsius"
+                if is_celsius:
+                    actual_temp = actual["max_temp_c"] if actual["max_temp_c"] else None
+                else:
+                    actual_temp = actual["max_temp_f"] if actual["max_temp_f"] else None
+
+                if actual_temp is None:
+                    continue
+
+                # Check if actual temp falls in position's bucket
+                from models.signals import parse_bucket_boundaries
+
+                lo, hi = parse_bucket_boundaries(pos["bucket"], None)
+                won_bucket = lo <= actual_temp <= hi if (lo or hi) else False
+
+                # For NO side, winning means the temp did NOT land in the bucket
+                won = won_bucket if pos["side"] == "YES" else not won_bucket
+
+                # Resolve
+                pnl = self.resolve_position(pos["pos_id"], won)
+                if pnl is not None:
+                    resolutions.append(
+                        {
+                            "position_id": pos["pos_id"],
+                            "city": pos["city"],
+                            "market_date": pos["market_date"],
+                            "bucket": pos["bucket"],
+                            "side": pos["side"],
+                            "actual_temp": actual_temp,
+                            "won": won,
+                            "pnl": pnl,
+                        }
+                    )
+
+        except Exception:
+            log.exception("Failed to resolve expired positions")
+        finally:
+            if conn:
+                conn.close()
+
+        if resolutions:
+            total_pnl = sum(r["pnl"] for r in resolutions)
+            wins = sum(1 for r in resolutions if r["won"])
+            log.info(
+                "Position resolver: %d resolved (%d won), P&L=$%+.0f",
+                len(resolutions),
+                wins,
+                total_pnl,
+            )
+
+        return resolutions

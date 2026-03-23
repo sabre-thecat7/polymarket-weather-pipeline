@@ -58,14 +58,70 @@ State definitions:
 
 ## #31. Execution Algorithms
 
-All 4 algorithms from day one (dry-run validates them before live scaling).
+All 4 algorithms built (`v2/execution.py`). OMS routes via `select_algo()` in both
+dry and live mode. Dry mode computes target price + logs selection without CLOB call.
 
-| Algo                    | When                    | How                                                | Edge Threshold           |
-| ----------------------- | ----------------------- | -------------------------------------------------- | ------------------------ |
-| **AggressiveTaker**     | D-0 intraday, high edge | Take best ask immediately                          | edge > 8%                |
-| **LimitWithEscalation** | Large edge, not urgent  | Limit at mid, escalate to ask after 60s            | edge 5-8%                |
-| **PassiveLimit**        | Small edge              | Limit at bid+1 tick, cancel if not filled in 5 min | edge 3-5%                |
-| **IcebergOrder**        | Large size (>$200)      | Split into chunks, drip-feed over N minutes        | any edge, size-triggered |
+| Algo | Threshold | When | Market Condition | Why |
+|------|-----------|------|------------------|-----|
+| **AggressiveTaker** | edge > 8% | D-0 intraday, high conviction | Price moving, strong edge — pay the ask now | Speed > price. Morning obs confirmed bucket, market hasn't repriced. Every second we wait, someone else takes liquidity. |
+| **LimitWithEscalation** | edge 5-8% | Good edge, not urgent | Liquid book with decent spread | Try mid price (save half spread). Not filled in 60s → escalate to ask. Balances price improvement vs execution certainty. |
+| **PassiveLimit** | edge 3-5% | Marginal edge | Any | Edge is small — paying full spread eats entire profit. Sit at bid+1tick, cancel after 5 min. Better to miss than overpay on 3% edge. |
+| **IcebergOrder** | size > $200 | Large orders, any edge | Thin weather market books | $300 into $50 of depth moves price against us. Chunks ≤25% of visible depth, 30s delay between. Book replenishes between chunks. |
+
+Selection priority: size > $200 → Iceberg (always). Then edge: >8% → Aggressive, >5% → Limit, else → Passive.
+
+#### Complete V2 Trade + Position Pipeline
+
+```
+Signal Engine (forecast/station event)
+  │
+  ├─ Strategy G routing (OLS-US / XGB-INTL + shadow)
+  ├─ Avoid-hours filter (11,15,17,23 ET)
+  ├─ 7 noise filters (P1-P7)
+  │
+  ▼
+Risk Gate (v2/risk_gate.py) — pre-trade checks
+  ├─ Daily loss cap ($500)
+  ├─ Max open positions (80)
+  ├─ Bid/ask spread (>10% block, 5-10% half size)
+  ├─ Stale data (>300s block)
+  ├─ Ensemble spread sizing (continuous scale)
+  │   → REJECT → v2_orders status=rejected
+  │   → PASS (with size multiplier)
+  │
+  ▼
+OMS (v2/oms.py) — order lifecycle
+  ├─ Create v2_orders row (NEW)
+  ├─ Select execution algo (select_algo)
+  ├─ Dry: algo.execute(exchange=None) → simulate FILLED
+  ├─ Live: algo.execute(exchange) → SENT → ACKED
+  │
+  ▼
+Position Manager (v2/position_manager.py) — on FILLED
+  ├─ Create v2_positions with exit strategy:
+  │   ├─ YES edge 5-10%  → trailing TP (3x act, 15% pb, 75% take)
+  │   ├─ YES lotto tail   → trailing TP (8x act, 15% pb, 75% take)
+  │   ├─ NO core          → trailing TP (1.5x act, 15% pb, 75% take)
+  │   └─ Everything else  → hold to binary resolution
+  │
+  ▼
+Position Lifecycle Loop (every 5 min)
+  │
+  ├─ check_trailing_exits() — for trailing TP positions:
+  │   ├─ Read current prices from Redis (pm:market:*)
+  │   ├─ Check activation (price ≥ entry × multiplier)
+  │   ├─ Track trail_peak (highest price since activation)
+  │   ├─ Check pullback (price ≤ peak × (1 - 15%))
+  │   └─ TRIGGER: sell 75% of shares at current price
+  │       → remaining 25% converts to hold → resolves at binary outcome
+  │
+  └─ resolve_expired_positions() — for all open positions past market_date:
+      ├─ Query WU actual temperature for city+date
+      ├─ Compare actual to bucket boundaries
+      ├─ Determine won/lost (YES: actual in bucket, NO: actual not in bucket)
+      └─ Close position: P&L = (resolution_price × shares) - cost_basis
+          → feeds effective_bankroll() for compounding
+```
 
 **Decisions:**
 

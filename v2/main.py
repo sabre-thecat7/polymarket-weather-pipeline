@@ -55,6 +55,49 @@ async def _heartbeat_loop(redis):
         await asyncio.sleep(30)
 
 
+async def _position_lifecycle_loop(redis, pos_mgr):
+    """Check trailing exits + resolve expired positions every 5 min."""
+    while True:
+        try:
+            # Build price map from Redis for trailing TP checks
+            price_map = {}
+            market_keys = [k for k in await redis.keys("pm:market:*")]
+            for key in market_keys:
+                parts = key.split(":")
+                if len(parts) >= 4:
+                    city = parts[2]
+                    mdate = ":".join(parts[3:])  # handles dates
+                    prices = await redis.hgetall(key)
+                    for label, price_str in prices.items():
+                        try:
+                            from models.signals import _short_label
+
+                            short = _short_label(label)
+                            price_map[(city, mdate, short)] = float(price_str)
+                        except (ValueError, TypeError):
+                            pass
+
+            # Check trailing exits against live prices
+            if price_map:
+                exits = await asyncio.to_thread(pos_mgr.check_trailing_exits, price_map)
+                if exits:
+                    log.info("Trailing TP: %d exits triggered", len(exits))
+
+            # Resolve expired positions (past market dates with WU actuals)
+            resolutions = await asyncio.to_thread(pos_mgr.resolve_expired_positions)
+            if resolutions:
+                log.info(
+                    "Position resolver: %d resolved, P&L=$%+.0f",
+                    len(resolutions),
+                    sum(r["pnl"] for r in resolutions),
+                )
+
+        except Exception:
+            log.exception("Position lifecycle loop error")
+
+        await asyncio.sleep(300)  # every 5 min
+
+
 async def _model_reload_loop(bus, model_server, redis):
     """Subscribe to model_refit events and hot-reload the model server."""
     streams = [v2cfg.STREAM_MODEL.format(city=city) for city in config.CITIES]
@@ -134,6 +177,7 @@ async def main(
         asyncio.create_task(signal_engine.run(bus), name="signal_engine"),
         asyncio.create_task(_model_reload_loop(bus, model_server, redis), name="model_reload"),
         asyncio.create_task(_heartbeat_loop(redis), name="heartbeat"),
+        asyncio.create_task(_position_lifecycle_loop(redis, pos_mgr), name="position_lifecycle"),
     ]
 
     # Collectors + sync bridge both run — collectors fetch from APIs,
@@ -189,6 +233,7 @@ async def main(
         "signal_engine": lambda: signal_engine.run(bus),
         "model_reload": lambda: _model_reload_loop(bus, model_server, redis),
         "heartbeat": lambda: _heartbeat_loop(redis),
+        "position_lifecycle": lambda: _position_lifecycle_loop(redis, pos_mgr),
     }
     if not skip_collectors:
         task_factories["collector_forecast"] = lambda: run_forecast_collector(redis, bus, poller)
