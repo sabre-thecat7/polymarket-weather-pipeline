@@ -58,8 +58,21 @@ Onboard a new city for the polymarket weather trading system. This skill handles
    - Recommend initial tier placement and allocation
    - Flag if the city improves or degrades overall portfolio edge
 
-8. **Report findings**
+8. **Update documentation (MANDATORY)**
+   - **docs/STATIONS.md**: Add row to the appropriate section (US or International/China).
+     Include: City, ICAO, Station Name, Wunderground Path, IEM Network (if US),
+     Lat, Lon, Unit (°F/°C), NWP model count, Status (Collecting/Active/Disabled).
+   - **docs/CHANGELOG.md**: Add entry with city name, date onboarded, data sources.
+   - **memory/MEMORY.md**: Update city count and note new cities in "New cities" line.
+   - **config.py comments**: Note the onboard date and initial tier.
+   This step is NOT optional — undocumented cities cause confusion in future sessions.
+
+9. **Report findings**
    - Data sources available (models, stations)
-   - Backtest results (hit rate, MAE, edge)
+   - Resolution source (WU station ICAO + country code)
+   - NWP models available (count + list)
+   - Backtest results (hit rate, MAE, edge) — if sufficient data
    - Recommended tier and allocation
    - Any concerns (narrow range like Singapore, limited history, etc.)
+   - WU backfill status (days backfilled, any gaps)
+   - NWP backfill status (models backfilled, date range)

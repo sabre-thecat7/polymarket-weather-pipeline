@@ -114,7 +114,11 @@
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 mb-6">
         <div class="card p-4">
             <div class="card-header mb-3">Recent Orders</div>
-            <div id="algo-dist" class="flex gap-2 mb-3"></div>
+            <div class="flex gap-4 mb-3 flex-wrap">
+                <div><span class="text-xs text-slate-500">Algo:</span> <span id="algo-dist" class="flex gap-1"></span></div>
+                <div><span class="text-xs text-slate-500">Lead:</span> <span id="lead-dist" class="flex gap-1"></span></div>
+                <div><span class="text-xs text-slate-500">Tier:</span> <span id="tier-dist" class="flex gap-1"></span></div>
+            </div>
             <div class="overflow-y-auto max-h-64">
                 <table class="w-full text-xs">
                     <thead class="text-slate-500">
@@ -123,6 +127,7 @@
                             <th class="text-left p-1">City</th>
                             <th class="text-left p-1">Bucket</th>
                             <th class="text-center p-1">Side</th>
+                            <th class="text-center p-1">Lead</th>
                             <th class="text-right p-1">Price</th>
                             <th class="text-right p-1">Size</th>
                             <th class="text-center p-1">Source</th>
@@ -343,15 +348,36 @@
             `<span class="pill" style="background:${colors[a.algo] || '#374151'};color:white">${a.algo}: ${a.n}</span>`
         ).join('');
 
+        // Lead distribution
+        const leadEl = document.getElementById('lead-dist');
+        const leadColors = { 'D-0': '#22c55e', 'D-1': '#3b82f6', 'D-2+': '#94a3b8' };
+        if (data.lead_distribution) {
+            leadEl.innerHTML = data.lead_distribution.map(l =>
+                `<span class="pill" style="background:${leadColors[l.lead] || '#374151'};color:white">${l.lead}: ${l.n} ($${l.wagered})</span>`
+            ).join('');
+        }
+
+        // Tier distribution
+        const tierEl = document.getElementById('tier-dist');
+        const tierColors = { T1: '#22c55e', T2: '#3b82f6', T3: '#f59e0b', T4: '#94a3b8' };
+        if (data.tier_distribution) {
+            tierEl.innerHTML = data.tier_distribution.map(t =>
+                `<span class="pill" style="background:${tierColors[t.tier] || '#374151'};color:white">${t.tier}/${t.signal_source}: ${t.n}</span>`
+            ).join('');
+        }
+
         const tbody = document.getElementById('orders-body');
         tbody.innerHTML = data.orders.slice(0, 20).map(o => {
             const srcPill = o.signal_source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
             const statusClass = o.status === 'filled' ? 'positive' : 'negative';
+            const lead = o.lead_hours <= 12 ? 'D-0' : o.lead_hours <= 36 ? 'D-1' : 'D-2';
+            const leadColor = lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-1">${(o.ts || '').slice(11, 19)}</td>
                 <td class="p-1 text-white">${o.city}</td>
                 <td class="p-1 font-mono">${o.bucket}</td>
                 <td class="p-1 text-center"><span class="${o.side === 'YES' ? 'positive' : 'text-blue-400'}">${o.side}</span></td>
+                <td class="p-1 text-center ${leadColor}">${lead}</td>
                 <td class="p-1 text-right font-mono">${(o.price || 0).toFixed(2)}</td>
                 <td class="p-1 text-right">${fmt(o.size_usd)}</td>
                 <td class="p-1 text-center">${srcPill}</td>

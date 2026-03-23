@@ -69,15 +69,38 @@ Resolution URL pattern: `https://www.wunderground.com/history/daily/{country}/{c
 | London | EGLL (Heathrow)    | EGLC (London City) | ~20 mi   | Different microclimate (urban vs suburban) |
 | Seoul  | RKSS (Gimpo)       | RKSI (Incheon)     | ~25 mi   | Coastal vs inland, can differ 1-3°C        |
 
-## Polymarket Cities NOT in Our Config (Expansion Candidates)
+### New US Cities (added 2026-03-23, data collection only)
 
-| City        | ICAO | Station Name             | Wunderground Path     |
-| ----------- | ---- | ------------------------ | --------------------- |
-| DC          | KDCA | Reagan National Airport  | us/dc/washington/KDCA |
-| Denver      | ???  | Buckley Space Force Base | ???                   |
-| Los Angeles | ???  | LAX Airport              | ???                   |
-| Phoenix     | ???  | Sky Harbor Intl Airport  | ???                   |
-| Dubai       | OMDB | Dubai Intl Airport       | ae/dubai/OMDB         |
+| City          | ICAO | Station Name             | Wunderground Path            | IEM Network | Lat     | Lon       | Unit | NWP Models | Status |
+| ------------- | ---- | ------------------------ | ---------------------------- | ----------- | ------- | --------- | ---- | ---------- | ------ |
+| Austin        | KAUS | Austin-Bergstrom Intl    | us/tx/austin/KAUS            | TX_ASOS     | 30.2672 | -97.7431  | °F   | 11 (US+HRRR+NBM) | Collecting |
+| Denver        | KDEN | Denver Intl Airport      | us/co/denver/KDEN            | CO_ASOS     | 39.7392 | -104.9903 | °F   | 11 (US+HRRR+NBM) | Collecting |
+| Houston       | KIAH | George Bush Intercont.   | us/tx/houston/KIAH           | TX_ASOS     | 29.7604 | -95.3698  | °F   | 11 (US+HRRR+NBM) | Collecting |
+| Los Angeles   | KLAX | Los Angeles Intl Airport | us/ca/los-angeles/KLAX       | CA_ASOS     | 34.0522 | -118.2437 | °F   | 11 (US+HRRR+NBM) | Collecting |
+| San Francisco | KSFO | San Francisco Intl       | us/ca/san-francisco/KSFO     | CA_ASOS     | 37.7749 | -122.4194 | °F   | 11 (US+HRRR+NBM) | Collecting |
+
+### New China Cities (added 2026-03-23, data collection only)
+
+| City      | ICAO | Station Name              | Wunderground Path       | Lat     | Lon      | Unit | NWP Models | Status |
+| --------- | ---- | ------------------------- | ----------------------- | ------- | -------- | ---- | ---------- | ------ |
+| Beijing   | ZBAA | Beijing Capital Intl      | cn/beijing/ZBAA         | 39.9042 | 116.4074 | °C   | 9 (global) | Collecting |
+| Chengdu   | ZUUU | Chengdu Shuangliu Intl    | cn/chengdu/ZUUU         | 30.5728 | 104.0668 | °C   | 9 (global) | Collecting |
+| Chongqing | ZUCK | Chongqing Jiangbei Intl   | cn/chongqing/ZUCK       | 29.4316 | 106.9123 | °C   | 9 (global) | Collecting |
+| Shenzhen  | ZGSZ | Shenzhen Bao'an Intl      | cn/shenzhen/ZGSZ        | 22.5431 | 114.0579 | °C   | 9 (global) | Collecting |
+| Wuhan     | ZHHH | Wuhan Tianhe Intl         | cn/wuhan/ZHHH           | 30.5928 | 114.3055 | °C   | 9 (global) | Collecting |
+
+**Resolution source**: All cities resolve via Weather Underground (same as existing cities).
+**NWP models**: US cities get 11 models (9 global + HRRR + NBM). China cities get 9 global models (no HRRR/NBM/GraphCast).
+**Trade status**: All `trade_enabled=False`, allocation=0%. Data collection only until 30+ days of WU + NWP data accumulated and models trained.
+**Onboarding timeline**: ~30 days data collection → backtest → if hit rate >55% → enable at T4 (2%).
+
+## Expansion Candidates (not yet on Polymarket)
+
+| City    | ICAO | Station Name            | Wunderground Path     |
+| ------- | ---- | ----------------------- | --------------------- |
+| DC      | KDCA | Reagan National Airport | us/dc/washington/KDCA |
+| Phoenix | KPHX | Sky Harbor Intl Airport | us/az/phoenix/KPHX    |
+| Dubai   | OMDB | Dubai Intl Airport      | ae/dubai/OMDB         |
 
 ## Kalshi Weather Markets (Future)
 

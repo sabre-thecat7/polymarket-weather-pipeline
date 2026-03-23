@@ -293,7 +293,41 @@ async def orders():
             GROUP BY algo"""
         ).fetchall()
 
-        return {"orders": orders, "algo_distribution": [dict(r) for r in algo_dist]}
+        # Lead day distribution
+        lead_dist = conn.execute(
+            """SELECT
+                CASE WHEN lead_hours <= 12 THEN 'D-0'
+                     WHEN lead_hours <= 36 THEN 'D-1'
+                     ELSE 'D-2+' END as lead,
+                COUNT(*) as n,
+                ROUND(SUM(size_usd), 0) as wagered
+            FROM v2_orders WHERE status = 'filled'
+            GROUP BY lead"""
+        ).fetchall()
+
+        # Tier distribution (from city allocations)
+        tier_dist = conn.execute(
+            """SELECT
+                CASE
+                    WHEN size_usd > 60 THEN 'T1'
+                    WHEN size_usd > 30 THEN 'T2'
+                    WHEN size_usd > 15 THEN 'T3'
+                    ELSE 'T4'
+                END as tier,
+                COUNT(*) as n,
+                ROUND(SUM(size_usd), 0) as wagered,
+                signal_source
+            FROM v2_orders WHERE status = 'filled'
+            GROUP BY tier, signal_source
+            ORDER BY tier"""
+        ).fetchall()
+
+        return {
+            "orders": orders,
+            "algo_distribution": [dict(r) for r in algo_dist],
+            "lead_distribution": [dict(r) for r in lead_dist],
+            "tier_distribution": [dict(r) for r in tier_dist],
+        }
     finally:
         conn.close()
 
