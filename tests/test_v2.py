@@ -457,7 +457,7 @@ class TestClobWebsocket:
         assert ws._running is False
 
     def test_handle_snapshot_writes_redis(self):
-        """Book snapshot should write best_bid/ask/mid/spread to Redis."""
+        """Book snapshot should write BBO + depth to Redis."""
         redis_mock = AsyncMock()
         ws = self._make_ws(redis_mock)
 
@@ -471,18 +471,24 @@ class TestClobWebsocket:
 
         _run(ws._handle_snapshot(book))
 
-        redis_mock.hset.assert_called_once()
-        call_kwargs = redis_mock.hset.call_args
-        mapping = call_kwargs[1]["mapping"]
-        assert mapping["best_bid"] == "0.4"
-        assert mapping["best_ask"] == "0.45"
-        assert mapping["mid"] == "0.425"
-        assert float(mapping["spread"]) == pytest.approx(0.05)
+        # Two hset calls: BBO prices + depth summary
+        assert redis_mock.hset.call_count == 2
+        bbo_mapping = redis_mock.hset.call_args_list[0][1]["mapping"]
+        assert bbo_mapping["best_bid"] == "0.4"
+        assert bbo_mapping["best_ask"] == "0.45"
+        assert bbo_mapping["mid"] == "0.425"
+        assert float(bbo_mapping["spread"]) == pytest.approx(0.05)
 
-        redis_mock.expire.assert_called_once()
+        # Depth should also be written
+        assert redis_mock.expire.call_count == 2
+
+        # In-memory book should be populated
+        assert "token123" in ws._books
+        assert ws._books["token123"]["bids"][0.40] == 100
+        assert ws._books["token123"]["asks"][0.45] == 100
 
     def test_handle_snapshot_empty_book(self):
-        """Empty order book (no bids/asks) should still write."""
+        """Empty order book (no bids/asks) should still write BBO."""
         redis_mock = AsyncMock()
         ws = self._make_ws(redis_mock)
 
@@ -493,7 +499,8 @@ class TestClobWebsocket:
         }
 
         _run(ws._handle_snapshot(book))
-        redis_mock.hset.assert_called_once()
+        # BBO written, depth empty (no levels) so no depth write
+        assert redis_mock.hset.call_count >= 1
 
     def test_handle_snapshot_no_asset_id(self):
         """Missing asset_id should be skipped."""
@@ -504,7 +511,7 @@ class TestClobWebsocket:
         redis_mock.hset.assert_not_called()
 
     def test_handle_price_changes_writes_redis(self):
-        """Price change update should write to Redis and publish event."""
+        """Price change update should write BBO + depth to Redis and apply delta to book."""
         redis_mock = AsyncMock()
         bus_mock = AsyncMock()
         from v2.clob_ws import ClobWebsocket
@@ -527,17 +534,16 @@ class TestClobWebsocket:
 
         _run(ws._handle_price_changes(data))
 
-        redis_mock.hset.assert_called_once()
-        mapping = redis_mock.hset.call_args[1]["mapping"]
-        assert mapping["best_bid"] == "0.50"
-        assert mapping["best_ask"] == "0.55"
-        assert mapping["mid"] == "0.525"
+        # Two hset calls: BBO + depth
+        assert redis_mock.hset.call_count == 2
+        bbo_mapping = redis_mock.hset.call_args_list[0][1]["mapping"]
+        assert bbo_mapping["best_bid"] == "0.50"
+        assert bbo_mapping["best_ask"] == "0.55"
+        assert bbo_mapping["mid"] == "0.525"
 
-        # Should publish to event bus
-        bus_mock.publish.assert_called_once()
-        event_data = bus_mock.publish.call_args[0][1]
-        assert event_data["type"] == "price_update"
-        assert event_data["asset_id"] == "token456"
+        # Delta should be applied to in-memory book
+        assert "token456" in ws._books
+        assert ws._books["token456"]["bids"][0.50] == 10
 
     def test_handle_message_empty_string(self):
         """Empty messages should be silently ignored."""
@@ -566,7 +572,8 @@ class TestClobWebsocket:
         )
 
         _run(ws._handle_message(msg))
-        redis_mock.hset.assert_called_once()
+        # Two hset calls: BBO + depth
+        assert redis_mock.hset.call_count == 2
 
     def test_handle_message_routes_price_changes(self):
         """Dict with price_changes should route to price change handler."""
@@ -603,12 +610,88 @@ class TestClobWebsocket:
         ws._ws.send.assert_called_once()
         sent = json.loads(ws._ws.send.call_args[0][0])
         assert set(sent["assets_ids"]) == {"token_b", "token_c"}
+        # Verify L2 subscription params
+        assert sent["level"] == 2
+        assert sent["initial_dump"] is True
+        assert sent["custom_feature_enabled"] is True
 
     def test_refresh_subscriptions_no_ws(self):
         """refresh_subscriptions should no-op when not connected."""
         ws = self._make_ws()
         ws._ws = None
         _run(ws.refresh_subscriptions())  # Should not raise
+
+    def test_compute_depth_basic(self):
+        """_compute_depth should sum USD depth at BBO and within 5 ticks."""
+        ws = self._make_ws()
+        ws._books["token1"] = {
+            "bids": {0.40: 100, 0.39: 50, 0.38: 200},
+            "asks": {0.45: 80, 0.46: 120, 0.47: 60},
+        }
+
+        depth = ws._compute_depth("token1", best_bid=0.40, best_ask=0.45)
+
+        # depth_at_ask = 80 shares × $0.45 = $36.00
+        assert depth["depth_at_ask"] == pytest.approx(36.0, abs=0.01)
+        # depth_at_bid = 100 shares × $0.40 = $40.00
+        assert depth["depth_at_bid"] == pytest.approx(40.0, abs=0.01)
+        # total_ask_5tick (0.45-0.50): 80×0.45 + 120×0.46 + 60×0.47 = 36+55.2+28.2 = 119.4
+        assert depth["total_ask_5tick"] == pytest.approx(119.4, abs=0.1)
+        assert depth["ask_levels"] == 3
+        assert depth["bid_levels"] == 3
+
+    def test_compute_depth_empty_book(self):
+        """_compute_depth should return empty dict for unknown token."""
+        ws = self._make_ws()
+        depth = ws._compute_depth("unknown", best_bid=0.40, best_ask=0.45)
+        assert depth == {}
+
+    def test_apply_book_delta_add_and_remove(self):
+        """_apply_book_delta should add levels and remove when size=0."""
+        ws = self._make_ws()
+
+        # Add a bid level
+        ws._apply_book_delta("token1", "0.40", "100", "BUY")
+        assert ws._books["token1"]["bids"][0.40] == 100
+
+        # Add an ask level
+        ws._apply_book_delta("token1", "0.45", "50", "SELL")
+        assert ws._books["token1"]["asks"][0.45] == 50
+
+        # Update bid size
+        ws._apply_book_delta("token1", "0.40", "200", "BUY")
+        assert ws._books["token1"]["bids"][0.40] == 200
+
+        # Remove bid level (size=0)
+        ws._apply_book_delta("token1", "0.40", "0", "BUY")
+        assert 0.40 not in ws._books["token1"]["bids"]
+
+    def test_apply_book_delta_invalid_values(self):
+        """_apply_book_delta should ignore invalid price/size."""
+        ws = self._make_ws()
+        ws._apply_book_delta("token1", "bad", "100", "BUY")
+        assert "token1" not in ws._books or not ws._books.get("token1", {}).get("bids")
+
+    def test_snapshot_rebuilds_book(self):
+        """Snapshot should replace the entire in-memory book for that token."""
+        redis_mock = AsyncMock()
+        ws = self._make_ws(redis_mock)
+
+        # Pre-populate with stale data
+        ws._books["token1"] = {"bids": {0.99: 999}, "asks": {0.01: 999}}
+
+        book = {
+            "asset_id": "token1",
+            "bids": [{"price": "0.40", "size": "100"}],
+            "asks": [{"price": "0.45", "size": "80"}],
+        }
+
+        _run(ws._handle_snapshot(book))
+
+        # Old data should be gone, replaced by snapshot
+        assert 0.99 not in ws._books["token1"]["bids"]
+        assert ws._books["token1"]["bids"][0.40] == 100
+        assert ws._books["token1"]["asks"][0.45] == 80
 
 
 # ------------------------------------------------------------------

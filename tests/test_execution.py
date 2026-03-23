@@ -9,6 +9,8 @@ Three silent-failure paths:
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from v2.execution import (
@@ -17,6 +19,7 @@ from v2.execution import (
     LimitWithEscalation,
     PassiveLimit,
     select_algo,
+    walk_book,
 )
 
 
@@ -124,3 +127,90 @@ class TestIcebergChunking:
         iceberg = IcebergOrder()
         chunk = iceberg.compute_chunk_size(total_usd=300, book_depth_usd=1000)
         assert chunk == 250.0
+
+
+class TestPassiveLimitQueueSkip:
+    """PassiveLimit skips when bid queue too deep (low fill probability)."""
+
+    def _run(self, coro):
+        import asyncio
+
+        return asyncio.run(coro)
+
+    def test_skip_when_queue_exceeds_max(self):
+        """Bid queue > $500 → skip with reason."""
+        algo = PassiveLimit()
+        order = {"price": 0.40, "size_usd": 10, "side": "YES", "bid_depth": 600}
+        result = self._run(
+            algo.execute(exchange=None, order=order, bid=0.40, ask=0.45, book_depth=0)
+        )
+        assert result["skipped"] is True
+        assert result["target_price"] == 0
+        assert "bid_queue_depth" in result["skip_reason"]
+
+    def test_no_skip_when_queue_below_max(self):
+        """Bid queue < $500 → proceed normally."""
+        algo = PassiveLimit()
+        order = {"price": 0.40, "size_usd": 10, "side": "YES", "bid_depth": 200}
+        result = self._run(
+            algo.execute(exchange=None, order=order, bid=0.40, ask=0.45, book_depth=0)
+        )
+        assert result.get("skipped") is not True
+        assert result["target_price"] > 0
+
+    def test_no_skip_when_no_depth_data(self):
+        """No depth data (bid_depth=0) → proceed normally (don't block on missing data)."""
+        algo = PassiveLimit()
+        order = {"price": 0.40, "size_usd": 10, "side": "YES"}
+        result = self._run(
+            algo.execute(exchange=None, order=order, bid=0.40, ask=0.45, book_depth=0)
+        )
+        assert result.get("skipped") is not True
+        assert result["target_price"] > 0
+
+
+class TestWalkBook:
+    """walk_book simulates filling by walking order book levels."""
+
+    def test_single_level_exact_fill(self):
+        """Order fills entirely at one price level."""
+        asks = {0.45: 100}  # 100 shares at $0.45 = $45 available
+        price = walk_book(asks, size_usd=20, side="BUY")
+        assert price == pytest.approx(0.45)
+
+    def test_multi_level_walk(self):
+        """Order spans two levels — avg price higher than best ask."""
+        asks = {0.45: 20, 0.46: 100}  # $9 at 0.45, then rest at 0.46
+        price = walk_book(asks, size_usd=15, side="BUY")
+        # Fill: $9 at 0.45 (20 shares) + $6 at 0.46 (13.04 shares)
+        # Avg = $15 / 33.04 shares = 0.4539...
+        assert price is not None
+        assert price > 0.45  # walked past best ask
+        assert price < 0.46  # didn't fill entirely at worst level
+
+    def test_insufficient_liquidity(self):
+        """Not enough depth to fill → returns None."""
+        asks = {0.45: 5}  # only $2.25 available
+        price = walk_book(asks, size_usd=100, side="BUY")
+        # Partial fill — should still return the avg of what was available
+        assert price == pytest.approx(0.45)
+
+    def test_empty_book(self):
+        """Empty book → None."""
+        price = walk_book({}, size_usd=10, side="BUY")
+        assert price is None
+
+    def test_zero_size(self):
+        """Zero order size → None."""
+        asks = {0.45: 100}
+        price = walk_book(asks, size_usd=0, side="BUY")
+        assert price is None
+
+    def test_three_levels_realistic(self):
+        """Realistic weather market: thin book with 3 levels."""
+        asks = {0.45: 30, 0.47: 50, 0.50: 200}
+        # $13.50 at 0.45, $23.50 at 0.47, rest at 0.50
+        price = walk_book(asks, size_usd=50, side="BUY")
+        assert price is not None
+        assert price > 0.45
+        assert price < 0.50

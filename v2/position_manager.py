@@ -139,8 +139,9 @@ def get_exit_config(segment: str) -> dict:
 class PositionManager:
     """Creates and manages positions from filled orders."""
 
-    def __init__(self, mode: str = "dry"):
+    def __init__(self, mode: str = "dry", redis=None):
         self.mode = mode
+        self.redis = redis
 
     def create_position(self, order: dict) -> int | None:
         """Create a position from a filled order.
@@ -213,12 +214,15 @@ class PositionManager:
             if conn:
                 conn.close()
 
-    def resolve_position(self, position_id: int, won: bool) -> float | None:
+    def resolve_position(
+        self, position_id: int, won: bool, resolution_source: str = "wu"
+    ) -> float | None:
         """Resolve a position at binary outcome.
 
         Args:
             position_id: v2_positions.id
             won: True if the bucket resolved as winner ($1/share), False ($0)
+            resolution_source: "polymarket" (WebSocket event) or "wu" (WU daily temps)
 
         Returns:
             P&L amount, or None on failure.
@@ -249,9 +253,9 @@ class PositionManager:
             conn.execute(
                 """UPDATE v2_positions
                 SET status = 'closed', exit_price = ?, exit_ts = ?,
-                    pnl = ?, updated_at = ?
+                    pnl = ?, resolution_source = ?, updated_at = ?
                 WHERE id = ?""",
-                [resolution_price, now, round(pnl, 2), now, position_id],
+                [resolution_price, now, round(pnl, 2), resolution_source, now, position_id],
             )
             conn.commit()
 
@@ -415,14 +419,25 @@ class PositionManager:
 
         return exits
 
-    def resolve_expired_positions(self) -> list[dict]:
-        """Resolve open positions whose market_date has passed using WU actuals.
+    def resolve_expired_positions(self, pm_resolutions: dict = None) -> list[dict]:
+        """Resolve open positions. Polymarket resolution first, WU actuals as fallback.
 
-        Queries wu_daily for actual temperatures, compares to bucket,
-        resolves won/lost with P&L.
+        Resolution priority:
+          1. Polymarket WebSocket `market_resolved` event (via Redis pm:resolved:*)
+          2. WU daily temps (queries wu_daily for actual max temp)
+
+        This design is modular — additional resolution sources (e.g., Kalshi)
+        can be added by extending pm_resolutions with their condition_id mappings.
+
+        Args:
+            pm_resolutions: {condition_id: {winning_token_id, winning_outcome, ...}}
+                            Pre-fetched from Redis by the async lifecycle loop.
 
         Returns list of resolution events.
         """
+        if pm_resolutions is None:
+            pm_resolutions = {}
+
         conn = None
         resolutions = []
         try:
@@ -434,8 +449,9 @@ class PositionManager:
 
             # Get open positions for past dates (scoped to mode)
             positions = conn.execute(
-                """SELECT p.*, p.id as pos_id
+                """SELECT p.*, p.id as pos_id, o.condition_id, o.clob_token_id
                 FROM v2_positions p
+                LEFT JOIN v2_orders o ON p.order_id = o.id
                 WHERE p.status = 'open' AND p.mode = ? AND p.market_date < ?""",
                 [self.mode, today],
             ).fetchall()
@@ -444,35 +460,49 @@ class PositionManager:
                 return []
 
             for pos in positions:
-                # Look up actual temperature from wu_daily
-                actual = conn.execute(
-                    "SELECT max_temp_f, max_temp_c FROM wu_daily WHERE city = ? AND date = ?",
-                    [pos["city"], pos["market_date"]],
-                ).fetchone()
+                won = None
+                source = None
 
-                if not actual:
-                    continue  # WU data not yet available for this date
+                # --- Source 1: Polymarket resolution (fastest) ---
+                cond_id = pos["condition_id"]
+                if cond_id and cond_id in pm_resolutions:
+                    resolution = pm_resolutions[cond_id]
+                    winning_token = resolution.get("winning_token_id", "")
+                    our_token = pos["clob_token_id"] or ""
+                    if winning_token and our_token:
+                        won = our_token == winning_token
+                        source = "polymarket"
+                        log.debug(
+                            "Polymarket resolution: %s %s %s → %s",
+                            pos["city"],
+                            pos["bucket"],
+                            pos["side"],
+                            "WON" if won else "LOST",
+                        )
 
-                # Determine actual temp in correct units
-                is_celsius = config.CITIES.get(pos["city"], {}).get("temperature_unit") == "celsius"
-                if is_celsius:
-                    actual_temp = actual["max_temp_c"] if actual["max_temp_c"] else None
-                else:
-                    actual_temp = actual["max_temp_f"] if actual["max_temp_f"] else None
+                # --- Source 2: WU daily temps (fallback) ---
+                if won is None:
+                    actual = conn.execute(
+                        "SELECT max_temp_f, max_temp_c FROM wu_daily WHERE city = ? AND date = ?",
+                        [pos["city"], pos["market_date"]],
+                    ).fetchone()
 
-                if actual_temp is None:
-                    continue
+                    if not actual:
+                        continue  # Neither source available yet
 
-                # Check if actual temp falls in position's bucket
-                # pos["bucket"] is a short label (e.g., "60-61", "≤35", "14°C")
-                # parse_bucket_boundaries expects full question text — use direct parsing
-                won_bucket = _check_bucket_match(pos["bucket"], actual_temp, is_celsius)
+                    is_celsius = (
+                        config.CITIES.get(pos["city"], {}).get("temperature_unit") == "celsius"
+                    )
+                    actual_temp = actual["max_temp_c"] if is_celsius else actual["max_temp_f"]
+                    if actual_temp is None:
+                        continue
 
-                # For NO side, winning means the temp did NOT land in the bucket
-                won = won_bucket if pos["side"] == "YES" else not won_bucket
+                    won_bucket = _check_bucket_match(pos["bucket"], actual_temp, is_celsius)
+                    won = won_bucket if pos["side"] == "YES" else not won_bucket
+                    source = "wu"
 
-                # Resolve
-                pnl = self.resolve_position(pos["pos_id"], won)
+                # --- Resolve ---
+                pnl = self.resolve_position(pos["pos_id"], won, resolution_source=source)
                 if pnl is not None:
                     resolutions.append(
                         {
@@ -481,9 +511,9 @@ class PositionManager:
                             "market_date": pos["market_date"],
                             "bucket": pos["bucket"],
                             "side": pos["side"],
-                            "actual_temp": actual_temp,
                             "won": won,
                             "pnl": pnl,
+                            "resolution_source": source,
                         }
                     )
 

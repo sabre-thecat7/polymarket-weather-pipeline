@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     hours_to_peak REAL,
     mode TEXT NOT NULL DEFAULT 'dry',
     latency_ms REAL,
+    simulated_fill_price REAL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (signal_id) REFERENCES v2_signals(id)
@@ -135,6 +137,7 @@ CREATE TABLE IF NOT EXISTS v2_positions (
     exit_ts TEXT,
     pnl REAL,
     mode TEXT NOT NULL DEFAULT 'dry',
+    resolution_source TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (order_id) REFERENCES v2_orders(id)
@@ -156,18 +159,30 @@ _CREATE_INDEXES = [
 class OMS:
     """Order Management System — signal to order pipeline."""
 
-    def __init__(self, exchange=None, mode: str = "dry", risk_gate=None, position_manager=None):
+    def __init__(
+        self,
+        exchange=None,
+        mode: str = "dry",
+        risk_gate=None,
+        position_manager=None,
+        redis=None,
+        books=None,
+    ):
         """
         Args:
             exchange: Exchange adapter for CLOB API calls. None in dry mode.
             mode: "dry" (skip post_order) or "live" (real orders)
             risk_gate: RiskGate instance for pre-trade checks. None = no gate.
             position_manager: PositionManager for creating positions on fill.
+            redis: Async Redis client for reading L2 depth (#31b).
+            books: Reference to clob_ws in-memory book dict for dry fill simulation (#31b).
         """
         self.exchange = exchange
         self.mode = mode
         self.risk_gate = risk_gate
         self.position_manager = position_manager
+        self.redis = redis
+        self.books = books or {}
         self._ensure_tables()
 
     def _is_trade_enabled(self, city: str) -> bool:
@@ -189,6 +204,28 @@ class OMS:
         finally:
             if conn:
                 conn.close()
+
+    async def _read_book_depth(self, token_id: str) -> dict:
+        """Read L2 depth from Redis for execution algo sizing (#31b).
+
+        Returns dict with ask_depth and bid_depth (USD within 5 ticks), or empty if unavailable.
+        """
+        if not self.redis or not token_id:
+            return {"ask_depth": 0, "bid_depth": 0}
+
+        try:
+            depth_key = v2cfg.KEY_DEPTH.format(token_id=token_id)
+            data = await self.redis.hgetall(depth_key)
+            if not data:
+                log.debug("No depth data for %s — algos will use fallback sizing", token_id)
+                return {"ask_depth": 0, "bid_depth": 0}
+            return {
+                "ask_depth": float(data.get("total_ask_5tick", 0)),
+                "bid_depth": float(data.get("total_bid_5tick", 0)),
+            }
+        except Exception:
+            log.debug("Failed to read depth for %s — using 0", token_id)
+            return {"ask_depth": 0, "bid_depth": 0}
 
     def _is_duplicate(self, signal: dict) -> bool:
         """Check if we already have an active order on this city+date+bucket+side.
@@ -384,6 +421,11 @@ class OMS:
             return None
         order["id"] = order_id
 
+        # Read L2 depth from Redis (#31b) — feeds into execution algo sizing
+        depth = await self._read_book_depth(signal.get("clob_token_id"))
+        order["book_depth"] = depth["ask_depth"]
+        order["bid_depth"] = depth["bid_depth"]
+
         if self.mode == "dry":
             # Dry mode: simulate full lifecycle → SENT → ACKED → FILLED
             await self._simulate_dry_fill(order)
@@ -464,8 +506,59 @@ class OMS:
             book_depth=book_depth,
         )
 
+        # Check if algo skipped (e.g., PassiveLimit queue too deep)
+        if exec_result.get("skipped"):
+            log.info(
+                "Dry order skipped by algo: %s %s %s — %s",
+                order["city"],
+                order["bucket"],
+                algo.name,
+                exec_result.get("skip_reason", "unknown"),
+            )
+            order["status"] = OrderState.REJECTED.value
+            await asyncio.to_thread(self._update_order_status, order_id, OrderState.REJECTED)
+            return
+
         # Use algo's target price for the fill
         target_price = exec_result.get("target_price", order["price"])
+
+        # Walk the book to simulate realistic fill price (#31b)
+        from v2.execution import walk_book
+
+        token_id = order.get("clob_token_id", "")
+        book = self.books.get(token_id)
+        simulated_price = None
+        if book:
+            # BUY YES = walk asks; BUY NO = walk asks (we always buy the token)
+            ask_levels = book.get("asks", {})
+            simulated_price = walk_book(ask_levels, order["size_usd"], side="BUY")
+
+        if simulated_price is not None:
+            slippage = simulated_price - target_price
+            fill_price = simulated_price
+            if abs(slippage) > 0.001:
+                log.info(
+                    "Dry fill slippage: %s %s %s target=%.3f sim=%.3f slip=%+.3f (%.1f%%)",
+                    order["city"],
+                    order["bucket"],
+                    order["side"],
+                    target_price,
+                    simulated_price,
+                    slippage,
+                    (slippage / target_price * 100) if target_price > 0 else 0,
+                )
+        else:
+            fill_price = target_price
+            if not book:
+                log.debug(
+                    "No book data for %s — dry fill at target price %.3f", token_id, target_price
+                )
+
+        # Update order with simulated fill price for tracking
+        order["simulated_fill_price"] = simulated_price
+        # Use simulated price as actual entry (makes dry P&L realistic)
+        order["price"] = fill_price
+        order["shares"] = order["size_usd"] / fill_price if fill_price > 0 else 0
 
         # NEW → SENT → ACKED → FILLED
         transition(OrderState.NEW, OrderState.SENT)
@@ -475,23 +568,25 @@ class OMS:
         order["status"] = OrderState.FILLED.value
         order["algo"] = algo.name
         await asyncio.to_thread(self._update_order_status, order_id, OrderState.FILLED)
+        await asyncio.to_thread(self._update_simulated_fill_price, order_id, simulated_price)
 
-        # Record simulated fill at algo's target price
-        await asyncio.to_thread(self._insert_fill, order_id, order["shares"], target_price)
+        # Record simulated fill at book-walked price
+        await asyncio.to_thread(self._insert_fill, order_id, order["shares"], fill_price)
 
-        # Create position from filled order
+        # Create position from filled order (uses updated price/shares)
         if self.position_manager:
             await asyncio.to_thread(self.position_manager.create_position, order)
 
         log.debug(
-            "Dry order filled: %s %s %s %s $%.0f algo=%s @ %.3f",
+            "Dry order filled: %s %s %s %s $%.0f algo=%s @ %.3f (sim=%.3f)",
             order["city"],
             order["market_date"],
             order["bucket"],
             order["side"],
             order["size_usd"],
             algo.name,
-            target_price,
+            fill_price,
+            simulated_price or 0,
         )
 
     async def _place_live_order(self, order: dict):
@@ -569,6 +664,25 @@ class OMS:
             conn.commit()
         except Exception:
             log.exception("Failed to update order %d status to %s", order_id, new_status.value)
+        finally:
+            if conn:
+                conn.close()
+
+    def _update_simulated_fill_price(self, order_id: int, simulated_price: float | None):
+        """Write simulated_fill_price to v2_orders (#31b)."""
+        if simulated_price is None:
+            return
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "UPDATE v2_orders SET simulated_fill_price = ? WHERE id = ?",
+                [simulated_price, order_id],
+            )
+            conn.commit()
+        except Exception:
+            log.exception("Failed to write simulated fill price for order %d", order_id)
         finally:
             if conn:
                 conn.close()

@@ -171,6 +171,7 @@
                 <span>Partial TP: <span id="trades-partial-tp"></span></span>
                 <span>Unrealized: <span id="trades-unrealized"></span></span>
                 <span>Total: <span id="trades-total"></span></span>
+                <span>Avg Slip: <span id="trades-avg-slip" class="text-yellow-400"></span></span>
             </div>
         </div>
         <div class="overflow-x-auto max-h-96 overflow-y-auto">
@@ -189,6 +190,7 @@
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('cost_basis')">Cost ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('value')">Value ⇅</th>
                         <th class="text-right p-2">Edge</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('slippage_pct')">Slip% ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('unrealized_pnl')">Unrlzd ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('total_pnl')">Total P&L ⇅</th>
                         <th class="text-center p-2">Exit</th>
@@ -442,7 +444,19 @@
             t.value = Math.round(cp * t.shares);
         });
 
+        // Compute value per trade for sort
+        data.trades.forEach(t => {
+            const cp = t.current_price || t.exit_price || t.entry_price;
+            t.value = Math.round(cp * t.shares);
+        });
         const totalValue = data.trades.reduce((s, t) => s + (t.value || 0), 0);
+
+        // Avg slippage across trades that have book data
+        const slipTrades = data.trades.filter(t => t.slippage_pct !== null && t.slippage_pct !== undefined);
+        const avgSlip = slipTrades.length > 0
+            ? (slipTrades.reduce((s, t) => s + t.slippage_pct, 0) / slipTrades.length).toFixed(2) + '%'
+            : 'n/a';
+
         document.getElementById('trades-count').textContent = `(${data.summary.open} open, ${data.summary.closed} closed)`;
         document.getElementById('trades-cost').textContent = fmt(data.summary.total_cost);
         document.getElementById('trades-value').textContent = fmt(totalValue);
@@ -450,6 +464,7 @@
         document.getElementById('trades-partial-tp').innerHTML = `<span class="${pnlClass(data.summary.partial_tp_pnl)}">${fmt(data.summary.partial_tp_pnl)}</span>`;
         document.getElementById('trades-unrealized').innerHTML = `<span class="${pnlClass(data.summary.unrealized_pnl)}">${fmt(data.summary.unrealized_pnl)}</span>`;
         document.getElementById('trades-total').innerHTML = `<span class="${pnlClass(data.summary.total_pnl)}">${fmt(data.summary.total_pnl)}</span>`;
+        document.getElementById('trades-avg-slip').textContent = avgSlip;
 
         // Sort
         data.trades.sort((a, b) => {
@@ -474,6 +489,12 @@
             const cp = t.current_price || t.exit_price || t.entry_price;
             const value = Math.round(cp * t.shares);
             const valueClass = value > t.cost_basis ? 'positive' : value < t.cost_basis ? 'negative' : 'neutral';
+            const slipStr = t.slippage_pct !== null && t.slippage_pct !== undefined
+                ? `<span class="${t.slippage_pct > 0 ? 'negative' : t.slippage_pct < 0 ? 'positive' : 'neutral'}">${t.slippage_pct > 0 ? '+' : ''}${t.slippage_pct.toFixed(2)}%</span>`
+                : '<span class="text-slate-600">—</span>';
+            const resBadge = t.resolution_source
+                ? ` <span class="text-xs ${t.resolution_source === 'polymarket' ? 'text-purple-400' : 'text-orange-400'}">${t.resolution_source === 'polymarket' ? 'PM' : 'WU'}</span>`
+                : '';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-2 text-white">${t.city}</td>
                 <td class="p-2">${t.market_date.slice(5)}</td>
@@ -487,10 +508,11 @@
                 <td class="p-2 text-right">${fmt(t.cost_basis)}</td>
                 <td class="p-2 text-right font-mono ${valueClass}">${fmt(value)}</td>
                 <td class="p-2 text-right font-mono">${(t.edge * 100).toFixed(1)}%</td>
+                <td class="p-2 text-right font-mono">${slipStr}</td>
                 <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
                 <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}${t.partial_tp_pnl ? ' <span class="text-yellow-400 text-xs">(TP:' + fmt(t.partial_tp_pnl) + ')</span>' : ''}</td>
                 <td class="p-2 text-center">${exitPill}</td>
-                <td class="p-2 text-center ${statusColor}">${t.status.toUpperCase()}</td>
+                <td class="p-2 text-center ${statusColor}">${t.status.toUpperCase()}${resBadge}</td>
             </tr>`;
         }).join('');
     }

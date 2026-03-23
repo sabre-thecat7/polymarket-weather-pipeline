@@ -55,6 +55,35 @@ async def _heartbeat_loop(redis):
         await asyncio.sleep(30)
 
 
+async def _fetch_polymarket_resolutions(redis) -> dict[str, dict]:
+    """Fetch all Polymarket market resolutions from Redis.
+
+    Returns {condition_id: {winning_token_id, winning_outcome, ts, source}}.
+    """
+
+    resolutions = {}
+    try:
+        # Scan for pm:resolved:* keys
+        cursor = b"0"
+        while True:
+            cursor, keys = await redis.scan(cursor, match="pm:resolved:*", count=100)
+            for key in keys:
+                data = await redis.hgetall(key)
+                if data:
+                    # Extract condition_id from key: "pm:resolved:{condition_id}"
+                    cond_id = (
+                        key.split(":", 2)[-1]
+                        if isinstance(key, str)
+                        else key.decode().split(":", 2)[-1]
+                    )
+                    resolutions[cond_id] = data
+            if cursor == b"0" or cursor == 0:
+                break
+    except Exception:
+        log.debug("Failed to fetch Polymarket resolutions from Redis")
+    return resolutions
+
+
 async def _position_lifecycle_loop(redis, pos_mgr):
     """Check trailing exits + resolve expired positions every 5 min."""
     while True:
@@ -83,8 +112,11 @@ async def _position_lifecycle_loop(redis, pos_mgr):
                 if exits:
                     log.info("Trailing TP: %d exits triggered", len(exits))
 
-            # Resolve expired positions (past market dates with WU actuals)
-            resolutions = await asyncio.to_thread(pos_mgr.resolve_expired_positions)
+            # Fetch Polymarket resolutions from Redis (async) before sync resolver
+            pm_resolutions = await _fetch_polymarket_resolutions(redis)
+
+            # Resolve expired positions: Polymarket first, WU fallback
+            resolutions = await asyncio.to_thread(pos_mgr.resolve_expired_positions, pm_resolutions)
             if resolutions:
                 log.info(
                     "Position resolver: %d resolved, P&L=$%+.0f",
@@ -168,8 +200,15 @@ async def main(
     from v2.risk_gate import RiskGate
 
     risk_gate = RiskGate(mode=trade_mode)
-    pos_mgr = PositionManager(mode=trade_mode)
-    oms = OMS(exchange=exchange, mode=trade_mode, risk_gate=risk_gate, position_manager=pos_mgr)
+    pos_mgr = PositionManager(mode=trade_mode, redis=redis)
+    oms = OMS(
+        exchange=exchange,
+        mode=trade_mode,
+        risk_gate=risk_gate,
+        position_manager=pos_mgr,
+        redis=redis,
+        books=ws_client._books,
+    )
     signal_engine = SignalEngine(model_server, redis, bus, oms=oms)
     poller = SmartPoller()
 

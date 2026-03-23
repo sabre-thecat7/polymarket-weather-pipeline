@@ -43,6 +43,8 @@ class ClobWebsocket:
         self._subscribed_tokens: set[str] = set()
         # Track token → (city, date, bucket) for stream publishing
         self._token_meta: dict[str, dict] = {}
+        # In-memory L2 order book per token: {token_id: {"bids": {price: size}, "asks": {price: size}}}
+        self._books: dict[str, dict[str, dict[float, float]]] = {}
 
     async def run(self):
         """Main loop: connect, subscribe, process messages. Auto-reconnects."""
@@ -108,12 +110,12 @@ class ClobWebsocket:
         token_list = list(tokens)
         for i in range(0, len(token_list), _MAX_TOKENS_PER_SUB):
             batch = token_list[i : i + _MAX_TOKENS_PER_SUB]
-            msg = json.dumps({"type": "market", "assets_ids": batch})
+            msg = json.dumps(self._sub_msg(batch))
             await self._ws.send(msg)
             self._subscribed_tokens.update(batch)
 
         log.info(
-            "Subscribed to %d tokens (%d batches)",
+            "Subscribed to %d tokens (%d batches, level=2)",
             len(token_list),
             (len(token_list) + _MAX_TOKENS_PER_SUB - 1) // _MAX_TOKENS_PER_SUB,
         )
@@ -124,6 +126,17 @@ class ClobWebsocket:
         # (they only store bucket_label → yes_price). The signal engine
         # will map tokens to buckets via market_snapshots when needed.
         pass
+
+    @staticmethod
+    def _sub_msg(assets_ids: list[str]) -> dict:
+        """Build subscription message with L2 depth and custom events."""
+        return {
+            "type": "market",
+            "assets_ids": assets_ids,
+            "level": 2,
+            "initial_dump": True,
+            "custom_feature_enabled": True,
+        }
 
     async def _handle_message(self, raw_msg: str):
         """Route message to snapshot or price_change handler."""
@@ -140,7 +153,10 @@ class ClobWebsocket:
             for book in data:
                 await self._handle_snapshot(book)
         elif isinstance(data, dict):
-            if "price_changes" in data:
+            event_type = data.get("event_type")
+            if event_type == "market_resolved":
+                await self._handle_market_resolved(data)
+            elif "price_changes" in data:
                 await self._handle_price_changes(data)
         elif isinstance(data, str) and "INVALID" in data:
             log.warning("CLOB websocket: %s", data)
@@ -149,6 +165,7 @@ class ClobWebsocket:
         """Process initial order book snapshot.
 
         book: {market, asset_id, timestamp, bids: [{price, size}], asks: [{price, size}]}
+        Rebuilds in-memory L2 book and writes BBO + depth to Redis.
         """
         asset_id = book.get("asset_id")
         if not asset_id:
@@ -157,12 +174,30 @@ class ClobWebsocket:
         bids = book.get("bids", [])
         asks = book.get("asks", [])
 
-        best_bid = max((float(b["price"]) for b in bids), default=0)
-        best_ask = min((float(a["price"]) for a in asks), default=1)
+        # Rebuild in-memory book from snapshot
+        bid_book: dict[float, float] = {}
+        for b in bids:
+            try:
+                bid_book[float(b["price"])] = float(b["size"])
+            except (ValueError, TypeError, KeyError):
+                continue
+
+        ask_book: dict[float, float] = {}
+        for a in asks:
+            try:
+                ask_book[float(a["price"])] = float(a["size"])
+            except (ValueError, TypeError, KeyError):
+                continue
+
+        self._books[asset_id] = {"bids": bid_book, "asks": ask_book}
+
+        best_bid = max(bid_book.keys(), default=0)
+        best_ask = min(ask_book.keys(), default=1)
         mid = (best_bid + best_ask) / 2 if best_bid > 0 and best_ask < 1 else None
 
         now = datetime.now(timezone.utc).isoformat()
 
+        # Write BBO to Redis (unchanged behavior)
         price_data = {
             "best_bid": str(best_bid),
             "best_ask": str(best_ask),
@@ -179,10 +214,14 @@ class ClobWebsocket:
         except Exception:
             log.warning("Redis write failed for snapshot %s", asset_id)
 
+        # Write L2 depth summary to Redis
+        await self._write_depth(asset_id, best_bid, best_ask, now)
+
     async def _handle_price_changes(self, data: dict):
         """Process price change update.
 
         data: {market, price_changes: [{asset_id, price, size, side, best_bid, best_ask}]}
+        Each price_change is a delta — size=0 means remove the level.
         """
         changes = data.get("price_changes", [])
 
@@ -202,8 +241,16 @@ class ClobWebsocket:
             except (ValueError, TypeError):
                 continue
 
+            # Apply delta to in-memory book
+            delta_price = change.get("price")
+            delta_size = change.get("size")
+            delta_side = change.get("side")
+            if delta_price is not None and delta_size is not None and delta_side:
+                self._apply_book_delta(asset_id, delta_price, delta_size, delta_side)
+
             now = datetime.now(timezone.utc).isoformat()
 
+            # Write BBO to Redis (unchanged behavior)
             price_data = {
                 "best_bid": str(best_bid),
                 "best_ask": str(best_ask),
@@ -221,9 +268,113 @@ class ClobWebsocket:
                 log.warning("Redis write failed for price change %s", asset_id)
                 continue
 
-            # Book stream writes removed (2026-03-21): zero consumer groups,
-            # 120MB dead weight. Price data served via KEY_PRICES hash above.
-            # Re-add with MAXLEN 100 if Wave 7 execution layer needs tick history.
+            # Write L2 depth summary to Redis
+            await self._write_depth(asset_id, bid_f, ask_f, now)
+
+    async def _handle_market_resolved(self, data: dict):
+        """Handle market_resolved event — write resolution to Redis for position resolver.
+
+        Event format: {event_type: "market_resolved", market: condition_id,
+                       assets_ids: [token1, token2], winning_asset_id: "0x...",
+                       winning_outcome: "Yes"/"No"}
+        """
+        condition_id = data.get("market")
+        winning_token = data.get("winning_asset_id", "")
+        winning_outcome = data.get("winning_outcome", "")
+
+        if not condition_id:
+            return
+
+        now = datetime.now(timezone.utc).isoformat()
+        resolution_data = {
+            "winning_token_id": winning_token,
+            "winning_outcome": winning_outcome,
+            "ts": now,
+            "source": "polymarket",
+        }
+
+        key = v2cfg.KEY_RESOLVED.format(condition_id=condition_id)
+        try:
+            await self.redis.hset(key, mapping=resolution_data)
+            # No TTL — resolution is permanent
+            log.info(
+                "Market resolved: %s → %s (token=%s)",
+                condition_id,
+                winning_outcome,
+                winning_token[:16] + "..." if len(winning_token) > 16 else winning_token,
+            )
+        except Exception:
+            log.warning("Failed to write market resolution for %s", condition_id)
+
+    def _apply_book_delta(self, asset_id: str, price: str, size: str, side: str):
+        """Apply a price_change delta to the in-memory book.
+
+        size="0" means remove the level. side is "BUY" (bid) or "SELL" (ask).
+        """
+        try:
+            p = float(price)
+            s = float(size)
+        except (ValueError, TypeError):
+            return
+
+        if asset_id not in self._books:
+            self._books[asset_id] = {"bids": {}, "asks": {}}
+
+        book_side = "bids" if side == "BUY" else "asks"
+        if s == 0:
+            self._books[asset_id][book_side].pop(p, None)
+        else:
+            self._books[asset_id][book_side][p] = s
+
+    def _compute_depth(
+        self, asset_id: str, best_bid: float, best_ask: float, n_ticks: int = 5
+    ) -> dict:
+        """Compute depth summary from in-memory book.
+
+        Returns dict with depth_at_ask, depth_at_bid (top level size in USD),
+        total_ask_depth and total_bid_depth within n_ticks of BBO, and level count.
+        """
+        book = self._books.get(asset_id)
+        if not book:
+            return {}
+
+        bids = book["bids"]
+        asks = book["asks"]
+        tick = 0.01  # Polymarket default tick size
+
+        # Depth at best levels
+        depth_at_ask = asks.get(best_ask, 0) * best_ask if best_ask < 1 else 0
+        depth_at_bid = bids.get(best_bid, 0) * best_bid if best_bid > 0 else 0
+
+        # Total depth within n_ticks of BBO
+        ask_upper = best_ask + n_ticks * tick
+        total_ask = sum(sz * px for px, sz in asks.items() if best_ask <= px <= ask_upper)
+
+        bid_lower = best_bid - n_ticks * tick
+        total_bid = sum(sz * px for px, sz in bids.items() if bid_lower <= px <= best_bid)
+
+        return {
+            "depth_at_ask": round(depth_at_ask, 2),
+            "depth_at_bid": round(depth_at_bid, 2),
+            "total_ask_5tick": round(total_ask, 2),
+            "total_bid_5tick": round(total_bid, 2),
+            "ask_levels": len(asks),
+            "bid_levels": len(bids),
+        }
+
+    async def _write_depth(self, asset_id: str, best_bid: float, best_ask: float, ts: str):
+        """Write L2 depth summary to Redis."""
+        depth = self._compute_depth(asset_id, best_bid, best_ask)
+        if not depth:
+            return
+
+        depth["ts"] = ts
+        depth_key = v2cfg.KEY_DEPTH.format(token_id=asset_id)
+        try:
+            await self.redis.hset(depth_key, mapping={k: str(v) for k, v in depth.items()})
+            await self.redis.expire(depth_key, v2cfg.TTL_DEPTH)
+        except Exception:
+            log.warning("Redis write failed for depth %s", asset_id)
 
     async def refresh_subscriptions(self):
         """Re-check active tokens and subscribe to any new ones."""
@@ -240,10 +391,10 @@ class ClobWebsocket:
                 if not ws:
                     return
                 batch = token_list[i : i + _MAX_TOKENS_PER_SUB]
-                msg = json.dumps({"type": "market", "assets_ids": batch})
+                msg = json.dumps(self._sub_msg(batch))
                 await ws.send(msg)
                 self._subscribed_tokens.update(batch)
-            log.info("Subscribed to %d new tokens", len(new_tokens))
+            log.info("Subscribed to %d new tokens (level=2)", len(new_tokens))
 
     def stop(self):
         """Signal the websocket loop to stop."""

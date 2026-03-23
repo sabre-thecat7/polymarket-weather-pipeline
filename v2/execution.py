@@ -37,6 +37,7 @@ EDGE_LIMIT_ESCALATION = 0.05  # edge > 5% → LimitWithEscalation
 
 LIMIT_ESCALATION_TIMEOUT_S = 60  # Escalate from mid to ask after 60s
 PASSIVE_LIMIT_TIMEOUT_S = 300  # Cancel passive limit after 5 min
+PASSIVE_MAX_QUEUE_USD = 500  # Skip if bid-side queue deeper than this (low fill probability)
 
 DEFAULT_TICK = 0.01
 
@@ -85,13 +86,24 @@ class AggressiveTaker(ExecutionAlgo):
         target_price = round_to_tick(ask) if ask > 0 else round_to_tick(order["price"])
         size = order["size_usd"]
 
+        if book_depth > 0 and size > book_depth:
+            log.warning(
+                "ALGO %s: order $%.0f exceeds visible depth $%.0f at ask for %s %s — may walk the book",
+                self.name,
+                size,
+                book_depth,
+                order.get("city"),
+                order.get("bucket"),
+            )
+
         log.info(
-            "ALGO %s: %s %s @ %.3f (ask=%.3f), $%.0f",
+            "ALGO %s: %s %s @ %.3f (ask=%.3f, depth=$%.0f), $%.0f",
             self.name,
             order.get("side"),
             order.get("bucket"),
             target_price,
             ask,
+            book_depth,
             size,
         )
 
@@ -203,6 +215,27 @@ class PassiveLimit(ExecutionAlgo):
         self.timeout_s = timeout_s
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
+        # Check bid-side queue depth — if too deep, fill probability is too low
+        bid_depth = order.get("bid_depth", 0)
+        if bid_depth > PASSIVE_MAX_QUEUE_USD:
+            log.info(
+                "ALGO %s: skipping %s %s — bid queue $%.0f > $%d max (low fill probability)",
+                self.name,
+                order.get("city"),
+                order.get("bucket"),
+                bid_depth,
+                PASSIVE_MAX_QUEUE_USD,
+            )
+            return {
+                "algo": self.name,
+                "target_price": 0,
+                "chunks": 0,
+                "cancelled": False,
+                "skipped": True,
+                "skip_reason": f"bid_queue_depth ${bid_depth:.0f} > ${PASSIVE_MAX_QUEUE_USD}",
+                "clob_response": None,
+            }
+
         if bid > 0:
             target_price = round_to_tick(bid + DEFAULT_TICK)
         else:
@@ -212,12 +245,13 @@ class PassiveLimit(ExecutionAlgo):
         token_id = order.get("clob_token_id")
 
         log.info(
-            "ALGO %s: %s %s @ bid+1tick=%.3f (bid=%.3f), cancel in %ds, $%.0f",
+            "ALGO %s: %s %s @ bid+1tick=%.3f (bid=%.3f, queue=$%.0f), cancel in %ds, $%.0f",
             self.name,
             order.get("side"),
             order.get("bucket"),
             target_price,
             bid,
+            bid_depth,
             self.timeout_s,
             size,
         )
@@ -330,6 +364,54 @@ class IcebergOrder(ExecutionAlgo):
                     await asyncio.sleep(self.chunk_delay_s)
 
         return result
+
+
+# ── Book Walk (Dry Fill Simulation) ───────────────────────────
+
+
+def walk_book(ask_levels: dict[float, float], size_usd: float, side: str = "BUY") -> float | None:
+    """Simulate filling an order by walking the order book.
+
+    Walks ask levels (ascending by price) for BUY orders, summing liquidity
+    until the order is filled. Returns the size-weighted average fill price,
+    or None if the book has insufficient liquidity.
+
+    Args:
+        ask_levels: {price: size_in_shares} — ask side of the book.
+        size_usd: total order size in USD.
+        side: "BUY" walks asks, "SELL" walks bids.
+
+    Returns:
+        Size-weighted average fill price, or None if book is empty/insufficient.
+    """
+    if not ask_levels or size_usd <= 0:
+        return None
+
+    # Sort ascending for BUY (walk up from best ask), descending for SELL (walk down from best bid)
+    sorted_levels = sorted(ask_levels.items(), reverse=(side == "SELL"))
+
+    filled_usd = 0.0
+    filled_shares = 0.0
+
+    for price, shares_available in sorted_levels:
+        if price <= 0:
+            continue
+
+        level_usd = shares_available * price
+        take_usd = min(level_usd, size_usd - filled_usd)
+        take_shares = take_usd / price
+
+        filled_usd += take_usd
+        filled_shares += take_shares
+
+        if filled_usd >= size_usd - 0.001:  # floating point tolerance
+            break
+
+    if filled_shares <= 0:
+        return None
+
+    avg_fill_price = filled_usd / filled_shares
+    return round(avg_fill_price, 6)
 
 
 # ── Algo Selection ────────────────────────────────────────────

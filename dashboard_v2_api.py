@@ -182,6 +182,20 @@ async def summary(mode: str = "dry"):
                 else 0,
                 1,
             ),
+            "avg_slippage": round(
+                conn.execute(
+                    """SELECT AVG(simulated_fill_price - price)
+                    FROM v2_orders
+                    WHERE simulated_fill_price IS NOT NULL AND status = 'filled' AND mode = ?""",
+                    [mode],
+                ).fetchone()[0]
+                or 0,
+                4,
+            ),
+            "slippage_orders": conn.execute(
+                "SELECT COUNT(*) FROM v2_orders WHERE simulated_fill_price IS NOT NULL AND mode = ?",
+                [mode],
+            ).fetchone()[0],
         }
     finally:
         conn.close()
@@ -533,8 +547,9 @@ async def trades(mode: str = "dry"):
             """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
                       p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
                       p.tp_activation, p.tp_activated, p.trail_peak,
-                      p.status, p.exit_price, p.pnl,
-                      o.lead_hours, o.signal_source, o.edge, o.ts as order_ts
+                      p.status, p.exit_price, p.pnl, p.resolution_source,
+                      o.lead_hours, o.signal_source, o.edge, o.ts as order_ts,
+                      o.price as target_price, o.simulated_fill_price
             FROM v2_positions p
             LEFT JOIN v2_orders o ON p.order_id = o.id
             WHERE p.status IN ('open', 'closed') AND p.mode = ?
@@ -578,6 +593,12 @@ async def trades(mode: str = "dry"):
             total_pnl_partial_tp += partial_tp_pnl
             total_pnl_unrealized += unrealized
 
+            # Spread/slippage tracking (#31b)
+            target = pos["target_price"]
+            sim_fill = pos["simulated_fill_price"]
+            slippage = round(sim_fill - target, 4) if sim_fill and target else None
+            slippage_pct = round(slippage / target * 100, 2) if slippage and target else None
+
             all_trades.append(
                 {
                     "id": pos["id"],
@@ -588,6 +609,10 @@ async def trades(mode: str = "dry"):
                     "lead": lead,
                     "source": pos["signal_source"] or "ols",
                     "entry_price": round(entry, 3),
+                    "target_price": round(target, 3) if target else None,
+                    "simulated_fill": round(sim_fill, 4) if sim_fill else None,
+                    "slippage": slippage,
+                    "slippage_pct": slippage_pct,
                     "current_price": round(current_price, 3) if current_price else None,
                     "shares": round(shares, 0),
                     "cost_basis": round(cost, 2),
@@ -600,6 +625,7 @@ async def trades(mode: str = "dry"):
                     "tp_activated": bool(pos["tp_activated"]),
                     "status": pos["status"],
                     "exit_price": pos["exit_price"],
+                    "resolution_source": pos["resolution_source"],
                     "order_time": pos["order_ts"],
                 }
             )

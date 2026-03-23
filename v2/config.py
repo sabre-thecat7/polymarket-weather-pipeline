@@ -15,6 +15,8 @@ KEY_FORECASTS = "pm:forecasts:{city}:{date}"  # {model_name: temp, ...}
 KEY_ENSEMBLE = "pm:ensemble:{city}:{date}"  # {spread, mean, ts}
 KEY_MARKET = "pm:market:{city}:{date}"  # {bucket_label: yes_price, ...}
 KEY_TOKENS = "pm:tokens:{city}:{date}"  # {bucket_label: "cond_id|token_yes|token_no", ...}
+KEY_DEPTH = "pm:depth:{token_id}"  # {depth_at_ask, depth_at_bid, total_ask_5tick, total_bid_5tick, levels, ts}
+KEY_RESOLVED = "pm:resolved:{condition_id}"  # {winning_token_id, winning_outcome, ts, source}
 
 # SET keys
 KEY_POSITIONS_OPEN = "pm:positions:open"  # set of position IDs
@@ -42,6 +44,7 @@ TTL_OBS = 900  # Station obs stale after 15min
 TTL_FORECASTS = 7200  # Forecast cache: 2 hours
 TTL_ENSEMBLE = 7200
 TTL_MARKET = 300  # REST-polled market prices: 5 min
+TTL_DEPTH = 120  # L2 depth stale after 2min (websocket refreshes sub-second)
 
 # Stream trimming — cap memory usage
 STREAM_MAXLEN = 10_000
