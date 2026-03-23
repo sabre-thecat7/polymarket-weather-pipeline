@@ -326,37 +326,64 @@ class OMS:
                 conn.close()
 
     async def _simulate_dry_fill(self, order: dict):
-        """Simulate full lifecycle for dry mode: NEW → SENT → ACKED → FILLED."""
+        """Simulate full lifecycle for dry mode: NEW → SENT → ACKED → FILLED.
+
+        Runs algo selection and logs which algo + target price would be used
+        in live mode, so dry-run data matches live behavior.
+        """
+        from v2.execution import select_algo
+
         order_id = order["id"]
 
-        # NEW → SENT (simulate)
+        # Select execution algo (same logic as live mode)
+        algo = select_algo(order)
+
+        # Run algo in dry mode (exchange=None → no CLOB call, just compute price)
+        bid = order.get("bid", 0)
+        ask = order.get("ask", 0)
+        book_depth = order.get("book_depth", 0)
+        exec_result = await algo.execute(
+            exchange=None,
+            order=order,
+            bid=bid,
+            ask=ask,
+            book_depth=book_depth,
+        )
+
+        # Use algo's target price for the fill
+        target_price = exec_result.get("target_price", order["price"])
+
+        # NEW → SENT → ACKED → FILLED
         transition(OrderState.NEW, OrderState.SENT)
-        # SENT → ACKED (simulate)
         transition(OrderState.SENT, OrderState.ACKED)
-        # ACKED → FILLED (simulate instant fill)
         transition(OrderState.ACKED, OrderState.FILLED)
 
         order["status"] = OrderState.FILLED.value
+        order["algo"] = algo.name
         await asyncio.to_thread(self._update_order_status, order_id, OrderState.FILLED)
 
-        # Record simulated fill
-        await asyncio.to_thread(self._insert_fill, order_id, order["shares"], order["price"])
+        # Record simulated fill at algo's target price
+        await asyncio.to_thread(self._insert_fill, order_id, order["shares"], target_price)
 
         # Create position from filled order
         if self.position_manager:
             await asyncio.to_thread(self.position_manager.create_position, order)
 
         log.debug(
-            "Dry order filled: %s %s %s %s $%.0f",
+            "Dry order filled: %s %s %s %s $%.0f algo=%s @ %.3f",
             order["city"],
             order["market_date"],
             order["bucket"],
             order["side"],
             order["size_usd"],
+            algo.name,
+            target_price,
         )
 
     async def _place_live_order(self, order: dict):
-        """Place a real order via Exchange adapter."""
+        """Place a real order via execution algo + Exchange adapter."""
+        from v2.execution import select_algo
+
         if self.exchange is None:
             log.error("Live mode but no Exchange adapter — order %d rejected", order["id"])
             await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
@@ -368,38 +395,46 @@ class OMS:
         await asyncio.to_thread(self._update_order_status, order["id"], OrderState.SENT)
 
         try:
-            clob_response = await self.exchange.place_order(
-                token_id=order["clob_token_id"],
-                side=order["side"],
-                price=order["price"],
-                size=order["size_usd"],
+            algo = select_algo(order)
+            bid = order.get("bid", 0)
+            ask = order.get("ask", 0)
+            book_depth = order.get("book_depth", 0)
+
+            exec_result = await algo.execute(
+                exchange=self.exchange,
+                order=order,
+                bid=bid,
+                ask=ask,
+                book_depth=book_depth,
             )
 
+            clob_response = exec_result.get("clob_response")
             if clob_response and clob_response.get("orderID"):
                 # SENT → ACKED
                 transition(OrderState.SENT, OrderState.ACKED)
                 order["clob_order_id"] = clob_response["orderID"]
                 order["status"] = OrderState.ACKED.value
+                order["algo"] = algo.name
                 await asyncio.to_thread(
                     self._update_order_acked,
                     order["id"],
                     clob_response["orderID"],
                 )
                 log.info(
-                    "Live order ACKED: %s %s %s %s $%.0f → %s",
+                    "Live order ACKED: %s %s %s %s $%.0f algo=%s → %s",
                     order["city"],
                     order["market_date"],
                     order["bucket"],
                     order["side"],
                     order["size_usd"],
+                    algo.name,
                     clob_response["orderID"],
                 )
             else:
-                # SENT → REJECTED
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
                 await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
-                log.warning("Live order rejected by CLOB: %s", clob_response)
+                log.warning("Live order rejected: algo=%s resp=%s", algo.name, clob_response)
 
         except Exception:
             log.exception("Failed to place live order %d", order["id"])

@@ -137,7 +137,7 @@ class TestDryModeSafety:
             "side": "NO",
             "price": 0.60,
             "size_usd": 30.0,
-            "edge": 0.05,
+            "edge": 0.09,  # >8% routes to AggressiveTaker (no async sleep)
             "signal_source": "ols",
             "lead_hours": 0,
             "local_hour": 14,
