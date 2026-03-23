@@ -1,0 +1,493 @@
+"""V2 Trading Dashboard — FastAPI backend.
+
+Serves JSON endpoints for the V2 dry-run/live trading dashboard.
+Queries v2_orders, v2_positions, v2_fills + Redis for live prices.
+
+Usage:
+    uvicorn dashboard_v2_api:app --port 8070
+"""
+
+import logging
+import os
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import config
+from v2 import config as v2cfg
+
+log = logging.getLogger(__name__)
+
+app = FastAPI(title="V2 Trading Dashboard")
+
+# Serve static files
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+os.makedirs(STATIC_DIR, exist_ok=True)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def _get_db():
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _get_redis():
+    import redis
+
+    return redis.Redis.from_url(v2cfg.REDIS_URL, decode_responses=True)
+
+
+# ── Endpoints ─────────────────────────────────────────────────
+
+
+@app.get("/")
+async def index():
+    return FileResponse(os.path.join(STATIC_DIR, "dashboard.html"))
+
+
+@app.get("/api/summary")
+async def summary():
+    """KPIs: P&L, win rate, profit factor, Sharpe, max drawdown, Brier."""
+    conn = _get_db()
+    try:
+        # Closed positions
+        closed = conn.execute(
+            """SELECT COUNT(*) as n,
+                      SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+                      SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END) as losses,
+                      COALESCE(SUM(pnl), 0) as total_pnl,
+                      COALESCE(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0) as gross_profit,
+                      COALESCE(SUM(CASE WHEN pnl < 0 THEN ABS(pnl) ELSE 0 END), 0) as gross_loss,
+                      COALESCE(SUM(cost_basis), 0) as total_cost,
+                      MAX(pnl) as max_win,
+                      MIN(pnl) as max_loss
+            FROM v2_positions WHERE status = 'closed'"""
+        ).fetchone()
+
+        n = closed["n"] or 0
+        wins = closed["wins"] or 0
+        total_pnl = closed["total_pnl"] or 0
+        gp = closed["gross_profit"] or 0
+        gl = closed["gross_loss"] or 0
+        total_cost = closed["total_cost"] or 0
+
+        win_rate = (wins / n * 100) if n > 0 else 0
+        pf = (gp / gl) if gl > 0 else 0
+        roi = (total_pnl / total_cost * 100) if total_cost > 0 else 0
+        expectancy = (total_pnl / n) if n > 0 else 0
+
+        # Daily P&L for Sharpe + max drawdown
+        daily = conn.execute(
+            """SELECT DATE(exit_ts) as d, SUM(pnl) as daily_pnl
+            FROM v2_positions WHERE status = 'closed' AND exit_ts IS NOT NULL
+            GROUP BY DATE(exit_ts) ORDER BY d"""
+        ).fetchall()
+
+        daily_returns = [r["daily_pnl"] for r in daily]
+        sharpe = 0
+        if len(daily_returns) > 1:
+            mu = sum(daily_returns) / len(daily_returns)
+            var = sum((r - mu) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
+            sd = var**0.5
+            sharpe = round((mu / sd) * (252**0.5), 2) if sd > 0 else 0
+
+        # Max drawdown
+        cumul = 0
+        peak = 0
+        mdd = 0
+        for r in daily_returns:
+            cumul += r
+            if cumul > peak:
+                peak = cumul
+            dd = peak - cumul
+            if dd > mdd:
+                mdd = dd
+
+        # Open positions count
+        open_count = conn.execute(
+            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open'"
+        ).fetchone()[0]
+
+        # Bankroll
+        from v2.bankroll import effective_bankroll
+
+        bankroll = effective_bankroll()
+
+        # Orders today
+        today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+        orders_today = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE DATE(ts) = ? AND status = 'filled'",
+            [today],
+        ).fetchone()[0]
+        rejected_today = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE DATE(ts) = ? AND status = 'rejected'",
+            [today],
+        ).fetchone()[0]
+
+        return {
+            "total_pnl": round(total_pnl, 2),
+            "win_rate": round(win_rate, 1),
+            "wins": wins,
+            "losses": (closed["losses"] or 0),
+            "trades": n,
+            "profit_factor": round(pf, 2),
+            "sharpe": sharpe,
+            "max_drawdown": round(mdd, 2),
+            "roi": round(roi, 1),
+            "expectancy": round(expectancy, 2),
+            "max_win": round(closed["max_win"] or 0, 2),
+            "max_loss": round(closed["max_loss"] or 0, 2),
+            "gross_profit": round(gp, 2),
+            "gross_loss": round(gl, 2),
+            "open_positions": open_count,
+            "bankroll": round(bankroll, 2),
+            "orders_today": orders_today,
+            "rejected_today": rejected_today,
+            "compounding": v2cfg.V2_COMPOUNDING,
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/positions")
+async def positions():
+    """Open positions with live mark-to-market from Redis."""
+    conn = _get_db()
+    r = _get_redis()
+    try:
+        rows = conn.execute(
+            """SELECT id, order_id, city, market_date, bucket, side,
+                      entry_price, shares, cost_basis, exit_strategy,
+                      tp_activation, tp_activated, trail_peak, pnl
+            FROM v2_positions WHERE status = 'open'
+            ORDER BY market_date, city"""
+        ).fetchall()
+
+        positions = []
+        total_unrealized = 0
+        for pos in rows:
+            # Get current price from Redis
+            market_key = v2cfg.KEY_MARKET.format(city=pos["city"], date=pos["market_date"])
+            market_data = r.hgetall(market_key)
+
+            # Find matching bucket price
+            current_price = None
+            for label, price_str in market_data.items():
+                from models.signals import _short_label
+
+                if _short_label(label) == pos["bucket"]:
+                    yes_price = float(price_str)
+                    current_price = yes_price if pos["side"] == "YES" else (1.0 - yes_price)
+                    break
+
+            entry = pos["entry_price"]
+            shares = pos["shares"]
+            unrealized = 0
+            pct_change = 0
+            if current_price is not None:
+                unrealized = round((current_price - entry) * shares, 2)
+                pct_change = round(((current_price - entry) / entry * 100) if entry > 0 else 0, 1)
+                total_unrealized += unrealized
+
+            positions.append(
+                {
+                    "id": pos["id"],
+                    "city": pos["city"],
+                    "market_date": pos["market_date"],
+                    "bucket": pos["bucket"],
+                    "side": pos["side"],
+                    "entry_price": round(entry, 3),
+                    "current_price": round(current_price, 3) if current_price else None,
+                    "shares": round(shares, 0),
+                    "cost_basis": round(pos["cost_basis"], 2),
+                    "unrealized_pnl": unrealized,
+                    "pct_change": pct_change,
+                    "exit_strategy": pos["exit_strategy"],
+                    "tp_activation": pos["tp_activation"],
+                    "tp_activated": bool(pos["tp_activated"]),
+                    "trail_peak": pos["trail_peak"],
+                    "partial_pnl": round(pos["pnl"] or 0, 2),
+                }
+            )
+
+        return {
+            "positions": positions,
+            "total_unrealized": round(total_unrealized, 2),
+            "count": len(positions),
+        }
+    finally:
+        conn.close()
+        r.close()
+
+
+@app.get("/api/equity")
+async def equity():
+    """Equity curve from closed positions."""
+    conn = _get_db()
+    try:
+        from v2.bankroll import effective_bankroll
+
+        bankroll_start = config.BANKROLL
+
+        daily = conn.execute(
+            """SELECT DATE(exit_ts) as d,
+                      SUM(pnl) as daily_pnl,
+                      COUNT(*) as trades
+            FROM v2_positions WHERE status = 'closed' AND exit_ts IS NOT NULL
+            GROUP BY DATE(exit_ts) ORDER BY d"""
+        ).fetchall()
+
+        curve = [{"date": "start", "equity": bankroll_start, "pnl": 0, "trades": 0}]
+        cumul = bankroll_start
+        for row in daily:
+            cumul += row["daily_pnl"]
+            curve.append(
+                {
+                    "date": row["d"],
+                    "equity": round(cumul, 2),
+                    "pnl": round(row["daily_pnl"], 2),
+                    "trades": row["trades"],
+                }
+            )
+
+        return {"curve": curve, "current_equity": round(effective_bankroll(), 2)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/orders")
+async def orders():
+    """Recent orders with algo selection."""
+    conn = _get_db()
+    try:
+        rows = conn.execute(
+            """SELECT ts, city, market_date, bucket, side, price, size_usd,
+                      shares, edge, signal_source, status, mode, lead_hours
+            FROM v2_orders
+            WHERE status IN ('filled', 'rejected')
+            ORDER BY ts DESC LIMIT 50"""
+        ).fetchall()
+
+        orders = [dict(r) for r in rows]
+
+        # Algo distribution
+        algo_dist = conn.execute(
+            """SELECT
+                CASE
+                    WHEN ABS(edge) > 0.08 THEN 'aggressive'
+                    WHEN ABS(edge) > 0.05 THEN 'limit_esc'
+                    WHEN size_usd > 200 THEN 'iceberg'
+                    ELSE 'passive'
+                END as algo,
+                COUNT(*) as n
+            FROM v2_orders WHERE status = 'filled'
+            GROUP BY algo"""
+        ).fetchall()
+
+        return {"orders": orders, "algo_distribution": [dict(r) for r in algo_dist]}
+    finally:
+        conn.close()
+
+
+@app.get("/api/risk")
+async def risk():
+    """Risk gate status."""
+    conn = _get_db()
+    try:
+        from v2.bankroll import effective_bankroll
+        from v2.risk_gate import DAILY_LOSS_CAP_PCT, MAX_OPEN_POSITIONS
+
+        bankroll = effective_bankroll()
+        loss_cap = round(bankroll * DAILY_LOSS_CAP_PCT, 2)
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        daily_pnl = conn.execute(
+            """SELECT COALESCE(SUM(pnl), 0) FROM v2_positions
+            WHERE status = 'closed' AND DATE(exit_ts) = ?""",
+            [today],
+        ).fetchone()[0]
+
+        open_count = conn.execute(
+            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open'"
+        ).fetchone()[0]
+
+        rejected = conn.execute(
+            """SELECT COUNT(*) FROM v2_orders
+            WHERE status = 'rejected' AND DATE(ts) = ?""",
+            [today],
+        ).fetchone()[0]
+
+        return {
+            "daily_pnl": round(daily_pnl, 2),
+            "daily_loss_cap": -loss_cap,
+            "pnl_pct_of_cap": round((abs(daily_pnl) / loss_cap * 100) if loss_cap > 0 else 0, 1),
+            "open_positions": open_count,
+            "max_positions": MAX_OPEN_POSITIONS,
+            "positions_pct": round(open_count / MAX_OPEN_POSITIONS * 100, 1),
+            "rejections_today": rejected,
+            "bankroll": round(bankroll, 2),
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/trailing")
+async def trailing():
+    """Trailing TP activity."""
+    conn = _get_db()
+    try:
+        activated = conn.execute(
+            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1"
+        ).fetchone()[0]
+
+        # Positions that had trailing exit (exit_strategy changed from trail to hold
+        # with partial pnl recorded)
+        exits = conn.execute(
+            """SELECT COUNT(*) FROM v2_positions
+            WHERE exit_strategy = 'hold' AND pnl IS NOT NULL AND pnl != 0
+              AND tp_activation IS NULL"""
+        ).fetchone()[0]
+
+        # Strategy breakdown
+        strategies = conn.execute(
+            """SELECT exit_strategy, COUNT(*) as n,
+                      SUM(CASE WHEN tp_activated = 1 THEN 1 ELSE 0 END) as activated
+            FROM v2_positions WHERE status = 'open'
+            GROUP BY exit_strategy"""
+        ).fetchall()
+
+        return {
+            "activated": activated,
+            "partial_exits": exits,
+            "strategies": [dict(r) for r in strategies],
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/cities")
+async def cities():
+    """P&L breakdown by city + model source."""
+    conn = _get_db()
+    try:
+        # From orders (all filled)
+        rows = conn.execute(
+            """SELECT o.city, o.signal_source,
+                      COUNT(*) as orders,
+                      ROUND(SUM(o.size_usd), 0) as wagered
+            FROM v2_orders o
+            WHERE o.status = 'filled'
+            GROUP BY o.city, o.signal_source
+            ORDER BY o.city"""
+        ).fetchall()
+
+        # From positions (closed with P&L)
+        pnl_rows = conn.execute(
+            """SELECT city, COUNT(*) as n,
+                      SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+                      COALESCE(SUM(pnl), 0) as pnl
+            FROM v2_positions WHERE status = 'closed'
+            GROUP BY city ORDER BY pnl DESC"""
+        ).fetchall()
+
+        # Open position count by city
+        open_rows = conn.execute(
+            """SELECT city, COUNT(*) as n
+            FROM v2_positions WHERE status = 'open'
+            GROUP BY city"""
+        ).fetchall()
+
+        city_data = {}
+        for r in rows:
+            city = r["city"]
+            if city not in city_data:
+                city_data[city] = {
+                    "city": city,
+                    "orders": 0,
+                    "wagered": 0,
+                    "sources": {},
+                    "pnl": 0,
+                    "wins": 0,
+                    "trades": 0,
+                    "open": 0,
+                }
+            city_data[city]["orders"] += r["orders"]
+            city_data[city]["wagered"] += r["wagered"] or 0
+            city_data[city]["sources"][r["signal_source"]] = r["orders"]
+
+        for r in pnl_rows:
+            if r["city"] in city_data:
+                city_data[r["city"]]["pnl"] = round(r["pnl"], 2)
+                city_data[r["city"]]["wins"] = r["wins"]
+                city_data[r["city"]]["trades"] = r["n"]
+
+        for r in open_rows:
+            if r["city"] in city_data:
+                city_data[r["city"]]["open"] = r["n"]
+
+        return {"cities": sorted(city_data.values(), key=lambda x: x["pnl"], reverse=True)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/buckets/{city}/{market_date}")
+async def city_buckets(city: str, market_date: str):
+    """Bucket distribution for a specific city+date with positions overlay."""
+    conn = _get_db()
+    r = _get_redis()
+    try:
+        # Get market prices from Redis
+        market_key = v2cfg.KEY_MARKET.format(city=city, date=market_date)
+        market_data = r.hgetall(market_key)
+
+        from models.signals import _short_label
+
+        buckets = []
+        for label, price_str in market_data.items():
+            short = _short_label(label)
+            yes_price = float(price_str)
+            buckets.append(
+                {
+                    "label": short,
+                    "full_label": label,
+                    "yes_price": round(yes_price, 3),
+                    "no_price": round(1 - yes_price, 3),
+                }
+            )
+
+        # Overlay positions
+        positions = conn.execute(
+            """SELECT bucket, side, entry_price, shares, cost_basis, exit_strategy
+            FROM v2_positions
+            WHERE city = ? AND market_date = ? AND status = 'open'""",
+            [city, market_date],
+        ).fetchall()
+
+        pos_map = {}
+        for p in positions:
+            pos_map[p["bucket"]] = dict(p)
+
+        for b in buckets:
+            pos = pos_map.get(b["label"])
+            if pos:
+                b["has_position"] = True
+                b["position"] = pos
+            else:
+                b["has_position"] = False
+
+        # Sort by bucket label
+        buckets.sort(key=lambda x: x["yes_price"], reverse=True)
+
+        return {"city": city, "market_date": market_date, "buckets": buckets}
+    finally:
+        conn.close()
+        r.close()

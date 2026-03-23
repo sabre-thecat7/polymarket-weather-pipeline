@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>V2 Trading Dashboard</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        dark: { 800: '#1a1a2e', 900: '#0f0f23', 700: '#252547' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body { background: #0f0f23; color: #e2e8f0; font-family: 'SF Mono', 'Fira Code', monospace; }
+        .card { background: #1a1a2e; border: 1px solid #252547; border-radius: 12px; }
+        .card-header { color: #94a3b8; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.1em; }
+        .kpi-value { font-size: 1.5rem; font-weight: 700; }
+        .positive { color: #4ade80; }
+        .negative { color: #f87171; }
+        .neutral { color: #94a3b8; }
+        .table-row:hover { background: #252547; }
+        .pill { display: inline-block; padding: 2px 8px; border-radius: 9999px; font-size: 0.7rem; }
+        .pill-ols { background: #1e3a5f; color: #60a5fa; }
+        .pill-xgb { background: #3b1f4e; color: #c084fc; }
+        .pill-hold { background: #1a3329; color: #4ade80; }
+        .pill-trail { background: #3b2f1a; color: #fbbf24; }
+        .bar-positive { background: #4ade80; }
+        .bar-negative { background: #f87171; }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: #0f0f23; }
+        ::-webkit-scrollbar-thumb { background: #252547; border-radius: 3px; }
+    </style>
+</head>
+<body class="min-h-screen p-4">
+    <!-- Header -->
+    <div class="flex justify-between items-center mb-6">
+        <div>
+            <h1 class="text-xl font-bold text-white">V2 Trading Dashboard</h1>
+            <span class="text-xs text-slate-500" id="last-update">Loading...</span>
+        </div>
+        <div class="flex items-center gap-4">
+            <span class="text-sm" id="mode-badge"></span>
+            <span class="text-sm font-mono" id="bankroll-display"></span>
+        </div>
+    </div>
+
+    <!-- KPI Cards -->
+    <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3 mb-6" id="kpi-grid">
+        <div class="card p-4" id="kpi-pnl"><div class="card-header">Net P&L</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-wr"><div class="card-header">Win Rate</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-pf"><div class="card-header">Profit Factor</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-sharpe"><div class="card-header">Sharpe (Ann)</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-mdd"><div class="card-header">Max Drawdown</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-exp"><div class="card-header">Expectancy</div><div class="kpi-value neutral">—</div></div>
+    </div>
+
+    <!-- Equity Curve + Risk -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 mb-6">
+        <div class="card p-4 lg:col-span-2">
+            <div class="card-header mb-2">Equity Curve</div>
+            <canvas id="equity-chart" height="120"></canvas>
+        </div>
+        <div class="card p-4">
+            <div class="card-header mb-3">Risk Gate</div>
+            <div id="risk-content" class="space-y-3 text-sm"></div>
+        </div>
+    </div>
+
+    <!-- Positions Table + Exit Strategies -->
+    <div class="grid grid-cols-1 lg:grid-cols-4 gap-3 mb-6">
+        <div class="card p-4 lg:col-span-3">
+            <div class="flex justify-between items-center mb-3">
+                <div class="card-header">Open Positions <span id="pos-count" class="text-white"></span></div>
+                <div class="text-sm" id="unrealized-total"></div>
+            </div>
+            <div class="overflow-x-auto max-h-96 overflow-y-auto">
+                <table class="w-full text-xs">
+                    <thead class="text-slate-500 sticky top-0 bg-dark-800">
+                        <tr>
+                            <th class="text-left p-2">City</th>
+                            <th class="text-left p-2">Date</th>
+                            <th class="text-left p-2">Bucket</th>
+                            <th class="text-center p-2">Side</th>
+                            <th class="text-right p-2">Entry</th>
+                            <th class="text-right p-2">Current</th>
+                            <th class="text-right p-2">P&L</th>
+                            <th class="text-right p-2">%</th>
+                            <th class="text-right p-2">Shares</th>
+                            <th class="text-right p-2">Cost</th>
+                            <th class="text-center p-2">Exit</th>
+                        </tr>
+                    </thead>
+                    <tbody id="positions-body"></tbody>
+                </table>
+            </div>
+        </div>
+        <div class="card p-4">
+            <div class="card-header mb-3">Exit Strategy</div>
+            <div id="exit-content" class="space-y-2"></div>
+            <div class="card-header mt-4 mb-2">Trailing TP</div>
+            <div id="trailing-content" class="space-y-1 text-sm"></div>
+        </div>
+    </div>
+
+    <!-- Orders + City P&L -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 mb-6">
+        <div class="card p-4">
+            <div class="card-header mb-3">Recent Orders</div>
+            <div id="algo-dist" class="flex gap-2 mb-3"></div>
+            <div class="overflow-y-auto max-h-64">
+                <table class="w-full text-xs">
+                    <thead class="text-slate-500">
+                        <tr>
+                            <th class="text-left p-1">Time</th>
+                            <th class="text-left p-1">City</th>
+                            <th class="text-left p-1">Bucket</th>
+                            <th class="text-center p-1">Side</th>
+                            <th class="text-right p-1">Price</th>
+                            <th class="text-right p-1">Size</th>
+                            <th class="text-center p-1">Source</th>
+                            <th class="text-center p-1">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="orders-body"></tbody>
+                </table>
+            </div>
+        </div>
+        <div class="card p-4">
+            <div class="card-header mb-3">P&L by City</div>
+            <div class="overflow-y-auto max-h-80">
+                <table class="w-full text-xs">
+                    <thead class="text-slate-500">
+                        <tr>
+                            <th class="text-left p-1">City</th>
+                            <th class="text-center p-1">Source</th>
+                            <th class="text-right p-1">Orders</th>
+                            <th class="text-right p-1">Open</th>
+                            <th class="text-right p-1">P&L</th>
+                            <th class="p-1">Distribution</th>
+                        </tr>
+                    </thead>
+                    <tbody id="cities-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script>
+    let equityChart = null;
+
+    function fmt(n, prefix='$') {
+        if (n === null || n === undefined) return '—';
+        const sign = n >= 0 ? '+' : '';
+        return `${prefix}${sign}${n.toLocaleString(undefined, {minimumFractionDigits: 0, maximumFractionDigits: 0})}`;
+    }
+
+    function fmtPct(n) { return n !== null ? `${n > 0 ? '+' : ''}${n.toFixed(1)}%` : '—'; }
+    function pnlClass(n) { return n > 0 ? 'positive' : n < 0 ? 'negative' : 'neutral'; }
+
+    function updateKPIs(data) {
+        const kpis = [
+            ['kpi-pnl', fmt(data.total_pnl), pnlClass(data.total_pnl)],
+            ['kpi-wr', `${data.win_rate}%`, data.win_rate > 50 ? 'positive' : 'neutral',
+             `${data.wins}W / ${data.losses}L (${data.trades})`],
+            ['kpi-pf', data.profit_factor.toFixed(2), data.profit_factor > 1.5 ? 'positive' : data.profit_factor > 1 ? 'neutral' : 'negative'],
+            ['kpi-sharpe', data.sharpe.toFixed(2), data.sharpe > 1 ? 'positive' : 'neutral'],
+            ['kpi-mdd', fmt(data.max_drawdown), 'negative'],
+            ['kpi-exp', fmt(data.expectancy), pnlClass(data.expectancy), '/trade'],
+        ];
+        kpis.forEach(([id, value, cls, sub]) => {
+            const el = document.getElementById(id);
+            el.querySelector('.kpi-value').textContent = value;
+            el.querySelector('.kpi-value').className = `kpi-value ${cls}`;
+            if (sub) {
+                let subEl = el.querySelector('.kpi-sub');
+                if (!subEl) { subEl = document.createElement('div'); subEl.className = 'kpi-sub text-xs text-slate-500 mt-1'; el.appendChild(subEl); }
+                subEl.textContent = sub;
+            }
+        });
+        document.getElementById('bankroll-display').textContent = `Bankroll: $${data.bankroll.toLocaleString()}`;
+        document.getElementById('mode-badge').innerHTML = data.compounding
+            ? '<span class="pill" style="background:#1a3329;color:#4ade80">COMPOUND ON</span>'
+            : '<span class="pill" style="background:#3b2f1a;color:#fbbf24">FIXED</span>';
+    }
+
+    function updateEquity(data) {
+        const labels = data.curve.map(p => p.date === 'start' ? 'Start' : p.date.slice(5));
+        const values = data.curve.map(p => p.equity);
+        const ctx = document.getElementById('equity-chart').getContext('2d');
+        if (equityChart) equityChart.destroy();
+        equityChart = new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: labels,
+                datasets: [{
+                    label: 'Equity',
+                    data: values,
+                    borderColor: '#4ade80',
+                    backgroundColor: 'rgba(74, 222, 128, 0.1)',
+                    fill: true,
+                    tension: 0.3,
+                    pointRadius: 2,
+                    borderWidth: 2,
+                }]
+            },
+            options: {
+                responsive: true,
+                plugins: { legend: { display: false } },
+                scales: {
+                    x: { ticks: { color: '#64748b', font: { size: 10 } }, grid: { color: '#252547' } },
+                    y: { ticks: { color: '#64748b', font: { size: 10 }, callback: v => '$' + v }, grid: { color: '#252547' } }
+                }
+            }
+        });
+    }
+
+    function updatePositions(data) {
+        document.getElementById('pos-count').textContent = `(${data.count})`;
+        const totalClass = pnlClass(data.total_unrealized);
+        document.getElementById('unrealized-total').innerHTML = `Unrealized: <span class="${totalClass}">${fmt(data.total_unrealized)}</span>`;
+
+        const tbody = document.getElementById('positions-body');
+        tbody.innerHTML = data.positions.map(p => {
+            const plClass = pnlClass(p.unrealized_pnl);
+            const exitPill = p.exit_strategy === 'hold'
+                ? '<span class="pill pill-hold">HOLD</span>'
+                : `<span class="pill pill-trail">${p.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}${p.tp_activated ? ' ✦' : ''}</span>`;
+            return `<tr class="table-row border-b border-dark-700">
+                <td class="p-2 text-white">${p.city}</td>
+                <td class="p-2">${p.market_date.slice(5)}</td>
+                <td class="p-2 font-mono">${p.bucket}</td>
+                <td class="p-2 text-center"><span class="${p.side === 'YES' ? 'positive' : 'text-blue-400'}">${p.side}</span></td>
+                <td class="p-2 text-right font-mono">${p.entry_price.toFixed(3)}</td>
+                <td class="p-2 text-right font-mono">${p.current_price ? p.current_price.toFixed(3) : '—'}</td>
+                <td class="p-2 text-right font-mono ${plClass}">${fmt(p.unrealized_pnl)}</td>
+                <td class="p-2 text-right font-mono ${plClass}">${fmtPct(p.pct_change)}</td>
+                <td class="p-2 text-right">${p.shares}</td>
+                <td class="p-2 text-right">${fmt(p.cost_basis)}</td>
+                <td class="p-2 text-center">${exitPill}</td>
+            </tr>`;
+        }).join('');
+    }
+
+    function updateRisk(data) {
+        const pnlPct = data.pnl_pct_of_cap;
+        const posPct = data.positions_pct;
+        document.getElementById('risk-content').innerHTML = `
+            <div>
+                <div class="flex justify-between text-xs mb-1">
+                    <span>Daily P&L</span>
+                    <span class="${pnlClass(data.daily_pnl)}">${fmt(data.daily_pnl)} / ${fmt(data.daily_loss_cap)}</span>
+                </div>
+                <div class="w-full bg-dark-700 rounded-full h-2">
+                    <div class="h-2 rounded-full ${pnlPct > 75 ? 'bg-red-500' : pnlPct > 50 ? 'bg-yellow-500' : 'bg-green-500'}"
+                         style="width: ${Math.min(pnlPct, 100)}%"></div>
+                </div>
+            </div>
+            <div>
+                <div class="flex justify-between text-xs mb-1">
+                    <span>Positions</span>
+                    <span>${data.open_positions} / ${data.max_positions}</span>
+                </div>
+                <div class="w-full bg-dark-700 rounded-full h-2">
+                    <div class="h-2 rounded-full ${posPct > 90 ? 'bg-red-500' : posPct > 70 ? 'bg-yellow-500' : 'bg-green-500'}"
+                         style="width: ${Math.min(posPct, 100)}%"></div>
+                </div>
+            </div>
+            <div class="flex justify-between text-xs mt-2">
+                <span>Bankroll</span><span class="text-white">${fmt(data.bankroll)}</span>
+            </div>
+            <div class="flex justify-between text-xs">
+                <span>Rejections today</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>
+            </div>
+        `;
+    }
+
+    function updateTrailing(data) {
+        const el = document.getElementById('trailing-content');
+        el.innerHTML = `
+            <div class="flex justify-between"><span>Activated</span><span class="text-white">${data.activated}</span></div>
+            <div class="flex justify-between"><span>Partial exits</span><span class="text-white">${data.partial_exits}</span></div>
+        `;
+        const exitEl = document.getElementById('exit-content');
+        exitEl.innerHTML = data.strategies.map(s => `
+            <div class="flex justify-between text-sm">
+                <span>${s.exit_strategy === 'hold' ? '<span class="pill pill-hold">HOLD</span>' : `<span class="pill pill-trail">${s.exit_strategy.toUpperCase()}</span>`}</span>
+                <span class="text-white">${s.n} ${s.activated > 0 ? `<span class="text-yellow-400">(${s.activated} active)</span>` : ''}</span>
+            </div>
+        `).join('');
+    }
+
+    function updateOrders(data) {
+        // Algo distribution
+        const distEl = document.getElementById('algo-dist');
+        const colors = { aggressive: '#ef4444', limit_esc: '#f59e0b', passive: '#3b82f6', iceberg: '#8b5cf6' };
+        distEl.innerHTML = data.algo_distribution.map(a =>
+            `<span class="pill" style="background:${colors[a.algo] || '#374151'};color:white">${a.algo}: ${a.n}</span>`
+        ).join('');
+
+        const tbody = document.getElementById('orders-body');
+        tbody.innerHTML = data.orders.slice(0, 20).map(o => {
+            const srcPill = o.signal_source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
+            const statusClass = o.status === 'filled' ? 'positive' : 'negative';
+            return `<tr class="table-row border-b border-dark-700">
+                <td class="p-1">${(o.ts || '').slice(11, 19)}</td>
+                <td class="p-1 text-white">${o.city}</td>
+                <td class="p-1 font-mono">${o.bucket}</td>
+                <td class="p-1 text-center"><span class="${o.side === 'YES' ? 'positive' : 'text-blue-400'}">${o.side}</span></td>
+                <td class="p-1 text-right font-mono">${(o.price || 0).toFixed(2)}</td>
+                <td class="p-1 text-right">${fmt(o.size_usd)}</td>
+                <td class="p-1 text-center">${srcPill}</td>
+                <td class="p-1 text-center ${statusClass}">${o.status}</td>
+            </tr>`;
+        }).join('');
+    }
+
+    function updateCities(data) {
+        const maxPnl = Math.max(...data.cities.map(c => Math.abs(c.pnl)), 1);
+        const tbody = document.getElementById('cities-body');
+        tbody.innerHTML = data.cities.map(c => {
+            const sources = Object.entries(c.sources || {}).map(([s, n]) =>
+                s === 'xgb' ? `<span class="pill pill-xgb">XGB ${n}</span>` : `<span class="pill pill-ols">OLS ${n}</span>`
+            ).join(' ');
+            const barWidth = Math.abs(c.pnl) / maxPnl * 100;
+            const barClass = c.pnl >= 0 ? 'bar-positive' : 'bar-negative';
+            return `<tr class="table-row border-b border-dark-700">
+                <td class="p-1 text-white">${c.city}</td>
+                <td class="p-1 text-center">${sources}</td>
+                <td class="p-1 text-right">${c.orders}</td>
+                <td class="p-1 text-right">${c.open}</td>
+                <td class="p-1 text-right font-mono ${pnlClass(c.pnl)}">${fmt(c.pnl)}</td>
+                <td class="p-1"><div class="w-full bg-dark-700 rounded h-2"><div class="h-2 rounded ${barClass}" style="width:${barWidth}%"></div></div></td>
+            </tr>`;
+        }).join('');
+    }
+
+    async function refresh() {
+        try {
+            const [summary, equity, positions, risk, trailing, orders, cities] = await Promise.all([
+                fetch('/api/summary').then(r => r.json()),
+                fetch('/api/equity').then(r => r.json()),
+                fetch('/api/positions').then(r => r.json()),
+                fetch('/api/risk').then(r => r.json()),
+                fetch('/api/trailing').then(r => r.json()),
+                fetch('/api/orders').then(r => r.json()),
+                fetch('/api/cities').then(r => r.json()),
+            ]);
+            updateKPIs(summary);
+            updateEquity(equity);
+            updatePositions(positions);
+            updateRisk(risk);
+            updateTrailing(trailing);
+            updateOrders(orders);
+            updateCities(cities);
+            document.getElementById('last-update').textContent = `Updated: ${new Date().toLocaleTimeString()}`;
+        } catch (e) {
+            document.getElementById('last-update').textContent = `Error: ${e.message}`;
+        }
+    }
+
+    // Initial load + auto-refresh every 10s
+    refresh();
+    setInterval(refresh, 10000);
+    </script>
+</body>
+</html>
