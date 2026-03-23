@@ -4,6 +4,23 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-23b] — V1 Parity Fixes, Budget from DB, New Cities Discovered
+
+### V1 Parity Fixes (HIGH severity)
+- **DB-backed budget**: signal engine `_load_deployed_capital()` reads from v2_orders (survives restarts). Fixes double-deployment after process restart.
+- **Opposing position check**: OMS blocks YES if NO exists on same bucket (and vice versa). Prevents guaranteed-loss hedges.
+- **trade_enabled check**: OMS reads `calibration_state.trade_enabled` per city. Respects dashboard toggle.
+- **Per-position 8% cap**: max single order = 8% of effective bankroll ($80 at $1K).
+- **INTL hours-to-peak gate**: signal engine now blocks h2p < 6h for INTL cities (-55% ROI without this).
+- **Dashboard legacy filter**: all queries exclude `status='legacy'` positions/orders. Fixes phantom $9.5K cost.
+
+### New Polymarket Cities (10)
+- **US (°F)**: Austin, Denver, Houston, Los Angeles, San Francisco — 3 market dates each
+- **China (°C)**: Beijing, Chengdu, Chongqing, Shenzhen, Wuhan — 7 market dates each
+- Status: market snapshots collecting, zero WU/NWP data. Need onboarding + backfill before trading.
+
+---
+
 ## [2026-03-23] — Wave 7 Complete (#30-#33), Dashboard, $1K Bankroll
 
 ### Wave 7 Execution Layer
