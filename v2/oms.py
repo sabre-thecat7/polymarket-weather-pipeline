@@ -237,7 +237,11 @@ class OMS:
             # Apply size adjustment from risk gate (e.g., spread sizing)
             size = round(size * size_mult, 2)
 
-        shares = size / entry_price if entry_price > 0 else 0
+        # Round price to tick and compute shares (matches Exchange's computation)
+        from v2.exchange import round_to_tick
+
+        rounded_price = round_to_tick(entry_price)
+        shares = size / rounded_price if rounded_price > 0 else 0
 
         # Create order in NEW state
         order = {

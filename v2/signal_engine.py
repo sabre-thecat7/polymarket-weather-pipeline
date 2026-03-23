@@ -276,6 +276,11 @@ class SignalEngine:
         if lead_hours > 24:  # D-2+ killed — only trade D-0 and D-1
             return
 
+        # Avoid-hours filter (PF < 1.0 at these ET hours, saves ~$5K losses)
+        et_hour = datetime.now(ZoneInfo("America/New_York")).hour
+        if et_hour in config.LIVE_AVOID_HOURS_ET:
+            return
+
         # Compute validation metrics (match V1 autoexec.py:549-559)
         local_hour = now_local.hour
         peak_dt = target_dt.replace(hour=_DEFAULT_PEAK_HOUR)
@@ -561,7 +566,7 @@ class SignalEngine:
                 signals[0]["bucket"],
                 signals[0]["edge"] * 100,
             )
-            await self._log_signals(
+            signal_ids = await self._log_signals(
                 city,
                 target_date,
                 lead_hours,
@@ -576,13 +581,19 @@ class SignalEngine:
 
             # Dispatch to OMS (signal → order pipeline)
             if self.oms is not None:
-                for s in signals:
+                # Look up token IDs from market_snapshots (one query per city-date)
+                token_map = await asyncio.to_thread(self._lookup_token_ids, city, target_date)
+
+                for i, s in enumerate(signals):
                     mkt_yes = s["mkt_prob"]
                     entry_price = mkt_yes if s["side"] == "YES" else (1.0 - mkt_yes)
+                    token_info = token_map.get(s["label"], {})
+                    signal_id = signal_ids[i] if i < len(signal_ids) else None
 
                     try:
                         await self.oms.on_signal(
                             {
+                                "signal_id": signal_id,
                                 "city": city,
                                 "market_date": target_date,
                                 "bucket": s["bucket"],
@@ -595,6 +606,10 @@ class SignalEngine:
                                 "local_hour": local_hour,
                                 "hours_to_peak": hours_to_peak,
                                 "ensemble_spread": ensemble_spread,
+                                "condition_id": token_info.get("condition_id"),
+                                "clob_token_id": token_info.get(
+                                    "clob_token_yes" if s["side"] == "YES" else "clob_token_no"
+                                ),
                             }
                         )
                     except Exception:
@@ -760,7 +775,9 @@ class SignalEngine:
         )
 
         # Compute signals from narrowed posterior vs market
-        bankroll = config.BANKROLL
+        from v2.bankroll import effective_bankroll
+
+        bankroll = effective_bankroll()
         max_edge = MAX_EDGE
         is_intl = _is_international(city)
         city_tier = _get_city_tier(city)
@@ -913,8 +930,8 @@ class SignalEngine:
         hours_to_peak=None,
         local_lead=None,
         signal_source="ols",
-    ):
-        """Write signals to v2_signals table."""
+    ) -> list[int]:
+        """Write signals to v2_signals table. Returns list of inserted IDs."""
         ts = datetime.now(timezone.utc).isoformat()
         rows = [
             (
@@ -942,26 +959,64 @@ class SignalEngine:
 
         def _write():
             conn = None
+            ids = []
             try:
                 conn = sqlite3.connect(config.DB_PATH)
                 conn.execute("PRAGMA busy_timeout=5000")
-                conn.executemany(
-                    "INSERT INTO v2_signals "
-                    "(ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, "
-                    "edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event, "
-                    "local_hour, hours_to_peak, local_lead, signal_source) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    rows,
-                )
+                for row in rows:
+                    cur = conn.execute(
+                        "INSERT INTO v2_signals "
+                        "(ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, "
+                        "edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event, "
+                        "local_hour, hours_to_peak, local_lead, signal_source) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        row,
+                    )
+                    ids.append(cur.lastrowid)
                 conn.commit()
             except Exception:
                 log.exception("Failed to log V2 signals")
             finally:
                 if conn:
                     conn.close()
+            return ids
 
         # Run blocking SQLite in thread pool to avoid blocking event loop
-        await asyncio.to_thread(_write)
+        return await asyncio.to_thread(_write)
+
+    @staticmethod
+    def _lookup_token_ids(city: str, market_date: str) -> dict:
+        """Look up condition_id and clob_token_yes/no from market_snapshots.
+
+        Returns {bucket_label: {condition_id, clob_token_yes, clob_token_no}}.
+        One query per city-date, cached by the caller per signal batch.
+        """
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT DISTINCT bucket_label, condition_id, clob_token_yes, clob_token_no
+                FROM market_snapshots
+                WHERE city = ? AND market_date = ?
+                  AND condition_id IS NOT NULL
+                ORDER BY fetch_ts DESC""",
+                [city, market_date],
+            ).fetchall()
+            conn.close()
+            result = {}
+            for r in rows:
+                label = r["bucket_label"]
+                if label not in result:  # keep most recent per bucket
+                    result[label] = {
+                        "condition_id": r["condition_id"],
+                        "clob_token_yes": r["clob_token_yes"],
+                        "clob_token_no": r["clob_token_no"],
+                    }
+            return result
+        except Exception:
+            log.exception("Failed to look up token IDs for %s %s", city, market_date)
+            return {}
 
     async def generate_all_now(self):
         """One-shot: generate signals for all cities and dates. For testing."""
