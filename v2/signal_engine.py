@@ -90,16 +90,32 @@ CREATE TABLE IF NOT EXISTS v2_signals (
     size_usd REAL,
     posterior_mean REAL,
     posterior_std REAL,
-    trigger_event TEXT
+    trigger_event TEXT,
+    local_hour INTEGER,
+    hours_to_peak REAL,
+    local_lead INTEGER,
+    signal_source TEXT DEFAULT 'ols'
 )
 """
+
+# Migration: add columns to existing table (safe to run multiple times)
+_MIGRATE_V2_SIGNALS = [
+    "ALTER TABLE v2_signals ADD COLUMN local_hour INTEGER",
+    "ALTER TABLE v2_signals ADD COLUMN hours_to_peak REAL",
+    "ALTER TABLE v2_signals ADD COLUMN local_lead INTEGER",
+    "ALTER TABLE v2_signals ADD COLUMN signal_source TEXT DEFAULT 'ols'",
+]
+
+# Peak hour for hours_to_peak computation (match V1: config.DEFAULT_PEAK_HOUR_LOCAL)
+_DEFAULT_PEAK_HOUR = 15
 
 
 class SignalEngine:
     """Event-driven signal generator using ModelServer + Redis state."""
 
-    def __init__(self, model_server, redis, bus=None):
+    def __init__(self, model_server, redis, bus=None, oms=None):
         self.model_server = model_server
+        self.oms = oms  # OMS for signal-to-order pipeline (None = signal logging only)
         self.redis = redis
         self.bus = bus
         self._last_run: dict[str, float] = {}  # "city:date" → timestamp
@@ -109,17 +125,39 @@ class SignalEngine:
         self._budget_deployed: float = 0.0
         self._budget_by_city: dict[str, float] = {}  # "city:date" → deployed
         self._budget_date: str = ""  # date when budget was last reset
+        # Observability: per-cycle metrics (reset on each event)
+        self._cycle_metrics: dict[str, int] = {}
+        self._reset_cycle_metrics()
         self._ensure_table()
 
+    def _reset_cycle_metrics(self):
+        """Reset per-cycle counters for observability."""
+        self._cycle_metrics = {
+            "cities_attempted": 0,
+            "cities_processed": 0,
+            "signals_generated": 0,
+            "forecast_miss": 0,
+            "market_miss": 0,
+            "model_miss": 0,
+            "budget_cap": 0,
+            "no_edge": 0,
+        }
+
     def _ensure_table(self):
-        """Create v2_signals table if it doesn't exist."""
+        """Create v2_signals table if it doesn't exist, and migrate new columns."""
         conn = None
         try:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute(_CREATE_V2_SIGNALS)
+            # Migrate: add columns if missing (safe to run on every startup)
+            for stmt in _MIGRATE_V2_SIGNALS:
+                try:
+                    conn.execute(stmt)
+                except sqlite3.OperationalError:
+                    pass  # column already exists
             conn.commit()
         except Exception:
-            log.exception("Failed to create v2_signals table")
+            log.exception("Failed to create/migrate v2_signals table")
         finally:
             if conn:
                 conn.close()
@@ -140,6 +178,7 @@ class SignalEngine:
 
     async def _on_event(self, stream: str, msg_id: str, data: dict):
         """Handle an incoming event — trigger signal generation."""
+        self._reset_cycle_metrics()
         event_type = data.get("type", "")
         city = data.get("city", "")
 
@@ -195,9 +234,34 @@ class SignalEngine:
             except Exception:
                 log.exception("Signal generation failed: %s %s", city, target_date)
 
+        # Per-cycle summary log — distinguishes "no edge" from "system broken"
+        m = self._cycle_metrics
+        if m["cities_attempted"] > 0:
+            has_misses = m["forecast_miss"] + m["market_miss"] + m["model_miss"]
+            level = logging.WARNING if has_misses > 0 else logging.DEBUG
+            log.log(
+                level,
+                "Signal cycle: city=%s trigger=%s cities=%d/%d signals=%d "
+                "forecast_miss=%d market_miss=%d model_miss=%d budget_cap=%d no_edge=%d",
+                city,
+                event_type,
+                m["cities_processed"],
+                m["cities_attempted"],
+                m["signals_generated"],
+                m["forecast_miss"],
+                m["market_miss"],
+                m["model_miss"],
+                m["budget_cap"],
+                m["no_edge"],
+            )
+
     async def _generate_signals(self, city: str, target_date: str, trigger: str):
         """Generate signals for one city+date using Redis state."""
+        self._cycle_metrics["cities_attempted"] += 1
+
         if not self.model_server.is_loaded(city):
+            self._cycle_metrics["model_miss"] += 1
+            log.warning("Model not loaded for %s — skipping signal generation", city)
             return
 
         # Compute lead hours from city's local time
@@ -212,6 +276,11 @@ class SignalEngine:
         if lead_hours > 24:  # D-2+ killed — only trade D-0 and D-1
             return
 
+        # Compute validation metrics (match V1 autoexec.py:549-559)
+        local_hour = now_local.hour
+        peak_dt = target_dt.replace(hour=_DEFAULT_PEAK_HOUR)
+        hours_to_peak = round((peak_dt - now_local).total_seconds() / 3600, 1)
+        local_lead = max(0, delta_days * 24)
         edge_table = INTL_MIN_EDGE if _is_international(city) else MIN_EDGE
         min_edge = edge_table.get(lead_hours, 0.05)
 
@@ -219,6 +288,8 @@ class SignalEngine:
         forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
         forecasts = await self.redis.hgetall(forecast_key)
         if not forecasts:
+            self._cycle_metrics["forecast_miss"] += 1
+            log.warning("No forecast data in Redis for %s %s — skipping", city, target_date)
             return
 
         # Convert string values to float
@@ -230,6 +301,8 @@ class SignalEngine:
                 continue
 
         if not forecasts_f:
+            self._cycle_metrics["forecast_miss"] += 1
+            log.warning("All forecast values unparseable for %s %s", city, target_date)
             return
 
         # Load ensemble spread from Redis
@@ -246,6 +319,8 @@ class SignalEngine:
         market_key = v2cfg.KEY_MARKET.format(city=city, date=target_date)
         market_prices = await self.redis.hgetall(market_key)
         if not market_prices:
+            self._cycle_metrics["market_miss"] += 1
+            log.warning("No market prices in Redis for %s %s — market inactive?", city, target_date)
             return
 
         # Build bucket list from market data
@@ -275,31 +350,70 @@ class SignalEngine:
         if not buckets:
             return
 
-        # Run model prediction
+        # Run model prediction — Strategy G routing
         model_buckets = [(b["label"], b["lo"], b["hi"]) for b in buckets]
+        signal_source = self.model_server.primary_model(city)
+
         try:
-            prediction = self.model_server.predict(
-                city,
-                forecasts_f,
-                target_date,
-                lead_hours,
-                ensemble_spread=ensemble_spread,
-                buckets=model_buckets,
-            )
+            if signal_source == "xgb":
+                prediction = self.model_server.predict_xgb(
+                    city,
+                    forecasts_f,
+                    target_date,
+                    lead_hours,
+                    ensemble_spread=ensemble_spread,
+                    buckets=model_buckets,
+                )
+            else:
+                prediction = self.model_server.predict(
+                    city,
+                    forecasts_f,
+                    target_date,
+                    lead_hours,
+                    ensemble_spread=ensemble_spread,
+                    buckets=model_buckets,
+                )
         except Exception:
-            log.exception("Prediction failed: %s %s", city, target_date)
+            log.exception("Prediction failed (%s): %s %s", signal_source, city, target_date)
             return
 
-        # Compute signals
-        bankroll = config.BANKROLL
+        # Shadow model: run the non-primary for comparison logging
+        shadow_source = "xgb" if signal_source == "ols" else "ols"
+        shadow_prediction = None
+        try:
+            if shadow_source == "xgb" and self.model_server.xgb_loaded():
+                shadow_prediction = self.model_server.predict_xgb(
+                    city,
+                    forecasts_f,
+                    target_date,
+                    lead_hours,
+                    ensemble_spread=ensemble_spread,
+                    buckets=model_buckets,
+                )
+            elif shadow_source == "ols" and self.model_server.is_loaded(city):
+                shadow_prediction = self.model_server.predict(
+                    city,
+                    forecasts_f,
+                    target_date,
+                    lead_hours,
+                    ensemble_spread=ensemble_spread,
+                    buckets=model_buckets,
+                )
+        except Exception:
+            pass  # Shadow failure is not critical
+
+        # Compute signals — use effective bankroll (fixed or compounding)
+        from v2.bankroll import effective_bankroll
+
+        bankroll = effective_bankroll()
         city_tier = _get_city_tier(city)
         policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
 
         max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
         is_intl = _is_international(city)
 
-        # P5: Reset budget tracking daily
-        today_str = date.today().isoformat()
+        # P5: Reset budget tracking daily (ET timezone, matches V1)
+        today_str = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
         if self._budget_date != today_str:
             self._budget_deployed = 0.0
             self._budget_by_city.clear()
@@ -308,6 +422,7 @@ class SignalEngine:
         # P5: Portfolio budget gate
         max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
         if self._budget_deployed >= max_portfolio:
+            self._cycle_metrics["budget_cap"] += 1
             return
 
         # P5: Per-city budget
@@ -316,6 +431,7 @@ class SignalEngine:
         city_key = f"{city}:{target_date}"
         city_deployed = self._budget_by_city.get(city_key, 0.0)
         if city_deployed >= city_budget:
+            self._cycle_metrics["budget_cap"] += 1
             return
 
         signals = []
@@ -418,7 +534,12 @@ class SignalEngine:
         signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
         signals = signals[:_MAX_SIGNALS_PER_CITY_DATE]
 
+        self._cycle_metrics["cities_processed"] += 1
+        if not signals:
+            self._cycle_metrics["no_edge"] += 1
+
         if signals:
+            self._cycle_metrics["signals_generated"] += len(signals)
             # P2: Record emitted signals for dedup
             for s in signals:
                 dedup_key = f"{city}:{target_date}:{s['bucket']}:{s['side']}"
@@ -440,7 +561,90 @@ class SignalEngine:
                 signals[0]["bucket"],
                 signals[0]["edge"] * 100,
             )
-            await self._log_signals(city, target_date, lead_hours, signals, prediction, trigger)
+            await self._log_signals(
+                city,
+                target_date,
+                lead_hours,
+                signals,
+                prediction,
+                trigger,
+                local_hour=local_hour,
+                hours_to_peak=hours_to_peak,
+                local_lead=local_lead,
+                signal_source=signal_source,
+            )
+
+            # Dispatch to OMS (signal → order pipeline)
+            if self.oms is not None:
+                for s in signals:
+                    mkt_yes = s["mkt_prob"]
+                    entry_price = mkt_yes if s["side"] == "YES" else (1.0 - mkt_yes)
+
+                    try:
+                        await self.oms.on_signal(
+                            {
+                                "city": city,
+                                "market_date": target_date,
+                                "bucket": s["bucket"],
+                                "side": s["side"],
+                                "price": entry_price,
+                                "size_usd": s["size_usd"],
+                                "edge": s["edge"],
+                                "signal_source": signal_source,
+                                "lead_hours": lead_hours,
+                                "local_hour": local_hour,
+                                "hours_to_peak": hours_to_peak,
+                                "ensemble_spread": ensemble_spread,
+                            }
+                        )
+                    except Exception:
+                        log.exception("OMS dispatch failed: %s %s %s", city, s["bucket"], s["side"])
+
+            # Log shadow signals (non-primary model, for comparison monitoring)
+            # Shadow skips budget/dedup gates — logs best signals for offline analysis
+            if shadow_prediction:
+                shadow_sigs = []
+                for b in buckets:
+                    sp = shadow_prediction["bucket_probs"].get(b["label"], 0.0)
+                    mp = b["yes_price"]
+                    se = sp - mp
+                    if abs(se) < min_edge or mp <= _RESOLVED_MKT_FLOOR or mp >= _RESOLVED_MKT_CEIL:
+                        continue
+                    sk = kelly_fraction(max(0.001, min(0.999, sp)), mp)
+                    ss = "YES" if sk > 0.001 else ("NO" if sk < -0.001 else "PASS")
+                    if ss == "PASS":
+                        continue
+                    ec = mp if ss == "YES" else (1.0 - mp)
+                    sz = tier_cap(ss, ec, abs(sk) * bankroll, bankroll)
+                    if sz < _MIN_SIZE_USD:
+                        continue
+                    shadow_sigs.append(
+                        {
+                            "bucket": b["short"],
+                            "label": b["label"],
+                            "side": ss,
+                            "our_prob": round(sp, 4),
+                            "mkt_prob": round(mp, 4),
+                            "edge": round(se, 4),
+                            "kelly": round(sk, 4),
+                            "size_usd": round(sz, 2),
+                        }
+                    )
+                shadow_sigs.sort(key=lambda s: abs(s["edge"]), reverse=True)
+                shadow_sigs = shadow_sigs[:_MAX_SIGNALS_PER_CITY_DATE]
+                if shadow_sigs:
+                    await self._log_signals(
+                        city,
+                        target_date,
+                        lead_hours,
+                        shadow_sigs,
+                        shadow_prediction,
+                        f"shadow_{trigger}",
+                        local_hour=local_hour,
+                        hours_to_peak=hours_to_peak,
+                        local_lead=local_lead,
+                        signal_source=shadow_source,
+                    )
 
     async def _generate_intraday_signals(self, city: str, target_date: str):
         """Generate intraday narrowed signals for D-0 using station obs from Redis.
@@ -674,12 +878,43 @@ class SignalEngine:
                 signals[0]["bucket"],
                 signals[0]["edge"] * 100,
             )
+            # Compute intraday validation metrics
+            tz = ZoneInfo(config.CITIES[city]["tz"])
+            now_local = datetime.now(tz)
+            intra_local_hour = now_local.hour
+            intra_peak_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(
+                hour=_DEFAULT_PEAK_HOUR, tzinfo=tz
+            )
+            intra_hours_to_peak = round((intra_peak_dt - now_local).total_seconds() / 3600, 1)
+
             await self._log_signals(
-                city, target_date, 0, signals, prediction, f"intraday(max={max_so_far:.1f})"
+                city,
+                target_date,
+                0,
+                signals,
+                prediction,
+                f"intraday(max={max_so_far:.1f})",
+                local_hour=intra_local_hour,
+                hours_to_peak=intra_hours_to_peak,
+                local_lead=0,
+                signal_source="ols",
             )
 
-    async def _log_signals(self, city, target_date, lead_hours, signals, prediction, trigger):
-        """Write signals to v2_signals table for Phase 1 validation."""
+    async def _log_signals(
+        self,
+        city,
+        target_date,
+        lead_hours,
+        signals,
+        prediction,
+        trigger,
+        *,
+        local_hour=None,
+        hours_to_peak=None,
+        local_lead=None,
+        signal_source="ols",
+    ):
+        """Write signals to v2_signals table."""
         ts = datetime.now(timezone.utc).isoformat()
         rows = [
             (
@@ -697,6 +932,10 @@ class SignalEngine:
                 prediction["posterior_mean"],
                 prediction["posterior_std"],
                 trigger,
+                local_hour,
+                hours_to_peak,
+                local_lead,
+                signal_source,
             )
             for s in signals
         ]
@@ -705,11 +944,13 @@ class SignalEngine:
             conn = None
             try:
                 conn = sqlite3.connect(config.DB_PATH)
+                conn.execute("PRAGMA busy_timeout=5000")
                 conn.executemany(
                     "INSERT INTO v2_signals "
                     "(ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, "
-                    "edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event, "
+                    "local_hour, hours_to_peak, local_lead, signal_source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     rows,
                 )
                 conn.commit()

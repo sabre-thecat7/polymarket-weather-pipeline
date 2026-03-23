@@ -16,9 +16,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from models.bayesian_temp import BayesianTempModel
+from models.xgboost_temp import XGBoostTempModel
 from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
+
+# XGB retrains weekly (Sunday). OLS retrains every TRAINER_INTERVAL (6h).
+_XGB_RETRAIN_DAY = 6  # 0=Mon, 6=Sun
 
 
 def _fit_city(city: str) -> dict | None:
@@ -107,10 +111,40 @@ async def train_city(redis, bus, city: str) -> bool:
     return True
 
 
-async def trainer_loop(redis, bus):
-    """Background loop: fit all cities periodically."""
+def _fit_xgb() -> bool:
+    """Retrain global XGBoost model (sync, runs in thread pool)."""
+    try:
+        model = XGBoostTempModel(use_wu=config.WU_TRAIN_ENABLED)
+        model.fit()
+        model.save_state()
+        log.info(
+            "XGB retrained: N=%d, residual_std=%.2f, MAE=%.2f",
+            model.n_samples,
+            model.residual_std,
+            model.train_metrics.get("mae", 0),
+        )
+        return True
+    except Exception:
+        log.exception("XGB retrain failed")
+        return False
+
+
+async def retrain_xgb(model_server):
+    """Retrain XGB in thread pool, then hot-reload into ModelServer."""
+    ok = await asyncio.to_thread(_fit_xgb)
+    if ok and model_server is not None:
+        model_server.load_xgb()
+        log.info("XGB hot-reloaded into ModelServer")
+    return ok
+
+
+async def trainer_loop(redis, bus, model_server=None):
+    """Background loop: fit OLS every 6h, XGB weekly on Sunday."""
+    last_xgb_retrain = None
+
     while True:
-        log.info("Starting model training cycle for %d cities", len(config.CITIES))
+        # ── OLS: every cycle (6h) ──
+        log.info("Starting OLS training cycle for %d cities", len(config.CITIES))
         fitted = 0
         failed = []
         for city_name in config.CITIES:
@@ -118,7 +152,6 @@ async def trainer_loop(redis, bus):
                 fitted += 1
             else:
                 failed.append(city_name)
-            # Small delay between cities to avoid CPU spikes
             await asyncio.sleep(1)
 
         if failed:
@@ -129,9 +162,18 @@ async def trainer_loop(redis, bus):
                 ", ".join(failed),
             )
         else:
-            log.info(
-                "Training cycle complete: %d/%d cities fitted",
-                fitted,
-                len(config.CITIES),
-            )
+            log.info("Training cycle complete: %d/%d cities fitted", fitted, len(config.CITIES))
+
+        # ── XGB: weekly on Sunday ──
+        now = datetime.now(timezone.utc)
+        is_retrain_day = now.weekday() == _XGB_RETRAIN_DAY
+        already_retrained_today = (
+            last_xgb_retrain is not None and last_xgb_retrain.date() == now.date()
+        )
+
+        if is_retrain_day and not already_retrained_today:
+            log.info("Sunday XGB retrain triggered")
+            if await retrain_xgb(model_server):
+                last_xgb_retrain = now
+
         await asyncio.sleep(v2cfg.TRAINER_INTERVAL)

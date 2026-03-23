@@ -1,0 +1,461 @@
+"""V2 Order Management System (#30).
+
+Tracks every order through its lifecycle:
+  Signal → NEW → SENT → ACKED → PARTIAL → FILLED → RESOLVED
+                  │       │
+                  ▼       ▼
+               REJECTED  CANCELLED
+
+Receives signals from signal engine via direct call (same process).
+Dry mode: full pipeline, skip post_order(). Live mode: real CLOB orders.
+"""
+
+import asyncio
+import enum
+import logging
+import os
+import sqlite3
+import sys
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config
+
+log = logging.getLogger(__name__)
+
+
+# ── Order State Machine ──────────────────────────────────────
+
+
+class OrderState(enum.Enum):
+    """Order lifecycle states."""
+
+    NEW = "new"  # Signal passed risk gate, order created
+    SENT = "sent"  # post_order() called to CLOB API
+    ACKED = "acked"  # CLOB responded with order_id
+    PARTIAL = "partial"  # Some shares filled, order still open
+    FILLED = "filled"  # All shares filled
+    RESOLVED = "resolved"  # Market settled, P&L computed
+    REJECTED = "rejected"  # Pre-flight or risk gate failed
+    CANCELLED = "cancelled"  # Removed from book (timeout, manual, reprice)
+
+
+# Valid state transitions — {from_state: {allowed_to_states}}
+_TRANSITIONS: dict[OrderState, set[OrderState]] = {
+    OrderState.NEW: {OrderState.SENT, OrderState.REJECTED},
+    OrderState.SENT: {OrderState.ACKED, OrderState.REJECTED, OrderState.CANCELLED},
+    OrderState.ACKED: {OrderState.PARTIAL, OrderState.FILLED, OrderState.CANCELLED},
+    OrderState.PARTIAL: {OrderState.FILLED, OrderState.CANCELLED},
+    OrderState.FILLED: {OrderState.RESOLVED},
+    OrderState.RESOLVED: set(),  # terminal
+    OrderState.REJECTED: set(),  # terminal
+    OrderState.CANCELLED: set(),  # terminal
+}
+
+
+def validate_transition(from_state: OrderState, to_state: OrderState) -> bool:
+    """Check if a state transition is valid. Returns True if allowed."""
+    allowed = _TRANSITIONS.get(from_state, set())
+    return to_state in allowed
+
+
+def transition(from_state: OrderState, to_state: OrderState) -> OrderState:
+    """Perform a state transition. Raises ValueError if invalid."""
+    if not validate_transition(from_state, to_state):
+        raise ValueError(
+            f"Invalid transition: {from_state.value} → {to_state.value}. "
+            f"Allowed: {', '.join(s.value for s in _TRANSITIONS.get(from_state, set())) or 'none (terminal)'}"
+        )
+    return to_state
+
+
+# ── Schema ───────────────────────────────────────────────────
+
+_CREATE_V2_ORDERS = """
+CREATE TABLE IF NOT EXISTS v2_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    signal_id INTEGER,
+    city TEXT NOT NULL,
+    market_date TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    side TEXT NOT NULL,
+    price REAL NOT NULL,
+    size_usd REAL NOT NULL,
+    shares REAL,
+    edge REAL,
+    signal_source TEXT,
+    status TEXT NOT NULL DEFAULT 'new',
+    clob_order_id TEXT,
+    condition_id TEXT,
+    clob_token_id TEXT,
+    lead_hours INTEGER,
+    local_hour INTEGER,
+    hours_to_peak REAL,
+    mode TEXT NOT NULL DEFAULT 'dry',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (signal_id) REFERENCES v2_signals(id)
+)
+"""
+
+_CREATE_V2_FILLS = """
+CREATE TABLE IF NOT EXISTS v2_fills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL,
+    fill_ts TEXT NOT NULL,
+    shares_filled REAL NOT NULL,
+    fill_price REAL NOT NULL,
+    cumulative_filled REAL,
+    FOREIGN KEY (order_id) REFERENCES v2_orders(id)
+)
+"""
+
+_CREATE_V2_POSITIONS = """
+CREATE TABLE IF NOT EXISTS v2_positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL,
+    city TEXT NOT NULL,
+    market_date TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    side TEXT NOT NULL,
+    entry_price REAL NOT NULL,
+    shares REAL NOT NULL,
+    cost_basis REAL NOT NULL,
+    exit_strategy TEXT,
+    tp_activation REAL,
+    tp_pullback REAL,
+    tp_take_pct REAL,
+    trail_peak REAL,
+    tp_activated INTEGER DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    exit_price REAL,
+    exit_ts TEXT,
+    pnl REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (order_id) REFERENCES v2_orders(id)
+)
+"""
+
+_CREATE_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_v2_orders_status ON v2_orders(status)",
+    "CREATE INDEX IF NOT EXISTS idx_v2_orders_city_date ON v2_orders(city, market_date)",
+    "CREATE INDEX IF NOT EXISTS idx_v2_orders_signal ON v2_orders(signal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_v2_positions_status ON v2_positions(status)",
+    "CREATE INDEX IF NOT EXISTS idx_v2_fills_order ON v2_fills(order_id)",
+]
+
+
+# ── OMS Core ─────────────────────────────────────────────────
+
+
+class OMS:
+    """Order Management System — signal to order pipeline."""
+
+    def __init__(self, exchange=None, mode: str = "dry", risk_gate=None, position_manager=None):
+        """
+        Args:
+            exchange: Exchange adapter for CLOB API calls. None in dry mode.
+            mode: "dry" (skip post_order) or "live" (real orders)
+            risk_gate: RiskGate instance for pre-trade checks. None = no gate.
+            position_manager: PositionManager for creating positions on fill.
+        """
+        self.exchange = exchange
+        self.mode = mode
+        self.risk_gate = risk_gate
+        self.position_manager = position_manager
+        self._ensure_tables()
+
+    def _ensure_tables(self):
+        """Create v2_orders/fills/positions tables if they don't exist."""
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(_CREATE_V2_ORDERS)
+            conn.execute(_CREATE_V2_FILLS)
+            conn.execute(_CREATE_V2_POSITIONS)
+            for idx in _CREATE_INDEXES:
+                conn.execute(idx)
+            conn.commit()
+        except Exception:
+            log.exception("Failed to create OMS tables")
+        finally:
+            if conn:
+                conn.close()
+
+    async def on_signal(self, signal: dict) -> dict | None:
+        """Process a signal from the signal engine.
+
+        Creates a v2_orders row, then either simulates fill (dry) or
+        places a real CLOB order (live).
+
+        Args:
+            signal: dict with keys: signal_id, city, market_date, bucket, side,
+                    price, size_usd, edge, signal_source, lead_hours, local_hour,
+                    hours_to_peak, condition_id, clob_token_id
+
+        Returns:
+            Order dict with id and status, or None if rejected.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        entry_price = signal.get("price", 0)
+        size = signal.get("size_usd", 0)
+
+        # Pre-trade risk gate
+        if self.risk_gate is not None:
+            passed, reason, size_mult = self.risk_gate.check(
+                signal,
+                bid=signal.get("bid", 0),
+                ask=signal.get("ask", 0),
+                data_ts=signal.get("data_ts", ""),
+                ensemble_spread=signal.get("ensemble_spread"),
+            )
+            if not passed:
+                # Log rejected order for audit trail
+                reject_order = {
+                    "signal_id": signal.get("signal_id"),
+                    "city": signal.get("city", ""),
+                    "market_date": signal.get("market_date", ""),
+                    "bucket": signal.get("bucket", ""),
+                    "side": signal.get("side", ""),
+                    "price": entry_price,
+                    "size_usd": size,
+                    "shares": 0,
+                    "edge": signal.get("edge"),
+                    "signal_source": signal.get("signal_source", "ols"),
+                    "status": OrderState.REJECTED.value,
+                    "mode": self.mode,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                await asyncio.to_thread(self._insert_order, reject_order)
+                return None
+
+            # Apply size adjustment from risk gate (e.g., spread sizing)
+            size = round(size * size_mult, 2)
+
+        shares = size / entry_price if entry_price > 0 else 0
+
+        # Create order in NEW state
+        order = {
+            "signal_id": signal.get("signal_id"),
+            "city": signal["city"],
+            "market_date": signal["market_date"],
+            "bucket": signal["bucket"],
+            "side": signal["side"],
+            "price": entry_price,
+            "size_usd": size,
+            "shares": shares,
+            "edge": signal.get("edge"),
+            "signal_source": signal.get("signal_source", "ols"),
+            "status": OrderState.NEW.value,
+            "condition_id": signal.get("condition_id"),
+            "clob_token_id": signal.get("clob_token_id"),
+            "lead_hours": signal.get("lead_hours"),
+            "local_hour": signal.get("local_hour"),
+            "hours_to_peak": signal.get("hours_to_peak"),
+            "mode": self.mode,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+        # Persist to DB
+        order_id = await asyncio.to_thread(self._insert_order, order)
+        if order_id is None:
+            return None
+        order["id"] = order_id
+
+        if self.mode == "dry":
+            # Dry mode: simulate full lifecycle → SENT → ACKED → FILLED
+            await self._simulate_dry_fill(order)
+        else:
+            # Live mode: place real order via Exchange adapter
+            await self._place_live_order(order)
+
+        return order
+
+    def _insert_order(self, order: dict) -> int | None:
+        """Insert order into v2_orders. Returns order ID."""
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            cur = conn.execute(
+                """INSERT INTO v2_orders
+                (ts, signal_id, city, market_date, bucket, side, price, size_usd,
+                 shares, edge, signal_source, status, condition_id, clob_token_id,
+                 lead_hours, local_hour, hours_to_peak, mode, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    order["created_at"],
+                    order["signal_id"],
+                    order["city"],
+                    order["market_date"],
+                    order["bucket"],
+                    order["side"],
+                    order["price"],
+                    order["size_usd"],
+                    order["shares"],
+                    order["edge"],
+                    order["signal_source"],
+                    order["status"],
+                    order["condition_id"],
+                    order["clob_token_id"],
+                    order["lead_hours"],
+                    order["local_hour"],
+                    order["hours_to_peak"],
+                    order["mode"],
+                    order["created_at"],
+                    order["updated_at"],
+                ],
+            )
+            conn.commit()
+            return cur.lastrowid
+        except Exception:
+            log.exception("Failed to insert order")
+            return None
+        finally:
+            if conn:
+                conn.close()
+
+    async def _simulate_dry_fill(self, order: dict):
+        """Simulate full lifecycle for dry mode: NEW → SENT → ACKED → FILLED."""
+        order_id = order["id"]
+
+        # NEW → SENT (simulate)
+        transition(OrderState.NEW, OrderState.SENT)
+        # SENT → ACKED (simulate)
+        transition(OrderState.SENT, OrderState.ACKED)
+        # ACKED → FILLED (simulate instant fill)
+        transition(OrderState.ACKED, OrderState.FILLED)
+
+        order["status"] = OrderState.FILLED.value
+        await asyncio.to_thread(self._update_order_status, order_id, OrderState.FILLED)
+
+        # Record simulated fill
+        await asyncio.to_thread(self._insert_fill, order_id, order["shares"], order["price"])
+
+        # Create position from filled order
+        if self.position_manager:
+            await asyncio.to_thread(self.position_manager.create_position, order)
+
+        log.debug(
+            "Dry order filled: %s %s %s %s $%.0f",
+            order["city"],
+            order["market_date"],
+            order["bucket"],
+            order["side"],
+            order["size_usd"],
+        )
+
+    async def _place_live_order(self, order: dict):
+        """Place a real order via Exchange adapter."""
+        if self.exchange is None:
+            log.error("Live mode but no Exchange adapter — order %d rejected", order["id"])
+            await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+            order["status"] = OrderState.REJECTED.value
+            return
+
+        # NEW → SENT
+        transition(OrderState.NEW, OrderState.SENT)
+        await asyncio.to_thread(self._update_order_status, order["id"], OrderState.SENT)
+
+        try:
+            clob_response = await self.exchange.place_order(
+                token_id=order["clob_token_id"],
+                side=order["side"],
+                price=order["price"],
+                size=order["size_usd"],
+            )
+
+            if clob_response and clob_response.get("orderID"):
+                # SENT → ACKED
+                transition(OrderState.SENT, OrderState.ACKED)
+                order["clob_order_id"] = clob_response["orderID"]
+                order["status"] = OrderState.ACKED.value
+                await asyncio.to_thread(
+                    self._update_order_acked,
+                    order["id"],
+                    clob_response["orderID"],
+                )
+                log.info(
+                    "Live order ACKED: %s %s %s %s $%.0f → %s",
+                    order["city"],
+                    order["market_date"],
+                    order["bucket"],
+                    order["side"],
+                    order["size_usd"],
+                    clob_response["orderID"],
+                )
+            else:
+                # SENT → REJECTED
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                log.warning("Live order rejected by CLOB: %s", clob_response)
+
+        except Exception:
+            log.exception("Failed to place live order %d", order["id"])
+            transition(OrderState.SENT, OrderState.REJECTED)
+            order["status"] = OrderState.REJECTED.value
+            await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+
+    def _update_order_status(self, order_id: int, new_status: OrderState):
+        """Update order status in DB."""
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                [new_status.value, datetime.now(timezone.utc).isoformat(), order_id],
+            )
+            conn.commit()
+        except Exception:
+            log.exception("Failed to update order %d status to %s", order_id, new_status.value)
+        finally:
+            if conn:
+                conn.close()
+
+    def _update_order_acked(self, order_id: int, clob_order_id: str):
+        """Update order with CLOB order ID and ACKED status."""
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "UPDATE v2_orders SET status = ?, clob_order_id = ?, updated_at = ? WHERE id = ?",
+                [
+                    OrderState.ACKED.value,
+                    clob_order_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    order_id,
+                ],
+            )
+            conn.commit()
+        except Exception:
+            log.exception("Failed to ACK order %d", order_id)
+        finally:
+            if conn:
+                conn.close()
+
+    def _insert_fill(self, order_id: int, shares: float, price: float):
+        """Record a fill event in v2_fills."""
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
+                VALUES (?, ?, ?, ?, ?)""",
+                [order_id, datetime.now(timezone.utc).isoformat(), shares, price, shares],
+            )
+            conn.commit()
+        except Exception:
+            log.exception("Failed to insert fill for order %d", order_id)
+        finally:
+            if conn:
+                conn.close()

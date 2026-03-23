@@ -221,18 +221,9 @@ class ClobWebsocket:
                 log.warning("Redis write failed for price change %s", asset_id)
                 continue
 
-            # Publish price event to stream
-            if self.bus:
-                await self.bus.publish(
-                    v2cfg.STREAM_BOOK.format(token_id=asset_id),
-                    {
-                        "type": "price_update",
-                        "asset_id": asset_id,
-                        "best_bid": str(best_bid),
-                        "best_ask": str(best_ask),
-                        "mid": str(mid) if mid else "",
-                    },
-                )
+            # Book stream writes removed (2026-03-21): zero consumer groups,
+            # 120MB dead weight. Price data served via KEY_PRICES hash above.
+            # Re-add with MAXLEN 100 if Wave 7 execution layer needs tick history.
 
     async def refresh_subscriptions(self):
         """Re-check active tokens and subscribe to any new ones."""

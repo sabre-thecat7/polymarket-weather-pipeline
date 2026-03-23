@@ -580,10 +580,11 @@ V1 collectors keep running. V2 async collectors run in parallel (dual-write).
 - **Status**: COMPLETE (2026-03-12)
 - **Result**: All 15 international cities collect, store, model, and predict in native °C. DB has parallel `_c` columns (`max_temp_c`, `high_c`). Collectors dual-write (°C native + °F backward compat). Model reads via COALESCE. `parse_bucket_boundaries()` returns native units. Migration script: `scripts/migrate_celsius_columns.py`.
 
-### #29. Validate V2 Phase 2 — IN PROGRESS
+### #29. Validate V2 Phase 2 — COMPLETE ✅
 - **Priority**: CRITICAL — gates Phase 3
 - **Blocked by**: #26 ✅, #27 ✅, #28 ✅
-- **Status**: 48h parallel run started 2026-03-20 14:45 UTC. Target sign-off: 2026-03-22 ~15:00 UTC.
+- **Status**: PASSED 2026-03-22. All 4 collectors validated over 48h, 15/15 Redis spot-checks passed.
+- **Incident (2026-03-21)**: DB corruption recovered via `.recover`. Redis TTL gap fixed (sync bridge safety net). Book streams removed (120MB→3MB). Signal engine observability added. See `REDIS_ISSUES_2026-03-21.md`.
 - **Validation script**: `python -m scripts.validate_v2_collectors --hours 48` (PR #7)
 - **First cycle results** (2026-03-20 14:45 UTC):
   - Forecast: 666 rows, 21/21 cities ✓
@@ -603,13 +604,12 @@ V1 collectors keep running. V2 async collectors run in parallel (dual-write).
 
 V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US + XGB-INTL) wired into OMS.
 
-### #30. Build Order Management System (OMS) with state machine
+### #30. Build Order Management System (OMS) with state machine — COMPLETE ✅
 - **Priority**: CRITICAL
 - **Blocked by**: #25 ✅
-- **Action**: Order lifecycle: NEW → SENT → ACKED → PARTIAL → FILLED/CANCELLED. Track all orders with trace IDs (`signal_id` → `order_id` → `fill_id` → `position_id`). Handle partial fills. Dry-run mode first.
-- **Region routing**: Route signals to OLS or XGB model based on city region (Strategy G). US cities → OLS (lotto+core only), INTL cities → XGB (all tiers). Config: `REGION_ROUTING=True`. See docs/STRATEGY_ANALYSIS_2026-03-20.md.
-- **Config changes**: Kill D-2 (`MAX_LEAD_HOURS=36`), kill OLS expensive (`OLS_MAX_PRICE=0.50`), forecast drift D-1 gate (`FORECAST_DRIFT_D1_GATE=3.0`).
-- **Note**: Must add INTL hours-to-peak gate + validation metrics (`local_hour`, `hours_to_peak`, `local_lead`) to V2 execution path. V2 signal_engine currently logs to `v2_signals` without these columns. V1 has them on all 5 `execute_signal` call sites as of 2026-03-18b.
+- **Status**: DONE 2026-03-22. Pre-#30 prep (signal schema + XGB in ModelServer) + OMS core built.
+- **Built**: `v2/oms.py` (state machine, signal→order, dry/live mode), `v2/exchange.py` (CLOB adapter), Strategy G routing in signal engine (OLS-US/XGB-INTL + shadow), v2_signals schema extended (4 columns), XGB weekly retrain in model_trainer.
+- **Verified**: 79 dry orders flowing, 16 unit tests (state transitions + dry mode safety), Strategy G routing confirmed (xgb for INTL, ols for US + shadows).
 
 ### #31. Build execution algorithms (taker, limit, iceberg)
 - **Priority**: HIGH
@@ -621,17 +621,14 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
   - Large size → IcebergOrder
 - Build local order book mirror from websocket (L2, best bid/ask, spread, depth, impact price).
 
-### #32. Build real-time position management (Redis-backed TP/SL)
+### #32+#33. Position Management + Risk Gate — IN PROGRESS
 - **Priority**: CRITICAL
-- **Blocked by**: #22, #30
-- **Action**: Event-driven: on fill → create position with TP/SL, sync to Redis + SQLite. On price update → mark-to-market, check TP (60% edge → sell 75%), trailing stop (ratchet on new highs), SL (50% loss → full exit). Replaces V1 polling.
-
-### #33. Build pre-trade risk gate (in-memory, V2)
-- **Priority**: CRITICAL
-- **Blocked by**: #20, #13, #14, #15
-- **Action**: In-memory checks (<1ms): daily loss, max positions, SL cooldown, portfolio exposure, per-city budget, spread, dedup/add-on, stale data (<30s). All reads from Redis. Incorporates per-position cap (#13), correlation discount (#15), staleness (#14).
-- **Ensemble spread sizing modifier**: Full size when spread 6-10°F (sweet spot, +$24K historically). 50% size outside sweet spot. NWP model range > 15°F → skip expensive tier. See docs/STRATEGY_ANALYSIS_2026-03-20.md Section 5.
-- **Known gap (2026-03-15)**: Intraday position management bypasses per-city budget check. Counter-orders placed after exits can exceed city budget (Miami Mar 15: $460 > $400). Wire intraday orders through risk gate when built.
+- **Blocked by**: #30 ✅
+- **Building together**: Risk gate needs effective bankroll from compounding. Position exits feed realized P&L back to bankroll. Full loop: signal → risk gate → order → position → exit → P&L → bankroll.
+- **#33 Risk gate**: Pre-trade checks (<1ms): daily_loss_cap, max_positions, bid_ask_spread, stale_data, ensemble_spread_sizing. WARNING logs on every rejection.
+- **#32 Position mgmt**: Hybrid exit (3 trail segments + hold default + emergency). Position created on fill, resolved at binary outcome. P&L logged.
+- **Compounding**: Optional toggle (`COMPOUNDING=True|False`). When True, effective_bankroll grows with realized P&L. When False, fixed at BANKROLL_START.
+- **Exit strategy corrected (2026-03-21)**: Hold-to-resolution is optimal for binary markets. Selective trailing TP only on 3 low-WR segments. See WAVE7_DESIGN.md #32.
 
 ### #34. Validate V2 Phase 3
 - **Priority**: CRITICAL — gates Phase 4

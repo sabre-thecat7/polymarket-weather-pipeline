@@ -108,7 +108,26 @@ async def main(
     # 4. Start components
     bridge = SyncBridge(redis, bus)
     ws_client = ClobWebsocket(redis, bus)
-    signal_engine = SignalEngine(model_server, redis, bus)
+
+    # OMS: dry mode by default, live mode via V2_TRADE_MODE env var
+    trade_mode = os.environ.get("V2_TRADE_MODE", "dry")
+    exchange = None
+    if trade_mode == "live":
+        from v2.exchange import Exchange
+
+        exchange = Exchange()
+        log.info("V2 OMS: LIVE mode — real CLOB orders will be placed")
+    else:
+        log.info("V2 OMS: DRY mode — orders simulated, no CLOB calls")
+
+    from v2.oms import OMS
+    from v2.position_manager import PositionManager
+    from v2.risk_gate import RiskGate
+
+    risk_gate = RiskGate()
+    pos_mgr = PositionManager()
+    oms = OMS(exchange=exchange, mode=trade_mode, risk_gate=risk_gate, position_manager=pos_mgr)
+    signal_engine = SignalEngine(model_server, redis, bus, oms=oms)
     poller = SmartPoller()
 
     tasks = [
@@ -117,7 +136,9 @@ async def main(
         asyncio.create_task(_heartbeat_loop(redis), name="heartbeat"),
     ]
 
-    # Collectors replace the sync bridge — run one or the other
+    # Collectors + sync bridge both run — collectors fetch from APIs,
+    # sync bridge re-hydrates Redis from SQLite as a safety net when
+    # smart poller has nothing to fetch and TTLs expire (see REDIS_ISSUES_2026-03-21.md)
     if not skip_collectors:
         tasks.extend(
             [
@@ -129,13 +150,16 @@ async def main(
                 asyncio.create_task(run_market_collector(redis, bus), name="collector_market"),
             ]
         )
-        log.info("V2 collectors active — sync bridge disabled")
     else:
-        tasks.append(asyncio.create_task(bridge.run(), name="sync_bridge"))
-        log.info("V2 collectors disabled — sync bridge active")
+        log.info("V2 collectors disabled")
+    # Sync bridge always runs — prevents forecast/ensemble TTL blackouts
+    tasks.append(asyncio.create_task(bridge.run(), name="sync_bridge"))
+    log.info("V2 sync bridge active (safety net for Redis TTL gaps)")
 
     if not skip_trainer:
-        tasks.append(asyncio.create_task(trainer_loop(redis, bus), name="trainer"))
+        tasks.append(
+            asyncio.create_task(trainer_loop(redis, bus, model_server=model_server), name="trainer")
+        )
 
     if not skip_ws:
         tasks.append(asyncio.create_task(ws_client.run(), name="clob_ws"))
@@ -171,10 +195,10 @@ async def main(
         task_factories["collector_station"] = lambda: run_station_collector(redis, bus)
         task_factories["collector_ensemble"] = lambda: run_ensemble_collector(redis, bus)
         task_factories["collector_market"] = lambda: run_market_collector(redis, bus)
-    else:
-        task_factories["sync_bridge"] = lambda: bridge.run()
+    # Sync bridge always registered (runs alongside collectors as safety net)
+    task_factories["sync_bridge"] = lambda: bridge.run()
     if not skip_trainer:
-        task_factories["trainer"] = lambda: trainer_loop(redis, bus)
+        task_factories["trainer"] = lambda: trainer_loop(redis, bus, model_server=model_server)
     if not skip_ws:
         task_factories["clob_ws"] = lambda: ws_client.run()
         task_factories["ws_refresh"] = lambda: ws_refresh_loop(ws_client)

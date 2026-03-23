@@ -99,15 +99,22 @@ Exploits HRRR 12z model release (~10am ET) before markets adjust.
 
 ## Exit Strategy
 
-Core design is NOT hold-to-resolution. Active management:
+> **CORRECTED 2026-03-22**: Previous trailing TP analysis ($154K) was inflated by a timestamp
+> bug (ET vs UTC comparison). Corrected simulation on 6 dates (518 orders) shows **hold to
+> resolution is optimal** for binary weather markets. See `WAVE7_DESIGN.md` for full analysis.
 
-| Entry Tier | Take Profit | Stop Loss | Notes |
-|-----------|-------------|-----------|-------|
-| Lotto (< 10¢) | None (0.0) | None (0.0) | Let asymmetric payoff ride; any SL kills 10-30x winners |
-| Core (10-50¢) | 60% edge → sell 75% | 30% entry loss → full exit | Core risk-managed positions |
-| Expensive (> 50¢) | 60% edge → sell 75% | 50% entry loss → full exit | Tighter SL for costly positions |
-| Trailing Stop | New high after +5¢ | Move SL to breakeven, trail at 5-10¢ | All tiers except lotto |
-| Time Exit | D-0 morning if not triggered | Close at market open price | All tiers |
+**Default: Hold to binary resolution.** Winners pay $1.00/share. With real edge (43% WR,
+3.85 W/L ratio), any early exit sells winners at a fraction of $1.00 and costs more than
+it saves. Selective trailing TP applied only to 3 low-win-rate segments.
+
+| Entry Tier | Default | Selective Trail TP | Emergency Exit |
+|-----------|---------|-------------------|----------------|
+| Lotto (< 10¢) | Hold to resolution | YES + tail bucket (≤/≥) → trail 8x | Model prob < 5% |
+| Core (10-50¢) | Hold to resolution | NO core → trail 1.5x; YES edge 5-10% → trail 3x | Model prob < 5% |
+| Expensive (> 50¢) | Hold to resolution | None | Model prob < 5% |
+
+Hybrid exit adds +13% flat, +25% compounding vs pure hold. $10K → $71K with compounding
+over 6 days. Zero drawdown days (vs hold's 2 negative days). See `WAVE7_DESIGN.md #32`.
 
 ## YES vs NO Trade Mix
 

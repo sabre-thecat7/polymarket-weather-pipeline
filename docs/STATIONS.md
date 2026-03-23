@@ -47,12 +47,12 @@ Resolution URL pattern: `https://www.wunderground.com/history/daily/{country}/{c
 | **NWS API**    | 6 US cities                 | ~15 min                   | `collectors/station_collector.py` → `fetch_nws_latest()`             |
 | **Open-Meteo** | 15 intl cities (reanalysis) | ~60 min (collector cycle) | `collectors/station_collector.py` → `collect_international_hourly()` |
 
-### Planned (for intraday posterior narrowing)
+### Active — Intraday Posterior Narrowing (implemented 2026-03-15)
 
 | Source                      | Coverage                     | Update Freq            | Method                                            |
 | --------------------------- | ---------------------------- | ---------------------- | ------------------------------------------------- |
-| **aviationweather.gov**     | All 21 cities (global METAR) | ~20-60 min per airport | Single API, free, matches WU resolution source    |
-| **Weather Underground API** | All 21 cities                | Real-time              | Direct resolution source match (requires API key) |
+| **aviationweather.gov**     | All 25 cities (global METAR) | ~2 min per airport     | `collectors/station_collector.py`, METAR parsing   |
+| **Weather Underground API** | All 25 cities                | Hourly (~45 min lag)   | Resolution source match, `collectors/wu_collector.py` |
 
 ## Resolution Details
 

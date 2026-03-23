@@ -1,7 +1,7 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: Phase 1 (signal engine) COMPLETE and validated (2026-03-20). Phase 2 (async collectors) next. Strategy G selected: OLS-US + XGB-INTL region routing. V2 running in parallel (25 cities, 269K signals).
-> **Last updated**: 2026-03-20
+> **Status**: Phase 1 COMPLETE (2026-03-20). Phase 2 (async collectors) VALIDATED (2026-03-22, #29 passed). Wave 7 (execution layer) next. Strategy G selected: OLS-US + XGB-INTL region routing. V2 running continuously (25 cities, 271K signals, sync bridge + observability active). Redis fixes applied 2026-03-21: TTL safety net, book streams removed, signal engine per-cycle logging. See `REDIS_ISSUES_2026-03-21.md`.
+> **Last updated**: 2026-03-22
 
 ---
 
@@ -1106,54 +1106,84 @@ Model selection is determined by city region. This was decided based on walk-for
 
 ## 11. Layer 5: Execution Layer (OMS)
 
-### Pre-Trade Risk Gate
+> Full execution layer spec in `WAVE7_DESIGN.md` (Wave 7, tasks #30-#34).
+> This section summarizes the API infrastructure and order flow.
 
-Every order passes through these checks (in order) before execution:
+### Polymarket API Infrastructure
 
 ```
-1. Daily loss check      →  -$500 realized loss today → STOP
-2. Max positions check   →  ≥20 open positions → STOP
-3. SL cooldown check     →  3 consecutive SLs in last hour → PAUSE
-4. Portfolio exposure     →  deployed ≥ 40% of bankroll → STOP new entries
-5. Per-city budget        →  city allocation exhausted → SKIP city
-6. Spread check           →  bid-ask too wide → SKIP order
-7. Dedup / add-on check  →  existing position? → allow add-on or block
+┌─────────────────────────────────────────────────────────────────────┐
+│                    POLYMARKET API STACK                              │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                     │
+│  CLOB REST API — https://clob.polymarket.com                        │
+│  ├─ POST /order          → place order (GTC/FOK)                   │
+│  ├─ GET  /orders         → list open orders + fill status          │
+│  ├─ DELETE /order/{id}   → cancel order                            │
+│  ├─ GET  /book           → order book depth (iceberg sizing)       │
+│  └─ GET  /tick-size      → min tick per market                     │
+│  SDK: py-clob-client (>=0.18)                                       │
+│  Auth: HMAC signature (API key/secret/passphrase in Keychain)       │
+│  V1 code: trading/executor.py, trading/fills.py, trading/risk.py    │
+│                                                                     │
+│  CLOB WebSocket — wss://ws-subscriptions-clob.polymarket.com        │
+│  ├─ Market channel → real-time bid/ask/last per token (BUILT)      │
+│  └─ User channel   → fill/cancel events for our orders (Wave 7)   │
+│  V2 code: v2/clob_ws.py (market channel)                            │
+│                                                                     │
+│  Data API — https://data-api.polymarket.com                         │
+│  ├─ GET /positions       → token holdings + market value           │
+│  └─ GET /balance         → USDC wallet balance                     │
+│  V1 code: trading/data_api.py, trading/equity.py                    │
+│                                                                     │
+│  Gamma API — https://gamma-api.polymarket.com                       │
+│  └─ GET /events          → market discovery (cities, tokens, dates) │
+│  V1 code: collectors/market_collector.py, v2/collectors/market.py   │
+│                                                                     │
+│  Builder Relayer — https://relayer-v2.polymarket.com                 │
+│  └─ redeemPositions()    → CTF redemption (winning tokens → USDC)  │
+│  SDK: py-builder-relayer-client (>=0.0.1)                           │
+│  CTF: 0x4D97DCd97eC945f40cF65F87097ACe5EA0476045                   │
+│  V1 code: trading/redeem.py                                         │
+│                                                                     │
+│  Docs: https://docs.polymarket.com/api-reference/introduction       │
+│  WS:   https://docs.polymarket.com/api-reference/wss/market         │
+│  User: https://docs.polymarket.com/api-reference/wss/user           │
+└─────────────────────────────────────────────────────────────────────┘
 ```
 
-### Kelly on Effective Bankroll (V2 Fix)
+### V2 OMS Order Flow (Wave 7)
 
-V1 bug: Kelly computed `abs(f*) × bankroll` where bankroll was always the starting $10k/$50k regardless of deployed capital. V2 fix:
-
-```python
-deployed = _load_deployed_capital(db_path) + extra_deployed
-effective_bankroll = bankroll - deployed
-raw_size = round(abs(kelly) * effective_bankroll, 2)
 ```
-
-This naturally sizes positions down as capital gets consumed. Early D-2 entries (more capital available) are larger. Later D-0 entries size relative to what's left. Capital is shared across all cities and all leads.
+Signal Engine (v2/signal_engine.py)
+  → Strategy G routing (OLS-US / XGB-INTL)
+  → Risk gate (#33): loss cap, positions, budget, spread, dedup, staleness
+  → OMS (#30): NEW state, trace chain (signal → order → fill → position)
+  → Execution algo (#31): AggressiveTaker / Limit / Passive / Iceberg
+  → Exchange adapter: post_order() via CLOB REST API
+  → Fill detection: WSS User Channel (real-time) or GET /orders (polling fallback)
+  → Position manager (#32): hybrid exit (hold + selective trailing TP)
+  → Resolution: binary outcome → P&L → redeem via Builder Relayer
+```
 
 ### Execution Modes
 
 | Mode | Behavior |
 |------|----------|
-| `dry` | Generate signals, log to `order_log` with status `dry_run`, resolve against actuals |
-| `live` | Generate signals, place real CLOB orders, track fills/positions |
-| `off` | Skip entirely |
+| `dry` | Full pipeline, skip `post_order()` — same state machine, same logging |
+| `live` | Full pipeline, place real CLOB orders |
 
-### Order Flow
+### Key Config (Wave 7)
 
-```
-Signal generated
-  → Pre-trade risk gate (all checks pass?)
-  → Look up token IDs from market_snapshots
-  → Round price to tick size
-  → Check bid-ask spread
-  → Place GTC limit order via CLOB API (or log as dry_run)
-  → On fill: create Position with TP/SL levels
-  → Position enters risk monitor lifecycle
-```
-
-> OMS state machine defined in Section 3.3. Implementation in Phase C (v2/oms/state_machine.py).
+| Parameter | Value | Source |
+|-----------|-------|--------|
+| Strategy G routing | OLS-US + XGB-INTL | `REGION_ROUTING = True` |
+| Max lead | D-0 + D-1 only | `MAX_LEAD_HOURS = 36` |
+| Portfolio cap | 80% of effective equity | `MAX_PORTFOLIO_EXPOSURE = 0.80` |
+| Max positions | 80 | `MAX_OPEN_POSITIONS = 80` |
+| Daily loss cap | -$500 | `DAILY_LOSS_CAP = -500` |
+| Compounding | On | `COMPOUNDING = True` |
+| Exit strategy | Hybrid (hold + selective trail) | `EXIT_RULES` config |
 
 ---
 

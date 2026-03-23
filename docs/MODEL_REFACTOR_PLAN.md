@@ -1,7 +1,8 @@
 # Model Refactor Plan — Modular Prediction Architecture
 
-> Status: PLAN — to be executed alongside or after Wave 7
+> Status: REQUIRED — Phases 1-4 are prerequisites for Wave 7 Strategy G live routing
 > Created: 2026-03-20
+> Updated: 2026-03-22 — XGBoost not yet in V2 ModelServer (blocker). 6 resolved XGB dates confirmed.
 
 ---
 
@@ -340,9 +341,90 @@ Phase 5: Per-city models (future)        ← When data is sufficient
 ```
 
 **When to execute:**
-- **Phase 1-2**: During Wave 7 (OMS needs the interface to route signals)
-- **Phase 3-4**: During Wave 7 or immediately after (Strategy G needs regional XGB)
-- **Phase 5**: Post-launch, when cities accumulate 200+ training samples
+- **Pre-#30 (now)**: Simple wiring — load global XGB in ModelServer, if/else on region.
+  No ABC interface yet. Gets Strategy G running immediately.
+- **Phase 1-2**: When adding a 3rd model or during Wave 8 refactor. Building an abstraction
+  for 2 models is premature — wait until we have 3+.
+- **Phase 3-4**: When data supports regional split (see timeline below).
+- **Phase 5**: When per-city data reaches 200+ samples.
+
+---
+
+## XGB Decomposition Timeline (data-driven, updated 2026-03-22)
+
+### Current State
+
+OLS is **already per-city** — each city has its own regression with its own coefficients.
+No decomposition needed or possible. OLS is at maximum granularity.
+
+XGBoost is **one global model** trained on all 25 cities (2,307 samples) with `city_id`
+as a feature. This mixes °F/°C, 2°F/1°C buckets, and different NWP availability (HRRR/NBM
+are US-only). Decomposition improves signal quality by removing cross-region noise.
+
+### Data Accumulation (as of 2026-03-22)
+
+```
+Region   Cities   Samples   Rate       Status
+US       6        585       ~6/day     Thin for standalone XGB
+INTL     19       1,722     ~19/day    Ready for regional split
+Total    25       2,307     ~25/day    Global model (current)
+```
+
+Per-city: 21 original cities at ~98 samples each. 4 newer cities (Madrid, Milan, Taipei,
+Warsaw) at ~63 samples (started Jan 18). Rate: 1 sample/day/city (1 WU daily observation).
+
+### Decision Gates
+
+```
+Milestone                       Target Date     Samples         Decision Gate
+─────────────────────────────────────────────────────────────────────────────────
+NOW: Global XGB + region route  2026-03-22      2,307 total     Ship Strategy G
+                                                                 ↓
+Regional split (XGB-INTL)       ~2026-04-27     INTL ≥1,722     Compare global vs regional
+                                                US ≥800          on 10+ resolved XGB dates.
+                                                                 Split if INTL MAE improves >5%.
+                                                                 ↓
+Per-city (early adopters)       ~2026-06-30     21 cities ≥200  Start with highest-volume cities.
+                                                                 Evaluate per-city vs regional MAE.
+                                                                 Fallback to regional if overfitting.
+                                                                 ↓
+Per-city (all cities)           ~2026-08-06     25 cities ≥200  Warsaw/Taipei/Milan/Madrid catch up.
+                                                                 Full per-city coverage possible.
+                                                                 ↓
+Per-city robust                 ~2026-11-14     25 cities ≥300  Full seasonal cycle (summer+winter).
+                                                                 Model sees all weather regimes.
+```
+
+### Why These Thresholds
+
+- **800 regional**: XGBoost with 34 features needs ~20x features in training data for
+  stable quantile regression. 800 / 34 ≈ 24x — sufficient.
+- **200 per-city**: Minimum for per-city XGB with city-specific feature interactions.
+  Below 200, the model overfits to the training window's weather regime.
+- **300 per-city**: Covers one full seasonal cycle (Dec-Nov). The model sees both
+  winter (tight forecast consensus) and summer (wide spread, convective uncertainty).
+  Without summer data, the model is calibrated only for the current season.
+
+### Architecture Supports All Levels
+
+The ModelRouter pattern handles every decomposition level as a config change:
+
+```python
+# Today: global model, route by region
+router.register("xgb", XGBoostModel())          # all 25 cities
+
+# April: regional split
+router.register("xgb_us", XGBoostRegionalModel("US"))
+router.register("xgb_intl", XGBoostRegionalModel("INTL"))
+
+# August: per-city (progressive rollout)
+router.register("xgb_nyc", XGBoostCityModel("NYC"))    # N=200, ready
+router.register("xgb_tokyo", XGBoostCityModel("Tokyo")) # N=200, ready
+# Warsaw still at 160 → falls back to XGBoostRegionalModel("INTL")
+```
+
+No code changes between levels — just config + model registration. Per-city models
+automatically fall back to regional when insufficient data (Phase 5 design above).
 
 ---
 

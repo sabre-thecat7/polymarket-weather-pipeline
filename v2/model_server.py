@@ -13,15 +13,24 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from models.bayesian_temp import BayesianTempModel
+from models.xgboost_temp import XGBoostTempModel
 
 log = logging.getLogger(__name__)
 
+# US cities use OLS primary, INTL use XGB primary (Strategy G)
+_US_CITIES = {"NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"}
+
+
+def _is_us(city: str) -> bool:
+    return city in _US_CITIES
+
 
 class ModelServer:
-    """Holds fitted model state in memory. predict() is pure math."""
+    """Holds fitted OLS + XGB model state in memory. predict() is pure math."""
 
     def __init__(self):
-        self._models: dict[str, BayesianTempModel] = {}
+        self._models: dict[str, BayesianTempModel] = {}  # OLS per-city
+        self._xgb: XGBoostTempModel | None = None  # XGB global (one model, all cities)
 
     @property
     def cities(self) -> list[str]:
@@ -45,8 +54,30 @@ class ModelServer:
         for city_name in config.CITIES:
             if self.load_from_sqlite(city_name):
                 count += 1
-        log.info("Loaded %d/%d models from SQLite", count, len(config.CITIES))
+        log.info("Loaded %d/%d OLS models from SQLite", count, len(config.CITIES))
         return count
+
+    def load_xgb(self) -> bool:
+        """Load global XGBoost model from SQLite (xgb_calibration_state)."""
+        try:
+            model = XGBoostTempModel()
+            if model.load_state():
+                self._xgb = model
+                log.info(
+                    "XGB model loaded: N=%d, residual_std=%.2f, last=%s",
+                    model.n_samples,
+                    model.residual_std,
+                    model.last_updated or "?",
+                )
+                return True
+            log.warning("No XGB state found in DB — XGB predictions unavailable")
+            return False
+        except Exception:
+            log.exception("Failed to load XGB model")
+            return False
+
+    def xgb_loaded(self) -> bool:
+        return self._xgb is not None and self._xgb.is_fitted
 
     def load_from_redis_data(self, city: str, data: dict) -> bool:
         """Load model state from a Redis HASH data dict.
@@ -140,14 +171,18 @@ class ModelServer:
         return self.load_from_redis_data(city, data)
 
     async def load_all_from_redis(self, redis) -> int:
-        """Load all city models from Redis. Falls back to SQLite."""
+        """Load all city models from Redis. Falls back to SQLite. Also loads XGB."""
         count = 0
         for city_name in config.CITIES:
             if await self.load_from_redis(redis, city_name):
                 count += 1
             elif self.load_from_sqlite(city_name):
                 count += 1
-        log.info("Loaded %d/%d models (Redis + SQLite fallback)", count, len(config.CITIES))
+        log.info("Loaded %d/%d OLS models (Redis + SQLite fallback)", count, len(config.CITIES))
+
+        # Load XGB global model (SQLite only — not stored in Redis)
+        self.load_xgb()
+
         return count
 
     def predict(
@@ -187,6 +222,43 @@ class ModelServer:
             ensemble_spread=ensemble_spread,
             buckets=buckets,
         )
+
+    def predict_xgb(
+        self,
+        city: str,
+        forecasts: dict[str, float],
+        target_date: str,
+        lead_hours: int,
+        ensemble_spread: float | None = None,
+        buckets: list | None = None,
+    ) -> dict:
+        """XGBoost prediction. Same return format as OLS predict()."""
+        if not self._xgb or not self._xgb.is_fitted:
+            raise RuntimeError("XGB model not loaded")
+
+        # Create a city-scoped copy to avoid race conditions on shared _xgb.city
+        # (model trainer may replace _xgb while predictions are in flight)
+        import copy
+
+        xgb_local = copy.copy(self._xgb)
+        xgb_local.city = city
+
+        if ensemble_spread is not None:
+            ensemble_spread = float(ensemble_spread)
+
+        return xgb_local.predict(
+            forecasts,
+            target_date,
+            lead_hours,
+            ensemble_spread=ensemble_spread,
+            buckets=buckets,
+        )
+
+    def primary_model(self, city: str) -> str:
+        """Strategy G: which model is primary for this city?"""
+        if _is_us(city):
+            return "ols"
+        return "xgb" if self.xgb_loaded() else "ols"
 
     async def on_model_refit(self, redis, city: str):
         """Called when trainer publishes new coefficients. Hot-reload."""

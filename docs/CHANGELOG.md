@@ -4,6 +4,42 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-22] — #29 Phase 2 Validated, Wave 7 Ready
+
+### Validation
+- **#29 PASSED**: 48h parallel collector run confirmed all 4 collectors producing, 15/15 Redis spot-checks passed. Wave 6 complete.
+- Pre-Wave 7 audit: DB integrity OK, 271K V2 signals, 25/25 Redis obs fresh, 0 book streams, 14MB memory.
+
+### Analysis
+- **Strategy G + compounding (6 dates, 518 orders)**: $10K → $71,496 with hybrid exit (+615% return). Hold: $57K (+471%). Hybrid adds +$14K via zero-drawdown compounding.
+- **XGB shadow**: 6 resolved dates confirmed (Mar 16-21), 27,920 resolved signals. Strategy G threshold met.
+- **v2_signals schema gaps identified**: missing `local_hour`, `hours_to_peak`, `local_lead`, `signal_source` — blocker for Wave 7 OMS.
+
+---
+
+## [2026-03-21] — DB Recovery, Redis Fixes, Exit Strategy Correction
+
+### Critical Fixes
+- **DB corruption recovery**: SQLite DB malformed after unclean shutdown (Mar 20 reboot). Recovered 3.3GB of 3.4GB via `.recover`. Root cause: WAL/SHM files not flushed during reboot while scheduler + V2 both writing.
+- **Redis forecast TTL fix**: Forecast/ensemble keys had 2h TTL, expired when smart poller had nothing to fetch. Signal engine silently produced nothing for 6+ hours. Fix: sync bridge now runs alongside collectors as safety net.
+- **Redis book stream removal**: 94 book streams consuming 120MB with zero consumers. Removed writes from `clob_ws.py`. Memory: 125MB → 3MB.
+- **Signal engine observability**: Added per-cycle metrics (forecast_miss, market_miss, budget_cap) + WARNING log on data pipeline failures. 18 silent `return` statements → structured logging.
+
+### Analysis — Exit Strategy Corrected
+- **Trailing TP $154K was a timestamp bug**: `order_log.ts` (ET local) compared against `market_snapshots.fetch_ts` (UTC) as raw strings. Simulation saw pre-entry price movements as post-entry spikes. One trade alone (Tel Aviv, 0.1¢ entry) generated $166K phantom profit.
+- **Corrected finding**: Hold to resolution beats all trailing TP configs in binary weather markets. Winners pay $1.00/share; selling early always costs more than it saves.
+- **Hybrid exit identified**: Selective trailing TP on 3 low-win-rate segments adds +10.5% vs pure hold. YES Edge 5-10% → trail 3x, YES Lotto Tail → trail 8x, NO Core → trail 1.5x.
+- Wave 7 design doc updated with corrected exit strategy, DB backup design, Redis architecture, modular trading engine architecture.
+
+### Files Changed
+- `v2/main.py` — sync bridge always runs alongside collectors
+- `v2/clob_ws.py` — book stream writes removed
+- `v2/signal_engine.py` — per-cycle observability metrics + structured logging
+- `docs/WAVE7_DESIGN.md` — corrected exit strategy, compounding, DB backup, Redis streams, pre-#30 prep
+- `docs/REDIS_ISSUES_2026-03-21.md` — new: full analysis of TTL, book stream, observability issues
+
+---
+
 ## [2026-03-18c] — Dedup Audit, Backtester °C Fix, Order Cleanup, XGBoost Shadow Analysis
 
 ### Bug Fixes

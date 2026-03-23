@@ -1,0 +1,295 @@
+"""V2 Pre-Trade Risk Gate (#33).
+
+Composable checks run before every order. Each check returns (passed, reason).
+If any check fails, the order is REJECTED with the reason logged.
+
+Checks read from Redis (in-memory, <1ms) or SQLite (for daily P&L).
+All rejections log WARNING with values. Per-cycle summary logged at INFO/WARNING.
+
+Config: WAVE7_DESIGN.md #33, Strategy G Config section.
+"""
+
+import logging
+import os
+import sqlite3
+import sys
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config
+
+log = logging.getLogger(__name__)
+
+# ── Config ────────────────────────────────────────────────────
+
+DAILY_LOSS_CAP = -500  # Hard block when today's realized P&L <= this
+MAX_OPEN_POSITIONS = 80
+MAX_DATA_AGE_S = 300  # Stale data threshold (5 min — sync bridge runs every 60s)
+
+# Bid/ask spread thresholds
+SPREAD_HARD_BLOCK = 0.10  # >10% of price → hard block
+SPREAD_HALF_SIZE = 0.05  # 5-10% → 50% size
+
+# Ensemble spread sizing (continuous scale, native units °F)
+# °C cities: thresholds scaled by 5/9
+SPREAD_RAMP_LOW = 3.0  # Below this → 50% size
+SPREAD_SWEET_LOW = 6.0  # Sweet spot start
+SPREAD_SWEET_HIGH = 10.0  # Sweet spot end
+SPREAD_RAMP_HIGH = 15.0  # Above this → 50% size
+SPREAD_FLOOR = 0.50  # Minimum sizing multiplier
+
+
+# ── Check Functions ───────────────────────────────────────────
+
+
+def check_daily_loss(db_path: str = None) -> tuple[bool, str]:
+    """Check if today's realized P&L exceeds loss cap.
+
+    Reads from v2_orders (resolved orders with P&L).
+    """
+    path = db_path or config.DB_PATH
+    try:
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA busy_timeout=5000")
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        row = conn.execute(
+            """SELECT COALESCE(SUM(p.pnl), 0) as daily_pnl
+            FROM v2_positions p
+            WHERE p.status = 'closed' AND DATE(p.exit_ts) = ?""",
+            [today],
+        ).fetchone()
+        conn.close()
+
+        daily_pnl = row[0] if row else 0
+        if daily_pnl <= DAILY_LOSS_CAP:
+            log.warning(
+                "RISK GATE: daily loss cap hit ($%.0f <= $%.0f) — blocking all orders",
+                daily_pnl,
+                DAILY_LOSS_CAP,
+            )
+            return False, f"daily_loss_cap: ${daily_pnl:.0f} <= ${DAILY_LOSS_CAP}"
+        return True, ""
+    except Exception:
+        log.exception("RISK GATE: daily loss check failed — allowing (fail-open)")
+        return True, ""
+
+
+def check_max_positions(db_path: str = None) -> tuple[bool, str]:
+    """Check if open position count exceeds limit."""
+    path = db_path or config.DB_PATH
+    try:
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA busy_timeout=5000")
+        row = conn.execute("SELECT COUNT(*) FROM v2_positions WHERE status = 'open'").fetchone()
+        conn.close()
+
+        count = row[0] if row else 0
+        if count >= MAX_OPEN_POSITIONS:
+            log.warning(
+                "RISK GATE: max positions reached (%d >= %d) — blocking new orders",
+                count,
+                MAX_OPEN_POSITIONS,
+            )
+            return False, f"max_positions: {count} >= {MAX_OPEN_POSITIONS}"
+        return True, ""
+    except Exception:
+        log.exception("RISK GATE: position count check failed — allowing (fail-open)")
+        return True, ""
+
+
+def check_bid_ask_spread(bid: float, ask: float, entry_price: float) -> tuple[bool, str, float]:
+    """Check bid/ask spread. Returns (passed, reason, size_multiplier).
+
+    - Spread > 10% of price → hard block
+    - Spread 5-10% → 50% size (returns multiplier 0.5)
+    - Spread < 5% → full size (returns multiplier 1.0)
+    """
+    if entry_price <= 0 or bid <= 0 or ask <= 0:
+        return True, "", 1.0  # No spread data available — allow
+
+    spread = ask - bid
+    spread_pct = spread / entry_price if entry_price > 0 else 0
+
+    if spread_pct > SPREAD_HARD_BLOCK:
+        log.warning(
+            "RISK GATE: bid/ask spread too wide (%.1f%% > %.0f%%) bid=%.3f ask=%.3f — blocking",
+            spread_pct * 100,
+            SPREAD_HARD_BLOCK * 100,
+            bid,
+            ask,
+        )
+        return False, f"spread_wide: {spread_pct:.1%} > {SPREAD_HARD_BLOCK:.0%}", 0.0
+
+    if spread_pct > SPREAD_HALF_SIZE:
+        log.info(
+            "RISK GATE: bid/ask spread moderate (%.1f%%) — half size",
+            spread_pct * 100,
+        )
+        return True, "", 0.5
+
+    return True, "", 1.0
+
+
+def check_stale_data(data_ts: str) -> tuple[bool, str]:
+    """Check if data timestamp is within freshness threshold.
+
+    Args:
+        data_ts: ISO format timestamp of the data source.
+    """
+    if not data_ts:
+        return True, ""  # No timestamp to check
+
+    try:
+        if data_ts.endswith("Z"):
+            dt = datetime.fromisoformat(data_ts.replace("Z", "+00:00"))
+        else:
+            dt = datetime.fromisoformat(data_ts)
+
+        age_s = (datetime.now(timezone.utc) - dt).total_seconds()
+        if age_s > MAX_DATA_AGE_S:
+            log.warning(
+                "RISK GATE: stale data (%.0fs > %ds) — blocking",
+                age_s,
+                MAX_DATA_AGE_S,
+            )
+            return False, f"stale_data: {age_s:.0f}s > {MAX_DATA_AGE_S}s"
+        return True, ""
+    except (ValueError, TypeError):
+        return True, ""  # Unparseable — allow
+
+
+def ensemble_spread_sizing(spread: float, is_celsius: bool = False) -> float:
+    """Compute sizing multiplier from ensemble spread (continuous scale).
+
+    Returns a multiplier between SPREAD_FLOOR (0.5) and 1.0.
+    Sweet spot: 6-10°F (full size). Ramps down outside.
+
+    For °C cities, thresholds are scaled by 5/9.
+    """
+    if spread is None or spread <= 0:
+        return 1.0  # No spread data — full size
+
+    # Scale thresholds for °C cities
+    scale = 5.0 / 9.0 if is_celsius else 1.0
+    ramp_low = SPREAD_RAMP_LOW * scale
+    sweet_low = SPREAD_SWEET_LOW * scale
+    sweet_high = SPREAD_SWEET_HIGH * scale
+    ramp_high = SPREAD_RAMP_HIGH * scale
+
+    if spread <= ramp_low or spread > ramp_high:
+        return SPREAD_FLOOR
+    elif spread <= sweet_low:
+        # Linear ramp: FLOOR → 1.0 over [ramp_low, sweet_low]
+        frac = (spread - ramp_low) / (sweet_low - ramp_low)
+        return SPREAD_FLOOR + frac * (1.0 - SPREAD_FLOOR)
+    elif spread <= sweet_high:
+        return 1.0  # Sweet spot
+    else:
+        # Linear ramp: 1.0 → FLOOR over [sweet_high, ramp_high]
+        frac = (spread - sweet_high) / (ramp_high - sweet_high)
+        return 1.0 - frac * (1.0 - SPREAD_FLOOR)
+
+
+# ── Risk Gate Pipeline ────────────────────────────────────────
+
+
+class RiskGate:
+    """Composable pre-trade risk gate. Runs all checks, returns verdict."""
+
+    def __init__(self):
+        self._cycle_stats = {
+            "checked": 0,
+            "passed": 0,
+            "rejected": 0,
+            "daily_loss_cap": 0,
+            "max_positions": 0,
+            "spread_wide": 0,
+            "stale_data": 0,
+        }
+
+    def reset_cycle(self):
+        for k in self._cycle_stats:
+            self._cycle_stats[k] = 0
+
+    def log_cycle_summary(self):
+        s = self._cycle_stats
+        if s["checked"] == 0:
+            return
+        level = logging.WARNING if s["rejected"] > 0 else logging.DEBUG
+        log.log(
+            level,
+            "RISK GATE cycle: %d checked, %d passed, %d rejected "
+            "(loss_cap=%d, positions=%d, spread=%d, stale=%d)",
+            s["checked"],
+            s["passed"],
+            s["rejected"],
+            s["daily_loss_cap"],
+            s["max_positions"],
+            s["spread_wide"],
+            s["stale_data"],
+        )
+
+    def check(
+        self,
+        signal: dict,
+        bid: float = 0,
+        ask: float = 0,
+        data_ts: str = "",
+        ensemble_spread: float = None,
+    ) -> tuple[bool, str, float]:
+        """Run all pre-trade checks.
+
+        Args:
+            signal: order signal dict from signal engine
+            bid: current best bid
+            ask: current best ask
+            data_ts: timestamp of latest forecast data
+            ensemble_spread: ensemble spread in native units
+
+        Returns:
+            (passed, reject_reason, size_multiplier)
+            size_multiplier: 0.5-1.0 from spread sizing, 1.0 if no adjustment
+        """
+        self._cycle_stats["checked"] += 1
+        size_mult = 1.0
+
+        # 1. Daily loss cap
+        ok, reason = check_daily_loss()
+        if not ok:
+            self._cycle_stats["rejected"] += 1
+            self._cycle_stats["daily_loss_cap"] += 1
+            return False, reason, 0.0
+
+        # 2. Max open positions
+        ok, reason = check_max_positions()
+        if not ok:
+            self._cycle_stats["rejected"] += 1
+            self._cycle_stats["max_positions"] += 1
+            return False, reason, 0.0
+
+        # 3. Bid/ask spread
+        entry_price = signal.get("price", 0)
+        ok, reason, spread_mult = check_bid_ask_spread(bid, ask, entry_price)
+        if not ok:
+            self._cycle_stats["rejected"] += 1
+            self._cycle_stats["spread_wide"] += 1
+            return False, reason, 0.0
+        size_mult *= spread_mult
+
+        # 4. Stale data
+        ok, reason = check_stale_data(data_ts)
+        if not ok:
+            self._cycle_stats["rejected"] += 1
+            self._cycle_stats["stale_data"] += 1
+            return False, reason, 0.0
+
+        # 5. Ensemble spread sizing (adjusts size, doesn't reject)
+        is_celsius = (
+            config.CITIES.get(signal.get("city", ""), {}).get("temperature_unit") == "celsius"
+        )
+        spread_sizing = ensemble_spread_sizing(ensemble_spread, is_celsius)
+        size_mult *= spread_sizing
+
+        self._cycle_stats["passed"] += 1
+        return True, "", size_mult

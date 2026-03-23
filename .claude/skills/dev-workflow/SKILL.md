@@ -68,15 +68,15 @@ specify one. Default to **tight** for new or complex work.
   the architecture is still taking shape.
 
 **Batch mode** — review chunks in small groups.
-- Claude builds a logical group of chunks (typically 2–4 related chunks), then presents
-  the batch for review. Unit tests must pass for each chunk before moving to the next
-  within the batch, but the user reviews the group together.
+- Claude builds a logical group of related chunks (typically 2–4), then presents
+  the batch for review. Each chunk must be verified (automated or manual, per Step 5)
+  before moving to the next within the batch.
 - Best for: straightforward implementation where the plan is clear and chunks are
   closely related (e.g., "build the three API endpoints for this resource").
 
 **Story mode** — review at the story level.
-- Claude works through all chunks in a story autonomously, writing unit tests as it goes.
-  The user reviews once at story completion, after e2e tests pass.
+- Claude works through all chunks in a story autonomously, verifying as it goes.
+  The user reviews once at story completion.
 - Best for: low-risk work the user is confident about, well-defined stories with
   unambiguous acceptance criteria, or follow-up work on established patterns.
 
@@ -150,8 +150,8 @@ Acceptance criteria:
 - [ ] Criterion 3
 
 ### Chunks:
-- [x] Chunk 1: [Description] — unit tests passing
-- [x] Chunk 2: [Description] — unit tests passing
+- [x] Chunk 1: [Description] — verified
+- [x] Chunk 2: [Description] — verified
 - [ ] Chunk 3: [Description]
 - [ ] Chunk 4: [Description]
 
@@ -166,8 +166,8 @@ Status: pending
 ```
 
 **Rules:**
-- Mark chunks with `[x]` only after unit tests pass and user approves (in tight/batch mode)
-  or after unit tests pass (in story mode).
+- Mark chunks with `[x]` only after verification passes (automated or manual, per Step 5)
+  and user approves (in tight/batch mode), or after verification passes (in story mode).
 - Mark a story as `done` only after: all chunks checked off, e2e tests passing, regression
   suite passing, and architecture docs updated.
 - Add notes under any chunk or story if scope changed, blockers appeared, or decisions
@@ -289,7 +289,7 @@ on the active operating mode (set during Step 1).
 
 **Rules (all modes):**
 - Complete one chunk before starting the next.
-- Write unit tests for each chunk before considering it complete.
+- Verify each chunk before considering it complete (test or manual verify per Step 5).
 - Update `docs/STORIES.md` after each chunk — check off completed chunks, add notes
   on decisions or scope changes, update the `Last updated` date.
 - If a chunk reveals unexpected complexity, failing tests that suggest a design issue,
@@ -302,8 +302,8 @@ on the active operating mode (set during Step 1).
 - Hard gate — do not start the next chunk until the user approves.
 
 **Batch mode:**
-- Build a logical group of related chunks (typically 2–4). Each chunk must have passing
-  unit tests before moving to the next within the batch.
+- Build a logical group of related chunks (typically 2–4). Each chunk must be verified
+  before moving to the next within the batch.
 - After the batch is complete, summarize the group and present it for user review.
 - Hard gate — do not start the next batch until the user approves.
 
@@ -317,37 +317,88 @@ on the active operating mode (set during Step 1).
 Follow the `commit-writer` skill to audit staged changes and write a clean commit.
 Every chunk gets its own commit with a story/chunk reference in the body.
 
-### Step 5: Test Each Piece
+### Step 5: Test What Matters
 
-Every user story requires automated testing — both at the chunk level and at the integration level.
-Tests are not optional and are part of the definition of done for every chunk and story.
+Not every chunk needs automated tests. But **every chunk must be explicitly evaluated**
+for testing. The default is not "no tests" — the default is "run the framework and show
+your reasoning." Present the evaluation in the story plan so the user can approve or
+override the decision before building.
 
-**Unit tests (per chunk):**
-- Write unit tests for every chunk of work. Each function, module, or component should have
-  corresponding test coverage.
-- Test with realistic inputs, edge cases, boundary conditions, and failure scenarios.
-- If the chunk produces data or output, validate it against a known-good reference.
-- Use the project's existing test framework (e.g., pytest). If none exists, set one up
-  before writing implementation code.
+**Required: Test evaluation table per story.**
 
-**End-to-end tests (per completed story):**
-- After all chunks for a story are complete, write comprehensive e2e tests that exercise
-  the full flow the story describes.
-- E2e tests should target the orchestrator, entry point, or main functionality to verify
-  the system works correctly as a whole.
-- Confirm the new work does not break existing functionality.
+Before building, include a table like this in the story plan:
 
-**When to write e2e tests:**
-- E2e tests are written or updated once a workflow or story is considered done — not
-  during chunk-level work. This avoids churn from incomplete integrations.
-- If the story changes the system's entry point or orchestration layer, e2e tests for
-  that layer must be updated.
+```
+| Function/Path         | Discovery | Cost   | Changes? | Decision      | Reason                    |
+|-----------------------|-----------|--------|----------|---------------|---------------------------|
+| kelly_fraction()      | Days      | Money  | Rarely   | UNIT TEST     | Wrong sizing = lost money |
+| _create_position()    | Immediate | Low    | Rarely   | No test (log) | Crashes visibly if wrong  |
+| exit_strategy_assign  | Hours     | Medium | Rarely   | UNIT TEST     | Silent wrong exit config  |
+```
+
+If the evaluation says "no test," there must be a log or warning covering that path.
+If the evaluation says "test," write it. Don't skip the evaluation itself — that's how
+silent failures accumulate.
+
+Apply the **three-question framework** to decide what to test:
+
+**1. How fast will I know it's broken?**
+- Immediately (crash, visible error, empty output) → skip the test, you'll see it.
+- Hours or days later (wrong P&L, silent data gap, miscalculated sizing) → write the test.
+
+**2. How expensive is the failure?**
+- Lost money, corrupted data, silent blackout → test it.
+- Wrong log format, cosmetic issue, verbose output → don't.
+
+**3. How often does this code change?**
+- Changes frequently → test to catch regressions.
+- Write-once code (migrations, backfills, one-time scripts) → don't. The test outlives
+  its usefulness.
+
+**Where to test (boundaries where trust breaks down):**
+- Math that affects money (Kelly sizing, edge computation, unit conversion)
+- Silent failure paths (functions that return nothing instead of raising)
+- Integration boundaries (your code ↔ external API, Redis, database)
+- Unattended processes (schedulers, cron jobs, daemons)
+
+**Where NOT to test:**
+- Config lookups, getters, string formatting
+- Code you can verify by running it once and looking at the output
+- Framework behavior (testing that SQLite INSERT works)
+- Mocking so heavily that you're testing the mock, not the logic
+
+**Verification approaches (choose the lightest that works):**
+- **Manual verify**: Run the system, query the output, eyeball it. Best for schema
+  changes, wiring, config. Lowest overhead.
+- **Smoke test**: One test that proves the critical path works end-to-end. Load the
+  model, call predict, check output shape. Best for integration points.
+- **Unit tests**: Targeted tests for math, silent failure paths, and edge cases.
+  Best for sizing logic, budget enforcement, signal filtering.
+- **E2e tests**: Full flow tests for completed stories. Best for verifying the system
+  works as a whole after all chunks are integrated.
+
+**When skipping tests, add observability instead:**
+
+If a chunk has no automated tests, ask: "what could silently fail here?" For any
+silent failure path, add a WARNING log. The log is the safety net when there's no test.
+
+Apply this rule:
+- **Gate/filter that blocks an action** (risk gate, budget cap, dedup) → log the
+  rejection with the reason and values. If the gate silently doesn't fire when it
+  should, the per-cycle summary will show zero rejections when you expect some.
+- **Data pipeline step that can produce nothing** (Redis read, DB query, API call) →
+  log when the result is empty. Silence = invisible failure.
+- **State transition or mode switch** (dry/live, enabled/disabled) → log which path
+  was taken on startup and on each decision. If the wrong path executes, the log
+  reveals it immediately.
+
+A chunk with no tests AND no observability logging is a silent failure waiting to happen.
+The minimum bar: if you skip the test, add the log.
 
 **Regression awareness:**
-- Before marking a story done, run all existing tests (unit and e2e) to confirm nothing
-  is broken.
-- If the project has no existing test suite, flag this as technical debt and begin building
-  one incrementally — starting with the current story.
+- Before marking a story done, run existing tests to confirm nothing is broken.
+- If there are no existing tests, that's fine — don't create a test suite just to
+  have one. Add tests when they meet the three-question bar above.
 
 ### Step 6: Reference and Update Architecture Docs
 
@@ -434,10 +485,9 @@ BUILD (Step 4)
 [ ] commit-writer: audit and commit after each completed chunk
 [ ] STORIES.md updated after each chunk/batch/story completion
 
-TEST (Step 5)
-[ ] Unit tests written for each chunk
-[ ] E2e tests written for each completed story
-[ ] All existing tests pass (regression check)
+VERIFY (Step 5)
+[ ] Each chunk verified (test or manual, per three-question framework)
+[ ] Existing tests still pass (regression check)
 
 DOCS (Step 6)
 [ ] Architecture docs, STORIES.md, and TODO.md updated to reflect completed work

@@ -1,8 +1,9 @@
 # Wave 7 Design — Execution Layer + Region Routing
 
-> Status: DESIGN FINALIZED — ready for user story decomposition
+> Status: DESIGN FINALIZED — #29 Phase 2 VALIDATED (2026-03-22). Pre-#30 prep next.
 > Created: 2026-03-20
-> Last updated: 2026-03-20
+> Last updated: 2026-03-22
+> Blockers: v2_signals missing 4 columns (local_hour, hours_to_peak, local_lead, signal_source). XGBoost not in V2 ModelServer.
 
 ---
 
@@ -171,120 +172,104 @@ Event-driven, replaces V1's 30-min polling.
 
 **Decisions:**
 
-6. **Exit strategy by tier:**
+6. **Exit strategy by tier — HYBRID (hold + selective trailing TP):**
 
-| Tier | Profit Taking | Stop Loss | Emergency Exit |
-|------|--------------|-----------|----------------|
-| **Lotto (<10c)** | Trailing TP (activate 2x, sell 75% on 15% pullback) | None — hold to resolution | Yes |
-| **Core (10-50c)** | Trailing TP (activate 2x, sell 75% on 15% pullback) | 30% of entry | Yes |
-| **Expensive (>50c)** | Trailing TP (activate 2x, sell 75% on 15% pullback) | 50% of entry | Yes |
+| Tier                 | Default            | Selective Trail TP                              | Emergency Exit |
+| -------------------- | ------------------ | ----------------------------------------------- | -------------- |
+| **Lotto (<10c)**     | Hold to resolution | YES + tail bucket (≤/≥) → trail 8x              | Yes            |
+| **Core (10-50c)**    | Hold to resolution | NO core → trail 1.5x; YES edge 5-10% → trail 3x | Yes            |
+| **Expensive (>50c)** | Hold to resolution | None                                            | Yes            |
 
-- **Emergency exit**: Full exit when new information makes a bucket "dead" — weather revision or NWS alert causes model probability to drop below 5% for the held bucket. Exit at any price.
-- **Trailing TP**: Once price reaches activation multiplier, track peak. When price drops pullback% from peak, sell take%. Remaining rides to resolution.
+- **Emergency exit**: Full exit when model probability drops below 5% for the held bucket.
+- **Default**: Hold to binary resolution. Winners pay $1.00/share — any early exit leaves money on the table.
+- **Selective trailing TP**: Applied ONLY to low-win-rate segments where spike-then-zero trades dominate.
 
-### Profit-Taking Analysis (2026-03-20, 4.4M market snapshots)
+### Exit Strategy Analysis (2026-03-21, corrected)
 
-#### Fixed TP vs Hold (baseline comparison)
+#### Why blanket trailing TP fails in binary markets
 
-Previous simulation using resolution-only outcomes showed hold winning. But actual intraday
-price paths tell a different story — **80% of positions that spike to 4x+ later resolve as
-losses.** The price spikes when partial intraday data looks favorable (morning obs match the
-bucket), then the final temperature lands in a different bucket and the position goes to zero.
+> **BUG NOTICE**: The original trailing TP analysis (2026-03-20) showed $154K trailing vs $51K hold.
+> This was caused by a **timestamp bug**: `order_log.ts` is ET local time but `market_snapshots.fetch_ts`
+> is UTC. String comparison (`fetch_ts >= order_ts`) included price snapshots from **before** the order
+> was placed — the simulation saw market opening prices (50¢+) as post-entry spikes on 2¢ lotto entries.
+> One trade alone (Tel Aviv, 0.1¢ entry, 145 pre-entry snapshots) generated $166K of phantom profit.
 
-```
-Fixed TP (take 50% at Nx):
-  Mult │        P&L    vs Hold  TP Fired  Save Rate
-  HOLD │ $   47,059   baseline
-  3.0x │ $   48,132 $   +1,072      280       79%
-  4.0x │ $   56,512 $   +9,452      227       81%
-  5.0x │ $   61,767 $  +14,708      190       81%
-  8.0x │ $   78,137 $  +31,077      138       83%
-```
-
-"Save Rate" = percentage of TP triggers where the position later resolved as a loss.
-
-#### Trailing TP vs Fixed TP (the breakthrough)
-
-Trailing TP **crushes** both hold and fixed TP. It rides the momentum up, only exits on
-actual reversal — capturing much more of each spike.
+Corrected simulation (UTC-aligned, Strategy G, budget-filtered, 4 common dates, 312 orders):
 
 ```
-Strategy comparison (entries >= 1 cent, corrected for penny dust):
-  HOLD                              $   50,745   baseline
-  Best Fixed (8x take 75%)         $   76,958   +$26K vs hold
-  Best Trailing (2x act, 15% pb)   $  154,499   +$104K vs hold
+Exit strategy matrix — all lose to hold:
+  Strategy                P&L      ROI     PF   vs Hold
+  HOLD (baseline)    $+27,126  +108.6%   2.86   baseline
+  SL only            $+24,758   +99.1%   3.12   -$2,367
+  Trail 2x + SL      $+12,830   +51.4%   2.48  -$14,296
+  Trail 3x + SL      $+14,212   +56.9%   2.45  -$12,913
+  Trail 5x + SL      $+17,158   +68.7%   2.56   -$9,968
+  Trail 8x + SL      $+16,885   +67.6%   2.47  -$10,240
+  Trail 5x (no SL)   $+19,308   +77.3%   2.40   -$7,818
 ```
 
-Trailing TP is **3x hold** and **2x fixed TP.**
-
-Note: Earlier simulation showed $390K — inflated by sub-penny entries (0.1c) with
-1000x multipliers. Corrected by filtering entries >= 1 cent (403 of 445 orders).
-
-#### How trailing TP works
+**Why**: Binary resolution pays $1.00/share for winners. With real edge (43% WR, 3.85 W/L ratio),
+winners carry all the P&L. Trailing TP sells 75% of winners at 15-50¢ instead of $1.00. The
+"saves" from catching loser spikes never compensate:
 
 ```
-1. ACTIVATE: Price reaches 2x entry (e.g., bought at 5c, price hits 10c)
-2. TRACK: Record peak price as it climbs (10c → 20c → 35c → 50c)
-3. PULLBACK: Price drops 15% from peak (50c → 42.5c)
-4. SELL: Place sell order for 75% of shares at market
-5. RIDE: Remaining 25% holds to resolution
+Trail 2x: gave back $18,897 from winners, saved $5,712 from losers → net -$13,185
+Trail 5x: gave back $10,433 from winners, saved $2,615 from losers → net  -$7,818
+Trail 8x: gave back  $8,787 from winners, saved   $914 from losers → net  -$7,873
 ```
 
-Example: Lotto bought at 5c. Price path: 5c → 10c (activate) → 50c (peak) → 42.5c (sell 75%).
-- Trailing TP captures: 75% × (42.5c - 5c) = 28.1c per share
-- Fixed TP at 5x: 75% × (25c - 5c) = 15c per share (sold at 25c, missed the 50c peak)
-- Hold to resolution if lost: $0
+This is structural to binary markets — not a sample size issue.
 
-#### Sensitivity analysis (corrected, entries >= 1 cent)
+#### Selective trailing TP — the hybrid approach
 
-```
-Pullback % (activation 2x, take 75%):
-  15% pullback: $154,499  ← best P&L, recommended
-  20% pullback: $144,752
-  30% pullback: $125,256
-  40% pullback: $303,633  (uncorrected — use filtered numbers)
-
-Take % (activation 2x, 15% pullback):
-  50% take: $119,914
-  75% take: $154,499  ← recommended
-
-Activation level (15% pullback, 75% take):
-  2x activation: $154,499  ← best (catches more spikes)
-  3x activation: $143,654
-  5x activation: $136,590
-```
-
-#### Head-to-head at same activation (corrected)
+While blanket trailing TP fails, **specific low-win-rate segments** benefit from it.
+Segment analysis across 28 combinations found 3 segments where trailing TP beats hold:
 
 ```
-  Activation │  Fixed 50%    Fixed 75%  │  Trail15% 75%  Trail20% 75%
-          3x │ $   46,413 $    44,248  │ $   143,654 $   135,058
-          5x │ $   56,951 $    60,055  │ $   136,590 $   128,996
-          8x │ $   68,220 $    76,958  │ $   (same)  $   (same)
+Segment                  N   WinR   Hold       Best TP    Delta
+YES Edge 5-10%          27  29.6%  $  -556     trail 3x  +$1,413
+YES Lotto + Tail (≤/≥)   6   0.0%  $  -291     trail 8x  +$  781
+NO Core                 69  42.0%  $  +940     trail 1.5x +$  650
 ```
 
-Trailing beats fixed by 2-3x at every activation level.
+These segments have low win rates (0-42%) where spike-then-zero dominates. The remaining
+215 orders (47% WR) stay at hold — untouched.
+
+#### Hybrid results (hold + selective trail)
+
+```
+Strategy G + Hybrid Exit (4 common dates, 312 orders, $25K wagered):
+  HOLD:    $+27,126  ROI +108.6%  PF 2.86  Sharpe 13.13  Kelly 27.7%
+  HYBRID:  $+29,969  ROI +120.0%  PF 3.31  Sharpe 13.86  Kelly 33.3%
+  Delta:   +$2,843 (+10.5%)
+
+Segment contributions:
+  YES Edge 5-10% → trail 3x:    Hold $-770 → Hybrid $+643   (Δ +$1,413, 8 TP fired)
+  YES Lotto Tail → trail 8x:    Hold $-291 → Hybrid $+490   (Δ +$781, 3 TP fired)
+  NO Core → trail 1.5x:         Hold $+940 → Hybrid $+1,590 (Δ +$650, 26 TP fired)
+  Hold (rest, 215 orders):      $+27,246 unchanged
+
+$1K bankroll simulation: $1,000 → $3,711 (hold) or $4,001 (hybrid) in 4 days
+```
 
 #### Recommended config
 
 ```python
-# Trailing TP (all tiers — activation barely matters, pullback does the work)
-TP_ACTIVATION_MULT = 2.0       # Start tracking peak after 2x entry
-TP_PULLBACK_PCT = 0.15          # Sell when price drops 15% from peak
-TP_TAKE_PCT = 0.75              # Sell 75% of position
-# Remaining 25% rides to resolution
+# Hybrid exit — selective trailing on low-WR segments, hold everything else
+EXIT_RULES = {
+    # (activation_mult, pullback_pct, take_pct) or None for hold-to-resolution
+    'yes_edge_5_10': (3.0, 0.15, 0.75),   # YES + edge 5-10% → trail 3x
+    'yes_lotto_tail': (8.0, 0.15, 0.75),   # YES + lotto + tail bucket (≤/≥) → trail 8x
+    'no_core': (1.5, 0.15, 0.75),           # NO + core tier → trail 1.5x
+    'default': None,                         # everything else → hold to resolution
+}
 ```
-
-Same config for all tiers. The trailing mechanism naturally adapts:
-- Lottos spike to 10-20x → trailing captures at 8.5-17x (after 15% pullback)
-- Core spikes to 2-4x → trailing captures at 1.7-3.4x (smaller but still profitable)
-- If a position never reaches 2x, trailing never activates → holds to resolution (same as no TP)
 
 #### Modular Strategy Architecture
 
-Exit strategies must be **pluggable and composable**. Each position gets an exit strategy
-assigned at creation, and strategies can be swapped or combined without changing the
-position manager core.
+Exit strategies are **pluggable and composable**. Each position gets an exit strategy
+assigned at creation based on segment classification, and strategies can be swapped
+or combined without changing the position manager core.
 
 ```python
 class ExitStrategy(ABC):
@@ -295,11 +280,11 @@ class ExitStrategy(ABC):
         """Check if position should exit. Returns None if no action."""
         pass
 
+class HoldToResolution(ExitStrategy):
+    """Default: hold to binary resolution ($1 or $0)."""
+
 class TrailingTP(ExitStrategy):
     """Trailing take-profit: activate at Nx, sell on pullback."""
-
-class FixedTP(ExitStrategy):
-    """Fixed take-profit: sell at exactly Nx."""
 
 class StopLoss(ExitStrategy):
     """Stop loss: exit at X% below entry."""
@@ -313,31 +298,50 @@ class CompositeExit(ExitStrategy):
         self.strategies = strategies
 ```
 
-Each tier gets a composite:
-- **Lotto**: `CompositeExit([TrailingTP(act=2x, pb=15%), EmergencyExit(threshold=5%)])`
-- **Core**: `CompositeExit([TrailingTP(act=2x, pb=15%), StopLoss(pct=30%), EmergencyExit(threshold=5%)])`
-- **Expensive**: `CompositeExit([TrailingTP(act=2x, pb=15%), StopLoss(pct=50%), EmergencyExit(threshold=5%)])`
+Segment-based assignment:
+- **YES + edge 5-10%**: `CompositeExit([TrailingTP(act=3x, pb=15%), EmergencyExit(5%)])`
+- **YES + lotto + tail**: `CompositeExit([TrailingTP(act=8x, pb=15%), EmergencyExit(5%)])`
+- **NO + core**: `CompositeExit([TrailingTP(act=1.5x, pb=15%), EmergencyExit(5%)])`
+- **Everything else**: `CompositeExit([HoldToResolution(), EmergencyExit(5%)])`
 
-New strategies (e.g., time-based exit, volatility-adjusted SL) can be added as new
-`ExitStrategy` subclasses without modifying existing code. Strategy assignment is
-config-driven, not hardcoded.
+New strategies added as subclasses. Segment classification is config-driven via `EXIT_RULES`.
+
+#### Compounding Analysis (2026-03-22, 6 common dates, 518 orders)
+
+Compounding reinvests daily profits into the next day's bankroll. This amplifies the
+hybrid exit advantage because hybrid avoids drawdown days — keeping the compounding
+base intact.
+
+```
+$10K starting bankroll, 6 days (Mar 16-21):
+
+Strategy               Final Equity    Return    Sharpe    Max DD
+Hold (flat)            $  36,821       +268%     9.77      $689
+Hybrid (flat)          $  40,316       +303%     10.54     $0
+Hold (compounding)     $  57,074       +471%     8.19      $4,027
+Hybrid (compounding)   $  71,496       +615%     9.32      $0    ← best
+```
+
+**Why compounding favors hybrid**: Hold has two negative days (Mar 20: -$689 flat,
+-$4,027 compounding). Hybrid has **zero drawdown days** — the selective trailing TP
+catches the Mar 20 dip. When the base never shrinks, compounding amplifies every winner.
+
+```
+Compounding uplift:
+  Hold:    flat $+26,821 → compound $+47,074 (+75.5% more)
+  Hybrid:  flat $+30,316 → compound $+61,496 (+102.9% more)
+```
+
+Hybrid + compounding: $10K → $71K in 6 days. The compounding adds $31K to hybrid vs
+$20K to hold — a 4x amplification of hybrid's flat-bankroll advantage.
 
 #### Caveat
 
-Simulated on 4.4M snapshots with perfect execution. Real-world will be lower due to:
-- Slippage on sell orders (thin books during price drops)
-- Execution delay (price may drop further between signal and fill)
-- Snapshot interval (10 min) — real peaks/pullbacks happen between snapshots
-
-Conservative expectation: real-world gains will be ~50-70% of simulated due to slippage
-and execution delay. Even at 50%, trailing TP at ~$77K beats hold at $51K by 1.5x.
-Can always switch to 20% pullback if 15% triggers too often on noise.
-
-**Why this works**: Weather markets have a unique intraday price pattern — morning obs
-create momentum spikes that often reverse at resolution. The spike happens when partial
-data favors a bucket, but the final high temperature is uncertain until late afternoon.
-Trailing TP rides the spike up and exits on the reversal, capturing real gains that
-evaporate if you hold to resolution.
+Results validated on 6 dates (up from 4) with 518 budget-filtered orders. Hybrid's
+zero-drawdown property drives the compounding advantage — if future dates have more
+drawdown days, the compounding gap narrows. The structural argument for hold in binary
+markets remains; the selective trailing on low-WR segments is empirically validated but
+the edge is modest in flat mode (+13% of P&L) and amplified primarily by compounding.
 
 ---
 
@@ -397,16 +401,190 @@ Uses native units per city (°F for US, °C for INTL with thresholds scaled: 3°
 ## Build Order
 
 ```
-#30 OMS (state machine + Strategy G routing + v2_orders schema)
+Pre-#30 prep (signal schema + XGB in V2)                    ✅ DONE
   ↓
-#33 Risk gate (all checks, continuous spread sizing)
+#30 OMS (state machine + Strategy G routing + v2_orders)     ✅ DONE
+  ↓
+#32+#33 Position management + Risk gate (built together)
+  ├─ #33 Risk gate: pre-trade checks (loss cap, max positions, spread, stale data)
+  └─ #32 Position mgmt: post-trade exits (hybrid TP, hold, emergency) + compounding
   ↓
 #31 Execution algos (all 4: taker, limit+escalation, passive, iceberg)
   ↓
-#32 Position management (trailing profit, SL, emergency exit)
-  ↓
 #34 Validation (1 week parallel dry-run)
 ```
+
+**Why #32+#33 together**: The risk gate needs the effective bankroll to compute budget
+caps. The effective bankroll comes from compounding (position exits → realized P&L →
+bankroll grows). Building them separately means the risk gate uses a stale fixed bankroll
+until #32 ships. Building together means the full loop works from day one:
+signal → risk gate (uses effective bankroll) → order → position → exit → P&L → bankroll update.
+
+**Compounding is optional**: `COMPOUNDING = True|False` in config. When False, bankroll
+stays at `BANKROLL_START` regardless of P&L. When True, effective bankroll =
+wallet USDC + unrealized positions. Both modes use the same risk gate — the only
+difference is whether `effective_bankroll` grows or stays fixed.
+
+### Pre-#30 Prep (prerequisites before OMS build)
+
+Must be completed before #30 starts. Estimated: 1-2 days.
+
+**1. v2_signals schema gaps** — add 4 columns the OMS needs:
+
+| Column          | Purpose                                                     | Computation                    |
+| --------------- | ----------------------------------------------------------- | ------------------------------ |
+| `local_hour`    | Avoid-hours filter (11,15,17,23 ET)                         | `city_now.hour`                |
+| `hours_to_peak` | INTL hours-to-peak gate (blocks -55% ROI afternoon signals) | `(mkt_date - city_now) / 3600` |
+| `local_lead`    | Per-lead edge thresholds in city local time                 | `delta_hours` from city tz     |
+| `signal_source` | Strategy G routing (OLS vs XGB)                             | `"ols"` or `"xgb"` string      |
+
+The signal engine already has `now_local`, `tz`, and `target_dt` at lines 204-211 — the
+data is there, just not logged. V1 has these on all 5 `execute_signal` call sites.
+
+**2. XGBoost in V2 ModelServer** — largest gap:
+
+- `v2/model_server.py` currently only loads `BayesianTempModel` (OLS)
+- Need to add `XGBoostTempModel` loading + inference
+- Strategy G routes: US cities → OLS, INTL cities → XGB
+- Can wrap with `PredictionModel` interface from `MODEL_REFACTOR_PLAN.md` Phase 2
+- XGB model code already exists in `models/xgboost_temp.py`
+
+**3. Market metadata in signals** (soft, can be deferred to OMS):
+
+- `clob_token_yes` — OMS needs token ID to place orders
+- `condition_id` — for redemption pipeline
+- Can be resolved by OMS joining against Redis market state instead of signal schema
+
+---
+
+## #35. Database Backup & Recovery
+
+Added after DB corruption incident (2026-03-21): unclean shutdown during WAL write
+left the DB in a malformed state. 3.3GB of 3.4GB recovered via `.recover`, but the
+~100MB delta is unrecoverable data.
+
+### Root Cause Analysis
+
+The corruption happened during the 2026-03-20 20:23 → 20:25 reboot cycle:
+1. Scheduler (PID) and V2 (PID) were both writing to the WAL-mode DB
+2. System rebooted at 20:25 (per `last reboot` / `kern.boottime`)
+3. WAL and SHM files were not flushed to disk before shutdown
+4. On restart, the WAL/SHM files were missing — the DB was left in a partially-written state
+5. `PRAGMA integrity_check` fails, `PRAGMA journal_mode` fails — the B-tree pages are corrupt
+
+### Prevention: Automated Backups
+
+```python
+# Backup strategy — launchd cron, runs every 6 hours
+# Uses SQLite Online Backup API (safe for WAL-mode concurrent readers)
+
+import sqlite3, shutil, gzip, os
+from datetime import datetime
+
+DB_PATH = "data/weather_trading.db"
+BACKUP_DIR = "data/backups"
+MAX_BACKUPS = 28  # 7 days × 4/day
+
+def backup_db():
+    """Create a consistent backup using SQLite backup API."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = f"{BACKUP_DIR}/weather_trading_{ts}.db"
+
+    # SQLite backup API — safe for concurrent WAL writers
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(backup_path)
+    src.backup(dst)
+    dst.close()
+    src.close()
+
+    # Compress (3.4GB → ~400MB with gzip)
+    with open(backup_path, 'rb') as f_in:
+        with gzip.open(f"{backup_path}.gz", 'wb') as f_out:
+            shutil.copyfileobj(f_in, f_out)
+    os.remove(backup_path)
+
+    # Rotate — keep MAX_BACKUPS most recent
+    backups = sorted(glob.glob(f"{BACKUP_DIR}/*.db.gz"))
+    for old in backups[:-MAX_BACKUPS]:
+        os.remove(old)
+```
+
+### Launchd Plist
+
+```xml
+<!-- ~/Library/LaunchAgents/com.polymarket.backup.plist -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.polymarket.backup</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/sabre/polymarket/.venv/bin/python</string>
+        <string>-m</string>
+        <string>scripts.backup_db</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>21600</integer> <!-- every 6 hours -->
+    <key>WorkingDirectory</key>
+    <string>/Users/sabre/polymarket</string>
+    <key>StandardOutPath</key>
+    <string>/Users/sabre/polymarket/logs/backup.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/sabre/polymarket/logs/backup_error.log</string>
+</dict>
+</plist>
+```
+
+### Recovery Procedure
+
+```bash
+# 1. Stop all writers
+launchctl stop com.polymarket.weather
+launchctl stop com.polymarket.v2
+
+# 2. Attempt repair first (preserves most recent data)
+sqlite3 data/weather_trading.db ".recover" | sqlite3 data/weather_trading_recovered.db
+sqlite3 data/weather_trading_recovered.db "PRAGMA integrity_check;"
+
+# 3. If repair fails, restore from backup
+gunzip data/backups/weather_trading_LATEST.db.gz
+mv data/weather_trading.db data/weather_trading.db.corrupted
+mv data/backups/weather_trading_LATEST.db data/weather_trading.db
+
+# 4. Restart services
+launchctl start com.polymarket.weather
+launchctl start com.polymarket.v2
+```
+
+### WAL Hardening
+
+Reduce corruption risk from unclean shutdowns:
+
+```python
+# In collectors/db.py get_db():
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA synchronous=NORMAL")     # already set — fsync on checkpoint
+conn.execute("PRAGMA wal_autocheckpoint=100")  # checkpoint every 100 pages (vs default 1000)
+conn.execute("PRAGMA busy_timeout=5000")       # wait 5s on lock instead of failing
+```
+
+Smaller `wal_autocheckpoint` means less data in the WAL at any given time — less exposure
+to corruption if the WAL file is lost during a crash.
+
+### Redis Stream Architecture (updated 2026-03-21)
+
+Book streams (`pm:stream:book:{token_id}`) removed — zero consumers, 120MB dead weight.
+Price data served via `pm:prices:{token_id}` hash keys (2-min TTL, written by CLOB websocket).
+
+If Wave 7 execution layer needs order book tick history (e.g., iceberg pacing):
+- Re-add in `v2/clob_ws.py` with `MAXLEN 100` (not 10,000)
+- 100 entries at ~10s intervals = ~16 min of history, sufficient for pacing
+- Memory: ~1.3MB total vs 120MB before
+
+Sync bridge runs alongside collectors as safety net for forecast/ensemble TTL gaps.
+Signal engine has per-cycle observability logging (forecast_miss, market_miss, budget_cap).
+See `docs/REDIS_ISSUES_2026-03-21.md` for full analysis.
 
 ---
 
@@ -422,10 +600,21 @@ MAX_LEAD_HOURS = 36                # D-0 + D-1 only, no D-2
 V2_TRADE_MODE = "dry"              # dry | live
 MAX_SPREAD_PCT = 0.05              # Block when bid/ask spread > 5% of price
 
-# Trailing TP
-TP_ACTIVATION_MULT = 2.0           # Start tracking peak after 2x entry
-TP_PULLBACK_PCT = 0.15             # Sell when price drops 15% from peak
-TP_TAKE_PCT = 0.75                 # Sell 75% of position, 25% rides to resolution
+# Exit strategy — hybrid (selective trailing TP on low-WR segments, hold rest)
+EXIT_RULES = {
+    'yes_edge_5_10': (3.0, 0.15, 0.75),   # YES + edge 5-10% → trail 3x
+    'yes_lotto_tail': (8.0, 0.15, 0.75),   # YES + lotto + tail → trail 8x
+    'no_core': (1.5, 0.15, 0.75),           # NO + core → trail 1.5x
+    'default': None,                         # hold to resolution
+}
+
+# Bankroll — compounding optional (user toggle)
+BANKROLL_START = 10_000            # Initial bankroll
+COMPOUNDING = True                 # True: reinvest profits → bankroll grows
+                                   # False: fixed bankroll, profits accumulate separately
+# When True:  effective_bankroll = BANKROLL_START + realized_pnl
+# When False: effective_bankroll = BANKROLL_START (always)
+# Per-city budgets, portfolio cap, and Kelly sizing all scale with effective_bankroll
 
 # Risk gate
 DAILY_LOSS_CAP = -500              # Adjustable, flat dollar amount
@@ -446,32 +635,213 @@ NWP_RANGE_EXPENSIVE_GATE_C = 8.3   # °C — same for international
 
 ---
 
-## API Documentation Needed
+## API Integration Status
 
-The following API docs are needed to build the execution layer. Please provide links or paste documentation into this section:
+All Polymarket APIs are already integrated in V1. The V2 OMS wraps these existing
+functions in the async state machine — no new API work needed.
 
-1. **Polymarket CLOB REST API** — for order placement, cancellation, and status
-   - `POST /order` — place a new order (params: token_id, side, size, price, order_type)
-   - `DELETE /order/{id}` — cancel an order
-   - `GET /order/{id}` — check order status
-   - `GET /orders` — list open orders
-   - Authentication: API key + signature
+### Polymarket API Endpoints
 
-2. **Polymarket CLOB Notifications/WebSocket** — for fill detection
-   - How to subscribe to fill events for our orders
-   - Notification payload format (fill_id, shares_filled, price, timestamp)
-   - Already partially built in `v2/clob_ws.py` (price feed), needs order fill subscription
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  CLOB REST API — https://clob.polymarket.com                               │
+│  SDK: py-clob-client (>=0.18)                                              │
+│  Auth: API key + HMAC signature (macOS Keychain)                           │
+│                                                                            │
+│  POST /order          → place order (GTC/FOK)     [executor.py:675]        │
+│  GET  /orders         → list open orders           [fills.py:88]           │
+│  DELETE /order/{id}   → cancel order               [fills.py:reprice]      │
+│  GET  /order/{id}     → order status + fills       [fills.py:check_fills]  │
+│  GET  /book           → order book depth           [iceberg sizing]        │
+│  GET  /tick-size      → min tick per market        [round_to_tick()]       │
+└─────────────────────────────────────────────────────────────────────────────┘
 
-3. **Polymarket Data API** — for position reconciliation
-   - `GET /positions` — current token holdings
-   - `GET /balance` — USDC wallet balance
-   - Already wrapped in `trading/data_api.py`
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  CLOB WebSocket — wss://ws-subscriptions-clob.polymarket.com/ws/market     │
+│                                                                            │
+│  Market channel (BUILT):                                                   │
+│    Subscribe to token_ids → real-time best_bid, best_ask, last_price       │
+│    Code: v2/clob_ws.py → writes to pm:prices:{token_id} hash keys         │
+│                                                                            │
+│  User channel (NEEDED for V2 OMS):                                         │
+│    Subscribe to our orders → fill events, cancellations, expirations       │
+│    Replaces: polling get_orders() every 30 min                             │
+│    Enables: real-time ACKED → PARTIAL → FILLED state transitions           │
+└─────────────────────────────────────────────────────────────────────────────┘
 
-4. **CTF Redemption API** — for settling winning positions
-   - `redeemPositions()` via Builder Relayer
-   - Already wrapped in `trading/redeem.py`
-   - Need: how to detect resolved markets (tokens[].winner field)
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Data API — https://data-api.polymarket.com                                │
+│  No SDK — direct REST (trading/data_api.py)                                │
+│                                                                            │
+│  GET /positions       → token holdings + market value  [data_api.py:91]    │
+│  GET /balance         → USDC wallet balance            [equity.py:43]      │
+│  Used for: position reconciliation, equity tracking, redeemable detection  │
+└─────────────────────────────────────────────────────────────────────────────┘
 
-> **Paste API docs, SDK examples, or links below this line:**
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Gamma API — https://gamma-api.polymarket.com                              │
+│  No SDK — direct REST                                                      │
+│                                                                            │
+│  GET /events          → market discovery (cities, dates, tokens)           │
+│  Used for: market_snapshots collector, token discovery, condition_ids      │
+│  Code: collectors/market_collector.py, v2/collectors/market.py             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  Builder Relayer — https://relayer-v2.polymarket.com                        │
+│  SDK: py-builder-relayer-client (>=0.0.1)                                  │
+│  Auth: Builder API key + secret + passphrase (macOS Keychain)              │
+│                                                                            │
+│  redeemPositions()    → convert winning tokens to USDC  [redeem.py:259]    │
+│  CTF contract: 0x4D97DCd97eC945f40cF65F87097ACe5EA0476045                 │
+│  Used for: settling resolved positions via proxy/Safe wallet               │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+### V2 OMS Integration Plan
+
+| API | V1 Code | Status | V2 Action |
+|-----|---------|--------|-----------|
+| **CLOB order placement** | `executor.py` — `post_order()` GTC + FOK | Working | Wrap in async `Exchange` adapter |
+| **CLOB order status** | `fills.py` — `get_orders()`, `size_matched` | Working | Replace with WSS User Channel |
+| **CLOB cancel/reprice** | `fills.py` — `reprice_stale_orders()` | Working | Reuse via `Exchange` adapter |
+| **Data API positions** | `data_api.py` — `get_positions()`, balance | Working | Reuse for reconciliation |
+| **CTF redemption** | `redeem.py` — `redeemPositions()` | Working | Wire into position manager |
+| **CLOB WS market** | `v2/clob_ws.py` — price feed | Working | Already in V2 |
+| **CLOB WS user** | Not built | — | Add fill subscription for OMS |
+| **Gamma API** | `market_collector.py` — event/token discovery | Working | Already in V2 |
 
 ---
+
+## Modular Trading Engine Architecture
+
+The system is evolving from a weather-specific pipeline into a **general-purpose event
+trading engine**. Each layer should be decoupled so new markets (Kalshi, sports, elections),
+data sources (NWS, ECMWF direct, satellite), event types, and models can be plugged in
+without touching other layers.
+
+### Layer Separation
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  Layer 1: DATA COLLECTION                                       │
+│  Interface: DataCollector(ABC)                                  │
+│  ├─ WeatherForecastCollector (Open-Meteo NWP)                  │
+│  ├─ StationObsCollector (Open-Meteo hourly)                    │
+│  ├─ MarketCollector (Polymarket CLOB)                          │
+│  ├─ KalshiMarketCollector (future)                             │
+│  └─ NWSAlertCollector (future)                                 │
+│  Contract: emits events to Redis Streams with schema envelope  │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ events (forecast_sync, station_sync, market_update)
+┌──────────────────────────▼──────────────────────────────────────┐
+│  Layer 2: PREDICTION MODELS                                     │
+│  Interface: PredictionModel(ABC) — see MODEL_REFACTOR_PLAN.md  │
+│  ├─ OLSModel (BayesianTemp wrapper)                            │
+│  ├─ XGBoostRegionalModel("US") / XGBoostRegionalModel("INTL") │
+│  ├─ EnsembleModel (weighted blend, future)                     │
+│  └─ SportsPriceModel / ElectionModel (future)                  │
+│  Contract: predict(event, target, lead) → PredictionResult     │
+│  Router: ModelRouter selects model per region/event config      │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ PredictionResult (mean, std, bucket_probs)
+┌──────────────────────────▼──────────────────────────────────────┐
+│  Layer 3: SIGNAL GENERATION                                     │
+│  Interface: SignalGenerator(ABC)                                │
+│  ├─ WeatherSignalGenerator (bucket edge vs market price)       │
+│  ├─ BinaryOutcomeGenerator (future — yes/no events)            │
+│  └─ SpreadSignalGenerator (future — cross-market arb)          │
+│  Contract: generate(prediction, market_state) → list[Signal]   │
+│  Filters: composable pipeline (P1-P7 noise filters)            │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ Signal (side, size, edge, confidence)
+┌──────────────────────────▼──────────────────────────────────────┐
+│  Layer 4: RISK GATE                                             │
+│  Interface: RiskCheck(ABC)                                      │
+│  ├─ DailyLossCap, MaxPositions, CityBudget, Dedup, StaleData  │
+│  ├─ SpreadGate, EnsembleSpreadSizing, ForecastDriftGate       │
+│  └─ Custom per-market checks (future)                          │
+│  Contract: check(signal, portfolio_state) → Approved | Rejected│
+│  Composable: RiskGatePipeline([check1, check2, ...])           │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ approved Signal
+┌──────────────────────────▼──────────────────────────────────────┐
+│  Layer 5: ORDER MANAGEMENT (OMS)                                │
+│  State machine: NEW → SENT → ACKED → PARTIAL → FILLED          │
+│  Routes to execution algo, tracks lifecycle, links trace chain  │
+│  Market-agnostic: speaks to Exchange adapter, not CLOB directly │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ Order
+┌──────────────────────────▼──────────────────────────────────────┐
+│  Layer 6: EXECUTION                                             │
+│  Interface: ExecutionAlgo(ABC) — already designed above         │
+│  ├─ AggressiveTaker, LimitWithEscalation, PassiveLimit, Iceberg│
+│  Exchange adapter: Exchange(ABC) — abstracts CLOB API           │
+│  ├─ PolymarketExchange (CLOB REST + WS)                        │
+│  ├─ KalshiExchange (future)                                    │
+│  └─ PaperExchange (simulation/backtest)                        │
+│  Contract: place(order) → fill events                          │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ fill events
+┌──────────────────────────▼──────────────────────────────────────┐
+│  Layer 7: POSITION MANAGEMENT                                   │
+│  Interface: ExitStrategy(ABC) — already designed above          │
+│  ├─ TrailingTP, StopLoss, EmergencyExit, CompositeExit         │
+│  Tracks positions, applies exit strategies, handles redemption  │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ exits / resolved positions
+┌──────────────────────────▼──────────────────────────────────────┐
+│  Layer 8: OBSERVABILITY                                         │
+│  Metrics, dashboards, alerting, P&L tracking, equity curve      │
+│  Pluggable sinks: SQLite, Redis, Prometheus (future)            │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Key Decoupling Principles
+
+1. **Exchange adapter pattern**: OMS and execution algos never call Polymarket API directly.
+   They call `Exchange.place_order()`, `Exchange.cancel_order()`, etc. New exchanges are
+   new adapter classes, zero changes to OMS or algos.
+
+2. **Event type abstraction**: Signals, predictions, and orders carry an `event_type` field
+   (e.g., `weather_temp`, `election_winner`, `sports_score`). Each layer can branch on
+   event type for type-specific logic while sharing the common pipeline.
+
+3. **Config-driven routing**: Which model, which signal generator, which exchange, which
+   exit strategy — all resolved from config per event type + region. No hardcoded if/else
+   chains.
+
+4. **Schema envelopes**: Data flowing between layers uses typed dataclasses with versioned
+   schemas. Collectors emit `CollectorEvent(schema_version, event_type, payload)`.
+   Models consume forecasts via `ForecastInput(schema_version, ...)`. This allows layers
+   to evolve independently.
+
+5. **Composable pipelines**: Risk checks, noise filters, and exit strategies are lists of
+   pluggable components. Add/remove via config, not code changes.
+
+### What's Already Modular (Wave 7 design)
+
+- **Execution algos**: `ExecutionAlgo(ABC)` with 4 implementations + config-driven selection
+- **Exit strategies**: `ExitStrategy(ABC)` with `CompositeExit` combinator
+- **Models**: `PredictionModel(ABC)` interface + `ModelRouter` (MODEL_REFACTOR_PLAN.md)
+- **Collectors**: `DataCollector(ABC)` base class in `v2/collectors/base.py`
+
+### What Needs Decoupling (future work)
+
+- **Exchange adapter**: Currently OMS will call Polymarket CLOB directly. Extract to `Exchange(ABC)`.
+- **Signal generator**: Currently hardcoded weather bucket logic. Extract to `SignalGenerator(ABC)`.
+- **Risk gate**: Already composable checks, but not yet an `ABC` with pluggable pipeline.
+- **Event type routing**: Currently weather-only. Add `event_type` field to config + all dataclasses.
+- **Multi-DB**: Currently single SQLite. Consider per-event-type DB or PostgreSQL for scaling.
+
+---
+
+## API Reference Links
+
+- **CLOB API**: https://docs.polymarket.com/api-reference/introduction
+  - Order placement, cancellation, status — V1 wraps via `py-clob-client`
+- **WSS Market Channel**: https://docs.polymarket.com/api-reference/wss/market
+  - Real-time price feed — already built in `v2/clob_ws.py`
+- **WSS User Channel**: https://docs.polymarket.com/api-reference/wss/user
+  - Fill notifications for our orders — needed for V2 OMS real-time fill detection
+  - Currently polling `get_orders()` every 30 min; this WS channel enables event-driven fills

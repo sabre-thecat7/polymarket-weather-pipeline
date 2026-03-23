@@ -2,6 +2,11 @@
 
 > Comprehensive OLS vs XGBoost analysis, strategy simulation, and regime detection findings.
 > Use this document when building V2 execution layer (Waves 6-8) to inform signal routing, sizing, and risk gates.
+>
+> **Updated 2026-03-22**: XGB now has 6 resolved dates (was 4). Strategy G confirmed at $90K combined
+> (budget-filtered: $71K with compounding). XGBoost NOT yet in V2 ModelServer — blocker for live
+> Strategy G routing. Trailing TP analysis in this doc is SUPERSEDED by corrected analysis in
+> `WAVE7_DESIGN.md` (timestamp bug discovered 2026-03-21, $154K was phantom profit).
 
 ---
 

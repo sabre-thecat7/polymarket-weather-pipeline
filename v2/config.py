@@ -45,6 +45,11 @@ TTL_MARKET = 300  # REST-polled market prices: 5 min
 # Stream trimming — cap memory usage
 STREAM_MAXLEN = 10_000
 
+# ── OMS ──────────────────────────────────────────────────────────────
+
+V2_TRADE_MODE = os.environ.get("V2_TRADE_MODE", "dry")  # "dry" or "live"
+V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # True/False
+
 # ── Timing ───────────────────────────────────────────────────────────
 
 SYNC_BRIDGE_INTERVAL = 60  # Sync SQLite → Redis every 60s
