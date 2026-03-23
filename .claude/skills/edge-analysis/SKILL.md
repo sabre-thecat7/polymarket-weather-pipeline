@@ -64,9 +64,32 @@ Run a comprehensive edge analysis comparing model performance to market and actu
    - Compare compound vs fixed P&L trajectory
    - Check if drawdown days shrink the base (hybrid exit should prevent this)
 
+## Entry Timing Analysis
+
+10. Analyze timing edge by hours-to-peak (city local time):
+    ```sql
+    -- P&L by hours-to-peak bucket
+    SELECT CASE
+        WHEN hours_to_peak < 0 THEN 'past peak'
+        WHEN hours_to_peak < 6 THEN '0-6h (near peak)'
+        WHEN hours_to_peak < 12 THEN '6-12h (morning)'
+        WHEN hours_to_peak < 18 THEN '12-18h (early)'
+        WHEN hours_to_peak < 24 THEN '18-24h (day before)'
+        ELSE '24h+ (far out)' END as h2p_bucket,
+        COUNT(*) as n, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) as wins,
+        ROUND(SUM(pnl),0) as pnl, ROUND(AVG(pnl),1) as avg_pnl
+    FROM order_log WHERE status='dry_run' AND resolved=1
+    AND hours_to_peak IS NOT NULL
+    GROUP BY h2p_bucket ORDER BY MIN(hours_to_peak)
+    ```
+    - Which h2p window has highest ROI per city?
+    - Does edge correlate with NWP update cycles (GFS 00/06/12/18Z)?
+    - Per-region optimal entry: US overnight (0-4 ET), Europe morning (6-9 local), APAC overnight (0-4 local)
+    - Top 20 winners: what h2p did they have? (avg 24.7h = ~1 day ahead)
+
 ## Recommendations
 
-10. Produce actionable recommendations:
+11. Produce actionable recommendations:
     - Should any cities be disabled/added? (check new 10 cities collecting data)
     - Should edge thresholds be adjusted? (MIN_EDGE, MAX_EDGE)
     - Should position sizing change? (Kelly fraction, tier caps)

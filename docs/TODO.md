@@ -632,6 +632,36 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 
 ---
 
+## Wave 9 — Multi-Market + Timing Optimization
+
+### Kalshi Weather Market Integration
+- **API**: REST + WebSocket, documented in `project_kalshi_research.md`
+- **Resolution**: NWS CLI data (different from Polymarket's WU)
+- **Architecture**: New `KalshiExchange` adapter alongside `PolymarketExchange` (Exchange ABC pattern already designed)
+- **Same models**: NWP forecasts work for any resolution source
+- **Cross-market arb**: If Kalshi and Polymarket price same city differently, trade the spread
+- **Prerequisites**: V2 go-live stable, Exchange adapter pattern validated
+- **Effort**: ~1 week (API integration, resolution source mapping, position isolation)
+
+### Entry Timing Optimization
+- **Finding (2026-03-23)**: Top 20 winners avg 24.7h before peak. Edge = information asymmetry in city local time.
+- **Goal**: Build per-city optimal entry hour analysis. Find the h2p window with highest ROI per city/region.
+- **Analysis needed**:
+  - P&L by h2p bucket per city (not aggregated — each city may have different optimal window)
+  - Correlate with NWP model update cycles (GFS 00/06/12/18Z, ECMWF 00/12Z)
+  - Test: does restricting to optimal h2p window improve PF without losing too many trades?
+  - Build: `scripts/analyze_entry_timing.py` — per-city h2p heatmap with P&L
+- **Config change**: Per-city optimal entry window in config (not just global INTL_MIN_HOURS_TO_PEAK)
+- **Priority**: MEDIUM — high value but needs 30+ days of data to be reliable
+
+### NWP Cycle Timing Analysis
+- **Hypothesis**: Edge spikes after fresh NWP model runs (GFS at ~4h after 00/06/12/18Z)
+- **Test**: Compare signal quality for orders placed within 2h of NWP update vs 4h+ after
+- **If confirmed**: Adjust signal engine to prioritize signal generation immediately after NWP updates
+- **Data needed**: `nwp_forecasts.fetch_ts` vs `order_log.ts` correlation
+
+---
+
 ## Backlog — New Cities Model Training
 
 ### Train models for 10 new cities

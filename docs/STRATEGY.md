@@ -118,6 +118,28 @@ over 6 days. Zero drawdown days (vs hold's 2 negative days). See `WAVE7_DESIGN.m
 
 ## Potential Strategy Shifts (needs more data)
 
+**Timing edge — hours-to-peak analysis (2026-03-23, 6 dates, city local time):**
+
+Top 20 winning trades average 24.7 hours before peak. The edge is information asymmetry:
+our model processes fresh NWP runs before the city's market participants reprice.
+
+| H2P Window | % of Top 20 Winners | Why |
+|------------|--------------------|----|
+| 30-40h (D-1, overnight local) | 50% | Fresh NWP, market asleep in city timezone |
+| 18-24h (D-1, evening local) | 20% | Placed evening before, stale market prices |
+| 6-12h (D-0, morning local) | 15% | Morning obs confirming, market slow |
+| 0-6h (D-0, near peak) | 15% | Late confirmation — high risk, occasional big win |
+
+Optimal entry: **D-1 bets placed during city's overnight hours** (h2p 24-40h).
+Worst entry: near peak (<6h) — market has absorbed the day's data, edge gone.
+The h2p gate (INTL min 6h) correctly blocks the worst window.
+
+**Entry timing by region (preliminary, needs 30+ days to confirm):**
+- US cities: best at 0-4 ET (overnight, fresh NWP cycle from 00Z/06Z runs)
+- Europe: best during US overnight = Europe morning (6-9 local)
+- APAC: best during US afternoon = APAC overnight (0-4 local)
+- This pattern follows NWP model update cycles (GFS 00/06/12/18Z, ECMWF 00/12Z)
+
 **D-0 vs D-1 signal quality (2026-03-23 analysis, 6 dates):**
 At equal sizing, D-1 has 12x the ROI and 10x the expectancy of D-0.
 
