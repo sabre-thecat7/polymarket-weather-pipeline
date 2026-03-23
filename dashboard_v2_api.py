@@ -346,15 +346,13 @@ async def trailing():
     conn = _get_db()
     try:
         activated = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1"
+            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1 AND status IN ('open', 'closed')"
         ).fetchone()[0]
 
-        # Positions that had trailing exit (exit_strategy changed from trail to hold
-        # with partial pnl recorded)
         exits = conn.execute(
             """SELECT COUNT(*) FROM v2_positions
             WHERE exit_strategy = 'hold' AND pnl IS NOT NULL AND pnl != 0
-              AND tp_activation IS NULL"""
+              AND tp_activation IS NULL AND status IN ('open', 'closed')"""
         ).fetchone()[0]
 
         # Strategy breakdown
@@ -453,6 +451,7 @@ async def trades():
                       o.lead_hours, o.signal_source, o.edge, o.ts as order_ts
             FROM v2_positions p
             LEFT JOIN v2_orders o ON p.order_id = o.id
+            WHERE p.status IN ('open', 'closed')
             ORDER BY p.status ASC, p.market_date DESC, p.city"""
         ).fetchall()
 

@@ -434,25 +434,17 @@ class SignalEngine:
         max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
         is_intl = _is_international(city)
 
-        # P5: Reset budget tracking daily (ET timezone, matches V1)
-        today_str = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
-        if self._budget_date != today_str:
-            self._budget_deployed = 0.0
-            self._budget_by_city.clear()
-            self._budget_date = today_str
-
-        # P5: Portfolio budget gate
+        # P5: Portfolio + city budget gates (DB-backed, survives restarts)
         max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
-        if self._budget_deployed >= max_portfolio:
+        deployed_total, deployed_city = self._load_deployed_capital(city, target_date)
+
+        if deployed_total >= max_portfolio:
             self._cycle_metrics["budget_cap"] += 1
             return
 
-        # P5: Per-city budget
         city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         city_budget = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
-        city_key = f"{city}:{target_date}"
-        city_deployed = self._budget_by_city.get(city_key, 0.0)
-        if city_deployed >= city_budget:
+        if deployed_city >= city_budget:
             self._cycle_metrics["budget_cap"] += 1
             return
 
@@ -510,7 +502,7 @@ class SignalEngine:
 
             # P5: Per-signal budget cap (tier-aware, match V1)
             per_signal_pct = _PER_SIGNAL_PCT.get(city_tier, 0.30)
-            city_remaining = city_budget - city_deployed
+            city_remaining = city_budget - deployed_city
             max_signal = city_remaining * per_signal_pct
             size = min(size, max_signal)
 
@@ -566,11 +558,6 @@ class SignalEngine:
             for s in signals:
                 dedup_key = f"{city}:{target_date}:{s['bucket']}:{s['side']}"
                 self._emitted[dedup_key] = s["mkt_prob"]
-
-            # P5: Track budget
-            signal_total = sum(s["size_usd"] for s in signals)
-            self._budget_deployed += signal_total
-            self._budget_by_city[city_key] = city_deployed + signal_total
 
             log.info(
                 "V2 signals for %s %s (D-%d, trigger=%s): %d signals, best=%s %s edge=%.1f%%",
@@ -1000,6 +987,39 @@ class SignalEngine:
 
         # Run blocking SQLite in thread pool to avoid blocking event loop
         return await asyncio.to_thread(_write)
+
+    @staticmethod
+    def _load_deployed_capital(city: str, target_date: str) -> tuple[float, float]:
+        """Load deployed capital from v2_orders (DB-backed, survives restarts).
+
+        Returns (total_deployed, city_date_deployed).
+        Matches V1's _load_deployed_capital pattern.
+        """
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+
+            # Total deployed across all cities/dates (for portfolio cap)
+            total = conn.execute(
+                """SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
+                WHERE status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                  AND mode = 'dry'"""
+            ).fetchone()[0]
+
+            # Per-city-date deployed (for city budget cap)
+            city_total = conn.execute(
+                """SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
+                WHERE city = ? AND market_date = ?
+                  AND status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                  AND mode = 'dry'""",
+                [city, target_date],
+            ).fetchone()[0]
+
+            conn.close()
+            return total, city_total
+        except Exception:
+            log.exception("Failed to load deployed capital")
+            return 0.0, 0.0
 
     async def _lookup_token_ids_redis(self, city: str, market_date: str) -> dict:
         """Look up token IDs from Redis (fast, <1ms).

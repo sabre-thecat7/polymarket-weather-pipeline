@@ -168,24 +168,70 @@ class OMS:
         self.position_manager = position_manager
         self._ensure_tables()
 
-    def _is_duplicate(self, signal: dict) -> bool:
-        """Check if we already have an active order on this city+date+bucket+side."""
+    def _is_trade_enabled(self, city: str) -> bool:
+        """Check if trading is enabled for this city (dashboard toggle)."""
         conn = None
         try:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
             row = conn.execute(
+                "SELECT trade_enabled FROM calibration_state WHERE city = ?",
+                [city],
+            ).fetchone()
+            if row and row[0] == 0:
+                log.debug("OMS: %s trading disabled via dashboard", city)
+                return False
+            return True
+        except Exception:
+            return True  # fail-open
+        finally:
+            if conn:
+                conn.close()
+
+    def _is_duplicate(self, signal: dict) -> bool:
+        """Check if we already have an active order on this city+date+bucket+side.
+        Also blocks opposing positions (YES+NO on same bucket = guaranteed loss).
+        """
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+
+            city = signal.get("city", "")
+            mdate = signal.get("market_date", "")
+            bucket = signal.get("bucket", "")
+            side = signal.get("side", "")
+
+            # Same side dedup
+            row = conn.execute(
                 """SELECT id FROM v2_orders
                 WHERE city = ? AND market_date = ? AND bucket = ? AND side = ?
                   AND status IN ('new', 'sent', 'acked', 'partial', 'filled')
                 LIMIT 1""",
-                [
-                    signal.get("city", ""),
-                    signal.get("market_date", ""),
-                    signal.get("bucket", ""),
-                    signal.get("side", ""),
-                ],
+                [city, mdate, bucket, side],
             ).fetchone()
+
+            if not row:
+                # Opposing position check — block YES if NO exists on same bucket (and vice versa)
+                opposite = "NO" if side == "YES" else "YES"
+                row = conn.execute(
+                    """SELECT id FROM v2_orders
+                    WHERE city = ? AND market_date = ? AND bucket = ? AND side = ?
+                      AND status IN ('new', 'sent', 'acked', 'partial', 'filled')
+                    LIMIT 1""",
+                    [city, mdate, bucket, opposite],
+                ).fetchone()
+                if row:
+                    log.debug(
+                        "OMS opposing block: %s %s %s %s blocked (opposing %s order %d exists)",
+                        city,
+                        mdate,
+                        bucket,
+                        side,
+                        opposite,
+                        row[0],
+                    )
+                    return True
             if row:
                 log.debug(
                     "OMS dedup: skipping %s %s %s %s (order %d exists)",
@@ -239,10 +285,22 @@ class OMS:
         now = datetime.now(timezone.utc).isoformat()
         entry_price = signal.get("price", 0)
         size = signal.get("size_usd", 0)
+        city = signal.get("city", "")
 
-        # Dedup: skip if we already have an active order on this bucket
+        # trade_enabled check — respect dashboard toggle (calibration_state.trade_enabled)
+        if not self._is_trade_enabled(city):
+            return None
+
+        # Dedup + opposing position check
         if self._is_duplicate(signal):
             return None
+
+        # Per-position size cap: 8% of bankroll (match V1 executor.py:437)
+        from v2.bankroll import effective_bankroll
+
+        max_position = effective_bankroll() * 0.08
+        if size > max_position:
+            size = round(max_position, 2)
 
         # Pre-trade risk gate
         if self.risk_gate is not None:
