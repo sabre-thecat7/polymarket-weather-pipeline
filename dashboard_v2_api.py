@@ -153,6 +153,32 @@ async def summary():
             "orders_today": orders_today,
             "rejected_today": rejected_today,
             "compounding": v2cfg.V2_COMPOUNDING,
+            "avg_latency_ms": round(
+                conn.execute(
+                    "SELECT AVG(latency_ms) FROM v2_orders WHERE latency_ms IS NOT NULL AND DATE(ts) = ?",
+                    [today],
+                ).fetchone()[0]
+                or 0,
+                1,
+            ),
+            "p95_latency_ms": round(
+                conn.execute(
+                    """SELECT latency_ms FROM v2_orders
+                    WHERE latency_ms IS NOT NULL AND DATE(ts) = ?
+                    ORDER BY latency_ms DESC LIMIT 1 OFFSET (
+                        SELECT CAST(COUNT(*) * 0.05 AS INTEGER) FROM v2_orders
+                        WHERE latency_ms IS NOT NULL AND DATE(ts) = ?
+                    )""",
+                    [today, today],
+                ).fetchone()[0]
+                if conn.execute(
+                    "SELECT COUNT(*) FROM v2_orders WHERE latency_ms IS NOT NULL AND DATE(ts) = ?",
+                    [today],
+                ).fetchone()[0]
+                > 0
+                else 0,
+                1,
+            ),
         }
     finally:
         conn.close()

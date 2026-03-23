@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 DAILY_LOSS_CAP_PCT = 0.20  # 20% of effective bankroll
 # Computed dynamically: effective_bankroll() × -0.20 (e.g., $1K → -$200, $5K → -$1000)
-MAX_OPEN_POSITIONS = 80
+MAX_OPEN_POSITIONS = 150
 MAX_DATA_AGE_S = 300  # Stale data threshold (5 min — sync bridge runs every 60s)
 
 # Bid/ask spread thresholds

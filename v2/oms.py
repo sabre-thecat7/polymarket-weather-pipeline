@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     local_hour INTEGER,
     hours_to_peak REAL,
     mode TEXT NOT NULL DEFAULT 'dry',
+    latency_ms REAL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (signal_id) REFERENCES v2_signals(id)
@@ -261,6 +262,11 @@ class OMS:
             conn.execute(_CREATE_V2_POSITIONS)
             for idx in _CREATE_INDEXES:
                 conn.execute(idx)
+            # Migration: add latency_ms column if missing
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN latency_ms REAL")
+            except sqlite3.OperationalError:
+                pass  # already exists
             conn.commit()
         except Exception:
             log.exception("Failed to create OMS tables")
@@ -282,6 +288,9 @@ class OMS:
         Returns:
             Order dict with id and status, or None if rejected.
         """
+        import time
+
+        t0 = time.monotonic()
         now = datetime.now(timezone.utc).isoformat()
         entry_price = signal.get("price", 0)
         size = signal.get("size_usd", 0)
@@ -360,6 +369,7 @@ class OMS:
             "local_hour": signal.get("local_hour"),
             "hours_to_peak": signal.get("hours_to_peak"),
             "mode": self.mode,
+            "latency_ms": round((time.monotonic() - t0) * 1000, 1),
             "created_at": now,
             "updated_at": now,
         }
@@ -389,8 +399,9 @@ class OMS:
                 """INSERT INTO v2_orders
                 (ts, signal_id, city, market_date, bucket, side, price, size_usd,
                  shares, edge, signal_source, status, condition_id, clob_token_id,
-                 lead_hours, local_hour, hours_to_peak, mode, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 lead_hours, local_hour, hours_to_peak, mode, latency_ms,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -410,6 +421,7 @@ class OMS:
                     order["local_hour"],
                     order["hours_to_peak"],
                     order["mode"],
+                    order.get("latency_ms"),
                     order["created_at"],
                     order["updated_at"],
                 ],

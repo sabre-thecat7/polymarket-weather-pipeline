@@ -53,13 +53,14 @@
     </div>
 
     <!-- KPI Cards -->
-    <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-3 mb-6" id="kpi-grid">
+    <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3 mb-6" id="kpi-grid">
         <div class="card p-4" id="kpi-pnl"><div class="card-header">Net P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-wr"><div class="card-header">Win Rate</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pf"><div class="card-header">Profit Factor</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-sharpe"><div class="card-header">Sharpe (Ann)</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-mdd"><div class="card-header">Max Drawdown</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-exp"><div class="card-header">Expectancy</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-latency"><div class="card-header">Latency (avg)</div><div class="kpi-value neutral">—</div></div>
     </div>
 
     <!-- Equity Curve + Risk -->
@@ -217,6 +218,7 @@
             ['kpi-sharpe', data.sharpe.toFixed(2), data.sharpe > 1 ? 'positive' : 'neutral'],
             ['kpi-mdd', fmt(data.max_drawdown), 'negative'],
             ['kpi-exp', fmt(data.expectancy), pnlClass(data.expectancy), '/trade'],
+            ['kpi-latency', `${data.avg_latency_ms || 0}ms`, data.avg_latency_ms < 100 ? 'positive' : 'negative', `p95: ${data.p95_latency_ms || 0}ms`],
         ];
         kpis.forEach(([id, value, cls, sub]) => {
             const el = document.getElementById(id);
