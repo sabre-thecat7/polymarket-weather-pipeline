@@ -168,6 +168,7 @@
                 <span>Cost: <span id="trades-cost" class="text-white"></span></span>
                 <span>Value: <span id="trades-value" class="text-white"></span></span>
                 <span>Realized: <span id="trades-realized"></span></span>
+                <span>Partial TP: <span id="trades-partial-tp"></span></span>
                 <span>Unrealized: <span id="trades-unrealized"></span></span>
                 <span>Total: <span id="trades-total"></span></span>
             </div>
@@ -446,6 +447,7 @@
         document.getElementById('trades-cost').textContent = fmt(data.summary.total_cost);
         document.getElementById('trades-value').textContent = fmt(totalValue);
         document.getElementById('trades-realized').innerHTML = `<span class="${pnlClass(data.summary.realized_pnl)}">${fmt(data.summary.realized_pnl)}</span>`;
+        document.getElementById('trades-partial-tp').innerHTML = `<span class="${pnlClass(data.summary.partial_tp_pnl)}">${fmt(data.summary.partial_tp_pnl)}</span>`;
         document.getElementById('trades-unrealized').innerHTML = `<span class="${pnlClass(data.summary.unrealized_pnl)}">${fmt(data.summary.unrealized_pnl)}</span>`;
         document.getElementById('trades-total').innerHTML = `<span class="${pnlClass(data.summary.total_pnl)}">${fmt(data.summary.total_pnl)}</span>`;
 
@@ -486,7 +488,7 @@
                 <td class="p-2 text-right font-mono ${valueClass}">${fmt(value)}</td>
                 <td class="p-2 text-right font-mono">${(t.edge * 100).toFixed(1)}%</td>
                 <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
-                <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}</td>
+                <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}${t.partial_tp_pnl ? ' <span class="text-yellow-400 text-xs">(TP:' + fmt(t.partial_tp_pnl) + ')</span>' : ''}</td>
                 <td class="p-2 text-center">${exitPill}</td>
                 <td class="p-2 text-center ${statusColor}">${t.status.toUpperCase()}</td>
             </tr>`;

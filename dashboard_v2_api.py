@@ -518,6 +518,7 @@ async def trades():
         all_trades = []
         total_cost = 0
         total_pnl_realized = 0
+        total_pnl_partial_tp = 0
         total_pnl_unrealized = 0
 
         for pos in rows:
@@ -525,7 +526,10 @@ async def trades():
             shares = pos["shares"]
             cost = pos["cost_basis"]
             lead = f"D-{(pos['lead_hours'] or 0) // 24}"
-            realized_pnl = pos["pnl"] or 0
+            # Only count pnl as "realized" for closed positions
+            # Open positions may have partial trailing TP pnl — show separately
+            partial_tp_pnl = (pos["pnl"] or 0) if pos["status"] == "open" else 0
+            realized_pnl = (pos["pnl"] or 0) if pos["status"] == "closed" else 0
 
             # Mark-to-market for open positions
             unrealized = 0
@@ -544,6 +548,7 @@ async def trades():
 
             total_cost += cost
             total_pnl_realized += realized_pnl
+            total_pnl_partial_tp += partial_tp_pnl
             total_pnl_unrealized += unrealized
 
             all_trades.append(
@@ -561,8 +566,9 @@ async def trades():
                     "cost_basis": round(cost, 2),
                     "edge": round(pos["edge"] or 0, 3),
                     "realized_pnl": round(realized_pnl, 2),
+                    "partial_tp_pnl": round(partial_tp_pnl, 2),
                     "unrealized_pnl": unrealized,
-                    "total_pnl": round(realized_pnl + unrealized, 2),
+                    "total_pnl": round(realized_pnl + partial_tp_pnl + unrealized, 2),
                     "exit_strategy": pos["exit_strategy"],
                     "tp_activated": bool(pos["tp_activated"]),
                     "status": pos["status"],
@@ -579,8 +585,11 @@ async def trades():
                 "closed": sum(1 for t in all_trades if t["status"] == "closed"),
                 "total_cost": round(total_cost, 2),
                 "realized_pnl": round(total_pnl_realized, 2),
+                "partial_tp_pnl": round(total_pnl_partial_tp, 2),
                 "unrealized_pnl": round(total_pnl_unrealized, 2),
-                "total_pnl": round(total_pnl_realized + total_pnl_unrealized, 2),
+                "total_pnl": round(
+                    total_pnl_realized + total_pnl_partial_tp + total_pnl_unrealized, 2
+                ),
             },
         }
     finally:
