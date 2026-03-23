@@ -1,110 +1,142 @@
-# Polymarket Resolution Stations
+# City & Station Reference
 
-All Polymarket temperature markets resolve via **Weather Underground** historical data.
-Resolution text: _"...the highest temperature recorded at the {Station Name} in degrees {F/C} on {date}..."_
-Resolution URL pattern: `https://www.wunderground.com/history/daily/{country}/{city}/{ICAO}`
+> 35 cities configured. 25 active (trading). 10 collecting data.
+> All markets resolve via **Weather Underground** historical max temperature.
+> Updated: 2026-03-23
 
-## Station Reference
+---
 
-### US Cities (IEM + NWS data)
+## All Cities
 
-| City    | ICAO | Station Name            | Wunderground Path        | IEM Network | Lat     | Lon       | Unit |
-| ------- | ---- | ----------------------- | ------------------------ | ----------- | ------- | --------- | ---- |
-| NYC     | KLGA | LaGuardia Airport       | us/ny/new-york-city/KLGA | NY_ASOS     | 40.7731 | -73.8712  | °F   |
-| Chicago | KORD | O'Hare Intl Airport     | us/il/chicago/KORD       | IL_ASOS     | 41.9742 | -87.9073  | °F   |
-| Dallas  | KDAL | Dallas Love Field       | us/tx/dallas/KDAL        | TX_ASOS     | 32.8471 | -96.8518  | °F   |
-| Miami   | KMIA | Miami Intl Airport      | us/fl/miami/KMIA         | FL_ASOS     | 25.7959 | -80.2870  | °F   |
-| Atlanta | KATL | Hartsfield-Jackson Intl | us/ga/atlanta/KATL       | GA_ASOS     | 33.6407 | -84.4277  | °F   |
-| Seattle | KSEA | Seattle-Tacoma Intl     | us/wa/seatac/KSEA        | WA_ASOS     | 47.4502 | -122.3088 | °F   |
+### US Cities (°F, 2°F buckets)
 
-### International Cities (Open-Meteo data, migrating to METAR)
+| City | ICAO | Station | TZ | NWP Models | Alloc | Status | Added |
+|------|------|---------|----|------------|-------|--------|-------|
+| NYC | KLGA | LaGuardia Airport | ET | 11 (global + HRRR + NBM + GraphCast) | 3% T4 | Active | Launch |
+| Chicago | KORD | O'Hare Intl | CT | 11 (global + HRRR + NBM + GraphCast) | 6% T2 | Active | Launch |
+| Dallas | KDAL | Dallas Love Field | CT | 11 (global + HRRR + NBM + GraphCast) | 7% T1 | Active | Launch |
+| Miami | KMIA | Miami Intl | ET | 11 (global + HRRR + NBM + GraphCast) | 5% T2 | Active | Launch |
+| Atlanta | KATL | Hartsfield-Jackson | ET | 11 (global + HRRR + NBM + GraphCast) | 1% T4 | Active | Launch |
+| Seattle | KSEA | Seattle-Tacoma Intl | PT | 11 (global + HRRR + NBM + GraphCast) | 2% T4 | Active | Launch |
+| Austin | KAUS | Austin-Bergstrom | CT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
+| Denver | KDEN | Denver Intl | MT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
+| Houston | KIAH | George Bush Intercont. | CT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
+| Los Angeles | KLAX | LAX Airport | PT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
+| San Francisco | KSFO | SFO Airport | PT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
 
-| City         | ICAO | Station Name                | Wunderground Path   | Lat      | Lon      | Unit |
-| ------------ | ---- | --------------------------- | ------------------- | -------- | -------- | ---- |
-| Toronto      | CYYZ | Pearson Intl Airport        | ca/mississauga/CYYZ | 43.6777  | -79.6248 | °C   |
-| London       | EGLC | London City Airport         | gb/london/EGLC      | 51.5053  | 0.0553   | °C   |
-| Paris        | LFPG | Charles de Gaulle Airport   | fr/paris/LFPG       | 49.0097  | 2.5479   | °C   |
-| Munich       | EDDM | Munich Airport              | de/munich/EDDM      | 48.3537  | 11.7750  | °C   |
-| Seoul        | RKSI | Incheon Intl Airport        | kr/incheon/RKSI     | 37.4602  | 126.4407 | °C   |
-| Tokyo        | RJTT | Tokyo Haneda Airport        | jp/tokyo/RJTT       | 35.5523  | 139.7798 | °C   |
-| Tel Aviv     | LLBG | Ben Gurion Intl Airport     | il/tel-aviv/LLBG    | 32.0114  | 34.8867  | °C   |
-| Ankara       | LTAC | Esenboğa Intl Airport       | tr/çubuk/LTAC       | 40.1281  | 32.9951  | °C   |
-| Lucknow      | VILK | Chaudhary Charan Singh Intl | in/lucknow/VILK     | 26.7606  | 80.8893  | °C   |
-| Buenos Aires | SAEZ | Minister Pistarini Intl     | ar/ezeiza/SAEZ      | -34.8222 | -58.5358 | °C   |
-| Sao Paulo    | SBGR | Guarulhos Intl Airport      | br/guarulhos/SBGR   | -23.4356 | -46.4731 | °C   |
-| Wellington   | NZWN | Wellington Intl Airport     | nz/wellington/NZWN  | -41.3272 | 174.8053 | °C   |
-| Singapore    | WSSS | Changi Airport              | sg/singapore/WSSS   | 1.3502   | 103.9940 | °C   |
-| Shanghai     | ZSPD | Pudong Intl Airport         | cn/shanghai/ZSPD    | 31.1443  | 121.8083 | °C   |
-| Hong Kong    | VHHH | HK Intl Airport             | hk/hong-kong/VHHH   | 22.3089  | 113.9146 | °C   |
+### Europe Cities (°C, 1°C buckets)
+
+| City | ICAO | Station | TZ | NWP Models | Alloc | Status | Added |
+|------|------|---------|----|------------|-------|--------|-------|
+| London | EGLC | London City Airport | GMT/BST | 13 (global + icon_eu + knmi + metno) | 8% T1 | Active | Launch |
+| Paris | LFPG | Charles de Gaulle | CET | 13 (global + icon_eu + knmi + metno + arome) | 8% T1 | Active | Launch |
+| Munich | EDDM | Munich Airport | CET | 13 (global + icon_eu + icon_d2 + knmi + metno) | 6% T2 | Active | Launch |
+| Madrid | LEMD | Barajas Airport | CET | 13 (global + icon_eu + knmi + metno) | 2% T4 | Active | 2026-01-18 |
+| Milan | LIMC | Malpensa Airport | CET | 16 (global + icon_eu + icon_d2 + knmi + ukmo_2km + arome + metno) | 2% T4 | Active | 2026-01-18 |
+| Warsaw | EPWA | Chopin Airport | CET | 13 (global + icon_eu + knmi + metno) | 2% T4 | Active | 2026-01-18 |
+| Ankara | LTAC | Esenboğa Intl | TRT | 9 (global) | 3% T3 | Active | Launch |
+| Tel Aviv | LLBG | Ben Gurion Intl | IST | 9 (global) | 6% T2 | Active | Launch |
+
+### Asia-Pacific Cities (°C, 1°C buckets)
+
+| City | ICAO | Station | TZ | NWP Models | Alloc | Status | Added |
+|------|------|---------|----|------------|-------|--------|-------|
+| Tokyo | RJTT | Haneda Airport | JST | 9 (global + jma_msm) | 3% T3 | Active | Launch |
+| Seoul | RKSI | Incheon Intl | KST | 9 (global + kma_ldps) | 3% T3 | Active | Launch |
+| Shanghai | ZSPD | Pudong Intl | CST | 9 (global) | 8% T1 | Active | Launch |
+| Hong Kong | VHHH | HK Intl Airport | HKT | 9 (global) | 5% T2 | Active | Launch |
+| Singapore | WSSS | Changi Airport | SGT | 9 (global) | 2% T4 | Active | Launch |
+| Taipei | RCTP | Taoyuan Intl | CST | 12 (global + jma_msm) | 2% T4 | Active | 2026-01-18 |
+| Lucknow | VILK | Chaudhary Charan Singh | IST | 9 (global) | 3% T3 | Active | Launch |
+| Wellington | NZWN | Wellington Intl | NZST | 9 (global) | 3% T3 | Active | Launch |
+| Beijing | ZBAA | Beijing Capital Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
+| Chengdu | ZUUU | Shuangliu Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
+| Chongqing | ZUCK | Jiangbei Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
+| Shenzhen | ZGSZ | Bao'an Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
+| Wuhan | ZHHH | Tianhe Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
+
+### Americas Cities (°C, 1°C buckets)
+
+| City | ICAO | Station | TZ | NWP Models | Alloc | Status | Added |
+|------|------|---------|----|------------|-------|--------|-------|
+| Toronto | CYYZ | Pearson Intl | ET | 9 (global + gem_hrdps) | 5% T2 | Active | Launch |
+| Buenos Aires | SAEZ | Ezeiza Intl | ART | 9 (global) | 2% T4 | Active | Launch |
+| Sao Paulo | SBGR | Guarulhos Intl | BRT | 9 (global) | 3% T3 | Active | Launch |
+
+---
+
+## Resolution
+
+| Field | Detail |
+|-------|--------|
+| **Source** | Weather Underground (wunderground.com) |
+| **URL pattern** | `https://www.wunderground.com/history/daily/{country}/{city}/{ICAO}` |
+| **Metric** | Highest temperature recorded for all times on the calendar day |
+| **Precision** | Whole degrees (°F for US, °C for international) |
+| **Timing** | Full 24h local time |
+| **Finality** | "Once information is finalized" — WU may update within hours of day end |
+| **Revisions** | Not considered after finalization |
+| **API** | `collectors/wu_collector.py` — daily 08:00 UTC cron, `config.WU_API_KEY` |
+
+---
 
 ## Data Sources
 
-### Current (V1)
+| Source | Coverage | Frequency | Code |
+|--------|----------|-----------|------|
+| **Weather Underground API** | All 35 cities | Daily (08:00 UTC) | `collectors/wu_collector.py` |
+| **aviationweather.gov METAR** | All 35 cities | ~2 min | `collectors/station_collector.py` |
+| **IEM ASOS** | 11 US cities | ~5 min | `collectors/station_collector.py` |
+| **NWS API** | 11 US cities | ~15 min | `collectors/station_collector.py` |
+| **Open-Meteo reanalysis** | 24 INTL cities | ~60 min | `collectors/station_collector.py` |
 
-| Source         | Coverage                    | Update Freq               | Method                                                               |
-| -------------- | --------------------------- | ------------------------- | -------------------------------------------------------------------- |
-| **IEM ASOS**   | 6 US cities (METAR scrape)  | ~5 min raw, ~15 min valid | `collectors/station_collector.py` → `fetch_iem_hourly()`             |
-| **NWS API**    | 6 US cities                 | ~15 min                   | `collectors/station_collector.py` → `fetch_nws_latest()`             |
-| **Open-Meteo** | 15 intl cities (reanalysis) | ~60 min (collector cycle) | `collectors/station_collector.py` → `collect_international_hourly()` |
+---
 
-### Active — Intraday Posterior Narrowing (implemented 2026-03-15)
+## NWP Model Inventory
 
-| Source                      | Coverage                     | Update Freq            | Method                                            |
-| --------------------------- | ---------------------------- | ---------------------- | ------------------------------------------------- |
-| **aviationweather.gov**     | All 25 cities (global METAR) | ~2 min per airport     | `collectors/station_collector.py`, METAR parsing   |
-| **Weather Underground API** | All 25 cities                | Hourly (~45 min lag)   | Resolution source match, `collectors/wu_collector.py` |
+### Global Models (all cities)
+`gfs_seamless`, `ecmwf_ifs025`, `icon_seamless`, `gem_seamless`, `ukmo_seamless`,
+`jma_seamless`, `kma_seamless`, `cma_grapes_global`, `arpege_seamless`
 
-## Resolution Details
+### US-Only Models
+`ncep_hrrr_conus` (D-0/D-1), `ncep_nbm_conus`, `gfs_graphcast025` (D-0 only, 6 original US cities)
 
-- **Precision**: Whole degrees (°F for US, °C for international since ~Mar 2025)
-- **Timing**: "highest temperature recorded for all times on this day" — full 24h local time
-- **Finality**: "once information is finalized" — WU may update within hours of day end
-- **Revisions**: "Any revisions to temperatures recorded after data is finalized will not be considered"
+### European Regional Models
+`icon_eu`, `icon_d2`, `knmi_harmonie_arome_europe`, `metno_seamless`,
+`arome_seamless`, `ukmo_uk_deterministic_2km`
 
-## Station Mismatches (Fixed 2026-03-14)
+### Asian Regional Models
+`jma_msm` (Japan, Taiwan), `kma_ldps` (Korea)
 
-| City   | Was                | Now (correct)      | Distance | Impact                                     |
-| ------ | ------------------ | ------------------ | -------- | ------------------------------------------ |
-| Dallas | KDFW (DFW Airport) | KDAL (Love Field)  | ~15 mi   | 1-2°F difference possible                  |
-| London | EGLL (Heathrow)    | EGLC (London City) | ~20 mi   | Different microclimate (urban vs suburban) |
-| Seoul  | RKSS (Gimpo)       | RKSI (Incheon)     | ~25 mi   | Coastal vs inland, can differ 1-3°C        |
+---
 
-### New US Cities (added 2026-03-23, data collection only)
+## Onboarding Pipeline
 
-| City          | ICAO | Station Name             | Wunderground Path            | IEM Network | Lat     | Lon       | Unit | NWP Models | Status |
-| ------------- | ---- | ------------------------ | ---------------------------- | ----------- | ------- | --------- | ---- | ---------- | ------ |
-| Austin        | KAUS | Austin-Bergstrom Intl    | us/tx/austin/KAUS            | TX_ASOS     | 30.2672 | -97.7431  | °F   | 11 (US+HRRR+NBM) | Collecting |
-| Denver        | KDEN | Denver Intl Airport      | us/co/denver/KDEN            | CO_ASOS     | 39.7392 | -104.9903 | °F   | 11 (US+HRRR+NBM) | Collecting |
-| Houston       | KIAH | George Bush Intercont.   | us/tx/houston/KIAH           | TX_ASOS     | 29.7604 | -95.3698  | °F   | 11 (US+HRRR+NBM) | Collecting |
-| Los Angeles   | KLAX | Los Angeles Intl Airport | us/ca/los-angeles/KLAX       | CA_ASOS     | 34.0522 | -118.2437 | °F   | 11 (US+HRRR+NBM) | Collecting |
-| San Francisco | KSFO | San Francisco Intl       | us/ca/san-francisco/KSFO     | CA_ASOS     | 37.7749 | -122.4194 | °F   | 11 (US+HRRR+NBM) | Collecting |
+New cities progress through: **Collecting → Backtest → Active**
 
-### New China Cities (added 2026-03-23, data collection only)
+1. **Collecting** (0% allocation, `trade_enabled=False`): WU + NWP data accumulating. Minimum 30 days.
+2. **Backtest**: Walk-forward test when 30+ days. If D-0 hit rate >55% → enable.
+3. **Active**: Assigned to T4 (2%) initially. Promoted based on hit rate + P&L after 30 days active.
 
-| City      | ICAO | Station Name              | Wunderground Path       | Lat     | Lon      | Unit | NWP Models | Status |
-| --------- | ---- | ------------------------- | ----------------------- | ------- | -------- | ---- | ---------- | ------ |
-| Beijing   | ZBAA | Beijing Capital Intl      | cn/beijing/ZBAA         | 39.9042 | 116.4074 | °C   | 9 (global) | Collecting |
-| Chengdu   | ZUUU | Chengdu Shuangliu Intl    | cn/chengdu/ZUUU         | 30.5728 | 104.0668 | °C   | 9 (global) | Collecting |
-| Chongqing | ZUCK | Chongqing Jiangbei Intl   | cn/chongqing/ZUCK       | 29.4316 | 106.9123 | °C   | 9 (global) | Collecting |
-| Shenzhen  | ZGSZ | Shenzhen Bao'an Intl      | cn/shenzhen/ZGSZ        | 22.5431 | 114.0579 | °C   | 9 (global) | Collecting |
-| Wuhan     | ZHHH | Wuhan Tianhe Intl         | cn/wuhan/ZHHH           | 30.5928 | 114.3055 | °C   | 9 (global) | Collecting |
+Current collecting: Austin, Denver, Houston, Los Angeles, San Francisco, Beijing, Chengdu, Chongqing, Shenzhen, Wuhan.
 
-**Resolution source**: All cities resolve via Weather Underground (same as existing cities).
-**NWP models**: US cities get 11 models (9 global + HRRR + NBM). China cities get 9 global models (no HRRR/NBM/GraphCast).
-**Trade status**: All `trade_enabled=False`, allocation=0%. Data collection only until 30+ days of WU + NWP data accumulated and models trained.
-**Onboarding timeline**: ~30 days data collection → backtest → if hit rate >55% → enable at T4 (2%).
+---
 
-## Expansion Candidates (not yet on Polymarket)
+## Historical Station Corrections
 
-| City    | ICAO | Station Name            | Wunderground Path     |
-| ------- | ---- | ----------------------- | --------------------- |
-| DC      | KDCA | Reagan National Airport | us/dc/washington/KDCA |
-| Phoenix | KPHX | Sky Harbor Intl Airport | us/az/phoenix/KPHX    |
-| Dubai   | OMDB | Dubai Intl Airport      | ae/dubai/OMDB         |
+| City | Was | Corrected To | Date | Impact |
+|------|-----|-------------|------|--------|
+| Dallas | KDFW (DFW Airport) | KDAL (Love Field) | 2026-03-14 | 1-2°F difference |
+| London | EGLL (Heathrow) | EGLC (London City) | 2026-03-14 | Urban vs suburban microclimate |
+| Seoul | RKSS (Gimpo) | RKSI (Incheon) | 2026-03-14 | Coastal vs inland, 1-3°C |
 
-## Kalshi Weather Markets (Future)
+---
 
-Kalshi also operates temperature markets. When integrating:
-1. Verify Kalshi's resolution source (may differ from Polymarket)
-2. Add `resolution_source` field to city config to support multiple platforms
-3. If same station → shared data pipeline; if different → parallel station collection
+## Future Expansion
+
+| City | ICAO | Platform | Notes |
+|------|------|----------|-------|
+| DC | KDCA | Polymarket (not yet) | Reagan National |
+| Phoenix | KPHX | Polymarket (not yet) | Sky Harbor |
+| Dubai | OMDB | Polymarket (not yet) | Dubai Intl |
+| Kalshi cities | Various | Kalshi | Different resolution source — verify before integrating |
