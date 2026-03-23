@@ -270,8 +270,10 @@ class AsyncMarketCollector(AsyncCollector):
         city: str,
         records: list[ParsedRecord],
     ) -> None:
-        """Update Redis market cache with latest prices per city/date/bucket."""
+        """Update Redis market cache with latest prices + token IDs per city/date/bucket."""
         by_date: dict[str, dict[str, str]] = {}
+        tokens_by_date: dict[str, dict[str, str]] = {}
+
         for rec in records:
             market_date = rec.fields["market_date"]
             bucket = rec.fields["bucket_label"]
@@ -279,12 +281,27 @@ class AsyncMarketCollector(AsyncCollector):
             if yes_price is not None:
                 if market_date not in by_date:
                     by_date[market_date] = {}
+                    tokens_by_date[market_date] = {}
                 by_date[market_date][bucket] = str(yes_price)
+
+                # Store token IDs: "condition_id|clob_token_yes|clob_token_no"
+                cond = rec.fields.get("condition_id", "")
+                tok_yes = rec.fields.get("clob_token_yes", "")
+                tok_no = rec.fields.get("clob_token_no", "")
+                if cond:
+                    tokens_by_date[market_date][bucket] = f"{cond}|{tok_yes}|{tok_no}"
 
         for market_date, buckets in by_date.items():
             key = v2cfg.KEY_MARKET.format(city=city, date=market_date)
             await redis.hset(key, mapping=buckets)
             await redis.expire(key, v2cfg.TTL_MARKET)
+
+            # Write token IDs hash
+            tokens = tokens_by_date.get(market_date, {})
+            if tokens:
+                tok_key = v2cfg.KEY_TOKENS.format(city=city, date=market_date)
+                await redis.hset(tok_key, mapping=tokens)
+                await redis.expire(tok_key, v2cfg.TTL_MARKET)
 
     def stream_key(self, city: str) -> str:
         return v2cfg.STREAM_MARKET.format(city=city, date="*")

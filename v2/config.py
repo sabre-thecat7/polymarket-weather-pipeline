@@ -14,6 +14,7 @@ KEY_RISK = "pm:risk:state"  # {daily_pnl, open_count, consecutive_sl}
 KEY_FORECASTS = "pm:forecasts:{city}:{date}"  # {model_name: temp, ...}
 KEY_ENSEMBLE = "pm:ensemble:{city}:{date}"  # {spread, mean, ts}
 KEY_MARKET = "pm:market:{city}:{date}"  # {bucket_label: yes_price, ...}
+KEY_TOKENS = "pm:tokens:{city}:{date}"  # {bucket_label: "cond_id|token_yes|token_no", ...}
 
 # SET keys
 KEY_POSITIONS_OPEN = "pm:positions:open"  # set of position IDs

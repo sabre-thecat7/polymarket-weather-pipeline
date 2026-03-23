@@ -581,8 +581,8 @@ class SignalEngine:
 
             # Dispatch to OMS (signal → order pipeline)
             if self.oms is not None:
-                # Look up token IDs from market_snapshots (one query per city-date)
-                token_map = await asyncio.to_thread(self._lookup_token_ids, city, target_date)
+                # Look up token IDs from Redis (fast) with SQLite fallback
+                token_map = await self._lookup_token_ids_redis(city, target_date)
 
                 for i, s in enumerate(signals):
                     mkt_yes = s["mkt_prob"]
@@ -984,13 +984,32 @@ class SignalEngine:
         # Run blocking SQLite in thread pool to avoid blocking event loop
         return await asyncio.to_thread(_write)
 
-    @staticmethod
-    def _lookup_token_ids(city: str, market_date: str) -> dict:
-        """Look up condition_id and clob_token_yes/no from market_snapshots.
+    async def _lookup_token_ids_redis(self, city: str, market_date: str) -> dict:
+        """Look up token IDs from Redis (fast, <1ms).
 
+        Falls back to SQLite if Redis key missing.
         Returns {bucket_label: {condition_id, clob_token_yes, clob_token_no}}.
-        One query per city-date, cached by the caller per signal batch.
         """
+        tok_key = v2cfg.KEY_TOKENS.format(city=city, date=market_date)
+        data = await self.redis.hgetall(tok_key)
+        if data:
+            result = {}
+            for label, packed in data.items():
+                parts = packed.split("|")
+                if len(parts) == 3:
+                    result[label] = {
+                        "condition_id": parts[0],
+                        "clob_token_yes": parts[1],
+                        "clob_token_no": parts[2],
+                    }
+            return result
+
+        # Fallback to SQLite
+        return await asyncio.to_thread(self._lookup_token_ids_sqlite, city, market_date)
+
+    @staticmethod
+    def _lookup_token_ids_sqlite(city: str, market_date: str) -> dict:
+        """Fallback: look up token IDs from SQLite when Redis key missing."""
         try:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
