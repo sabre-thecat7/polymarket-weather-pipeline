@@ -1,120 +1,83 @@
-# Phase: #31b Order Book Depth Integration
-Mode: tight
-Started: 2026-03-23
-Last updated: 2026-03-23 (all 3 stories complete)
+# Phase: #35a DB Maintenance
+Mode: story
+Started: 2026-03-24
+Last updated: 2026-03-24
 
 ---
 
-## Story 1: L2 Order Book in WebSocket + Redis
-Status: done
+## Story 1: Archival Script
+Status: in-progress
 
-As the execution layer, I want real-time L2 order book depth stored in Redis
-so that execution algos can read depth before placing orders.
+As the system operator, I want old data archived to compressed files and deleted
+from the main DB so that the DB stays small and queries stay fast.
 
 Acceptance criteria:
-- [ ] clob_ws.py subscribes with level=2, initial_dump=true, custom_feature_enabled=true
-- [ ] In-memory book maintained per token (bids/asks dicts, rebuilt on reconnect)
-- [ ] pm:depth:{token_id} written to Redis on every book update
-- [ ] KEY_DEPTH and TTL_DEPTH added to v2/config.py
-- [ ] Existing pm:prices:{token} (BBO) continues working unchanged
+- [ ] Archives market_snapshots older than 28 days to gzipped CSV
+- [ ] Archives raw_responses older than 28 days to gzipped CSV
+- [ ] Trims collector_log older than 90 days
+- [ ] Verifies row count in archive matches before DELETE
+- [ ] VACUUM after deletion to reclaim space
+- [ ] Logs: table, rows archived, DB size before/after, duration
+- [ ] CLI: `python -m scripts.db_maintenance --archive`
 
 ### Chunks:
-- [ ] Chunk 1: Add KEY_DEPTH, TTL_DEPTH to v2/config.py
-- [ ] Chunk 2: Add in-memory book dict + depth computation to clob_ws.py
-- [ ] Chunk 3: Write pm:depth:{token} to Redis on snapshot and price_change events
-- [ ] Chunk 4: Update WebSocket subscription to level=2, initial_dump=true, custom_feature_enabled=true
+- [ ] Chunk 1: Core archive function (export to gzip, verify, delete, vacuum)
+- [ ] Chunk 2: Wire up tables + CLI interface
+- [ ] Chunk 3: Smoke test on real DB
 
 ### Test evaluation:
 | Function/Path | Discovery | Cost | Changes? | Decision | Reason |
 |---|---|---|---|---|---|
-| _compute_depth() | Days | Medium | Rarely | UNIT TEST | Math that feeds algo sizing |
-| _handle_snapshot() book parse | Immediate | Low | Rarely | No test (log) | Crashes visibly |
-| _handle_price_change() delta | Hours | Medium | Rarely | UNIT TEST | Delta wrong = silent drift |
-| Redis depth write | Immediate | Low | Rarely | No test (log) | Existing pattern |
-
-E2e tests: not yet written
-Docs updated: no
+| Row count verify | Days | Data loss | Rarely | UNIT TEST | Silent wrong count = deleted data |
+| Gzip write | Immediate | Low | Rarely | No test (log) | Crashes visibly |
+| VACUUM | Immediate | Low | Rarely | No test | Manual verify |
 
 ---
 
-## Story 2: OMS Reads Depth + Passes to Algos
-Status: done
+## Story 2: Backup Script
+Status: pending
 
-As the OMS, I want to read order book depth from Redis and pass it to execution
-algos so that algo sizing decisions are informed by real market state.
+As the system operator, I want daily verified backups so data loss is recoverable.
 
 Acceptance criteria:
-- [ ] OMS reads pm:depth:{token} before algo dispatch
-- [ ] book_depth populated with real value (not hardcoded 0)
-- [ ] Falls back to 0 if Redis key missing or stale
-- [ ] IcebergOrder: chunks at 25% of visible depth
-- [ ] AggressiveTaker: logs warning if size > depth at ask
-- [ ] PassiveLimit: skips if queue depth > $500
+- [ ] Copies DB to data/backups/weather_trading_YYYY-MM-DD.db
+- [ ] Verifies backup via PRAGMA integrity_check
+- [ ] Keeps 7 daily + 4 weekly, deletes older
+- [ ] CLI: `python -m scripts.db_maintenance --backup`
 
 ### Chunks:
-- [ ] Chunk 1: OMS reads pm:depth:{token} from Redis, passes to algos
-- [ ] Chunk 2: IcebergOrder uses real depth for chunk sizing
-- [ ] Chunk 3: AggressiveTaker logs warning when size > depth
-- [ ] Chunk 4: PassiveLimit skips when queue > $500
-
-### Test evaluation:
-| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
-|---|---|---|---|---|---|
-| OMS depth read + fallback | Hours | Low | Rarely | No test (log) | Redis read, visible |
-| Iceberg chunk sizing | Days | Money | Rarely | UNIT TEST | Wrong chunks = market impact |
-| Aggressive depth warning | Immediate | Low | Rarely | No test (log) | Just a log |
-| Passive queue skip | Hours | Medium | Rarely | UNIT TEST | Silent skip needs verification |
-
-E2e tests: not yet written
-Docs updated: no
+- [ ] Chunk 1: Backup + verify + retention cleanup
 
 ---
 
-## Story 3: Dry Fill Simulation (Book Walk)
-Status: done
+## Story 3: Integrity Check
+Status: pending
 
-As the validation system, I want dry-mode fills to simulate realistic execution
-by walking the order book so that P&L reflects actual spread impact.
+As the system operator, I want automated integrity and sanity checks.
 
 Acceptance criteria:
-- [ ] Dry fill computes simulated_fill_price by walking book levels
-- [ ] simulated_fill_price becomes entry_price and cost_basis on dry positions
-- [ ] Slippage logged per order
-- [ ] Dashboard shows avg slippage KPI
-- [ ] Falls back to target price + warning when no book data
+- [ ] PRAGMA integrity_check
+- [ ] Orphan orders/positions check
+- [ ] WAL mode verification
+- [ ] Exit code 1 on CRITICAL
+- [ ] CLI: `python -m scripts.db_maintenance --check`
 
 ### Chunks:
-- [ ] Chunk 1: Add simulated_fill_price column to v2_orders
-- [ ] Chunk 2: Book walk function (compute fill price at size by walking asks)
-- [ ] Chunk 3: Wire into OMS dry fill — simulated price as entry_price
-- [ ] Chunk 4: Dashboard slippage KPI
-
-### Test evaluation:
-| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
-|---|---|---|---|---|---|
-| walk_book() math | Days | Money | Rarely | UNIT TEST | Core math, affects all dry P&L |
-| simulated_fill_price column | Immediate | Low | Once | No test | Schema, verify manually |
-| Dashboard slippage KPI | Immediate | Low | Rarely | No test | Visual |
-
-E2e tests: not yet written
-Docs updated: no
+- [ ] Chunk 1: Integrity + orphan + WAL checks
 
 ---
 
-## Story 4: Polymarket Resolution via WebSocket
-Status: done
+## Story 4: Launchd Schedule
+Status: pending
 
-As the position manager, I want to resolve positions from Polymarket's market_resolved
-WebSocket event so that positions close within minutes of settlement, with WU as fallback.
+As the system operator, I want maintenance to run daily automatically.
 
 Acceptance criteria:
-- [x] clob_ws handles market_resolved events, writes to Redis
-- [x] Position resolver checks Polymarket first, WU fallback
-- [x] resolution_source tracked per position
-- [x] Modular design for Kalshi extensibility
+- [ ] com.polymarket.maintenance.plist (06:00 UTC daily)
+- [ ] Runs: check → backup → archive (stop if check fails)
+- [ ] Logs to logs/maintenance.log
+- [ ] com.polymarket.dashboard.plist (bonus — auto-restart dashboard)
 
 ### Chunks:
-- [x] Chunk 1: KEY_RESOLVED config, resolution_source column
-- [x] Chunk 2: _handle_market_resolved in clob_ws
-- [x] Chunk 3: Resolver priority — Polymarket first, WU fallback
-- [x] Chunk 4: Tests (2 new, 108 total pass)
+- [ ] Chunk 1: Maintenance plist
+- [ ] Chunk 2: Dashboard plist

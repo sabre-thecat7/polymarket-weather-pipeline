@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.polymarket.dashboard</string>
+    <key>Program</key>
+    <string>/Users/sabre/polymarket/.venv/bin/uvicorn</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/sabre/polymarket/.venv/bin/uvicorn</string>
+        <string>dashboard_v2_api:app</string>
+        <string>--port</string>
+        <string>8070</string>
+        <string>--host</string>
+        <string>0.0.0.0</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/sabre/polymarket</string>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/sabre/polymarket/logs/dashboard.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/sabre/polymarket/logs/dashboard.log</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>

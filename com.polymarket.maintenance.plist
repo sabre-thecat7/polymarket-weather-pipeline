@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.polymarket.maintenance</string>
+    <key>Program</key>
+    <string>/Users/sabre/polymarket/.venv/bin/python</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/sabre/polymarket/.venv/bin/python</string>
+        <string>-m</string>
+        <string>scripts.db_maintenance</string>
+        <string>--all</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/sabre/polymarket</string>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>2</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/sabre/polymarket/logs/maintenance.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/sabre/polymarket/logs/maintenance.log</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
