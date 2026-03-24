@@ -87,17 +87,17 @@
                 <table class="w-full text-xs">
                     <thead class="text-slate-500 sticky top-0 bg-dark-800">
                         <tr>
-                            <th class="text-left p-2">City</th>
-                            <th class="text-left p-2">Date</th>
+                            <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortPositions('city')">City ⇅</th>
+                            <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortPositions('market_date')">Date ⇅</th>
                             <th class="text-left p-2">Bucket</th>
-                            <th class="text-center p-2">Side</th>
-                            <th class="text-right p-2">Entry</th>
+                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('side')">Side ⇅</th>
+                            <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('entry_price')">Entry ⇅</th>
                             <th class="text-right p-2">Current</th>
-                            <th class="text-right p-2">P&L</th>
-                            <th class="text-right p-2">%</th>
+                            <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('unrealized_pnl')">P&L ⇅</th>
+                            <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('pnl_pct')">% ⇅</th>
                             <th class="text-right p-2">Shares</th>
-                            <th class="text-right p-2">Cost</th>
-                            <th class="text-center p-2">Exit</th>
+                            <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('cost_basis')">Cost ⇅</th>
+                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('exit_strategy')">Exit ⇅</th>
                         </tr>
                     </thead>
                     <tbody id="positions-body"></tbody>
@@ -217,13 +217,15 @@
     // Sort state
     let tradeSortCol = 'total_pnl';
     let tradeSortDir = -1; // -1 = desc
+    let posSortCol = 'unrealized_pnl';
+    let posSortDir = -1;
 
     function updateKPIs(data) {
         // Portfolio value = bankroll + unrealized P&L (from positions endpoint)
         // Will be updated after positions load
         window._kpiData = data;
 
-        const roi = data.bankroll > 0 ? ((data.total_pnl / 1000) * 100).toFixed(1) : '0';
+        const roi = data.bankroll > 0 ? ((data.total_pnl / 2500) * 100).toFixed(1) : '0';
         const kpis = [
             ['kpi-portfolio', fmt(data.bankroll), 'text-white', `ROI: ${roi}%`],
             ['kpi-pnl', fmt(data.total_pnl), pnlClass(data.total_pnl)],
@@ -252,31 +254,47 @@
     }
 
     function updateEquity(data) {
-        const labels = data.curve.map(p => p.date === 'start' ? 'Start' : p.date.slice(5));
-        const values = data.curve.map(p => p.equity);
+        const labels = data.curve.filter(p => p.date !== 'start').map(p => p.date.slice(5));
+        const dailyPnl = data.curve.filter(p => p.date !== 'start').map(p => p.pnl);
+        const equityValues = data.curve.filter(p => p.date !== 'start').map(p => p.equity);
+        const barColors = dailyPnl.map(v => v >= 0 ? 'rgba(74, 222, 128, 0.8)' : 'rgba(248, 113, 113, 0.8)');
+
         const ctx = document.getElementById('equity-chart').getContext('2d');
         if (equityChart) equityChart.destroy();
         equityChart = new Chart(ctx, {
-            type: 'line',
+            type: 'bar',
             data: {
                 labels: labels,
-                datasets: [{
-                    label: 'Equity',
-                    data: values,
-                    borderColor: '#4ade80',
-                    backgroundColor: 'rgba(74, 222, 128, 0.1)',
-                    fill: true,
-                    tension: 0.3,
-                    pointRadius: 2,
-                    borderWidth: 2,
-                }]
+                datasets: [
+                    {
+                        label: 'Daily P&L',
+                        data: dailyPnl,
+                        backgroundColor: barColors,
+                        borderRadius: 3,
+                        yAxisID: 'y',
+                        order: 2,
+                    },
+                    {
+                        label: 'Equity',
+                        data: equityValues,
+                        type: 'line',
+                        borderColor: '#818cf8',
+                        backgroundColor: 'transparent',
+                        tension: 0.3,
+                        pointRadius: 3,
+                        borderWidth: 2,
+                        yAxisID: 'y1',
+                        order: 1,
+                    },
+                ]
             },
             options: {
                 responsive: true,
-                plugins: { legend: { display: false } },
+                plugins: { legend: { labels: { color: '#94a3b8', font: { size: 10 } } } },
                 scales: {
                     x: { ticks: { color: '#64748b', font: { size: 10 } }, grid: { color: '#252547' } },
-                    y: { ticks: { color: '#64748b', font: { size: 10 }, callback: v => '$' + v }, grid: { color: '#252547' } }
+                    y: { position: 'left', ticks: { color: '#64748b', font: { size: 10 }, callback: v => '$' + v }, grid: { color: '#252547' }, title: { display: true, text: 'Daily P&L', color: '#64748b' } },
+                    y1: { position: 'right', ticks: { color: '#818cf8', font: { size: 10 }, callback: v => '$' + v }, grid: { display: false }, title: { display: true, text: 'Equity', color: '#818cf8' } }
                 }
             }
         });
@@ -291,7 +309,8 @@
         if (window._kpiData) {
             const portfolioValue = window._kpiData.bankroll + data.total_unrealized;
             const totalPnl = (window._kpiData.total_pnl || 0) + data.total_unrealized;
-            const roi = ((portfolioValue - 1000) / 1000 * 100).toFixed(1);
+            const baseBank = 2500;
+            const roi = ((portfolioValue - baseBank) / baseBank * 100).toFixed(1);
             const el = document.getElementById('kpi-portfolio');
             el.querySelector('.kpi-value').textContent = fmt(portfolioValue);
             el.querySelector('.kpi-value').className = `kpi-value ${pnlClass(portfolioValue - 1000)}`;
@@ -299,6 +318,17 @@
             if (!subEl) { subEl = document.createElement('div'); subEl.className = 'kpi-sub text-xs text-slate-500 mt-1'; el.appendChild(subEl); }
             subEl.textContent = `ROI: ${roi}%`;
         }
+
+        // Store for sorting
+        window._posData = data;
+
+        // Sort positions
+        data.positions.sort((a, b) => {
+            const va = a[posSortCol] ?? '';
+            const vb = b[posSortCol] ?? '';
+            if (typeof va === 'string') return posSortDir * va.localeCompare(vb);
+            return posSortDir * (va - vb);
+        });
 
         const tbody = document.getElementById('positions-body');
         tbody.innerHTML = data.positions.map(p => {
@@ -553,6 +583,18 @@
                 return tradeSortDir * (va - vb);
             });
             renderTrades(window._tradesData.trades);
+        }
+    }
+
+    function sortPositions(col) {
+        if (posSortCol === col) {
+            posSortDir *= -1;
+        } else {
+            posSortCol = col;
+            posSortDir = -1;
+        }
+        if (window._posData) {
+            updatePositions(window._posData);
         }
     }
 
