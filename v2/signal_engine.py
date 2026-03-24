@@ -383,6 +383,11 @@ class SignalEngine:
         model_buckets = [(b["label"], b["lo"], b["hi"]) for b in buckets]
         signal_source = self.model_server.primary_model(city)
 
+        # XGB D-1 is shadow-logged — fall back to OLS for INTL D-1
+        if signal_source == "xgb" and lead_hours >= 24:
+            signal_source = "ols"
+            log.debug("INTL D-1: XGB shadowed, using OLS as primary for %s %s", city, target_date)
+
         try:
             if signal_source == "xgb":
                 prediction = self.model_server.predict_xgb(
