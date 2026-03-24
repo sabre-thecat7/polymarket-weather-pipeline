@@ -221,7 +221,7 @@
     function fmt(n, prefix='$') {
         if (n === null || n === undefined) return '—';
         const sign = n >= 0 ? '+' : '';
-        return `${prefix}${sign}${n.toLocaleString(undefined, {minimumFractionDigits: 0, maximumFractionDigits: 0})}`;
+        return `${prefix}${sign}${n.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
     }
 
     function fmtPct(n) { return n !== null ? `${n > 0 ? '+' : ''}${n.toFixed(1)}%` : '—'; }
