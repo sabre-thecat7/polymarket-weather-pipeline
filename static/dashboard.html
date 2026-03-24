@@ -181,9 +181,9 @@
                         <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortTrades('city')">City ⇅</th>
                         <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortTrades('market_date')">Date ⇅</th>
                         <th class="text-left p-2">Bucket</th>
-                        <th class="text-center p-2">Side</th>
-                        <th class="text-center p-2">Lead</th>
-                        <th class="text-center p-2">Source</th>
+                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('side')">Side ⇅</th>
+                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('lead')">Lead ⇅</th>
+                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('source')">Source ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('entry_price')">Entry ⇅</th>
                         <th class="text-right p-2">Current</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('shares')">Shares ⇅</th>
@@ -193,8 +193,8 @@
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('slippage_pct')">Slip% ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('unrealized_pnl')">Unrlzd ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('total_pnl')">Total P&L ⇅</th>
-                        <th class="text-center p-2">Exit</th>
-                        <th class="text-center p-2">Status</th>
+                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('exit_strategy')">Exit ⇅</th>
+                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('status')">Status ⇅</th>
                     </tr>
                 </thead>
                 <tbody id="trades-body"></tbody>
@@ -348,6 +348,12 @@
             </div>
             <div class="flex justify-between text-xs mt-2">
                 <span>Bankroll</span><span class="text-white">${fmt(data.bankroll)}</span>
+            </div>
+            <div class="flex justify-between text-xs">
+                <span>Deployed</span><span class="text-white">${fmt(data.deployed)} <span class="text-slate-500">(${data.bankroll > 0 ? Math.round(data.deployed / data.bankroll * 100) : 0}%)</span></span>
+            </div>
+            <div class="flex justify-between text-xs">
+                <span>Available</span><span class="text-green-400">${fmt(Math.max(0, data.bankroll * 0.8 - data.deployed))}</span>
             </div>
             <div class="flex justify-between text-xs">
                 <span>Rejections today</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>
