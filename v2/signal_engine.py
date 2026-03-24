@@ -447,9 +447,14 @@ class SignalEngine:
         D1_BUDGET_PCT = 0.40
 
         max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
-        deployed_total, deployed_city, deployed_d0, deployed_d1 = self._load_deployed_capital(
-            city, target_date
-        )
+        (
+            deployed_total,
+            deployed_city,
+            deployed_d0,
+            deployed_d1,
+            deployed_city_d0,
+            deployed_city_d1,
+        ) = self._load_deployed_capital(city, target_date)
 
         # Lead-specific budget check
         is_d0 = lead_hours < 12
@@ -476,9 +481,17 @@ class SignalEngine:
             self._cycle_metrics["budget_cap"] += 1
             return
 
+        # City budget — also split by lead (60/40)
         city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
-        city_budget = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
-        if deployed_city >= city_budget:
+        city_budget_total = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
+        if is_d0:
+            city_lead_budget = city_budget_total * D0_BUDGET_PCT
+            city_lead_deployed = deployed_city_d0
+        else:
+            city_lead_budget = city_budget_total * D1_BUDGET_PCT
+            city_lead_deployed = deployed_city_d1
+
+        if city_lead_deployed >= city_lead_budget:
             self._cycle_metrics["budget_cap"] += 1
             return
 
@@ -536,7 +549,7 @@ class SignalEngine:
 
             # P5: Per-signal budget cap (tier-aware, match V1)
             per_signal_pct = _PER_SIGNAL_PCT.get(city_tier, 0.30)
-            city_remaining = city_budget - deployed_city
+            city_remaining = city_lead_budget - city_lead_deployed
             max_signal = city_remaining * per_signal_pct
             size = min(size, max_signal)
 
@@ -1043,10 +1056,12 @@ class SignalEngine:
         return await asyncio.to_thread(_write)
 
     @staticmethod
-    def _load_deployed_capital(city: str, target_date: str) -> tuple[float, float, float, float]:
+    def _load_deployed_capital(
+        city: str, target_date: str
+    ) -> tuple[float, float, float, float, float, float]:
         """Load deployed capital from v2_orders (DB-backed, survives restarts).
 
-        Returns (total_deployed, city_date_deployed, d0_deployed, d1_deployed).
+        Returns (total, city_date, d0_total, d1_total, city_d0, city_d1).
         D-0 = lead_hours < 12, D-1 = lead_hours >= 12.
         Uses current trade mode (dry/live) to count only relevant orders.
         """
@@ -1095,11 +1110,26 @@ class SignalEngine:
                 [mode],
             ).fetchone()[0]
 
+            # Per city-date by lead
+            city_d0 = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ? AND o.lead_hours < 12 AND {_open_filter}""",
+                [city, target_date, mode],
+            ).fetchone()[0]
+
+            city_d1 = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ? AND o.lead_hours >= 12 AND {_open_filter}""",
+                [city, target_date, mode],
+            ).fetchone()[0]
+
             conn.close()
-            return total, city_total, d0, d1
+            return total, city_total, d0, d1, city_d0, city_d1
         except Exception:
             log.exception("Failed to load deployed capital")
-            return 0.0, 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
     async def _lookup_token_ids_redis(self, city: str, market_date: str) -> dict:
         """Look up token IDs from Redis (fast, <1ms).
