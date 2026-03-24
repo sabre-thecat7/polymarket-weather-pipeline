@@ -710,23 +710,20 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 - **Blocked by**: Data accumulation (need 30+ days for per-city reliability)
 - **Details**: `docs/STRATEGY_NEXT.md` timing section
 
-### #46. Fix dashboard ROI calculation
-- **Priority**: LOW
-- **Effort**: 10 min
-- **Impact**: ROI currently computed against compounding bankroll, not $2,500 base
-- **Blocked by**: Nothing
+### #46. Fix dashboard ROI calculation — DONE ✅
+- **Status**: DONE 2026-03-24. ROI uses `base_bankroll` from API, not hardcoded.
 
 ---
 
 ## Wave 8 — Observability + Deployment
 
 ### #35. Observability
-- Alerts (Slack/Discord webhook on CRIT events)
-- Daily summary email (09:00 ET)
-- DB archival (market_snapshots >7d)
-- DB backup launchd cron
-- Log rotation
-- Dashboard launchd plist
+- **DB archival** (URGENT — 6.9GB, growing 500K rows/day): archive market_snapshots >7d
+- **DB backup launchd cron**: no backup = data loss risk
+- **Log rotation**: v2_error.log grows unbounded
+- **Dashboard launchd plist**: dies on reboot, needs manual restart
+- Alerts (Slack/Discord webhook on CRIT events) — lower priority
+- Daily summary email (09:00 ET) — lower priority
 
 ### #36. WebSocket User Channel (Real-Time Fill Detection)
 - **Priority**: HIGH — replaces polling for fill/cancel detection
