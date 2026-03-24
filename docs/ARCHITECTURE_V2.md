@@ -1124,6 +1124,29 @@ Background trainer publishes new coefficients → Redis → model server picks u
 
 > TODO: Finalize trainer scheduling — timer-based (every 6-12h) or event-based (new actuals arrive)?
 
+### Planned: Conformal Prediction (MAPIE) — Adaptive Uncertainty
+
+Current bucket probability computation uses a fixed `residual_std` per model, assuming errors
+are normally distributed and uniform across conditions. This is inaccurate — model confidence
+varies with ensemble spread, weather regime, lead time, and city.
+
+**Conformal prediction** (via MAPIE library) wraps the existing OLS/XGB models and produces
+per-prediction intervals calibrated on actual past errors in similar conditions. No distributional
+assumptions needed. The interval width replaces the fixed `residual_std`, giving adaptive
+bucket probabilities that are empirically calibrated.
+
+```
+Model predicts 50°F
+  │
+  ├─ Fixed std (current):  residual_std=2.3°F → P(48-49)=16.8% always
+  │
+  └─ Conformal (planned):  confident day → ±1.5°F → P(48-49)=24.2% → bigger bet
+                            uncertain day → ±4.0°F → P(48-49)=9.8%  → smaller/no bet
+```
+
+Impact: fewer trades, higher PF, better Kelly sizing. MAE and hit rate unchanged (same
+point predictions). See `docs/STRATEGY_NEXT.md` for full analysis and implementation plan.
+
 ---
 
 ## 10. Layer 4: Signal Engine
