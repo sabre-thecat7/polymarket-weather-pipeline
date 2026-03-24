@@ -89,6 +89,50 @@ that the other model doesn't share, and on 7 dates of data, the primary model is
 
 ---
 
+## Pending: Entry Timing Optimization (Per-City H2P Windows)
+
+### Finding (from V1 868 resolved orders)
+
+| H2P Bucket | Orders | Avg P&L | Status |
+|---|---|---|---|
+| 0-6h | 41 | -$4.2 | Blocked (INTL gate) |
+| 6-12h | 34 | +$17.0 | Open |
+| 12-18h | 59 | -$7.3 | Open |
+| 18-24h | 40 | +$28.2 | Good |
+| 24-30h | 71 | +$0.9 | Marginal |
+| 30-36h | 81 | **+$54.6** | **Sweet spot** |
+| 36h+ | 125 | -$9.5 | Blocked (h2p cap) |
+
+Top 20 winners averaged 24.7h before peak — the information asymmetry window.
+
+### Hypothesis
+
+Each city/region has an optimal entry window driven by NWP update cycles:
+- **GFS**: 00/06/12/18Z + ~4h processing → fresh data at 04/10/16/22 UTC
+- **ECMWF**: 00/12Z + ~6h processing → fresh data at 06/18 UTC
+- **HRRR**: hourly (US only)
+
+Signal quality should spike after fresh NWP runs. Trading immediately after model updates
+captures edge before the market reprices.
+
+### TODO
+
+1. Build `scripts/analyze_entry_timing.py` — per-city h2p heatmap with P&L
+2. Correlate signal quality with NWP fetch_ts (are signals better right after model updates?)
+3. Test: restrict to optimal h2p window per region — does PF improve without losing too many trades?
+4. If validated: add per-city optimal entry windows to config, signal engine enforces them
+5. Need 30+ days of data for reliable per-city windows (currently have 7 days V2 + 90 days V1)
+
+### Current Gates (live)
+
+| Gate | Threshold | Effect |
+|---|---|---|
+| h2p > 36 | Block | Eliminates -$9.5/trade zone |
+| INTL h2p < 6 | Block | Eliminates near-peak INTL |
+| Avoid hours ET | 11, 15, 17, 23 | Blocks PF < 1.0 hours |
+
+---
+
 ## Not Building (Rejected by Data)
 
 | Strategy | Why Rejected |
