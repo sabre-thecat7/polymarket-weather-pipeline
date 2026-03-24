@@ -442,9 +442,36 @@ class SignalEngine:
         is_intl = _is_international(city)
 
         # P5: Portfolio + city budget gates (DB-backed, survives restarts)
-        max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
-        deployed_total, deployed_city = self._load_deployed_capital(city, target_date)
+        # D-0/D-1 budget split: 60% D-0, 40% D-1 (data-driven from Strategy G analysis)
+        D0_BUDGET_PCT = 0.60
+        D1_BUDGET_PCT = 0.40
 
+        max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
+        deployed_total, deployed_city, deployed_d0, deployed_d1 = self._load_deployed_capital(
+            city, target_date
+        )
+
+        # Lead-specific budget check
+        is_d0 = lead_hours < 12
+        if is_d0:
+            lead_budget = max_portfolio * D0_BUDGET_PCT
+            lead_deployed = deployed_d0
+        else:
+            lead_budget = max_portfolio * D1_BUDGET_PCT
+            lead_deployed = deployed_d1
+
+        if lead_deployed >= lead_budget:
+            self._cycle_metrics["budget_cap"] += 1
+            log.debug(
+                "Lead budget cap: %s D-%d deployed $%.0f >= $%.0f limit",
+                city,
+                0 if is_d0 else 1,
+                lead_deployed,
+                lead_budget,
+            )
+            return
+
+        # Overall portfolio cap still applies
         if deployed_total >= max_portfolio:
             self._cycle_metrics["budget_cap"] += 1
             return
@@ -1016,10 +1043,11 @@ class SignalEngine:
         return await asyncio.to_thread(_write)
 
     @staticmethod
-    def _load_deployed_capital(city: str, target_date: str) -> tuple[float, float]:
+    def _load_deployed_capital(city: str, target_date: str) -> tuple[float, float, float, float]:
         """Load deployed capital from v2_orders (DB-backed, survives restarts).
 
-        Returns (total_deployed, city_date_deployed).
+        Returns (total_deployed, city_date_deployed, d0_deployed, d1_deployed).
+        D-0 = lead_hours < 12, D-1 = lead_hours >= 12.
         Uses current trade mode (dry/live) to count only relevant orders.
         """
         try:
@@ -1029,31 +1057,49 @@ class SignalEngine:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
 
-            # Only count orders with open positions (closed/SL exits free capital)
+            _open_filter = """
+                o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                AND o.mode = ?
+                AND (p.status IS NULL OR p.status = 'open')
+            """
+
+            # Total deployed (open positions only)
             total = conn.execute(
-                """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
-                  AND o.mode = ?
-                  AND (p.status IS NULL OR p.status = 'open')""",
+                WHERE {_open_filter}""",
                 [mode],
             ).fetchone()[0]
 
+            # Per city-date
             city_total = conn.execute(
-                """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.city = ? AND o.market_date = ?
-                  AND o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
-                  AND o.mode = ?
-                  AND (p.status IS NULL OR p.status = 'open')""",
+                WHERE o.city = ? AND o.market_date = ? AND {_open_filter}""",
                 [city, target_date, mode],
             ).fetchone()[0]
 
+            # D-0 deployed (lead_hours < 12)
+            d0 = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.lead_hours < 12 AND {_open_filter}""",
+                [mode],
+            ).fetchone()[0]
+
+            # D-1 deployed (lead_hours >= 12)
+            d1 = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.lead_hours >= 12 AND {_open_filter}""",
+                [mode],
+            ).fetchone()[0]
+
             conn.close()
-            return total, city_total
+            return total, city_total, d0, d1
         except Exception:
             log.exception("Failed to load deployed capital")
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0
 
     async def _lookup_token_ids_redis(self, city: str, market_date: str) -> dict:
         """Look up token IDs from Redis (fast, <1ms).
