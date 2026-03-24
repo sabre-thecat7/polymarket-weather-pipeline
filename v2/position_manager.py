@@ -514,7 +514,7 @@ class PositionManager:
             conn.commit()
 
         except Exception:
-            log.exception("Failed to check stop losses")
+            log.exception("Failed to check price resolution")
         finally:
             if conn:
                 conn.close()

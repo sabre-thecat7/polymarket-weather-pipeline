@@ -4,6 +4,28 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-24b] — D-0/D-1 Budget Split, REST Book Fallback, Issue Tracking
+
+### Budget
+- **D-0/D-1 budget split (60/40)**: D-1 was consuming 92% of budget, blocking all D-0 signals. Now independent pools.
+- `_load_deployed_capital` returns (total, city, d0, d1) for lead-aware budget checks.
+- Dashboard shows per-lead budget utilization with red/green color coding.
+
+### Order Book
+- **REST /book fallback**: 1,495 of 1,540 active tokens have no WebSocket book data (empty markets). Now falls back to REST `GET /book` pre-trade. 5s timeout, dry mode only.
+
+### Fixes
+- SL post-peak gate: changed from ET calendar date to city-local peak hour (3pm per city timezone)
+- Reverted 3 premature Mar 24 SL positions (fired before peak)
+- Fixed log message: "Failed to check stop losses" → "Failed to check price resolution"
+
+### Documentation
+- **docs/ISSUES.md created**: 20 tracked issues (7 HIGH, 7 MEDIUM, 6 LOW)
+- **docs/STRATEGY_NEXT.md rewritten**: corrected lead analysis, restored conformal prediction visualizations
+- **docs/CHANGELOG.md**: comprehensive session changelog
+
+---
+
 ## [2026-03-24] — SL Removed, TP Validated on Real Price Paths, Order Book Depth, Polymarket Resolution
 
 ### Strategy Changes
