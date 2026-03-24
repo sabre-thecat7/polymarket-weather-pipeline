@@ -113,7 +113,34 @@ not cross the spread and give back 15% immediately.
 - More unfilled orders (passive limits may timeout) but better fill quality
 - Need to track fill rate on passive orders to calibrate the 4% threshold
 
-### Status: TODO — implement after confirming slippage patterns over 1 week of data
+### Hypothesis: Limit Orders + Missed Fills > Aggressive + Slippage
+
+**Thesis**: If we use limit orders and accept that some trades won't fill,
+the reduced slippage cost will generate better returns than filling every trade
+at inflated ask prices. Missing trades is cheaper than overpaying.
+
+**Evidence so far (day 1)**:
+- Actual P&L (aggressive fills): -$21
+- Simulated P&L (limit fills at target): +$16
+- Slippage cost: $30 (17% of deployed capital)
+- A winning day turned into a losing day purely from slippage
+
+**What to track (assess at day 7+)**:
+1. **Fill rate**: What % of limit orders would have filled? (Compare target price to
+   subsequent market prices — did the price ever touch our target?)
+2. **Opportunity cost**: How much P&L did we miss by not filling unfilled orders?
+3. **Net comparison**: (limit P&L - missed opportunity) vs (aggressive P&L - slippage cost)
+4. **By price tier**: Is the tradeoff different for lottos (<15¢) vs core (15-50¢) vs NO (>50¢)?
+
+**Current implementation (2026-03-24)**:
+- Slippage >10% → fill at target price (limit simulation)
+- Slippage ≤10% → fill at ask (aggressive)
+- `simulated_fill_price` tracks real ask for comparison
+
+**If thesis confirms**: Move to actual limit orders in live mode. Accept lower fill rate
+for better fill quality. Volume × edge × fill_rate may beat volume × (edge - slippage).
+
+### Status: Collecting data. Assess at day 7 (Mar 31).
 
 ---
 
