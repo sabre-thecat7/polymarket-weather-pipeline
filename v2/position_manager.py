@@ -75,6 +75,10 @@ DEFAULT_EXIT = "hold"
 # Stop-loss: max loss as fraction of cost basis (30% = lose at most 30% of what you paid)
 STOP_LOSS_PCT = 0.30
 
+# Price-based resolution: close winners early when market price confirms outcome
+# YES token >= this → treat as won. NO token <= (1 - this) → treat as won.
+PRICE_RESOLVED_THRESHOLD = 0.97
+
 
 # ── Segment Classification ───────────────────────────────────
 
@@ -463,6 +467,50 @@ class PositionManager:
                 shares = pos["shares"]
                 cost = pos["cost_basis"]
                 unrealized_pnl = (current_price - entry) * shares
+
+                # Price-based resolution: winner confirmed by market price
+                # YES side wins when yes_price >= 97%, NO side wins when yes_price <= 3%
+                won_by_price = False
+                if pos["side"] == "YES" and current_yes >= PRICE_RESOLVED_THRESHOLD:
+                    won_by_price = True
+                elif pos["side"] == "NO" and current_yes <= (1 - PRICE_RESOLVED_THRESHOLD):
+                    won_by_price = True
+
+                if won_by_price:
+                    exit_pnl = (current_price * shares) - cost
+                    conn.execute(
+                        """UPDATE v2_positions
+                        SET status = 'closed', exit_price = ?, exit_ts = ?,
+                            pnl = ?, resolution_source = 'price_resolved', updated_at = ?
+                        WHERE id = ?""",
+                        [current_price, now, round(exit_pnl, 2), now, pos["id"]],
+                    )
+                    exits.append(
+                        {
+                            "position_id": pos["id"],
+                            "city": pos["city"],
+                            "market_date": pos["market_date"],
+                            "bucket": pos["bucket"],
+                            "side": pos["side"],
+                            "entry_price": entry,
+                            "exit_price": current_price,
+                            "pnl": round(exit_pnl, 2),
+                            "resolution": "price_resolved",
+                        }
+                    )
+                    log.info(
+                        "PRICE RESOLVED: %s %s %s %s — entry=%.3f exit=%.3f, "
+                        "P&L=$%+.0f (market %.1f%% confirms winner)",
+                        pos["city"],
+                        pos["market_date"],
+                        pos["bucket"],
+                        pos["side"],
+                        entry,
+                        current_price,
+                        exit_pnl,
+                        current_yes * 100 if pos["side"] == "YES" else (1 - current_yes) * 100,
+                    )
+                    continue  # skip SL check — already resolved
 
                 # SL trigger: loss exceeds threshold
                 max_loss = cost * STOP_LOSS_PCT
