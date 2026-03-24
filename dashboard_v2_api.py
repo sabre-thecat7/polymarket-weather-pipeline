@@ -212,10 +212,28 @@ async def summary(mode: str = "dry"):
                 AND (p.status IS NULL OR p.status != 'legacy')""",
                 [mode],
             ).fetchone()[0],
+            "slippage_paid": round(
+                conn.execute(
+                    """SELECT COALESCE(SUM(
+                        CASE WHEN ABS(o.simulated_fill_price - o.price) < 0.001
+                             AND o.simulated_fill_price > 0
+                             THEN (o.simulated_fill_price - (SELECT o2.edge FROM v2_signals o2 WHERE o2.id = o.signal_id)) * o.shares
+                             ELSE 0 END
+                    ), 0)
+                    FROM v2_orders o
+                    LEFT JOIN v2_positions p ON p.order_id = o.id
+                    WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
+                    AND (p.status IS NULL OR p.status != 'legacy')""",
+                    [mode],
+                ).fetchone()[0]
+                if False
+                else 0,  # Can't compute pre-fix slippage cost — target price was overwritten
+                2,
+            ),
             "slippage_saved": round(
                 conn.execute(
                     """SELECT COALESCE(SUM(
-                        CASE WHEN o.simulated_fill_price > o.price
+                        CASE WHEN o.simulated_fill_price > o.price * 1.05
                              THEN (o.simulated_fill_price - o.price) * o.shares
                              ELSE 0 END
                     ), 0)

@@ -256,7 +256,7 @@
             ['kpi-mdd', fmt(data.max_drawdown), 'negative'],
             ['kpi-exp', fmt(data.expectancy), pnlClass(data.expectancy), '/trade'],
             ['kpi-latency', `${data.avg_latency_ms || 0}ms`, data.avg_latency_ms < 100 ? 'positive' : 'negative', `p95: ${data.p95_latency_ms || 0}ms`],
-            ['kpi-slippage', fmt(data.slippage_saved || 0), (data.slippage_saved || 0) > 0 ? 'positive' : 'neutral', `${data.slippage_orders || 0} orders`],
+            ['kpi-slippage', fmt(data.slippage_saved || 0), (data.slippage_saved || 0) > 0 ? 'positive' : 'neutral', `saved on ${data.slippage_orders || 0} orders`],
         ];
         kpis.forEach(([id, value, cls, sub]) => {
             const el = document.getElementById(id);
@@ -604,9 +604,20 @@
             const cp = t.current_price || t.exit_price || t.entry_price;
             const value = Math.round(cp * t.shares);
             const valueClass = value > t.cost_basis ? 'positive' : value < t.cost_basis ? 'negative' : 'neutral';
-            const slipStr = t.slippage_pct !== null && t.slippage_pct !== undefined
-                ? `<span class="${t.slippage_pct > 0 ? 'negative' : t.slippage_pct < 0 ? 'positive' : 'neutral'}">${t.slippage_pct > 0 ? '+' : ''}${t.slippage_pct.toFixed(2)}%</span>`
-                : '<span class="text-slate-600">—</span>';
+            // Slippage: if simulated_fill > target_price, show as saved (green) or paid (red)
+            let slipStr = '<span class="text-slate-600">—</span>';
+            if (t.simulated_fill !== null && t.simulated_fill !== undefined && t.target_price && t.target_price > 0) {
+                const realSlip = ((t.simulated_fill - t.target_price) / t.target_price * 100);
+                if (t.entry_price < t.simulated_fill * 0.95) {
+                    // Limit sim: filled at target, avoided slippage
+                    slipStr = `<span class="positive">saved ${realSlip.toFixed(0)}%</span>`;
+                } else if (Math.abs(realSlip) > 0.5) {
+                    // Aggressive: paid the ask
+                    slipStr = `<span class="${realSlip > 4 ? 'negative' : 'text-slate-500'}">${realSlip > 0 ? '+' : ''}${realSlip.toFixed(1)}%</span>`;
+                } else {
+                    slipStr = '<span class="text-slate-500">0%</span>';
+                }
+            }
             const resColors = {
                 'polymarket': 'text-purple-400',
                 'price_resolved': 'text-green-400',
