@@ -659,7 +659,7 @@ CITIES = {
         "trade_enabled": True,
         "stations": {},
     },
-    # ── New cities (2026-03-23) — data collection only, trade_enabled=False ──
+    # ── New cities (2026-03-24) — T3 evaluation, trade_enabled=True ──
     "Austin": {
         "lat": 30.2672,
         "lon": -97.7431,
@@ -680,7 +680,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {"KAUS": {"iem_id": "AUS", "network": "TX_ASOS", "role": "primary"}},
     },
     "Denver": {
@@ -703,7 +703,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {"KDEN": {"iem_id": "DEN", "network": "CO_ASOS", "role": "primary"}},
     },
     "Houston": {
@@ -726,7 +726,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {"KIAH": {"iem_id": "IAH", "network": "TX_ASOS", "role": "primary"}},
     },
     "Los Angeles": {
@@ -749,7 +749,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {"KLAX": {"iem_id": "LAX", "network": "CA_ASOS", "role": "primary"}},
     },
     "San Francisco": {
@@ -772,7 +772,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {"KSFO": {"iem_id": "SFO", "network": "CA_ASOS", "role": "primary"}},
     },
     "Beijing": {
@@ -793,7 +793,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {},
     },
     "Chengdu": {
@@ -814,7 +814,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {},
     },
     "Chongqing": {
@@ -835,7 +835,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {},
     },
     "Shenzhen": {
@@ -856,7 +856,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {},
     },
     "Wuhan": {
@@ -877,7 +877,7 @@ CITIES = {
             "arpege_seamless",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": False,
+        "trade_enabled": True,  # enabled 2026-03-24
         "stations": {},
     },
 }
@@ -952,46 +952,45 @@ GAMMA_API = "https://gamma-api.polymarket.com"
 # Derived from walk-forward D-0 backtest (2026-03-12, 7113 predictions).
 # Tiers based on hit rate + MAE. Sum = 1.00.
 CITY_ALLOCATIONS = {
-    # Tier 1 — High conviction (D-0 hit ≥70% + MAE <1.0°C)
-    "Shanghai": 0.08,  # 84% hit, 0.28°C MAE (limited history)
-    "London": 0.08,  # 86% hit, 0.41 MAE
-    "Paris": 0.08,  # 78% hit, 0.59 MAE
-    "Dallas": 0.07,  # 70% hit, 0.83 MAE
-    # Tier 2 — Standard (D-0 hit 65-75%)
-    "Hong Kong": 0.05,  # 70% D-0 hit, 0.32°C MAE
-    "Toronto": 0.05,  # 75% hit, 1.08 MAE
-    "Chicago": 0.06,  # 70% hit, 1.08 MAE
-    "Munich": 0.06,  # 69% hit, 0.98 MAE
-    "Tel Aviv": 0.06,  # 69% hit, 0.75 MAE
-    "Miami": 0.05,  # 67% hit, 0.98 MAE
-    # Tier 3 — Light (D-0 hit 60-65%)
-    "Lucknow": 0.03,  # 65% hit, 0.81 MAE
-    "Ankara": 0.03,  # 63% hit, 0.97 MAE
-    "Tokyo": 0.03,  # 63% hit, 1.18 MAE
-    "Seoul": 0.03,  # 61% hit, 1.23 MAE
-    "Sao Paulo": 0.03,  # 61% hit, 1.24 MAE
-    "Wellington": 0.03,  # 60% hit, 0.79 MAE
-    # Tier 4 — Minimal (D-0 hit <60% or new/unvalidated)
-    "NYC": 0.03,  # 48% hit, 1.87 MAE — top P&L city (+$16K), raised from 0.02
-    "Buenos Aires": 0.02,  # Demoted from T2: -$1,575 P&L, systematic NWP cold bias, 1W/5L
-    "Atlanta": 0.01,  # 34.7% hit (below random), -$3,308 P&L. Watchlist — review at 30 days.
-    "Seattle": 0.02,  # 51% hit, 1.13 MAE
-    "Singapore": 0.02,  # 49% D-0 hit, tropical narrow range
-    "Madrid": 0.02,  # New — 13 NWP models, European regional coverage
-    "Milan": 0.02,  # New — 16 NWP models, best European coverage
-    "Taipei": 0.02,  # New — 12 models, jma_msm regional
-    "Warsaw": 0.02,  # New — 13 models, European regional coverage
-    # ── New cities (2026-03-23) — data collection only, 0% allocation ──
-    "Austin": 0.0,
-    "Denver": 0.0,
-    "Houston": 0.0,
-    "Los Angeles": 0.0,
-    "San Francisco": 0.0,
-    "Beijing": 0.0,
-    "Chengdu": 0.0,
-    "Chongqing": 0.0,
-    "Shenzhen": 0.0,
-    "Wuhan": 0.0,
+    # Tier 1 — High conviction (top P&L + accuracy)
+    "Shanghai": 0.07,  # 96% HR, XGB-INTL primary
+    "London": 0.06,  # 93% HR, XGB-INTL primary
+    "Paris": 0.06,  # 92% HR, XGB-INTL primary
+    "Dallas": 0.05,  # OLS-US, +$8.9K V1 P&L
+    # Tier 2 — Standard
+    "Hong Kong": 0.04,  # 96% HR
+    "Toronto": 0.04,  # 92% HR
+    "Chicago": 0.04,  # 43% HR but +$5.7K V1 P&L
+    "Munich": 0.04,  # 89% HR, +$2K V1 P&L
+    "Tel Aviv": 0.04,  # 95% HR, +$946 V1 P&L
+    "Miami": 0.04,  # 24% HR but +$4.7K V1 P&L (lotto edge)
+    "NYC": 0.05,  # 28% HR but +$15.4K V1 P&L — top earner, promoted from T4
+    # Tier 3 — Light (evaluation + established)
+    "Lucknow": 0.02,
+    "Ankara": 0.02,
+    "Tokyo": 0.02,
+    "Seoul": 0.02,
+    "Sao Paulo": 0.02,
+    "Wellington": 0.02,  # +$2.2K V1 P&L
+    "Buenos Aires": 0.02,
+    "Seattle": 0.02,
+    "Singapore": 0.02,
+    "Madrid": 0.02,
+    "Milan": 0.02,
+    "Taipei": 0.02,
+    "Warsaw": 0.02,
+    "Atlanta": 0.01,  # -$3.2K V1 P&L, watchlist
+    # ── New cities (2026-03-24) — T3 evaluation, YES+NO data collection ──
+    "Austin": 0.02,  # 81% OLS HR, US
+    "Denver": 0.02,  # 77% OLS HR, US
+    "Houston": 0.02,  # 79% OLS HR, US
+    "Los Angeles": 0.02,  # 64% OLS HR, US
+    "San Francisco": 0.02,  # 55% OLS HR, US
+    "Beijing": 0.02,  # 97% OLS HR, China
+    "Chengdu": 0.02,  # 97% OLS HR, China
+    "Chongqing": 0.02,  # 97% OLS HR, China
+    "Shenzhen": 0.02,  # 96% OLS HR, China
+    "Wuhan": 0.02,  # 97% OLS HR, China
 }
 
 USER_AGENT = "PolymarketWeatherBot/3.0"
