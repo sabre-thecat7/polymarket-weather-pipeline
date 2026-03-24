@@ -942,7 +942,9 @@ class TestSignalEngine:
         engine.model_server.predict.assert_not_called()
 
     def test_generate_signals_full_pipeline(self):
-        """Full signal generation with all Redis data present."""
+        """Full signal generation with all Redis data present.
+        Strategy G calls predict twice (primary OLS + shadow XGB for US cities).
+        """
         import tempfile
 
         redis_mock = AsyncMock()
@@ -955,11 +957,14 @@ class TestSignalEngine:
                     "Will the high be between 54-55°F on March 12?": "0.15",
                     "Will the high be between 56-57°F on March 12?": "0.30",
                 },  # market
+                {},  # token lookup (empty = no tokens)
             ]
         )
 
         server = MagicMock()
         server.is_loaded.return_value = True
+        server.primary_model.return_value = "ols"
+        server.xgb_loaded.return_value = False  # skip shadow to keep test simple
         server.predict.return_value = {
             "posterior_mean": 55.0,
             "posterior_std": 2.5,
@@ -973,8 +978,13 @@ class TestSignalEngine:
         with tempfile.NamedTemporaryFile(suffix=".db") as f:
             with patch("v2.signal_engine.config") as mock_cfg:
                 mock_cfg.DB_PATH = f.name
-                mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+                mock_cfg.CITIES = {
+                    "NYC": {"tz": "America/New_York", "temperature_unit": "fahrenheit"}
+                }
                 mock_cfg.BANKROLL = 10000
+                mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
+                mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                mock_cfg.INTL_MIN_HOURS_TO_PEAK = 6
                 engine = self._make_engine(model_server=server, redis_mock=redis_mock)
 
             async def go():
@@ -984,7 +994,7 @@ class TestSignalEngine:
 
             server.predict.assert_called_once()
             call_args = server.predict.call_args
-            assert call_args[0][0] == "NYC"  # city
+            assert call_args[0][0] == "NYC"
             assert call_args[0][1] == {"gfs_seamless": 55.0, "ecmwf_ifs025": 56.0}
 
     def test_log_signals_writes_to_db(self):
@@ -1059,12 +1069,12 @@ class TestSignalEngine:
         engine.model_server.predict.assert_not_called()
 
     def test_min_edge_thresholds(self):
-        """MIN_EDGE should have expected lead-hour thresholds."""
+        """MIN_EDGE should have expected lead-hour thresholds (D-0 + D-1 only, D-2 killed)."""
         from v2.signal_engine import INTL_MIN_EDGE, MIN_EDGE
 
         assert MIN_EDGE[0] == 0.05  # D-0
         assert MIN_EDGE[24] == 0.08  # D-1
-        assert MIN_EDGE[48] == 0.05  # D-2
+        assert 48 not in MIN_EDGE  # D-2 killed
         # International D-0 raised to 12% (intl D-0 is -$3,597)
         assert INTL_MIN_EDGE[0] == 0.12
 
