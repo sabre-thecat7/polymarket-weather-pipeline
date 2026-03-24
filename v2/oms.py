@@ -523,10 +523,46 @@ class OMS:
         target_price = exec_result.get("target_price", order["price"])
 
         # Walk the book to simulate realistic fill price (#31b)
+        # Try in-memory book first (from WebSocket L2), fall back to REST /book
         from v2.execution import walk_book
 
         token_id = order.get("clob_token_id", "")
         book = self.books.get(token_id)
+
+        # Fallback: fetch book via REST if WS has no data for this token
+        # (most weather tokens have empty books — WS only sends data for active ones)
+        if not book and token_id and self.mode == "dry":
+            try:
+                import httpx
+
+                resp = httpx.get(
+                    "https://clob.polymarket.com/book",
+                    params={"token_id": token_id},
+                    timeout=5,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    bid_book = {
+                        float(b["price"]): float(b["size"])
+                        for b in data.get("bids", [])
+                        if b.get("price") and b.get("size")
+                    }
+                    ask_book = {
+                        float(a["price"]): float(a["size"])
+                        for a in data.get("asks", [])
+                        if a.get("price") and a.get("size")
+                    }
+                    if ask_book or bid_book:
+                        book = {"bids": bid_book, "asks": ask_book}
+                        log.debug(
+                            "REST book fallback for %s: %d asks, %d bids",
+                            token_id[:16],
+                            len(ask_book),
+                            len(bid_book),
+                        )
+            except Exception:
+                log.debug("REST book fetch failed for %s", token_id[:16])
+
         simulated_price = None
         if book:
             # BUY YES = walk asks; BUY NO = walk asks (we always buy the token)
