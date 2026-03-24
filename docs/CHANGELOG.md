@@ -4,6 +4,37 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-24d] — Slippage Routing, Regional XGB Live, Clean Restart
+
+### Strategy (Live)
+- **#41 Slippage-first algo routing**: ≤2% aggressive, 2-4% limit escalation, 4-10% passive, >10% skip. Hong Kong 26°C at 148% slippage would now be skipped.
+- **#38 Regional XGB live**: XGB-US (2,770 samples) + XGB-INTL (6,507 samples) trained and hot-loaded. Routes by city region with global fallback.
+- **#39 XGB D-1 shadowed**: XGB D-1 signals logged but not traded (PF 0.57).
+- **10 new cities enabled**: All at T3 (2%), trade_enabled=True. 35 cities total.
+- **NYC promoted T4→T2** (5%) — top P&L earner (+$15.4K V1).
+
+### Clean Restart
+- All prior positions marked legacy (3rd reset — first with full strategy stack)
+- $2,500 bankroll, $0 deployed, 0 positions
+- D-0/D-1 budget split 60/40 at portfolio + city level
+- All timezone filters verified working (h2p, INTL gate, avoid hours)
+
+### Dashboard
+- Dynamic ROI from `base_bankroll` API field (not hardcoded)
+- Slippage Cost KPI tile with avg % subtitle
+- Orders panel: filter buttons (All/Today/D-0/D-1/OLS/XGB/Slippage), sortable, edge + slip columns
+- Sortable positions panel (City, Date, Side, Entry, P&L, %, Cost, Exit)
+- Equity bar chart (daily P&L bars + equity line, dual axis)
+- All queries exclude legacy positions
+- Orders API includes simulated_fill_price
+
+### Fixes
+- City budget split by lead (was portfolio-only, D-1 blocked D-0 at city level)
+- Slippage/orders queries exclude legacy
+- Config: V1 live section marked DEPRECATED
+
+---
+
 ## [2026-03-24c] — Bankroll $2,500, City Budget Lead Split, Strategy Backlog
 
 ### Config
