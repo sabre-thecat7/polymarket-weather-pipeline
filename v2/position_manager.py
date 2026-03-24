@@ -72,6 +72,9 @@ EXIT_RULES = {
 # Default: hold to resolution (no trailing TP)
 DEFAULT_EXIT = "hold"
 
+# Stop-loss: max loss as fraction of cost basis (30% = lose at most 30% of what you paid)
+STOP_LOSS_PCT = 0.30
+
 
 # ── Segment Classification ───────────────────────────────────
 
@@ -413,6 +416,100 @@ class PositionManager:
 
         except Exception:
             log.exception("Failed to check trailing exits")
+        finally:
+            if conn:
+                conn.close()
+
+        return exits
+
+    def check_stop_losses(self, price_map: dict) -> list[dict]:
+        """Check all open positions for stop-loss trigger.
+
+        SL fires when unrealized loss exceeds STOP_LOSS_PCT of cost basis.
+        Closes the ENTIRE position (not partial like trailing TP).
+
+        Args:
+            price_map: {(city, date, bucket): yes_price} from Redis
+
+        Returns:
+            List of SL exit events: [{position_id, city, pnl, ...}]
+        """
+        conn = None
+        exits = []
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+
+            positions = conn.execute(
+                "SELECT * FROM v2_positions WHERE status = 'open' AND mode = ?",
+                [self.mode],
+            ).fetchall()
+
+            now = datetime.now(timezone.utc).isoformat()
+
+            for pos in positions:
+                key = (pos["city"], pos["market_date"], pos["bucket"])
+                current_yes = price_map.get(key)
+                if current_yes is None:
+                    continue
+
+                if pos["side"] == "YES":
+                    current_price = current_yes
+                else:
+                    current_price = 1.0 - current_yes
+
+                entry = pos["entry_price"]
+                shares = pos["shares"]
+                cost = pos["cost_basis"]
+                unrealized_pnl = (current_price - entry) * shares
+
+                # SL trigger: loss exceeds threshold
+                max_loss = cost * STOP_LOSS_PCT
+                if unrealized_pnl < 0 and abs(unrealized_pnl) >= max_loss:
+                    # Close entire position at current price
+                    exit_pnl = (current_price * shares) - cost
+
+                    conn.execute(
+                        """UPDATE v2_positions
+                        SET status = 'closed', exit_price = ?, exit_ts = ?,
+                            pnl = ?, resolution_source = 'stop_loss', updated_at = ?
+                        WHERE id = ?""",
+                        [current_price, now, round(exit_pnl, 2), now, pos["id"]],
+                    )
+
+                    exits.append(
+                        {
+                            "position_id": pos["id"],
+                            "city": pos["city"],
+                            "market_date": pos["market_date"],
+                            "bucket": pos["bucket"],
+                            "side": pos["side"],
+                            "entry_price": entry,
+                            "exit_price": current_price,
+                            "pnl": round(exit_pnl, 2),
+                            "loss_pct": round(abs(exit_pnl) / cost * 100, 1),
+                        }
+                    )
+
+                    log.warning(
+                        "STOP LOSS EXIT: %s %s %s %s — entry=%.3f exit=%.3f, "
+                        "P&L=$%+.0f (%.0f%% of cost), SL threshold=%.0f%%",
+                        pos["city"],
+                        pos["market_date"],
+                        pos["bucket"],
+                        pos["side"],
+                        entry,
+                        current_price,
+                        exit_pnl,
+                        abs(exit_pnl) / cost * 100 if cost > 0 else 0,
+                        STOP_LOSS_PCT * 100,
+                    )
+
+            conn.commit()
+
+        except Exception:
+            log.exception("Failed to check stop losses")
         finally:
             if conn:
                 conn.close()

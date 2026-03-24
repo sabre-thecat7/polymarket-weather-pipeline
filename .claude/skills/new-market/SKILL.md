@@ -31,19 +31,83 @@ Onboard a new city for the polymarket weather trading system. This skill handles
    - Add to `config.CITY_ALLOCATIONS` at T4 level (2%) initially — rebalance existing allocations to sum to 1.00
    - If US city: add IEM network and stations dict
 
-4. **Backfill historical forecast data**
+4. **Backfill historical data (3 steps — all required)**
+
+   **RATE LIMITING — CRITICAL**: All backfill steps use Open-Meteo APIs which enforce
+   rate limits (429 Too Many Requests). When onboarding multiple cities:
+   - Run ONE city at a time per API endpoint
+   - Wait **30 seconds** between cities for the same API
+   - Wait **60 seconds** between different API endpoints (ERA5 archive vs forecast vs atmospheric)
+   - If 429 error occurs, wait **2 minutes** before retrying
+   - Never parallelize API calls across cities — sequential only
+   - For batch onboarding (5+ cities), use a shell loop with `sleep 30`:
+     ```bash
+     for city in "City1" "City2" "City3"; do
+         python -m scripts.backfill_era5 --city "$city"
+         sleep 30
+     done
+     ```
+
+   **Step 4a: NWP forecasts**
    ```python
    python -m scripts.agents.research_city --city "CityName" --backfill --days 90
    ```
-   - Uses Open-Meteo previous-runs API to fetch historical forecasts (up to 92 days)
+   - Uses Open-Meteo Previous Runs API to fetch historical forecasts (up to 92 days)
    - Inserts into `nwp_forecasts` table with proper schema (high_f, high_c, etc.)
-   - Fetches station observations from Open-Meteo historical API for actuals
+   - Fetches station observations from Open-Meteo Historical API for actuals
+   - **Wait 60s before Step 4b** (different API endpoint, shared rate limit)
+
+   **Step 4b: ERA5 climatology (REQUIRED — model won't predict without it)**
+   ```python
+   python -m scripts.backfill_era5 --city "CityName"
+   ```
+   - Fetches 65 years of ERA5 daily high temps (1960-2024) from Open-Meteo Archive API
+   - Stored in `station_daily` with `source='era5'` and station `{ICAO}_ERA5`
+   - Without ERA5, `climatological_prior()` raises RuntimeError → ALL predictions fail silently
+   - ~23,742 rows per city, single API call
+   - **Wait 30s before next city, 60s before Step 4c**
+
+   **Step 4c: Atmospheric data (REQUIRED — XGB unusable without it)**
+   ```python
+   python -m scripts.backfill_nwp --atmospheric --city "CityName" --start-date 2025-01-01
+   ```
+   - Backfills shortwave radiation, sunshine hours, precip hours, wind gusts, ET0
+   - Updates existing `nwp_forecasts` rows with atmospheric columns
+   - Without this, XGB has ~15% feature coverage (vs 76%+ for existing cities)
+   - Slower than other backfills — fetches per-model per-date-range
+   - **Wait 30s between cities**
+
+   **Step 4d: WU daily temps**
+   ```python
+   python -m scripts.backfill_wu --city "CityName" --days 90
+   ```
+   - Fetches actual daily max temps from Weather Underground API
+   - Used for resolution source matching (Polymarket resolves against WU)
+   - Also used as training actuals when `WU_TRAIN_ENABLED=True`
+   - WU API has its own rate limit — script handles internally
+
+   **Backfill verification (run after all 4 steps):**
+   ```python
+   python3 -c "
+   import sqlite3; conn = sqlite3.connect('data/weather_trading.db')
+   city = 'CityName'
+   nwp = conn.execute('SELECT COUNT(*) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0]
+   era5 = conn.execute(\"SELECT COUNT(*) FROM station_daily WHERE station LIKE ? AND source='era5'\", [f'%_ERA5']).fetchone()[0]
+   atmo = conn.execute('SELECT SUM(CASE WHEN shortwave_radiation_sum IS NOT NULL THEN 1 ELSE 0 END)*100.0/COUNT(*) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0] or 0
+   wu = conn.execute('SELECT COUNT(*) FROM wu_daily WHERE city=?', [city]).fetchone()[0]
+   print(f'NWP: {nwp} rows | ERA5: {era5} rows | Atmospheric: {atmo:.0f}% | WU: {wu} days')
+   status = 'READY' if nwp > 1000 and era5 > 20000 and atmo > 70 and wu > 30 else 'INCOMPLETE'
+   print(f'Status: {status}')
+   "
+   ```
+   All four must pass: NWP >1,000 rows, ERA5 >20,000 rows, Atmospheric >70%, WU >30 days.
 
 5. **Test model performance**
    - Run walk-forward backtest for the new city:
      ```
-     python -m scripts.backtester --city "CityName" --walk-forward
+     python -m scripts.backtester --city "CityName" --walk-forward --wu
      ```
+   - **Must use `--wu` flag** — new cities don't have station_daily data, only wu_daily
    - Check D-0 hit rate, MAE, and edge vs climatology
    - Compare to existing tier thresholds: T1 (≥70% D-0), T2 (65-70%), T3 (60-65%), T4 (<60%)
 

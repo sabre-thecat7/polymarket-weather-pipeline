@@ -30,8 +30,10 @@ from models.signals import parse_bucket_boundaries
 DEFAULT_SLIPPAGE_PCT = 0.02  # 2% slippage (half a typical 4% spread)
 
 ALL_CITIES = list(config.CITIES.keys())
-US_CITIES = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
-INTL_CITIES = [c for c in ALL_CITIES if c not in US_CITIES]
+US_CITIES = [c for c in ALL_CITIES if config.CITIES.get(c, {}).get("temperature_unit") != "celsius"]
+INTL_CITIES = [
+    c for c in ALL_CITIES if config.CITIES.get(c, {}).get("temperature_unit") == "celsius"
+]
 LEAD_HOURS = [0, 24, 48, 72]
 
 

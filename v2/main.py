@@ -106,8 +106,13 @@ async def _position_lifecycle_loop(redis, pos_mgr):
                         except (ValueError, TypeError):
                             pass
 
-            # Check trailing exits against live prices
+            # Check stop-losses and trailing exits against live prices
             if price_map:
+                sl_exits = await asyncio.to_thread(pos_mgr.check_stop_losses, price_map)
+                if sl_exits:
+                    total_sl_pnl = sum(e["pnl"] for e in sl_exits)
+                    log.info("Stop loss: %d exits, P&L=$%+.0f", len(sl_exits), total_sl_pnl)
+
                 exits = await asyncio.to_thread(pos_mgr.check_trailing_exits, price_map)
                 if exits:
                     log.info("Trailing TP: %d exits triggered", len(exits))
