@@ -353,7 +353,10 @@
                 <span>Deployed</span><span class="text-white">${fmt(data.deployed)} <span class="text-slate-500">(${data.bankroll > 0 ? Math.round(data.deployed / data.bankroll * 100) : 0}%)</span></span>
             </div>
             <div class="flex justify-between text-xs">
-                <span>Available</span><span class="text-green-400">${fmt(Math.max(0, data.bankroll * 0.8 - data.deployed))}</span>
+                <span>D-0 budget</span><span class="${data.deployed_d0 > data.bankroll * 0.8 * 0.6 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d0)} / ${fmt(Math.round(data.bankroll * 0.8 * 0.6))} <span class="text-slate-500">(60%)</span></span>
+            </div>
+            <div class="flex justify-between text-xs">
+                <span>D-1 budget</span><span class="${data.deployed_d1 > data.bankroll * 0.8 * 0.4 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d1)} / ${fmt(Math.round(data.bankroll * 0.8 * 0.4))} <span class="text-slate-500">(40%)</span></span>
             </div>
             <div class="flex justify-between text-xs">
                 <span>Rejections today</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>

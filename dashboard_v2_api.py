@@ -449,6 +449,26 @@ async def risk(mode: str = "dry"):
                 ).fetchone()[0],
                 2,
             ),
+            "deployed_d0": round(
+                conn.execute(
+                    """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                    LEFT JOIN v2_positions p ON p.order_id = o.id
+                    WHERE o.status = 'filled' AND o.mode = ? AND o.lead_hours < 12
+                    AND (p.status IS NULL OR p.status = 'open')""",
+                    [mode],
+                ).fetchone()[0],
+                2,
+            ),
+            "deployed_d1": round(
+                conn.execute(
+                    """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                    LEFT JOIN v2_positions p ON p.order_id = o.id
+                    WHERE o.status = 'filled' AND o.mode = ? AND o.lead_hours >= 12
+                    AND (p.status IS NULL OR p.status = 'open')""",
+                    [mode],
+                ).fetchone()[0],
+                2,
+            ),
         }
     finally:
         conn.close()
