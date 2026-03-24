@@ -195,23 +195,30 @@ async def summary(mode: str = "dry"):
             ),
             "avg_slippage": round(
                 conn.execute(
-                    """SELECT AVG(simulated_fill_price - price)
-                    FROM v2_orders
-                    WHERE simulated_fill_price IS NOT NULL AND status = 'filled' AND mode = ?""",
+                    """SELECT AVG(o.simulated_fill_price - o.price)
+                    FROM v2_orders o
+                    LEFT JOIN v2_positions p ON p.order_id = o.id
+                    WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
+                    AND (p.status IS NULL OR p.status != 'legacy')""",
                     [mode],
                 ).fetchone()[0]
                 or 0,
                 4,
             ),
             "slippage_orders": conn.execute(
-                "SELECT COUNT(*) FROM v2_orders WHERE simulated_fill_price IS NOT NULL AND mode = ?",
+                """SELECT COUNT(*) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.simulated_fill_price IS NOT NULL AND o.mode = ?
+                AND (p.status IS NULL OR p.status != 'legacy')""",
                 [mode],
             ).fetchone()[0],
             "total_slippage_cost": round(
                 conn.execute(
-                    """SELECT COALESCE(SUM((simulated_fill_price - price) * shares), 0)
-                    FROM v2_orders
-                    WHERE simulated_fill_price IS NOT NULL AND status = 'filled' AND mode = ?""",
+                    """SELECT COALESCE(SUM((o.simulated_fill_price - o.price) * o.shares), 0)
+                    FROM v2_orders o
+                    LEFT JOIN v2_positions p ON p.order_id = o.id
+                    WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
+                    AND (p.status IS NULL OR p.status != 'legacy')""",
                     [mode],
                 ).fetchone()[0],
                 2,
