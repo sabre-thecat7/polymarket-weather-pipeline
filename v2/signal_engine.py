@@ -1029,18 +1029,23 @@ class SignalEngine:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
 
+            # Only count orders with open positions (closed/SL exits free capital)
             total = conn.execute(
-                """SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
-                WHERE status IN ('filled', 'new', 'sent', 'acked', 'partial')
-                  AND mode = ?""",
+                """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                  AND o.mode = ?
+                  AND (p.status IS NULL OR p.status = 'open')""",
                 [mode],
             ).fetchone()[0]
 
             city_total = conn.execute(
-                """SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
-                WHERE city = ? AND market_date = ?
-                  AND status IN ('filled', 'new', 'sent', 'acked', 'partial')
-                  AND mode = ?""",
+                """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ?
+                  AND o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                  AND o.mode = ?
+                  AND (p.status IS NULL OR p.status = 'open')""",
                 [city, target_date, mode],
             ).fetchone()[0]
 
