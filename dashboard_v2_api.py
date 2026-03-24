@@ -212,17 +212,19 @@ async def summary(mode: str = "dry"):
                 AND (p.status IS NULL OR p.status != 'legacy')""",
                 [mode],
             ).fetchone()[0],
-            "total_slippage_cost": round(
-                -(
-                    conn.execute(
-                        """SELECT COALESCE(SUM((o.simulated_fill_price - o.price) * o.shares), 0)
+            "slippage_saved": round(
+                conn.execute(
+                    """SELECT COALESCE(SUM(
+                        CASE WHEN o.simulated_fill_price > o.price
+                             THEN (o.simulated_fill_price - o.price) * o.shares
+                             ELSE 0 END
+                    ), 0)
                     FROM v2_orders o
                     LEFT JOIN v2_positions p ON p.order_id = o.id
                     WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
                     AND (p.status IS NULL OR p.status != 'legacy')""",
-                        [mode],
-                    ).fetchone()[0]
-                ),
+                    [mode],
+                ).fetchone()[0],
                 2,
             ),
         }

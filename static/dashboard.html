@@ -62,7 +62,7 @@
         <div class="card p-4" id="kpi-mdd"><div class="card-header">Max Drawdown</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-exp"><div class="card-header">Expectancy</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-latency"><div class="card-header">Latency (avg)</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-slippage"><div class="card-header">Slippage Cost</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-slippage"><div class="card-header">Slip Saved</div><div class="kpi-value neutral">—</div></div>
     </div>
 
     <!-- Equity Curve + Risk -->
@@ -256,7 +256,7 @@
             ['kpi-mdd', fmt(data.max_drawdown), 'negative'],
             ['kpi-exp', fmt(data.expectancy), pnlClass(data.expectancy), '/trade'],
             ['kpi-latency', `${data.avg_latency_ms || 0}ms`, data.avg_latency_ms < 100 ? 'positive' : 'negative', `p95: ${data.p95_latency_ms || 0}ms`],
-            ['kpi-slippage', fmt(data.total_slippage_cost || 0), (data.total_slippage_cost || 0) > 0 ? 'negative' : 'neutral', `avg: ${((data.avg_slippage || 0) * 100).toFixed(1)}%`],
+            ['kpi-slippage', fmt(data.slippage_saved || 0), (data.slippage_saved || 0) > 0 ? 'positive' : 'neutral', `${data.slippage_orders || 0} orders`],
         ];
         kpis.forEach(([id, value, cls, sub]) => {
             const el = document.getElementById(id);
