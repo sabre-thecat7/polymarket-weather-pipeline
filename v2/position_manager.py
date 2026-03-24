@@ -459,7 +459,19 @@ class PositionManager:
                 if current_yes is None:
                     continue
 
-                is_past_date = pos["market_date"] < today
+                # Check if this city's peak has passed (city local time, not ET)
+                # SL should only fire after the high temp is recorded
+                city_cfg = config.CITIES.get(pos["city"], {})
+                city_tz = city_cfg.get("tz", "America/New_York")
+                city_now = datetime.now(ZoneInfo(city_tz))
+                try:
+                    market_dt = datetime.strptime(pos["market_date"], "%Y-%m-%d").replace(
+                        tzinfo=ZoneInfo(city_tz)
+                    )
+                    peak_dt = market_dt.replace(hour=15)  # 3pm local = typical daily high
+                    is_past_peak = city_now > peak_dt
+                except (ValueError, KeyError):
+                    is_past_peak = pos["market_date"] < today  # fallback to ET date
 
                 if pos["side"] == "YES":
                     current_price = current_yes
@@ -516,10 +528,10 @@ class PositionManager:
                     continue  # skip SL check — already resolved
 
                 # SL trigger: loss exceeds threshold
-                # Only fire on past-date positions — future dates haven't peaked yet,
-                # overnight price drift is noise, not signal.
+                # Only fire after city's peak hour (3pm local) — before peak,
+                # price drift is noise, not signal. Timezone-aware per city.
                 max_loss = cost * STOP_LOSS_PCT
-                if is_past_date and unrealized_pnl < 0 and abs(unrealized_pnl) >= max_loss:
+                if is_past_peak and unrealized_pnl < 0 and abs(unrealized_pnl) >= max_loss:
                     # Close entire position at current price
                     exit_pnl = (current_price * shares) - cost
 
