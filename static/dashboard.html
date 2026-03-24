@@ -206,6 +206,7 @@
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('slippage_pct')">Slip% ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('unrealized_pnl')">Unrlzd ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('total_pnl')">Total P&L ⇅</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('roi_pct')">ROI% ⇅</th>
                         <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('exit_strategy')">Exit ⇅</th>
                         <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('status')">Status ⇅</th>
                     </tr>
@@ -547,17 +548,12 @@
     }
 
     function updateTrades(data) {
-        // Compute value for each trade + store for sorting
+        // Compute value + ROI for each trade
         window._tradesData = data;
         data.trades.forEach(t => {
             const cp = t.current_price || t.exit_price || t.entry_price;
             t.value = Math.round(cp * t.shares);
-        });
-
-        // Compute value per trade for sort
-        data.trades.forEach(t => {
-            const cp = t.current_price || t.exit_price || t.entry_price;
-            t.value = Math.round(cp * t.shares);
+            t.roi_pct = t.cost_basis > 0 ? (t.total_pnl / t.cost_basis * 100) : 0;
         });
         const totalValue = data.trades.reduce((s, t) => s + (t.value || 0), 0);
 
@@ -633,6 +629,7 @@
                 <td class="p-2 text-right font-mono">${slipStr}</td>
                 <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
                 <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}${t.partial_tp_pnl ? ' <span class="text-yellow-400 text-xs">(TP:' + fmt(t.partial_tp_pnl) + ')</span>' : ''}</td>
+                <td class="p-2 text-right font-mono ${plClass}">${t.cost_basis > 0 ? (t.total_pnl / t.cost_basis * 100).toFixed(1) + '%' : '—'}</td>
                 <td class="p-2 text-center">${exitPill}</td>
                 <td class="p-2 text-center ${statusColor}">${t.status.toUpperCase()}${resBadge}</td>
             </tr>`;

@@ -4,6 +4,24 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-24e] — DB Maintenance, Dashboard ROI%, Test Fixes
+
+### Infrastructure
+- **#35a DB maintenance built**: `scripts/db_maintenance.py` — archive (28d snapshots, 90d logs to gzip), backup (SQLite API + integrity verify, 7+4 retention), integrity check (PRAGMA, WAL, orphans). All verified on live 7.5GB DB.
+- **Launchd plists installed**: `com.polymarket.maintenance` (2am ET daily), `com.polymarket.dashboard` (KeepAlive auto-restart). 4 services total.
+- **Backups**: `data/backups/` on same disk. Cloud/external drive is future work.
+
+### Dashboard
+- ROI% column added to trade book (sortable)
+- Duplicate forEach removed from trade rendering
+
+### Tests
+- All 112 V2 tests passing (0 failures)
+- Fixed: test_min_edge_thresholds (D-2 killed), test_generate_signals_full_pipeline (Strategy G mocks)
+- Config: XGB_CONFIDENCE_ENABLED marked V1 deprecated
+
+---
+
 ## [2026-03-24d] — Slippage Routing, Regional XGB Live, Clean Restart
 
 ### Strategy (Live)

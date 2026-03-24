@@ -717,13 +717,12 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 
 ## Wave 8 — Observability + Deployment
 
-### #35. Observability
-- **DB archival** (URGENT — 6.9GB, growing 500K rows/day): archive market_snapshots >7d
-- **DB backup launchd cron**: no backup = data loss risk
-- **Log rotation**: v2_error.log grows unbounded
-- **Dashboard launchd plist**: dies on reboot, needs manual restart
-- Alerts (Slack/Discord webhook on CRIT events) — lower priority
-- Daily summary email (09:00 ET) — lower priority
+### #35. Observability — PARTIALLY COMPLETE
+- [x] **#35a DB maintenance** — archive (28d), backup (7+4), integrity check. Launchd at 2am ET.
+- [x] **Dashboard launchd plist** — KeepAlive auto-restart on crash/reboot
+- [ ] **Log rotation**: v2_error.log grows unbounded — add Python RotatingFileHandler or logrotate
+- [ ] Alerts (Slack/Discord webhook on CRIT events) — lower priority
+- [ ] Daily summary email (09:00 ET) — lower priority
 
 ### #36. WebSocket User Channel (Real-Time Fill Detection)
 - **Priority**: HIGH — replaces polling for fill/cancel detection
