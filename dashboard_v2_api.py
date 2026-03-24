@@ -439,6 +439,16 @@ async def risk(mode: str = "dry"):
             "positions_pct": round(open_count / MAX_OPEN_POSITIONS * 100, 1),
             "rejections_today": rejected,
             "bankroll": round(bankroll, 2),
+            "deployed": round(
+                conn.execute(
+                    """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                    LEFT JOIN v2_positions p ON p.order_id = o.id
+                    WHERE o.status = 'filled' AND o.mode = ?
+                    AND (p.status IS NULL OR p.status = 'open')""",
+                    [mode],
+                ).fetchone()[0],
+                2,
+            ),
         }
     finally:
         conn.close()
