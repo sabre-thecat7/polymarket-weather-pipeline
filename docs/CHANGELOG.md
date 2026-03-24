@@ -4,6 +4,20 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-24f] — Limit Order Simulation, Slippage Fix
+
+### Strategy
+- **Limit order simulation**: When book slippage >10%, fill at target price instead of crossing ask. Slippage was eating 17% of deployed capital ($52 on $302 wagered). Day 1: slippage turned +$16 into -$21.
+- **Hypothesis documented**: Limit orders + missed fills may generate better returns than aggressive fills + slippage. Tracking fill rate, opportunity cost, net comparison by price tier. Assess at day 7.
+- **Trailing TP coverage gap found**: High-edge YES positions (>10% edge) classified as HOLD — no trailing TP. Chicago 48-49 at 170% ROI with no profit-taking. Analysis plan added for day 7.
+
+### Clean Restart #3
+- All positions marked legacy again (slippage-affected orders from earlier today)
+- Fresh start with limit order simulation active
+- 32 orders on clean slate, $302 wagered, 12% utilization
+
+---
+
 ## [2026-03-24e] — DB Maintenance, Dashboard ROI%, Test Fixes
 
 ### Infrastructure
