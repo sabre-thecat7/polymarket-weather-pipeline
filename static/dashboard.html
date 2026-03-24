@@ -62,6 +62,7 @@
         <div class="card p-4" id="kpi-mdd"><div class="card-header">Max Drawdown</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-exp"><div class="card-header">Expectancy</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-latency"><div class="card-header">Latency (avg)</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-slippage"><div class="card-header">Slippage Cost</div><div class="kpi-value neutral">—</div></div>
     </div>
 
     <!-- Equity Curve + Risk -->
@@ -237,7 +238,8 @@
         // Will be updated after positions load
         window._kpiData = data;
 
-        const roi = data.bankroll > 0 ? ((data.total_pnl / 2500) * 100).toFixed(1) : '0';
+        const baseBank = data.base_bankroll || 2500;
+        const roi = baseBank > 0 ? ((data.total_pnl / baseBank) * 100).toFixed(1) : '0';
         const kpis = [
             ['kpi-portfolio', fmt(data.bankroll), 'text-white', `ROI: ${roi}%`],
             ['kpi-pnl', fmt(data.total_pnl), pnlClass(data.total_pnl)],
@@ -248,6 +250,7 @@
             ['kpi-mdd', fmt(data.max_drawdown), 'negative'],
             ['kpi-exp', fmt(data.expectancy), pnlClass(data.expectancy), '/trade'],
             ['kpi-latency', `${data.avg_latency_ms || 0}ms`, data.avg_latency_ms < 100 ? 'positive' : 'negative', `p95: ${data.p95_latency_ms || 0}ms`],
+            ['kpi-slippage', fmt(data.total_slippage_cost || 0), (data.total_slippage_cost || 0) > 0 ? 'negative' : 'neutral', `avg: ${((data.avg_slippage || 0) * 100).toFixed(1)}%`],
         ];
         kpis.forEach(([id, value, cls, sub]) => {
             const el = document.getElementById(id);
@@ -321,11 +324,11 @@
         if (window._kpiData) {
             const portfolioValue = window._kpiData.bankroll + data.total_unrealized;
             const totalPnl = (window._kpiData.total_pnl || 0) + data.total_unrealized;
-            const baseBank = 2500;
+            const baseBank = window._kpiData.base_bankroll || 2500;
             const roi = ((portfolioValue - baseBank) / baseBank * 100).toFixed(1);
             const el = document.getElementById('kpi-portfolio');
             el.querySelector('.kpi-value').textContent = fmt(portfolioValue);
-            el.querySelector('.kpi-value').className = `kpi-value ${pnlClass(portfolioValue - 1000)}`;
+            el.querySelector('.kpi-value').className = `kpi-value ${pnlClass(portfolioValue - baseBank)}`;
             let subEl = el.querySelector('.kpi-sub');
             if (!subEl) { subEl = document.createElement('div'); subEl.className = 'kpi-sub text-xs text-slate-500 mt-1'; el.appendChild(subEl); }
             subEl.textContent = `ROI: ${roi}%`;

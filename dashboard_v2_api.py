@@ -153,6 +153,7 @@ async def summary(mode: str = "dry"):
             "gross_loss": round(gl, 2),
             "open_positions": open_count,
             "bankroll": round(bankroll, 2),
+            "base_bankroll": config.BANKROLL,
             "deployed": round(
                 conn.execute(
                     """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
@@ -206,6 +207,15 @@ async def summary(mode: str = "dry"):
                 "SELECT COUNT(*) FROM v2_orders WHERE simulated_fill_price IS NOT NULL AND mode = ?",
                 [mode],
             ).fetchone()[0],
+            "total_slippage_cost": round(
+                conn.execute(
+                    """SELECT COALESCE(SUM((simulated_fill_price - price) * shares), 0)
+                    FROM v2_orders
+                    WHERE simulated_fill_price IS NOT NULL AND status = 'filled' AND mode = ?""",
+                    [mode],
+                ).fetchone()[0],
+                2,
+            ),
         }
     finally:
         conn.close()
