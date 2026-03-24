@@ -21,6 +21,56 @@
 
 ---
 
+## Pending: Trailing TP Coverage Gap — High-Edge YES Positions
+
+### Problem
+
+Trailing TP only activates on 3 segments:
+- `yes_edge_5_10`: YES + edge 5-10% → 3× activation
+- `yes_lotto_tail`: YES + lotto (<10¢) + tail bucket → 8× activation
+- `no_core`: NO + core (10-50¢) → 1.5× activation
+
+**Everything else is HOLD** — including YES positions with edge >10%. Example:
+Chicago 48-49 YES at 10.7¢, edge 32.1% → classified as `hold` (edge outside 5-10% range).
+Currently at 170% ROI but no trailing TP to capture the gain.
+
+This is a design gap: the original strategy assumed high-edge = high conviction = hold to $1.
+But on real price paths, these positions spike and can pull back to $0 before resolution.
+
+### Analysis Needed (Day 7+)
+
+1. **Segment all YES positions by edge band** on the first week of V2 data:
+   - Edge 5-10%: currently has trailing TP (3×). Is it activating? P&L impact?
+   - Edge 10-20%: currently HOLD. Would trailing TP help?
+   - Edge 20%+: currently HOLD. These are the highest conviction — do they resolve to $1 or crash?
+
+2. **Run price path simulation** on resolved YES positions:
+   - For each resolved YES trade, walk the price path and simulate:
+     - Hold to resolution (current)
+     - Trailing TP at 3× activation (same as yes_edge_5_10)
+     - Trailing TP at 2× activation (lower threshold for high-edge)
+   - Compare P&L across scenarios
+
+3. **Check activation rates**: How often does the price actually reach 3× entry on YES trades?
+   - 10¢ entry → needs 30¢ for activation. Is that realistic?
+   - 5¢ entry → needs 15¢ for activation. More realistic for lottos.
+   - If activation rates are <10%, the trailing TP is irrelevant (never fires).
+
+4. **Decision matrix**:
+   - If high-edge YES positions frequently spike then crash → add trailing TP
+   - If they steadily climb to $1 → keep hold (TP cuts winners early)
+   - If mixed → use activation multiplier based on entry price, not edge
+
+### Options (if data supports trailing TP for high-edge)
+
+A) Expand `yes_edge_5_10` to `yes_edge_5_plus` (all YES with edge ≥5%)
+B) Add new segment `yes_high_edge` (edge >10%) with different activation (2× instead of 3×)
+C) Make activation multiplier dynamic: lower entry → higher multiplier (lottos need more room)
+
+### Status: Waiting for data — analyze at day 7 (Mar 31)
+
+---
+
 ## URGENT: Slippage-Aware Algo Routing
 
 ### Problem
