@@ -115,24 +115,36 @@
     <!-- Orders + City P&L -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 mb-6">
         <div class="card p-4">
-            <div class="card-header mb-3">Recent Orders</div>
+            <div class="card-header mb-3">Recent Orders <span id="orders-header-count" class="text-white text-sm"></span></div>
             <div class="flex gap-4 mb-3 flex-wrap">
                 <div><span class="text-xs text-slate-500">Algo:</span> <span id="algo-dist" class="flex gap-1"></span></div>
                 <div><span class="text-xs text-slate-500">Lead:</span> <span id="lead-dist" class="flex gap-1"></span></div>
                 <div><span class="text-xs text-slate-500">Tier:</span> <span id="tier-dist" class="flex gap-1"></span></div>
             </div>
+            <!-- Filters -->
+            <div class="flex gap-2 flex-wrap mb-2">
+                <button onclick="filterOrders('all')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="all">All</button>
+                <button onclick="filterOrders('today')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="today">Today</button>
+                <button onclick="filterOrders('d0')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="d0">D-0</button>
+                <button onclick="filterOrders('d1')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="d1">D-1</button>
+                <button onclick="filterOrders('ols')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="ols">OLS</button>
+                <button onclick="filterOrders('xgb')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="xgb">XGB</button>
+                <button onclick="filterOrders('slippage')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="slippage">Has Slippage</button>
+            </div>
             <div class="overflow-y-auto max-h-64">
                 <table class="w-full text-xs">
-                    <thead class="text-slate-500">
+                    <thead class="text-slate-500 sticky top-0 bg-dark-800">
                         <tr>
-                            <th class="text-left p-1">Time</th>
-                            <th class="text-left p-1">City</th>
+                            <th class="text-left p-1 cursor-pointer hover:text-white" onclick="sortOrders('order_time')">Time ⇅</th>
+                            <th class="text-left p-1 cursor-pointer hover:text-white" onclick="sortOrders('city')">City ⇅</th>
                             <th class="text-left p-1">Bucket</th>
-                            <th class="text-center p-1">Side</th>
+                            <th class="text-center p-1 cursor-pointer hover:text-white" onclick="sortOrders('side')">Side ⇅</th>
                             <th class="text-center p-1">Lead</th>
-                            <th class="text-right p-1">Price</th>
-                            <th class="text-right p-1">Size</th>
+                            <th class="text-right p-1 cursor-pointer hover:text-white" onclick="sortOrders('price')">Price ⇅</th>
+                            <th class="text-right p-1 cursor-pointer hover:text-white" onclick="sortOrders('size_usd')">Size ⇅</th>
+                            <th class="text-right p-1 cursor-pointer hover:text-white" onclick="sortOrders('edge')">Edge ⇅</th>
                             <th class="text-center p-1">Source</th>
+                            <th class="text-right p-1">Slip%</th>
                             <th class="text-center p-1">Status</th>
                         </tr>
                     </thead>
@@ -435,21 +447,77 @@
             ).join('');
         }
 
+        // Store for filtering/sorting
+        window._ordersData = data;
+        renderOrders(data.orders);
+    }
+
+    let orderFilter = 'all';
+    let orderSortCol = 'order_time';
+    let orderSortDir = -1;
+
+    function filterOrders(filter) {
+        orderFilter = filter;
+        // Highlight active filter button
+        document.querySelectorAll('.order-filter').forEach(b => {
+            b.classList.toggle('bg-indigo-600', b.dataset.filter === filter);
+            b.classList.toggle('text-white', b.dataset.filter === filter);
+        });
+        if (window._ordersData) renderOrders(window._ordersData.orders);
+    }
+
+    function sortOrders(col) {
+        if (orderSortCol === col) { orderSortDir *= -1; }
+        else { orderSortCol = col; orderSortDir = -1; }
+        if (window._ordersData) renderOrders(window._ordersData.orders);
+    }
+
+    function renderOrders(orders) {
+        const today = new Date().toISOString().slice(0, 10);
+
+        // Filter
+        let filtered = orders;
+        if (orderFilter === 'today') filtered = orders.filter(o => (o.ts || '').slice(0, 10) === today);
+        else if (orderFilter === 'd0') filtered = orders.filter(o => (o.lead_hours || 0) < 12);
+        else if (orderFilter === 'd1') filtered = orders.filter(o => (o.lead_hours || 0) >= 12);
+        else if (orderFilter === 'ols') filtered = orders.filter(o => o.signal_source === 'ols');
+        else if (orderFilter === 'xgb') filtered = orders.filter(o => o.signal_source === 'xgb');
+        else if (orderFilter === 'slippage') filtered = orders.filter(o => o.simulated_fill_price);
+
+        // Sort
+        filtered.sort((a, b) => {
+            const va = a[orderSortCol] ?? '';
+            const vb = b[orderSortCol] ?? '';
+            if (typeof va === 'string') return orderSortDir * va.localeCompare(vb);
+            return orderSortDir * (va - vb);
+        });
+
+        // Count header
+        document.getElementById('orders-header-count').textContent = `(${filtered.length}/${orders.length})`;
+
         const tbody = document.getElementById('orders-body');
-        tbody.innerHTML = data.orders.slice(0, 20).map(o => {
+        tbody.innerHTML = filtered.map(o => {
             const srcPill = o.signal_source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
             const statusClass = o.status === 'filled' ? 'positive' : 'negative';
-            const lead = o.lead_hours <= 12 ? 'D-0' : o.lead_hours <= 36 ? 'D-1' : 'D-2';
+            const lead = (o.lead_hours || 0) < 12 ? 'D-0' : 'D-1';
             const leadColor = lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
+            const slip = o.simulated_fill_price && o.price > 0
+                ? ((o.simulated_fill_price - o.price) / o.price * 100).toFixed(1) + '%'
+                : '—';
+            const slipClass = o.simulated_fill_price && o.price > 0
+                ? ((o.simulated_fill_price - o.price) / o.price > 0.04 ? 'text-red-400' : 'text-slate-500')
+                : 'text-slate-600';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-1">${(o.ts || '').slice(11, 19)}</td>
                 <td class="p-1 text-white">${o.city}</td>
                 <td class="p-1 font-mono">${o.bucket}</td>
                 <td class="p-1 text-center"><span class="${o.side === 'YES' ? 'positive' : 'text-blue-400'}">${o.side}</span></td>
                 <td class="p-1 text-center ${leadColor}">${lead}</td>
-                <td class="p-1 text-right font-mono">${(o.price || 0).toFixed(2)}</td>
+                <td class="p-1 text-right font-mono">${(o.price || 0).toFixed(3)}</td>
                 <td class="p-1 text-right">${fmt(o.size_usd)}</td>
+                <td class="p-1 text-right font-mono">${((o.edge || 0) * 100).toFixed(1)}%</td>
                 <td class="p-1 text-center">${srcPill}</td>
+                <td class="p-1 text-right ${slipClass}">${slip}</td>
                 <td class="p-1 text-center ${statusClass}">${o.status}</td>
             </tr>`;
         }).join('');

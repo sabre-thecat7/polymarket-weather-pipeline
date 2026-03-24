@@ -326,10 +326,11 @@ async def orders(mode: str = "dry"):
     try:
         rows = conn.execute(
             """SELECT ts, city, market_date, bucket, side, price, size_usd,
-                      shares, edge, signal_source, status, mode, lead_hours
+                      shares, edge, signal_source, status, mode, lead_hours,
+                      simulated_fill_price
             FROM v2_orders
             WHERE status IN ('filled', 'rejected') AND mode = ?
-            ORDER BY ts DESC LIMIT 50""",
+            ORDER BY ts DESC LIMIT 100""",
             [mode],
         ).fetchall()
 
