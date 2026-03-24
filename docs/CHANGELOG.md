@@ -4,6 +4,33 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-24c] — Bankroll $2,500, City Budget Lead Split, Strategy Backlog
+
+### Config
+- Bankroll increased $1,000 → $2,500. Portfolio cap $2,000, D-0 pool $1,200, D-1 pool $800.
+
+### Budget
+- City-level budget now also splits 60/40 by lead (was portfolio-only). D-1 orders were blocking D-0 at the city level — only 5 D-0 orders placed today despite $534 available.
+
+### Strategy Backlog (#38-#46 added to TODO)
+- #38 Regional XGB split (ready, 30 min)
+- #39 Shadow-log XGB D-1 (ready, 15 min)
+- #40 Contrarian analysis with regional XGB (depends on #38)
+- #41 Slippage-first algo routing (needs 1 week data)
+- #42 Automated tier scoring (needs 30+ trades/city)
+- #43 Enable 10 new cities at T4 (ready)
+- #44 Conformal prediction MAPIE (after #34)
+- #45 Entry timing h2p heatmaps (needs 30 days)
+- #46 Fix dashboard ROI
+
+### Analysis
+- Slippage data: 18 orders with book walk, 14% avg (Munich 131%, most 1-4%)
+- City tier mismatch: NYC at T3 is top earner (+$15K), Shanghai/London/Paris at T1 are P&L negative
+- XGB D-1 live confirmation: -$166 past-peak losses (24 positions, 0 winners) matches PF 0.57 backtest
+- Regional XGB backtest complete: US +3.2% HR, INTL +1.0%, 35 cities validated
+
+---
+
 ## [2026-03-24b] — D-0/D-1 Budget Split, REST Book Fallback, Issue Tracking
 
 ### Budget

@@ -652,16 +652,69 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 
 ---
 
-## Backlog — Model Improvements
+## Backlog — Strategy & Model Improvements
 
-### Conformal Prediction (MAPIE) — Adaptive Uncertainty
+### #38. Implement regional XGB split
+- **Priority**: HIGH — validated on full 35-city backtest
+- **Effort**: 30 min
+- **Impact**: +3.2% US HR, sharper signals. US regional beats global on 10/11 cities.
+- **Blocked by**: Nothing — data validates it
+- **What**: Wire `train_cities` into model_trainer weekly retrain. XGB-US trains on 11 US cities, XGB-INTL on 24 INTL.
+- **Parameter already exists** in `XGBoostTempModel.__init__`
+
+### #39. Shadow-log XGB D-1 (don't trade)
+- **Priority**: HIGH — XGB D-1 PF 0.57 on 7 dates, confirmed by -$166 live losses
+- **Effort**: 15 min
+- **Impact**: Frees ~$190 D-1 budget for OLS D-1 (PF 4.53)
+- **Blocked by**: Nothing — conservative move
+- **What**: Signal engine computes XGB D-1 signals but doesn't dispatch to OMS. Logs to v2_signals for analysis.
+
+### #40. Rerun contrarian analysis with regional XGB
+- **Priority**: HIGH — validates or kills 1.5x disagreement boost hypothesis
+- **Effort**: 1 hour
+- **Impact**: US OLS PF 14.61 when XGB disagrees. Regional XGB should produce sharper disagreements.
+- **Blocked by**: #38 (regional split)
+
+### #41. Slippage-first algo routing
+- **Priority**: HIGH — 14% avg slippage, Munich 131%
+- **Effort**: 2 hours
+- **Impact**: Route by book slippage, not edge. ≤2% aggressive, 2-4% limit, 4-10% passive, >10% skip.
+- **Blocked by**: 1 week slippage data to calibrate thresholds (collecting now)
+- **Details**: `docs/STRATEGY_NEXT.md` slippage section
+
+### #42. Automated tier scoring
+- **Priority**: MEDIUM — current tiers don't match performance (NYC T3 but top earner)
+- **Effort**: 1 day
+- **Impact**: Score = P&L ROI (60%) + HR (40%). Monthly recalculation.
+- **Blocked by**: 30+ resolved V2 trades per city (~mid-April)
+- **Details**: `docs/STRATEGY_NEXT.md` tier section
+
+### #43. Enable 10 new cities at T4
+- **Priority**: MEDIUM
+- **Effort**: 30 min
+- **Impact**: 10 more cities collecting live dry-run P&L data. All at T4 (2%) regardless of backtest HR.
+- **Blocked by**: Nothing (data ready), but better after #38 (regional split)
+
+### #44. Conformal Prediction (MAPIE)
 - **Priority**: MEDIUM — improves edge calibration, better sizing, fewer bad trades
-- **Blocked by**: #34 validation complete + regional XGB results
-- **What**: Wrap OLS/XGB with MAPIE for per-prediction adaptive intervals
+- **Effort**: 1 day prototype
 - **Impact**: Fixed residual_std → adaptive. Better bucket probs → better Kelly sizing
 - **Risk**: May overthin lotto trades. Must verify lottos still pass edge filter.
-- **Prototype**: 1 day. Walk-forward backtest, compare PF.
+- **Blocked by**: #34 validation complete
 - **Details**: `docs/STRATEGY_NEXT.md` conformal section
+
+### #45. Entry timing per-city h2p heatmaps
+- **Priority**: MEDIUM
+- **Effort**: 1 day + 30 days data
+- **Impact**: Per-city optimal entry windows aligned to NWP update cycles
+- **Blocked by**: Data accumulation (need 30+ days for per-city reliability)
+- **Details**: `docs/STRATEGY_NEXT.md` timing section
+
+### #46. Fix dashboard ROI calculation
+- **Priority**: LOW
+- **Effort**: 10 min
+- **Impact**: ROI currently computed against compounding bankroll, not $2,500 base
+- **Blocked by**: Nothing
 
 ---
 
