@@ -675,11 +675,22 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 - **Impact**: US OLS PF 14.61 when XGB disagrees. Regional XGB should produce sharper disagreements.
 - **Blocked by**: #38 (regional split)
 
-### #41. Slippage-first algo routing
-- **Priority**: HIGH — 14% avg slippage, Munich 131%
+### #41. Slippage-aware execution (refined)
+- **Priority**: HIGH — $29 slippage cost on 23 orders (day 1 clean slate data)
 - **Effort**: 2 hours
-- **Impact**: Route by book slippage, not edge. ≤2% aggressive, 2-4% limit, 4-10% passive, >10% skip.
-- **Blocked by**: 1 week slippage data to calibrate thresholds (collecting now)
+- **Current state**: Slippage routing built but uses Redis BBO (stale) instead of REST book (real). High-slippage orders still execute as AggressiveTaker.
+- **Key insight**: Slippage % is misleading on lottos. NYC 44-45 YES paid 48% slippage ($5.83) but potential win is $92.68. Don't skip lottos — use limit orders instead.
+- **Refined approach**:
+  - Fetch REST /book BEFORE algo selection (not after)
+  - Route by price tier + absolute slippage, not just %:
+    - Lotto YES (<15¢): limit order at target, skip only if slippage >100% (2× price)
+    - Core YES (15-50¢): limit order if slippage >20%, skip if >50%
+    - NO side (50-90¢): limit order if slippage >10%, skip if >30%
+  - Dry mode: simulate limit fill at target price (conservative) or book-walked price (realistic)
+  - Live mode: actually place limit orders via PassiveLimit/LimitWithEscalation
+  - TWAP for large orders on thin books (drip-feed over time)
+- **Blocked by**: 3-4 days slippage data to calibrate per-tier thresholds
+- **Data collecting**: simulated_fill_price logged on every order. Analyze at day 3-4.
 - **Details**: `docs/STRATEGY_NEXT.md` slippage section
 
 ### #42. Automated tier scoring
