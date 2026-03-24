@@ -18,19 +18,14 @@ DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 MIN_CALIBRATION_SAMPLES = 30
 BANKROLL = 2_500.0
 
-# ── Live trading pilot ─────────────────────────────────────────────
+# ── V1 Live trading config (DEPRECATED — V2 uses v2/config.py) ────
+# Kept for V1 autoexec.py / equity.py backward compat. Do not use for V2.
 LIVE_BANKROLL_START = 4000.0
 LIVE_COMPOUNDING = True
 LIVE_MAX_EXPOSURE = 0.80
-LIVE_DAILY_LOSS_PCT = 0.08  # 8% of current equity
-LIVE_MAX_LEAD_HOURS = 24  # D-0 + D-1 only
-LIVE_EXCLUDED_CITIES = {
-    "Hong Kong",
-    "Madrid",
-    "Milan",
-    "Taipei",
-    "Warsaw",
-}  # HK: no live market; new cities: unvalidated
+LIVE_DAILY_LOSS_PCT = 0.08
+LIVE_MAX_LEAD_HOURS = 24
+LIVE_EXCLUDED_CITIES = {"Hong Kong"}
 LIVE_AVOID_HOURS_ET = [11, 15, 17, 23]  # Skip live signal gen at these ET hours (PF < 1.0)
 
 # Hours-to-peak gate: block orders placed too close to peak temperature.
