@@ -34,16 +34,28 @@ The current algo selection routes by edge (>8% → AggressiveTaker) which crosse
 On thin weather books, the ask can be far above the mid/last trade price. Paying 131%
 slippage eats the entire edge.
 
-### Proposed Fix
+### Proposed Fix — Slippage-First Algo Routing
 
-Add a **slippage gate** before algo selection:
-1. Read book depth from Redis (or REST fallback)
-2. Compute `book_slippage = (best_ask - target_price) / target_price`
-3. If `book_slippage > 4%`: route to PassiveLimit (post at target, wait for fill)
-4. If `book_slippage > 10%`: skip the trade entirely (no liquidity = no edge)
-5. If `book_slippage <= 4%`: proceed with normal algo selection (AggressiveTaker etc.)
+Current routing: edge >8% → AggressiveTaker, edge 5-8% → LimitWithEscalation, etc.
+This ignores what the order book actually looks like. A 20% edge means nothing if the
+spread eats 15% of it.
 
-This makes the execution algos respond to actual market conditions instead of only edge.
+**New routing: check book slippage FIRST, then route by execution strategy.**
+
+```
+1. Fetch order book (WS in-memory or REST fallback)
+2. Compute: book_slippage = (best_ask - target_price) / target_price
+3. Route by slippage:
+
+   slippage ≤ 2%  → AggressiveTaker    (spread is tight, pay it)
+   slippage 2-4%  → LimitWithEscalation (try mid, escalate if needed)
+   slippage 4-10% → PassiveLimit        (post at target, wait for fill)
+   slippage > 10% → SKIP                (no liquidity, edge is illusory)
+```
+
+Edge still determines WHAT to trade (signal filtering, sizing). Slippage determines
+HOW to execute it. A 25% edge signal on a 15% slippage book should use a limit order,
+not cross the spread and give back 15% immediately.
 
 ### Impact
 
