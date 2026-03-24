@@ -498,8 +498,20 @@
             const slipStr = t.slippage_pct !== null && t.slippage_pct !== undefined
                 ? `<span class="${t.slippage_pct > 0 ? 'negative' : t.slippage_pct < 0 ? 'positive' : 'neutral'}">${t.slippage_pct > 0 ? '+' : ''}${t.slippage_pct.toFixed(2)}%</span>`
                 : '<span class="text-slate-600">—</span>';
+            const resColors = {
+                'polymarket': 'text-purple-400',
+                'price_resolved': 'text-green-400',
+                'stop_loss': 'text-red-400',
+                'wu': 'text-orange-400',
+            };
+            const resLabels = {
+                'polymarket': 'PM',
+                'price_resolved': 'PR',
+                'stop_loss': 'SL',
+                'wu': 'WU',
+            };
             const resBadge = t.resolution_source
-                ? ` <span class="text-xs ${t.resolution_source === 'polymarket' ? 'text-purple-400' : 'text-orange-400'}">${t.resolution_source === 'polymarket' ? 'PM' : 'WU'}</span>`
+                ? ` <span class="text-xs ${resColors[t.resolution_source] || 'text-slate-400'}">${resLabels[t.resolution_source] || t.resolution_source}</span>`
                 : '';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-2 text-white">${t.city}</td>

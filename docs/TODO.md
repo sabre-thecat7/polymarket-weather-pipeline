@@ -652,6 +652,19 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 
 ---
 
+## Backlog — Model Improvements
+
+### Conformal Prediction (MAPIE) — Adaptive Uncertainty
+- **Priority**: MEDIUM — improves edge calibration, better sizing, fewer bad trades
+- **Blocked by**: #34 validation complete + regional XGB results
+- **What**: Wrap OLS/XGB with MAPIE for per-prediction adaptive intervals
+- **Impact**: Fixed residual_std → adaptive. Better bucket probs → better Kelly sizing
+- **Risk**: May overthin lotto trades. Must verify lottos still pass edge filter.
+- **Prototype**: 1 day. Walk-forward backtest, compare PF.
+- **Details**: `docs/STRATEGY_NEXT.md` conformal section
+
+---
+
 ## Wave 8 — Observability + Deployment
 
 ### #35. Observability
@@ -661,6 +674,25 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 - DB backup launchd cron
 - Log rotation
 - Dashboard launchd plist
+
+### #36. WebSocket User Channel (Real-Time Fill Detection)
+- **Priority**: HIGH — replaces polling for fill/cancel detection
+- **Current gap**: Live mode would poll `GET /orders` every 30s to detect fills. Up to 30s blind window between order placement and fill confirmation.
+- **Solution**: Subscribe to CLOB User channel (same WebSocket, authenticated) — receives instant push notifications for our orders.
+- **Auth**: `{type: "user", apiKey, secret, passphrase}` — credentials already in macOS Keychain
+- **Events received**: order placement confirmations, partial fills, full fills, cancellations
+- **Integration**:
+  - `v2/clob_ws.py`: Add user channel subscription alongside market channel (same connection or separate)
+  - On fill event → update `v2_orders` status (ACKED→PARTIAL→FILLED), create position immediately
+  - On cancel event → update order status, log reason
+  - Replaces `LimitWithEscalation` polling (currently `asyncio.sleep(60)` then check)
+- **Impact**: Fill detection from ~30s polling to sub-second push. Faster position creation, faster trailing TP activation, faster cancel-and-replace for limit algos.
+- **Blocked by**: #34 validation (dry mode doesn't need fill detection)
+
+### #37. Deployment Packaging
+- Launchd plist for dashboard (auto-restart)
+- V2 health reporter (not just heartbeat — report component status)
+- Runbook for common operations (restart, flush Redis, rehydrate, manual resolve)
 
 ---
 

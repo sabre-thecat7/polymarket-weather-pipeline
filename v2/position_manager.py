@@ -451,12 +451,15 @@ class PositionManager:
             ).fetchall()
 
             now = datetime.now(timezone.utc).isoformat()
+            today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
 
             for pos in positions:
                 key = (pos["city"], pos["market_date"], pos["bucket"])
                 current_yes = price_map.get(key)
                 if current_yes is None:
                     continue
+
+                is_past_date = pos["market_date"] < today
 
                 if pos["side"] == "YES":
                     current_price = current_yes
@@ -513,8 +516,10 @@ class PositionManager:
                     continue  # skip SL check — already resolved
 
                 # SL trigger: loss exceeds threshold
+                # Only fire on past-date positions — future dates haven't peaked yet,
+                # overnight price drift is noise, not signal.
                 max_loss = cost * STOP_LOSS_PCT
-                if unrealized_pnl < 0 and abs(unrealized_pnl) >= max_loss:
+                if is_past_date and unrealized_pnl < 0 and abs(unrealized_pnl) >= max_loss:
                     # Close entire position at current price
                     exit_pnl = (current_price * shares) - cost
 
