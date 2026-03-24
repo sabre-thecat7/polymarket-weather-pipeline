@@ -582,37 +582,57 @@ class OMS:
             except Exception:
                 log.debug("REST book fetch failed for %s", token_id[:16])
 
+        # Walk book to find real ask price
         simulated_price = None
         if book:
-            # BUY YES = walk asks; BUY NO = walk asks (we always buy the token)
             ask_levels = book.get("asks", {})
             simulated_price = walk_book(ask_levels, order["size_usd"], side="BUY")
 
-        if simulated_price is not None:
-            slippage = simulated_price - target_price
-            fill_price = simulated_price
-            if abs(slippage) > 0.001:
+        # Slippage-aware fill: use limit order simulation when slippage is high
+        # Simulates placing a limit order at target price instead of crossing the ask
+        LIMIT_ORDER_SLIPPAGE_THRESHOLD = 0.10  # 10% — above this, simulate limit fill
+
+        if simulated_price is not None and target_price > 0:
+            slippage_pct = (simulated_price - target_price) / target_price
+
+            if slippage_pct > LIMIT_ORDER_SLIPPAGE_THRESHOLD:
+                # High slippage — simulate limit order at target price
+                fill_price = target_price
                 log.info(
-                    "Dry fill slippage: %s %s %s target=%.3f sim=%.3f slip=%+.3f (%.1f%%)",
+                    "Limit order sim: %s %s %s target=%.3f ask=%.3f slip=%.1f%% → fill at target (saved $%.2f)",
                     order["city"],
                     order["bucket"],
                     order["side"],
                     target_price,
                     simulated_price,
-                    slippage,
-                    (slippage / target_price * 100) if target_price > 0 else 0,
+                    slippage_pct * 100,
+                    (simulated_price - target_price) * (order["size_usd"] / target_price),
                 )
+            else:
+                # Low slippage — cross the ask (realistic aggressive fill)
+                fill_price = simulated_price
+                if abs(slippage_pct) > 0.001:
+                    log.debug(
+                        "Aggressive fill: %s %s %s target=%.3f fill=%.3f slip=%.1f%%",
+                        order["city"],
+                        order["bucket"],
+                        order["side"],
+                        target_price,
+                        simulated_price,
+                        slippage_pct * 100,
+                    )
         else:
             fill_price = target_price
             if not book:
                 log.debug(
-                    "No book data for %s — dry fill at target price %.3f", token_id, target_price
+                    "No book data for %s — dry fill at target price %.3f",
+                    token_id,
+                    target_price,
                 )
 
-        # Update order with simulated fill price for tracking
-        order["simulated_fill_price"] = simulated_price
-        # Use simulated price as actual entry (makes dry P&L realistic)
-        order["price"] = fill_price
+        # Track both prices for analysis
+        order["simulated_fill_price"] = simulated_price  # what ask actually was
+        order["price"] = fill_price  # what we'd actually pay (target if limit, ask if aggressive)
         order["shares"] = order["size_usd"] / fill_price if fill_price > 0 else 0
 
         # NEW → SENT → ACKED → FILLED
