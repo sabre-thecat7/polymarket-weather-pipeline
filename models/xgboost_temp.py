@@ -99,12 +99,22 @@ class XGBoostTempModel:
     update as BayesianTempModel for identical output format.
     """
 
+    # Region IDs for save_state/load_state row selection
+    REGION_IDS = {"global": 1, "us": 2, "intl": 3}
+
     def __init__(
-        self, db_path: Optional[str] = None, city: Optional[str] = None, use_wu: bool = False
+        self,
+        db_path: Optional[str] = None,
+        city: Optional[str] = None,
+        use_wu: bool = False,
+        train_cities: Optional[list[str]] = None,
+        region: str = "global",
     ):
         self.db_path = db_path or config.DB_PATH
         self.city = city  # None = global; set for prediction filtering
         self.use_wu = use_wu
+        self.train_cities = train_cities  # None = all cities; set for regional split
+        self.region = region  # "global", "us", or "intl" — used for save/load row ID
         self.model_q50 = None
         self.model_q10 = None
         self.model_q90 = None
@@ -129,7 +139,10 @@ class XGBoostTempModel:
         data loading logic. Each row: {city, date, lead_hours, model->forecast, actual}.
         """
         all_data = []
-        for city_name in sorted(config.CITIES.keys()):
+        cities = sorted(self.train_cities) if self.train_cities else sorted(config.CITIES.keys())
+        for city_name in cities:
+            if city_name not in config.CITIES:
+                continue
             try:
                 btm = BayesianTempModel(self.db_path, city=city_name, use_wu=self.use_wu)
                 rows = btm._load_training_data(as_of_date=as_of_date)
@@ -979,9 +992,10 @@ class XGBoostTempModel:
                  model_q50, model_q10, model_q90,
                  residual_std, residual_std_by_lead,
                  feature_importances, train_metrics, last_updated)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 [
+                    self.REGION_IDS.get(self.region, 1),
                     model_version,
                     self.n_samples,
                     json.dumps(self.feature_names),
@@ -1021,7 +1035,13 @@ class XGBoostTempModel:
             if not exists:
                 return False
 
-            row = conn.execute("SELECT * FROM xgb_calibration_state WHERE id = 1").fetchone()
+            region_id = self.REGION_IDS.get(self.region, 1)
+            row = conn.execute(
+                "SELECT * FROM xgb_calibration_state WHERE id = ?", [region_id]
+            ).fetchone()
+            if not row and region_id != 1:
+                # Fall back to global model if regional not yet trained
+                row = conn.execute("SELECT * FROM xgb_calibration_state WHERE id = 1").fetchone()
         finally:
             conn.close()
 

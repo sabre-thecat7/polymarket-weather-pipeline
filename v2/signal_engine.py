@@ -660,6 +660,20 @@ class SignalEngine:
                     forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
                     data_ts = await self.redis.hget(forecast_key, "ts") or ""
 
+                    # Shadow-log XGB D-1: log signal but don't trade
+                    # XGB D-1 PF 0.57 on 7 dates, -$166 live losses. Shadow until 14+ dates.
+                    if signal_source == "xgb" and lead_hours >= 24:
+                        log.debug(
+                            "XGB D-1 shadow: %s %s %s %s edge=%.1f%% (not trading)",
+                            city,
+                            target_date,
+                            s["bucket"],
+                            s["side"],
+                            s["edge"] * 100,
+                        )
+                        self._cycle_metrics["dispatched"] = self._cycle_metrics.get("dispatched", 0)
+                        continue
+
                     try:
                         await self.oms.on_signal(
                             {

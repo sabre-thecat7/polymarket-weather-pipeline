@@ -30,7 +30,9 @@ class ModelServer:
 
     def __init__(self):
         self._models: dict[str, BayesianTempModel] = {}  # OLS per-city
-        self._xgb: XGBoostTempModel | None = None  # XGB global (one model, all cities)
+        self._xgb: XGBoostTempModel | None = None  # XGB fallback (global)
+        self._xgb_us: XGBoostTempModel | None = None  # XGB regional US
+        self._xgb_intl: XGBoostTempModel | None = None  # XGB regional INTL
 
     @property
     def cities(self) -> list[str]:
@@ -58,26 +60,46 @@ class ModelServer:
         return count
 
     def load_xgb(self) -> bool:
-        """Load global XGBoost model from SQLite (xgb_calibration_state)."""
-        try:
-            model = XGBoostTempModel()
-            if model.load_state():
-                self._xgb = model
-                log.info(
-                    "XGB model loaded: N=%d, residual_std=%.2f, last=%s",
-                    model.n_samples,
-                    model.residual_std,
-                    model.last_updated or "?",
-                )
-                return True
-            log.warning("No XGB state found in DB — XGB predictions unavailable")
+        """Load regional XGBoost models (US + INTL) with global fallback."""
+        loaded = 0
+        for region, attr in [("us", "_xgb_us"), ("intl", "_xgb_intl"), ("global", "_xgb")]:
+            try:
+                model = XGBoostTempModel(region=region)
+                if model.load_state():
+                    setattr(self, attr, model)
+                    log.info(
+                        "XGB-%s loaded: N=%d, residual_std=%.2f, last=%s",
+                        region.upper(),
+                        model.n_samples,
+                        model.residual_std,
+                        model.last_updated or "?",
+                    )
+                    loaded += 1
+            except Exception:
+                log.exception("Failed to load XGB-%s", region.upper())
+
+        if loaded == 0:
+            log.warning("No XGB models loaded — XGB predictions unavailable")
             return False
-        except Exception:
-            log.exception("Failed to load XGB model")
-            return False
+        return True
 
     def xgb_loaded(self) -> bool:
-        return self._xgb is not None and self._xgb.is_fitted
+        return (
+            (self._xgb_us is not None and self._xgb_us.is_fitted)
+            or (self._xgb_intl is not None and self._xgb_intl.is_fitted)
+            or (self._xgb is not None and self._xgb.is_fitted)
+        )
+
+    def _get_xgb_for_city(self, city: str) -> XGBoostTempModel | None:
+        """Get the right XGB model for a city (regional first, global fallback)."""
+        if _is_us(city):
+            if self._xgb_us and self._xgb_us.is_fitted:
+                return self._xgb_us
+        else:
+            if self._xgb_intl and self._xgb_intl.is_fitted:
+                return self._xgb_intl
+        # Fallback to global
+        return self._xgb if self._xgb and self._xgb.is_fitted else None
 
     def load_from_redis_data(self, city: str, data: dict) -> bool:
         """Load model state from a Redis HASH data dict.
@@ -232,15 +254,15 @@ class ModelServer:
         ensemble_spread: float | None = None,
         buckets: list | None = None,
     ) -> dict:
-        """XGBoost prediction. Same return format as OLS predict()."""
-        if not self._xgb or not self._xgb.is_fitted:
+        """XGBoost prediction. Routes to regional model (US/INTL) with global fallback."""
+        xgb_model = self._get_xgb_for_city(city)
+        if not xgb_model:
             raise RuntimeError("XGB model not loaded")
 
-        # Create a city-scoped copy to avoid race conditions on shared _xgb.city
-        # (model trainer may replace _xgb while predictions are in flight)
+        # Create a city-scoped copy to avoid race conditions
         import copy
 
-        xgb_local = copy.copy(self._xgb)
+        xgb_local = copy.copy(xgb_model)
         xgb_local.city = city
 
         if ensemble_spread is not None:

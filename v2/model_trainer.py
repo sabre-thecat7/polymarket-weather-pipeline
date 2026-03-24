@@ -112,21 +112,35 @@ async def train_city(redis, bus, city: str) -> bool:
 
 
 def _fit_xgb() -> bool:
-    """Retrain global XGBoost model (sync, runs in thread pool)."""
-    try:
-        model = XGBoostTempModel(use_wu=config.WU_TRAIN_ENABLED)
-        model.fit()
-        model.save_state()
-        log.info(
-            "XGB retrained: N=%d, residual_std=%.2f, MAE=%.2f",
-            model.n_samples,
-            model.residual_std,
-            model.train_metrics.get("mae", 0),
-        )
-        return True
-    except Exception:
-        log.exception("XGB retrain failed")
-        return False
+    """Retrain regional XGBoost models (US + INTL) and global fallback."""
+    us_cities = [c for c in config.CITIES if config.CITIES[c].get("temperature_unit") != "celsius"]
+    intl_cities = [
+        c for c in config.CITIES if config.CITIES[c].get("temperature_unit") == "celsius"
+    ]
+
+    ok = True
+    for region, cities in [("us", us_cities), ("intl", intl_cities)]:
+        try:
+            model = XGBoostTempModel(
+                use_wu=config.WU_TRAIN_ENABLED,
+                train_cities=cities,
+                region=region,
+            )
+            model.fit()
+            model.save_state()
+            log.info(
+                "XGB-%s retrained: N=%d, residual_std=%.2f, MAE=%.2f (%d cities)",
+                region.upper(),
+                model.n_samples,
+                model.residual_std,
+                model.train_metrics.get("mae", 0),
+                len(cities),
+            )
+        except Exception:
+            log.exception("XGB-%s retrain failed", region.upper())
+            ok = False
+
+    return ok
 
 
 async def retrain_xgb(model_server):
