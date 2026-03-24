@@ -1,101 +1,134 @@
-# Strategy Evolution — Pending Regional XGB Split Results
+# Strategy — Current + Pending Analysis
 
-> Created: 2026-03-23
-> Status: HYPOTHESIS — waiting on regional XGB backtest (task b5y8zmtgx)
-> Depends on: Full 35-city regional split backtest results
+> Updated: 2026-03-24
+> Status: Live strategy validated. Pending: regional XGB split, D-0/D-1 budget split, conformal prediction.
 
 ---
 
 ## Current Strategy (Live in V2)
 
-**Strategy G + SL 30% + Trailing TP**
+**Strategy G + Trailing TP + Hold to Resolution**
 
-| Component | Setting | Status |
-|---|---|---|
-| Routing | OLS for US, XGB for INTL | Live |
-| XGB filter | Top 8 per city-date by \|edge\|, min 3% edge | Live |
-| Stop-loss | **REMOVED** — destroys value on binary markets | Removed 2026-03-24 |
-| Trailing TP | 3 segments (yes_edge_5_10 3x, yes_lotto_tail 8x, no_core 1.5x) | Live |
-| Price resolution | Close winners at ≥97% market price | Live |
-| H2P cap | 36 hours max | Live |
-
-Backtested on real price paths (5.5M snapshots, 7 dates):
-- **Hold only**: PF 1.88, +$51K
-- **Trailing TP only**: **PF 11.18, +$435K** (best)
-- **SL 30%**: PF 0.59, -$23K (REMOVED — destroys value on binary markets)
-- SL kills winners that dip before resolving. Saves $12K on losers but costs $86K on winners.
+| Component | Setting | Status | Evidence |
+|---|---|---|---|
+| Routing | OLS for US, XGB for INTL | Live | 16 dates OLS, 7 dates XGB |
+| XGB filter | Top 8 per city-date by \|edge\|, min 3% edge | Live | Raw XGB = -$4.8K, filtered = +$15.8K |
+| Trailing TP | 3 segments (yes_edge_5_10 3x, yes_lotto_tail 8x, no_core 1.5x) | Live | +$435K vs hold +$51K on real price paths |
+| Price resolution | Close winners at ≥97% market price | Live | Frees capital without waiting for WU |
+| H2P cap | 36 hours max | Live | 36h+ = -$9.5/trade on 125 orders |
+| SL | **REMOVED** | Removed | 5.5M snapshots: every SL variant negative |
+| Budget | 80% portfolio cap, shared D-0/D-1 | Live | **Needs split — see below** |
 
 ---
 
-## Proposed: Contrarian Conviction Signal
+## URGENT: D-0 / D-1 Budget Split
 
-### Finding (from 7-date disagreement analysis)
+### Problem
 
-When OLS and XGB disagree on the same bucket (51 instances over 7 dates):
-- **All 51 disagreements are OLS=YES vs XGB=NO** (XGB is systematically bearish)
-- **US cities**: OLS wins 54% of disagreements, PF 14.61. XGB PF 0.40.
-- **INTL cities**: XGB wins 52% of disagreements, PF 7.69. OLS PF 3.97.
+D-1 orders placed yesterday hold budget that blocks today's D-0 signals.
+Currently deployed: $846 of $800 cap → D-0 signals blocked.
 
-When they **agree** (68 instances): both barely break even (PF ~1.0).
+### OLS Lead Analysis (16 dates, 951 orders — reliable)
+
+| Region | D-0 | D-1 | Verdict |
+|---|---|---|---|
+| US | PF 3.01, +$11K | PF 4.53, +$23K | Both profitable. D-1 better but D-0 still strong. |
+| INTL | PF 0.40, -$3.8K | PF 1.71, +$6.2K | D-0 negative, D-1 positive. Strategy G routes INTL to XGB. |
+
+### XGB Lead Analysis (7 dates, 875 filtered signals — directional)
+
+| Region | D-0 | D-1 | Verdict |
+|---|---|---|---|
+| INTL | PF 2.21, +$51.6K | PF 0.57, -$4.3K | D-0 strong, D-1 negative. |
+
+### Options
+
+**A) Separate budgets**: D-0 gets 50%, D-1 gets 50%. Neither blocks the other.
+- Pro: D-0 always has capital available
+- Con: D-1 can't use idle D-0 budget
+
+**B) D-0 priority**: D-0 signals deduct from a reserved pool first.
+D-1 uses whatever's left. D-0 never blocked by D-1.
+- Pro: Prioritizes the higher-edge window without hard splitting
+- Con: D-1 gets squeezed on heavy D-0 days
+
+**C) Kill XGB-INTL D-1**: Remove the negative segment entirely.
+D-1 budget freed = more room for D-0.
+- Pro: Removes -$4.3K drag, simple
+- Con: Only 7 dates of data — could be noise
+
+**Recommendation**: Option B (D-0 priority) + shadow-log XGB D-1 (don't trade, just log).
+Revisit after 14+ resolved XGB dates.
+
+---
+
+## Pending: Regional XGB Split
+
+### Status
+Backtest running (task b5y8zmtgx). Sample results (3 cities each):
+
+| Region | Global XGB HR | Regional XGB HR | Improvement |
+|---|---|---|---|
+| NYC | 29.8% | 34.7% | +4.9% |
+| Chicago | 41.8% | 44.1% | +2.3% |
+| Austin | 40.0% | 51.1% | +11.1% |
+| Tokyo | 93.1% | 91.2% | -1.9% |
+| London | 91.2% | 92.3% | +1.1% |
+
+US regional clearly better. INTL flat. Full 35-city results pending.
+
+### Implementation (when validated)
+`train_cities` parameter already added to `XGBoostTempModel.__init__`.
+Wire into weekly retrain: produce XGB-US + XGB-INTL separately.
+
+---
+
+## Pending: Contrarian Conviction Signal
+
+### Finding (7 dates, 51 disagreements)
+
+All disagreements are OLS=YES vs XGB=NO. By region:
+- **US**: OLS wins 54% of disagreements, PF 14.61
+- **INTL**: XGB wins 52% of disagreements, PF 7.69
 
 ### Hypothesis
+When models disagree, boost the primary model's signal 1.5x.
+OLS-US disagreement = OLS conviction. XGB-INTL disagreement = XGB conviction.
 
-**Disagreement = conviction signal for the region's primary model.**
+### Status
+Waiting on regional XGB split results. Regional models should produce sharper disagreements.
 
-- When XGB says NO on a US city and OLS says YES → OLS is right more often → **increase OLS size 1.5-2x**
-- When OLS says YES on an INTL city and XGB says NO → XGB is right more often → **increase XGB size 1.5-2x** (i.e., bet NO harder)
-- When they agree → no edge from agreement → **keep at 1x** (don't boost)
+---
 
-### Simulated Results (7 dates, global XGB, flat bankroll)
+## Pending: D-0 / D-1 Budget Split for Specific Model
 
-| Strategy | N | P&L | ROI | PF |
-|---|---|---|---|---|
-| Strategy G baseline + SL 30% | 341 | $24,791 | +88% | 6.01 |
-| US disagree 1.5x + SL 30% | 341 | $28,969 | +101% | 6.75 |
-| US disagree 2x + SL 30% | 341 | $33,147 | +113% | 7.46 |
-| Both disagree 1.5x + SL 30% | 341 | $31,328 | +103% | 7.10 |
-| Skip agree + disagree 2x + SL 30% | 273 | $33,369 | +123% | 9.35 |
+### Finding
 
-### What Regional XGB Split Should Improve
+Each model has a natural lead time advantage:
+- **OLS**: Best at D-1 (PF 4.53 US, 16 dates). Market hasn't repriced forecast yet.
+- **XGB**: Best at D-0 (PF 2.21 INTL, 7 dates). Atmospheric features freshest same-day.
 
-The above uses global XGB for disagreement detection. A regional XGB-US model should produce
-**sharper disagreements** on US cities because it's trained on US climate patterns only.
-When US-trained XGB disagrees with OLS on a US city, it's a more informed disagreement
-than global XGB which is diluted by INTL data.
+### Potential Strategy (needs more XGB data)
 
-### TODO — After Regional Backtest Completes
+| Model | D-0 | D-1 |
+|---|---|---|
+| OLS-US | Keep (PF 3.01) | **Primary** (PF 4.53) |
+| XGB-INTL | **Primary** (PF 2.21) | Shadow only until 14+ dates |
 
-1. Compare regional vs global XGB: hit rate, MAE per city (backtest b5y8zmtgx)
-2. Rerun disagreement analysis with regional XGB models
-3. If regional disagreements are sharper → implement contrarian sizing in signal engine
-4. If no improvement → keep global XGB, still use disagreement signal
+This naturally solves the budget problem: XGB-INTL fires D-0 during the day,
+OLS-US fires D-1 the evening before. Different signal cycles, minimal budget overlap.
 
-### Implementation (if validated)
-
-Signal engine changes:
-1. After computing primary signal (OLS for US, XGB for INTL), compute shadow signal
-2. Check if shadow disagrees (opposite side on same bucket)
-3. If disagree: multiply primary signal size by CONTRARIAN_BOOST (1.5x)
-4. If agree: keep at 1x (no boost — agreement has no edge)
-5. Log disagreement/agreement for monitoring
-
-Config:
-```python
-CONTRARIAN_BOOST = 1.5  # Size multiplier when models disagree
-CONTRARIAN_ENABLED = True  # Feature flag
-```
-
-### Key Insight
-
-**Don't use agreement as confidence.** The data shows agreement is noise (PF ~1.0).
-The edge is in **disagreement** — it reveals when the primary model has high conviction
-that the other model doesn't share, and on 7 dates of data, the primary model is right.
+### Why Not Implement Now
+- OLS lead analysis is reliable (16 dates, both leads profitable)
+- XGB D-1 negative finding is on 7 dates only — could flip
+- Killing XGB D-1 prematurely may miss real edge
+- Shadow-logging XGB D-1 (log but don't trade) collects data for free
 
 ---
 
 ## Pending: Entry Timing Optimization (Per-City H2P Windows)
 
-### Finding (from V1 868 resolved orders)
+### Finding (V1, 868 resolved orders)
 
 | H2P Bucket | Orders | Avg P&L | Status |
 |---|---|---|---|
@@ -107,26 +140,6 @@ that the other model doesn't share, and on 7 dates of data, the primary model is
 | 30-36h | 81 | **+$54.6** | **Sweet spot** |
 | 36h+ | 125 | -$9.5 | Blocked (h2p cap) |
 
-Top 20 winners averaged 24.7h before peak — the information asymmetry window.
-
-### Hypothesis
-
-Each city/region has an optimal entry window driven by NWP update cycles:
-- **GFS**: 00/06/12/18Z + ~4h processing → fresh data at 04/10/16/22 UTC
-- **ECMWF**: 00/12Z + ~6h processing → fresh data at 06/18 UTC
-- **HRRR**: hourly (US only)
-
-Signal quality should spike after fresh NWP runs. Trading immediately after model updates
-captures edge before the market reprices.
-
-### TODO
-
-1. Build `scripts/analyze_entry_timing.py` — per-city h2p heatmap with P&L
-2. Correlate signal quality with NWP fetch_ts (are signals better right after model updates?)
-3. Test: restrict to optimal h2p window per region — does PF improve without losing too many trades?
-4. If validated: add per-city optimal entry windows to config, signal engine enforces them
-5. Need 30+ days of data for reliable per-city windows (currently have 7 days V2 + 90 days V1)
-
 ### Current Gates (live)
 
 | Gate | Threshold | Effect |
@@ -135,143 +148,21 @@ captures edge before the market reprices.
 | INTL h2p < 6 | Block | Eliminates near-peak INTL |
 | Avoid hours ET | 11, 15, 17, 23 | Blocks PF < 1.0 hours |
 
+### TODO
+Need 30+ days data for per-city h2p heatmaps. Currently have 16 dates V1.
+
 ---
 
-## Pending: Conformal Prediction (MAPIE) — Adaptive Uncertainty
+## Pending: Conformal Prediction (MAPIE)
 
-### The Problem
+Adaptive uncertainty intervals for bucket probabilities. Replaces fixed `residual_std`
+with per-prediction intervals calibrated on actual past errors.
 
-Our bucket probability computation assumes a fixed `residual_std` per model:
-```
-OLS predicts 50°F → residual_std = 2.3°F (always)
-→ P(48-49 bucket) = 16.8% (from normal CDF)
-→ Edge = our_prob - market_prob → sizing decision
-```
-
-This is wrong because **model confidence varies by condition**:
-- Stable weather, models agree → real uncertainty is ±1.5°F, not 2.3°F
-- Storm system, high spread → real uncertainty is ±4°F, not 2.3°F
-
-The fixed std means we **overbet on uncertain days** and **underbet on confident days**.
-
-### How Conformal Prediction Fixes It
-
-```
-Current (parametric — assumes bell curve):
-
-     Model: "50°F"
-     Fixed std: 2.3°F
-         │
-         ▼
-    ┌─────────────────────────────┐
-    │  Normal distribution        │
-    │  Same shape every time      │
-    │                             │
-    │      ╭──╮                   │
-    │    ╭─╯  ╰─╮                 │
-    │  ╭─╯      ╰─╮              │
-    │──╯   50°F    ╰──            │
-    │  ±2.3°F always              │
-    └─────────────────────────────┘
-         │
-         ▼
-    P(48-49) = 16.8% always
-
-
-With Conformal (empirical — uses actual past errors):
-
-     Model: "50°F"
-     MAPIE checks: "when conditions looked like this before, how wrong was I?"
-         │
-         ├─ Confident day (low spread, no alerts):
-         │    Past errors: mostly ±1.5°F
-         │    ┌──────────────────┐
-         │    │    ╭────╮        │
-         │    │  ╭─╯    ╰─╮     │  Tight interval
-         │    │──╯  50°F   ╰──  │
-         │    │  ±1.5°F         │
-         │    └──────────────────┘
-         │    P(48-49) = 24.2% → BIGGER edge → BIGGER bet
-         │
-         └─ Uncertain day (storm, high spread):
-              Past errors: spread out ±4°F
-              ┌────────────────────────────────┐
-              │        ╭──╮                    │
-              │    ╭───╯  ╰───╮                │  Wide interval
-              │ ╭──╯   50°F   ╰──╮            │
-              │─╯    ±4.0°F       ╰─           │
-              └────────────────────────────────┘
-              P(48-49) = 9.8% → LESS edge → SMALLER bet or NO BET
-```
-
-### Impact on Our Strategy
-
-```
-                        Current (fixed std)          With Conformal
-                        ──────────────────          ──────────────
-Signal quality:         Same edge estimate           Better edge estimate
-                        for all conditions           (adaptive per prediction)
-
-Trade selection:        Some bad trades pass         Uncertain trades filtered
-                        edge filter (false edge)     (edge shrinks below threshold)
-
-Good trades:            Undersized (std too          Properly sized (tight interval
-                        wide → edge too small)       → bigger edge → bigger bet)
-
-Lotto bets:             Tail probs overestimated     Tail probs calibrated
-                        by normal assumption         by actual error distribution
-
-Kelly sizing:           Based on assumed edge        Based on calibrated edge
-                        (may be wrong)               (empirically grounded)
-
-Net effect:             Fewer trades, higher PF      Same model, better decisions
-```
-
-### What Does NOT Change
-
-- **MAE**: Same point predictions, same accuracy
-- **Hit rate**: Same top bucket, same win rate
-- **Strategy G routing**: Still OLS-US, XGB-INTL
-- **SL/TP**: Price-based exits, unaffected
-- **Contrarian signal**: Disagreement detection unaffected
-- **Entry timing**: H2P windows unaffected
-
-Conformal improves the **input quality** to all strategies, not the strategies themselves.
-
-### Implementation
-
-```python
-# Current: bayesian_temp.py predict()
-posterior_std = self.residual_std  # fixed, same for every prediction
-
-# With MAPIE:
-from mapie.regression import MapieRegressor
-mapie_model = MapieRegressor(ols_model, method="plus", cv=5)
-mapie_model.fit(X_train, y_train)  # calibrates on held-out folds
-pred, intervals = mapie_model.predict(X_new, alpha=0.10)  # 90% interval
-adaptive_std = (intervals[0][1] - intervals[0][0]) / (2 * 1.645)  # convert to std
-# Use adaptive_std instead of fixed residual_std for bucket probs
-```
-
-Files to change:
-- `models/bayesian_temp.py` — wrap OLS with MapieRegressor, use adaptive intervals
-- `models/xgboost_temp.py` — wrap XGB with MapieQuantileRegressor
-- `requirements.txt` / `pyproject.toml` — add `mapie` dependency
-
-### Backtest & Calibration Plan
-
-1. **Prototype on OLS**: Wrap existing OLS with MAPIE, walk-forward backtest
-2. **Compare bucket probs**: Fixed-std vs conformal on same predictions — how different are they?
-3. **Backtest edge quality**: Do conformal-filtered signals have higher PF than fixed-std signals?
-4. **Coverage check**: Does the 90% interval actually contain the actual 90% of the time?
-5. **If improved PF**: Apply to XGB, then deploy to V2 signal engine
-6. **Calibration set**: Walk-forward uses 70% train + 30% calibrate from each window
-
-### Risk
-
-The main risk is **overthinning**: if conformal removes too many trades, absolute P&L drops
-even if PF improves. Need to check that the remaining trades still produce enough volume
-for the lotto-as-thesis strategy to work (lottos need volume — 1 in 10 hits).
+- **Impact**: Fewer trades, higher PF, better Kelly sizing. MAE unchanged.
+- **Risk**: May overthin lotto trades (tail probs shrink below edge filter).
+- **Prototype**: 1 day. Walk-forward backtest, compare PF.
+- **Blocked by**: #34 complete + regional XGB results.
+- **Details**: See ARCHITECTURE_V2.md Model Serving section.
 
 ---
 
@@ -279,8 +170,9 @@ for the lotto-as-thesis strategy to work (lottos need volume — 1 in 10 hits).
 
 | Strategy | Why Rejected |
 |---|---|
-| **Stop-loss (any %)** | Backtested on 5.5M real price snapshots: SL 30% = -$23K vs hold +$51K. Binary markets dip through SL threshold before resolving. Saves $12K on losers but costs $86K by cutting winners. Every SL variant (20-50%, anytime/post-peak) is negative. |
-| Agreement-as-confidence (boost when agree) | PF 1.0 on agreements — no edge |
+| **Stop-loss (any %)** | 5.5M real price snapshots: SL 30% = -$23K vs hold +$51K. Binary markets dip through SL before resolving. Saves $12K on losers but costs $86K cutting winners. |
+| **TP on Strategy G trade mix** | Hold +$56K vs TP +$51K on lead-filtered Strategy G. TP slightly hurts this specific trade mix (NO-side grinds miss $1 payout). Trailing TP still active for the 3 low-WR segments where it helps on broader trade mix. |
+| Agreement-as-confidence | PF 1.0 on agreements — no edge |
 | Only trade agreements | P&L drops 90% ($13K → $1.4K) |
 | Skip disagreements | PF drops from 1.80 to 1.07 |
-| OLS-US core bets | PF 0.59, -$1.1K — negative EV |
+| Kill OLS D-0 (US) | 7-date artifact. 16-date data: PF 3.01, +$11K. Profitable. |
