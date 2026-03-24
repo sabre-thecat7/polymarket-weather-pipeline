@@ -4,6 +4,55 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-24] — SL Removed, TP Validated on Real Price Paths, Order Book Depth, Polymarket Resolution
+
+### Strategy Changes
+- **Stop-loss REMOVED**: Backtested on 5.5M real price snapshots (7 dates). SL 30% = -$23K vs hold +$51K. Binary markets dip through SL before resolving. Every SL variant (20-50%, anytime/post-peak) is negative.
+- **Trailing TP VALIDATED**: +$435K vs hold +$51K on real price paths (PF 11.18). All 3 segments profitable: yes_lotto +$377K, no_core +$5.4K, yes_edge_5_10 +$1.6K.
+- **Price resolution added**: Close winners at ≥97% market price — frees capital without waiting for Polymarket WS or WU data.
+- **Position lifecycle**: Trailing TP → Price Resolution (≥97%) → Polymarket WS → WU fallback. No SL.
+
+### #31b Order Book Depth Integration
+- WebSocket subscribes with `level=2` — full L2 book depth per token
+- In-memory order book maintained, depth summary in Redis (`pm:depth:{token}`)
+- OMS reads depth, passes to execution algos (IcebergOrder uses real depth, AggressiveTaker warns on thin book, PassiveLimit skips deep queues)
+- Dry fill simulation: `walk_book()` computes size-weighted avg fill from book levels → becomes entry_price
+- `simulated_fill_price` column in v2_orders, dashboard shows per-trade slippage %
+
+### Polymarket Resolution via WebSocket
+- `market_resolved` event handler in clob_ws → writes `pm:resolved:{condition_id}` to Redis
+- Position resolver checks Polymarket first (minutes), WU fallback (next day)
+- `resolution_source` tracked per position: `price_resolved`, `polymarket`, `wu`
+- Modular design for future Kalshi integration
+
+### Mode Isolation
+- `v2_positions.mode` column added — dry/live fully independent
+- OMS dedup, risk gate, bankroll, position manager, dashboard all scoped to mode
+- `hours_to_peak > 36` gate blocks -$9.5/trade losing zone (timezone-normalized per city)
+- Budget tracks open positions only — closed/resolved positions free capital
+
+### Dashboard
+- Deployed capital + available budget KPIs in risk panel
+- Per-trade slippage % column (sortable)
+- Resolution source badges: PR (green), SL (red), PM (purple), WU (orange)
+- Sort on Side, Lead, Source, Exit, Status columns
+- Avg slippage KPI in trade book header
+
+### New Cities Backtest + Data
+- ERA5 climatology backfilled for all 10 new cities (23,742 days each)
+- Atmospheric features backfilled for 10 new + 3 low-coverage existing cities
+- OLS walk-forward results: Austin 81%, Denver 77%, Houston 79%, Beijing 97%, all China 96-97%
+- XGB global backtest: US cities 41-80%, China 97-98%
+- Backtester fix: US_CITIES derived from config temperature_unit (not hardcoded list)
+
+### Strategy Analysis (docs/STRATEGY_NEXT.md)
+- **Contrarian conviction**: When OLS disagrees with XGB, primary model wins its region (US OLS PF 14.61, INTL XGB PF 7.69). Pending regional XGB split validation.
+- **Entry timing**: 30-36h sweet spot (+$54.6 avg). H2P optimization deferred (need 30+ days data).
+- **Conformal prediction (MAPIE)**: Added to roadmap — adaptive uncertainty intervals for bucket probs.
+- **Rejected**: SL (all variants), agreement-as-confidence, OLS-US core bets.
+
+---
+
 ## [2026-03-23c] — Audit Fixes, New Cities Onboarded, Dashboard Analytics
 
 ### Critical Audit Fixes
