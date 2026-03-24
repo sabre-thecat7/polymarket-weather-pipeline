@@ -72,8 +72,11 @@ EXIT_RULES = {
 # Default: hold to resolution (no trailing TP)
 DEFAULT_EXIT = "hold"
 
-# Stop-loss: max loss as fraction of cost basis (30% = lose at most 30% of what you paid)
-STOP_LOSS_PCT = 0.30
+# Stop-loss: DISABLED — backtested on real price paths (5.5M snapshots, 7 dates),
+# SL destroys value on binary markets. Prices dip through 30% before resolving to $1.
+# SL 30% post-peak: -$23K vs hold +$51K. Every variant is negative.
+# See simulation results 2026-03-24.
+# STOP_LOSS_PCT = 0.30
 
 # Price-based resolution: close winners early when market price confirms outcome
 # YES token >= this → treat as won. NO token <= (1 - this) → treat as won.
@@ -426,17 +429,16 @@ class PositionManager:
 
         return exits
 
-    def check_stop_losses(self, price_map: dict) -> list[dict]:
-        """Check all open positions for stop-loss trigger.
+    def check_price_resolution(self, price_map: dict) -> list[dict]:
+        """Close positions where market price confirms outcome (>=97%).
 
-        SL fires when unrealized loss exceeds STOP_LOSS_PCT of cost basis.
-        Closes the ENTIRE position (not partial like trailing TP).
+        Frees capital without waiting for Polymarket WebSocket or WU data.
 
         Args:
             price_map: {(city, date, bucket): yes_price} from Redis
 
         Returns:
-            List of SL exit events: [{position_id, city, pnl, ...}]
+            List of price-resolved exits.
         """
         conn = None
         exits = []
@@ -451,27 +453,12 @@ class PositionManager:
             ).fetchall()
 
             now = datetime.now(timezone.utc).isoformat()
-            today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
 
             for pos in positions:
                 key = (pos["city"], pos["market_date"], pos["bucket"])
                 current_yes = price_map.get(key)
                 if current_yes is None:
                     continue
-
-                # Check if this city's peak has passed (city local time, not ET)
-                # SL should only fire after the high temp is recorded
-                city_cfg = config.CITIES.get(pos["city"], {})
-                city_tz = city_cfg.get("tz", "America/New_York")
-                city_now = datetime.now(ZoneInfo(city_tz))
-                try:
-                    market_dt = datetime.strptime(pos["market_date"], "%Y-%m-%d").replace(
-                        tzinfo=ZoneInfo(city_tz)
-                    )
-                    peak_dt = market_dt.replace(hour=15)  # 3pm local = typical daily high
-                    is_past_peak = city_now > peak_dt
-                except (ValueError, KeyError):
-                    is_past_peak = pos["market_date"] < today  # fallback to ET date
 
                 if pos["side"] == "YES":
                     current_price = current_yes
@@ -481,10 +468,8 @@ class PositionManager:
                 entry = pos["entry_price"]
                 shares = pos["shares"]
                 cost = pos["cost_basis"]
-                unrealized_pnl = (current_price - entry) * shares
 
                 # Price-based resolution: winner confirmed by market price
-                # YES side wins when yes_price >= 97%, NO side wins when yes_price <= 3%
                 won_by_price = False
                 if pos["side"] == "YES" and current_yes >= PRICE_RESOLVED_THRESHOLD:
                     won_by_price = True
@@ -524,51 +509,6 @@ class PositionManager:
                         current_price,
                         exit_pnl,
                         current_yes * 100 if pos["side"] == "YES" else (1 - current_yes) * 100,
-                    )
-                    continue  # skip SL check — already resolved
-
-                # SL trigger: loss exceeds threshold
-                # Only fire after city's peak hour (3pm local) — before peak,
-                # price drift is noise, not signal. Timezone-aware per city.
-                max_loss = cost * STOP_LOSS_PCT
-                if is_past_peak and unrealized_pnl < 0 and abs(unrealized_pnl) >= max_loss:
-                    # Close entire position at current price
-                    exit_pnl = (current_price * shares) - cost
-
-                    conn.execute(
-                        """UPDATE v2_positions
-                        SET status = 'closed', exit_price = ?, exit_ts = ?,
-                            pnl = ?, resolution_source = 'stop_loss', updated_at = ?
-                        WHERE id = ?""",
-                        [current_price, now, round(exit_pnl, 2), now, pos["id"]],
-                    )
-
-                    exits.append(
-                        {
-                            "position_id": pos["id"],
-                            "city": pos["city"],
-                            "market_date": pos["market_date"],
-                            "bucket": pos["bucket"],
-                            "side": pos["side"],
-                            "entry_price": entry,
-                            "exit_price": current_price,
-                            "pnl": round(exit_pnl, 2),
-                            "loss_pct": round(abs(exit_pnl) / cost * 100, 1),
-                        }
-                    )
-
-                    log.warning(
-                        "STOP LOSS EXIT: %s %s %s %s — entry=%.3f exit=%.3f, "
-                        "P&L=$%+.0f (%.0f%% of cost), SL threshold=%.0f%%",
-                        pos["city"],
-                        pos["market_date"],
-                        pos["bucket"],
-                        pos["side"],
-                        entry,
-                        current_price,
-                        exit_pnl,
-                        abs(exit_pnl) / cost * 100 if cost > 0 else 0,
-                        STOP_LOSS_PCT * 100,
                     )
 
             conn.commit()

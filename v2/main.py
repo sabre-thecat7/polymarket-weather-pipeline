@@ -106,16 +106,22 @@ async def _position_lifecycle_loop(redis, pos_mgr):
                         except (ValueError, TypeError):
                             pass
 
-            # Check stop-losses and trailing exits against live prices
+            # Check trailing exits + price resolution against live prices
+            # NOTE: SL removed 2026-03-24. Backtested on 5.5M real price snapshots:
+            # SL destroys value on binary markets (prices dip through 30% before resolving).
+            # Hold +$51K vs SL 30% -$23K. Trailing TP alone = +$435K, PF 11.18.
             if price_map:
-                sl_exits = await asyncio.to_thread(pos_mgr.check_stop_losses, price_map)
-                if sl_exits:
-                    total_sl_pnl = sum(e["pnl"] for e in sl_exits)
-                    log.info("Stop loss: %d exits, P&L=$%+.0f", len(sl_exits), total_sl_pnl)
-
                 exits = await asyncio.to_thread(pos_mgr.check_trailing_exits, price_map)
                 if exits:
                     log.info("Trailing TP: %d exits triggered", len(exits))
+
+                # Price-based resolution: close winners at >=97% market price
+                pr_exits = await asyncio.to_thread(pos_mgr.check_price_resolution, price_map)
+                if pr_exits:
+                    total_pr_pnl = sum(e["pnl"] for e in pr_exits)
+                    log.info(
+                        "Price resolved: %d positions, P&L=$%+.0f", len(pr_exits), total_pr_pnl
+                    )
 
             # Fetch Polymarket resolutions from Redis (async) before sync resolver
             pm_resolutions = await _fetch_polymarket_resolutions(redis)

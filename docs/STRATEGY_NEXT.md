@@ -14,12 +14,16 @@
 |---|---|---|
 | Routing | OLS for US, XGB for INTL | Live |
 | XGB filter | Top 8 per city-date by \|edge\|, min 3% edge | Live |
-| Stop-loss | 30% of cost basis, all positions | Live |
+| Stop-loss | **REMOVED** — destroys value on binary markets | Removed 2026-03-24 |
 | Trailing TP | 3 segments (yes_edge_5_10 3x, yes_lotto_tail 8x, no_core 1.5x) | Live |
 | Price resolution | Close winners at ≥97% market price | Live |
 | H2P cap | 36 hours max | Live |
 
-Backtested (7 dates, flat): **PF 6.41, ROI +943%, zero MDD days**
+Backtested on real price paths (5.5M snapshots, 7 dates):
+- **Hold only**: PF 1.88, +$51K
+- **Trailing TP only**: **PF 11.18, +$435K** (best)
+- **SL 30%**: PF 0.59, -$23K (REMOVED — destroys value on binary markets)
+- SL kills winners that dip before resolving. Saves $12K on losers but costs $86K on winners.
 
 ---
 
@@ -275,6 +279,7 @@ for the lotto-as-thesis strategy to work (lottos need volume — 1 in 10 hits).
 
 | Strategy | Why Rejected |
 |---|---|
+| **Stop-loss (any %)** | Backtested on 5.5M real price snapshots: SL 30% = -$23K vs hold +$51K. Binary markets dip through SL threshold before resolving. Saves $12K on losers but costs $86K by cutting winners. Every SL variant (20-50%, anytime/post-peak) is negative. |
 | Agreement-as-confidence (boost when agree) | PF 1.0 on agreements — no edge |
 | Only trade agreements | P&L drops 90% ($13K → $1.4K) |
 | Skip disagreements | PF drops from 1.80 to 1.07 |
