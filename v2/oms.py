@@ -491,12 +491,31 @@ class OMS:
 
         order_id = order["id"]
 
-        # Select execution algo (same logic as live mode)
-        algo = select_algo(order)
-
-        # Run algo in dry mode (exchange=None → no CLOB call, just compute price)
+        # Compute book slippage for algo routing (#41)
         bid = order.get("bid", 0)
         ask = order.get("ask", 0)
+        target_price = order.get("price", 0)
+        book_slippage = None
+        if ask > 0 and target_price > 0:
+            book_slippage = (ask - target_price) / target_price
+
+        # Select execution algo — slippage-first, then edge
+        algo = select_algo(order, book_slippage=book_slippage)
+
+        if algo is None:
+            # Slippage too high (>10%) — skip this trade
+            log.info(
+                "Dry order skipped (slippage %.1f%%): %s %s %s",
+                (book_slippage or 0) * 100,
+                order["city"],
+                order["bucket"],
+                order["side"],
+            )
+            order["status"] = OrderState.REJECTED.value
+            await asyncio.to_thread(self._update_order_status, order_id, OrderState.REJECTED)
+            return
+
+        # Run algo in dry mode (exchange=None → no CLOB call, just compute price)
         book_depth = order.get("book_depth", 0)
         exec_result = await algo.execute(
             exchange=None,
@@ -640,11 +659,27 @@ class OMS:
         await asyncio.to_thread(self._update_order_status, order["id"], OrderState.SENT)
 
         try:
-            algo = select_algo(order)
             bid = order.get("bid", 0)
             ask = order.get("ask", 0)
-            book_depth = order.get("book_depth", 0)
+            target_price = order.get("price", 0)
+            book_slippage = (
+                (ask - target_price) / target_price if ask > 0 and target_price > 0 else None
+            )
 
+            algo = select_algo(order, book_slippage=book_slippage)
+            if algo is None:
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                log.warning(
+                    "Live order skipped (slippage %.1f%%): %s %s",
+                    (book_slippage or 0) * 100,
+                    order["city"],
+                    order["bucket"],
+                )
+                return
+
+            book_depth = order.get("book_depth", 0)
             exec_result = await algo.execute(
                 exchange=self.exchange,
                 order=order,

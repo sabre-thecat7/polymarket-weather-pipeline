@@ -35,6 +35,13 @@ ICEBERG_CHUNK_DELAY_S = 30  # Seconds between chunks
 EDGE_AGGRESSIVE = 0.08  # edge > 8% → AggressiveTaker
 EDGE_LIMIT_ESCALATION = 0.05  # edge > 5% → LimitWithEscalation
 
+# Slippage-first routing thresholds (#41)
+# Slippage = (best_ask - target_price) / target_price
+SLIPPAGE_AGGRESSIVE = 0.02  # ≤2% → AggressiveTaker (spread is tight)
+SLIPPAGE_LIMIT = 0.04  # 2-4% → LimitWithEscalation
+SLIPPAGE_PASSIVE = 0.10  # 4-10% → PassiveLimit
+# >10% → SKIP (no liquidity, edge is illusory)
+
 LIMIT_ESCALATION_TIMEOUT_S = 60  # Escalate from mid to ask after 60s
 PASSIVE_LIMIT_TIMEOUT_S = 300  # Cancel passive limit after 5 min
 PASSIVE_MAX_QUEUE_USD = 500  # Skip if bid-side queue deeper than this (low fill probability)
@@ -417,23 +424,63 @@ def walk_book(ask_levels: dict[float, float], size_usd: float, side: str = "BUY"
 # ── Algo Selection ────────────────────────────────────────────
 
 
-def select_algo(order: dict) -> ExecutionAlgo:
-    """Select execution algorithm based on order properties.
+def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlgo:
+    """Select execution algorithm based on book slippage first, then edge.
+
+    Slippage determines HOW to execute (market microstructure).
+    Edge determines WHAT to trade (signal quality).
 
     Args:
-        order: dict with edge, size_usd
+        order: dict with edge, size_usd, bid, ask
+        book_slippage: (best_ask - target_price) / target_price. None = no book data.
 
     Returns:
-        ExecutionAlgo instance
+        ExecutionAlgo instance, or None if slippage > 10% (skip trade).
     """
     size = order.get("size_usd", 0)
-    edge = abs(order.get("edge", 0))
 
-    # Size-triggered: large orders use iceberg regardless of edge
+    # Size-triggered: large orders use iceberg regardless
     if size > ICEBERG_TRIGGER_USD:
         return IcebergOrder()
 
-    # Edge-based selection
+    # Slippage-first routing: check book slippage before edge
+    if book_slippage is not None and book_slippage > 0:
+        if book_slippage > SLIPPAGE_PASSIVE:
+            # >10% slippage — no liquidity, skip this trade
+            log.warning(
+                "ALGO skip: %s %s slippage %.1f%% > %.0f%% max — no liquidity",
+                order.get("city"),
+                order.get("bucket"),
+                book_slippage * 100,
+                SLIPPAGE_PASSIVE * 100,
+            )
+            return None  # caller must handle None = skip
+
+        if book_slippage > SLIPPAGE_LIMIT:
+            # 4-10% — sit at target price, wait for fill
+            log.info(
+                "ALGO passive (slippage %.1f%%): %s %s",
+                book_slippage * 100,
+                order.get("city"),
+                order.get("bucket"),
+            )
+            return PassiveLimit()
+
+        if book_slippage > SLIPPAGE_AGGRESSIVE:
+            # 2-4% — try mid, escalate if needed
+            log.info(
+                "ALGO limit_esc (slippage %.1f%%): %s %s",
+                book_slippage * 100,
+                order.get("city"),
+                order.get("bucket"),
+            )
+            return LimitWithEscalation()
+
+        # ≤2% — spread is tight, pay it
+        return AggressiveTaker()
+
+    # No book data — fall back to edge-based selection
+    edge = abs(order.get("edge", 0))
     if edge > EDGE_AGGRESSIVE:
         return AggressiveTaker()
 

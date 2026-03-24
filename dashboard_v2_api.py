@@ -335,12 +335,14 @@ async def orders(mode: str = "dry"):
     conn = _get_db()
     try:
         rows = conn.execute(
-            """SELECT ts, city, market_date, bucket, side, price, size_usd,
-                      shares, edge, signal_source, status, mode, lead_hours,
-                      simulated_fill_price
-            FROM v2_orders
-            WHERE status IN ('filled', 'rejected') AND mode = ?
-            ORDER BY ts DESC LIMIT 100""",
+            """SELECT o.ts, o.city, o.market_date, o.bucket, o.side, o.price, o.size_usd,
+                      o.shares, o.edge, o.signal_source, o.status, o.mode, o.lead_hours,
+                      o.simulated_fill_price
+            FROM v2_orders o
+            LEFT JOIN v2_positions p ON p.order_id = o.id
+            WHERE o.status IN ('filled', 'rejected') AND o.mode = ?
+            AND (p.status IS NULL OR p.status != 'legacy')
+            ORDER BY o.ts DESC LIMIT 100""",
             [mode],
         ).fetchall()
 
