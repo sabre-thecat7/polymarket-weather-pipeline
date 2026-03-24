@@ -21,7 +21,93 @@
 
 ---
 
-## URGENT: D-0 / D-1 Budget Split
+## URGENT: Slippage-Aware Algo Routing
+
+### Problem
+
+18 orders with book walk data show 14% average slippage. Extremes:
+- Munich 16°C YES: target 5.5¢, actual ask 12.7¢ → **131% slippage**
+- Toronto 6°C YES: target 28.5¢, ask 35.2¢ → **24% slippage**
+- Most NO-side orders: 1-4% slippage (reasonable)
+
+The current algo selection routes by edge (>8% → AggressiveTaker) which crosses at ask.
+On thin weather books, the ask can be far above the mid/last trade price. Paying 131%
+slippage eats the entire edge.
+
+### Proposed Fix
+
+Add a **slippage gate** before algo selection:
+1. Read book depth from Redis (or REST fallback)
+2. Compute `book_slippage = (best_ask - target_price) / target_price`
+3. If `book_slippage > 4%`: route to PassiveLimit (post at target, wait for fill)
+4. If `book_slippage > 10%`: skip the trade entirely (no liquidity = no edge)
+5. If `book_slippage <= 4%`: proceed with normal algo selection (AggressiveTaker etc.)
+
+This makes the execution algos respond to actual market conditions instead of only edge.
+
+### Impact
+
+- Avoids the worst slippage (>10% trades become skips, 4-10% become limit orders)
+- More unfilled orders (passive limits may timeout) but better fill quality
+- Need to track fill rate on passive orders to calibrate the 4% threshold
+
+### Status: TODO — implement after confirming slippage patterns over 1 week of data
+
+---
+
+## Pending: Automated Tier Assignment
+
+### Problem
+
+Current city tiers are manually assigned and don't match performance:
+- NYC at T3 (3%) is the top P&L earner (+$15,393) — should be T1
+- Shanghai/London/Paris at T1 (8%) are P&L negative — should be demoted
+- Atlanta at T4 (1%) is -$3,188 — should be killed
+- New cities (10) have no allocation — need initial tiers
+
+### Tier Criteria — Combine HR and P&L
+
+Neither HR nor P&L alone is sufficient:
+- **High HR, low P&L** (Shanghai 96% HR, -$424): Market prices correctly. No edge despite accuracy.
+- **Low HR, high P&L** (NYC 28% HR, +$15K): Lotto edge. Market misprices tails.
+- **High HR, high P&L** (Wellington 88% HR, +$2.2K): Real edge + accuracy. Best case.
+- **Low HR, low P&L** (Atlanta 12% HR, -$3.2K): No accuracy, no edge. Kill.
+
+### Proposed Scoring
+
+```
+tier_score = (pnl_roi_percentile × 0.6) + (hr_percentile × 0.4)
+```
+
+P&L ROI weighted 60% (edge matters more than accuracy for profitability).
+HR weighted 40% (accuracy is a floor — below 20% HR on 2°F buckets is noise).
+
+Tiers from score:
+- T1 (8% alloc): top 20% by score
+- T2 (5-7%): next 30%
+- T3 (3%): next 30%
+- T4 (1-2%): bottom 20%
+- Kill (0%): negative P&L + below 20% HR after 30+ resolved trades
+
+### For New Cities (no dry-run P&L yet)
+
+Start at **T4 (2%)** using backtest HR as the initial signal:
+- Austin 81%, Denver 77%, Houston 79% → T4 initially, promote after 30 resolved trades
+- Beijing-Wuhan 96-98% → T4 initially, but INTL HR is inflated (1°C buckets)
+- Need 30+ resolved dry-run trades per city before scoring on P&L
+
+### Recalculation Frequency
+
+Not weekly — that's too frequent for lotto-driven P&L (one big win skews the score).
+- **Monthly** recalculation based on rolling 90-day P&L + last 30-day HR
+- **Exception trigger**: if a city hits -3× its monthly budget, flag for review immediately
+- Dashboard shows tier scores so you can override manually
+
+### Status: TODO — build scoring script after 30+ resolved V2 dates (~mid-April)
+
+---
+
+## DONE: D-0 / D-1 Budget Split
 
 ### Problem
 
