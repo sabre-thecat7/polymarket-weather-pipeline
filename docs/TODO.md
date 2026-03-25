@@ -722,6 +722,13 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 - **Built**: `v2/model_registry.py` — declarative `ModelConfig` + `ModelRegistry`. Replaces hardcoded Strategy G routing. Signal engine refactored to use registry lookups. 87 tests.
 - **Impact**: Adding new model variants (conformal, Kalshi, per-city XGB) requires only registry entries, not signal engine code changes.
 
+### #47c. V2 Dry-Run Position Resolver Fix ✅
+- **Priority**: CRITICAL — V2 dry positions were never resolving (0 resolved ever)
+- **Status**: COMPLETE (2026-03-25)
+- **Root cause**: `resolve_expired_positions()` queried nonexistent `wu_daily.max_temp_f`/`max_temp_c` columns (should be `max_temp`). WU fallback silently failed on every call.
+- **Fix**: Fixed WU query (station-based lookup with `max_temp`). Added market snapshot resolution as Source 1.5 (winning bucket YES ≥97¢ resolves both winners and losers). CLI: `python -m v2.dry_resolver`.
+- **Result**: 35 positions resolved, 120 open (today/tomorrow — correct).
+
 ### #45. Entry timing per-city h2p heatmaps
 - **Priority**: MEDIUM
 - **Effort**: 1 day + 30 days data

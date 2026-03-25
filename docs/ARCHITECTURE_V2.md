@@ -1420,13 +1420,19 @@ clob_ws._handle_market_resolved()         wu_collector (scheduler)
       ▼
     resolve_expired_positions(pm_resolutions)
       │
-      ├─ Source 1: POLYMARKET (fastest — minutes after settlement)
+      ├─ Source 1: POLYMARKET WebSocket (fastest — minutes after settlement)
       │   Match position's condition_id + clob_token_id
       │   to pm_resolutions[condition_id].winning_token_id
       │   → won = (our_token == winning_token)
       │
+      ├─ Source 1.5: MARKET SNAPSHOT (dry-run primary — works without WebSocket)
+      │   Query market_snapshots for winning bucket (YES price ≥97¢)
+      │   Compare position bucket to winning bucket
+      │   → won = (our_bucket == winner) for YES, opposite for NO
+      │   Resolves BOTH winners and losers in one pass
+      │
       ├─ Source 2: WU DAILY (fallback — next day ~08:00 UTC)
-      │   Query wu_daily for actual temp
+      │   Query wu_daily.max_temp (native units) via station lookup
       │   Compare to bucket via _check_bucket_match()
       │   → won = temp_in_bucket (YES) or not_in_bucket (NO)
       │

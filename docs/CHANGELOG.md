@@ -4,6 +4,24 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-25c] — V2 Dry-Run Position Resolver Fix
+
+### Bug Fix
+- **Position resolver WU query broken** (pre-existing): `resolve_expired_positions()` queried `wu_daily.max_temp_f`/`max_temp_c` — columns don't exist. The column is `max_temp` (native units per city). Fixed to use station-based lookup with `max_temp`. Dry-run positions were **never resolving** via WU fallback.
+
+### New Resolution Source
+- **Market snapshot resolution (Source 1.5)**: When winning bucket YES price ≥97¢ in `market_snapshots`, resolves both **winners AND losers** without WU data. Previously only WebSocket `market_resolved` (live-only) and price resolution at ≥97¢ (winners only) worked.
+- Resolution priority: WebSocket → Snapshot (≥97¢) → WU daily → skip
+
+### Standalone CLI
+- `python -m v2.dry_resolver [--date YYYY-MM-DD] [--mode dry|live]`
+
+### Results
+- 35 V2 positions resolved (was 0 resolved ever). 11 wins (+$90), 17 losses (-$130). Net -$40.
+- 120 open positions remaining (all for today/tomorrow — correct).
+
+---
+
 ## [2026-03-25b] — Audit Fixes, MAPIE CQR, Bias Window, Merge
 
 ### Bug Fixes (from deep audit)
