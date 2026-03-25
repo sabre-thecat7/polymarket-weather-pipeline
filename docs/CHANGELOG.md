@@ -4,6 +4,25 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-25b] — Audit Fixes, MAPIE CQR, Bias Window, Merge
+
+### Bug Fixes (from deep audit)
+- **MAPIE estimator order**: Fixed `[q10, q90, q50]` (was `[q10, q50, q90]`) — MAPIE expects `[lower, upper, median]`
+- **wu_daily column name**: `max_temp` (was `max_temp_f` in OLS calibration + analyze_conformal queries)
+- **Dead parameter**: Removed unused `model` param from `_calibrate_conformal_ols()`
+
+### MAPIE Integration
+- **ConformalizedQuantileRegressor**: Wired into `ConformalXGBWrapper.calibrate_mapie()` with `prefit=True`. Takes fitted XGB q10/q50/q90 models + calibration features. Hand-rolled CQR fallback if MAPIE fails.
+- **build_calibration_set()**: Added to XGBoostTempModel — reuses training pipeline for recent N days of calibration data.
+
+### Rolling Bias
+- **Window 30→14 days**: Flushes °F→°C migration residuals from rolling bias. Post-migration (Mar 18+) model accuracy is fine (MAE 0.5-2.8°).
+
+### Merged to main
+- Branch `feat/model-registry-conformal` merged. 839 tests passing, 12 pre-existing failures.
+
+---
+
 ## [2026-03-25a] — Conformal Shadow Data Persistence
 
 ### Data Persistence
