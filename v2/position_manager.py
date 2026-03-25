@@ -561,11 +561,32 @@ class PositionManager:
             if not positions:
                 return []
 
+            # Pre-compute market snapshot winners for all needed (city, date) pairs
+            from models.signals import _short_label
+
+            city_dates = set((p["city"], p["market_date"]) for p in positions)
+            snapshot_winners: dict[tuple, str] = {}  # (city, date) → winning bucket
+            for city, mdate in city_dates:
+                row = conn.execute(
+                    """
+                    SELECT bucket_label, yes_price
+                    FROM market_snapshots
+                    WHERE city = ? AND market_date = ?
+                      AND fetch_ts = (SELECT MAX(fetch_ts) FROM market_snapshots
+                                      WHERE city = ? AND market_date = ?)
+                    ORDER BY yes_price DESC
+                    LIMIT 1
+                    """,
+                    [city, mdate, city, mdate],
+                ).fetchone()
+                if row and row["yes_price"] is not None and row["yes_price"] >= 0.97:
+                    snapshot_winners[(city, mdate)] = _short_label(row["bucket_label"])
+
             for pos in positions:
                 won = None
                 source = None
 
-                # --- Source 1: Polymarket resolution (fastest) ---
+                # --- Source 1: Polymarket WebSocket resolution (fastest) ---
                 cond_id = pos["condition_id"]
                 if cond_id and cond_id in pm_resolutions:
                     resolution = pm_resolutions[cond_id]
@@ -582,22 +603,31 @@ class PositionManager:
                             "WON" if won else "LOST",
                         )
 
+                # --- Source 1.5: Market snapshot (winning bucket ≥97¢) ---
+                if won is None:
+                    pm_winner = snapshot_winners.get((pos["city"], pos["market_date"]))
+                    if pm_winner is not None:
+                        bucket_hit = pos["bucket"] == pm_winner
+                        won = bucket_hit if pos["side"] == "YES" else not bucket_hit
+                        source = "snapshot"
+
                 # --- Source 2: WU daily temps (fallback) ---
                 if won is None:
+                    station = config.CITIES.get(pos["city"], {}).get("primary_station")
+                    if not station:
+                        continue
                     actual = conn.execute(
-                        "SELECT max_temp_f, max_temp_c FROM wu_daily WHERE city = ? AND date = ?",
-                        [pos["city"], pos["market_date"]],
+                        "SELECT max_temp FROM wu_daily WHERE station = ? AND date = ?",
+                        [station, pos["market_date"]],
                     ).fetchone()
 
-                    if not actual:
+                    if not actual or actual["max_temp"] is None:
                         continue  # Neither source available yet
 
                     is_celsius = (
                         config.CITIES.get(pos["city"], {}).get("temperature_unit") == "celsius"
                     )
-                    actual_temp = actual["max_temp_c"] if is_celsius else actual["max_temp_f"]
-                    if actual_temp is None:
-                        continue
+                    actual_temp = actual["max_temp"]
 
                     won_bucket = _check_bucket_match(pos["bucket"], actual_temp, is_celsius)
                     won = won_bucket if pos["side"] == "YES" else not won_bucket
