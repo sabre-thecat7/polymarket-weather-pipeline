@@ -148,7 +148,7 @@ class BayesianTempModel:
         self.is_fitted = False
         # Stage 3: rolling bias correction
         self.rolling_bias: dict[int, float] = {}  # {lead_hours: bias}
-        self.rolling_window_days: int = 30
+        self.rolling_window_days: int = 14  # was 30 — shortened for spring transition
         self.rolling_n: dict[int, int] = {}  # sample count per lead
         # Per-lead model fitting (allows different model sets per lead)
         self.per_lead_models: dict[int, list[str]] = {}

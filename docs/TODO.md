@@ -706,13 +706,21 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 - **Impact**: 10 more cities collecting live dry-run P&L data. All at T4 (2%) regardless of backtest HR.
 - **Blocked by**: Nothing (data ready), but better after #38 (regional split)
 
-### #44. Conformal Prediction (MAPIE)
+### #44. Conformal Prediction — SHADOW TESTING 🔄
 - **Priority**: MEDIUM — improves edge calibration, better sizing, fewer bad trades
-- **Effort**: 1 day prototype
-- **Impact**: Fixed residual_std → adaptive. Better bucket probs → better Kelly sizing
-- **Risk**: May overthin lotto trades. Must verify lottos still pass edge filter.
-- **Blocked by**: #34 validation complete
+- **Status**: SHADOW MODE (2026-03-24). Collecting data. Promotion decision at day 7+.
+- **Built**: `v2/conformal.py` (ConformalOLSWrapper + ConformalXGBWrapper), wired into ModelServer + signal engine via Model Registry (#47b). Shadow signals logging to v2_signals with variant column.
+- **Data persistence** (2026-03-25): 6 new columns on v2_signals (conformal_width, cqr_adjustment, base_posterior_std, xgb_q10/q50/q90). Calibration queries fixed (v2_signals source, not nonexistent forecast_log).
+- **Impact**: Fixed residual_std → adaptive conformal width. Better bucket probs → better Kelly sizing.
+- **Risk**: May overthin lotto trades. `scripts/analyze_conformal.py` checks lotto impact before promotion.
+- **Analysis**: `python -m scripts.analyze_conformal --days 7` after 7+ days of shadow data.
 - **Details**: `docs/STRATEGY_NEXT.md` conformal section
+
+### #47b. Model Registry
+- **Priority**: HIGH — architectural prerequisite for conformal, Kalshi, per-city XGB
+- **Status**: COMPLETE (2026-03-24)
+- **Built**: `v2/model_registry.py` — declarative `ModelConfig` + `ModelRegistry`. Replaces hardcoded Strategy G routing. Signal engine refactored to use registry lookups. 87 tests.
+- **Impact**: Adding new model variants (conformal, Kalshi, per-city XGB) requires only registry entries, not signal engine code changes.
 
 ### #45. Entry timing per-city h2p heatmaps
 - **Priority**: MEDIUM

@@ -14,25 +14,27 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from models.bayesian_temp import BayesianTempModel
 from models.xgboost_temp import XGBoostTempModel
+from v2.conformal import ConformalOLSWrapper, ConformalXGBWrapper
+from v2.model_registry import ModelConfig, ModelRegistry, is_us
 
 log = logging.getLogger(__name__)
-
-# US cities use OLS primary, INTL use XGB primary (Strategy G)
-_US_CITIES = {"NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"}
-
-
-def _is_us(city: str) -> bool:
-    return city in _US_CITIES
 
 
 class ModelServer:
     """Holds fitted OLS + XGB model state in memory. predict() is pure math."""
 
-    def __init__(self):
+    def __init__(self, registry: ModelRegistry | None = None):
         self._models: dict[str, BayesianTempModel] = {}  # OLS per-city
         self._xgb: XGBoostTempModel | None = None  # XGB fallback (global)
         self._xgb_us: XGBoostTempModel | None = None  # XGB regional US
         self._xgb_intl: XGBoostTempModel | None = None  # XGB regional INTL
+        self._registry = registry or ModelRegistry()
+        # Conformal wrappers (shadow mode)
+        self._conformal_ols: dict[str, ConformalOLSWrapper] = {}  # city → wrapper
+        self._conformal_xgb_us: ConformalXGBWrapper | None = None
+        self._conformal_xgb_intl: ConformalXGBWrapper | None = None
+        # Register conformal shadow variants
+        self._register_conformal_shadows()
 
     @property
     def cities(self) -> list[str]:
@@ -90,9 +92,13 @@ class ModelServer:
             or (self._xgb is not None and self._xgb.is_fitted)
         )
 
+    @property
+    def registry(self) -> ModelRegistry:
+        return self._registry
+
     def _get_xgb_for_city(self, city: str) -> XGBoostTempModel | None:
         """Get the right XGB model for a city (regional first, global fallback)."""
-        if _is_us(city):
+        if is_us(city):
             if self._xgb_us and self._xgb_us.is_fitted:
                 return self._xgb_us
         else:
@@ -276,11 +282,100 @@ class ModelServer:
             buckets=buckets,
         )
 
-    def primary_model(self, city: str) -> str:
-        """Strategy G: which model is primary for this city?"""
-        if _is_us(city):
-            return "ols"
-        return "xgb" if self.xgb_loaded() else "ols"
+    def primary_model(self, city: str, lead_hours: int = 0) -> str:
+        """Strategy G routing via registry. Returns model name ("ols" or "xgb")."""
+        cfg = self._registry.get_primary(city, lead_hours)
+        if cfg is not None:
+            # For XGB, verify model is actually loaded; fallback to OLS
+            if cfg.name == "xgb" and not self.xgb_loaded():
+                return "ols"
+            return cfg.name
+        # Fallback: OLS always available
+        return "ols"
+
+    def _register_conformal_shadows(self):
+        """Register conformal prediction variants as shadow entries in registry."""
+        self._registry.add(
+            ModelConfig(
+                name="ols",
+                variant="ols_conformal",
+                region="*",
+                leads=[0, 24],
+                role="shadow",
+                predict_fn="predict_conformal",
+            )
+        )
+        self._registry.add(
+            ModelConfig(
+                name="xgb",
+                variant="xgb_cqr",
+                region="*",
+                leads=[0, 24],
+                role="shadow",
+                predict_fn="predict_cqr",
+            )
+        )
+
+    def set_conformal_ols(self, city: str, wrapper: ConformalOLSWrapper):
+        """Set a calibrated OLS conformal wrapper for a city."""
+        self._conformal_ols[city] = wrapper
+
+    def set_conformal_xgb(self, region: str, wrapper: ConformalXGBWrapper):
+        """Set a calibrated XGB CQR wrapper for a region."""
+        if region == "us":
+            self._conformal_xgb_us = wrapper
+        else:
+            self._conformal_xgb_intl = wrapper
+
+    def predict_conformal(
+        self,
+        city: str,
+        forecasts: dict[str, float],
+        target_date: str,
+        lead_hours: int,
+        ensemble_spread: float | None = None,
+        buckets: list | None = None,
+    ) -> dict:
+        """OLS prediction with conformal uncertainty intervals."""
+        # Run base OLS prediction
+        base = self.predict(city, forecasts, target_date, lead_hours, ensemble_spread, buckets)
+
+        # Apply conformal wrapper if calibrated for this city
+        wrapper = self._conformal_ols.get(city)
+        if wrapper and wrapper.is_calibrated:
+            return wrapper.predict_conformal(base, lead_hours)
+
+        # Fallback: return base prediction with marker (bucket_probs unchanged = base OLS)
+        base["conformal_bucket_probs"] = dict(base.get("bucket_probs", {}))
+        base["base_bucket_probs"] = dict(base.get("bucket_probs", {}))
+        base["conformal_width"] = base.get("posterior_std", 2.0)
+        base["conformal_fallback"] = True
+        return base
+
+    def predict_cqr(
+        self,
+        city: str,
+        forecasts: dict[str, float],
+        target_date: str,
+        lead_hours: int,
+        ensemble_spread: float | None = None,
+        buckets: list | None = None,
+    ) -> dict:
+        """XGB prediction with CQR-adjusted uncertainty intervals."""
+        # Run base XGB prediction
+        base = self.predict_xgb(city, forecasts, target_date, lead_hours, ensemble_spread, buckets)
+
+        # Apply CQR wrapper if calibrated for this region
+        wrapper = self._conformal_xgb_us if is_us(city) else self._conformal_xgb_intl
+        if wrapper and wrapper.is_calibrated:
+            return wrapper.predict_cqr(base, lead_hours)
+
+        # Fallback: return base prediction with marker (bucket_probs unchanged = base XGB)
+        base["cqr_bucket_probs"] = dict(base.get("bucket_probs", {}))
+        base["base_bucket_probs"] = dict(base.get("bucket_probs", {}))
+        base["cqr_adjustment"] = 0.0
+        base["cqr_fallback"] = True
+        return base
 
     async def on_model_refit(self, redis, city: str):
         """Called when trainer publishes new coefficients. Hot-reload."""

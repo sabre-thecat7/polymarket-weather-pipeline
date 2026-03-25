@@ -14,10 +14,13 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import numpy as np
+
 import config
 from models.bayesian_temp import BayesianTempModel
 from models.xgboost_temp import XGBoostTempModel
 from v2 import config as v2cfg
+from v2.conformal import ConformalOLSWrapper, ConformalXGBWrapper
 
 log = logging.getLogger(__name__)
 
@@ -143,6 +146,153 @@ def _fit_xgb() -> bool:
     return ok
 
 
+def _calibrate_conformal_ols(city: str) -> ConformalOLSWrapper | None:
+    """Calibrate conformal wrapper for OLS model using rolling 14-day residuals."""
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(config.DB_PATH)
+        conn.execute("PRAGMA busy_timeout=5000")
+
+        # Get recent residuals: OLS predictions vs actuals from v2_signals + wu_daily (30-day window)
+        rows = conn.execute(
+            """
+            SELECT s.lead_hours, w.max_temp - s.posterior_mean AS residual
+            FROM v2_signals s
+            JOIN wu_daily w ON s.city = w.city AND s.market_date = w.date
+            WHERE s.city = ? AND s.market_date >= date('now', '-30 days')
+              AND (s.variant IS NULL OR s.variant = 'ols_base')
+              AND s.signal_source = 'ols'
+              AND s.posterior_mean IS NOT NULL AND w.max_temp IS NOT NULL
+            GROUP BY s.market_date, s.lead_hours
+            ORDER BY s.market_date DESC
+            """,
+            (city,),
+        ).fetchall()
+        conn.close()
+
+        if len(rows) < 5:
+            log.debug("Conformal OLS %s: only %d residuals (need 5+), skipping", city, len(rows))
+            return None
+
+        leads = np.array([r[0] for r in rows], dtype=int)
+        residuals = np.array([r[1] for r in rows], dtype=float)
+
+        wrapper = ConformalOLSWrapper(alpha=0.10)
+        wrapper.calibrate(residuals, leads)
+
+        if wrapper.is_calibrated:
+            log.info("Conformal OLS calibrated for %s: %d residuals", city, len(rows))
+        return wrapper
+
+    except Exception:
+        log.exception("Conformal OLS calibration failed for %s", city)
+        return None
+
+
+def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrapper | None:
+    """Calibrate CQR wrapper for XGB using MAPIE ConformalizedQuantileRegressor.
+
+    Tries MAPIE-based calibration first (requires fitted XGB models + raw features).
+    Falls back to hand-rolled CQR from pre-computed q10/q90 in v2_signals.
+    """
+    import sqlite3
+
+    from models.xgboost_temp import XGBoostTempModel
+
+    wrapper = ConformalXGBWrapper(alpha=0.10)
+
+    # --- Try MAPIE path: load fitted XGB models + build calibration features ---
+    try:
+        xgb_model = XGBoostTempModel(region=region)
+        if xgb_model.load_state() and xgb_model.model_q10 and xgb_model.model_q90:
+            # Build calibration features from recent data (last 30 days)
+            X_cal, y_cal, leads_cal = xgb_model.build_calibration_set(cities=cities, days=30)
+            if X_cal is not None and len(y_cal) >= 10:
+                xgb_models = (xgb_model.model_q10, xgb_model.model_q50, xgb_model.model_q90)
+                wrapper.calibrate_mapie(xgb_models, X_cal, y_cal, leads_cal)
+                if wrapper.is_calibrated:
+                    log.info(
+                        "CQR XGB-%s calibrated via MAPIE: %d points", region.upper(), len(y_cal)
+                    )
+                    return wrapper
+    except Exception:
+        log.warning("MAPIE CQR calibration failed for %s — trying hand-rolled fallback", region)
+
+    # --- Fallback: hand-rolled CQR from v2_signals q10/q90 ---
+    try:
+        conn = sqlite3.connect(config.DB_PATH)
+        conn.execute("PRAGMA busy_timeout=5000")
+
+        placeholders = ",".join("?" for _ in cities)
+        rows = conn.execute(
+            f"""
+            SELECT s.lead_hours, s.xgb_q10, s.xgb_q90, w.max_temp
+            FROM v2_signals s
+            JOIN wu_daily w ON s.city = w.city AND s.market_date = w.date
+            WHERE s.city IN ({placeholders})
+              AND s.variant = 'xgb_base'
+              AND s.xgb_q10 IS NOT NULL AND s.xgb_q90 IS NOT NULL
+              AND w.max_temp IS NOT NULL
+            GROUP BY s.market_date, s.lead_hours, s.city
+            ORDER BY s.market_date DESC
+            """,
+            cities,
+        ).fetchall()
+        conn.close()
+
+        if len(rows) < 10:
+            log.debug("CQR XGB %s: only %d points (need 10+), skipping", region, len(rows))
+            return None
+
+        leads = np.array([r[0] for r in rows], dtype=int)
+        q10 = np.array([r[1] for r in rows], dtype=float)
+        q90 = np.array([r[2] for r in rows], dtype=float)
+        actuals = np.array([r[3] for r in rows], dtype=float)
+
+        wrapper.calibrate(q10, q90, actuals, leads)
+
+        if wrapper.is_calibrated:
+            log.info(
+                "CQR XGB-%s calibrated (hand-rolled fallback): %d points", region.upper(), len(rows)
+            )
+        return wrapper
+
+    except Exception:
+        log.exception("CQR XGB calibration failed for %s", region)
+        return None
+
+
+async def calibrate_conformal(model_server):
+    """Post-fit conformal calibration for all models. Runs after OLS/XGB refit."""
+    if model_server is None:
+        return
+
+    # OLS conformal: per-city, rolling 30-day window
+    for city_name in config.CITIES:
+        wrapper = await asyncio.to_thread(_calibrate_conformal_ols, city_name)
+        if wrapper:
+            model_server.set_conformal_ols(city_name, wrapper)
+
+    # XGB CQR: per-region
+    us_cities = [c for c in config.CITIES if config.CITIES[c].get("temperature_unit") != "celsius"]
+    intl_cities = [
+        c for c in config.CITIES if config.CITIES[c].get("temperature_unit") == "celsius"
+    ]
+
+    for region, cities in [("us", us_cities), ("intl", intl_cities)]:
+        wrapper = await asyncio.to_thread(_calibrate_conformal_xgb, region, cities)
+        if wrapper:
+            model_server.set_conformal_xgb(region, wrapper)
+
+    log.info(
+        "Conformal calibration complete: %d OLS wrappers, XGB-US=%s, XGB-INTL=%s",
+        len(model_server._conformal_ols),
+        model_server._conformal_xgb_us is not None,
+        model_server._conformal_xgb_intl is not None,
+    )
+
+
 async def retrain_xgb(model_server):
     """Retrain XGB in thread pool, then hot-reload into ModelServer."""
     ok = await asyncio.to_thread(_fit_xgb)
@@ -189,5 +339,11 @@ async def trainer_loop(redis, bus, model_server=None):
             log.info("Sunday XGB retrain triggered")
             if await retrain_xgb(model_server):
                 last_xgb_retrain = now
+
+        # ── Conformal calibration: after every OLS/XGB refit ──
+        try:
+            await calibrate_conformal(model_server)
+        except Exception:
+            log.exception("Conformal calibration failed (non-fatal)")
 
         await asyncio.sleep(v2cfg.TRAINER_INTERVAL)

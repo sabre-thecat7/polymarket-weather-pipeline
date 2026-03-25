@@ -94,7 +94,14 @@ CREATE TABLE IF NOT EXISTS v2_signals (
     local_hour INTEGER,
     hours_to_peak REAL,
     local_lead INTEGER,
-    signal_source TEXT DEFAULT 'ols'
+    signal_source TEXT DEFAULT 'ols',
+    variant TEXT,
+    conformal_width REAL,
+    cqr_adjustment REAL,
+    base_posterior_std REAL,
+    xgb_q10 REAL,
+    xgb_q50 REAL,
+    xgb_q90 REAL
 )
 """
 
@@ -104,6 +111,13 @@ _MIGRATE_V2_SIGNALS = [
     "ALTER TABLE v2_signals ADD COLUMN hours_to_peak REAL",
     "ALTER TABLE v2_signals ADD COLUMN local_lead INTEGER",
     "ALTER TABLE v2_signals ADD COLUMN signal_source TEXT DEFAULT 'ols'",
+    "ALTER TABLE v2_signals ADD COLUMN variant TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN conformal_width REAL",
+    "ALTER TABLE v2_signals ADD COLUMN cqr_adjustment REAL",
+    "ALTER TABLE v2_signals ADD COLUMN base_posterior_std REAL",
+    "ALTER TABLE v2_signals ADD COLUMN xgb_q10 REAL",
+    "ALTER TABLE v2_signals ADD COLUMN xgb_q50 REAL",
+    "ALTER TABLE v2_signals ADD COLUMN xgb_q90 REAL",
 ]
 
 # Peak hour for hours_to_peak computation (match V1: config.DEFAULT_PEAK_HOUR_LOCAL)
@@ -379,14 +393,15 @@ class SignalEngine:
         if not buckets:
             return
 
-        # Run model prediction — Strategy G routing
+        # Run model prediction — Strategy G routing via registry
         model_buckets = [(b["label"], b["lo"], b["hi"]) for b in buckets]
-        signal_source = self.model_server.primary_model(city)
-
-        # XGB D-1 is shadow-logged — fall back to OLS for INTL D-1
-        if signal_source == "xgb" and lead_hours >= 24:
+        primary_cfg = self.model_server.registry.get_primary(city, lead_hours)
+        signal_source = primary_cfg.name if primary_cfg else "ols"
+        variant = primary_cfg.variant if primary_cfg else "ols_base"
+        # XGB fallback to OLS if not loaded
+        if signal_source == "xgb" and not self.model_server.xgb_loaded():
             signal_source = "ols"
-            log.debug("INTL D-1: XGB shadowed, using OLS as primary for %s %s", city, target_date)
+            variant = "ols_base"
 
         try:
             if signal_source == "xgb":
@@ -411,12 +426,20 @@ class SignalEngine:
             log.exception("Prediction failed (%s): %s %s", signal_source, city, target_date)
             return
 
-        # Shadow model: run the non-primary for comparison logging
-        shadow_source = "xgb" if signal_source == "ols" else "ols"
-        shadow_prediction = None
-        try:
-            if shadow_source == "xgb" and self.model_server.xgb_loaded():
-                shadow_prediction = self.model_server.predict_xgb(
+        # Shadow models: run all registered shadows for comparison logging
+        shadow_cfgs = self.model_server.registry.get_shadows(city, lead_hours)
+        shadow_results: list[tuple] = []  # (cfg, prediction)
+        for scfg in shadow_cfgs:
+            try:
+                predict_fn = getattr(self.model_server, scfg.predict_fn, None)
+                if predict_fn is None:
+                    continue
+                # Skip XGB shadow if not loaded
+                if scfg.name == "xgb" and not self.model_server.xgb_loaded():
+                    continue
+                if scfg.name == "ols" and not self.model_server.is_loaded(city):
+                    continue
+                spred = predict_fn(
                     city,
                     forecasts_f,
                     target_date,
@@ -424,17 +447,9 @@ class SignalEngine:
                     ensemble_spread=ensemble_spread,
                     buckets=model_buckets,
                 )
-            elif shadow_source == "ols" and self.model_server.is_loaded(city):
-                shadow_prediction = self.model_server.predict(
-                    city,
-                    forecasts_f,
-                    target_date,
-                    lead_hours,
-                    ensemble_spread=ensemble_spread,
-                    buckets=model_buckets,
-                )
-        except Exception:
-            pass  # Shadow failure is not critical
+                shadow_results.append((scfg, spred))
+            except Exception:
+                pass  # Shadow failure is not critical
 
         # Compute signals — use effective bankroll (fixed or compounding)
         from v2.bankroll import effective_bankroll
@@ -633,6 +648,7 @@ class SignalEngine:
                 hours_to_peak=hours_to_peak,
                 local_lead=local_lead,
                 signal_source=signal_source,
+                variant=variant,
             )
 
             # Dispatch to OMS (signal → order pipeline)
@@ -665,20 +681,6 @@ class SignalEngine:
                     forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
                     data_ts = await self.redis.hget(forecast_key, "ts") or ""
 
-                    # Shadow-log XGB D-1: log signal but don't trade
-                    # XGB D-1 PF 0.57 on 7 dates, -$166 live losses. Shadow until 14+ dates.
-                    if signal_source == "xgb" and lead_hours >= 24:
-                        log.debug(
-                            "XGB D-1 shadow: %s %s %s %s edge=%.1f%% (not trading)",
-                            city,
-                            target_date,
-                            s["bucket"],
-                            s["side"],
-                            s["edge"] * 100,
-                        )
-                        self._cycle_metrics["dispatched"] = self._cycle_metrics.get("dispatched", 0)
-                        continue
-
                     try:
                         await self.oms.on_signal(
                             {
@@ -705,9 +707,9 @@ class SignalEngine:
                     except Exception:
                         log.exception("OMS dispatch failed: %s %s %s", city, s["bucket"], s["side"])
 
-            # Log shadow signals (non-primary model, for comparison monitoring)
+            # Log shadow signals (registry-driven, for comparison monitoring)
             # Shadow skips budget/dedup gates — logs best signals for offline analysis
-            if shadow_prediction:
+            for scfg, shadow_prediction in shadow_results:
                 shadow_sigs = []
                 for b in buckets:
                     sp = shadow_prediction["bucket_probs"].get(b["label"], 0.0)
@@ -748,7 +750,8 @@ class SignalEngine:
                         local_hour=local_hour,
                         hours_to_peak=hours_to_peak,
                         local_lead=local_lead,
-                        signal_source=shadow_source,
+                        signal_source=scfg.name,
+                        variant=scfg.variant,
                     )
 
     async def _generate_intraday_signals(self, city: str, target_date: str):
@@ -1020,9 +1023,20 @@ class SignalEngine:
         hours_to_peak=None,
         local_lead=None,
         signal_source="ols",
+        variant=None,
     ) -> list[int]:
         """Write signals to v2_signals table. Returns list of inserted IDs."""
         ts = datetime.now(timezone.utc).isoformat()
+
+        # Extract conformal metadata (None for non-conformal predictions)
+        conformal_width = prediction.get("conformal_width")
+        cqr_adjustment = prediction.get("cqr_adjustment")
+        base_posterior_std = prediction.get("base_posterior_std")
+        xgb_q = prediction.get("xgb_quantiles") or {}
+        xgb_q10 = xgb_q.get("q10")
+        xgb_q50 = xgb_q.get("q50")
+        xgb_q90 = xgb_q.get("q90")
+
         rows = [
             (
                 ts,
@@ -1043,6 +1057,13 @@ class SignalEngine:
                 hours_to_peak,
                 local_lead,
                 signal_source,
+                variant,
+                conformal_width,
+                cqr_adjustment,
+                base_posterior_std,
+                xgb_q10,
+                xgb_q50,
+                xgb_q90,
             )
             for s in signals
         ]
@@ -1058,8 +1079,10 @@ class SignalEngine:
                         "INSERT INTO v2_signals "
                         "(ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, "
                         "edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event, "
-                        "local_hour, hours_to_peak, local_lead, signal_source) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "local_hour, hours_to_peak, local_lead, signal_source, variant, "
+                        "conformal_width, cqr_adjustment, base_posterior_std, "
+                        "xgb_q10, xgb_q50, xgb_q90) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         row,
                     )
                     ids.append(cur.lastrowid)

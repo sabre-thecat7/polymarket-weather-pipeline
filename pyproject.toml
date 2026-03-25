@@ -21,6 +21,7 @@ dependencies = [
     "py-builder-relayer-client>=0.0.1",
     "xgboost>=2.0",
     "scikit-learn>=1.4",
+    "mapie>=0.9",
 ]
 
 [project.optional-dependencies]

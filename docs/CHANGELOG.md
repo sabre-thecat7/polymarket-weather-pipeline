@@ -4,6 +4,49 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-25a] — Conformal Shadow Data Persistence
+
+### Data Persistence
+- **6 new columns on v2_signals**: `conformal_width`, `cqr_adjustment`, `base_posterior_std`, `xgb_q10`, `xgb_q50`, `xgb_q90`. All NULLable — zero storage overhead for non-conformal signals.
+- **base_posterior_std preserved**: Original model uncertainty saved before conformal/CQR overwrite. Previously destroyed in-place.
+- **XGB quantiles logged**: q10/q50/q90 from XGBoost predictions now persisted for CQR calibration.
+
+### Calibration Fix
+- **OLS conformal**: Calibration now queries `v2_signals + wu_daily` (was querying nonexistent `forecast_log` table).
+- **XGB CQR**: Calibration now queries `v2_signals.xgb_q10/q90` from xgb_base shadow rows (was querying missing `xgb_signal_log.pred_q10/q90` columns).
+
+### Analysis
+- **analyze_conformal.py**: Proper interval coverage check using `conformal_width`. New sizing_impact + xgb_quantile_analysis functions.
+- 7 new tests (base_posterior_std preservation + _log_signals data persistence). 839 total passing.
+
+---
+
+## [2026-03-24g] — Model Registry + Conformal Prediction Shadow System
+
+### Architecture
+- **Model Registry** (`v2/model_registry.py`): Declarative routing for model variants. Replaces hardcoded Strategy G routing in signal_engine.py and model_server.py. `ModelConfig` dataclass + `ModelRegistry` class with `get_primary()`, `get_shadows()`, `get_all()`. Exchange-aware (Kalshi-ready). Code-driven (Python dict, not YAML).
+- **Signal engine refactor**: Replaced 3 hardcoded routing decisions with registry lookups. Removed XGB D-1 gate (lines 670-683) — registry handles it declaratively. Shadow prediction loop now iterates all registered shadows.
+- **`variant` column**: Added to `v2_signals` table. Tracks which model variant (ols_base, xgb_base, ols_conformal, xgb_cqr) generated each signal.
+
+### Conformal Prediction (Shadow Mode)
+- **`v2/conformal.py`**: `ConformalOLSWrapper` (split conformal on OLS residuals, per-lead quantiles) + `ConformalXGBWrapper` (CQR on XGB quantile predictions). ~10-15 lines of core math each.
+- **Calibration**: OLS uses rolling 30-day residual window (re-calibrates every 6h). XGB CQR calibrates from resolved xgb_signal_log entries.
+- **Wired into ModelServer**: `predict_conformal()` and `predict_cqr()` methods. Registered as shadow variants — automatically picked up by signal engine's refactored shadow loop.
+- **Shadow only**: Conformal predictions logged to v2_signals but NOT dispatched to OMS. Observe for 7+ days before any promotion decision.
+
+### Testing
+- 87 registry tests (US/INTL routing, exchange filtering, Strategy G parity, mutation)
+- 19 conformal wrapper tests (calibration, coverage, normalization, edge cases, serialization)
+- 0 regressions (818 pre-existing tests still passing)
+
+### Analysis
+- `scripts/analyze_conformal.py`: Edge comparison, signal filtering impact, calibration coverage, lotto impact check. Run after 7+ days of shadow data.
+
+### Dependency
+- Added `mapie>=0.9` to pyproject.toml (XGB CQR validation)
+
+---
+
 ## [2026-03-24f] — Limit Order Simulation, Slippage Fix
 
 ### Strategy

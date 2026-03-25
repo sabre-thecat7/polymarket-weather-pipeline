@@ -463,14 +463,29 @@ Files to change:
 - `models/xgboost_temp.py` — wrap XGB with MapieQuantileRegressor
 - `pyproject.toml` — add `mapie` dependency
 
-### Backtest & Calibration Plan
+### Shadow Testing Active (2026-03-24, data persistence 2026-03-25)
 
-1. **Prototype on OLS**: Wrap existing OLS with MAPIE, walk-forward backtest
-2. **Compare bucket probs**: Fixed-std vs conformal on same predictions — how different?
-3. **Backtest edge quality**: Do conformal-filtered signals have higher PF?
-4. **Coverage check**: Does the 90% interval actually contain the actual 90% of the time?
-5. **If improved PF**: Apply to XGB, then deploy to V2 signal engine
-6. **Calibration set**: Walk-forward uses 70% train + 30% calibrate from each window
+**Status**: Shadow mode — conformal variants logging to v2_signals alongside base predictions. NOT trading. Promotion decision after 7+ days of shadow data.
+
+**Implementation** (V2, not MAPIE-based for OLS):
+- `v2/conformal.py`: `ConformalOLSWrapper` (split conformal, 30-day rolling residuals) + `ConformalXGBWrapper` (CQR on quantile predictions)
+- `v2/model_registry.py`: `ols_conformal` and `xgb_cqr` registered as shadow variants
+- Signal engine automatically picks up shadows via registry — no hardcoded routing
+- Calibration runs post-fit in trainer loop (every 6h for OLS, weekly for XGB)
+
+**Data available** (6 new columns on v2_signals):
+- `conformal_width` — for OLS interval coverage checks
+- `cqr_adjustment` — for XGB CQR interval widening analysis
+- `base_posterior_std` — original model σ (before conformal overwrite, for sizing comparisons)
+- `xgb_q10`, `xgb_q50`, `xgb_q90` — XGB quantile predictions (for CQR calibration + spread tracking)
+
+**Verification criteria for promotion to primary**:
+1. **Coverage**: 90% conformal interval contains actual ≥85% of the time
+2. **Lotto impact**: Conformal filters <20% of lotto signals (acceptable loss)
+3. **Edge shift**: Conformal edges within 50% of base edges (not too conservative)
+4. **PF improvement**: Conformal-filtered signals have higher profit factor than base
+
+**Analysis**: `python -m scripts.analyze_conformal --days 7`
 
 ### Risk
 
@@ -478,8 +493,10 @@ The main risk is **overthinning**: if conformal removes too many trades, absolut
 even if PF improves. Need to check that the remaining trades still produce enough volume
 for the lotto-as-thesis strategy to work (lottos need volume — 1 in 10 hits).
 
-- **Blocked by**: #34 complete + regional XGB results
-- **Prototype**: 1 day
+**Mitigation**: Shadow mode for 7+ days. analyze_conformal.py specifically checks lotto impact. If >20% of lottos are killed, conformal stays shadow-only (or alpha is relaxed from 0.10 to 0.20).
+
+- **Status**: Shadow testing active (2026-03-24)
+- **Promotion**: After 7+ days data + verification criteria met
 
 ---
 

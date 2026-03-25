@@ -629,6 +629,61 @@ class XGBoostTempModel:
         )
         return self
 
+    def build_calibration_set(
+        self, cities: list[str] | None = None, days: int = 30
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """Build calibration features/targets for MAPIE CQR from recent data.
+
+        Returns (X_cal, y_cal, leads_cal) or (None, None, None) if insufficient data.
+        Uses the same feature pipeline as fit() but restricted to the last N days.
+        """
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+
+        cutoff = (datetime.now(ZoneInfo("America/New_York")) - timedelta(days=days)).strftime(
+            "%Y-%m-%d"
+        )
+
+        # Temporarily override train_cities to the requested cities
+        orig_cities = self.train_cities
+        if cities:
+            self.train_cities = cities
+
+        try:
+            raw_data = self._load_all_training_data()
+            if not raw_data:
+                return None, None, None
+
+            # Filter to recent data only
+            raw_data = [r for r in raw_data if r.get("date", "") >= cutoff]
+            if len(raw_data) < 10:
+                return None, None, None
+
+            wind_precip = self._load_wind_precip()
+            yesterday_actuals = self._compute_yesterday_actuals(raw_data)
+            forecast_drift = self._load_forecast_drift()
+            rolling_bias = self._load_rolling_bias()
+
+            X, y, meta = self._build_feature_matrix(
+                raw_data, wind_precip, yesterday_actuals, forecast_drift, rolling_bias
+            )
+
+            # Remove NaN targets
+            valid = ~np.isnan(y)
+            if valid.sum() < 10:
+                return None, None, None
+
+            X, y = X[valid], y[valid]
+            meta = [m for m, v in zip(meta, valid) if v]
+            leads = np.array([m["lead_hours"] for m in meta], dtype=int)
+
+            return X, y, leads
+        except Exception:
+            log.exception("Failed to build calibration set")
+            return None, None, None
+        finally:
+            self.train_cities = orig_cities
+
     # ------------------------------------------------------------------
     # Climatological prior (delegates to BayesianTempModel)
     # ------------------------------------------------------------------

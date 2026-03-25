@@ -1026,6 +1026,48 @@ comfortably. The migration path is clean: same SQL, same schema, add connection 
 
 ## 9. Layer 3: Model Serving — Bayesian Temperature Model
 
+### Model Registry (`v2/model_registry.py`)
+
+Declarative routing for model variants. Maps `(city, lead_hours, exchange)` → primary + shadow model configs.
+
+```python
+@dataclass(frozen=True)
+class ModelConfig:
+    name: str        # "ols", "xgb"
+    variant: str     # "ols_base", "ols_conformal", "xgb_base", "xgb_cqr"
+    region: str      # "US", "INTL", "*"
+    leads: list[int] # [0, 24]
+    role: str        # "primary" | "shadow" | "disabled"
+    predict_fn: str  # method name on ModelServer
+    exchange: str    # "polymarket" | "kalshi"
+```
+
+**Current routing (Strategy G)**:
+| City | Lead | Primary | Shadows |
+|------|------|---------|---------|
+| US | D-0 | ols_base | xgb_base, ols_conformal, xgb_cqr |
+| US | D-1 | ols_base | xgb_base, ols_conformal, xgb_cqr |
+| INTL | D-0 | xgb_base | ols_base, ols_conformal, xgb_cqr |
+| INTL | D-1 | ols_base | ols_conformal, xgb_cqr (xgb_base disabled) |
+
+Signal engine uses `registry.get_primary()` and `registry.get_shadows()` — no hardcoded routing decisions. Adding new variants (Kalshi, per-city XGB, ensembles) requires only registry entries.
+
+### Conformal Prediction (`v2/conformal.py`) — Shadow Mode
+
+Two wrappers producing alternate bucket probabilities for comparison:
+- **ConformalOLSWrapper**: Split conformal on OLS residuals. Per-lead quantiles from 30-day rolling window.
+- **ConformalXGBWrapper**: CQR on XGB quantile predictions. Non-negative adjustments widen intervals.
+
+Both log shadow signals to `v2_signals.variant` column. NOT dispatched to OMS. Promotion to primary after 7+ days of shadow data passes verification criteria.
+
+**Shadow data columns** on v2_signals (NULLable, zero cost for non-conformal rows):
+- `conformal_width` — half-width of conformal interval (OLS)
+- `cqr_adjustment` — CQR interval widening (XGB)
+- `base_posterior_std` — original model σ before conformal overwrite
+- `xgb_q10`, `xgb_q50`, `xgb_q90` — XGB quantile predictions
+
+**Calibration source**: OLS uses v2_signals + wu_daily (30-day rolling residuals). XGB CQR uses v2_signals xgb_base shadow rows (q10/q90 vs actuals).
+
 ### Model Architecture (3 Stages)
 
 The model predicts daily high temperature and converts to bucket probabilities for Polymarket markets.
