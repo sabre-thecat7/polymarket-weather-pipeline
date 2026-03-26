@@ -849,13 +849,22 @@ async def bucket_probs(city: str, date: str, mode: str = "dry"):
             mkt = market_prices.get(p["bucket"], 0)
             cp = mkt if p["side"] == "YES" else (1.0 - mkt)
             unrealized = round((cp - p["entry_price"]) * p["shares"], 2)
+            # Reconstruct market YES price at entry time
+            # For YES: entry_price = mkt_yes, edge = our_prob - mkt_yes
+            # For NO: entry_price = 1 - mkt_yes, edge = -(our_prob_no - mkt_no) where mkt_no = 1-mkt_yes
+            #   so mkt_yes_at_entry = 1 - entry_price (NO token cost = 1 - yes price)
+            if p["side"] == "YES":
+                entry_mkt_yes = round(p["signal_price"] or p["entry_price"], 4)
+            else:
+                entry_mkt_yes = round(1.0 - (p["signal_price"] or p["entry_price"]), 4)
+
             positions[p["bucket"]] = {
                 "side": p["side"],
                 "entry": round(p["entry_price"], 3),
                 "shares": round(p["shares"], 0),
                 "cost": round(p["cost_basis"], 2),
                 "entry_edge": round(p["entry_edge"] * 100, 1) if p["entry_edge"] else 0,
-                "signal_price": round(p["signal_price"], 3) if p["signal_price"] else None,
+                "entry_mkt_yes": entry_mkt_yes,
                 "lead": lead,
                 "order_ts": p["order_ts"][:16] if p["order_ts"] else None,
                 "unrealized": unrealized,
