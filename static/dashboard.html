@@ -808,6 +808,12 @@
                             order: 3,
                         },
                     ],
+                    // Annotations: entry edge labels on position bars
+                    _positionLabels: data.buckets.map(b => {
+                        if (!b.position) return null;
+                        const p = b.position;
+                        return `${p.side} ${p.entry_edge > 0 ? '+' : ''}${p.entry_edge}%`;
+                    }),
                 },
                 options: {
                     responsive: true,
@@ -818,9 +824,21 @@
                                 afterBody: (items) => {
                                     const i = items[0].dataIndex;
                                     const b = data.buckets[i];
-                                    let lines = [`Edge: ${(b.edge * 100).toFixed(1)}%`];
-                                    if (b.signal_side) lines.push(`Signal: ${b.signal_side}`);
-                                    if (b.position) lines.push(`Position: ${b.position.side} ${b.position.shares} shares @ ${b.position.entry}`);
+                                    let lines = [];
+                                    if (b.has_signal) {
+                                        lines.push(`Current edge: ${(b.edge * 100).toFixed(1)}%`);
+                                        if (b.signal_side) lines.push(`Signal: ${b.signal_side}`);
+                                    } else {
+                                        lines.push('No active signal (model ≈ market)');
+                                    }
+                                    if (b.position) {
+                                        const p = b.position;
+                                        lines.push('');
+                                        lines.push(`POSITION: ${p.side} ${p.shares} shares`);
+                                        lines.push(`Entry: ${p.entry} (${p.lead}, ${p.order_ts || '?'})`);
+                                        lines.push(`Entry edge: ${p.entry_edge > 0 ? '+' : ''}${p.entry_edge}%`);
+                                        lines.push(`Unrealized: $${p.unrealized > 0 ? '+' : ''}${p.unrealized.toFixed(2)}`);
+                                    }
                                     return lines;
                                 },
                             },
@@ -835,6 +853,27 @@
                         },
                     },
                 },
+                plugins: [{
+                    // Custom plugin: draw entry edge labels above position bars
+                    id: 'positionLabels',
+                    afterDraw(chart) {
+                        const labels = chart.data._positionLabels;
+                        if (!labels) return;
+                        const ctx = chart.ctx;
+                        const meta = chart.getDatasetMeta(0); // Model dataset
+                        ctx.save();
+                        ctx.font = 'bold 9px monospace';
+                        ctx.textAlign = 'center';
+                        labels.forEach((label, i) => {
+                            if (!label) return;
+                            const bar = meta.data[i];
+                            if (!bar) return;
+                            ctx.fillStyle = '#fbbf24';
+                            ctx.fillText(label, bar.x, bar.y - 6);
+                        });
+                        ctx.restore();
+                    }
+                }],
             });
         } catch (e) {
             console.error('Bucket probs error:', e);

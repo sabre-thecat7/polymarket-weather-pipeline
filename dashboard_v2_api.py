@@ -832,22 +832,34 @@ async def bucket_probs(city: str, date: str, mode: str = "dry"):
         for s in snap_rows:
             market_prices[_short_label(s["bucket_label"])] = round(s["yes_price"], 4)
 
-        # Active positions
+        # Active positions with order-time edge and market context
         pos_rows = conn.execute(
-            """SELECT bucket, side, entry_price, shares, cost_basis, pnl
-            FROM v2_positions
-            WHERE city = ? AND market_date = ? AND mode = ? AND status = 'open'""",
+            """SELECT p.bucket, p.side, p.entry_price, p.shares, p.cost_basis, p.pnl,
+                      o.edge as entry_edge, o.price as signal_price, o.lead_hours,
+                      o.created_at as order_ts
+            FROM v2_positions p
+            JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.city = ? AND p.market_date = ? AND p.mode = ? AND p.status = 'open'""",
             [city, date, mode],
         ).fetchall()
-        positions = {
-            p["bucket"]: {
+        positions = {}
+        for p in pos_rows:
+            lead = "D-0" if (p["lead_hours"] or 0) < 12 else "D-1"
+            # Compute current unrealized P&L
+            mkt = market_prices.get(p["bucket"], 0)
+            cp = mkt if p["side"] == "YES" else (1.0 - mkt)
+            unrealized = round((cp - p["entry_price"]) * p["shares"], 2)
+            positions[p["bucket"]] = {
                 "side": p["side"],
                 "entry": round(p["entry_price"], 3),
                 "shares": round(p["shares"], 0),
                 "cost": round(p["cost_basis"], 2),
+                "entry_edge": round(p["entry_edge"] * 100, 1) if p["entry_edge"] else 0,
+                "signal_price": round(p["signal_price"], 3) if p["signal_price"] else None,
+                "lead": lead,
+                "order_ts": p["order_ts"][:16] if p["order_ts"] else None,
+                "unrealized": unrealized,
             }
-            for p in pos_rows
-        }
 
         # Merge all buckets — sort by temperature value (natural distribution order)
         import re
