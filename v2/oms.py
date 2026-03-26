@@ -306,6 +306,7 @@ class OMS:
         try:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(_CREATE_V2_ORDERS)
             conn.execute(_CREATE_V2_FILLS)
             conn.execute(_CREATE_V2_POSITIONS)

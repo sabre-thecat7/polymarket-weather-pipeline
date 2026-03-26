@@ -17,10 +17,7 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 
 import config
 from collectors.db import init_db
-from collectors.ensemble_collector import collect_ensembles
-from collectors.forecast_collector import collect_forecasts
-from collectors.market_collector import collect_markets
-from collectors.station_collector import collect_metar, collect_stations
+from collectors.station_collector import collect_metar
 from collectors.wu_collector import collect_wu_daily
 from config import setup_logging
 
@@ -636,20 +633,14 @@ def run_wu_cross_check():
 def run_all_once(include_forecasts: bool = False):
     """Run collectors once on startup.
 
-    Forecasts are skipped by default to avoid burning Open-Meteo rate limit
-    (201 requests per burst, 10K/day free tier). The 60-min scheduled cycle
-    will pick them up. Pass --with-forecasts to force on startup.
+    V1 collectors DISABLED since wave 7b (2026-03-26) — V2 handles all collection.
+    Only WU daily and METAR (not in V2) still run here.
     """
-    log.info("=== Running startup collectors (forecasts=%s) ===", include_forecasts)
-    if include_forecasts:
-        collect_forecasts()
-    else:
-        log.info("Skipping forecasts on startup (use --with-forecasts to include)")
-    collect_ensembles()
-    collect_stations()
-    collect_markets()
+    log.info("=== V1 startup: collectors disabled (V2 handles collection) ===")
+    # V2 handles forecast, ensemble, station, market collection.
+    # Only collect METAR (intraday, not in V2) on startup.
     collect_metar()
-    log.info("=== Startup collectors finished ===")
+    log.info("=== Startup finished (METAR only) ===")
 
 
 def main():
@@ -670,10 +661,13 @@ def main():
         }
     )
 
-    scheduler.add_job(collect_forecasts, "interval", minutes=60, id="forecasts")
-    scheduler.add_job(collect_ensembles, "interval", hours=6, id="ensembles")
-    scheduler.add_job(collect_stations, "interval", minutes=15, id="stations")
-    scheduler.add_job(collect_markets, "interval", minutes=3, id="markets")
+    # V1 collectors DISABLED — V2 async collectors handle all collection (wave 7b, 2026-03-26).
+    # Dual collectors doubled API calls and caused Open-Meteo 429 rate limits.
+    # V2 collectors: forecast (smart poll 60s), station (15m), ensemble (6h), market (3m).
+    # scheduler.add_job(collect_forecasts, "interval", minutes=60, id="forecasts")
+    # scheduler.add_job(collect_ensembles, "interval", hours=6, id="ensembles")
+    # scheduler.add_job(collect_stations, "interval", minutes=15, id="stations")
+    # scheduler.add_job(collect_markets, "interval", minutes=3, id="markets")
     scheduler.add_job(run_risk_check, "interval", minutes=3, id="risk_check")
     scheduler.add_job(run_metar_intraday, "interval", minutes=2, id="metar_intraday")
     scheduler.add_job(run_auto_execute_unified, "interval", minutes=30, id="autoexec_unified")

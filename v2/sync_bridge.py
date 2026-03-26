@@ -76,6 +76,7 @@ class SyncBridge:
 
         r = redis_sync.from_url(v2cfg.REDIS_URL, decode_responses=True)
         conn = sqlite3.connect(config.DB_PATH)
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.row_factory = sqlite3.Row
 
         try:

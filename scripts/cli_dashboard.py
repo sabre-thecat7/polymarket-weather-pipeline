@@ -54,7 +54,7 @@ def show_city_overview(conn):
         trade = "ON" if city_cfg.get("trade_enabled") else "off"
         n_models = len(city_cfg.get("nwp_models", config.NWP_MODELS))
         alloc = config.CITY_ALLOCATIONS.get(city_name, 0.02)
-        budget = 10_000.0 * alloc
+        budget = config.BANKROLL * alloc
 
         if city_name in cal:
             _, tier, n, delta, delta_cal, updated = cal[city_name]

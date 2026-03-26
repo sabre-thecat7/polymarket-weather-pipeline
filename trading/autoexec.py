@@ -55,7 +55,7 @@ class TradeConfig:
     """Configuration for an autoexec run (dry or live)."""
 
     mode: str = "dry"  # "dry" or "live"
-    bankroll: float = 10_000.0  # effective bankroll for sizing
+    bankroll: float = 2_500.0  # effective bankroll for sizing (matches config.BANKROLL)
     max_lead_hours: int = 24  # D-0 + D-1 only (D-2+ killed, net negative)
     excluded_cities: set = field(default_factory=set)
     daily_loss_cap: float = -500.0  # -500 for dry, dynamic for live
@@ -73,6 +73,7 @@ def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> lis
     """
     db_path = db_path or config.DB_PATH
     conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA busy_timeout=5000")
     try:
         # Use the city's local timezone to determine "today", not NYC server time.
         # This fixes lead-time mislabeling for international cities:
@@ -134,6 +135,7 @@ def _get_trade_enabled_cities() -> list[str]:
     cities without a calibration_state row.
     """
     conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
     try:
         # Check if calibration_state table exists
         has_table = conn.execute(
