@@ -918,11 +918,22 @@ async def bucket_probs(city: str, date: str, mode: str = "dry"):
             ORDER BY city, market_date""",
         ).fetchall()
 
+        # Determine model source and lead from signals
+        signal_source = signal_rows[0]["signal_source"] if signal_rows else None
+        # Lead: check if any position has lead info, or infer from signal timing
+        lead = None
+        for p in positions.values():
+            lead = p.get("lead")
+            if lead:
+                break
+
         return {
             "city": city,
             "date": date,
             "buckets": buckets,
             "signal_ts": signal_rows[0]["ts"] if signal_rows else None,
+            "signal_source": signal_source,
+            "lead": lead,
             "city_dates": [{"city": r["city"], "date": r["market_date"]} for r in city_dates],
         }
     finally:

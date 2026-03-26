@@ -759,9 +759,14 @@
                 bpInitialized = true;
             }
 
-            document.getElementById('bp-signal-ts').textContent = data.signal_ts
-                ? `Signal: ${new Date(data.signal_ts.replace('+00:00','Z')).toLocaleTimeString('en-US', {timeZone:'America/New_York', hour:'2-digit', minute:'2-digit'})}`
-                : 'No signals';
+            const srcLabel = data.signal_source ? data.signal_source.toUpperCase() : '—';
+            const leadLabel = data.lead || '';
+            const tsLabel = data.signal_ts
+                ? new Date(data.signal_ts.replace('+00:00','Z')).toLocaleTimeString('en-US', {timeZone:'America/New_York', hour:'2-digit', minute:'2-digit'})
+                : '';
+            document.getElementById('bp-signal-ts').innerHTML = data.signal_ts
+                ? `<span class="pill ${data.signal_source === 'xgb' ? 'pill-xgb' : 'pill-ols'}">${srcLabel}</span> ${leadLabel} <span class="text-slate-500">${tsLabel} ET</span>`
+                : '<span class="text-slate-500">No signals</span>';
 
             const labels = data.buckets.map(b => b.bucket);
             const modelData = data.buckets.map(b => b.model_prob * 100);
