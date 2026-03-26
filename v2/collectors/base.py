@@ -251,8 +251,8 @@ class AsyncCollector(ABC):
         cities = self.get_cities()
         result = CollectionResult(collector=self.name, cities_attempted=len(cities))
         seen: set[str] = set()
-        sem = asyncio.Semaphore(3)  # max 3 concurrent city fetches (avoid 429s)
-        _batch_delay = 1.5  # seconds between semaphore releases
+        sem = asyncio.Semaphore(2)  # max 2 concurrent city fetches (Open-Meteo free tier)
+        _batch_delay = 2.0  # seconds between semaphore releases
 
         async def _collect_one(city: str) -> None:
             async with sem:
