@@ -549,8 +549,8 @@ async def risk(mode: str = "dry"):
                 ).fetchone()[0],
                 2,
             ),
-            "budget_d0": round(bankroll * 0.80 * 0.50, 2),
-            "budget_d1": round(bankroll * 0.80 * 0.50, 2),
+            "budget_d0": round(bankroll * 0.80 * 0.40, 2),
+            "budget_d1": round(bankroll * 0.80 * 0.60, 2),
             "positions_d0": conn.execute(
                 """SELECT COUNT(*) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
