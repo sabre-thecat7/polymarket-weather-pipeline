@@ -237,6 +237,10 @@
         const sign = n >= 0 ? '+' : '';
         return `${prefix}${sign}${n.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
     }
+    function fmtUsd(n) {
+        if (n === null || n === undefined) return '—';
+        return `$${n.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+    }
 
     function fmtPct(n) { return n !== null ? `${n > 0 ? '+' : ''}${n.toFixed(1)}%` : '—'; }
     function pnlClass(n) { return n > 0 ? 'positive' : n < 0 ? 'negative' : 'neutral'; }
@@ -363,8 +367,8 @@
         // Compute totals
         const totalValue = data.positions.reduce((s, p) => s + (p.current_value || p.cost_basis), 0);
         const totalCost = data.positions.reduce((s, p) => s + p.cost_basis, 0);
-        document.getElementById('pos-total-value').textContent = fmt(totalValue);
-        document.getElementById('pos-total-cost').textContent = fmt(totalCost);
+        document.getElementById('pos-total-value').textContent = fmtUsd(totalValue);
+        document.getElementById('pos-total-cost').textContent = fmtUsd(totalCost);
 
         const tbody = document.getElementById('positions-body');
         tbody.innerHTML = data.positions.map(p => {
@@ -385,8 +389,8 @@
                 <td class="p-2 text-right font-mono ${plClass}">${fmt(p.unrealized_pnl)}</td>
                 <td class="p-2 text-right font-mono ${plClass}">${fmtPct(p.pct_change)}</td>
                 <td class="p-2 text-right">${p.shares}</td>
-                <td class="p-2 text-right">${fmt(p.cost_basis)}</td>
-                <td class="p-2 text-right font-mono ${pnlClass(p.current_value - p.cost_basis)}">${fmt(p.current_value)}</td>
+                <td class="p-2 text-right">${fmtUsd(p.cost_basis)}</td>
+                <td class="p-2 text-right font-mono ${pnlClass(p.current_value - p.cost_basis)}">${fmtUsd(p.current_value)}</td>
                 <td class="p-2 text-center">${srcPill}</td>
                 <td class="p-2 text-center">${exitPill}</td>
             </tr>`;
@@ -555,7 +559,7 @@
                 <td class="p-1 text-center"><span class="${o.side === 'YES' ? 'positive' : 'text-blue-400'}">${o.side}</span></td>
                 <td class="p-1 text-center ${leadColor}">${lead}</td>
                 <td class="p-1 text-right font-mono">${(o.price || 0).toFixed(3)}</td>
-                <td class="p-1 text-right">${fmt(o.size_usd)}</td>
+                <td class="p-1 text-right">${fmtUsd(o.size_usd)}</td>
                 <td class="p-1 text-right font-mono">${((o.edge || 0) * 100).toFixed(1)}%</td>
                 <td class="p-1 text-center">${srcPill}</td>
                 <td class="p-1 text-right ${askClass}" title="Ask spread (book depth)">${askSpread}</td>
@@ -601,7 +605,7 @@
             : 'n/a';
 
         document.getElementById('trades-count').textContent = `(${data.summary.open} open, ${data.summary.closed} closed)`;
-        document.getElementById('trades-cost').textContent = fmt(data.summary.total_cost);
+        document.getElementById('trades-cost').textContent = fmtUsd(data.summary.total_cost);
         document.getElementById('trades-value').textContent = fmt(totalValue);
         document.getElementById('trades-realized').innerHTML = `<span class="${pnlClass(data.summary.realized_pnl)}">${fmt(data.summary.realized_pnl)}</span>`;
         document.getElementById('trades-partial-tp').innerHTML = `<span class="${pnlClass(data.summary.partial_tp_pnl)}">${fmt(data.summary.partial_tp_pnl)}</span>`;
@@ -671,8 +675,8 @@
                 <td class="p-2 text-right font-mono">${t.entry_price.toFixed(3)}</td>
                 <td class="p-2 text-right font-mono">${t.current_price ? t.current_price.toFixed(3) : t.exit_price ? t.exit_price.toFixed(3) : '—'}</td>
                 <td class="p-2 text-right">${t.shares}</td>
-                <td class="p-2 text-right">${fmt(t.cost_basis)}</td>
-                <td class="p-2 text-right font-mono ${valueClass}">${fmt(value)}</td>
+                <td class="p-2 text-right">${fmtUsd(t.cost_basis)}</td>
+                <td class="p-2 text-right font-mono ${valueClass}">${fmtUsd(value)}</td>
                 <td class="p-2 text-right font-mono">${(t.edge * 100).toFixed(1)}%</td>
                 <td class="p-2 text-right font-mono">${slipStr}</td>
                 <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
