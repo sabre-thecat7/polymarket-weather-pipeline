@@ -365,8 +365,11 @@
 
     function updatePositions(data) {
         document.getElementById('pos-count').textContent = `(${data.count})`;
-        const totalClass = pnlClass(data.total_unrealized);
-        document.getElementById('unrealized-total').innerHTML = `Unrealized: <span class="${totalClass}">${fmt(data.total_unrealized)}</span>`;
+        const inclTp = data.total_unrealized_incl_tp ?? data.total_unrealized;
+        const totalClass = pnlClass(inclTp);
+        document.getElementById('unrealized-total').innerHTML =
+            `Unrealized: <span class="${totalClass}">${fmt(inclTp)}</span>`
+            + (data.total_partial_tp ? ` <span class="text-yellow-400 text-xs">(MTM ${fmt(data.total_unrealized)} + TP ${fmt(data.total_partial_tp)})</span>` : '');
 
         // Update portfolio value KPI with unrealized
         if (window._kpiData) {

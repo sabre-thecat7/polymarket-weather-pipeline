@@ -353,9 +353,12 @@ async def positions(mode: str = "dry"):
                 }
             )
 
+        total_partial_tp = sum(p["partial_pnl"] for p in positions)
         return {
             "positions": positions,
             "total_unrealized": round(total_unrealized, 2),
+            "total_partial_tp": round(total_partial_tp, 2),
+            "total_unrealized_incl_tp": round(total_unrealized + total_partial_tp, 2),
             "count": len(positions),
         }
     finally:
