@@ -849,11 +849,25 @@ async def bucket_probs(city: str, date: str, mode: str = "dry"):
             for p in pos_rows
         }
 
-        # Merge all buckets
+        # Merge all buckets — sort by temperature value (natural distribution order)
+        import re
+
+        def _bucket_sort_key(b):
+            """Extract numeric value for natural ordering (low → high temp)."""
+            m = re.match(r"[≤<]=?\s*(-?\d+)", b)
+            if m:
+                return int(m.group(1)) - 0.5  # ≤35 sorts before 35-36
+            m = re.match(r"(-?\d+)", b)
+            if m:
+                return int(m.group(1))
+            m = re.match(r"[≥>]=?\s*(-?\d+)", b)
+            if m:
+                return int(m.group(1)) + 0.5  # ≥50 sorts after 49-50
+            return 999
+
         all_buckets = sorted(
             set(list(market_prices.keys()) + list(model_probs.keys())),
-            key=lambda b: market_prices.get(b, 0),
-            reverse=True,
+            key=_bucket_sort_key,
         )
 
         buckets = []
