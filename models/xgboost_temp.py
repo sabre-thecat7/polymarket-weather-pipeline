@@ -68,7 +68,7 @@ def _build_feature_names() -> list[str]:
     # City (1)
     names.append("city_id")
     # Seasonality (3)
-    names.extend(["month", "day_of_year", "is_celsius"])
+    names.extend(["month", "days_since_equinox", "is_celsius"])
     # Auxiliary weather — existing (2)
     names.extend(["wind_max_mph", "precip_sum_in"])
     # Atmospheric — new collection (6): decorrelated from OLS temp-only features
@@ -83,7 +83,15 @@ def _build_feature_names() -> list[str]:
         ]
     )
     # DB-derived — no new collection needed (4): autoregressive + drift + rolling bias
-    names.extend(["yesterday_actual", "forecast_drift", "avg_rolling_bias", "max_abs_rolling_bias"])
+    names.extend(
+        [
+            "yesterday_actual",
+            "forecast_drift",
+            "avg_rolling_bias",
+            "max_abs_rolling_bias",
+            "bias_drift",
+        ]
+    )
     return names
 
 
@@ -295,34 +303,43 @@ class XGBoostTempModel:
 
         for city, dates in city_dates.items():
             for i, date in enumerate(dates):
-                # Collect errors from prior 7 calendar days (exclusive of current date)
-                # Use calendar-based window to match predict_from_db() behavior
-                cutoff = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=7)).strftime(
-                    "%Y-%m-%d"
-                )
-                window_errors = []
+                dt = datetime.strptime(date, "%Y-%m-%d")
+                cutoff_7 = (dt - timedelta(days=7)).strftime("%Y-%m-%d")
+                cutoff_21 = (dt - timedelta(days=21)).strftime("%Y-%m-%d")
+
+                short_errors = []
+                long_errors = []
                 model_errors = defaultdict(list)
                 for prior_date in dates[:i]:
-                    if prior_date < cutoff:
+                    if prior_date < cutoff_21:
                         continue
                     for model, error in daily_errors.get((city, prior_date), []):
-                        window_errors.append(error)
+                        long_errors.append(error)
                         model_errors[model].append(error)
+                        if prior_date >= cutoff_7:
+                            short_errors.append(error)
 
-                if len(window_errors) < 5:
-                    continue  # need minimum data for reliable bias
+                if len(long_errors) < 5:
+                    continue
 
-                avg_bias = sum(window_errors) / len(window_errors)
-                # Max absolute per-model average bias
+                avg_bias = sum(long_errors) / len(long_errors)
                 max_abs_bias = 0.0
                 for model, errs in model_errors.items():
                     model_avg = abs(sum(errs) / len(errs))
                     if model_avg > max_abs_bias:
                         max_abs_bias = model_avg
 
+                # Drift: how fast is bias shifting (|7d - 21d|)
+                if len(short_errors) >= 3:
+                    short_mean = sum(short_errors) / len(short_errors)
+                    bias_drift = abs(short_mean - avg_bias)
+                else:
+                    bias_drift = 0.0
+
                 result[(city, date)] = {
                     "avg_bias": avg_bias,
                     "max_abs_bias": max_abs_bias,
+                    "bias_drift": bias_drift,
                 }
 
         return result
@@ -387,10 +404,12 @@ class XGBoostTempModel:
         features.append(float(CITY_ENCODING.get(city, -1)))  # -1 = unknown city
 
         # Seasonality
+        from models.seasonal import days_since_equinox as _dse
+
         try:
             dt = datetime.strptime(row["date"], "%Y-%m-%d")
             features.append(float(dt.month))
-            features.append(float(dt.timetuple().tm_yday))
+            features.append(_dse(city, row["date"]))
         except (KeyError, ValueError):
             features.extend([nan] * 2)
         features.append(1.0 if row.get("is_celsius", False) else 0.0)
@@ -431,13 +450,14 @@ class XGBoostTempModel:
         else:
             features.append(nan)
 
-        # Rolling 7-day model bias (OLS uses static debiasing, this is dynamic)
+        # Rolling model bias + drift (dynamic regime shift detection)
         if rolling_bias and city_date in rolling_bias:
             rb = rolling_bias[city_date]
             features.append(rb["avg_bias"])
             features.append(rb["max_abs_bias"])
+            features.append(rb.get("bias_drift", nan))
         else:
-            features.extend([nan] * 2)
+            features.extend([nan] * 3)
 
         return features
 
@@ -767,6 +787,7 @@ class XGBoostTempModel:
                     (city, target_date): {
                         "avg_bias": aux_features["avg_rolling_bias"],
                         "max_abs_bias": aux_features.get("max_abs_rolling_bias", 0.0),
+                        "bias_drift": aux_features.get("bias_drift", 0.0),
                     }
                 }
 

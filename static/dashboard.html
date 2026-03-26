@@ -53,16 +53,17 @@
     </div>
 
     <!-- KPI Cards -->
-    <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-6" id="kpi-grid">
+    <div class="grid grid-cols-2 md:grid-cols-5 lg:grid-cols-10 gap-3 mb-6" id="kpi-grid">
         <div class="card p-4" id="kpi-portfolio"><div class="card-header">Portfolio Value</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-pnl"><div class="card-header">Net P&L</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-pnl"><div class="card-header">Realized P&L</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-unrealized"><div class="card-header">Unrealized P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-wr"><div class="card-header">Win Rate</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pf"><div class="card-header">Profit Factor</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-sharpe"><div class="card-header">Sharpe (Ann)</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-mdd"><div class="card-header">Max Drawdown</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-exp"><div class="card-header">Expectancy</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-latency"><div class="card-header">Latency (avg)</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-slippage"><div class="card-header">Slip Saved</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-slippage"><div class="card-header">Ask Spread Saved</div><div class="kpi-value neutral">—</div></div>
     </div>
 
     <!-- Equity Curve + Risk -->
@@ -146,7 +147,7 @@
                             <th class="text-right p-1 cursor-pointer hover:text-white" onclick="sortOrders('size_usd')">Size ⇅</th>
                             <th class="text-right p-1 cursor-pointer hover:text-white" onclick="sortOrders('edge')">Edge ⇅</th>
                             <th class="text-center p-1">Source</th>
-                            <th class="text-right p-1">Slip%</th>
+                            <th class="text-right p-1">Ask%</th>
                             <th class="text-center p-1">Status</th>
                         </tr>
                     </thead>
@@ -248,7 +249,8 @@
         const roi = baseBank > 0 ? ((data.total_pnl / baseBank) * 100).toFixed(1) : '0';
         const kpis = [
             ['kpi-portfolio', fmt(data.bankroll), 'text-white', `ROI: ${roi}%`],
-            ['kpi-pnl', fmt(data.total_pnl), pnlClass(data.total_pnl)],
+            ['kpi-pnl', fmt(data.total_pnl), pnlClass(data.total_pnl), `Total: ${fmt(data.total_pnl_incl_unrealized || data.total_pnl)}`],
+            ['kpi-unrealized', fmt(data.unrealized_pnl || 0), pnlClass(data.unrealized_pnl || 0), `${data.open_positions} open`],
             ['kpi-wr', `${data.win_rate}%`, data.win_rate > 50 ? 'positive' : 'neutral',
              `${data.wins}W / ${data.losses}L (${data.trades})`],
             ['kpi-pf', data.profit_factor.toFixed(2), data.profit_factor > 1.5 ? 'positive' : data.profit_factor > 1 ? 'neutral' : 'negative'],
@@ -404,10 +406,10 @@
                 <span>Deployed</span><span class="text-white">${fmt(data.deployed)} <span class="text-slate-500">(${data.bankroll > 0 ? Math.round(data.deployed / data.bankroll * 100) : 0}%)</span></span>
             </div>
             <div class="flex justify-between text-xs">
-                <span>D-0 budget</span><span class="${data.deployed_d0 > data.bankroll * 0.8 * 0.6 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d0)} / ${fmt(Math.round(data.bankroll * 0.8 * 0.6))} <span class="text-slate-500">(60%)</span></span>
+                <span>D-0 budget</span><span class="${data.deployed_d0 > data.budget_d0 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d0)} / ${fmt(data.budget_d0)} <span class="text-slate-500">(${data.positions_d0}/${data.max_positions_d0} pos)</span></span>
             </div>
             <div class="flex justify-between text-xs">
-                <span>D-1 budget</span><span class="${data.deployed_d1 > data.bankroll * 0.8 * 0.4 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d1)} / ${fmt(Math.round(data.bankroll * 0.8 * 0.4))} <span class="text-slate-500">(40%)</span></span>
+                <span>D-1 budget</span><span class="${data.deployed_d1 > data.budget_d1 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d1)} / ${fmt(data.budget_d1)} <span class="text-slate-500">(${data.positions_d1}/${data.max_positions_d1} pos)</span></span>
             </div>
             <div class="flex justify-between text-xs">
                 <span>Rejections today</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>
@@ -510,11 +512,12 @@
             const statusClass = o.status === 'filled' ? 'positive' : 'negative';
             const lead = (o.lead_hours || 0) < 12 ? 'D-0' : 'D-1';
             const leadColor = lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
-            const slip = o.simulated_fill_price && o.price > 0
+            // Ask spread: how far ask was from signal price (book depth indicator, not actual slippage)
+            const askSpread = o.simulated_fill_price && o.price > 0
                 ? ((o.simulated_fill_price - o.price) / o.price * 100).toFixed(1) + '%'
                 : '—';
-            const slipClass = o.simulated_fill_price && o.price > 0
-                ? ((o.simulated_fill_price - o.price) / o.price > 0.04 ? 'text-red-400' : 'text-slate-500')
+            const askClass = o.simulated_fill_price && o.price > 0
+                ? ((o.simulated_fill_price - o.price) / o.price > 0.10 ? 'text-red-400' : 'text-slate-500')
                 : 'text-slate-600';
             const orderTime = o.ts ? new Date(o.ts.endsWith('Z') ? o.ts : o.ts + 'Z') : null;
             const timeStr = orderTime ? orderTime.toLocaleString('en-US', {timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false}) : '—';
@@ -530,7 +533,7 @@
                 <td class="p-1 text-right">${fmt(o.size_usd)}</td>
                 <td class="p-1 text-right font-mono">${((o.edge || 0) * 100).toFixed(1)}%</td>
                 <td class="p-1 text-center">${srcPill}</td>
-                <td class="p-1 text-right ${slipClass}">${slip}</td>
+                <td class="p-1 text-right ${askClass}" title="Ask spread (book depth)">${askSpread}</td>
                 <td class="p-1 text-center ${statusClass}">${o.status}</td>
             </tr>`;
         }).join('');

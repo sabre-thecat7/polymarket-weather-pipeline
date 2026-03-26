@@ -462,11 +462,15 @@ class SignalEngine:
         is_intl = _is_international(city)
 
         # P5: Portfolio + city budget gates (DB-backed, survives restarts)
-        # D-0/D-1 budget split: 60% D-0, 40% D-1 (data-driven from Strategy G analysis)
-        D0_BUDGET_PCT = 0.60
-        D1_BUDGET_PCT = 0.40
+        # D-0/D-1 budget split: 50/50 (was 60/40, changed 2026-03-25)
+        D0_BUDGET_PCT = 0.50
+        D1_BUDGET_PCT = 0.50
 
         max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
+        # Per-lead position count caps (prevents over-diversification)
+        D0_MAX_POSITIONS = 150
+        D1_MAX_POSITIONS = 120
+
         (
             deployed_total,
             deployed_city,
@@ -474,6 +478,8 @@ class SignalEngine:
             deployed_d1,
             deployed_city_d0,
             deployed_city_d1,
+            d0_pos_count,
+            d1_pos_count,
         ) = self._load_deployed_capital(city, target_date)
 
         # Lead-specific budget check
@@ -481,9 +487,23 @@ class SignalEngine:
         if is_d0:
             lead_budget = max_portfolio * D0_BUDGET_PCT
             lead_deployed = deployed_d0
+            lead_pos_count = d0_pos_count
+            lead_pos_cap = D0_MAX_POSITIONS
         else:
             lead_budget = max_portfolio * D1_BUDGET_PCT
             lead_deployed = deployed_d1
+            lead_pos_count = d1_pos_count
+            lead_pos_cap = D1_MAX_POSITIONS
+
+        if lead_pos_count >= lead_pos_cap:
+            self._cycle_metrics["budget_cap"] += 1
+            log.debug(
+                "Lead position cap: D-%d has %d positions >= %d limit",
+                0 if is_d0 else 1,
+                lead_pos_count,
+                lead_pos_cap,
+            )
+            return
 
         if lead_deployed >= lead_budget:
             self._cycle_metrics["budget_cap"] += 1
@@ -501,7 +521,7 @@ class SignalEngine:
             self._cycle_metrics["budget_cap"] += 1
             return
 
-        # City budget — also split by lead (60/40)
+        # City budget — also split by lead (50/50)
         city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         city_budget_total = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
         if is_d0:
@@ -1100,10 +1120,11 @@ class SignalEngine:
     @staticmethod
     def _load_deployed_capital(
         city: str, target_date: str
-    ) -> tuple[float, float, float, float, float, float]:
+    ) -> tuple[float, float, float, float, float, float, int, int]:
         """Load deployed capital from v2_orders (DB-backed, survives restarts).
 
-        Returns (total, city_date, d0_total, d1_total, city_d0, city_d1).
+        Returns (total, city_date, d0_total, d1_total, city_d0, city_d1,
+                 d0_pos_count, d1_pos_count).
         D-0 = lead_hours < 12, D-1 = lead_hours >= 12.
         Uses current trade mode (dry/live) to count only relevant orders.
         """
@@ -1136,21 +1157,23 @@ class SignalEngine:
                 [city, target_date, mode],
             ).fetchone()[0]
 
-            # D-0 deployed (lead_hours < 12)
-            d0 = conn.execute(
-                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+            # D-0 deployed + count (lead_hours < 12)
+            row = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0), COUNT(*) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
                 WHERE o.lead_hours < 12 AND {_open_filter}""",
                 [mode],
-            ).fetchone()[0]
+            ).fetchone()
+            d0, d0_count = row[0], row[1]
 
-            # D-1 deployed (lead_hours >= 12)
-            d1 = conn.execute(
-                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+            # D-1 deployed + count (lead_hours >= 12)
+            row = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0), COUNT(*) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
                 WHERE o.lead_hours >= 12 AND {_open_filter}""",
                 [mode],
-            ).fetchone()[0]
+            ).fetchone()
+            d1, d1_count = row[0], row[1]
 
             # Per city-date by lead
             city_d0 = conn.execute(
@@ -1168,10 +1191,10 @@ class SignalEngine:
             ).fetchone()[0]
 
             conn.close()
-            return total, city_total, d0, d1, city_d0, city_d1
+            return total, city_total, d0, d1, city_d0, city_d1, d0_count, d1_count
         except Exception:
             log.exception("Failed to load deployed capital")
-            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
 
     async def _lookup_token_ids_redis(self, city: str, market_date: str) -> dict:
         """Look up token IDs from Redis (fast, <1ms).

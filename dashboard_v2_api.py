@@ -120,6 +120,32 @@ async def summary(mode: str = "dry"):
             [mode],
         ).fetchone()[0]
 
+        # Mark-to-market for open positions (unrealized P&L from Redis prices)
+        unrealized_pnl = 0.0
+        try:
+            r = _get_redis()
+            from models.signals import _short_label
+
+            open_rows = conn.execute(
+                """SELECT city, market_date, bucket, side, entry_price, shares, pnl
+                FROM v2_positions WHERE status = 'open' AND mode = ?""",
+                [mode],
+            ).fetchall()
+            for orow in open_rows:
+                market_key = v2cfg.KEY_MARKET.format(city=orow["city"], date=orow["market_date"])
+                market_data = r.hgetall(market_key)
+                for label, price_str in market_data.items():
+                    if _short_label(label) == orow["bucket"]:
+                        yp = float(price_str)
+                        cp = yp if orow["side"] == "YES" else (1.0 - yp)
+                        unrealized_pnl += (cp - orow["entry_price"]) * orow["shares"]
+                        break
+                # Add partial trailing TP pnl from open positions
+                unrealized_pnl += orow["pnl"] or 0
+            r.close()
+        except Exception:
+            log.warning("Failed to compute unrealized P&L from Redis", exc_info=True)
+
         # Bankroll (scoped to mode)
         from v2.bankroll import effective_bankroll
 
@@ -152,6 +178,8 @@ async def summary(mode: str = "dry"):
             "gross_profit": round(gp, 2),
             "gross_loss": round(gl, 2),
             "open_positions": open_count,
+            "unrealized_pnl": round(unrealized_pnl, 2),
+            "total_pnl_incl_unrealized": round(total_pnl + unrealized_pnl, 2),
             "bankroll": round(bankroll, 2),
             "base_bankroll": config.BANKROLL,
             "deployed": round(
@@ -511,6 +539,24 @@ async def risk(mode: str = "dry"):
                 ).fetchone()[0],
                 2,
             ),
+            "budget_d0": round(bankroll * 0.80 * 0.50, 2),
+            "budget_d1": round(bankroll * 0.80 * 0.50, 2),
+            "positions_d0": conn.execute(
+                """SELECT COUNT(*) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.status IN ('filled','new','sent','acked','partial') AND o.mode = ?
+                AND o.lead_hours < 12 AND (p.status IS NULL OR p.status = 'open')""",
+                [mode],
+            ).fetchone()[0],
+            "positions_d1": conn.execute(
+                """SELECT COUNT(*) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.status IN ('filled','new','sent','acked','partial') AND o.mode = ?
+                AND o.lead_hours >= 12 AND (p.status IS NULL OR p.status = 'open')""",
+                [mode],
+            ).fetchone()[0],
+            "max_positions_d0": 150,
+            "max_positions_d1": 120,
         }
     finally:
         conn.close()

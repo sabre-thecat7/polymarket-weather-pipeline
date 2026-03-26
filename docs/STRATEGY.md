@@ -228,6 +228,12 @@ Items flagged for review once we have sufficient sample size (currently 8 tradin
 - **D-1 expensive NOs (76% win, +$351)** still pass — 8% filters out losing lottos/core.
 - D-2 raised from 2% → 5% (unproven lead time).
 
+### Kelly Cap for Overconfident Edge (20%+) — PENDING DATA
+- **Observation** (2026-03-25, 86 closed): 20%+ edge signals deploy 54% of capital ($14K) but PF is only 2.92. The 10-20% edge bucket deploys 40% at PF 6.47 — twice the profit efficiency. Half-Kelly on a 30% edge sizes 2-3x bigger than a 10% edge signal.
+- **Proposed fix**: Cap effective edge at 15% for Kelly computation (even when model says 30%). Sizing flattens across the 10%+ range — model can still generate the signal, we just don't let it bet proportionally more when it claims extreme edges, because those edges are inflated.
+- **Status**: Awaiting more data. Need 30+ days of V2 data to confirm the pattern is structural, not a Mar 24 cold-bias anomaly. Re-assess when resolved orders > 300.
+- **Action at 300 resolved**: If 20%+ PF < 10-20% PF consistently, implement `KELLY_EDGE_CAP = 0.15` in signal_engine.py sizing.
+
 ### Lotto Sizing Calibration
 - **Current**: 69 orders, 2.9% win rate, 96.4% ROI (PF 2.03), 67.9x win/loss ratio
 - **Thesis**: Asymmetric risk/reward — market underprices temperature tail risk. This IS the edge.

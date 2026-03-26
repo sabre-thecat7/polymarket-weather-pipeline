@@ -1,7 +1,7 @@
 # Strategy — Current + Pending Analysis
 
-> Updated: 2026-03-24
-> Status: Live strategy validated. Pending: regional XGB split, D-0/D-1 budget split, conformal prediction.
+> Updated: 2026-03-25
+> Status: Live strategy validated. Budget split 50/50 + per-lead position caps implemented. Pending: seasonal bias correction, Kelly edge cap, regional XGB split, conformal prediction.
 
 ---
 
@@ -17,7 +17,7 @@
 | Price resolution | Close winners at ≥97% market price | Live | Frees capital without waiting for WU |
 | H2P cap | 36 hours max | Live | 36h+ = -$9.5/trade on 125 orders |
 | SL | **REMOVED** | Removed | 5.5M snapshots: every SL variant negative |
-| Budget | 80% portfolio cap, shared D-0/D-1 | Live | **Needs split — see below** |
+| Budget | 80% portfolio cap, 50/50 D-0/D-1 split, per-lead position caps (D-0: 150, D-1: 120) | Live | Implemented 2026-03-25 |
 
 ---
 
@@ -196,44 +196,24 @@ Not weekly — that's too frequent for lotto-driven P&L (one big win skews the s
 
 ---
 
-## DONE: D-0 / D-1 Budget Split
+## DONE: D-0 / D-1 Budget Split — IMPLEMENTED (2026-03-25)
 
-### Problem
+### Implementation
 
-D-1 orders placed yesterday hold budget that blocks today's D-0 signals.
-Currently deployed: $846 of $800 cap → D-0 signals blocked.
+**Option A chosen**: Separate budgets, 50/50 split (was 60/40, changed 2026-03-25).
 
-### OLS Lead Analysis (16 dates, 951 orders — reliable)
+| Control | Value | Location |
+|---|---|---|
+| D-0 budget | 50% of max_portfolio | `signal_engine.py:D0_BUDGET_PCT` |
+| D-1 budget | 50% of max_portfolio | `signal_engine.py:D1_BUDGET_PCT` |
+| D-0 position cap | 150 | `signal_engine.py:D0_MAX_POSITIONS` |
+| D-1 position cap | 120 | `signal_engine.py:D1_MAX_POSITIONS` |
 
-| Region | D-0 | D-1 | Verdict |
-|---|---|---|---|
-| US | PF 3.01, +$11K | PF 4.53, +$23K | Both profitable. D-1 better but D-0 still strong. |
-| INTL | PF 0.40, -$3.8K | PF 1.71, +$6.2K | D-0 negative, D-1 positive. Strategy G routes INTL to XGB. |
+Per-lead position caps added to prevent over-diversification (was uncapped — D-1 hit 111 positions on Mar 25). Caps are checked before capital budget in `_load_deployed_capital()` (now returns 8-tuple with position counts).
 
-### XGB Lead Analysis (7 dates, 875 filtered signals — directional)
+### Slippage Simulation Fix (2026-03-25)
 
-| Region | D-0 | D-1 | Verdict |
-|---|---|---|---|
-| INTL | PF 2.21, +$51.6K | PF 0.57, -$4.3K | D-0 strong, D-1 negative. |
-
-### Options
-
-**A) Separate budgets**: D-0 gets 50%, D-1 gets 50%. Neither blocks the other.
-- Pro: D-0 always has capital available
-- Con: D-1 can't use idle D-0 budget
-
-**B) D-0 priority**: D-0 signals deduct from a reserved pool first.
-D-1 uses whatever's left. D-0 never blocked by D-1.
-- Pro: Prioritizes the higher-edge window without hard splitting
-- Con: D-1 gets squeezed on heavy D-0 days
-
-**C) Kill XGB-INTL D-1**: Remove the negative segment entirely.
-D-1 budget freed = more room for D-0.
-- Pro: Removes -$4.3K drag, simple
-- Con: Only 7 dates of data — could be noise
-
-**Recommendation**: Option B (D-0 priority) + shadow-log XGB D-1 (don't trade, just log).
-Revisit after 14+ resolved XGB dates.
+Found and fixed a bug where the limit order threshold compared ask vs **algo target** instead of ask vs **signal price**. When algo overrode target_price to the ask, slippage check saw 0% and crossed the spread. Now compares against `signal_price` (original model price). Affected ~15 orders that filled at ask instead of limit.
 
 ---
 
@@ -497,6 +477,184 @@ for the lotto-as-thesis strategy to work (lottos need volume — 1 in 10 hits).
 
 - **Status**: Shadow testing active (2026-03-24)
 - **Promotion**: After 7+ days data + verification criteria met
+
+---
+
+## Pending: Kelly Cap for Overconfident Edge (20%+) — AWAITING DATA
+
+### Problem (2026-03-25, 86 closed V2 positions)
+
+20%+ edge signals deploy 54% of capital ($14K) but profit factor is only 2.92. The 10-20% edge bucket deploys 40% at PF 6.47 — twice the profit efficiency. Half-Kelly on a 30% edge sizes 2-3x bigger than a 10% edge signal.
+
+### Proposed Fix
+
+Cap effective edge at 15% for Kelly computation (even when model says 30%). Sizing flattens across the 10%+ range — model can still generate the signal, we just don't let it bet proportionally more when it claims extreme edges, because those edges are inflated.
+
+### Status
+
+Awaiting more data. Need 30+ days of V2 data to confirm the pattern is structural, not a Mar 24 cold-bias anomaly. Re-assess when resolved orders > 300.
+
+### Action at 300 resolved
+If 20%+ PF < 10-20% PF consistently, implement `KELLY_EDGE_CAP = 0.15` in signal_engine.py sizing.
+
+---
+
+## Pending: Seasonal Bias Correction (Adaptive Window + Equinox Feature)
+
+### Problem (2026-03-25, NWP ensemble vs WU actuals, 7-day window)
+
+NWP models have systematic cold bias during spring warming. 9 of 21 cities show >1°C warm-actual bias (model too cold):
+
+| City | Bias | Direction |
+|------|------|-----------|
+| Hong Kong | +3.16°C | Model too cold |
+| Buenos Aires | +2.14°C | Model too cold |
+| Tel Aviv | +2.01°C | Model too cold |
+| Seoul | +1.93°C | Model too cold |
+| Warsaw | +1.44°C | Model too cold |
+| Wellington | +1.37°C | Model too cold |
+| Paris | +1.23°C | Model too cold |
+| Singapore | +1.17°C | Model too cold |
+| Munich | +1.09°C | Model too cold |
+
+This directly causes losses: 11 of 17 V2 losses were NO positions where actual was warmer than model predicted. The model says "it won't be that warm" and it is.
+
+### Root Cause
+
+OLS regression coefficients learned from Dec-Feb data lag the spring transition. Pre-regression debiasing uses a fixed rolling window that's too slow to track rapid seasonal shifts.
+
+### Combined Fix: Option A (Adaptive Bias Window) + Option B (Equinox Feature)
+
+**Option A — Adaptive bias window** (reactive, catches drift after 3-5 days):
+- Current: fixed 30-day rolling bias window
+- Proposed: adaptive window that narrows during seasonal transitions
+  - Compute bias volatility = std(daily_bias[-14:])
+  - High drift (7d bias - 21d bias > 0.5°) → use 7-day window (spring/fall)
+  - Low drift → use 21-day window (stable season, less noise)
+- Touches: `models/bayesian_temp.py` `_compute_rolling_bias()` only
+- Risk: Low — only affects bias correction, not regression itself
+
+**Option B — Days-since-equinox feature** (predictive, zero-lag structural knowledge):
+- Spring equinox = March 20 (day 79). Feature: `days_since_equinox = day_of_year - 79`
+  - Jan 1: -78 (deep winter), Mar 20: 0 (equinox), Jun 21: +93 (summer solstice)
+- For SH cities: use Sep 20 equinox (`day_of_year - 263`)
+- Better than categorical `season`: captures the *transition ramp*, not just the label
+- Touches: OLS predictor columns + XGB feature set (34 → 35 features)
+- Risk: Requires retraining, could overfit without enough seasonal coverage
+
+### How They Combine
+
+| | Reactive (A) | Predictive (B) |
+|--|---|---|
+| When it helps | After 3-5 days of warm actuals | From day 1 of spring |
+| Lag | 3-7 days (needs observed residuals) | Zero lag (equinox date is known) |
+| What it fixes | Residual bias that B doesn't fully correct | Baseline seasonal shift (50-70% of bias) |
+
+Without B, option A has to do all the heavy lifting. With B, A only handles small day-to-day wobble.
+
+### Implementation Order
+1. **B first** (equinox feature) — bigger structural fix, immediate impact
+2. Retrain XGB + recalibrate OLS with new feature on historical data
+3. **A second** (adaptive window) — catches residual drift the feature misses
+4. Monitor: if B alone closes bias gap to <0.5°, A stays conservative
+
+### Validation Plan
+1. Walk-forward backtest on 90-day historical: compare MAE/bias with and without equinox feature
+2. Check that equinox feature doesn't overfit: compare train vs test residuals
+3. After A deployed: monitor that adaptive window reduces bias faster during known seasonal transitions
+4. Overall: V2 NO-side loss rate should decrease if seasonal correction working
+
+### Results (2026-03-25)
+
+**Option A (adaptive window): DEPLOYED.** Replaces fixed 14d window with 7d/21d
+adaptive. Buenos Aires -0.05 MAE, Munich -0.03 MAE. Others neutral. Architecture
+ready for bigger transitions in Apr/May.
+
+**Option B (equinox feature for OLS): REVERTED.** With 100 days single-season
+data, equinox coefficient was ≈0 (-0.002). Extra parameter increased MAE +0.25
+to +1.03. March bias unchanged. Needs multi-season data (6+ months).
+
+**Option B (equinox feature for XGB): KEPT.** Replaces `day_of_year` with
+hemisphere-aware `days_since_equinox`. XGB handles via tree splits. Will take
+effect on next weekly retrain.
+
+### Status: Option A deployed. Option B OLS deferred. Option B XGB awaiting retrain.
+
+### Future Build: OLS Equinox Feature (deferred — needs multi-season data)
+
+**What:** Add `days_since_equinox` as an OLS predictor column (same as what was tested).
+
+**Why it failed (2026-03-25):** With 100 days of single-season data (Dec→Mar), the
+equinox feature is monotonically increasing — OLS can't distinguish "seasonal position"
+from "time passing." Coefficient converged to ≈0 (-0.002). Extra parameter increased
+MAE by +0.25 to +1.03 from added regression variance.
+
+**When to revisit:** When WU actuals span 6+ months (at least one full season transition).
+Earliest: ~June 2026 (Dec 14 → Jun 14 = 6 months). Check that the training data covers
+both warming (Mar→Jun) and cooling (Sep→Dec) transitions so the coefficient can learn
+bidirectional seasonal adjustment.
+
+**Infrastructure ready:**
+- `config.HEMISPHERE` / `config.CITY_HEMISPHERE`: 35 cities classified (NH/SH/EQ)
+- `models/seasonal.py`: `days_since_equinox(city, date)` function + 13 unit tests
+- XGB already uses the feature (replaces `day_of_year`)
+- OLS integration code was tested and reverted — re-apply from git history or
+  re-implement (add equinox column to `X_rows` in `fit()`, extract coef at `beta_vec[1+2k]`,
+  pass `target_date` to `_regression_predict()`)
+
+**Validation protocol:** Same as this phase — walk-forward backtest comparing baseline
+MAE/bias per city. Expect equinox coefficient to be significant (>0.01) when trained
+on 6+ months. If coefficient is still ≈0 with multi-season data, the feature is
+genuinely uninformative and should be dropped permanently.
+
+---
+
+## Daily Analysis Log
+
+### 2026-03-25 — Strategy G Performance Review (111 closed, 3 resolved dates)
+
+**Overall: +$189 realized, 67% WR, PF 1.73**
+
+| Segment | N | WR | P&L | PF | ROI | Verdict |
+|---|---|---|---|---|---|---|
+| OLS D-0 | 27 | 56% | -$16 | 0.84 | -6% | **Losing money** |
+| OLS D-1 | 30 | 93% | +$97 | 8.91 | +43% | Excellent |
+| XGB D-0 | 54 | 57% | +$107 | 1.59 | +24% | Lotto-dependent |
+
+**Key findings:**
+- OLS D-0 is the only -EV segment (PF 0.84). 12 total losses, all binary wipeouts.
+- XGB D-0 P&L is concentrated: top 2 trades (Tel Aviv +$93, Shanghai +$44) = 91% of profits.
+- OLS D-1 is the steady grinder: 93% WR, only 2 losses. Most reliable segment.
+- Zero signal overlap between OLS and XGB (different city/date/bucket combos).
+- TP activated on only 4/111 positions (4%) — price resolution catches winners first.
+- All 32 losses resolved via Polymarket (binary → $0). All 75 winners via price (≥97%).
+- Munich XGB: 0W/3L, -$36 (all cold bias misses). Worst single-city performance.
+- XGB actual slippage 8.2%, OLS 4.9% — XGB trades more lottos where spreads are wider.
+
+**Changes implemented today:**
+- Budget split 60/40 → 50/50 (equal D-0/D-1 capital)
+- Per-lead position caps: D-0=150, D-1=120 (was uncapped, D-1 hit 111)
+- Slippage sim fix: limit order threshold now compares vs signal price, not algo target
+- Adaptive bias window deployed (7d/21d with drift detection, replaces fixed 14d)
+- Lowered bias correction gate from n≥5 to n≥3 (matches short window sample sizes)
+- XGB retrained with `days_since_equinox` feature (replaces `day_of_year`) + `bias_drift` feature
+- Dashboard: budget/position caps display, ask spread rename
+
+**Proposed next actions (implement when approved):**
+
+1. **OLS D-0: Raise min edge to 10%** — PF 0.84 at current threshold is destroying value. The 5-10% edge bucket has 82% WR but only +1% ROI (wins too small to cover the wipeouts). 10%+ would filter to profitable signals only.
+
+2. **XGB Munich: Exclude or raise edge to 15%** — 0W/3L, -$36 in 3 days. Cold bias hitting XGB hardest there. Model doesn't have enough local accuracy for Munich D-0.
+
+3. **Kelly edge cap at 15%** — 20%+ edge signals deploy 54% of capital at PF 2.92 (OLS) and PF 1.00 (XGB). The 10-20% bucket is 2x more capital-efficient (PF 6.47). Cap effective edge for Kelly computation to flatten sizing across 10%+ range.
+
+4. **D-1 budget: leave as-is** — 50/50 split + 120 cap is working. OLS D-1 at PF 8.91 is the best segment. Don't restrict it further.
+
+5. **Monitor adaptive bias corrections** — 31 city-leads now getting corrections. Key: NYC D-0 (-1.25°F), Dallas D-0 (-0.86°F), Chicago D-1 (+2.81°F). Watch if these cities' D-0 accuracy improves in next 2-3 days.
+
+6. **XGB bias_drift: check after 7 days** — Feature just added, model retrained. Needs training cycles with non-zero drift values to learn from it. Reassess Mar 31.
+
+7. **OLS equinox feature: deferred** — Tested and reverted. Coefficient ≈0 with 100-day single-season data. Revisit June 2026 when we have multi-season coverage. Infrastructure ready (config.HEMISPHERE, models/seasonal.py).
 
 ---
 

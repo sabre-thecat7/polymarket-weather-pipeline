@@ -988,6 +988,51 @@ CITY_ALLOCATIONS = {
     "Wuhan": 0.02,  # 97% OLS HR, China
 }
 
+# ── Hemisphere classification (seasonal bias correction) ─────────
+# NH: spring equinox Mar 20 (day 79), SH: Sep 20 (day 263), EQ: no shift
+HEMISPHERE = {
+    "NH": [
+        "Ankara",
+        "Atlanta",
+        "Austin",
+        "Beijing",
+        "Chengdu",
+        "Chicago",
+        "Chongqing",
+        "Dallas",
+        "Denver",
+        "Hong Kong",
+        "Houston",
+        "London",
+        "Los Angeles",
+        "Lucknow",
+        "Madrid",
+        "Miami",
+        "Milan",
+        "Munich",
+        "NYC",
+        "Paris",
+        "San Francisco",
+        "Seattle",
+        "Seoul",
+        "Shanghai",
+        "Shenzhen",
+        "Taipei",
+        "Tel Aviv",
+        "Tokyo",
+        "Toronto",
+        "Warsaw",
+        "Wuhan",
+    ],
+    "SH": ["Buenos Aires", "Sao Paulo", "Wellington"],
+    "EQ": ["Singapore"],
+}
+# Derived lookup: city → hemisphere
+CITY_HEMISPHERE = {}
+for _hemi, _hemi_cities in HEMISPHERE.items():
+    for _c in _hemi_cities:
+        CITY_HEMISPHERE[_c] = _hemi
+
 USER_AGENT = "PolymarketWeatherBot/3.0"
 
 # ── Weather Underground API (resolution source) ─────────────────────

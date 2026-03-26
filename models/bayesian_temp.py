@@ -146,10 +146,10 @@ class BayesianTempModel:
         self.ensemble_cal_samples: int = 0
         self.mean_spread: float = 5.0  # normalizer, updated during fit
         self.is_fitted = False
-        # Stage 3: rolling bias correction
+        # Stage 3: adaptive rolling bias correction
         self.rolling_bias: dict[int, float] = {}  # {lead_hours: bias}
-        self.rolling_window_days: int = 14  # was 30 — shortened for spring transition
         self.rolling_n: dict[int, int] = {}  # sample count per lead
+        self._last_window_days: dict[int, int] = {}  # diagnostic: {lead: window_days}
         # Per-lead model fitting (allows different model sets per lead)
         self.per_lead_models: dict[int, list[str]] = {}
         self.per_lead_intercept: dict[int, float] = {}
@@ -537,6 +537,8 @@ class BayesianTempModel:
         self._training_data = {"X": X, "y": y, "dates_leads": dates_leads, "leads": leads}
 
         # OLS: y = α + β·f + γ·f·L
+        # NOTE: equinox feature tested 2026-03-25 but coefficient was ~0 with
+        # only 100 days single-season data. Reverted — revisit with multi-season data.
         X_aug = np.column_stack([np.ones(self.n_samples), X])
         beta_vec, *_ = np.linalg.lstsq(X_aug, y, rcond=None)
 
@@ -751,35 +753,70 @@ class BayesianTempModel:
 
     def _compute_rolling_bias(self, residuals, dates_leads, leads, *, as_of_date=None):
         """
-        Compute rolling bias from the most recent rolling_window_days of
-        training data. If the rolling bias diverges significantly from
-        overall (which is ~0 by construction), it signals drift that
-        should be corrected in predictions.
+        Compute rolling bias from recent training data using an adaptive window.
+
+        Adaptive window: narrows to 7 days when bias is drifting fast (seasonal
+        transition), widens to 21 days when stable. Detects drift by comparing
+        7-day vs 21-day mean bias — large divergence = rapid shift = use short window.
 
         residuals = actual - predicted (positive = model was too cold)
 
         If as_of_date is provided, the rolling window ends at that date
         instead of today. This prevents forward-looking bias in backtests.
         """
+        SHORT_WINDOW = 7
+        LONG_WINDOW = 21
+        # Drift threshold: if |7d_bias - 21d_bias| exceeds this, use short window
+        drift_threshold = 0.28 if self.is_celsius else 0.5  # °C / °F
+
         ref_date = (
             datetime.strptime(as_of_date, "%Y-%m-%d")
             if as_of_date
             else datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
         )
-        cutoff = (ref_date - timedelta(days=self.rolling_window_days)).strftime("%Y-%m-%d")
+        ref_str = ref_date.strftime("%Y-%m-%d")
+        cutoff_short = (ref_date - timedelta(days=SHORT_WINDOW)).strftime("%Y-%m-%d")
+        cutoff_long = (ref_date - timedelta(days=LONG_WINDOW)).strftime("%Y-%m-%d")
 
         for lh in LEAD_HOURS:
-            recent_residuals = []
+            # Collect residuals for both windows
+            short_resid = []
+            long_resid = []
             for i, (date, obs_lh) in enumerate(dates_leads):
-                if obs_lh == lh and date >= cutoff:
-                    recent_residuals.append(residuals[i])
+                if obs_lh != lh or date >= ref_str:
+                    continue
+                if date >= cutoff_short:
+                    short_resid.append(residuals[i])
+                if date >= cutoff_long:
+                    long_resid.append(residuals[i])
 
-            if len(recent_residuals) >= 5:
-                self.rolling_bias[lh] = float(np.mean(recent_residuals))
-                self.rolling_n[lh] = len(recent_residuals)
+            # Decide which window to use based on drift
+            if len(short_resid) >= 3 and len(long_resid) >= 5:
+                short_mean = float(np.mean(short_resid))
+                long_mean = float(np.mean(long_resid))
+                drift = abs(short_mean - long_mean)
+                if drift > drift_threshold:
+                    # Fast drift — use short window for responsiveness
+                    chosen_resid = short_resid
+                    self._last_window_days[lh] = SHORT_WINDOW
+                else:
+                    # Stable — use long window for lower noise
+                    chosen_resid = long_resid
+                    self._last_window_days[lh] = LONG_WINDOW
+            elif len(long_resid) >= 5:
+                chosen_resid = long_resid
+                self._last_window_days[lh] = LONG_WINDOW
+            elif len(short_resid) >= 3:
+                chosen_resid = short_resid
+                self._last_window_days[lh] = SHORT_WINDOW
             else:
                 self.rolling_bias[lh] = 0.0
                 self.rolling_n[lh] = 0
+                self._last_window_days[lh] = 0
+                continue
+
+            self.rolling_bias[lh] = float(np.mean(chosen_resid))
+            self.rolling_n[lh] = len(chosen_resid)
 
     def store_calibration(self):
         """
@@ -1014,20 +1051,18 @@ class BayesianTempModel:
         """
         Return bias correction to apply to predictions.
 
-        Uses rolling bias if it's significant (|bias| > 0.5°F and
-        n >= 5 samples). The correction shifts the regression mean
-        to compensate for recent drift.
+        Uses rolling bias if it's significant (|bias| > threshold and
+        n >= 3 samples). Minimum n lowered from 5 to 3 to match the
+        adaptive 7-day short window (which may only have 3-7 samples).
 
-        Returns correction in °F (positive = shift prediction warmer).
+        Returns correction in native units (°F or °C).
         """
         lh = self._snap_lead(lead_hours)
         rolling = self.rolling_bias.get(lh, 0.0)
         n = self.rolling_n.get(lh, 0)
 
-        # Only correct if we have enough data and the bias is meaningful
-        # 0.5°F threshold; ~0.28°C for international cities
         bias_threshold = 0.28 if self.is_celsius else 0.5
-        if n >= 5 and abs(rolling) > bias_threshold:
+        if n >= 3 and abs(rolling) > bias_threshold:
             return rolling
         return 0.0
 
@@ -1484,7 +1519,7 @@ class BayesianTempModel:
         lines.extend(
             [
                 "",
-                f"--- Stage 3: Rolling bias correction (last {self.rolling_window_days} days) ---",
+                f"--- Stage 3: Rolling bias correction (adaptive, windows {dict(self._last_window_days)}) ---",
             ]
         )
         for lh in LEAD_HOURS:
