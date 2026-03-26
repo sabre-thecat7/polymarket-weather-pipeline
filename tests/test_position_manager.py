@@ -16,24 +16,39 @@ from v2.position_manager import classify_exit_segment, get_exit_config
 class TestExitStrategyAssignment:
     """Verify segment classification maps correctly to exit rules."""
 
-    # YES + edge 5-10% → trail 3x
-    def test_yes_edge_5_10(self):
+    # YES + edge ≥5% → trail 3x (expanded from 5-10% to 5+)
+    def test_yes_edge_5_plus(self):
         seg = classify_exit_segment("YES", edge=0.07, price=0.25, bucket="14°C")
-        assert seg == "yes_edge_5_10"
+        assert seg == "yes_edge_5_plus"
         cfg = get_exit_config(seg)
         assert cfg["strategy"] == "trailing_tp"
         assert cfg["tp_activation"] == 3.0
 
-    # YES + lotto + tail → trail 8x
-    def test_yes_lotto_tail(self):
+    def test_yes_high_edge_trails(self):
+        """YES edge >10% → yes_edge_5_plus (ceiling removed)."""
+        seg = classify_exit_segment("YES", edge=0.15, price=0.25, bucket="14°C")
+        assert seg == "yes_edge_5_plus"
+
+    # YES + lotto (<10¢, any bucket) → trail 8x
+    def test_yes_lotto(self):
         seg = classify_exit_segment("YES", edge=0.15, price=0.04, bucket="≥50")
-        assert seg == "yes_lotto_tail"
+        assert seg == "yes_lotto"
         cfg = get_exit_config(seg)
         assert cfg["tp_activation"] == 8.0
 
-    def test_yes_lotto_tail_celsius(self):
+    def test_yes_lotto_celsius(self):
         seg = classify_exit_segment("YES", edge=0.20, price=0.03, bucket="≤9°C")
-        assert seg == "yes_lotto_tail"
+        assert seg == "yes_lotto"
+
+    def test_yes_lotto_mid_range(self):
+        """YES lotto on non-tail bucket → yes_lotto (gap closed)."""
+        seg = classify_exit_segment("YES", edge=0.15, price=0.04, bucket="14°C")
+        assert seg == "yes_lotto"
+
+    def test_yes_lotto_priority_over_edge(self):
+        """YES lotto with edge ≥5% → yes_lotto (lotto checked first, 8x > 3x)."""
+        seg = classify_exit_segment("YES", edge=0.07, price=0.05, bucket="10°C")
+        assert seg == "yes_lotto"
 
     # NO + core → trail 1.5x
     def test_no_core(self):
@@ -42,29 +57,27 @@ class TestExitStrategyAssignment:
         cfg = get_exit_config(seg)
         assert cfg["tp_activation"] == 1.5
 
-    # Default: hold
-    def test_yes_lotto_mid_range_holds(self):
-        """YES lotto but NOT tail bucket → hold (not yes_lotto_tail)."""
-        seg = classify_exit_segment("YES", edge=0.15, price=0.04, bucket="14°C")
-        assert seg == "hold"
+    # NO + expensive (≥50¢) → trail 1.2x
+    def test_no_expensive(self):
+        """NO expensive → no_expensive (gap closed)."""
+        seg = classify_exit_segment("NO", edge=-0.05, price=0.65, bucket="56-57")
+        assert seg == "no_expensive"
+        cfg = get_exit_config(seg)
+        assert cfg["tp_activation"] == 1.2
 
+    def test_no_expensive_boundary(self):
+        """NO at exactly 50¢ → no_expensive (≥0.50)."""
+        seg = classify_exit_segment("NO", edge=-0.05, price=0.50, bucket="42-43")
+        assert seg == "no_expensive"
+
+    # Hold: only NO cheap (<10¢) and YES edge <5%
     def test_no_lotto_holds(self):
-        """NO lotto → hold (no_core requires core price range)."""
+        """NO lotto → hold (no_core requires core, no_expensive requires ≥50¢)."""
         seg = classify_exit_segment("NO", edge=-0.10, price=0.04, bucket="≤35")
         assert seg == "hold"
 
-    def test_no_expensive_holds(self):
-        """NO expensive → hold (not core)."""
-        seg = classify_exit_segment("NO", edge=-0.05, price=0.65, bucket="56-57")
-        assert seg == "hold"
-
-    def test_yes_high_edge_holds(self):
-        """YES edge >10% → hold (not in 5-10% range)."""
-        seg = classify_exit_segment("YES", edge=0.15, price=0.25, bucket="14°C")
-        assert seg == "hold"
-
     def test_yes_low_edge_holds(self):
-        """YES edge <5% → hold (not in 5-10% range)."""
+        """YES edge <5% (non-lotto) → hold."""
         seg = classify_exit_segment("YES", edge=0.03, price=0.25, bucket="14°C")
         assert seg == "hold"
 

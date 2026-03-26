@@ -3,12 +3,12 @@
 Creates positions from filled orders. Assigns hybrid exit strategy based on
 segment classification. Resolves positions at binary outcome.
 
-Exit strategy (from WAVE7_DESIGN.md):
-  - Default: hold to binary resolution ($1 or $0)
-  - YES + edge 5-10%: trailing TP at 3x activation, 15% pullback, sell 75%
-  - YES + lotto + tail bucket (≤/≥): trailing TP at 8x activation
-  - NO + core: trailing TP at 1.5x activation
-  - Emergency: exit when model prob < 5%
+Exit strategy (expanded 2026-03-26, V1 sim +$55K on 882 orders):
+  - yes_lotto: YES + <10¢ any bucket → trailing TP at 8x activation
+  - yes_edge_5_plus: YES + edge ≥5% → trailing TP at 3x activation
+  - no_core: NO + 10-50¢ → trailing TP at 1.5x activation
+  - no_expensive: NO + >50¢ → trailing TP at 1.2x activation (V1 sim +$2.7K)
+  - hold: everything else → hold to binary resolution ($1 or $0)
 
 Compounding handled separately (Story 16).
 """
@@ -105,7 +105,7 @@ def classify_exit_segment(side: str, edge: float, price: float, bucket: str) -> 
     abs_edge = abs(edge) if edge else 0
     is_lotto = price < 0.10
     is_core = 0.10 <= price < 0.50
-    is_expensive = price > 0.50
+    is_expensive = price >= 0.50
 
     # YES + lotto (<10¢, any bucket) → trail 8x (highest activation, lottos need room)
     if side == "YES" and is_lotto:
