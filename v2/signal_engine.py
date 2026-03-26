@@ -480,7 +480,7 @@ class SignalEngine:
             deployed_city_d1,
             d0_pos_count,
             d1_pos_count,
-        ) = self._load_deployed_capital(city, target_date)
+        ) = await asyncio.to_thread(self._load_deployed_capital, city, target_date)
 
         # Lead-specific budget check
         is_d0 = lead_hours < 12
@@ -592,6 +592,9 @@ class SignalEngine:
             city_remaining = city_lead_budget - city_lead_deployed
             max_signal = city_remaining * per_signal_pct
             size = min(size, max_signal)
+
+            # Track cumulative within-batch budget (prevents each signal claiming full %)
+            city_lead_deployed += size
 
             # P4: Minimum size/shares gate
             if size < _MIN_SIZE_USD:

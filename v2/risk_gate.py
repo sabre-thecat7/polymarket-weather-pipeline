@@ -57,21 +57,57 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
     path = db_path or config.DB_PATH
     loss_cap = -(effective_bankroll(mode=mode) * DAILY_LOSS_CAP_PCT)
 
+    conn = None
     try:
         from zoneinfo import ZoneInfo
 
         conn = sqlite3.connect(path)
         conn.execute("PRAGMA busy_timeout=5000")
         today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+
+        # Realized P&L from closed positions today
         row = conn.execute(
             """SELECT COALESCE(SUM(p.pnl), 0) as daily_pnl
             FROM v2_positions p
             WHERE p.status = 'closed' AND p.mode = ? AND DATE(p.exit_ts) = ?""",
             [mode, today],
         ).fetchone()
-        conn.close()
+        realized_pnl = row[0] if row else 0
 
-        daily_pnl = row[0] if row else 0
+        # Unrealized P&L from open positions (mark-to-market via latest snapshot)
+        # Fetch open positions, then per-token price lookup via condition_id index
+        open_positions = conn.execute(
+            """SELECT p.side, p.shares, p.cost_basis, o.condition_id, o.clob_token_id
+            FROM v2_positions p
+            JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.status = 'open' AND p.mode = ?
+              AND DATE(p.created_at) = ?""",
+            [mode, today],
+        ).fetchall()
+        unrealized_pnl = 0.0
+        _price_cache: dict[str, float | None] = {}  # token_id → yes_price
+        for pos_row in open_positions:
+            side, shares, cost, cond_id, token_id = pos_row
+            if not cond_id or not token_id:
+                continue
+            if token_id not in _price_cache:
+                # Use condition_id index, match specific bucket by token
+                snap = conn.execute(
+                    """SELECT yes_price FROM market_snapshots
+                    WHERE condition_id = ?
+                      AND (clob_token_yes = ? OR clob_token_no = ?)
+                    ORDER BY fetch_ts DESC LIMIT 1""",
+                    [cond_id, token_id, token_id],
+                ).fetchone()
+                _price_cache[token_id] = snap[0] if snap else None
+            yes_price = _price_cache[token_id]
+            if yes_price is not None:
+                if side == "YES":
+                    unrealized_pnl += (yes_price * shares) - cost
+                else:
+                    unrealized_pnl += ((1.0 - yes_price) * shares) - cost
+
+        daily_pnl = realized_pnl + unrealized_pnl
         if daily_pnl <= loss_cap:
             log.warning(
                 "RISK GATE: daily loss cap hit ($%.0f <= $%.0f) — blocking all orders",
@@ -83,11 +119,15 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
     except Exception:
         log.exception("RISK GATE: daily loss check failed — allowing (fail-open)")
         return True, ""
+    finally:
+        if conn:
+            conn.close()
 
 
 def check_max_positions(db_path: str = None, mode: str = "dry") -> tuple[bool, str]:
     """Check if open position count exceeds limit. Scoped to mode."""
     path = db_path or config.DB_PATH
+    conn = None
     try:
         conn = sqlite3.connect(path)
         conn.execute("PRAGMA busy_timeout=5000")
@@ -95,7 +135,6 @@ def check_max_positions(db_path: str = None, mode: str = "dry") -> tuple[bool, s
             "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ?",
             [mode],
         ).fetchone()
-        conn.close()
 
         count = row[0] if row else 0
         if count >= MAX_OPEN_POSITIONS:
@@ -109,6 +148,9 @@ def check_max_positions(db_path: str = None, mode: str = "dry") -> tuple[bool, s
     except Exception:
         log.exception("RISK GATE: position count check failed — allowing (fail-open)")
         return True, ""
+    finally:
+        if conn:
+            conn.close()
 
 
 def check_bid_ask_spread(bid: float, ask: float, entry_price: float) -> tuple[bool, str, float]:
@@ -158,6 +200,10 @@ def check_stale_data(data_ts: str) -> tuple[bool, str]:
             dt = datetime.fromisoformat(data_ts.replace("Z", "+00:00"))
         else:
             dt = datetime.fromisoformat(data_ts)
+
+        # Fix naive datetime — assume UTC to prevent TypeError on tz-aware subtraction
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
 
         age_s = (datetime.now(timezone.utc) - dt).total_seconds()
         if age_s > MAX_DATA_AGE_S:

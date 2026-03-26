@@ -73,15 +73,17 @@ class Exchange:
                 OrderType,
                 PartialCreateOrderOptions,
             )
-            from py_clob_client.order_builder.constants import BUY
+            from py_clob_client.order_builder.constants import BUY, SELL
 
             client = self._get_client()
+
+            clob_side = SELL if side == "SELL" else BUY
 
             order_args = OrderArgs(
                 token_id=token_id,
                 price=rounded_price,
                 size=shares,
-                side=BUY,
+                side=clob_side,
             )
             options = PartialCreateOrderOptions(
                 tick_size=str(tick_size),

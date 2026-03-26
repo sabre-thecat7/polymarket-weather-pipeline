@@ -39,7 +39,7 @@ def effective_bankroll(compounding: bool = None, mode: str = None) -> float:
     if mode is None:
         mode = v2cfg.V2_TRADE_MODE
 
-    base = config.BANKROLL
+    base = config.LIVE_BANKROLL_START if mode == "live" else config.BANKROLL
 
     if not compounding:
         return base

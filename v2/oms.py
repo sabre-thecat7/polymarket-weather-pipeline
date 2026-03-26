@@ -150,6 +150,9 @@ _CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_v2_orders_signal ON v2_orders(signal_id)",
     "CREATE INDEX IF NOT EXISTS idx_v2_positions_status ON v2_positions(status)",
     "CREATE INDEX IF NOT EXISTS idx_v2_fills_order ON v2_fills(order_id)",
+    # Dedup constraint: one active order per (city, date, bucket, side, mode)
+    # Covers active statuses only via partial index — closed/resolved orders don't block
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_orders_dedup ON v2_orders(city, market_date, bucket, side, mode) WHERE status IN ('new', 'sent', 'acked', 'partial')",
 ]
 
 
@@ -243,11 +246,14 @@ class OMS:
             side = signal.get("side", "")
 
             # Same side dedup (scoped to mode — dry and live are independent)
+            # Exclude filled orders whose positions are already closed (allow re-entry)
             row = conn.execute(
-                """SELECT id FROM v2_orders
-                WHERE city = ? AND market_date = ? AND bucket = ? AND side = ?
-                  AND mode = ?
-                  AND status IN ('new', 'sent', 'acked', 'partial', 'filled')
+                """SELECT o.id FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ? AND o.bucket = ? AND o.side = ?
+                  AND o.mode = ?
+                  AND o.status IN ('new', 'sent', 'acked', 'partial', 'filled')
+                  AND (o.status != 'filled' OR p.status IS NULL OR p.status = 'open')
                 LIMIT 1""",
                 [city, mdate, bucket, side, self.mode],
             ).fetchone()
@@ -256,10 +262,12 @@ class OMS:
                 # Opposing position check — block YES if NO exists on same bucket (and vice versa)
                 opposite = "NO" if side == "YES" else "YES"
                 row = conn.execute(
-                    """SELECT id FROM v2_orders
-                    WHERE city = ? AND market_date = ? AND bucket = ? AND side = ?
-                      AND mode = ?
-                      AND status IN ('new', 'sent', 'acked', 'partial', 'filled')
+                    """SELECT o.id FROM v2_orders o
+                    LEFT JOIN v2_positions p ON p.order_id = o.id
+                    WHERE o.city = ? AND o.market_date = ? AND o.bucket = ? AND o.side = ?
+                      AND o.mode = ?
+                      AND o.status IN ('new', 'sent', 'acked', 'partial', 'filled')
+                      AND (o.status != 'filled' OR p.status IS NULL OR p.status = 'open')
                     LIMIT 1""",
                     [city, mdate, bucket, opposite, self.mode],
                 ).fetchone()
@@ -348,7 +356,7 @@ class OMS:
         # Per-position size cap: 8% of bankroll (match V1 executor.py:437)
         from v2.bankroll import effective_bankroll
 
-        max_position = effective_bankroll() * 0.08
+        max_position = effective_bankroll(mode=self.mode) * 0.08
         if size > max_position:
             size = round(max_position, 2)
 
@@ -436,13 +444,22 @@ class OMS:
         return order
 
     def _insert_order(self, order: dict) -> int | None:
-        """Insert order into v2_orders. Returns order ID."""
+        """Insert order into v2_orders. Returns order ID.
+
+        Uses INSERT OR IGNORE to handle TOCTOU dedup race — if concurrent
+        coroutine already inserted same (city, date, bucket, side, mode),
+        the UNIQUE partial index blocks the duplicate atomically.
+        """
         conn = None
         try:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
+
+            # Rejected orders bypass dedup constraint (no conflict possible)
+            insert_verb = "INSERT" if order["status"] == "rejected" else "INSERT OR IGNORE"
+
             cur = conn.execute(
-                """INSERT INTO v2_orders
+                f"""{insert_verb} INTO v2_orders
                 (ts, signal_id, city, market_date, bucket, side, price, size_usd,
                  shares, edge, signal_source, status, condition_id, clob_token_id,
                  lead_hours, local_hour, hours_to_peak, mode, latency_ms,
@@ -473,6 +490,15 @@ class OMS:
                 ],
             )
             conn.commit()
+            if cur.lastrowid == 0:
+                log.debug(
+                    "Dedup constraint blocked duplicate: %s %s %s %s",
+                    order["city"],
+                    order["market_date"],
+                    order["bucket"],
+                    order["side"],
+                )
+                return None
             return cur.lastrowid
         except Exception:
             log.exception("Failed to insert order")

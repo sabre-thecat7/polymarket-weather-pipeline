@@ -265,10 +265,11 @@ class ModelServer:
         if not xgb_model:
             raise RuntimeError("XGB model not loaded")
 
-        # Create a city-scoped copy to avoid race conditions
+        # Create a city-scoped deep copy to avoid race conditions
+        # (shallow copy shares mutable _era5_models dict — concurrent city predictions corrupt priors)
         import copy
 
-        xgb_local = copy.copy(xgb_model)
+        xgb_local = copy.deepcopy(xgb_model)
         xgb_local.city = city
 
         if ensemble_spread is not None:

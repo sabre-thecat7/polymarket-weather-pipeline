@@ -225,7 +225,7 @@ class PositionManager:
                 conn.close()
 
     def resolve_position(
-        self, position_id: int, won: bool, resolution_source: str = "wu"
+        self, position_id: int, won: bool, resolution_source: str = "wu", conn=None
     ) -> float | None:
         """Resolve a position at binary outcome.
 
@@ -233,15 +233,17 @@ class PositionManager:
             position_id: v2_positions.id
             won: True if the bucket resolved as winner ($1/share), False ($0)
             resolution_source: "polymarket" (WebSocket event) or "wu" (WU daily temps)
+            conn: Optional existing DB connection (avoids nested connections)
 
         Returns:
             P&L amount, or None on failure.
         """
-        conn = None
+        own_conn = conn is None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.row_factory = sqlite3.Row
+            if own_conn:
+                conn = sqlite3.connect(config.DB_PATH)
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.row_factory = sqlite3.Row
             pos = conn.execute("SELECT * FROM v2_positions WHERE id = ?", [position_id]).fetchone()
 
             if not pos:
@@ -263,11 +265,12 @@ class PositionManager:
             conn.execute(
                 """UPDATE v2_positions
                 SET status = 'closed', exit_price = ?, exit_ts = ?,
-                    pnl = ?, resolution_source = ?, updated_at = ?
+                    pnl = COALESCE(pnl, 0) + ?, resolution_source = ?, updated_at = ?
                 WHERE id = ?""",
                 [resolution_price, now, round(pnl, 2), resolution_source, now, position_id],
             )
-            conn.commit()
+            if own_conn:
+                conn.commit()
 
             log.info(
                 "Position resolved: %s %s %s %s → %s, P&L=$%+.0f",
@@ -284,7 +287,7 @@ class PositionManager:
             log.exception("Failed to resolve position %d", position_id)
             return None
         finally:
-            if conn:
+            if own_conn and conn:
                 conn.close()
 
     def check_trailing_exits(self, price_map: dict) -> list[dict]:
@@ -481,7 +484,7 @@ class PositionManager:
                     conn.execute(
                         """UPDATE v2_positions
                         SET status = 'closed', exit_price = ?, exit_ts = ?,
-                            pnl = ?, resolution_source = 'price_resolved', updated_at = ?
+                            pnl = COALESCE(pnl, 0) + ?, resolution_source = 'price_resolved', updated_at = ?
                         WHERE id = ?""",
                         [current_price, now, round(exit_pnl, 2), now, pos["id"]],
                     )
@@ -633,8 +636,8 @@ class PositionManager:
                     won = won_bucket if pos["side"] == "YES" else not won_bucket
                     source = "wu"
 
-                # --- Resolve ---
-                pnl = self.resolve_position(pos["pos_id"], won, resolution_source=source)
+                # --- Resolve (pass conn to avoid nested DB connections) ---
+                pnl = self.resolve_position(pos["pos_id"], won, resolution_source=source, conn=conn)
                 if pnl is not None:
                     resolutions.append(
                         {
@@ -648,6 +651,10 @@ class PositionManager:
                             "resolution_source": source,
                         }
                     )
+
+            # Commit all resolutions in one transaction (resolve_position skips commit with shared conn)
+            if resolutions:
+                conn.commit()
 
         except Exception:
             log.exception("Failed to resolve expired positions")

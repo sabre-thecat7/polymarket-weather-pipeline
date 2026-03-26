@@ -251,7 +251,8 @@ class AsyncCollector(ABC):
         cities = self.get_cities()
         result = CollectionResult(collector=self.name, cities_attempted=len(cities))
         seen: set[str] = set()
-        sem = asyncio.Semaphore(10)  # max 10 concurrent city fetches
+        sem = asyncio.Semaphore(3)  # max 3 concurrent city fetches (avoid 429s)
+        _batch_delay = 1.5  # seconds between semaphore releases
 
         async def _collect_one(city: str) -> None:
             async with sem:
@@ -266,6 +267,8 @@ class AsyncCollector(ABC):
                     msg = f"{city}: {type(e).__name__}: {e}"
                     result.errors.append(msg)
                     log.warning("%s: %s", self.name, msg)
+                finally:
+                    await asyncio.sleep(_batch_delay)
 
         async with httpx.AsyncClient(
             headers={"User-Agent": "polymarket-weather-v2/1.0"},
