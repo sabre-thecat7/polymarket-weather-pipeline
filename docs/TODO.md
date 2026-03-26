@@ -1,12 +1,13 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-23
+> Updated: 2026-03-26
 > Status: Phase 0-1 COMPLETE → V2 Build-Out (Waves 6-9) → Go Live
 > Goal: V2 execution layer with region routing, then small-scale live test, then scale up.
 >
-> **Signal pipeline**: PROVEN. +$31.7K dry P&L, 868 resolved, 25 cities.
-> **Execution pipeline**: V2 Wave 7 COMPLETE. #34 validation running ($1K, 88 positions, +$13 unrealized).
-> **Current phase**: Wave 7 #34 validation (1-week parallel dry-run, check ~Mar 30)
+> **Signal pipeline**: PROVEN. +$31.7K dry P&L, 1,083 resolved, 35 cities.
+> **Execution pipeline**: V2 Wave 7 COMPLETE. #34 validation running ($2.5K, 131 open, 138 closed, +$15 realized).
+> **Current phase**: Wave 7b audit fixes (22 items: #47-68) → then resume #34 validation
+> **BLOCKER**: V2 stalled 28h — Open-Meteo 429 rate limits (#47). Must fix before anything else.
 > **δ calibration**: NYC only (δ=0.500). 24 cities on default δ=0.15. INTL ~5-6 days to calibrate, US ~14 days.
 
 ---
@@ -652,6 +653,71 @@ V2 starts placing dry-run orders alongside V1. Strategy G region routing (OLS-US
 
 ---
 
+## Wave 7b — Audit Fixes (2026-03-26) ✅ COMPLETE
+
+Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed.**
+- Commit: `f854c36` (branch `wave-7b-audit-fixes` → `main`)
+- V2 restarted: CPU 97% → 1.6%, 429 errors eliminated, XGB retrained (35 features)
+- Dashboard updated: responsive layout, positions section, date fix, lead/value columns
+
+### P0 Critical (all fixed)
+- [x] **#47** Rate limit 429s — semaphore 10→3, 1.5s inter-city delay (`collectors/base.py`)
+- [x] **#48** P&L overwrite — `COALESCE(pnl, 0) + ?` in resolve_position + check_price_resolution
+- [x] **#49** OMS bankroll — `effective_bankroll(mode=self.mode)`
+- [x] **#50** Naive datetime — `dt.replace(tzinfo=utc)` before subtraction
+
+### P1 High (all fixed)
+- [x] **#51** Live bankroll — `LIVE_BANKROLL_START` for live mode
+- [x] **#52** SELL orders — parameterized side in `place_order`
+- [x] **#53** XGB race — `deepcopy()` for `_era5_models` isolation
+- [x] **#54** Async I/O — `asyncio.to_thread(_load_deployed_capital)`
+- [x] **#55** Dedup TOCTOU — UNIQUE partial index + INSERT OR IGNORE
+
+### P2 Improvements (all fixed)
+- [x] **#56** Nested connections — `resolve_position(conn=)` parameter
+- [x] **#57** Budget decrement — `city_lead_deployed += size` in loop
+- [x] **#58** Unrealized P&L — mark-to-market via condition_id lookup in daily loss cap
+- [x] **#59** Connection leaks — `try/finally` in check_daily_loss + check_max_positions
+- [x] **#60** Dedup re-entry — exclude filled-but-closed orders
+
+### #61. Fix dashboard timezone mismatch — P2
+- **File**: `dashboard_v2_api.py:485`
+- **Problem**: `/api/risk` uses UTC for "today", risk gate uses ET. Between 00:00-05:00 UTC, shows wrong day's P&L.
+- **Fix**: Standardize on `America/New_York`.
+
+### #62. Fix model_server primary_model routing — P2
+- **File**: `v2/model_server.py:290`
+- **Problem**: Checks global `xgb_loaded()` instead of per-region. US city with only INTL XGB loaded → `RuntimeError`.
+- **Fix**: Check `self._get_xgb_for_city(city) is not None`.
+
+### #63. Fix stale ask price in execution escalation — P2
+- **File**: `v2/execution.py:194`
+- **Problem**: After 60s sleep, escalated order uses original ask price. Market may have moved.
+- **Fix**: Re-fetch bid/ask before escalation.
+
+### #64. Update stale V1 tests — P3
+- **Files**: `tests/test_signals.py`, `tests/test_wave1.py`
+- **Problem**: 4 tests expect old allocations (25 cities) and old bankroll ($10K). Now 35 cities, $2.5K.
+- **Fix**: Update test expectations to match current config.
+
+### #65. Redeem 60 pending winning positions — P3
+- **Command**: `python -m trading.redeem --execute`
+
+### #66. Fix stale live equity snapshot — P3
+- **Problem**: 8.5 days stale. Check equity logging in scheduler.
+
+### #67. Add logging to signal engine silent returns — P3
+- **File**: `v2/signal_engine.py:295,393,520,287`
+- **Problem**: 4 bare returns without logging (avoid-hours, empty buckets, portfolio cap, bad date).
+- **Fix**: Add `log.debug`/`log.warning` before each return.
+
+### #68. Fix dry fill sync httpx blocking event loop — P3
+- **File**: `v2/oms.py:556`
+- **Problem**: `httpx.get()` (synchronous) in async method blocks event loop up to 5s per order.
+- **Fix**: Use `httpx.AsyncClient` with `await`.
+
+---
+
 ## Backlog — Strategy & Model Improvements
 
 ### #38. Implement regional XGB split
@@ -1047,6 +1113,7 @@ They converge at Wave 7 (OMS with region routing) and Wave 9 (go-live).
 | V2 Phase 1 (Infrastructure) | 6 | Wave 5 ✅ COMPLETE (#20-25 all done, validated 2026-03-20) |
 | V2 Phase 2 (Data Layer) | 4 | Wave 6 (#28 ✅ done early, 3 remaining + NWS alerts) |
 | V2 Phase 3 (Execution) | 5 | Wave 7 |
+| Audit Fixes | 22 | Wave 7b (4 P0, 5 P1, 8 P2, 5 P3) — #47-68 |
 | V2 Phase 4 (Observability) | 2 | Wave 8 (#35 partially done: heartbeat, supervisor, health checks) |
 | Go-Live | 1 | Wave 9 |
 | **Total** | **52** | **37 done, 15 remaining** |

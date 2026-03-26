@@ -64,6 +64,7 @@ def effective_bankroll(compounding: bool = None, mode: str = None) -> float:
 
 def _get_realized_pnl(mode: str = "dry") -> float:
     """Sum realized P&L from closed v2_positions, scoped to mode."""
+    conn = None
     try:
         conn = sqlite3.connect(config.DB_PATH)
         conn.execute("PRAGMA busy_timeout=5000")
@@ -71,8 +72,10 @@ def _get_realized_pnl(mode: str = "dry") -> float:
             "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status = 'closed' AND mode = ?",
             [mode],
         ).fetchone()
-        conn.close()
         return row[0] if row else 0.0
     except Exception:
         log.exception("Failed to read realized P&L — using 0")
         return 0.0
+    finally:
+        if conn:
+            conn.close()

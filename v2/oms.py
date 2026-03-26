@@ -490,7 +490,7 @@ class OMS:
                 ],
             )
             conn.commit()
-            if cur.lastrowid == 0:
+            if cur.rowcount == 0:
                 log.debug(
                     "Dedup constraint blocked duplicate: %s %s %s %s",
                     order["city"],

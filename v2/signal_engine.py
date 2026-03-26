@@ -1131,6 +1131,7 @@ class SignalEngine:
         D-0 = lead_hours < 12, D-1 = lead_hours >= 12.
         Uses current trade mode (dry/live) to count only relevant orders.
         """
+        conn = None
         try:
             from v2 import config as v2cfg
 
@@ -1193,11 +1194,13 @@ class SignalEngine:
                 [city, target_date, mode],
             ).fetchone()[0]
 
-            conn.close()
             return total, city_total, d0, d1, city_d0, city_d1, d0_count, d1_count
         except Exception:
             log.exception("Failed to load deployed capital")
             return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
+        finally:
+            if conn:
+                conn.close()
 
     async def _lookup_token_ids_redis(self, city: str, market_date: str) -> dict:
         """Look up token IDs from Redis (fast, <1ms).
