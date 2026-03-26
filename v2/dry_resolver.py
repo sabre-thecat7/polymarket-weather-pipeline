@@ -27,18 +27,21 @@ log = logging.getLogger(__name__)
 
 
 def _bucket_contains_temp(bucket: str, temp: float) -> bool:
-    """Check if a temperature falls within a bucket label (same logic as V1 dry_pnl)."""
-    # "42-43" → 42 <= temp < 44
+    """Check if a temperature falls within a bucket label.
+
+    Aligned with position_manager._check_bucket_match for consistent resolution.
+    """
+    # "42-43" → 42 <= temp <= 43 (inclusive both ends, matches Polymarket bucket semantics)
     m = re.match(r"(-?\d+)-(-?\d+)", bucket)
     if m:
         lo, hi = int(m.group(1)), int(m.group(2))
-        return lo <= temp < hi + 1
+        return lo <= temp <= hi
 
-    # "27°C" → 26.5 <= temp < 27.5
+    # "27°C" → round(temp) == 27 (1°C bucket, matches position_manager)
     m = re.match(r"(-?\d+)°C$", bucket)
     if m:
         val = int(m.group(1))
-        return val - 0.5 <= temp < val + 0.5
+        return round(temp) == val
 
     # "≤35" or "≤9°C"
     m = re.match(r"[≤<=]+(-?\d+)", bucket)
@@ -185,7 +188,7 @@ def resolve_v2_dry_positions(target_date: str | None = None, mode: str = "dry") 
             conn.execute(
                 """UPDATE v2_positions
                 SET status = 'closed', exit_price = ?, exit_ts = ?,
-                    pnl = ?, resolution_source = ?, updated_at = ?
+                    pnl = COALESCE(pnl, 0) + ?, resolution_source = ?, updated_at = ?
                 WHERE id = ?""",
                 [resolution_price, now, round(pnl, 2), resolution_source, now, pos["id"]],
             )
