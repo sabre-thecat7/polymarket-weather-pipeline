@@ -126,6 +126,32 @@ mechanism engaged and captured gains. The remaining 73% behaved like hold (TP ne
 **TP 3x has zero downside** — it only triggers on positions that already ran 3x, and captures
 75% of the gains before a potential pullback.
 
+### Full KPI Comparison (882 orders, 18 dates)
+
+| Metric | HOLD | TP 3x | Delta |
+|--------|------|-------|-------|
+| P&L | +$19,966 | +$77,850 | **+$57,884** |
+| Profit Factor | 1.74 | **8.57** | +6.83 |
+| Sharpe | 0.87 | **2.27** | +1.40 |
+| Max Drawdown | $4,486 | **$547** | -$3,939 (8x less risk) |
+| Win Rate | 51.8% | **72.1%** | +20.3% |
+| Expectancy | $23/trade | **$88/trade** | +$66 |
+| Top 5 concentration | 108% | **47%** | -61% (far less fragile) |
+| Without top 5 | **-$1,501** | **+$41,569** | +$43K (system viable without luck) |
+
+### Lotto Early-Kill Analysis
+
+The concern: TP sells 75% of lotto winners at <$1, leaving upside on the table.
+
+| | Amount |
+|---|--------|
+| Upside left on table (29 lottos sold early) | $16,777 |
+| Downside saved (losers that spiked then crashed) | **$71,921** |
+| **Net** | **+$55,144 (protection is 4.3x the cost)** |
+
+Without TP, the system is -$1,501 excluding top 5 trades. With TP, it's +$41,569.
+TP transforms a luck-dependent system into a broadly profitable one.
+
 ### Decision: IMPLEMENT TP 3x on all three gap segments
 
 The data is conclusive across 18 dates and 821 orders:
