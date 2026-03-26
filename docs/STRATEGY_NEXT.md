@@ -196,18 +196,38 @@ Not weekly — that's too frequent for lotto-driven P&L (one big win skews the s
 
 ---
 
-## DONE: D-0 / D-1 Budget Split — IMPLEMENTED (2026-03-25)
+## DONE: D-0 / D-1 Budget Split — IMPLEMENTED (updated 2026-03-26)
 
 ### Implementation
 
-**Option A chosen**: Separate budgets, 50/50 split (was 60/40, changed 2026-03-25).
+**Budget split updated: 50/50 → 40/60 (D-0/D-1)** on 2026-03-26.
 
 | Control | Value | Location |
 |---|---|---|
-| D-0 budget | 50% of max_portfolio | `signal_engine.py:D0_BUDGET_PCT` |
-| D-1 budget | 50% of max_portfolio | `signal_engine.py:D1_BUDGET_PCT` |
+| D-0 budget | 40% of max_portfolio | `signal_engine.py:D0_BUDGET_PCT` |
+| D-1 budget | 60% of max_portfolio | `signal_engine.py:D1_BUDGET_PCT` |
 | D-0 position cap | 150 | `signal_engine.py:D0_MAX_POSITIONS` |
 | D-1 position cap | 120 | `signal_engine.py:D1_MAX_POSITIONS` |
+
+**Rationale**: D-1 has 2× ROI vs D-0 in both V1 (56.5% vs 25.9%) and V2 (8.9% vs 3.5%). D-1 places orders 24h ahead when market hasn't priced in forecasts. D-0 fires into already-efficient markets.
+
+### D-0 Utilization Assessment — REVIEW BY 2026-04-02
+
+**Observation (2026-03-26)**: D-0 at 14% utilization ($146 / $1,031 budget), D-1 at 94%.
+
+D-0 is starved not by budget or model coverage, but by **dedup** — D-1 orders placed 24h earlier already occupy the same (city, date, bucket, side). D-0 signals are generated (2,994 today) but only 14 became orders (0.5% conversion). International cities DO generate D-0 signals (1,469 today) — it's not a HRRR/model issue.
+
+**Key question**: Is the 14% D-0 utilization costing us money we could be making?
+
+- If D-0 keeps finding +3.5% ROI on the scraps D-1 leaves behind → free incremental profit, current system is optimal
+- If D-0 utilization drops to near-zero with 40/60 split → D-1 is the whole strategy, D-0 is just insurance for late-breaking forecast changes
+- Stacking (D-0 on top of D-1 same bucket) rejected — doubles concentration risk on same binary outcome without diversification benefit
+
+**Check at day 7 (2026-04-02):**
+1. D-0 utilization % and position count
+2. D-0 incremental P&L (on buckets D-1 didn't take)
+3. D-0 ROI vs D-1 ROI (confirm D-1 still dominates)
+4. Whether HRRR D-0 for US cities outperforms non-HRRR D-0 for INTL cities
 
 Per-lead position caps added to prevent over-diversification (was uncapped — D-1 hit 111 positions on Mar 25). Caps are checked before capital budget in `_load_deployed_capital()` (now returns 8-tuple with position counts).
 
