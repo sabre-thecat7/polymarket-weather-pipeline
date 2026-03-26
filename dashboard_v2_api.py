@@ -285,11 +285,14 @@ async def positions(mode: str = "dry"):
     r = _get_redis()
     try:
         rows = conn.execute(
-            """SELECT id, order_id, city, market_date, bucket, side,
-                      entry_price, shares, cost_basis, exit_strategy,
-                      tp_activation, tp_activated, trail_peak, pnl
-            FROM v2_positions WHERE status = 'open' AND mode = ?
-            ORDER BY market_date, city""",
+            """SELECT p.id, p.order_id, p.city, p.market_date, p.bucket, p.side,
+                      p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
+                      p.tp_activation, p.tp_activated, p.trail_peak, p.pnl,
+                      o.lead_hours, o.signal_source
+            FROM v2_positions p
+            LEFT JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.status = 'open' AND p.mode = ?
+            ORDER BY p.market_date, p.city""",
             [mode],
         ).fetchall()
 
@@ -319,6 +322,10 @@ async def positions(mode: str = "dry"):
                 pct_change = round(((current_price - entry) / entry * 100) if entry > 0 else 0, 1)
                 total_unrealized += unrealized
 
+            current_value = (
+                round(current_price * shares, 2) if current_price else round(pos["cost_basis"], 2)
+            )
+            lead = "D-0" if (pos["lead_hours"] or 0) < 12 else "D-1"
             positions.append(
                 {
                     "id": pos["id"],
@@ -330,6 +337,7 @@ async def positions(mode: str = "dry"):
                     "current_price": round(current_price, 3) if current_price else None,
                     "shares": round(shares, 0),
                     "cost_basis": round(pos["cost_basis"], 2),
+                    "current_value": current_value,
                     "unrealized_pnl": unrealized,
                     "pct_change": pct_change,
                     "exit_strategy": pos["exit_strategy"],
@@ -337,6 +345,8 @@ async def positions(mode: str = "dry"):
                     "tp_activated": bool(pos["tp_activated"]),
                     "trail_peak": pos["trail_peak"],
                     "partial_pnl": round(pos["pnl"] or 0, 2),
+                    "lead": lead,
+                    "signal_source": pos["signal_source"] or "ols",
                 }
             )
 

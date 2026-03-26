@@ -39,7 +39,7 @@
         ::-webkit-scrollbar-thumb { background: #252547; border-radius: 3px; }
     </style>
 </head>
-<body class="min-h-screen p-4">
+<body class="min-h-screen p-2 sm:p-4">
     <!-- Header -->
     <div class="flex justify-between items-center mb-6">
         <div>
@@ -53,7 +53,7 @@
     </div>
 
     <!-- KPI Cards -->
-    <div class="grid grid-cols-2 md:grid-cols-5 lg:grid-cols-10 gap-3 mb-6" id="kpi-grid">
+    <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 xl:grid-cols-10 gap-3 mb-6" id="kpi-grid">
         <div class="card p-4" id="kpi-portfolio"><div class="card-header">Portfolio Value</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pnl"><div class="card-header">Realized P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-unrealized"><div class="card-header">Unrealized P&L</div><div class="kpi-value neutral">—</div></div>
@@ -66,8 +66,8 @@
         <div class="card p-4" id="kpi-slippage"><div class="card-header">Ask Spread Saved</div><div class="kpi-value neutral">—</div></div>
     </div>
 
-    <!-- Equity Curve + Risk -->
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 mb-6">
+    <!-- Equity Curve + Risk Gate + Exit Strategy -->
+    <div class="grid grid-cols-1 lg:grid-cols-4 gap-3 mb-6">
         <div class="card p-4 lg:col-span-2">
             <div class="card-header mb-2">Equity Curve</div>
             <canvas id="equity-chart" height="120"></canvas>
@@ -76,41 +76,48 @@
             <div class="card-header mb-3">Risk Gate</div>
             <div id="risk-content" class="space-y-3 text-sm"></div>
         </div>
+        <div class="card p-4">
+            <div class="card-header mb-3">Exit Strategy</div>
+            <div id="exit-content" class="space-y-2"></div>
+            <div class="card-header mt-4 mb-2">Trailing TP</div>
+            <div id="trailing-content" class="space-y-1 text-sm"></div>
+        </div>
     </div>
 
-    <!-- Positions Table + Exit Strategies -->
-    <div class="grid grid-cols-1 lg:grid-cols-4 gap-3 mb-6">
-        <div class="card p-4 lg:col-span-3">
-            <div class="flex justify-between items-center mb-3">
+    <!-- Open Positions (full width, own section) -->
+    <div class="mb-6">
+        <div class="card p-4">
+            <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
                 <div class="card-header">Open Positions <span id="pos-count" class="text-white"></span></div>
-                <div class="text-sm" id="unrealized-total"></div>
+                <div class="flex gap-4 text-sm">
+                    <span id="unrealized-total"></span>
+                    <span>Value: <span id="pos-total-value" class="text-white"></span></span>
+                    <span>Cost: <span id="pos-total-cost" class="text-white"></span></span>
+                </div>
             </div>
             <div class="overflow-x-auto max-h-96 overflow-y-auto">
-                <table class="w-full text-xs">
+                <table class="w-full text-xs min-w-[700px]">
                     <thead class="text-slate-500 sticky top-0 bg-dark-800">
                         <tr>
                             <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortPositions('city')">City ⇅</th>
                             <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortPositions('market_date')">Date ⇅</th>
                             <th class="text-left p-2">Bucket</th>
                             <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('side')">Side ⇅</th>
+                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('lead')">Lead ⇅</th>
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('entry_price')">Entry ⇅</th>
                             <th class="text-right p-2">Current</th>
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('unrealized_pnl')">P&L ⇅</th>
-                            <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('pnl_pct')">% ⇅</th>
+                            <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('pct_change')">% ⇅</th>
                             <th class="text-right p-2">Shares</th>
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('cost_basis')">Cost ⇅</th>
+                            <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('current_value')">Value ⇅</th>
+                            <th class="text-center p-2">Source</th>
                             <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('exit_strategy')">Exit ⇅</th>
                         </tr>
                     </thead>
                     <tbody id="positions-body"></tbody>
                 </table>
             </div>
-        </div>
-        <div class="card p-4">
-            <div class="card-header mb-3">Exit Strategy</div>
-            <div id="exit-content" class="space-y-2"></div>
-            <div class="card-header mt-4 mb-2">Trailing TP</div>
-            <div id="trailing-content" class="space-y-1 text-sm"></div>
         </div>
     </div>
 
@@ -133,8 +140,8 @@
                 <button onclick="filterOrders('xgb')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="xgb">XGB</button>
                 <button onclick="filterOrders('slippage')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="slippage">Has Slippage</button>
             </div>
-            <div class="overflow-y-auto max-h-64">
-                <table class="w-full text-xs">
+            <div class="overflow-x-auto overflow-y-auto max-h-64">
+                <table class="w-full text-xs min-w-[700px]">
                     <thead class="text-slate-500 sticky top-0 bg-dark-800">
                         <tr>
                             <th class="text-left p-1 cursor-pointer hover:text-white" onclick="sortOrders('ts')">Time ⇅</th>
@@ -353,23 +360,34 @@
             return posSortDir * (va - vb);
         });
 
+        // Compute totals
+        const totalValue = data.positions.reduce((s, p) => s + (p.current_value || p.cost_basis), 0);
+        const totalCost = data.positions.reduce((s, p) => s + p.cost_basis, 0);
+        document.getElementById('pos-total-value').textContent = fmt(totalValue);
+        document.getElementById('pos-total-cost').textContent = fmt(totalCost);
+
         const tbody = document.getElementById('positions-body');
         tbody.innerHTML = data.positions.map(p => {
             const plClass = pnlClass(p.unrealized_pnl);
             const exitPill = p.exit_strategy === 'hold'
                 ? '<span class="pill pill-hold">HOLD</span>'
                 : `<span class="pill pill-trail">${p.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}${p.tp_activated ? ' ✦' : ''}</span>`;
+            const leadColor = p.lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
+            const srcPill = p.signal_source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-2 text-white">${p.city}</td>
                 <td class="p-2">${p.market_date.slice(5)}</td>
                 <td class="p-2 font-mono">${p.bucket}</td>
                 <td class="p-2 text-center"><span class="${p.side === 'YES' ? 'positive' : 'text-blue-400'}">${p.side}</span></td>
+                <td class="p-2 text-center ${leadColor}">${p.lead}</td>
                 <td class="p-2 text-right font-mono">${p.entry_price.toFixed(3)}</td>
                 <td class="p-2 text-right font-mono">${p.current_price ? p.current_price.toFixed(3) : '—'}</td>
                 <td class="p-2 text-right font-mono ${plClass}">${fmt(p.unrealized_pnl)}</td>
                 <td class="p-2 text-right font-mono ${plClass}">${fmtPct(p.pct_change)}</td>
                 <td class="p-2 text-right">${p.shares}</td>
                 <td class="p-2 text-right">${fmt(p.cost_basis)}</td>
+                <td class="p-2 text-right font-mono ${pnlClass(p.current_value - p.cost_basis)}">${fmt(p.current_value)}</td>
+                <td class="p-2 text-center">${srcPill}</td>
                 <td class="p-2 text-center">${exitPill}</td>
             </tr>`;
         }).join('');
@@ -519,8 +537,15 @@
             const askClass = o.simulated_fill_price && o.price > 0
                 ? ((o.simulated_fill_price - o.price) / o.price > 0.10 ? 'text-red-400' : 'text-slate-500')
                 : 'text-slate-600';
-            const orderTime = o.ts ? new Date(o.ts.endsWith('Z') ? o.ts : o.ts + 'Z') : null;
-            const timeStr = orderTime ? orderTime.toLocaleString('en-US', {timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false}) : '—';
+            // Normalize ISO timestamp: strip microseconds and handle +00:00 offset for cross-browser compat
+            let tsNorm = o.ts || '';
+            if (tsNorm.includes('+') || tsNorm.includes('-', 10)) {
+                // Has timezone offset — replace +00:00 with Z for Safari compat
+                tsNorm = tsNorm.replace(/\.\d+/, '').replace(/\+00:00$/, 'Z');
+            }
+            if (!tsNorm.endsWith('Z') && !tsNorm.includes('+')) tsNorm += 'Z';
+            const orderTime = tsNorm ? new Date(tsNorm) : null;
+            const timeStr = orderTime && !isNaN(orderTime) ? orderTime.toLocaleString('en-US', {timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false}) : '—';
             const mktDate = o.market_date ? o.market_date.slice(5) : '—';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-1">${timeStr}</td>
