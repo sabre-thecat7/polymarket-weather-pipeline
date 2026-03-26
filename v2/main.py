@@ -106,34 +106,43 @@ async def _position_lifecycle_loop(redis, pos_mgr):
                         except (ValueError, TypeError):
                             pass
 
-            # Check trailing exits + price resolution against live prices
-            # NOTE: SL removed 2026-03-24. Backtested on 5.5M real price snapshots:
-            # SL destroys value on binary markets (prices dip through 30% before resolving).
-            # Hold +$51K vs SL 30% -$23K. Trailing TP alone = +$435K, PF 11.18.
+            # Each operation is independent — isolate errors so one failure
+            # doesn't block the others for this 5-minute cycle.
+
+            # 1. Trailing TP exits
             if price_map:
-                exits = await asyncio.to_thread(pos_mgr.check_trailing_exits, price_map)
-                if exits:
-                    log.info("Trailing TP: %d exits triggered", len(exits))
+                try:
+                    exits = await asyncio.to_thread(pos_mgr.check_trailing_exits, price_map)
+                    if exits:
+                        log.info("Trailing TP: %d exits triggered", len(exits))
+                except Exception:
+                    log.exception("Trailing TP check failed")
 
-                # Price-based resolution: close winners at >=97% market price
-                pr_exits = await asyncio.to_thread(pos_mgr.check_price_resolution, price_map)
-                if pr_exits:
-                    total_pr_pnl = sum(e["pnl"] for e in pr_exits)
-                    log.info(
-                        "Price resolved: %d positions, P&L=$%+.0f", len(pr_exits), total_pr_pnl
-                    )
+                # 2. Price-based resolution: close winners at >=97% market price
+                try:
+                    pr_exits = await asyncio.to_thread(pos_mgr.check_price_resolution, price_map)
+                    if pr_exits:
+                        total_pr_pnl = sum(e["pnl"] for e in pr_exits)
+                        log.info(
+                            "Price resolved: %d positions, P&L=$%+.0f", len(pr_exits), total_pr_pnl
+                        )
+                except Exception:
+                    log.exception("Price resolution check failed")
 
-            # Fetch Polymarket resolutions from Redis (async) before sync resolver
-            pm_resolutions = await _fetch_polymarket_resolutions(redis)
-
-            # Resolve expired positions: Polymarket first, WU fallback
-            resolutions = await asyncio.to_thread(pos_mgr.resolve_expired_positions, pm_resolutions)
-            if resolutions:
-                log.info(
-                    "Position resolver: %d resolved, P&L=$%+.0f",
-                    len(resolutions),
-                    sum(r["pnl"] for r in resolutions),
+            # 3. Resolve expired positions: Polymarket first, WU fallback
+            try:
+                pm_resolutions = await _fetch_polymarket_resolutions(redis)
+                resolutions = await asyncio.to_thread(
+                    pos_mgr.resolve_expired_positions, pm_resolutions
                 )
+                if resolutions:
+                    log.info(
+                        "Position resolver: %d resolved, P&L=$%+.0f",
+                        len(resolutions),
+                        sum(r["pnl"] for r in resolutions),
+                    )
+            except Exception:
+                log.exception("Position resolver failed")
 
         except Exception:
             log.exception("Position lifecycle loop error")

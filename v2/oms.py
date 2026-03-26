@@ -743,7 +743,12 @@ class OMS:
                 book_depth=book_depth,
             )
 
+            # Handle both single (clob_response) and multi-chunk (clob_responses) algos
             clob_response = exec_result.get("clob_response")
+            if not clob_response:
+                # IcebergOrder returns clob_responses (list) — use first successful
+                responses = exec_result.get("clob_responses", [])
+                clob_response = next((r for r in responses if r and r.get("orderID")), None)
             if clob_response and clob_response.get("orderID"):
                 # SENT → ACKED
                 transition(OrderState.SENT, OrderState.ACKED)

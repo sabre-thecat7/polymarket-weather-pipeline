@@ -1228,6 +1228,7 @@ class SignalEngine:
     @staticmethod
     def _lookup_token_ids_sqlite(city: str, market_date: str) -> dict:
         """Fallback: look up token IDs from SQLite when Redis key missing."""
+        conn = None
         try:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
@@ -1240,7 +1241,6 @@ class SignalEngine:
                 ORDER BY fetch_ts DESC""",
                 [city, market_date],
             ).fetchall()
-            conn.close()
             result = {}
             for r in rows:
                 label = r["bucket_label"]
@@ -1254,6 +1254,9 @@ class SignalEngine:
         except Exception:
             log.exception("Failed to look up token IDs for %s %s", city, market_date)
             return {}
+        finally:
+            if conn:
+                conn.close()
 
     async def generate_all_now(self):
         """One-shot: generate signals for all cities and dates. For testing."""

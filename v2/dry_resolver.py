@@ -43,10 +43,10 @@ def _bucket_contains_temp(bucket: str, temp: float) -> bool:
         val = int(m.group(1))
         return round(temp) == val
 
-    # "≤35" or "≤9°C"
+    # "≤35" or "≤9°C" — at or below (aligned with position_manager._check_bucket_match)
     m = re.match(r"[≤<=]+(-?\d+)", bucket)
     if m:
-        return temp < int(m.group(1)) + 1
+        return temp <= int(m.group(1))
 
     # "≥50" or "≥17°C"
     m = re.match(r"[≥>=]+(-?\d+)", bucket)
