@@ -376,6 +376,8 @@ class PositionManager:
                     pullback_threshold = trail_peak * (1 - pullback)
                     if current_price <= pullback_threshold:
                         # TRIGGER: sell take_pct of shares
+                        # Dry mode: fill at mid price (from market snapshot YES price).
+                        # Live mode TODO: route through OMS → exchange for real CLOB fill.
                         shares_to_sell = pos["shares"] * take_pct
                         remaining = pos["shares"] - shares_to_sell
                         sell_revenue = shares_to_sell * current_price

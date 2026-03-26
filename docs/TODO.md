@@ -766,6 +766,19 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 - **Blocked by**: 30+ resolved V2 trades per city (~mid-April)
 - **Details**: `docs/STRATEGY_NEXT.md` tier section
 
+### #66. Trailing TP: order book fill simulation + live SELL routing — P1
+- **Priority**: HIGH — before go-live
+- **File**: `v2/position_manager.py:381`
+- **Problem**: `check_trailing_exits()` computes sell revenue as `shares × current_price` (mid price from snapshot). No order book walk, no bid-side slippage, no actual CLOB order placed.
+- **Dry mode**: Fill at mid price is acceptable (matches entry fill convention). Already documented in code.
+- **Live mode**: Must route SELL through OMS → execution algo → exchange adapter with:
+  - Order book walk for realistic bid-side fill price
+  - Partial fill handling (thin books may not absorb 75% of shares at once)
+  - IcebergOrder for large sells (drip-feed to avoid impact)
+  - Exchange.place_order with side="SELL" (capability added in #52)
+- **Blocked by**: Live mode cutover (#34 validation passing)
+- **Related**: #52 (SELL capability), #41 (slippage-aware execution)
+
 ### #43. Enable 10 new cities at T4
 - **Priority**: MEDIUM
 - **Effort**: 30 min
