@@ -64,9 +64,13 @@ def _check_bucket_match(short_label: str, actual_temp: float, is_celsius: bool) 
 
 EXIT_RULES = {
     # segment_name: (activation_mult, pullback_pct, take_pct)
+    "yes_edge_5_plus": (3.0, 0.15, 0.75),  # YES + edge ≥5% (was 5-10%, ceiling removed)
+    "yes_lotto": (8.0, 0.15, 0.75),  # YES + lotto <10¢ any bucket (was tail-only)
+    "no_core": (1.5, 0.15, 0.75),  # NO + core 10-50¢
+    "no_expensive": (1.2, 0.15, 0.75),  # NO + expensive >50¢ (V1 sim: +$2.7K vs hold)
+    # Legacy names (positions created before this change still reference them)
     "yes_edge_5_10": (3.0, 0.15, 0.75),
     "yes_lotto_tail": (8.0, 0.15, 0.75),
-    "no_core": (1.5, 0.15, 0.75),
 }
 
 # Default: hold to resolution (no trailing TP)
@@ -96,24 +100,28 @@ def classify_exit_segment(side: str, edge: float, price: float, bucket: str) -> 
         bucket: bucket label (e.g., "≥50", "14°C", "42-43")
 
     Returns:
-        Segment name: "yes_edge_5_10", "yes_lotto_tail", "no_core", or "hold"
+        Segment name for EXIT_RULES lookup, or "hold".
     """
     abs_edge = abs(edge) if edge else 0
-    is_tail = bucket.startswith("≤") or bucket.startswith("≥")
     is_lotto = price < 0.10
     is_core = 0.10 <= price < 0.50
+    is_expensive = price > 0.50
 
-    # YES + edge 5-10% → trail 3x
-    if side == "YES" and 0.05 <= abs_edge < 0.10:
-        return "yes_edge_5_10"
+    # YES + lotto (<10¢, any bucket) → trail 8x (highest activation, lottos need room)
+    if side == "YES" and is_lotto:
+        return "yes_lotto"
 
-    # YES + lotto + tail bucket → trail 8x
-    if side == "YES" and is_lotto and is_tail:
-        return "yes_lotto_tail"
+    # YES + edge ≥5% → trail 3x (V1 sim: +$55K vs hold on 882 orders)
+    if side == "YES" and abs_edge >= 0.05:
+        return "yes_edge_5_plus"
 
-    # NO + core → trail 1.5x
+    # NO + core (10-50¢) → trail 1.5x
     if side == "NO" and is_core:
         return "no_core"
+
+    # NO + expensive (>50¢) → trail 1.2x (V1 sim: +$2.7K vs hold on 502 orders)
+    if side == "NO" and is_expensive:
+        return "no_expensive"
 
     return DEFAULT_EXIT
 
