@@ -788,6 +788,112 @@ async def trades(mode: str = "dry"):
         r.close()
 
 
+@app.get("/api/bucket_probs")
+async def bucket_probs(city: str, date: str, mode: str = "dry"):
+    """Bucket probability distribution: model vs market for a city+date."""
+    conn = _get_db()
+    try:
+        from models.signals import _short_label
+
+        # Latest model predictions from v2_signals (most recent per bucket)
+        signal_rows = conn.execute(
+            """SELECT bucket, our_prob, mkt_prob, edge, side, signal_source, ts
+            FROM v2_signals
+            WHERE city = ? AND market_date = ? AND variant IS NULL
+              AND ts = (SELECT MAX(ts) FROM v2_signals
+                        WHERE city = ? AND market_date = ? AND variant IS NULL)
+            ORDER BY our_prob DESC""",
+            [city, date, city, date],
+        ).fetchall()
+
+        model_probs = {}
+        for s in signal_rows:
+            b = s["bucket"]
+            if b not in model_probs:
+                model_probs[b] = {
+                    "our_prob": round(s["our_prob"], 4),
+                    "edge": round(s["edge"], 4),
+                    "side": s["side"],
+                    "source": s["signal_source"],
+                }
+
+        # Latest market prices from snapshots
+        snap_rows = conn.execute(
+            """SELECT bucket_label, yes_price
+            FROM market_snapshots
+            WHERE city = ? AND market_date = ?
+              AND fetch_ts = (SELECT MAX(fetch_ts) FROM market_snapshots
+                              WHERE city = ? AND market_date = ?)
+            ORDER BY yes_price DESC""",
+            [city, date, city, date],
+        ).fetchall()
+
+        market_prices = {}
+        for s in snap_rows:
+            market_prices[_short_label(s["bucket_label"])] = round(s["yes_price"], 4)
+
+        # Active positions
+        pos_rows = conn.execute(
+            """SELECT bucket, side, entry_price, shares, cost_basis, pnl
+            FROM v2_positions
+            WHERE city = ? AND market_date = ? AND mode = ? AND status = 'open'""",
+            [city, date, mode],
+        ).fetchall()
+        positions = {
+            p["bucket"]: {
+                "side": p["side"],
+                "entry": round(p["entry_price"], 3),
+                "shares": round(p["shares"], 0),
+                "cost": round(p["cost_basis"], 2),
+            }
+            for p in pos_rows
+        }
+
+        # Merge all buckets
+        all_buckets = sorted(
+            set(list(market_prices.keys()) + list(model_probs.keys())),
+            key=lambda b: market_prices.get(b, 0),
+            reverse=True,
+        )
+
+        buckets = []
+        for b in all_buckets:
+            mp = model_probs.get(b, {})
+            mkt = market_prices.get(b, 0)
+            # If model has no signal for this bucket, it agrees with market
+            model_p = mp.get("our_prob", mkt)
+            buckets.append(
+                {
+                    "bucket": b,
+                    "model_prob": model_p,
+                    "market_prob": mkt,
+                    "edge": mp.get("edge", 0),
+                    "has_signal": b in model_probs,
+                    "signal_side": mp.get("side"),
+                    "position": positions.get(b),
+                }
+            )
+
+        # Available city+dates for dropdown
+        city_dates = conn.execute(
+            """SELECT DISTINCT city, market_date
+            FROM market_snapshots
+            WHERE fetch_ts >= datetime('now', '-2 days')
+              AND market_date >= date('now')
+            ORDER BY city, market_date""",
+        ).fetchall()
+
+        return {
+            "city": city,
+            "date": date,
+            "buckets": buckets,
+            "signal_ts": signal_rows[0]["ts"] if signal_rows else None,
+            "city_dates": [{"city": r["city"], "date": r["market_date"]} for r in city_dates],
+        }
+    finally:
+        conn.close()
+
+
 @app.get("/api/buckets/{city}/{market_date}")
 async def city_buckets(city: str, market_date: str, mode: str = "dry"):
     """Bucket distribution for a specific city+date with positions overlay."""
