@@ -343,7 +343,10 @@ async def positions(mode: str = "dry"):
                     "exit_strategy": pos["exit_strategy"],
                     "tp_activation": pos["tp_activation"],
                     "tp_activated": bool(pos["tp_activated"]),
-                    "trail_peak": pos["trail_peak"],
+                    "trail_peak": round(pos["trail_peak"], 3) if pos["trail_peak"] else None,
+                    "tp_trigger": round(pos["trail_peak"] * 0.85, 3)
+                    if pos["tp_activated"] and pos["trail_peak"]
+                    else None,
                     "partial_pnl": round(pos["pnl"] or 0, 2),
                     "lead": lead,
                     "signal_source": pos["signal_source"] or "ols",

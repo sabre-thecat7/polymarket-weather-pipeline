@@ -141,6 +141,7 @@
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('current_value')">Value ⇅</th>
                             <th class="text-center p-2">Source</th>
                             <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('exit_strategy')">Exit ⇅</th>
+                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('tp_activated')">TP Status</th>
                         </tr>
                     </thead>
                     <tbody id="positions-body"></tbody>
@@ -398,14 +399,40 @@
         document.getElementById('pos-total-value').textContent = fmtUsd(totalValue);
         document.getElementById('pos-total-cost').textContent = fmtUsd(totalCost);
 
+        // TP summary counts
+        const trailing = data.positions.filter(p => p.tp_activated).length;
+        const armed = data.positions.filter(p => !p.tp_activated && p.exit_strategy !== 'hold' && p.tp_activation).length;
+        const holds = data.positions.filter(p => p.exit_strategy === 'hold').length;
+        const tpPnl = data.positions.reduce((s, p) => s + (p.partial_pnl || 0), 0);
+        let tpSummary = `<span class="text-yellow-400">${trailing} trailing</span> · ${armed} armed · ${holds} hold`;
+        if (tpPnl !== 0) tpSummary += ` · TP locked: <span class="${pnlClass(tpPnl)}">${fmt(tpPnl)}</span>`;
+        document.getElementById('pos-count').innerHTML = `(${data.count}) — ${tpSummary}`;
+
         const tbody = document.getElementById('positions-body');
         tbody.innerHTML = data.positions.map(p => {
             const plClass = pnlClass(p.unrealized_pnl);
             const exitPill = p.exit_strategy === 'hold'
                 ? '<span class="pill pill-hold">HOLD</span>'
-                : `<span class="pill pill-trail">${p.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}${p.tp_activated ? ' ✦' : ''}</span>`;
+                : `<span class="pill pill-trail">${p.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}</span>`;
             const leadColor = p.lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
             const srcPill = p.signal_source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
+            // TP Status: TRAILING (activated), ARMED (has TP but not activated), or blank
+            let tpStatus = '';
+            if (p.tp_activated) {
+                const dist = p.current_price && p.tp_trigger
+                    ? ((p.current_price - p.tp_trigger) / p.current_price * 100).toFixed(0)
+                    : '?';
+                tpStatus = `<span class="text-yellow-400 font-bold">TRAILING</span>`
+                    + `<br><span class="text-xs text-slate-500">peak ${p.trail_peak} → ${p.tp_trigger}</span>`
+                    + `<br><span class="text-xs ${Number(dist) < 5 ? 'text-red-400' : 'text-slate-500'}">${dist}% to trigger</span>`;
+            } else if (p.exit_strategy !== 'hold' && p.tp_activation) {
+                const actPrice = (p.entry_price * p.tp_activation).toFixed(3);
+                tpStatus = `<span class="text-slate-500">ARMED</span>`
+                    + `<br><span class="text-xs text-slate-600">${p.tp_activation}x → ${actPrice}</span>`;
+            }
+            // Partial TP P&L
+            const partialPnl = p.partial_pnl && p.partial_pnl !== 0
+                ? ` <span class="text-yellow-400 text-xs">TP: ${fmt(p.partial_pnl)}</span>` : '';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-2 text-white">${p.city}</td>
                 <td class="p-2">${p.market_date.slice(5)}</td>
@@ -414,13 +441,14 @@
                 <td class="p-2 text-center ${leadColor}">${p.lead}</td>
                 <td class="p-2 text-right font-mono">${p.entry_price.toFixed(3)}</td>
                 <td class="p-2 text-right font-mono">${p.current_price ? p.current_price.toFixed(3) : '—'}</td>
-                <td class="p-2 text-right font-mono ${plClass}">${fmt(p.unrealized_pnl)}</td>
+                <td class="p-2 text-right font-mono ${plClass}">${fmt(p.unrealized_pnl)}${partialPnl}</td>
                 <td class="p-2 text-right font-mono ${plClass}">${fmtPct(p.pct_change)}</td>
                 <td class="p-2 text-right">${p.shares}</td>
                 <td class="p-2 text-right">${fmtUsd(p.cost_basis)}</td>
                 <td class="p-2 text-right font-mono ${pnlClass(p.current_value - p.cost_basis)}">${fmtUsd(p.current_value)}</td>
                 <td class="p-2 text-center">${srcPill}</td>
                 <td class="p-2 text-center">${exitPill}</td>
+                <td class="p-2 text-center text-xs">${tpStatus}</td>
             </tr>`;
         }).join('');
     }
