@@ -76,11 +76,13 @@ EXIT_RULES = {
 # Default: hold to resolution (no trailing TP)
 DEFAULT_EXIT = "hold"
 
-# Stop-loss: DISABLED — backtested on real price paths (5.5M snapshots, 7 dates),
-# SL destroys value on binary markets. Prices dip through 30% before resolving to $1.
-# SL 30% post-peak: -$23K vs hold +$51K. Every variant is negative.
-# See simulation results 2026-03-24.
-# STOP_LOSS_PCT = 0.30
+# Stop-loss: DISABLED for most segments. Shallow SL (<50%) destroys value — binary markets
+# dip through 30% before resolving to $1. SL 30%: -$23K vs hold +$51K.
+#
+# EXCEPTION: Deep SL (80%) on NO expensive only. V1 sim (565 orders):
+# SL 80% kills only 3% of winners (11/415) while saving all 140 losers. Net +$482.
+# At 80% loss, NO token is at ~14¢ (YES at 86%) — the position is almost certainly dead.
+NO_EXPENSIVE_SL_PCT = 0.80  # Only for no_expensive segment
 
 # Price-based resolution: close winners early when market price confirms outcome
 # YES token >= this → treat as won. NO token <= (1 - this) → treat as won.
@@ -439,6 +441,95 @@ class PositionManager:
         finally:
             if conn:
                 conn.close()
+
+    def check_deep_stop_loss(self, price_map: dict) -> list[dict]:
+        """Check NO expensive positions for deep stop-loss (80% loss from entry).
+
+        Only applies to no_expensive segment. At 80% loss, the NO token is ~14¢
+        (YES at 86%) — position is almost certainly dead. V1 sim: kills 3% of
+        winners, saves all losers, net +$482 on 565 orders.
+
+        Args:
+            price_map: {(city, market_date, bucket_short): current_yes_price}
+
+        Returns:
+            List of SL exit events.
+        """
+        conn = None
+        exits = []
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+
+            positions = conn.execute(
+                """SELECT * FROM v2_positions
+                WHERE status = 'open' AND mode = ?
+                  AND exit_strategy IN ('no_expensive')""",
+                [self.mode],
+            ).fetchall()
+
+            now = datetime.now(timezone.utc).isoformat()
+
+            for pos in positions:
+                key = (pos["city"], pos["market_date"], pos["bucket"])
+                current_yes = price_map.get(key)
+                if current_yes is None:
+                    continue
+
+                current_price = 1.0 - current_yes  # NO token price
+                entry = pos["entry_price"]
+
+                # Deep SL: position lost 80%+ of entry value
+                if current_price <= entry * (1 - NO_EXPENSIVE_SL_PCT):
+                    shares = pos["shares"]
+                    cost = pos["cost_basis"]
+                    # Dry mode: fill at mid price
+                    sl_pnl = (current_price * shares) - cost
+
+                    conn.execute(
+                        """UPDATE v2_positions
+                        SET status = 'closed', exit_price = ?, exit_ts = ?,
+                            pnl = COALESCE(pnl, 0) + ?, resolution_source = 'stop_loss',
+                            updated_at = ?
+                        WHERE id = ?""",
+                        [current_price, now, round(sl_pnl, 2), now, pos["id"]],
+                    )
+
+                    exits.append(
+                        {
+                            "position_id": pos["id"],
+                            "city": pos["city"],
+                            "market_date": pos["market_date"],
+                            "bucket": pos["bucket"],
+                            "side": pos["side"],
+                            "entry_price": entry,
+                            "exit_price": current_price,
+                            "pnl": round(sl_pnl, 2),
+                            "resolution": "stop_loss",
+                        }
+                    )
+
+                    log.warning(
+                        "DEEP SL EXIT: %s %s %s NO — entry=%.3f exit=%.3f (-%d%%), P&L=$%+.0f",
+                        pos["city"],
+                        pos["market_date"],
+                        pos["bucket"],
+                        entry,
+                        current_price,
+                        NO_EXPENSIVE_SL_PCT * 100,
+                        sl_pnl,
+                    )
+
+            conn.commit()
+
+        except Exception:
+            log.exception("Failed to check deep stop-loss")
+        finally:
+            if conn:
+                conn.close()
+
+        return exits
 
         return exits
 

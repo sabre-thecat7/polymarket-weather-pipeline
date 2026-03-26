@@ -16,8 +16,9 @@
 | Trailing TP | 3 segments (yes_edge_5_10 3x, yes_lotto_tail 8x, no_core 1.5x) | Live | +$435K vs hold +$51K on real price paths |
 | Price resolution | Close winners at ≥97% market price | Live | Frees capital without waiting for WU |
 | H2P cap | 36 hours max | Live | 36h+ = -$9.5/trade on 125 orders |
-| SL | **REMOVED** | Removed | 5.5M snapshots: every SL variant negative |
-| Budget | 80% portfolio cap, 50/50 D-0/D-1 split, per-lead position caps (D-0: 150, D-1: 120) | Live | Implemented 2026-03-25 |
+| SL (shallow) | **REMOVED** | Removed | 5.5M snapshots: every SL <50% variant negative |
+| SL (deep 80%) | **NO expensive only** | Live (2026-03-26) | V1 sim 565 orders: kills 3% winners, saves all losers, net +$482 |
+| Budget | 80% portfolio cap, 40/60 D-0/D-1 split, per-lead position caps (D-0: 150, D-1: 120) | Live | Updated 2026-03-26 |
 
 ---
 
@@ -166,6 +167,39 @@ The data is conclusive across 18 dates and 821 orders:
 3. Add `no_expensive` segment: NO + entry >50¢ → 1.5x activation (same as no_core)
 
 ### Status: DATA CONFIRMS. Ready to implement when approved.
+
+---
+
+## Deep Stop-Loss: NO Expensive 80% — IMPLEMENTED (2026-03-26)
+
+### Rationale
+
+Shallow SL (<50%) destroys value on binary markets — 82% of winners temporarily dip 10%+
+before recovering to $1. But at **80% loss**, the position is essentially dead (NO token at
+~14¢ = YES at 86%). Only 3% of winners (11/415) ever dip that deep.
+
+### V1 Simulation (565 orders)
+
+| SL Level | P&L | vs Hold | Winners Killed |
+|----------|-----|---------|---------------|
+| 10% | -$6,123 | -$5,130 | 341 (82%) |
+| 30% | -$5,010 | -$4,017 | 194 (47%) |
+| 50% | -$1,452 | -$459 | 51 (12%) |
+| **80%** | **-$511** | **+$482** | **11 (3%)** |
+| Hold | -$993 | baseline | — |
+
+### Implementation
+- `NO_EXPENSIVE_SL_PCT = 0.80` in `v2/position_manager.py`
+- `check_deep_stop_loss()` runs every 5 min in lifecycle loop
+- Only applies to `no_expensive` segment (NO + entry ≥50¢)
+- Closes position at current price, resolution_source='stop_loss'
+- Dashboard shows SL badge on closed trades
+
+### Monitor at April 2 Review
+- How many SL exits fired?
+- Did any SL'd position subsequently recover (false positive)?
+- Net P&L impact vs simulated hold
+- Compare V2 SL results to V1 simulation expectations
 
 ---
 
