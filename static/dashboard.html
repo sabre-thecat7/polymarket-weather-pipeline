@@ -89,10 +89,15 @@
         <div class="card p-4">
             <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
                 <div class="card-header">Bucket Probability Distribution</div>
-                <div class="flex gap-2 items-center">
+                <div class="flex gap-2 items-center flex-wrap">
                     <select id="bp-city" class="bg-dark-700 text-white text-xs rounded px-2 py-1 border border-dark-700"></select>
                     <select id="bp-date" class="bg-dark-700 text-white text-xs rounded px-2 py-1 border border-dark-700"></select>
-                    <span class="text-xs text-slate-500" id="bp-signal-ts"></span>
+                    <div class="flex gap-1" id="bp-lead-btns">
+                        <button onclick="setBpLead('all')" class="px-2 py-0.5 text-xs rounded bg-indigo-600 text-white bp-lead-btn" data-lead="all">All</button>
+                        <button onclick="setBpLead('d0')" class="px-2 py-0.5 text-xs rounded bg-dark-700 text-slate-400 bp-lead-btn" data-lead="d0">D-0</button>
+                        <button onclick="setBpLead('d1')" class="px-2 py-0.5 text-xs rounded bg-dark-700 text-slate-400 bp-lead-btn" data-lead="d1">D-1</button>
+                    </div>
+                    <span class="text-xs" id="bp-signal-ts"></span>
                 </div>
             </div>
             <canvas id="bucket-chart" height="100"></canvas>
@@ -744,10 +749,25 @@
     // ── Bucket Probability Distribution ─────────────────────
     let bucketChart = null;
     let bpInitialized = false;
+    let bpLead = 'all';
+
+    function setBpLead(lead) {
+        bpLead = lead;
+        document.querySelectorAll('.bp-lead-btn').forEach(b => {
+            b.classList.toggle('bg-indigo-600', b.dataset.lead === lead);
+            b.classList.toggle('text-white', b.dataset.lead === lead);
+            b.classList.toggle('bg-dark-700', b.dataset.lead !== lead);
+            b.classList.toggle('text-slate-400', b.dataset.lead !== lead);
+        });
+        loadBucketProbs(
+            document.getElementById('bp-city').value,
+            document.getElementById('bp-date').value
+        );
+    }
 
     async function loadBucketProbs(city, date) {
         try {
-            const data = await fetch(`/api/bucket_probs?city=${encodeURIComponent(city)}&date=${date}`).then(r => r.json());
+            const data = await fetch(`/api/bucket_probs?city=${encodeURIComponent(city)}&date=${date}&lead=${bpLead}`).then(r => r.json());
 
             // Populate dropdowns on first load
             if (!bpInitialized && data.city_dates && data.city_dates.length > 0) {
@@ -767,6 +787,16 @@
             document.getElementById('bp-signal-ts').innerHTML = data.signal_ts
                 ? `<span class="pill ${data.signal_source === 'xgb' ? 'pill-xgb' : 'pill-ols'}">${srcLabel}</span> ${leadLabel} <span class="text-slate-500">${tsLabel} ET</span>`
                 : '<span class="text-slate-500">No signals</span>';
+
+            // Dim lead buttons that have no data
+            if (data.leads_available) {
+                document.querySelectorAll('.bp-lead-btn').forEach(b => {
+                    const lk = b.dataset.lead;
+                    const avail = lk === 'all' || data.leads_available.includes(lk);
+                    b.style.opacity = avail ? '1' : '0.3';
+                    b.disabled = !avail;
+                });
+            }
 
             const labels = data.buckets.map(b => b.bucket);
             const modelData = data.buckets.map(b => b.model_prob * 100);

@@ -789,19 +789,30 @@ async def trades(mode: str = "dry"):
 
 
 @app.get("/api/bucket_probs")
-async def bucket_probs(city: str, date: str, mode: str = "dry"):
-    """Bucket probability distribution: model vs market for a city+date."""
+async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry"):
+    """Bucket probability distribution: model vs market for a city+date.
+
+    Args:
+        lead: "d0" (lead_hours < 12), "d1" (lead_hours >= 12), or "all" (latest)
+    """
     conn = _get_db()
     try:
         from models.signals import _short_label
 
-        # Latest model predictions from v2_signals (most recent per bucket)
+        # Lead filter for signals
+        lead_filter = ""
+        if lead == "d0":
+            lead_filter = "AND lead_hours < 12"
+        elif lead == "d1":
+            lead_filter = "AND lead_hours >= 12"
+
+        # Latest model predictions from v2_signals (most recent per bucket, filtered by lead)
         signal_rows = conn.execute(
-            """SELECT bucket, our_prob, mkt_prob, edge, side, signal_source, ts
+            f"""SELECT bucket, our_prob, mkt_prob, edge, side, signal_source, lead_hours, ts
             FROM v2_signals
-            WHERE city = ? AND market_date = ? AND variant IS NULL
+            WHERE city = ? AND market_date = ? AND variant IS NULL {lead_filter}
               AND ts = (SELECT MAX(ts) FROM v2_signals
-                        WHERE city = ? AND market_date = ? AND variant IS NULL)
+                        WHERE city = ? AND market_date = ? AND variant IS NULL {lead_filter})
             ORDER BY our_prob DESC""",
             [city, date, city, date],
         ).fetchall()
@@ -832,14 +843,21 @@ async def bucket_probs(city: str, date: str, mode: str = "dry"):
         for s in snap_rows:
             market_prices[_short_label(s["bucket_label"])] = round(s["yes_price"], 4)
 
-        # Active positions with order-time edge and market context
+        # Active positions with order-time edge and market context (filtered by lead)
+        pos_lead_filter = ""
+        if lead == "d0":
+            pos_lead_filter = "AND o.lead_hours < 12"
+        elif lead == "d1":
+            pos_lead_filter = "AND o.lead_hours >= 12"
+
         pos_rows = conn.execute(
-            """SELECT p.bucket, p.side, p.entry_price, p.shares, p.cost_basis, p.pnl,
+            f"""SELECT p.bucket, p.side, p.entry_price, p.shares, p.cost_basis, p.pnl,
                       o.edge as entry_edge, o.price as signal_price, o.lead_hours,
                       o.created_at as order_ts
             FROM v2_positions p
             JOIN v2_orders o ON o.id = p.order_id
-            WHERE p.city = ? AND p.market_date = ? AND p.mode = ? AND p.status = 'open'""",
+            WHERE p.city = ? AND p.market_date = ? AND p.mode = ? AND p.status = 'open'
+              {pos_lead_filter}""",
             [city, date, mode],
         ).fetchall()
         positions = {}
@@ -920,12 +938,20 @@ async def bucket_probs(city: str, date: str, mode: str = "dry"):
 
         # Determine model source and lead from signals
         signal_source = signal_rows[0]["signal_source"] if signal_rows else None
-        # Lead: check if any position has lead info, or infer from signal timing
-        lead = None
-        for p in positions.values():
-            lead = p.get("lead")
-            if lead:
-                break
+        signal_lead_hours = signal_rows[0]["lead_hours"] if signal_rows else None
+        signal_lead = (
+            ("D-0" if signal_lead_hours is not None and signal_lead_hours < 12 else "D-1")
+            if signal_lead_hours is not None
+            else None
+        )
+
+        # Which leads have data for this city+date?
+        available_leads = conn.execute(
+            """SELECT DISTINCT CASE WHEN lead_hours < 12 THEN 'd0' ELSE 'd1' END as lk
+            FROM v2_signals
+            WHERE city = ? AND market_date = ? AND variant IS NULL""",
+            [city, date],
+        ).fetchall()
 
         return {
             "city": city,
@@ -933,7 +959,9 @@ async def bucket_probs(city: str, date: str, mode: str = "dry"):
             "buckets": buckets,
             "signal_ts": signal_rows[0]["ts"] if signal_rows else None,
             "signal_source": signal_source,
-            "lead": lead,
+            "lead": signal_lead,
+            "lead_filter": lead,
+            "leads_available": [r["lk"] for r in available_leads],
             "city_dates": [{"city": r["city"], "date": r["market_date"]} for r in city_dates],
         }
     finally:
