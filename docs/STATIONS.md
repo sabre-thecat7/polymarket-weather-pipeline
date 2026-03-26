@@ -1,8 +1,8 @@
 # City & Station Reference
 
-> 35 cities configured. 25 active (trading). 10 collecting data.
+> 35 cities configured. All 35 active (trading via V2).
 > All markets resolve via **Weather Underground** historical max temperature.
-> Updated: 2026-03-23
+> Updated: 2026-03-26
 
 ---
 

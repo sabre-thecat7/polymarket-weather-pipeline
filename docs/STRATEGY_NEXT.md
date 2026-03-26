@@ -1,7 +1,7 @@
 # Strategy — Current + Pending Analysis
 
-> Updated: 2026-03-25
-> Status: Live strategy validated. Budget split 50/50 + per-lead position caps implemented. Pending: seasonal bias correction, Kelly edge cap, regional XGB split, conformal prediction.
+> Updated: 2026-03-26
+> Status: Live strategy validated. Budget split 40/60 (D-0/D-1). 30 audit bugs fixed (wave 7b). V1 collectors disabled. ICON-EU added to Tel Aviv + Ankara. Pending: seasonal bias correction, Kelly edge cap, conformal prediction promotion.
 
 ---
 
