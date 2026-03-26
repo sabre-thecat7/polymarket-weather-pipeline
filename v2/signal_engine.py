@@ -462,9 +462,9 @@ class SignalEngine:
         is_intl = _is_international(city)
 
         # P5: Portfolio + city budget gates (DB-backed, survives restarts)
-        # D-0/D-1 budget split: 50/50 (was 60/40, changed 2026-03-25)
-        D0_BUDGET_PCT = 0.50
-        D1_BUDGET_PCT = 0.50
+        # D-0/D-1 budget split: 40/60 — D-1 has 2x ROI vs D-0 (V1: 56% vs 26%, V2: 8.9% vs 3.5%)
+        D0_BUDGET_PCT = 0.40
+        D1_BUDGET_PCT = 0.60
 
         max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
         # Per-lead position count caps (prevents over-diversification)
