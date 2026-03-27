@@ -2,7 +2,7 @@
 
 import pytest
 
-from utils import alpha_sizing_multiplier, correct_metar_bias
+from utils import alpha_sizing_multiplier, correct_metar_bias, parse_short_bucket
 
 
 class TestMetarBiasCorrection:
@@ -69,6 +69,45 @@ class TestAlphaSizingMultiplier:
     def test_boundary_070(self):
         """Alpha exactly 0.7 → 1.0x (blended zone, not morning)."""
         assert alpha_sizing_multiplier(0.7) == 1.0
+
+
+class TestParseShortBucket:
+    """Test short bucket label parser used by HRRR/running-max re-evaluation."""
+
+    def test_us_range(self):
+        assert parse_short_bucket("72-73") == (72.0, 74.0)
+
+    def test_us_range_high(self):
+        assert parse_short_bucket("84-85") == (84.0, 86.0)
+
+    def test_intl_exact(self):
+        assert parse_short_bucket("15°C") == (15.0, 16.0)
+
+    def test_intl_upper(self):
+        lo, hi = parse_short_bucket("≥28°C")
+        assert lo == 28.0
+        assert hi == 100.0
+
+    def test_intl_lower(self):
+        lo, hi = parse_short_bucket("≤32°C")
+        assert lo == -50.0
+        assert hi == 33.0
+
+    def test_us_upper(self):
+        lo, hi = parse_short_bucket("≥74")
+        assert lo == 74.0
+        assert hi == 200.0
+
+    def test_us_lower(self):
+        lo, hi = parse_short_bucket("≤71")
+        assert lo == -50.0
+        assert hi == 72.0
+
+    def test_unparseable(self):
+        assert parse_short_bucket("unknown") == (0.0, 0.0)
+
+    def test_empty(self):
+        assert parse_short_bucket("") == (0.0, 0.0)
 
 
 class TestBiasImpactOnBucket:

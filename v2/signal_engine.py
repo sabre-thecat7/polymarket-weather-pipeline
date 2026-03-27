@@ -179,10 +179,13 @@ class SignalEngine:
 
     async def run(self, bus):
         """Subscribe to events and generate signals on triggers."""
+        hrrr_cities = [
+            c for c, cfg in config.CITIES.items() if "ncep_hrrr_conus" in cfg.get("nwp_models", [])
+        ]
         streams = (
             [v2cfg.STREAM_FORECAST.format(city=city) for city in config.CITIES]
             + [v2cfg.STREAM_STATION.format(city=city) for city in config.CITIES]
-            + [v2cfg.STREAM_HRRR.format(city=city) for city in config.CITIES]
+            + [v2cfg.STREAM_HRRR.format(city=city) for city in hrrr_cities]
         )
 
         log.info("Signal engine subscribing to %d streams", len(streams))
@@ -256,6 +259,8 @@ class SignalEngine:
                     await self._generate_signals(city, today_str, "hrrr_update")
                 except Exception:
                     log.exception("HRRR signal generation failed: %s %s", city, today_str)
+                # Also update regular debounce so the for-loop below skips today
+                self._last_run[f"{city}:{today_str}"] = now_ts
                 try:
                     await self._re_evaluate_positions_hrrr(city, today_str, data)
                 except Exception:
@@ -824,8 +829,6 @@ class SignalEngine:
         """
         import sqlite3
 
-        from collectors.db import get_db
-
         new_high = hrrr_data.get("new_high_f")
         old_high = hrrr_data.get("old_high_f")
         delta = hrrr_data.get("delta_f", "?")
@@ -835,9 +838,14 @@ class SignalEngine:
             return
 
         # Load open positions for this city-date
+        db_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data",
+            "weather_trading.db",
+        )
         conn = None
         try:
-            conn = sqlite3.connect(get_db())
+            conn = sqlite3.connect(db_path)
             conn.row_factory = sqlite3.Row
             positions = conn.execute(
                 """SELECT p.id, p.bucket, p.side, p.entry_price, o.edge as original_edge,
@@ -869,13 +877,13 @@ class SignalEngine:
             side = pos["side"]
             original_edge = pos["original_edge"] or 0
 
-            # Parse bucket boundaries to check against HRRR forecast
-            from models.signals import parse_bucket_boundaries
+            # Parse bucket boundaries from short label
+            from utils import parse_short_bucket
 
-            bounds = parse_bucket_boundaries(bucket)
-            if not bounds:
+            lo, hi = parse_short_bucket(bucket)
+            if lo == 0.0 and hi == 0.0:
+                log.warning("HRRR re-eval: unparseable bucket '%s' for pos#%d", bucket, pos["id"])
                 continue
-            lo, hi = bounds
 
             # Check if HRRR forecast invalidates this position
             # YES position: we want the actual to land IN this bucket

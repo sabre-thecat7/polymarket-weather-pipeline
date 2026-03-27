@@ -37,6 +37,60 @@ def is_celsius_city(city: str) -> bool:
 # ── Parsing helpers ────────────────────────────────────────────────────
 
 
+def parse_short_bucket(bucket: str) -> tuple[float, float]:
+    """Parse short bucket label (e.g., '72-73', '15°C', '≥28°C', '≤32°C') to (lo, hi).
+
+    Used by HRRR/running-max position re-evaluation where only the short label
+    is stored in v2_positions/v2_orders. Returns (0.0, 0.0) if unparseable.
+
+    Examples:
+        '72-73' → (72.0, 74.0)  # US 2°F range
+        '15°C' → (15.0, 16.0)   # INTL 1°C range
+        '≥28°C' → (28.0, 100.0) # INTL upper bound
+        '≤32°C' → (-50.0, 33.0) # INTL lower bound
+        '84-85' → (84.0, 86.0)  # US 2°F range
+    """
+    import re
+
+    b = bucket.strip()
+
+    # US range: "72-73" → (72, 74)
+    m = re.match(r"^(\d+)-(\d+)$", b)
+    if m:
+        lo = float(m.group(1))
+        hi = float(m.group(2)) + 1  # e.g., 72-73 means [72, 74)
+        return (lo, hi)
+
+    # INTL exact: "15°C" → (15, 16)
+    m = re.match(r"^(\d+)°C$", b)
+    if m:
+        lo = float(m.group(1))
+        return (lo, lo + 1)
+
+    # INTL upper bound: "≥28°C" → (28, 100) — must check °C first
+    m = re.match(r"^[≥>=]+\s*(\d+)°C$", b)
+    if m:
+        return (float(m.group(1)), 100.0)
+
+    # INTL lower bound: "≤32°C" → (-50, 33)
+    m = re.match(r"^[≤<=]+\s*(\d+)°C$", b)
+    if m:
+        return (-50.0, float(m.group(1)) + 1)
+
+    # US upper bound: "≥74" → (74, 200) — no °C suffix
+    m = re.match(r"^[≥>=]+\s*(\d+)$", b)
+    if m:
+        return (float(m.group(1)), 200.0)
+
+    # US lower bound: "≤71" → (-50, 72)
+    m = re.match(r"^[≤<=]+\s*(\d+)$", b)
+    if m:
+        return (-50.0, float(m.group(1)) + 1)
+
+    log.warning("parse_short_bucket: unparseable bucket '%s'", bucket)
+    return (0.0, 0.0)
+
+
 def parse_float(val):
     """Safely parse a value to float. Returns None for None, '', or 'M' (IEM missing)."""
     if val is None or val == "" or val == "M":

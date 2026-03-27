@@ -16,7 +16,7 @@ Data-driven design decisions (from 12,827 consecutive HRRR pairs):
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -24,6 +24,7 @@ import redis.asyncio as aioredis
 
 import config as app_cfg
 from utils import add_open_meteo_key
+from v2 import config as v2cfg
 from v2.event_bus import EventBus
 
 log = logging.getLogger(__name__)
@@ -44,7 +45,6 @@ HRRR_ACTIVE_END_UTC = 23
 
 # Redis key for HRRR cached values
 KEY_HRRR = "pm:hrrr:{city}:{date}"
-STREAM_HRRR = "pm:stream:hrrr:{city}"
 TTL_HRRR = 7200  # 2 hours
 
 # HRRR model name on Open-Meteo
@@ -108,7 +108,7 @@ class HrrrWatcher:
                         microsecond=0,
                     )
                     if next_active <= now:
-                        next_active = next_active.replace(day=now.day + 1)
+                        next_active += timedelta(days=1)
                     sleep_s = (next_active - now).total_seconds()
                     log.debug(
                         "HrrrWatcher: outside active hours (%02d UTC), sleeping %.0fs",
@@ -265,7 +265,7 @@ class HrrrWatcher:
 
         # Publish hrrr_update event
         try:
-            stream = STREAM_HRRR.format(city=city)
+            stream = v2cfg.STREAM_HRRR.format(city=city)
             await self._bus.publish(
                 stream,
                 {
