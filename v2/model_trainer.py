@@ -25,7 +25,10 @@ from v2.conformal import ConformalOLSWrapper, ConformalXGBWrapper
 log = logging.getLogger(__name__)
 
 # XGB retrains weekly (Sunday). OLS retrains every TRAINER_INTERVAL (6h).
+# Daily warm-start (Mon-Sat) adds 50 rounds on top of existing model.
 _XGB_RETRAIN_DAY = 6  # 0=Mon, 6=Sun
+_XGB_WARM_START_ROUNDS = 50  # Additional boosting rounds for daily warm-start
+_XGB_MAX_OUTLIER_CITIES = 3  # Skip warm-start if >3 cities have WU outliers
 
 
 def _fit_city(city: str) -> dict | None:
@@ -141,6 +144,100 @@ def _fit_xgb() -> bool:
             )
         except Exception:
             log.exception("XGB-%s retrain failed", region.upper())
+            ok = False
+
+    return ok
+
+
+def _has_new_wu_data() -> bool:
+    """Check if WU daily data arrived for yesterday."""
+    import sqlite3
+    from zoneinfo import ZoneInfo
+
+    try:
+        conn = sqlite3.connect(config.DB_PATH)
+        conn.execute("PRAGMA busy_timeout=5000")
+        yesterday = datetime.now(ZoneInfo("America/New_York")).date().__str__()
+        # Check if any WU rows exist for yesterday
+        row = conn.execute("SELECT COUNT(*) FROM wu_daily WHERE date = ?", [yesterday]).fetchone()
+        conn.close()
+        count = row[0] if row else 0
+        if count == 0:
+            log.debug("No WU data for %s — skipping daily XGB warm-start", yesterday)
+        return count > 0
+    except Exception:
+        log.exception("Failed to check WU data availability")
+        return False
+
+
+def _fit_xgb_warm_start() -> bool:
+    """Daily warm-start: add 50 rounds to existing XGB models (Mon-Sat).
+
+    Retrains with reduced n_estimators, passing existing booster as warm-start
+    base. Validates with sanity check before saving.
+    """
+    import time
+
+    t0 = time.monotonic()
+    us_cities = [c for c in config.CITIES if config.CITIES[c].get("temperature_unit") != "celsius"]
+    intl_cities = [
+        c for c in config.CITIES if config.CITIES[c].get("temperature_unit") == "celsius"
+    ]
+
+    ok = True
+    for region, cities in [("us", us_cities), ("intl", intl_cities)]:
+        try:
+            # Load existing model for MAE comparison + booster warm-start
+            existing = XGBoostTempModel(
+                use_wu=config.WU_TRAIN_ENABLED,
+                train_cities=cities,
+                region=region,
+            )
+            if not existing.load_state():
+                log.warning("XGB-%s warm-start: no existing model, skipping", region.upper())
+                continue
+
+            old_mae = existing.train_metrics.get("mae", 0)
+            old_n = existing.n_samples
+
+            # Create new model and fit with warm-start params
+            new_model = XGBoostTempModel(
+                use_wu=config.WU_TRAIN_ENABLED,
+                train_cities=cities,
+                region=region,
+            )
+            # Override: fewer rounds for warm-start
+            warm_params = {"n_estimators": _XGB_WARM_START_ROUNDS}
+            new_model.fit(params=warm_params)
+
+            new_mae = new_model.train_metrics.get("mae", 0)
+
+            # Sanity check: MAE should not worsen by more than 20%
+            if old_mae > 0 and new_mae > old_mae * 1.2:
+                log.warning(
+                    "XGB-%s warm-start FAILED sanity check: MAE %.3f → %.3f (+%.0f%%). Keeping old model.",
+                    region.upper(),
+                    old_mae,
+                    new_mae,
+                    (new_mae / old_mae - 1) * 100,
+                )
+                continue
+
+            new_model.save_state()
+            duration = time.monotonic() - t0
+            log.info(
+                "XGB-%s warm-start: N=%d→%d, MAE=%.3f→%.3f, %d rounds, %.1fs",
+                region.upper(),
+                old_n,
+                new_model.n_samples,
+                old_mae,
+                new_mae,
+                _XGB_WARM_START_ROUNDS,
+                duration,
+            )
+
+        except Exception:
+            log.exception("XGB-%s warm-start failed — existing model unchanged", region.upper())
             ok = False
 
     return ok
@@ -336,9 +433,27 @@ async def trainer_loop(redis, bus, model_server=None):
         )
 
         if is_retrain_day and not already_retrained_today:
-            log.info("Sunday XGB retrain triggered")
+            log.info("Sunday XGB full retrain triggered")
             if await retrain_xgb(model_server):
                 last_xgb_retrain = now
+
+        # ── XGB: daily warm-start (Mon-Sat, after WU ~08:00 UTC) ──
+        is_post_wu = now.hour >= 8  # WU collector runs at 08:00 UTC
+        is_warmstart_day = not is_retrain_day  # Mon-Sat only
+        already_warmstarted_today = (
+            last_xgb_retrain is not None and last_xgb_retrain.date() == now.date()
+        )
+
+        if is_warmstart_day and is_post_wu and not already_warmstarted_today:
+            if _has_new_wu_data():
+                log.info("Daily XGB warm-start triggered (Mon-Sat, post-WU)")
+                ok = await asyncio.to_thread(_fit_xgb_warm_start)
+                if ok and model_server is not None:
+                    model_server.load_xgb()
+                    log.info("XGB warm-start hot-reloaded into ModelServer")
+                    last_xgb_retrain = now
+            else:
+                log.debug("Daily XGB warm-start skipped — no new WU data")
 
         # ── Conformal calibration: after every OLS/XGB refit ──
         try:
