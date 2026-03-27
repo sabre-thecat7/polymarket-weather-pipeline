@@ -22,6 +22,7 @@ import httpx
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
 from config import CITIES, OPEN_METEO_ARCHIVE_BASE, OPEN_METEO_BASE, USER_AGENT
+from utils import add_open_meteo_key
 
 ERA5_URL = f"{OPEN_METEO_ARCHIVE_BASE}/era5"
 HISTORICAL_URL = f"{OPEN_METEO_ARCHIVE_BASE}/era5"
@@ -132,7 +133,7 @@ def _fetch_with_retry(
 ) -> httpx.Response:
     """Fetch with exponential backoff on 429."""
     for attempt in range(max_retries):
-        resp = client.get(url, params=params)
+        resp = client.get(url, params=add_open_meteo_key(params))
         if resp.status_code == 429:
             wait = 30 * (2**attempt)  # 30s, 60s, 120s
             print(f"    Rate limited, waiting {wait}s...")
@@ -259,7 +260,7 @@ def backfill_recent_actuals(city_name: str, client: httpx.Client) -> int:
         "forecast_days": 0,
     }
 
-    resp = client.get(FORECAST_URL, params=params)
+    resp = client.get(FORECAST_URL, params=add_open_meteo_key(params))
     resp.raise_for_status()
     data = resp.json()
 

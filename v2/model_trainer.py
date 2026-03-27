@@ -154,27 +154,48 @@ def _has_new_wu_data() -> bool:
     import sqlite3
     from zoneinfo import ZoneInfo
 
+    conn = None
     try:
         conn = sqlite3.connect(config.DB_PATH)
         conn.execute("PRAGMA busy_timeout=5000")
         yesterday = datetime.now(ZoneInfo("America/New_York")).date().__str__()
-        # Check if any WU rows exist for yesterday
         row = conn.execute("SELECT COUNT(*) FROM wu_daily WHERE date = ?", [yesterday]).fetchone()
-        conn.close()
         count = row[0] if row else 0
         if count == 0:
-            log.debug("No WU data for %s — skipping daily XGB warm-start", yesterday)
+            log.debug("No WU data for %s — skipping daily XGB retrain", yesterday)
         return count > 0
     except Exception:
         log.exception("Failed to check WU data availability")
         return False
+    finally:
+        if conn:
+            conn.close()
 
 
-def _fit_xgb_warm_start() -> bool:
-    """Daily warm-start: add 50 rounds to existing XGB models (Mon-Sat).
+def _compute_xgb_mae(metrics: dict) -> float:
+    """Extract overall MAE from XGBoostTempModel.train_metrics (nested dict).
 
-    Retrains with reduced n_estimators, passing existing booster as warm-start
-    base. Validates with sanity check before saving.
+    train_metrics structure: {city: {lead: {"mae": float, "n": int}}}
+    Returns weighted average MAE across all cities and leads.
+    """
+    total_mae = 0.0
+    total_n = 0
+    for city_metrics in metrics.values():
+        if not isinstance(city_metrics, dict):
+            continue
+        for lead_metrics in city_metrics.values():
+            if isinstance(lead_metrics, dict) and "mae" in lead_metrics and "n" in lead_metrics:
+                total_mae += lead_metrics["mae"] * lead_metrics["n"]
+                total_n += lead_metrics["n"]
+    return total_mae / total_n if total_n > 0 else 0.0
+
+
+def _fit_xgb_daily() -> bool:
+    """Daily XGB retrain with reduced rounds (Mon-Sat).
+
+    Full retrain on latest data with n_estimators=50 (vs 500 on Sunday).
+    Faster than full retrain (~10s vs ~60s) while incorporating new WU data.
+    Sanity check: if MAE worsens >20% vs previous model, keep old model.
     """
     import time
 
@@ -187,35 +208,33 @@ def _fit_xgb_warm_start() -> bool:
     ok = True
     for region, cities in [("us", us_cities), ("intl", intl_cities)]:
         try:
-            # Load existing model for MAE comparison + booster warm-start
+            # Load existing model for MAE comparison
             existing = XGBoostTempModel(
                 use_wu=config.WU_TRAIN_ENABLED,
                 train_cities=cities,
                 region=region,
             )
             if not existing.load_state():
-                log.warning("XGB-%s warm-start: no existing model, skipping", region.upper())
+                log.warning("XGB-%s daily: no existing model, skipping", region.upper())
                 continue
 
-            old_mae = existing.train_metrics.get("mae", 0)
+            old_mae = _compute_xgb_mae(existing.train_metrics)
             old_n = existing.n_samples
 
-            # Create new model and fit with warm-start params
+            # Retrain with reduced rounds on latest data
             new_model = XGBoostTempModel(
                 use_wu=config.WU_TRAIN_ENABLED,
                 train_cities=cities,
                 region=region,
             )
-            # Override: fewer rounds for warm-start
-            warm_params = {"n_estimators": _XGB_WARM_START_ROUNDS}
-            new_model.fit(params=warm_params)
+            new_model.fit(params={"n_estimators": _XGB_WARM_START_ROUNDS})
 
-            new_mae = new_model.train_metrics.get("mae", 0)
+            new_mae = _compute_xgb_mae(new_model.train_metrics)
 
             # Sanity check: MAE should not worsen by more than 20%
             if old_mae > 0 and new_mae > old_mae * 1.2:
                 log.warning(
-                    "XGB-%s warm-start FAILED sanity check: MAE %.3f → %.3f (+%.0f%%). Keeping old model.",
+                    "XGB-%s daily FAILED sanity check: MAE %.3f → %.3f (+%.0f%%). Keeping old model.",
                     region.upper(),
                     old_mae,
                     new_mae,
@@ -226,7 +245,7 @@ def _fit_xgb_warm_start() -> bool:
             new_model.save_state()
             duration = time.monotonic() - t0
             log.info(
-                "XGB-%s warm-start: N=%d→%d, MAE=%.3f→%.3f, %d rounds, %.1fs",
+                "XGB-%s daily retrain: N=%d→%d, MAE=%.3f→%.3f, %d rounds, %.1fs",
                 region.upper(),
                 old_n,
                 new_model.n_samples,
@@ -237,7 +256,7 @@ def _fit_xgb_warm_start() -> bool:
             )
 
         except Exception:
-            log.exception("XGB-%s warm-start failed — existing model unchanged", region.upper())
+            log.exception("XGB-%s daily retrain failed — existing model unchanged", region.upper())
             ok = False
 
     return ok
@@ -447,7 +466,7 @@ async def trainer_loop(redis, bus, model_server=None):
         if is_warmstart_day and is_post_wu and not already_warmstarted_today:
             if _has_new_wu_data():
                 log.info("Daily XGB warm-start triggered (Mon-Sat, post-WU)")
-                ok = await asyncio.to_thread(_fit_xgb_warm_start)
+                ok = await asyncio.to_thread(_fit_xgb_daily)
                 if ok and model_server is not None:
                     model_server.load_xgb()
                     log.info("XGB warm-start hot-reloaded into ModelServer")

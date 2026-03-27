@@ -18,6 +18,7 @@ import httpx
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
 from config import ENSEMBLE_MODELS, KLGA, OPEN_METEO_ENSEMBLE_BASE, USER_AGENT
+from utils import add_open_meteo_key
 
 ENSEMBLE_URL = f"{OPEN_METEO_ENSEMBLE_BASE}/ensemble"
 
@@ -39,7 +40,7 @@ def fetch_ensemble_history(client, model):
     """
     params = {**COMMON_PARAMS, "models": model}
 
-    resp = client.get(ENSEMBLE_URL, params=params, timeout=120)
+    resp = client.get(ENSEMBLE_URL, params=add_open_meteo_key(params), timeout=120)
     resp.raise_for_status()
     data = resp.json()
 

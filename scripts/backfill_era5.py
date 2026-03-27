@@ -17,6 +17,7 @@ import httpx
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
 from config import CITIES, OPEN_METEO_ARCHIVE_BASE, USER_AGENT
+from utils import add_open_meteo_key
 
 ERA5_URL = f"{OPEN_METEO_ARCHIVE_BASE}/era5"
 
@@ -60,7 +61,7 @@ def backfill_city(city_name: str):
 
     client = httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=120)
     try:
-        resp = client.get(ERA5_URL, params=params)
+        resp = client.get(ERA5_URL, params=add_open_meteo_key(params))
         resp.raise_for_status()
         data = resp.json()
     finally:

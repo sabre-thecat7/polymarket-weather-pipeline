@@ -24,6 +24,7 @@ import httpx
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
 from config import CITIES, NWP_MODELS, OPEN_METEO_PREVIOUS_RUNS_BASE, USER_AGENT
+from utils import add_open_meteo_key
 
 PREVIOUS_RUNS_URL = f"{OPEN_METEO_PREVIOUS_RUNS_BASE}/forecast"
 
@@ -83,7 +84,7 @@ def fetch_model_previous_runs(client, model, city_cfg):
         "models": model,
     }
 
-    resp = client.get(PREVIOUS_RUNS_URL, params=params, timeout=120)
+    resp = client.get(PREVIOUS_RUNS_URL, params=add_open_meteo_key(params), timeout=120)
     resp.raise_for_status()
     data = resp.json()
 

@@ -1,6 +1,7 @@
 """Shared utility functions used across collectors, models, trading, and scripts.
 
-Temperature conversion, parsing helpers, HTTP retry, and lead-hour computation.
+Temperature conversion, parsing helpers, HTTP retry, lead-hour computation,
+and API key injection.
 These are generic utilities — domain-specific logic belongs in its own module.
 """
 
@@ -129,3 +130,19 @@ def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
         request=resp.request,
         response=resp,
     )
+
+
+# ── Open-Meteo API key injection ──────────────────────────────────────
+
+
+def add_open_meteo_key(params: dict) -> dict:
+    """Attach Open-Meteo API key to request params if configured.
+
+    Used by backfill scripts and any direct Open-Meteo HTTP calls.
+    V2 collectors inject the key automatically via base.py fetch_with_retry.
+    """
+    from config import OPEN_METEO_API_KEY
+
+    if OPEN_METEO_API_KEY:
+        return {**params, "apikey": OPEN_METEO_API_KEY}
+    return params
