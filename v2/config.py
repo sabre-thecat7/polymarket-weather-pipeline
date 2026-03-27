@@ -36,6 +36,7 @@ STREAM_ENSEMBLE = "pm:stream:ensemble:{city}"
 STREAM_MARKET = "pm:stream:market:{city}:{date}"
 STREAM_BOOK = "pm:stream:book:{token_id}"
 STREAM_MODEL = "pm:stream:model:{city}"
+STREAM_HRRR = "pm:stream:hrrr:{city}"
 
 # ── TTLs (seconds) ───────────────────────────────────────────────────
 

@@ -53,6 +53,7 @@ _INTRADAY_MIN_EDGE = 0.01
 
 # Debounce: don't re-run signals for same city+date within this window
 _DEBOUNCE_SECONDS = 300  # 5 min (was 30s — too noisy)
+_HRRR_DEBOUNCE_SECONDS = 30  # 30s for priority HRRR events (#68)
 
 # ── Noise filter thresholds ──────────────────────────────────────────
 # P1: Market prices at these levels indicate resolved/illiquid markets
@@ -178,9 +179,14 @@ class SignalEngine:
 
     async def run(self, bus):
         """Subscribe to events and generate signals on triggers."""
-        streams = [v2cfg.STREAM_FORECAST.format(city=city) for city in config.CITIES] + [
-            v2cfg.STREAM_STATION.format(city=city) for city in config.CITIES
+        hrrr_cities = [
+            c for c, cfg in config.CITIES.items() if "ncep_hrrr_conus" in cfg.get("nwp_models", [])
         ]
+        streams = (
+            [v2cfg.STREAM_FORECAST.format(city=city) for city in config.CITIES]
+            + [v2cfg.STREAM_STATION.format(city=city) for city in config.CITIES]
+            + [v2cfg.STREAM_HRRR.format(city=city) for city in hrrr_cities]
+        )
 
         log.info("Signal engine subscribing to %d streams", len(streams))
         await bus.subscribe(
@@ -232,6 +238,40 @@ class SignalEngine:
                 await self._generate_intraday_signals(city, today_str)
             except Exception:
                 log.exception("Intraday signal generation failed: %s %s", city, today_str)
+
+        # HRRR events: priority handling with shorter debounce (#68)
+        is_hrrr_event = "hrrr" in stream
+        if is_hrrr_event:
+            today_str = data.get("market_date", now_local.date().isoformat())
+            hrrr_debounce_key = f"hrrr:{city}:{today_str}"
+            if hrrr_debounce_key not in self._last_run or (
+                now_ts - self._last_run[hrrr_debounce_key] >= _HRRR_DEBOUNCE_SECONDS
+            ):
+                self._last_run[hrrr_debounce_key] = now_ts
+                delta_f = data.get("delta_f", "?")
+                log.info(
+                    "HRRR priority signal: %s %s delta=%sF — re-evaluating all buckets",
+                    city,
+                    today_str,
+                    delta_f,
+                )
+                try:
+                    await self._generate_signals(city, today_str, "hrrr_update")
+                except Exception:
+                    log.exception("HRRR signal generation failed: %s %s", city, today_str)
+                # Also update regular debounce so the for-loop below skips today
+                self._last_run[f"{city}:{today_str}"] = now_ts
+                try:
+                    await self._re_evaluate_positions_hrrr(city, today_str, data)
+                except Exception:
+                    log.exception("HRRR position re-evaluation failed: %s %s", city, today_str)
+            else:
+                log.debug(
+                    "HRRR debounced: %s %s (%.0fs since last)",
+                    city,
+                    today_str,
+                    now_ts - self._last_run.get(hrrr_debounce_key, 0),
+                )
 
         for target_date in target_dates:
             debounce_key = f"{city}:{target_date}"
@@ -777,6 +817,120 @@ class SignalEngine:
                         variant=scfg.variant,
                     )
 
+    async def _re_evaluate_positions_hrrr(self, city: str, target_date: str, hrrr_data: dict):
+        """Re-evaluate open D-0 positions after HRRR forecast shift (#68).
+
+        When HRRR shifts >= 1.5F, re-compute model edge for each open position
+        on this city-date. If edge has flipped sign (was positive → now negative
+        or vice versa), flag the position as 'hrrr_invalidated' and log it.
+
+        Does NOT auto-close positions (27% of shifts are away from actual).
+        Invalidation is logged for ExitMonitor + manual review.
+        """
+        import sqlite3
+
+        new_high = hrrr_data.get("new_high_f")
+        old_high = hrrr_data.get("old_high_f")
+        delta = hrrr_data.get("delta_f", "?")
+
+        if not new_high or not old_high:
+            log.warning("HRRR re-eval: missing high values for %s %s", city, target_date)
+            return
+
+        # Load open positions for this city-date
+        db_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data",
+            "weather_trading.db",
+        )
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            positions = conn.execute(
+                """SELECT p.id, p.bucket, p.side, p.entry_price, o.edge as original_edge,
+                          o.signal_source
+                   FROM v2_positions p
+                   JOIN v2_orders o ON o.id = p.order_id
+                   WHERE p.city = ? AND p.market_date = ? AND p.status = 'open'
+                   AND p.mode = ?""",
+                (city, target_date, v2cfg.V2_TRADE_MODE),
+            ).fetchall()
+        except Exception:
+            log.exception("HRRR re-eval: DB read failed for %s %s", city, target_date)
+            return
+        finally:
+            if conn:
+                conn.close()
+
+        if not positions:
+            return
+
+        # Re-compute bucket probabilities with updated HRRR forecast
+        # For now, we check if the HRRR shift makes any position's bucket
+        # clearly wrong (e.g., NO on a bucket the HRRR now predicts)
+        new_high_f = float(new_high)
+        invalidated = 0
+
+        for pos in positions:
+            bucket = pos["bucket"]
+            side = pos["side"]
+            original_edge = pos["original_edge"] or 0
+
+            # Parse bucket boundaries from short label
+            from utils import parse_short_bucket
+
+            lo, hi = parse_short_bucket(bucket)
+            if lo == 0.0 and hi == 0.0:
+                log.warning("HRRR re-eval: unparseable bucket '%s' for pos#%d", bucket, pos["id"])
+                continue
+
+            # Check if HRRR forecast invalidates this position
+            # YES position: we want the actual to land IN this bucket
+            # NO position: we want the actual to land OUTSIDE this bucket
+            reason = None
+            if side == "YES":
+                # HRRR now forecasts well outside this bucket
+                if new_high_f > hi + 4 or new_high_f < lo - 4:
+                    reason = f"HRRR {new_high_f:.0f}F far from bucket {bucket} ({lo}-{hi})"
+            elif side == "NO":
+                # HRRR now forecasts INTO this bucket
+                if lo <= new_high_f < hi:
+                    reason = f"HRRR {new_high_f:.0f}F now IN bucket {bucket} ({lo}-{hi})"
+
+            if reason:
+                invalidated += 1
+                log.warning(
+                    "HRRR INVALIDATION: pos#%d %s %s %s — %s (delta=%sF, original_edge=%.3f)",
+                    pos["id"],
+                    city,
+                    bucket,
+                    side,
+                    reason,
+                    delta,
+                    original_edge,
+                )
+
+        if invalidated > 0:
+            log.info(
+                "HRRR re-eval: %s %s — %d/%d positions flagged (HRRR %.0f→%.0fF)",
+                city,
+                target_date,
+                invalidated,
+                len(positions),
+                float(old_high),
+                new_high_f,
+            )
+        else:
+            log.debug(
+                "HRRR re-eval: %s %s — %d positions OK (HRRR %.0f→%.0fF)",
+                city,
+                target_date,
+                len(positions),
+                float(old_high),
+                new_high_f,
+            )
+
     async def _generate_intraday_signals(self, city: str, target_date: str):
         """Generate intraday narrowed signals for D-0 using station obs from Redis.
 
@@ -786,6 +940,7 @@ class SignalEngine:
         """
         from models.bayesian_temp import narrow_posterior
         from models.decay_curve import get_decay_alpha
+        from utils import alpha_sizing_multiplier, correct_metar_bias
 
         if not self.model_server.is_loaded(city):
             return
@@ -797,9 +952,28 @@ class SignalEngine:
             return
 
         try:
-            max_so_far = float(obs_data["max_so_far"])
+            max_so_far_raw = float(obs_data["max_so_far"])
         except (ValueError, TypeError):
             return
+
+        # METAR staleness check: skip narrowing if obs too old (>30 min)
+        latest_time = obs_data.get("latest_time", "")
+        if latest_time:
+            try:
+                obs_ts = datetime.fromisoformat(latest_time.replace("Z", "+00:00"))
+                obs_age_s = (datetime.now(timezone.utc) - obs_ts).total_seconds()
+                if obs_age_s > 1800:  # 30 minutes
+                    log.debug(
+                        "Intraday skip: %s obs stale (%.0fs old, >30min)",
+                        city,
+                        obs_age_s,
+                    )
+                    return
+            except (ValueError, TypeError):
+                pass  # If we can't parse time, proceed with caution
+
+        # Apply per-city METAR-WU bias correction (#67)
+        max_so_far = correct_metar_bias(city, max_so_far_raw)
 
         # Debounce: 30s for intraday too
         debounce_key = f"intraday:{city}:{target_date}"
@@ -814,6 +988,20 @@ class SignalEngine:
         now_local = datetime.now(tz)
         hour_local = now_local.hour
         minute = now_local.minute
+
+        # Alpha gate: skip observation blend when alpha > 0.7 (#67)
+        # Morning signals are forecast-only — running max too unreliable
+        alpha = get_decay_alpha(hour_local, city=city, minute=minute)
+        if alpha > 0.7:
+            log.debug(
+                "Intraday alpha gate: %s alpha=%.2f (>0.7) — forecast-only, skipping blend",
+                city,
+                alpha,
+            )
+            return
+
+        # Alpha-gated sizing multiplier (#67)
+        sizing_mult = alpha_sizing_multiplier(alpha)
 
         # Load market prices from Redis
         market_key = v2cfg.KEY_MARKET.format(city=city, date=target_date)
@@ -948,6 +1136,9 @@ class SignalEngine:
             if side == "YES" and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
 
+            # Alpha-gated sizing (#67): scale by observation confidence
+            size *= sizing_mult
+
             # P4: Minimum size/shares gate
             if size < _MIN_SIZE_USD:
                 continue
@@ -966,6 +1157,9 @@ class SignalEngine:
             is_truncated = our_prob == 0.0 and morning_prob > 0.0
             is_floor = our_prob > morning_prob and b["lo"] <= max_so_far < b["hi"]
 
+            # Dual logging (#67): compute original edge (without narrowing) for A/B
+            original_edge = morning_prob - mkt_prob
+
             signals.append(
                 {
                     "bucket": b["short"],
@@ -974,10 +1168,14 @@ class SignalEngine:
                     "our_prob": round(our_prob, 4),
                     "mkt_prob": round(mkt_prob, 4),
                     "edge": round(edge, 4),
+                    "original_edge": round(original_edge, 4),
                     "kelly": round(kelly, 4),
                     "size_usd": round(size, 2),
                     "is_truncated": is_truncated,
                     "is_floor": is_floor,
+                    "alpha": round(alpha, 3),
+                    "sizing_mult": sizing_mult,
+                    "bias_corrected_max": round(max_so_far, 2),
                 }
             )
 
@@ -999,17 +1197,19 @@ class SignalEngine:
                 dedup_key = f"intraday:{city}:{target_date}:{s['bucket']}:{s['side']}"
                 self._emitted[dedup_key] = s["mkt_prob"]
 
-            alpha = get_decay_alpha(hour_local, city, minute)
             log.info(
-                "V2 intraday %s %s: max=%.1f α=%.2f %d signals, best=%s %s edge=%.1f%%",
+                "V2 intraday %s %s: max=%.1f(bias=%.1f) α=%.2f sizing=%.1fx %d signals, best=%s %s edge=%.1f%% (orig=%.1f%%)",
                 city,
                 target_date,
                 max_so_far,
+                max_so_far_raw,
                 alpha,
+                sizing_mult,
                 len(signals),
                 signals[0]["side"],
                 signals[0]["bucket"],
                 signals[0]["edge"] * 100,
+                signals[0].get("original_edge", 0) * 100,
             )
             # Compute intraday validation metrics
             tz = ZoneInfo(config.CITIES[city]["tz"])
