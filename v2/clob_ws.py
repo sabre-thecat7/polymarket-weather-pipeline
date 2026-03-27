@@ -218,6 +218,10 @@ class ClobWebsocket:
         # Write L2 depth summary to Redis
         await self._write_depth(asset_id, best_bid, best_ask, now)
 
+        # Notify ExitMonitor on snapshot (reconnect path)
+        if self._exit_monitor and best_bid > 0 and best_ask < 1:
+            self._exit_monitor.on_price_update(asset_id, best_bid, best_ask)
+
     async def _handle_price_changes(self, data: dict):
         """Process price change update.
 

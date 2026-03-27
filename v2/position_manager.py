@@ -497,7 +497,7 @@ class PositionManager:
             # Check activation
             if not tp_activated and current_price >= entry * activation:
                 conn.execute(
-                    "UPDATE v2_positions SET tp_activated = 1, trail_peak = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE v2_positions SET tp_activated = 1, trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
                     [current_price, now, position_id],
                 )
                 tp_activated = 1
@@ -518,7 +518,7 @@ class PositionManager:
                 if current_price > trail_peak:
                     trail_peak = current_price
                     conn.execute(
-                        "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
                         [trail_peak, now, position_id],
                     )
 
@@ -539,7 +539,7 @@ class PositionManager:
                             tp_activated = 0, trail_peak = NULL,
                             pnl = COALESCE(pnl, 0) + ?,
                             updated_at = ?
-                        WHERE id = ?""",
+                        WHERE id = ? AND status = 'open'""",
                         [
                             remaining,
                             pos["cost_basis"] * (1 - take_pct),
@@ -629,7 +629,7 @@ class PositionManager:
                 SET status = 'closed', exit_price = ?, exit_ts = ?,
                     pnl = COALESCE(pnl, 0) + ?, resolution_source = 'price_resolved',
                     updated_at = ?
-                WHERE id = ?""",
+                WHERE id = ? AND status = 'open'""",
                 [current_price, now, round(exit_pnl, 2), now, position_id],
             )
             conn.commit()

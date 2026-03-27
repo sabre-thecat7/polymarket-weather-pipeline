@@ -318,6 +318,7 @@ async def main(
     if not skip_ws:
         task_factories["clob_ws"] = lambda: ws_client.run()
         task_factories["ws_refresh"] = lambda: ws_refresh_loop(ws_client)
+        task_factories["exit_monitor"] = lambda: exit_monitor.run()
 
     try:
         # Supervise tasks: restart crashed ones, exit on shutdown signal
