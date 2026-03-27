@@ -572,7 +572,7 @@ async def risk(mode: str = "dry"):
                 [mode],
             ).fetchone()[0],
             "max_positions_d0": 150,
-            "max_positions_d1": 120,
+            "max_positions_d1": 150,
         }
     finally:
         conn.close()

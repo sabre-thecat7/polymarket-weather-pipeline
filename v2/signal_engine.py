@@ -469,7 +469,7 @@ class SignalEngine:
         max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
         # Per-lead position count caps (prevents over-diversification)
         D0_MAX_POSITIONS = 150
-        D1_MAX_POSITIONS = 120
+        D1_MAX_POSITIONS = 150  # raised from 120 — D-1 has 2x ROI, don't constrain it
 
         (
             deployed_total,
