@@ -932,6 +932,7 @@ class SignalEngine:
         """
         from models.bayesian_temp import narrow_posterior
         from models.decay_curve import get_decay_alpha
+        from utils import alpha_sizing_multiplier, correct_metar_bias
 
         if not self.model_server.is_loaded(city):
             return
@@ -943,9 +944,28 @@ class SignalEngine:
             return
 
         try:
-            max_so_far = float(obs_data["max_so_far"])
+            max_so_far_raw = float(obs_data["max_so_far"])
         except (ValueError, TypeError):
             return
+
+        # METAR staleness check: skip narrowing if obs too old (>30 min)
+        latest_time = obs_data.get("latest_time", "")
+        if latest_time:
+            try:
+                obs_ts = datetime.fromisoformat(latest_time.replace("Z", "+00:00"))
+                obs_age_s = (datetime.now(timezone.utc) - obs_ts).total_seconds()
+                if obs_age_s > 1800:  # 30 minutes
+                    log.debug(
+                        "Intraday skip: %s obs stale (%.0fs old, >30min)",
+                        city,
+                        obs_age_s,
+                    )
+                    return
+            except (ValueError, TypeError):
+                pass  # If we can't parse time, proceed with caution
+
+        # Apply per-city METAR-WU bias correction (#67)
+        max_so_far = correct_metar_bias(city, max_so_far_raw)
 
         # Debounce: 30s for intraday too
         debounce_key = f"intraday:{city}:{target_date}"
@@ -960,6 +980,20 @@ class SignalEngine:
         now_local = datetime.now(tz)
         hour_local = now_local.hour
         minute = now_local.minute
+
+        # Alpha gate: skip observation blend when alpha > 0.7 (#67)
+        # Morning signals are forecast-only — running max too unreliable
+        alpha = get_decay_alpha(hour_local, city=city, minute=minute)
+        if alpha > 0.7:
+            log.debug(
+                "Intraday alpha gate: %s alpha=%.2f (>0.7) — forecast-only, skipping blend",
+                city,
+                alpha,
+            )
+            return
+
+        # Alpha-gated sizing multiplier (#67)
+        sizing_mult = alpha_sizing_multiplier(alpha)
 
         # Load market prices from Redis
         market_key = v2cfg.KEY_MARKET.format(city=city, date=target_date)
@@ -1094,6 +1128,9 @@ class SignalEngine:
             if side == "YES" and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
 
+            # Alpha-gated sizing (#67): scale by observation confidence
+            size *= sizing_mult
+
             # P4: Minimum size/shares gate
             if size < _MIN_SIZE_USD:
                 continue
@@ -1112,6 +1149,9 @@ class SignalEngine:
             is_truncated = our_prob == 0.0 and morning_prob > 0.0
             is_floor = our_prob > morning_prob and b["lo"] <= max_so_far < b["hi"]
 
+            # Dual logging (#67): compute original edge (without narrowing) for A/B
+            original_edge = morning_prob - mkt_prob
+
             signals.append(
                 {
                     "bucket": b["short"],
@@ -1120,10 +1160,14 @@ class SignalEngine:
                     "our_prob": round(our_prob, 4),
                     "mkt_prob": round(mkt_prob, 4),
                     "edge": round(edge, 4),
+                    "original_edge": round(original_edge, 4),
                     "kelly": round(kelly, 4),
                     "size_usd": round(size, 2),
                     "is_truncated": is_truncated,
                     "is_floor": is_floor,
+                    "alpha": round(alpha, 3),
+                    "sizing_mult": sizing_mult,
+                    "bias_corrected_max": round(max_so_far, 2),
                 }
             )
 
@@ -1145,17 +1189,19 @@ class SignalEngine:
                 dedup_key = f"intraday:{city}:{target_date}:{s['bucket']}:{s['side']}"
                 self._emitted[dedup_key] = s["mkt_prob"]
 
-            alpha = get_decay_alpha(hour_local, city, minute)
             log.info(
-                "V2 intraday %s %s: max=%.1f α=%.2f %d signals, best=%s %s edge=%.1f%%",
+                "V2 intraday %s %s: max=%.1f(bias=%.1f) α=%.2f sizing=%.1fx %d signals, best=%s %s edge=%.1f%% (orig=%.1f%%)",
                 city,
                 target_date,
                 max_so_far,
+                max_so_far_raw,
                 alpha,
+                sizing_mult,
                 len(signals),
                 signals[0]["side"],
                 signals[0]["bucket"],
                 signals[0]["edge"] * 100,
+                signals[0].get("original_edge", 0) * 100,
             )
             # Compute intraday validation metrics
             tz = ZoneInfo(config.CITIES[city]["tz"])

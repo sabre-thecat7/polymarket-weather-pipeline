@@ -132,6 +132,105 @@ def fetch_with_retry(client, url, *, params=None, timeout=30, max_retries=3):
     )
 
 
+# ── METAR-WU bias correction (#67) ────────────────────────────────────
+
+# Per-city METAR-WU bias: METAR running max minus WU actual (30-day avg).
+# Positive = METAR reads warm, subtract to correct. Negative = METAR reads cool, add.
+# Updated monthly from wu_daily vs station_obs_hourly. See docs/STRATEGY_NEXT.md.
+_METAR_WU_BIAS = {
+    # US cities (°F)
+    "NYC": 0.2,
+    "Chicago": 0.4,
+    "Dallas": 0.1,
+    "Miami": 0.3,
+    "Atlanta": 0.2,
+    "Seattle": 0.2,
+    "Austin": 0.2,
+    "Denver": 0.3,
+    "Houston": 0.2,
+    "Los Angeles": 0.2,
+    "San Francisco": 0.2,
+    # INTL cities (°C) — note: negative means METAR reads cool
+    "London": -0.2,
+    "Tokyo": 0.1,
+    "Hong Kong": -0.2,
+    "Shanghai": -0.8,
+    "Toronto": -0.3,
+    "Seoul": -0.2,
+    "Singapore": 0.0,
+    "Taipei": 0.0,
+    "Tel Aviv": 0.0,
+    "Wellington": 0.0,
+    "Munich": 0.0,
+    "Paris": 0.0,
+    "Madrid": 0.0,
+    "Milan": 0.0,
+    "Warsaw": 0.0,
+    "Ankara": 0.0,
+    "Buenos Aires": 0.0,
+    "Sao Paulo": 0.0,
+    "Lucknow": 0.0,
+    "Beijing": 0.0,
+    "Chengdu": 0.0,
+    "Chongqing": 0.0,
+    "Shenzhen": 0.0,
+    "Wuhan": 0.0,
+}
+
+
+def correct_metar_bias(city: str, max_so_far: float) -> float:
+    """Apply per-city METAR-WU bias correction to running max.
+
+    METAR stations have systematic biases vs WU (Polymarket resolution source).
+    E.g., Shanghai METAR reads 0.77°C cool → add 0.8°C to align with WU.
+
+    Args:
+        city: City name (must be in config.CITIES)
+        max_so_far: Raw METAR running max (native units: °F for US, °C for INTL)
+
+    Returns:
+        Bias-corrected running max (same units as input)
+    """
+    bias = _METAR_WU_BIAS.get(city, 0.0)
+    corrected = max_so_far - bias
+    if abs(bias) > 0.05:
+        log.debug(
+            "METAR bias correction: %s %.2f → %.2f (bias=%+.2f)",
+            city,
+            max_so_far,
+            corrected,
+            bias,
+        )
+    return corrected
+
+
+# ── Alpha-gated sizing (#67) ─────────────────────────────────────────
+
+
+def alpha_sizing_multiplier(alpha: float) -> float:
+    """Return Kelly sizing multiplier based on observation confidence (alpha).
+
+    alpha is from get_decay_alpha(): P(daily_high > running_max | hour).
+    Low alpha (afternoon) = observations dominate = high confidence = bigger bets.
+    High alpha (morning) = forecast dominates = low confidence = smaller bets.
+
+    Note: alpha is INVERTED from confidence — alpha=0 means "day is over" (most certain),
+    alpha=1 means "morning" (least certain about observations).
+
+    Args:
+        alpha: Decay alpha in [0, 1]. Low = afternoon, high = morning.
+
+    Returns:
+        Sizing multiplier: 1.5x when alpha < 0.3 (afternoon),
+        1.0x when 0.3 <= alpha <= 0.7, 0.5x when alpha > 0.7 (morning).
+    """
+    if alpha < 0.3:
+        return 1.5  # Afternoon: observations dominate, high confidence
+    if alpha > 0.7:
+        return 0.5  # Morning: forecast dominates, low confidence
+    return 1.0  # Blended zone: normal sizing
+
+
 # ── Open-Meteo API key injection ──────────────────────────────────────
 
 
