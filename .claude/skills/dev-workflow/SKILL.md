@@ -231,6 +231,11 @@ As a [user/system/component], I want [capability] so that [outcome/value].
 - Each story should be specific and self-contained — one clear deliverable per story.
 - Include acceptance criteria: what does "done" look like?
 - If the phase has multiple features, write one story per feature. Do not combine unrelated work into a single story.
+- **Every story must include error handling criteria.** For each story, identify failure
+  modes and specify how they are handled. No code path should fail silently — every
+  failure must produce a log (WARNING or ERROR), raise an exception, or return a sentinel
+  value that the caller checks. If a story has no explicit error handling criteria, add
+  them before presenting for approval.
 
 **After user approval**, create `docs/STORIES.md` with all approved stories, their
 decomposed chunks, and the selected operating mode. This becomes the working tracker
@@ -296,6 +301,22 @@ on the active operating mode (set during Step 1).
   or a conflict with the architecture docs, **stop and consult the user regardless of mode.**
 - Do not parallelize unrelated work within the same phase — sequential focus reduces
   context-switching errors and keeps the user aligned on progress.
+
+**No silent failures:**
+- Every error path must produce observable output: a log message (WARNING/ERROR), an
+  exception, or a return value the caller explicitly checks.
+- Before marking a chunk complete, audit it for bare `return` statements, empty `except`
+  blocks, and functions that swallow errors. If any exist, add logging or re-raise.
+- Connection-heavy code (SQLite, Redis, HTTP) must use `try/finally` to prevent leaks.
+- When skipping tests for a chunk, the minimum bar is: add a WARNING log on every
+  failure path so silent breakage is impossible (see Step 5).
+
+**Reuse `utils.py` for helpers:**
+- Generic helper functions (parsing, conversion, HTTP retry, API key injection, etc.)
+  belong in `utils.py`, not inline in the module that first needs them.
+- Before writing a new helper, check `utils.py` for an existing one that already does
+  what you need. Before writing a helper inline, ask: "will any other module ever need
+  this?" If yes → `utils.py`.
 
 **Tight mode:**
 - After finishing each chunk, summarize what was built and present it for user review.
@@ -476,17 +497,22 @@ SETUP (Step 0)
 PLANNING (Steps 1–3)
 [ ] Operating mode selected (tight / batch / story)
 [ ] User stories written with acceptance criteria
+[ ] Error handling criteria included in every story (no silent failures)
 [ ] Stories decomposed into small, ordered chunks
 [ ] Clarifying questions asked and answered — plan approved by user
 [ ] docs/STORIES.md created with all stories, chunks, and mode
 
 BUILD (Step 4)
 [ ] Building sequentially — review cadence follows the active mode
+[ ] No silent failures: every error path logs WARNING/ERROR or raises
+[ ] Helpers in utils.py (not inline) if reusable across modules
+[ ] try/finally on all connection-heavy code (SQLite, Redis, HTTP)
 [ ] commit-writer: audit and commit after each completed chunk
 [ ] STORIES.md updated after each chunk/batch/story completion
 
 VERIFY (Step 5)
 [ ] Each chunk verified (test or manual, per three-question framework)
+[ ] Audit for bare returns, empty excepts, swallowed errors
 [ ] Existing tests still pass (regression check)
 
 DOCS (Step 6)

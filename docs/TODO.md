@@ -759,9 +759,9 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 - **Data collecting**: simulated_fill_price logged on every order. Analyze at day 3-4.
 - **Details**: `docs/STRATEGY_NEXT.md` slippage section
 
-### #67. Running Max D-0 Signal Feature — P1 (OLS)
-- **Priority**: HIGH — biggest untapped D-0 edge
-- **Status**: DESIGN COMPLETE — see strategy discussion 2026-03-27
+### #67. Running Max D-0 Signal Feature — P1 (OLS + all cities)
+- **Priority**: HIGH — biggest untapped D-0 edge, only D-0 lever for 24 INTL cities
+- **Status**: REFINED 2026-03-27 — see `docs/STORIES.md` Story 3 for full spec
 - **Problem**: D-0 signals use NWP forecasts only. By afternoon, METAR running max constrains the outcome to ±1-2°F but the model ignores it. Market still prices the morning forecast.
 - **Strategy**:
   - Phase A) **Observation-weighted blend**: `prediction = blend(OLS(forecasts), posterior(running_max, alpha))`
@@ -780,9 +780,9 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 - **Effort**: 1-2 days
 - **Build order**: After April 2 review (confirm D-0 underperformance is structural, not noise)
 
-### #68. Faster HRRR Reaction — P2 (OLS)
-- **Priority**: MEDIUM — 1-3 minute edge window on hourly HRRR updates (US cities only)
-- **Status**: DESIGN COMPLETE
+### #68. Faster HRRR Reaction — P2 (US D-0 only)
+- **Priority**: MEDIUM — dedicated HrrrWatcher, <60s latency (was 6.5 min)
+- **Status**: REFINED 2026-03-27 — see `docs/STORIES.md` Story 2 for full spec
 - **Problem**: Current latency from HRRR publication to order: ~90 seconds. Professional weather traders may be 30-60s faster.
 - **Strategy**:
   - Phase A) **Time-aware HRRR polling**: HRRR runs every hour UTC, data available ~HH:45. Poll aggressively (10s) during HH:40-55 window only. 6 core US cities = 36 req/min for 15 min/hour. Silent rest of the hour.
@@ -814,9 +814,9 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 - **Blocked by**: #67 (running max wiring) for the running_max feature. Market price and stability can be added independently.
 - **Effort**: 1 day per feature + retrain
 
-### #70. XGBoost Daily Retraining (warm start)
+### #70. XGBoost Daily Retraining — DONE ✅ (2026-03-27)
 - **Priority**: LOW — adaptive to seasonal transitions
-- **Status**: DESIGN
+- **Status**: BUILT AND AUDITED
 - **Problem**: Weekly retrain (Sunday) means XGB is 0-7 days stale during spring warming. Model misses seasonal bias shift for up to a week.
 - **Strategy**: After WU daily collection (08:00 UTC), trigger incremental XGB retrain. Warm-start from existing model (adds new trees, preserves existing). Takes <30 seconds. Run for all 3 regions (global, US, INTL).
 - **Impact**: Adapts to seasonal transitions within 24h instead of 7 days. Spring warming bias correction 7x faster.
@@ -838,7 +838,9 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 | #69c | XGB | Forecast stability | Stable forecasts (3 runs agree) more reliable. XGB can weight accordingly. | Add `forecast_stability_6h` = std of last 3 NWP runs. | More features with 9K samples → overfit. | Monitor walk-forward MAE. Drop if worse. |
 | #70 | XGB | Daily warm-start retrain | Weekly retrain = 0-7 days stale during spring warming. | Warm-start after WU daily (08:00 UTC). Adds trees, preserves existing. <30s. | Forgetting. Bad data. CQR breaks. | Warm-start preserves trees. Outlier filter. Verify CQR first. |
 
-**Build priority**: #67 → #69a → #68 → #69b → #69c → #70
+**Build priority**: #68 (1 day, clean) → #67 (1-2 days, highest impact) → #69a → #69b → #69c
+**#70**: DONE (2026-03-27). Daily XGB retrain built and audited.
+**#69b/#69c**: Deferred — need 200+ resolved XGB trades (~mid-April) before adding features.
 
 ### #71. Open-Meteo Professional API Key — P0 BLOCKER
 - **Priority**: CRITICAL — blocks #68, blocks reliable forecast collection

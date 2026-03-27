@@ -352,6 +352,17 @@ Not weekly — that's too frequent for lotto-driven P&L (one big win skews the s
 
 **Rationale**: D-1 has 2× ROI vs D-0 in both V1 (56.5% vs 25.9%) and V2 (8.9% vs 3.5%). D-1 places orders 24h ahead when market hasn't priced in forecasts. D-0 fires into already-efficient markets.
 
+### D-0 Improvement Pipeline — #67 + #68
+
+Two stories target D-0 improvement (currently -22.1% ROI OLS, -15.1% XGB US):
+
+| Story | Scope | Mechanism | Expected impact |
+|-------|-------|-----------|-----------------|
+| **#68 HRRR Watcher** | 11 US cities | Faster reaction to HRRR forecast shifts (6.5 min → <60s) | Better entry timing on forecast changes |
+| **#67 Running Max** | All 35 cities | Blend METAR observations with forecast via alpha weighting | Narrow distribution, improve post-crossover accuracy |
+
+Both ship enabled with dual logging (narrowed vs original). 7-day validation via `/edge-analysis`.
+
 ### D-0 Utilization Assessment — REVIEW BY 2026-04-02
 
 **Observation (2026-03-26)**: D-0 at 14% utilization ($146 / $1,031 budget), D-1 at 94%.
@@ -369,6 +380,8 @@ D-0 is starved not by budget or model coverage, but by **dedup** — D-1 orders 
 2. D-0 incremental P&L (on buckets D-1 didn't take)
 3. D-0 ROI vs D-1 ROI (confirm D-1 still dominates)
 4. Whether HRRR D-0 for US cities outperforms non-HRRR D-0 for INTL cities
+5. **#67 running max impact**: narrowed vs original edge on D-0 intraday signals (post-build)
+6. **#68 HRRR watcher impact**: signals from `hrrr_update` trigger vs regular `forecast_sync` P&L
 
 Per-lead position caps added to prevent over-diversification (was uncapped — D-1 hit 111 positions on Mar 25). Caps are checked before capital budget in `_load_deployed_capital()` (now returns 8-tuple with position counts).
 
@@ -388,23 +401,55 @@ positions at 14¢ (20% remaining value) instead of 0¢.
 4. If ExitMonitor catches the 80% threshold in real-time: implement SL on T4 NO only, via ExitMonitor
 5. Expected savings: ~$3-5 per losing T4 NO trade × 42 losers = $125-210
 
-### #67 + #69a Prerequisites — ASSESS BEFORE BUILDING
+### #67 Running Max D-0 — REFINED (2026-03-27)
 
-Before building running max D-0 signal (#67) and XGB running max feature (#69a):
+**Status**: Design complete, ready to build. See `docs/STORIES.md` Story 3 for full spec.
 
-- [ ] Verify live_tracker computes running_max for all 35 cities (not just original 25)
-- [ ] Verify METAR data freshness: are all 35 stations reporting every 2 min?
-- [ ] Verify alpha computation is correct for international timezones (peak hour varies)
-- [ ] Run historical simulation: blend(OLS, posterior) on 5 US cities for last 7 days
-      Compare blended P&L vs OLS-only P&L. Confirm improvement.
-- [ ] Define blend function edge cases: what happens when alpha=0? METAR gap >30 min?
-      running_max = 0 (no observations yet)?
-- [ ] Verify signal engine can accept a new trigger type (`running_max_change`)
-- [ ] Verify live_tracker output format matches what signal engine needs
-- [ ] For #69a: verify XGB feature pipeline can accept a 36th feature without breaking
-      (just retrained at 35, adding 1 more should be fine but verify)
+**Infrastructure assessment (2026-03-27)**: 95% exists. `narrow_posterior()`, `get_decay_alpha()`,
+`pm:obs:{city}.max_so_far`, station events, intraday signal generation — all production-ready.
 
-Once all checkboxes are confirmed, #67 and #69a are ready to build.
+**Prerequisites resolved**:
+- [x] live_tracker: `max_so_far` computed for all 35 cities via station_obs_hourly. 47 stations active.
+- [x] METAR freshness: US 14-15 obs/hr (~4 min). INTL 2.5 obs/hr (~22 min). Sufficient for hourly alpha.
+- [x] Alpha computation: `get_decay_alpha()` in `models/decay_curve.py` — city-specific, hour-aware.
+- [ ] Historical simulation: deferred to Chunk 7 (post-build validation, not pre-build gate)
+- [x] Edge cases: alpha < 0.3 → skip blend. METAR gap > 30 min → skip narrowing. No obs → forecast-only.
+- [x] Signal engine trigger: `station_sync` already fires on obs updates. Enhance existing handler.
+- [x] live_tracker → signal engine: Redis `pm:obs:{city}` already populated by station collector.
+- [x] XGB 36th feature: XGB handles arbitrary features. Add column + retrain (#69a, depends on #67).
+
+**Key data findings (new)**:
+
+| City | Running max 50% crossover | METAR-WU bias | Peak hour |
+|------|--------------------------|---------------|-----------|
+| NYC | 13:00 local | +0.22°F warm | 15:00 |
+| Chicago | 13:00 | +0.42°F warm | 17:00 |
+| Dallas | 14:00 | +0.08°F | 16:00 |
+| Miami | 11:00 | +0.26°F warm | 14:00 |
+| Seattle | 13:00 | +0.21°F warm | 16:00 |
+| London | 12:00 | -0.22°C cool | 14:00 |
+| Tokyo | 15:00 (late!) | +0.12°C | 16:00 |
+| Hong Kong | 11:00 | -0.18°C cool | 15:00 |
+| Shanghai | 10:00 | **-0.77°C cool** | 13:00 |
+| Toronto | 10:00 | -0.26°C cool | 16:00 |
+
+**D-0 entry timing P&L (V2 closed positions)**:
+- Before 13:00 local: 111 trades, 64% WR, +$48, **+4.8% ROI**
+- After 13:00 local: 21 trades, 38% WR, -$25, **-17.0% ROI**
+- Key insight: edge is in ANTICIPATION (narrowing before market does), not confirmation
+
+**Validation plan (ship enabled, log counterfactual)**:
+1. Every intraday signal logs both `narrowed_edge` (with blend) and `original_edge` (without)
+2. Alpha-gated sizing active from day 1 (alpha > 0.7 → 1.5x, < 0.3 → 0.5x)
+3. After 7 days: `/edge-analysis` compares narrowed vs original by local hour
+4. If narrowed is worse post-13:00 → disable alpha-gated sizing (revert to 1.0x) via config flag
+5. Risk bounded: ~$25 worst-case additional loss over 7 days (current D-0 late-day run rate)
+
+### #69a Prerequisites — depends on #67
+- [ ] Running max wired into signal engine (#67 done)
+- [ ] XGB feature pipeline accepts 36th feature (retrain after #67)
+- [ ] Walk-forward MAE comparison (with vs without running_max)
+- [ ] No future leakage verified (only use running_max from BEFORE resolution time)
 
 ### Slippage Simulation Fix (2026-03-25)
 

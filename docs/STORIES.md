@@ -5,93 +5,141 @@ Last updated: 2026-03-27
 
 ---
 
-## Story 1: #70 Daily XGB Warm-Start Retrain
-Status: in-progress
+## Story 1: #70 Daily XGB Retrain
+Status: done
 
 As the model trainer, I want XGB to retrain daily after WU data arrives so that the model adapts to seasonal bias within 24 hours instead of 7 days.
 
-**Current behavior**: OLS retrains every 6h. XGB full retrain only on Sunday (`_XGB_RETRAIN_DAY=6`). Mon-Sat XGB is 0-6 days stale.
-**New behavior**: Mon-Sat warm-start (50 new rounds) after WU daily (~08:15 UTC). Sunday full retrain unchanged (500 rounds, reset).
-**Expected benefit**: Spring bias correction lag reduced from 3.5 days avg to <24h. ~0.85°F less stale bias on avg.
-
-Acceptance criteria:
-- [ ] Triggered after WU daily (~08:15 UTC), only if new WU rows exist for yesterday
-- [ ] Warm-start: 50 new rounds on existing model (not full retrain)
-- [ ] All 3 regions (global, US, INTL)
-- [ ] WU outlier filter runs first (skip retrain if >3 outlier cities)
-- [ ] Sanity check: predict 5 known city+date combos, verify MAE within 20% of previous
-- [ ] If sanity check fails, keep old model, log WARNING
-- [ ] Logged: version, N samples, MAE before/after, duration, skip reasons
-- [ ] Sunday full retrain unchanged (resets to 500 rounds)
-- [ ] V2 model_server hot-reloads via existing `on_model_refit` path
-- [ ] Mon-Sat daily retrain, not Sunday (avoids conflict with full retrain)
-
-### Architecture context:
-- `v2/model_trainer.py:trainer_loop()` runs every 6h (TRAINER_INTERVAL=21600)
-- OLS retrains every cycle, XGB only on Sunday
-- Daily warm-start: add check for "is it after 08:00 UTC AND new WU data exists AND not Sunday"
-- `retrain_xgb_regional()` already handles 3 regions — reuse with `warm_start=True, n_additional_rounds=50`
-
-### Chunks:
-- [ ] Chunk 1: Add `daily_xgb_warm_start()` in model_trainer.py — warm-start logic + outlier check + sanity validation
-- [ ] Chunk 2: Wire into trainer_loop — trigger condition (post-08:00 UTC, new WU data, not Sunday, not already done today)
-- [ ] Chunk 3: Observability — log version, samples, MAE before/after, duration, skip reasons
-- [ ] Chunk 4: Regression test — verify model loads, predictions work, Sunday full retrain unaffected
-
-### Risks & Mitigations:
-| Risk | Severity | Mitigation |
-|------|----------|------------|
-| Bad WU data corrupts model | MEDIUM | Outlier filter before retrain. Skip if >3 outlier cities. |
-| Warm-start diverges from good model | MEDIUM | Monitor daily MAE. If worsens 3 consecutive days, skip until Sunday full reset. |
-| CQR calibration breaks | LOW | CQR recalibrates in same cycle. Hand-rolled fallback. |
-| Retrain blocks trainer loop | LOW | Warm-start <30s. Timeout guard at 60s. |
-| V2 loads partial model mid-write | VERY LOW | save_state() is atomic DB transaction. Validation on load. |
-| WU collector fails (no new data) | LOW | Check new WU rows exist before triggering. If zero, skip with log. |
-| Sanity check false positive (MAE spike from legitimate pattern change) | LOW | 20% threshold is generous. Legitimate changes rarely shift MAE >10%. |
-
-E2e tests: pending
-Docs updated: no
+Built and audited 2026-03-27. Daily retrain (`_fit_xgb_daily`) runs Mon-Sat after 08:00 UTC when new WU data exists. Sunday full retrain unchanged. Committed to main.
 
 ---
 
 ## Story 2: #68 Faster HRRR Reaction
-Status: pending
+Status: pending — refined, ready for decomposition
 
-As the signal engine, I want to detect HRRR forecast updates within 15 seconds so that D-0 US signals fire before the market reprices.
+As the V2 execution layer, I want a dedicated HrrrWatcher that detects significant HRRR forecast shifts within 60 seconds so that D-0 US signals fire before the market reprices, and existing positions are re-evaluated when the forecast invalidates them.
 
-**Post-API key update**: With Professional tier (unlimited calls), the rate limit risk (HIGH) is now LOW. The 20s polling interval and HH:30-55 window are still good practice (smart polling) but no longer constrained by free tier limits. The `pause during main collector cycle` mitigation is less critical but kept for clean architecture.
+### What
+A dedicated `HrrrWatcher` asyncio coroutine — separate from the smart poller — that polls HRRR aggressively during expected publication windows, detects forecast shifts ≥1.5°F, publishes a priority `hrrr_update` event, and triggers both new signal generation and existing-position re-evaluation.
 
-Acceptance criteria:
-- [ ] HRRR polling: 20s interval during HH:30-55 window, silent otherwise
-- [ ] Only polls 11 US cities with HRRR coverage
-- [ ] Delta threshold: ≥1.5°F shift from previous run (data-driven: 88/8655 = 1% trigger rate)
-- [ ] Fast-path: HRRR update → Redis → `hrrr_update` event → signal in <15s
-- [ ] Pauses during main forecast collector cycle (good practice, not rate limit driven)
-- [ ] Graceful fallback: if fast-path fails, normal collector catches it
-- [ ] Logged: detection, delta, trigger/skip, latency
+### Why
+- **D-0 US is our weakest leg**: OLS D-0 ROI -22.1%, XGB D-0 US ROI -15.1%
+- **HRRR is the most accurate US D-0 model**: 1.88°F MAE (tied #1 with GFS)
+- **73% of HRRR shifts move TOWARD the actual** (+1.65°F avg error improvement) — when HRRR moves, it's corrective
+- **Current latency is 6.5 min** (smart poller 5-min cadence + signal engine 300s debounce). Market reprices within minutes of HRRR publication. We lose the edge.
+- **95.7% of shifts ≥1.5°F cross a bucket boundary** — almost every significant shift produces a tradeable signal change
+- **~2 city-date events per day** — selective, not noisy
+- **No INTL equivalent**: HRRR is CONUS-only. International D-0 edge comes from observations (#67), not forecast updates. This is the US-specific lever.
 
-### Chunks:
-- [ ] Chunk 1: HRRR watcher class (time-aware polling, delta detection)
-- [ ] Chunk 2: Fast-path Redis write + `hrrr_update` event bus trigger
-- [ ] Chunk 3: Signal engine `hrrr_update` handler (priority processing)
-- [ ] Chunk 4: Collector coordination (pause during main cycle)
-- [ ] Chunk 5: Observability + rate limit monitoring
-- [ ] Chunk 6: Regression test + latency verification
+### How
 
-### Risks & Mitigations:
-| Risk | Severity | Mitigation |
-|------|----------|------------|
-| ~~429 rate limits from stacking with collector~~ | ~~HIGH~~ → **LOW** (API key) | Professional tier unlimited. Still pause during collector for clean architecture. |
-| Signal churn from minor HRRR shifts | MEDIUM | Delta ≥1.5°F threshold. 88/8655 = 1% trigger rate (data-validated). |
-| Over-trading US cities | LOW | Budget caps + dedup already constrain. HRRR only adds faster trigger. |
-| Open-Meteo API downtime during HRRR window | LOW | Graceful fallback to normal collector cycle. Log warning. |
-| HRRR publication timing varies (not always HH:45) | MEDIUM | Wide window HH:30-55 (25 min). |
+**Architecture — dedicated watcher, not smart poller modification:**
+```
+HrrrWatcher (new asyncio task, supervised in v2/main.py)
+    │
+    ├── Sleeps until HH:35 each hour (within active window)
+    ├── Polls Open-Meteo HRRR for 11 US cities every 20s until HH:55
+    ├── Compares new high_f vs Redis cached `pm:hrrr:{city}:{date}`
+    ├── If delta ≥ 1.5°F:
+    │     ├── Write new value to Redis
+    │     ├── Publish 'hrrr_update' event to event bus
+    │     └── Log: city, date, old_val, new_val, delta, bucket_cross
+    │
+    Signal Engine (existing, receives 'hrrr_update')
+    │     ├── 30s debounce (not 300s) for priority events
+    │     ├── Re-evaluate ALL buckets for the city-date
+    │     ├── Generate new signals if edge threshold met
+    │     └── Re-evaluate existing positions (edge flip check)
+    │
+    └── Regular forecast collector continues as safety net (5-min cadence)
+```
 
-### Data-Driven Decisions:
-- Threshold 1.5°F: 88 triggers / 8,655 updates = 1% (selective, not noisy)
-- Window HH:30-55: covers Open-Meteo HRRR publication timing with margin
-- 20s polling: 33 req/min during window (smart polling, not wasteful)
-- US only: HRRR covers 11 cities
+**Active window**: 12:00-23:00 UTC (08:00-19:00 ET)
+- Captures morning HRRR shifts (highest shift rate: 9.2% during 12-24h before peak)
+- Captures midday/afternoon updates (market still pricing morning forecast)
+- Skips overnight (00-12 UTC) when shifts are mostly lead transitions
+
+**Polling budget**: 20 min/hour × 3 polls/min × 11 cities = 660 req/hour during window. 11 hours active = 7,260 req/day. 0.15% of Professional monthly limit.
+
+**Position re-evaluation on HRRR shift**: When `hrrr_update` fires, after signal generation:
+1. Load open positions for the affected city-date
+2. Re-compute model edge using updated forecast
+3. If edge has **flipped sign** (was positive → now negative): flag as "HRRR-invalidated"
+4. Route invalidated positions to ExitMonitor as re-evaluate event
+5. ExitMonitor combines HRRR invalidation + market price movement to decide exit
+6. Do NOT auto-close — 27% of HRRR shifts move away from actual. Use as input, not trigger.
+
+### Benefits
+
+| Benefit | Measurement | Expected impact |
+|---------|-------------|-----------------|
+| Faster D-0 US signals | Signal latency from HRRR shift | 6.5 min → <60s |
+| Better D-0 US accuracy | HRRR shifts are 73% corrective | Model predictions improve +1.65°F on shift events |
+| Protect open positions | Re-evaluate on forecast shift | Catch positions where edge has flipped before market does |
+| Selective, not noisy | ~2 events/day across 11 cities | No over-trading risk |
+| Zero INTL impact | US-only, separate code path | No regression risk to INTL performance |
+
+### Acceptance criteria
+- [ ] HrrrWatcher runs as supervised asyncio task in v2/main.py (auto-restart on crash)
+- [ ] Polls 11 US cities every 20s during HH:35-55 window, 12:00-23:00 UTC
+- [ ] Silent outside active window (no API calls)
+- [ ] Delta detection: compares new high_f vs Redis cached value
+- [ ] Threshold: ≥1.5°F triggers `hrrr_update` event (data-driven: 95.7% bucket crossing rate)
+- [ ] Signal engine handles `hrrr_update` with 30s debounce (not 300s)
+- [ ] Full bucket re-evaluation on `hrrr_update` (all buckets for city-date, not just crossed bucket)
+- [ ] Existing-position re-evaluation: flag positions where edge has flipped sign
+- [ ] HRRR-invalidated positions routed to ExitMonitor (not auto-closed)
+- [ ] Regular forecast collector unchanged (safety net at 5-min cadence)
+- [ ] Graceful fallback: if HrrrWatcher fails, normal collector cycle catches updates
+- [ ] Error handling: no silent failures, WARNING log on every skip/failure, try/finally on connections
+- [ ] Observability: log detection time, delta, bucket crossing, signal latency, position invalidation count
+- [ ] Latency metric: time from HRRR detection to signal generation logged per event
+
+### Data-Driven Decisions
+
+| Decision | Data | Source |
+|----------|------|--------|
+| Delta threshold ≥1.5°F | 95.7% cross bucket boundary, 4.9% trigger rate (selective) | 12,827 consecutive HRRR pairs analyzed |
+| Active window 12-23 UTC | Peak shift rates at 14 UTC (10 ET), 17 UTC (13 ET), 20 UTC (16 ET). Morning window (12-24h lead) has 9.2% shift rate. | Hour-by-hour shift analysis, excluding lead transitions |
+| 20s polling interval | HRRR runs hourly, available ~HH:45. 20-min window captures publication with margin. | HRRR publication schedule |
+| All 11 US cities | All configured, all trading, all have HRRR in nwp_models | config.py verification |
+| Don't auto-close invalidated positions | 73% of shifts are corrective, 27% are not. Auto-close on 27% error rate = too many false exits. | 573 HRRR shifts matched against WU actuals |
+| No INTL equivalent | ECMWF/GFS update 1.7x/city-date (vs HRRR ~22x). No mesoscale model for INTL. INTL edge comes from observations (#67). | Model update frequency analysis |
+| 30s debounce for priority events | Current 300s debounce loses the speed advantage. 30s prevents duplicate processing while preserving <60s latency. | Latency budget: 20s poll + fingerprint + 30s debounce = ~50s worst case |
+
+### Chunks
+- [ ] Chunk 1: `HrrrWatcher` class — time-aware polling loop, Open-Meteo fetch, delta detection, Redis cache
+- [ ] Chunk 2: Event bus integration — `hrrr_update` event type, priority flag, payload (city, date, delta, old/new values)
+- [ ] Chunk 3: Signal engine priority routing — `hrrr_update` handler, 30s debounce, full bucket re-evaluation
+- [ ] Chunk 4: Position re-evaluation — edge flip detection, ExitMonitor integration, HRRR-invalidation flag
+- [ ] Chunk 5: Wire into v2/main.py — supervised task, auto-restart, config constants
+- [ ] Chunk 6: Observability — latency metrics, shift log, position invalidation log, per-cycle stats
+- [ ] Chunk 7: Regression test — verify signal engine still handles `forecast_sync` normally, HrrrWatcher graceful shutdown
+
+### Risks & Mitigations
+
+| Risk | Severity | Mitigation | Status |
+|------|----------|------------|--------|
+| HRRR shift is wrong (27% move away from actual) | MEDIUM | Don't auto-close positions. Use HRRR invalidation as input to ExitMonitor, not sole trigger. Edge flip + market price movement required for exit. | Mitigated |
+| Signal churn from borderline shifts (1.5-1.6°F) | LOW | 95.7% bucket crossing at 1.5°F. Budget caps + OMS dedup constrain over-trading. | Mitigated |
+| HrrrWatcher crashes / hangs | LOW | Supervised task with auto-restart (same pattern as ExitMonitor). Regular collector is safety net. | Mitigated |
+| Open-Meteo API downtime during HRRR window | LOW | HrrrWatcher retries with backoff within the 20-min window. If entire window fails, normal collector catches next cycle. WARNING log. | Mitigated |
+| Race condition: HrrrWatcher + forecast collector write same Redis key | MEDIUM | HrrrWatcher writes to dedicated `pm:hrrr:{city}:{date}` keys (not `pm:forecasts`). Delta computed against own cache. No collision with forecast collector. | Mitigated |
+| Position re-evaluation finds false edge flips (market price moved, not model) | MEDIUM | Edge flip check uses the SAME market price as original signal. Only the model prediction changes. If edge sign flips purely from model update, it's a real invalidation. | Mitigated |
+| Large HRRR shifts from lead transitions (D-1→D-0) near midnight | LOW | Only active 12-23 UTC. Filter: only trigger if fetch is for a valid_date that's D-0 (today's date in city timezone). | Mitigated |
+| ExitMonitor not running (crashed / not wired) | MEDIUM | HRRR invalidation events still logged even if ExitMonitor is down. Lifecycle loop (60s fallback) picks up invalidated positions. | Mitigated |
+| Polling 11 cities × 20s = serial latency if sequential | LOW | Fetch all 11 cities in parallel (asyncio.gather). Total fetch time ~2-3s, not 11 × 2s. | Mitigated |
+| Spring/fall DST changes shift UTC-to-local mapping | LOW | Active window is UTC-based (12-23 UTC). US peak temp is always within this window regardless of DST. No timezone conversion needed in watcher. | Mitigated |
+
+### Test Evaluation
+
+| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
+|---------------|-----------|------|----------|----------|--------|
+| delta_detection() | Hours (wrong threshold = missed signals) | Missed trades | Rarely | UNIT TEST | Silent if threshold wrong |
+| position_re_evaluation() | Hours (edge flip miscalculated) | Money (false exit) | Rarely | UNIT TEST | Wrong exit = lost money |
+| time_window_logic() | Immediate (polls when shouldn't) | Wasted API calls | Rarely | MANUAL VERIFY | Visible in logs |
+| event_bus_publish() | Immediate (signal engine doesn't fire) | No signal | Rarely | MANUAL VERIFY | Log confirms event |
+| Redis cache read/write | Immediate (crash) | Visible error | Rarely | No test (log) | Crashes visibly |
 
 E2e tests: pending
 Docs updated: no
@@ -99,52 +147,172 @@ Docs updated: no
 ---
 
 ## Story 3: #67 Running Max D-0 Signal Feature
-Status: pending — prerequisites must be verified first
+Status: pending — refined, ready for decomposition
 
-As the signal engine, I want D-0 predictions to incorporate the observed running max temperature so that afternoon signals use real observations instead of stale morning forecasts.
+As the V2 signal engine, I want D-0 predictions to incorporate the observed running max temperature so that signals use real observations weighted by time-of-day, and existing positions are re-evaluated when the running max changes the bucket probability landscape.
 
-**This is the highest-impact model improvement**: D-0 ROI is 1.1% vs D-1 36.8%. The 2.4-hour edge window (where we know the temperature but the market still prices the forecast) is the biggest untapped opportunity.
+### What
 
-Acceptance criteria:
-- [ ] Prerequisites checklist all verified (see below)
-- [ ] Blend function: `weighted_prediction(ols_pred, posterior, alpha)` — alpha-weighted
-- [ ] alpha < 0.3 (morning): 90% forecast / 10% observation
-- [ ] alpha 0.3-0.7 (midday): 60% forecast / 40% observation
-- [ ] alpha > 0.7 (afternoon): 20% forecast / 80% observation
-- [ ] `running_max_change` trigger fires every 2 min on METAR update
-- [ ] Signal engine re-evaluates D-0 buckets on running_max_change trigger
-- [ ] Alpha-gated sizing: alpha > 0.7 → 1.5x Kelly, alpha < 0.3 → 0.5x
-- [ ] Edge cases handled: alpha=0, METAR gap >30 min, no observations yet
-- [ ] D-1 signals unchanged (running max only applies to D-0)
+Enhance the existing intraday signal pipeline to blend NWP forecast predictions with METAR running max observations using a time-weighted alpha. The running max narrows the probability distribution: impossible buckets (below running max) get zeroed, the floor bucket (containing running max) gets elevated, and above-floor buckets get reduced — weighted by how close we are to peak temperature time.
 
-### Prerequisites (verify before building):
-- [ ] live_tracker computes running_max for all 35 cities (not just original 25)
-- [ ] METAR data freshness: all 35 stations reporting every 2 min
-- [ ] alpha computation correct for international timezones (peak hour varies)
-- [ ] Historical simulation: blend on 5 US cities for last 7 days, compare P&L
-- [ ] Blend function edge cases defined (alpha=0, METAR gap, running_max=0)
-- [ ] Signal engine can accept `running_max_change` trigger type
-- [ ] live_tracker output format matches signal engine expectations
-- [ ] XGB feature pipeline can accept 36th feature (#69a prep)
+This is NOT a new model. It upgrades the existing `narrow_posterior()` infrastructure (already built) from a V1 CLI tool to a fully-integrated V2 signal engine component with:
+- Per-city METAR-WU bias correction
+- Alpha-gated sizing (bet more when observations are more informative)
+- Position re-evaluation when running max invalidates open positions
+- Proper event-driven triggers (not 15-min polling)
 
-### Chunks:
-- [ ] Chunk 1: Verify all 8 prerequisites
-- [ ] Chunk 2: Build blend function `weighted_prediction(ols_pred, posterior, alpha)`
-- [ ] Chunk 3: Add `running_max_change` trigger to signal engine
-- [ ] Chunk 4: Wire live_tracker → signal engine for D-0 blend
-- [ ] Chunk 5: Alpha-gated sizing multiplier
-- [ ] Chunk 6: Edge case handling + observability logging
-- [ ] Chunk 7: Regression test + historical simulation comparison
+### Why
 
-### Risks & Mitigations:
-| Risk | Severity | Mitigation |
-|------|----------|------------|
-| Overfitting to running max when alpha low (morning) | MEDIUM | Alpha gate: only blend when alpha > 0.5. Below that, forecast-only. |
-| METAR data gaps (station down, delayed feed) | MEDIUM | Staleness check: skip running max blend if last METAR > 30 min old. |
-| Over-trading afternoon churn (2 min signal cycle) | LOW | Signal dedup requires 5% market move. Budget caps constrain. |
-| Running max wrong for international cities (peak hour varies) | MEDIUM | alpha computation uses city-specific peak hour from config.CITIES[city]["tz"]. |
-| Blend function math error (wrong bucket probabilities) | HIGH | Unit test blend at multiple alpha values. Compare against known posteriors. |
-| D-1 signals accidentally affected | LOW | Lead-hour check: blend only when lead_hours < 12. D-1 path unchanged. |
+**Highest-impact improvement on the roadmap. Applies to ALL 35 cities.**
+
+- **D-0 is our weakest leg**: OLS D-0 ROI -22.1%, D-1 ROI +36.8%. D-0 drags the portfolio.
+- **The edge window is real and measured**: Running max converges to within 2°F/1°C of actual by 13:00 local for most cities. After crossover, observations ARE the answer.
+- **Market prices stale morning forecasts**: By afternoon, we know the high temp within 1-2°, but the market still prices the 06:00 UTC NWP forecast. The gap is exploitable.
+- **D-0 entries before crossover are profitable**: Pre-13:00 local: 111 trades, 64% WR, +$48 P&L, +4.8% ROI. Post-13:00: 21 trades, 38% WR, -$25 P&L, -17% ROI. The edge is in ANTICIPATION, not confirmation — using the running max to narrow the distribution before the market does.
+- **US + INTL**: HRRR (#68) only helps 11 US cities. Running max helps all 35 cities. This is the ONLY D-0 lever for 24 international cities.
+- **Infrastructure 95% built**: `narrow_posterior()`, `get_decay_alpha()`, `pm:obs:{city}.max_so_far`, station events, intraday signal generation — all exist. The remaining work is bias correction, sizing, and proper wiring.
+
+### How
+
+**Architecture — builds on existing intraday infrastructure:**
+
+```
+Station Collector (every 15 min) + Sync Bridge (every 60s)
+    │
+    ├── Writes pm:obs:{city}.max_so_far to Redis (EXISTING)
+    ├── Publishes station_sync event (EXISTING)
+    │
+    ▼
+Signal Engine: _generate_intraday_signals() (EXISTING, enhanced)
+    │
+    ├── Read max_so_far from Redis (EXISTING)
+    ├── Apply per-city METAR-WU bias correction (NEW)
+    ├── Compute alpha via get_decay_alpha(hour_local, city) (EXISTING)
+    ├── Call narrow_posterior(prior_probs, max_so_far, alpha) (EXISTING)
+    ├── Apply alpha-gated sizing multiplier (NEW)
+    │     alpha > 0.7 → 1.5x Kelly (high confidence, observations dominate)
+    │     alpha 0.3-0.7 → 1.0x Kelly (blended zone)
+    │     alpha < 0.3 → 0.5x Kelly (morning, forecast dominates)
+    ├── Generate signals with narrowed probs (EXISTING)
+    └── Re-evaluate existing positions (NEW)
+          ├── Load open D-0 positions for city-date
+          ├── Recompute edge with narrowed probs
+          ├── If edge flipped sign → flag "obs-invalidated"
+          └── Route to ExitMonitor (don't auto-close)
+```
+
+**Per-city METAR-WU bias correction** (applied to max_so_far before narrowing):
+
+| City | METAR bias vs WU | Correction |
+|------|-----------------|------------|
+| NYC | +0.22°F warm | Subtract 0.2°F |
+| Chicago | +0.42°F warm | Subtract 0.4°F |
+| Dallas | +0.08°F warm | ~0 (negligible) |
+| Miami | +0.26°F warm | Subtract 0.3°F |
+| Seattle | +0.21°F warm | Subtract 0.2°F |
+| London | -0.22°C cool | Add 0.2°C |
+| Tokyo | +0.12°C warm | ~0 (negligible) |
+| Hong Kong | -0.18°C cool | Add 0.2°C |
+| Shanghai | -0.77°C cool | Add 0.8°C |
+| Toronto | -0.26°C cool | Add 0.3°C |
+
+Bias correction stored in config (per-city dict), updated monthly from `wu_daily` vs `station_obs_hourly`.
+
+**Running max convergence crossover (data-driven, per-city):**
+
+| City | 50% crossover | 14:00 local match | Peak hour |
+|------|--------------|-------------------|-----------|
+| NYC | 13:00 | 93% | 15:00 |
+| Chicago | 13:00 | 64% | 17:00 |
+| Dallas | 14:00 | 64% | 16:00 |
+| Miami | 11:00 | 100% | 14:00 |
+| Seattle | 13:00 | 86% | 16:00 |
+| London | 12:00 | 100% | 14:00 |
+| Tokyo | 15:00 | 43% | 16:00 |
+| Hong Kong | 11:00 | 71% | 15:00 |
+| Shanghai | 10:00 | 79% | 13:00 |
+| Toronto | 10:00 | 79% | 16:00 |
+
+**METAR reporting frequency gap:**
+- US: 14-15 obs/hour (~4 min resolution). High-frequency.
+- INTL: 2.5-2.7 obs/hour (~22 min resolution). Lower but sufficient for hourly alpha updates.
+
+### Benefits
+
+| Benefit | Measurement | Expected impact |
+|---------|-------------|-----------------|
+| Improve D-0 ROI | Currently -22.1% (OLS) | Positive ROI by narrowing distribution with real observations |
+| Narrower prediction intervals | Bucket probs concentrated after crossover | Better edge computation → better sizing |
+| Protect open positions | Re-evaluate when running max shifts | Catch positions where bucket becomes impossible |
+| Cover all 35 cities | US + INTL, only D-0 improvement for 24 INTL cities | No model left behind |
+| Alpha-gated sizing | Bigger bets when observations are strongest | Concentrate capital in high-confidence afternoon window |
+| Bias-corrected observations | Per-city METAR-WU correction | Correct for Shanghai -0.77°C systematic bias |
+
+### Acceptance criteria
+- [ ] Per-city METAR-WU bias correction applied to max_so_far before narrowing
+- [ ] `narrow_posterior()` called with bias-corrected running max on every station event
+- [ ] Alpha computed via existing `get_decay_alpha(hour_local, city)` — city-specific peak hours
+- [ ] Alpha-gated sizing: alpha > 0.7 → 1.5x, 0.3-0.7 → 1.0x, < 0.3 → 0.5x Kelly
+- [ ] Intraday signals only fire when alpha ≥ 0.3 (morning: forecast-only, no observation blend)
+- [ ] Full bucket re-evaluation on each station event (all buckets for city-date)
+- [ ] Position re-evaluation: flag positions where narrowed edge has flipped sign
+- [ ] Obs-invalidated positions routed to ExitMonitor (not auto-closed)
+- [ ] D-1 signals completely unchanged (lead_hours >= 12 path untouched)
+- [ ] METAR staleness check: skip narrowing if last obs > 30 min old
+- [ ] Error handling: no silent failures, WARNING log on every skip/failure, try/finally on connections
+- [ ] Observability: log alpha, bias-corrected max, narrowed vs prior probs, sizing multiplier, position invalidations
+- [ ] Bias correction config: per-city dict in config, easy to update monthly
+- [ ] Dual logging: every intraday signal logs both `narrowed_edge` and `original_edge` (without blend) for A/B comparison
+- [ ] Late-day validation: after 7 days, `/edge-analysis` must compare narrowed vs original P&L by local hour (especially post-13:00)
+- [ ] Kill switch: if narrowed signals produce worse ROI than original after 7 days, disable alpha-gated sizing via config flag
+
+### Data-Driven Decisions
+
+| Decision | Data | Source |
+|----------|------|--------|
+| Alpha ≥ 0.3 gate (no blend before ~10:00 local) | Pre-crossover running max is 0-21% within threshold. Blending adds noise, not signal. | Convergence analysis on 10 cities × 14 days |
+| Alpha-gated sizing (1.5x at alpha > 0.7) | At 14:00 local: NYC 93%, Miami 100%, London 100% within threshold. High confidence → bigger bets. | Per-city convergence rates |
+| Per-city bias correction | Shanghai METAR reads 0.77°C low vs WU. Chicago reads 0.42°F high. Uncorrected bias shifts bucket probabilities. | 30-day METAR max vs WU actual, 12 cities |
+| Don't auto-close invalidated positions | Same reasoning as #68: observations aren't 100% (METAR MAE 0.3-1.3° per city). Use as input to ExitMonitor. | METAR-WU MAE per city |
+| Entries before 13:00 are profitable, after are not | Pre-13:00: +4.8% ROI (111 trades). Post-13:00: -17% ROI (21 trades). Edge is in anticipation. | V2 D-0 closed positions by local_hour |
+| Tokyo needs special handling (crossover 15:00, 43% at 14:00) | Tokyo NWP MAE is low, running max converges late. Alpha gate protects: low alpha → low sizing. | Per-city convergence + NWP accuracy data |
+| US METAR ~4 min resolution, INTL ~22 min | US: 14-15 obs/hr. INTL: 2.5 obs/hr. INTL narrowing updates less frequently but alpha adjusts. | 7-day obs frequency analysis |
+
+### Chunks
+- [ ] Chunk 1: Per-city METAR-WU bias correction — config dict + `correct_metar_bias(city, max_so_far)` helper in utils.py
+- [ ] Chunk 2: Enhance `_generate_intraday_signals()` — wire bias correction + alpha gate (skip when alpha < 0.3)
+- [ ] Chunk 3: Alpha-gated sizing multiplier — modify signal size based on alpha band
+- [ ] Chunk 4: Position re-evaluation on running_max change — edge flip detection, ExitMonitor integration
+- [ ] Chunk 5: Observability — log alpha, bias-corrected max, sizing multiplier, narrowed probs, invalidation count
+- [ ] Chunk 6: Unit tests — bias correction, alpha sizing bands, narrowing with bias, edge flip detection
+- [ ] Chunk 7: Historical simulation — compare narrowed vs un-narrowed signals on last 14 days resolved positions
+
+### Risks & Mitigations
+
+| Risk | Severity | Mitigation | Status |
+|------|----------|------------|--------|
+| Observation blend in morning adds noise (alpha low) | MEDIUM | Hard gate: no blend when alpha < 0.3. Morning signals are forecast-only. | Mitigated |
+| METAR data gaps (station down >30 min) | MEDIUM | Staleness check: skip narrowing if last obs > 30 min old. Log WARNING. Regular forecast signals continue. | Mitigated |
+| METAR-WU systematic bias shifts bucket probs | HIGH | Per-city bias correction. Shanghai -0.77°C uncorrected would shift bucket by 1. Monthly recalibration. | Mitigated |
+| Over-trading afternoon (observation updates every 4-22 min) | LOW | OMS dedup prevents re-entry. Budget caps constrain. Alpha-gated sizing concentrates, doesn't multiply. | Mitigated |
+| Late-day entries are -EV (post-13:00: -17% ROI without blend) | MEDIUM | Ship enabled from day 1. Log both `narrowed_edge` and `original_edge` on every intraday signal. After 7 days, compare: did narrowed signals outperform original? If narrowed is worse, disable alpha-gated sizing (revert to 1.0x). The -17% is from stale forecasts — blend should improve it. Worst case: ~$25 additional loss over 7 days (same as current D-0 late-day run rate). Budget caps + OMS dedup bound the risk. Add to `/edge-analysis` review checklist. | Needs validation — 7-day review |
+| Position re-evaluation false exits | MEDIUM | Don't auto-close. Route to ExitMonitor. Edge flip + market movement required. | Mitigated |
+| Bias correction stale (seasonal drift) | LOW | Monthly recalibration from `wu_daily` vs `station_obs_hourly`. Log drift. | Mitigated |
+| Tokyo: running max converges late (15:00, 43% at 14:00) | LOW | Alpha gate handles automatically. Low alpha → low sizing → small exposure. Tokyo is an honest "we don't know yet" until late afternoon. | Mitigated (by design) |
+| `narrow_posterior()` math error on edge cases (alpha=0, max_so_far=0, empty priors) | HIGH | Unit test at 5+ alpha values × 3 running max scenarios × US + INTL cities. | Mitigated (test) |
+| D-1 signals contaminated by observation logic | LOW | Lead-hours check: only narrow when lead_hours < 12. Separate code path. | Mitigated |
+| INTL METAR lower frequency (22 min vs 4 min US) | LOW | Alpha naturally adjusts — at 22-min update intervals, alpha only changes ~3x per hour. Not a problem since we're smoothly weighting, not triggering on each update. | Accepted |
+
+### Test Evaluation
+
+| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
+|---------------|-----------|------|----------|----------|--------|
+| correct_metar_bias() | Days (wrong bucket probs) | Money (Shanghai -0.77°C = 1 bucket shift) | Monthly | UNIT TEST | Silent wrong bucket |
+| alpha_sizing_multiplier() | Days (wrong size) | Money (oversized/undersized) | Rarely | UNIT TEST | Silent sizing error |
+| narrow_posterior() + bias | Hours (wrong probs) | Money | Rarely | UNIT TEST | Already tested, add bias cases |
+| edge_flip_detection() | Hours (missed invalidation) | Money (hold losing position) | Rarely | UNIT TEST | Silent if missed |
+| staleness_check() | Immediate (skips narrowing) | Visible in log | Rarely | MANUAL VERIFY | Log shows skip reason |
+| alpha_gate (< 0.3 skip) | Immediate | Visible in log | Rarely | MANUAL VERIFY | Log shows gate |
 
 E2e tests: pending
 Docs updated: no
