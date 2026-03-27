@@ -462,14 +462,14 @@ class SignalEngine:
         is_intl = _is_international(city)
 
         # P5: Portfolio + city budget gates (DB-backed, survives restarts)
-        # D-0/D-1 budget split: 40/60 — D-1 has 2x ROI vs D-0 (V1: 56% vs 26%, V2: 8.9% vs 3.5%)
-        D0_BUDGET_PCT = 0.40
-        D1_BUDGET_PCT = 0.60
+        # D-0/D-1 budget split: 30/70 — D-1 ROI 36.8% vs D-0 1.1% (298 V2 trades)
+        D0_BUDGET_PCT = 0.30
+        D1_BUDGET_PCT = 0.70
 
         max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
         # Per-lead position count caps (prevents over-diversification)
         D0_MAX_POSITIONS = 150
-        D1_MAX_POSITIONS = 150  # raised from 120 — D-1 has 2x ROI, don't constrain it
+        D1_MAX_POSITIONS = 200  # raised to 200 — D-1 generates 97% of P&L
 
         (
             deployed_total,
