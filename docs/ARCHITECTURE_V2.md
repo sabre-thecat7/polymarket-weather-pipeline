@@ -1379,18 +1379,51 @@ Signal Engine (v2/signal_engine.py)
 
 ## 12. Layer 6: Risk & Position Management
 
-### Exit Strategy — Hybrid (Hold + Selective Trailing TP)
+### Exit Strategy — Hybrid (Trailing TP + Hold) (updated 2026-03-26)
 
-Core design: **hold to binary resolution by default**. Binary markets pay $1 on win —
-trailing TP cuts winners early. Selective trailing TP applied only to 3 low-win-rate
-segments where early exit has positive expectancy.
+Core design: **trailing TP on nearly all positions**. V1 simulation (882 orders, 18 dates):
+TP 3x = +$77,850 vs hold +$19,966. PF 1.74 → 8.57, Sharpe 0.87 → 2.27, Max DD $4,486 → $547.
 
 | Segment | Condition | Strategy | Activation | Pullback | Action |
 |---------|-----------|----------|------------|----------|--------|
-| `yes_edge_5_10` | YES, edge 5-10% | Trailing TP | 3× entry | 15% from peak | Sell 75%, hold 25% |
-| `yes_lotto_tail` | YES, lotto (<10¢), tail bucket | Trailing TP | 8× entry | 15% from peak | Sell 75%, hold 25% |
-| `no_core` | NO, core (10-50¢) | Trailing TP | 1.5× entry | 15% from peak | Sell 75%, hold 25% |
-| Everything else | All other positions | Hold | — | — | Hold to $1 or $0 |
+| `yes_lotto` | YES, <10¢ any bucket | Trailing TP | 8× entry | 15% from peak | Sell 75%, hold 25% |
+| `yes_edge_5_plus` | YES, edge ≥5% | Trailing TP | 3× entry | 15% from peak | Sell 75%, hold 25% |
+| `no_core` | NO, 10-50¢ | Trailing TP | 1.5× entry | 15% from peak | Sell 75%, hold 25% |
+| `no_expensive` | NO, ≥50¢ | Trailing TP | 1.2× entry | 15% from peak | Sell 75%, hold 25% |
+| Everything else | YES <5% edge non-lotto, NO <10¢ | Hold | — | — | Hold to $1 or $0 |
+
+Stop-loss: **DISABLED on all segments**. Shallow SL (<50%) kills 82% of winners. Deep SL (80%)
+fires too late at 5-min check frequency (exits at 0¢ not 14¢). No SL variant is positive on
+binary weather markets.
+
+### Real-Time ExitMonitor (NEW, 2026-03-26)
+
+```
+WebSocket (sub-second)          ExitMonitor              Lifecycle Loop (60s fallback)
+    │                               │                          │
+    ▼                               ▼                          ▼
+clob_ws._handle_price_changes   asyncio.Queue (1000)     pm:market snapshots (3min)
+    │                               │                          │
+    │── writes BBO to Redis         │                          │
+    │── calls on_price_update() ────┘                          │
+    │                                                          │
+    ▼                               ▼                          ▼
+pm:prices:{token_id}         _exit_worker()              check_trailing_exits(price_map)
+  best_bid, best_ask           │                         check_price_resolution(price_map)
+  TTL: 120s                    │── reverse lookup:
+                               │   token_id → positions
+                               │── check_single_trailing(pos_id, yes_price)
+                               │── check_single_price_resolution(pos_id, yes_price)
+                               │── debounce: 5s per position
+                               │── coalesce: latest price per token
+                               │
+                               ▼
+                           SQLite UPDATE (with AND status='open' race guard)
+```
+
+**ExitMonitor** (`v2/exit_monitor.py`) is the primary real-time exit path. The lifecycle loop
+(now 60s, was 300s) serves as the fallback when WebSocket disconnects. Both paths are
+independently safe — the `AND status = 'open'` guard prevents double-processing.
 
 ### Position Resolution — Multi-Source Priority
 

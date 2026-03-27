@@ -4,6 +4,57 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-26] — Wave 7b Audit Fixes + TP Expansion + Real-Time ExitMonitor
+
+### Bug Fixes (30 total across 6 audit iterations)
+- **P0**: Rate limit 429s (semaphore 10→2, 1.5→2s delay), P&L overwrite (COALESCE), OMS mode contamination, naive datetime fail-open
+- **P1**: Live bankroll ($2.5K→$4K), SELL orders, XGB deepcopy, async I/O, dedup TOCTOU (UNIQUE index)
+- **P2**: Nested connections, budget decrement, unrealized P&L in loss cap, connection leaks, dedup re-entry
+- **Audit 2**: Rejected order KeyError (5 missing keys), bid/ask passthrough to order dict
+- **Audit 3**: V1 collectors disabled, WAL pragma, busy_timeout, TradeConfig default
+- **Audit 4**: Iceberg live ack, lifecycle error isolation, conn leak, ≤ bucket alignment
+- All 30 bugs verified with regression tests. Audit iteration 5+6 CLEAN.
+
+### Trailing TP Expansion (V1 sim: +$55K on 882 orders)
+- `yes_edge_5_plus`: YES + edge ≥5% → 3.0x (removed 10% ceiling)
+- `yes_lotto`: YES + lotto <10¢ any bucket → 8.0x (removed tail-only restriction)
+- `no_expensive`: NO + entry ≥50¢ → 1.2x (new segment, V1 sim: +$2.7K)
+- 130 existing positions migrated from hold to new TP segments
+- Deep SL 80%: implemented then disabled same day (77% false positive on V1 legacy, and V2 exits at 0¢ not 14¢ due to 5-min check frequency)
+
+### Real-Time ExitMonitor (NEW)
+- `v2/exit_monitor.py`: subscribes to WebSocket price updates, checks TP/resolution per-position on every tick
+- Architecture: WebSocket → asyncio.Queue → worker → per-position SQLite checks
+- Lifecycle loop reduced 300s → 60s as fallback
+- Per-position methods: `check_single_trailing()`, `check_single_price_resolution()`
+- Race guard: `AND status='open'` on all UPDATEs prevents double-counting
+
+### Dashboard
+- Responsive layout (mobile-friendly KPI grid, min-w tables)
+- Bucket probability distribution chart (model vs market, city/date/lead selector)
+- Entry-time market price marker (dashed gold line)
+- TP Status column (TRAILING/ARMED with peak/trigger/distance)
+- Partial TP P&L shown in yellow
+- Model source label (OLS/XGB pill)
+- Lead toggle (D-0/D-1/All)
+- Sign formatting fix (Cost/Value plain $, P&L keeps +/-)
+- Budget display corrected (40/60 split)
+
+### Configuration
+- Budget split: 50/50 → 40/60 D-0/D-1 (D-1 has 2x ROI)
+- D-1 position cap: 120 → 150
+- V1 collectors disabled (V2 handles all collection)
+- ICON-EU added to Tel Aviv + Ankara (449 days backfilled)
+- XGB retrained: all 3 models at 35 features
+- Collector semaphore: 10 → 2, delay: 0 → 2s
+
+### Documentation
+- 5 outdated docs archived (MODEL_REFACTOR_PLAN, REDIS_ISSUES, STORIES, STRATEGY, STRATEGY_ANALYSIS)
+- strategy_next.md: TP expansion analysis, SL analysis, D-0 utilization review
+- Skills updated: /health (CPU, 429s, heartbeat key), /edge-analysis (shadow comparison, segment analysis)
+
+---
+
 ## [2026-03-25c] — V2 Dry-Run Position Resolver Fix
 
 ### Bug Fix
