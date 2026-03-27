@@ -6,32 +6,48 @@ Last updated: 2026-03-27
 ---
 
 ## Story 1: #70 Daily XGB Warm-Start Retrain
-Status: pending
+Status: in-progress
 
 As the model trainer, I want XGB to retrain daily after WU data arrives so that the model adapts to seasonal bias within 24 hours instead of 7 days.
 
+**Current behavior**: OLS retrains every 6h. XGB full retrain only on Sunday (`_XGB_RETRAIN_DAY=6`). Mon-Sat XGB is 0-6 days stale.
+**New behavior**: Mon-Sat warm-start (50 new rounds) after WU daily (~08:15 UTC). Sunday full retrain unchanged (500 rounds, reset).
+**Expected benefit**: Spring bias correction lag reduced from 3.5 days avg to <24h. ~0.85°F less stale bias on avg.
+
 Acceptance criteria:
-- [ ] After WU daily collection (~08:00 UTC), XGB retrains all 3 regions
-- [ ] Uses warm_start (adds 50 rounds, preserves existing trees)
-- [ ] WU outlier filter runs before retrain
-- [ ] Retrain logged with version, N samples, MAE
-- [ ] V2 model_server hot-reloads the new model
-- [ ] Weekly retrain remains as full retrain (resets to 500 rounds)
-- [ ] If retrain fails, existing model continues unchanged
+- [ ] Triggered after WU daily (~08:15 UTC), only if new WU rows exist for yesterday
+- [ ] Warm-start: 50 new rounds on existing model (not full retrain)
+- [ ] All 3 regions (global, US, INTL)
+- [ ] WU outlier filter runs first (skip retrain if >3 outlier cities)
+- [ ] Sanity check: predict 5 known city+date combos, verify MAE within 20% of previous
+- [ ] If sanity check fails, keep old model, log WARNING
+- [ ] Logged: version, N samples, MAE before/after, duration, skip reasons
+- [ ] Sunday full retrain unchanged (resets to 500 rounds)
+- [ ] V2 model_server hot-reloads via existing `on_model_refit` path
+- [ ] Mon-Sat daily retrain, not Sunday (avoids conflict with full retrain)
+
+### Architecture context:
+- `v2/model_trainer.py:trainer_loop()` runs every 6h (TRAINER_INTERVAL=21600)
+- OLS retrains every cycle, XGB only on Sunday
+- Daily warm-start: add check for "is it after 08:00 UTC AND new WU data exists AND not Sunday"
+- `retrain_xgb_regional()` already handles 3 regions — reuse with `warm_start=True, n_additional_rounds=50`
 
 ### Chunks:
-- [ ] Chunk 1: Add `daily_xgb_retrain()` function in model_trainer.py
-- [ ] Chunk 2: Wire into V2 trainer loop (trigger after WU daily ~08:15 UTC)
-- [ ] Chunk 3: Observability logging + fail-safe error handling
-- [ ] Chunk 4: Regression test + verify model loads after retrain
+- [ ] Chunk 1: Add `daily_xgb_warm_start()` in model_trainer.py — warm-start logic + outlier check + sanity validation
+- [ ] Chunk 2: Wire into trainer_loop — trigger condition (post-08:00 UTC, new WU data, not Sunday, not already done today)
+- [ ] Chunk 3: Observability — log version, samples, MAE before/after, duration, skip reasons
+- [ ] Chunk 4: Regression test — verify model loads, predictions work, Sunday full retrain unaffected
 
 ### Risks & Mitigations:
 | Risk | Severity | Mitigation |
 |------|----------|------------|
-| Catastrophic forgetting (new data overwrites patterns) | MEDIUM | Warm-start preserves existing trees. Full weekly retrain as reset. |
-| Bad WU data corrupts model (outlier day) | MEDIUM | WU outlier filter runs before retrain. If filter fails, skip retrain. |
-| CQR calibration breaks on daily model changes | LOW | CQR recalibrates in same trainer cycle. If fails, falls back to hand-rolled. |
-| Retrain takes too long, blocks trainer loop | LOW | Warm-start <30s. Full retrain <5min. Timeout guard. |
+| Bad WU data corrupts model | MEDIUM | Outlier filter before retrain. Skip if >3 outlier cities. |
+| Warm-start diverges from good model | MEDIUM | Monitor daily MAE. If worsens 3 consecutive days, skip until Sunday full reset. |
+| CQR calibration breaks | LOW | CQR recalibrates in same cycle. Hand-rolled fallback. |
+| Retrain blocks trainer loop | LOW | Warm-start <30s. Timeout guard at 60s. |
+| V2 loads partial model mid-write | VERY LOW | save_state() is atomic DB transaction. Validation on load. |
+| WU collector fails (no new data) | LOW | Check new WU rows exist before triggering. If zero, skip with log. |
+| Sanity check false positive (MAE spike from legitimate pattern change) | LOW | 20% threshold is generous. Legitimate changes rarely shift MAE >10%. |
 
 E2e tests: pending
 Docs updated: no
