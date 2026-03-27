@@ -118,14 +118,9 @@ async def _position_lifecycle_loop(redis, pos_mgr):
                 except Exception:
                     log.exception("Trailing TP check failed")
 
-                # 2. Deep stop-loss on NO expensive (80% loss = position dead)
-                try:
-                    sl_exits = await asyncio.to_thread(pos_mgr.check_deep_stop_loss, price_map)
-                    if sl_exits:
-                        total_sl = sum(e["pnl"] for e in sl_exits)
-                        log.warning("Deep SL: %d exits, P&L=$%+.0f", len(sl_exits), total_sl)
-                except Exception:
-                    log.exception("Deep stop-loss check failed")
+                # 2. Deep stop-loss: DISABLED. 77% of SL'd positions would have won.
+                # -$287 drag > entire realized P&L. Binary markets dip intraday then recover.
+                # See edge analysis 2026-03-26.
 
                 # 3. Price-based resolution: close winners at >=97% market price
                 try:

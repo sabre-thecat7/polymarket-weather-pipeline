@@ -79,10 +79,12 @@ DEFAULT_EXIT = "hold"
 # Stop-loss: DISABLED for most segments. Shallow SL (<50%) destroys value — binary markets
 # dip through 30% before resolving to $1. SL 30%: -$23K vs hold +$51K.
 #
-# EXCEPTION: Deep SL (80%) on NO expensive only. V1 sim (565 orders):
-# SL 80% kills only 3% of winners (11/415) while saving all 140 losers. Net +$482.
-# At 80% loss, NO token is at ~14¢ (YES at 86%) — the position is almost certainly dead.
-NO_EXPENSIVE_SL_PCT = 0.80  # Only for no_expensive segment
+# Deep SL: DISABLED (2026-03-26). Implemented at 80% for no_expensive, but real-time
+# checking every 5 min catches intraday dips that V1 simulation (end-of-day snapshots)
+# missed. 35 SL triggers, 77% would have won if held. -$287 drag > entire realized P&L.
+# Binary weather markets: positions dip to 1¢ intraday then recover to $1 on resolution.
+# Constant kept for reference; check_deep_stop_loss() exists but is not called from lifecycle.
+NO_EXPENSIVE_SL_PCT = 0.80  # NOT ACTIVE — lifecycle loop does not call check_deep_stop_loss()
 
 # Price-based resolution: close winners early when market price confirms outcome
 # YES token >= this → treat as won. NO token <= (1 - this) → treat as won.

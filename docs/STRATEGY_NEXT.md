@@ -17,7 +17,7 @@
 | Price resolution | Close winners at ≥97% market price | Live | Frees capital without waiting for WU |
 | H2P cap | 36 hours max | Live | 36h+ = -$9.5/trade on 125 orders |
 | SL (shallow) | **REMOVED** | Removed | 5.5M snapshots: every SL <50% variant negative |
-| SL (deep 80%) | **NO expensive only** | Live (2026-03-26) | V1 sim 565 orders: kills 3% winners, saves all losers, net +$482 |
+| SL (deep 80%) | **DISABLED** | Removed same day | V1 sim looked good but real-time 5-min checks catch intraday dips V1 missed. 35 triggers, 77% would have won. -$287 drag. |
 | Budget | 80% portfolio cap, 40/60 D-0/D-1 split, per-lead position caps (D-0: 150, D-1: 120) | Live | Updated 2026-03-26 |
 
 ---
@@ -195,11 +195,20 @@ before recovering to $1. But at **80% loss**, the position is essentially dead (
 - Closes position at current price, resolution_source='stop_loss'
 - Dashboard shows SL badge on closed trades
 
-### Monitor at April 2 Review
-- How many SL exits fired?
-- Did any SL'd position subsequently recover (false positive)?
-- Net P&L impact vs simulated hold
-- Compare V2 SL results to V1 simulation expectations
+### DISABLED (same day, 2026-03-26)
+
+**35 SL triggers fired. 77% (27/35) would have been winners if held.** -$287 drag exceeded
+entire realized P&L (+$177). The V1 simulation used end-of-day snapshots which hid intraday
+volatility. Real-time 5-min checking catches temporary dips that reverse by resolution.
+
+**Key lesson**: Binary weather markets have extreme intraday volatility. A NO position at 70¢
+can dip to 5¢ when the forecast temporarily shifts, then resolve to $1 when the actual temp
+confirms. Stop-loss at ANY level interprets these temporary dips as permanent losses. Even
+80% SL — which looked safe on V1 daily data — is destructive on real-time price paths.
+
+**Conclusion**: No stop-loss of any kind on binary weather markets. The only valid exit
+strategies are: trailing TP (captures upside), price resolution (confirms winners at 97%),
+and binary resolution (hold to $0 or $1). Cutting losers early is always worse than holding.
 
 ---
 
