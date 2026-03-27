@@ -759,6 +759,53 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 - **Data collecting**: simulated_fill_price logged on every order. Analyze at day 3-4.
 - **Details**: `docs/STRATEGY_NEXT.md` slippage section
 
+### #67. Running Max D-0 Signal Feature — P1
+- **Priority**: HIGH — biggest untapped D-0 edge (2.4h window where we know outcome before market)
+- **Status**: DESIGN COMPLETE — see strategy discussion 2026-03-27
+- **Problem**: D-0 signals use NWP forecasts only. By afternoon, METAR running max constrains the outcome to ±1-2°F but the model ignores it. Market still prices the morning forecast.
+- **Approach**: Three phases:
+  - A) Blend `OLS(forecasts)` with `posterior(running_max, alpha)` — alpha-weighted (morning 90/10, afternoon 20/80)
+  - B) `running_max_change` trigger in signal engine — re-evaluate D-0 buckets every 2 min METAR update
+  - C) Alpha-gated sizing — larger positions when alpha > 0.7 (high confidence peak passed)
+- **Exists**: `models/live_tracker.py` (running_max, alpha, posterior), METAR collector (2 min), `station_sync` trigger
+- **Needs**: Blend function, wire live_tracker → signal engine for D-0, alpha sizing multiplier, running_max trigger
+- **Effort**: 1-2 days
+- **Impact**: D-0 ROI from -5.7% → potentially positive. The afternoon edge window is real (confirmed in V1 intraday analysis).
+
+### #68. Faster HRRR Reaction — P2
+- **Priority**: MEDIUM — 1-3 minute edge window on hourly HRRR updates (US cities only)
+- **Status**: DESIGN COMPLETE
+- **Problem**: Current latency from HRRR publication to order: ~90 seconds. Professional weather traders may be 30-60s faster.
+- **Approach**: Three phases:
+  - A) Time-aware HRRR polling: aggressive (10s) during HH:40-55 window, silent otherwise. 6 core US cities = 36 req/min, within free tier.
+  - B) Fast-path signal: HRRR update → direct Redis write → priority `hrrr_update` event → signal in <15s
+  - C) Delta threshold: only trigger fast-path when HRRR shifts ≥1.5°F from previous run
+- **Exists**: Smart poller, HRRR collection, event bus, signal engine trigger system
+- **Needs**: Time-aware polling window, HRRR delta detection, fast-path event, direct Redis bypass
+- **Effort**: 1 day
+- **Impact**: Smaller than #67 (1-3 min window vs 2-4 hour window) but lower effort. US cities only.
+- **Rate limit**: Zero risk — 36 req/min during 15-min window only, silent otherwise
+
+### #69. XGBoost Feature Engineering — Running Max + Market Price + Stability
+- **Priority**: MEDIUM — piggybacks on #67 (running max), adds 2-3 features
+- **Status**: DESIGN
+- **Features to add**:
+  - `running_max`: current observed high (from METAR, same as #67). Most impactful D-0 feature.
+  - `market_yes_price`: current market consensus for this bucket. XGB learns when to trust/distrust market.
+  - `forecast_stability_6h`: std of last 3 NWP runs. Stable = higher confidence.
+- **Current features**: 35 (12 NWP + 4 ensemble + 6 lead/city/season + 6 atmospheric + 4 bias + 3 autoregressive)
+- **Impact**: Running max alone transforms D-0 XGB. Market price adds consensus signal. Stability filters noise.
+- **Blocked by**: #67 (running max wiring) for the running_max feature. Others can be added independently.
+- **Effort**: 1 day per feature + retrain
+
+### #70. XGBoost Daily Retraining (warm start)
+- **Priority**: LOW — adaptive to seasonal transitions
+- **Status**: DESIGN
+- **Problem**: Weekly retrain (Sunday) means XGB is always 0-7 days stale during spring warming transition. Daily retrain with XGBoost warm_start would adapt to bias shifts within 24h.
+- **Approach**: After WU daily collection (08:00 UTC), trigger incremental XGB retrain on new samples. Warm-start from existing model. Takes <30 seconds.
+- **Blocked by**: Need verified CQR calibration working first (#44 conformal promotion)
+- **Effort**: 0.5 day
+
 ### #42. Automated tier scoring
 - **Priority**: MEDIUM — current tiers don't match performance (NYC T3 but top earner)
 - **Effort**: 1 day
