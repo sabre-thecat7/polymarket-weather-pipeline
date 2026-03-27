@@ -11,6 +11,8 @@ def setup_logging(level=logging.INFO):
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    # Suppress httpx request logging (leaks API keys in URL query params)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
