@@ -1,60 +1,63 @@
 ---
 name: health
-description: Check pipeline health, collector freshness, Redis/V2 liveness, OMS status, and resolve dry-run P&L
+description: Check V2 pipeline health — process, signals, models, positions, ExitMonitor, collectors, API status
 user-invocable: true
 ---
 
-Run a health check on the polymarket weather trading pipeline.
+Run a health check on the V2 weather trading pipeline.
 
-## V1 Health (scheduler + dry-run)
+## V2 Process Health
 
-1. Run `python -m scripts.agents.health_ops --resolve` to check pipeline health and resolve pending V1 dry orders
-2. Run `python -m scripts.health_check --verbose` for the full detailed health report
-3. Investigate any CRIT or WARN issues:
-   - **Collectors stale**: check `python -c "import sqlite3; conn = sqlite3.connect('data/weather_trading.db'); print([dict(r) for r in conn.execute('SELECT * FROM collector_log ORDER BY ts DESC LIMIT 10').fetchall()])"` for errors
-   - **Scheduler down**: check `launchctl list | grep polymarket`
-   - **Redis unreachable**: check `redis-cli ping`
-   - **Budget violations**: Check dates — pre-Mar-15 violations are V1 historical (pre-fix). V2 budget violations indicate real bugs.
-4. Report V1 dry-run P&L: total trades, win rate, P&L, ROI, by side, by city
-5. Run `python -m trading.dry_pnl --check --all` to spot-check resolution source disagreements
+1. **Process + CPU**: `ps aux | grep v2.main | grep -v grep` — should be <5% idle. 13 tasks expected.
+2. **Heartbeat**: `python -c "import asyncio; from v2.redis_client import get_async_redis; from v2 import config as v2cfg; r=asyncio.run(get_async_redis()); hb=asyncio.run(r.get(v2cfg.KEY_HEARTBEAT)); print(f'Heartbeat: {hb}')"` — key is `pm:v2:heartbeat`. Should be <2 min old.
+3. **All services**: `launchctl list | grep polymarket` — V2, dashboard, V1 scheduler should all have PIDs.
 
-## V2 Health (OMS + execution layer)
+## Signals + Orders
 
-6. Run `python -m scripts.validate_v2_execution --hours 24` to check:
-   - V2 vs V1 order comparison per city-date
-   - Signal → order latency (should be <1s in dry mode)
-   - Orphan check: orders without positions, positions without orders
-   - Position lifecycle status (open/closed/legacy counts)
-7. Check V2 dashboard: `curl -s http://localhost:8070/api/summary | python3 -m json.tool`
-   - Verify: bankroll, deployed capital within 80% cap, P&L, open positions
-   - If dashboard not running: `uvicorn dashboard_v2_api:app --port 8070`
-8. Check V2 process + Redis:
-   - **V2 heartbeat stale/missing**: Run V2 diagnostic ladder (see below)
-   - **V2 process**: `launchctl list com.polymarket.v2` — should show PID + exit=0
-   - **Obs data stale**: Sync bridge should keep Redis fresh. If not: `python -c "from v2.redis_client import hydrate_from_sqlite; hydrate_from_sqlite()"`
-   - **Consumer group lag**: Check signal_engine and model_reload tasks
-   - **Signal engine silent**: Check `grep "Signal cycle" logs/v2_error.log | tail -5` — should show per-cycle metrics
-9. Check V2 OMS health:
-   - **Dedup working**: `grep "OMS dedup" logs/v2_error.log | wc -l`
-   - **Risk gate active**: `grep "RISK GATE" logs/v2_error.log | tail -5`
-   - **Trailing TP**: Check `SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1`
-   - **Position resolver**: Check `grep "Position resolver" logs/v2_error.log | tail -5`
-10. V2 diagnostic ladder (when heartbeat stale but process alive):
-    - Step 1: Check async Redis — `python -c "import asyncio; from v2.redis_client import get_async_redis; r=asyncio.run(get_async_redis().ping()); print('OK' if r else 'FAIL')"`
-    - Step 2: Check if V2 is in training (can take 60-90s, heartbeat pauses) — `tail -5 logs/v2_error.log`
-    - Step 3: Restart V2 via launchd — `launchctl stop com.polymarket.v2` (KeepAlive auto-restarts it)
-    - Step 4: Wait 15s, verify heartbeat. After unclean shutdown: flush+rehydrate Redis then restart.
+4. **Signal freshness**: Latest signal should be <5 min old. Check:
+   `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); print('Latest signal:', conn.execute('SELECT MAX(ts) FROM v2_signals').fetchone()[0][:19]); print('Latest order:', conn.execute('SELECT MAX(created_at) FROM v2_orders WHERE mode=\"dry\" AND status=\"filled\"').fetchone()[0][:19])"`
+5. **Orders today**: `curl -s http://localhost:8070/api/summary | python3 -m json.tool` — check orders_today, rejected_today, P&L, WR, PF.
+6. **Rejections**: If rejected_today > 0, check why: `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); [print(r) for r in conn.execute('SELECT city, bucket, side, edge FROM v2_orders WHERE status=\"rejected\" AND DATE(created_at)=date(\"now\") LIMIT 10').fetchall()]"`
 
-## Daily Summary
+## Models + Training
 
-11. Run `python -m scripts.daily_summary` for V1 D-0 trading summary
-12. Check V2 dashboard at http://localhost:8070 for live position P&L
+7. **XGB daily warm-start**: Check if today's warm-start ran (should trigger ~08:15 UTC Mon-Sat):
+   `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); [print(f'{r[0]}: version={r[1]}, N={r[2]}, updated={r[3]}') for r in conn.execute('SELECT id, model_version, n_samples, last_updated FROM xgb_calibration_state')]"`
+   - US + INTL models should show today's date if warm-start ran
+   - If stale (yesterday or older on a weekday): check `grep "warm-start" logs/v2_error.log | tail -5`
+   - Manual trigger: `python -c "from v2.model_trainer import _fit_xgb_warm_start; print(_fit_xgb_warm_start())"`
+8. **Feature mismatch**: `grep -c "Feature shape mismatch" logs/v2_error.log` — should be 0.
+9. **OLS training**: `grep "Training cycle complete" logs/v2_error.log | tail -3` — should show 35/35 cities every 6h.
+10. **Conformal calibration**: `grep "Conformal" logs/v2_error.log | tail -5` — should show calibration after each OLS/XGB cycle.
 
-## Key V2 Files
-- `v2/oms.py` — order state machine, dedup, trade_enabled, risk gate
-- `v2/risk_gate.py` — 5 pre-trade checks (daily loss 20%, max positions 150, spread, stale, ensemble sizing)
-- `v2/position_manager.py` — hybrid exit strategy, trailing TP monitor, position resolver
-- `v2/bankroll.py` — effective_bankroll (compounding toggle, 10% floor)
-- `v2/signal_engine.py` — Strategy G routing, signal generation, OMS dispatch
-- `dashboard_v2_api.py` — FastAPI dashboard (port 8070)
-- `scripts/validate_v2_execution.py` — V2 execution validation
+## Position Management + ExitMonitor
+
+11. **Trailing TP status**:
+    `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); print('Trailing:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE tp_activated=1 AND status=\"open\"').fetchone()[0]); print('Armed:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE tp_activation IS NOT NULL AND tp_activated=0 AND status=\"open\"').fetchone()[0]); print('Hold:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE exit_strategy=\"hold\" AND status=\"open\"').fetchone()[0])"`
+12. **ExitMonitor**: `grep "ExitMonitor" logs/v2_error.log | tail -5` — should show stats every 5 min (checks, activations, exits, queue depth).
+13. **Position resolver**: `grep "Position resolver\|price resolved\|TRAILING TP" logs/v2_error.log | tail -10`
+
+## Collectors + API
+
+14. **Forecast cycle time**: `grep "forecast.*cycle complete" logs/v2_error.log | tail -3` — should be 50-80s with API key. If >200s, API key may not be loading.
+15. **API key active**: `python -c "from config import OPEN_METEO_API_KEY, OPEN_METEO_BASE; print(f'Key loaded: {bool(OPEN_METEO_API_KEY)}'); print(f'URL: {OPEN_METEO_BASE}')"` — should show `customer-api.open-meteo.com`.
+16. **429 errors**: `grep -c "429" logs/v2_error.log` — should be 0 with Professional API key. If non-zero, check if key is loading correctly.
+17. **All collectors**: `grep "cycle complete" logs/v2_error.log | tail -5` — forecast, station, ensemble, market should all show recent completions.
+
+## V1 Scheduler (minimal — collectors disabled)
+
+18. **V1 status**: `launchctl list com.polymarket.weather` — should be running. V1 only runs WU daily, METAR intraday, autoexec dry-run. Collectors are DISABLED (V2 handles collection).
+19. **WU daily**: `grep "collect_wu_daily" logs/scheduler_error.log | tail -3` — runs at 08:00 UTC.
+
+## Quick Dashboard Check
+
+20. `curl -s http://localhost:8070/api/summary | python3 -m json.tool` — full KPI snapshot.
+
+## Diagnostic Ladder (when something is wrong)
+
+1. V2 down → `launchctl stop com.polymarket.v2` (KeepAlive restarts)
+2. Heartbeat stale → check if training (takes 60-90s), wait, or restart
+3. No signals → check forecast freshness, Redis hydration
+4. API key not working → verify Keychain: `security find-generic-password -s openmeteo -a apikey -w`
+5. ExitMonitor dead → check task list in `grep "V2 running" logs/v2_error.log | tail -1` — should show 13 tasks including exit_monitor
+6. XGB warm-start not firing → check `_has_new_wu_data()`, check it's past 08:00 UTC, check it's not Sunday
