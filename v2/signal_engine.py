@@ -820,6 +820,14 @@ class SignalEngine:
     async def _re_evaluate_positions_hrrr(self, city: str, target_date: str, hrrr_data: dict):
         """Re-evaluate open D-0 positions after HRRR forecast shift (#68).
 
+        When HRRR shifts >= 1.5F, check each open position on this city-date
+        against the new forecast. If HRRR now forecasts INTO a NO bucket or
+        FAR from a YES bucket, log a WARNING for manual review / ExitMonitor.
+
+        NOTE: Log-only — does NOT auto-close positions (27% of HRRR shifts
+        move away from actual). Invalidation logging feeds into /edge-analysis
+        validation. DB-level flagging deferred until ExitMonitor integration.
+
         When HRRR shifts >= 1.5F, re-compute model edge for each open position
         on this city-date. If edge has flipped sign (was positive → now negative
         or vice versa), flag the position as 'hrrr_invalidated' and log it.
@@ -838,14 +846,9 @@ class SignalEngine:
             return
 
         # Load open positions for this city-date
-        db_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "data",
-            "weather_trading.db",
-        )
         conn = None
         try:
-            conn = sqlite3.connect(db_path)
+            conn = sqlite3.connect(config.DB_PATH)
             conn.row_factory = sqlite3.Row
             positions = conn.execute(
                 """SELECT p.id, p.bucket, p.side, p.entry_price, o.edge as original_edge,
@@ -975,7 +978,7 @@ class SignalEngine:
         # Apply per-city METAR-WU bias correction (#67)
         max_so_far = correct_metar_bias(city, max_so_far_raw)
 
-        # Debounce: 30s for intraday too
+        # Debounce: 5 min for intraday (same as regular signals)
         debounce_key = f"intraday:{city}:{target_date}"
         now_ts = datetime.now(timezone.utc).timestamp()
         if debounce_key in self._last_run:

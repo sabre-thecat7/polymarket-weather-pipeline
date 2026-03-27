@@ -1425,6 +1425,39 @@ pm:prices:{token_id}         _exit_worker()              check_trailing_exits(pr
 (now 60s, was 300s) serves as the fallback when WebSocket disconnects. Both paths are
 independently safe — the `AND status = 'open'` guard prevents double-processing.
 
+### HRRR Watcher (#68, 2026-03-27)
+
+```
+HrrrWatcher (v2/hrrr_watcher.py)          Signal Engine
+    │                                          │
+    ├── Sleeps until HH:35 UTC                 │
+    ├── Polls HRRR for 11 US cities (20s)      │
+    ├── Compares vs Redis cached value          │
+    ├── If delta >= 1.5F:                       │
+    │     ├── Update Redis pm:hrrr:{city}:{date}│
+    │     └── Publish 'hrrr_update' event ─────→│
+    │                                           ├── 30s debounce (priority)
+    ├── Silent HH:55 → HH+1:35                 ├── Full bucket re-evaluation
+    └── Active 12-23 UTC only                   ├── Position re-evaluation
+                                                └── Log invalidated positions
+```
+
+**HrrrWatcher** is a dedicated fast-poller separate from the smart poller. It runs as a
+supervised asyncio task in v2/main.py with auto-restart. The regular forecast collector
+(5-min cadence) continues as a safety net. 660 req/hour during active window (0.15% of
+Professional tier monthly limit).
+
+### Running Max D-0 Signal (#67, 2026-03-27)
+
+Enhances the existing intraday signal pipeline (`_generate_intraday_signals`) with:
+- **METAR-WU bias correction**: per-city correction applied to running max before narrowing
+- **Alpha gate**: skip observation blend when alpha > 0.7 (morning = forecast-only)
+- **Alpha-gated sizing**: 1.5x afternoon, 0.5x morning, 1.0x blended zone
+- **Dual logging**: `narrowed_edge` and `original_edge` on every signal for 7-day A/B
+- **METAR staleness**: skip narrowing if last obs > 30 min old
+
+Helpers in `utils.py`: `correct_metar_bias()`, `alpha_sizing_multiplier()`, `parse_short_bucket()`
+
 ### Position Resolution — Multi-Source Priority
 
 Positions resolve through a priority chain. The fastest available source wins.

@@ -4,6 +4,48 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-27] — #68 HRRR Watcher + #67 Running Max D-0 Signal
+
+### HRRR Watcher (#68) — US D-0 Forecast Speed
+- **NEW**: `v2/hrrr_watcher.py` — dedicated fast-polling for 11 US cities
+- Polls HRRR every 20s during HH:35-55 window, active 12-23 UTC (08-19 ET)
+- Delta threshold ≥1.5°F (95.7% bucket crossing rate, data-validated from 12,827 pairs)
+- Publishes `hrrr_update` priority event → signal engine with 30s debounce (vs 300s normal)
+- Position re-evaluation: flags open positions where HRRR invalidates bucket (log-only, no auto-close)
+- Redis cache: `pm:hrrr:{city}:{date}` with delta tracking
+- Supervised task in v2/main.py with auto-restart
+- 18 unit tests
+
+### Running Max D-0 Signal (#67) — Observation Blending (ALL 35 cities)
+- Per-city METAR-WU bias correction (`correct_metar_bias()` in utils.py)
+  - Shanghai -0.8°C, Chicago +0.4°F, Toronto -0.3°C, etc. (30-day measured)
+- Alpha-gated sizing: 1.5x afternoon (alpha<0.3), 0.5x morning (alpha>0.7)
+- Alpha ≥0.3 hard gate: no observation blend before ~10:00 local
+- METAR staleness check: skip narrowing if obs >30 min old
+- Dual logging: every intraday signal logs `narrowed_edge` AND `original_edge` for 7-day A/B
+- `parse_short_bucket()` in utils.py: parses '72-73', '15°C', '≥28°C' for position re-evaluation
+- `alpha_sizing_multiplier()` in utils.py: reusable sizing helper
+- 24 unit tests (bias correction, alpha sizing, bucket parsing)
+
+### Audit Fixes (8 bugs found and fixed)
+- **P0**: `sqlite3.connect(get_db())` passed connection object → use `config.DB_PATH`
+- **P0**: `parse_bucket_boundaries(bucket)` wrong function + missing arg → `parse_short_bucket()`
+- **P0**: Short label `(0,0)` guard was truthy → explicit `lo == 0 and hi == 0` check
+- **P1**: End-of-month crash `replace(day=now.day+1)` → `timedelta(days=1)`
+- **P1**: HRRR duplicate signal gen (double fire) → set regular debounce key
+- **P2**: Duplicate `STREAM_HRRR` constant → import from `v2.config`
+- **P2**: HRRR streams subscribed for all 35 cities → filter to 11 US HRRR cities
+- **P2**: Regex ordering in `parse_short_bucket` → INTL °C patterns before US
+
+### Documentation & Tooling
+- STORIES.md: #68 and #67 fully refined with What/Why/How, risks, mitigations
+- STRATEGY_NEXT.md: Running max convergence data, METAR-WU bias table, validation plan
+- edge-analysis skill: 7 new validation steps (#20-26) for post-build assessment
+- dev-workflow skill: no-silent-failures mandate, utils.py convention, feature branch rule
+- TODO.md: build priority updated, #70 done
+
+---
+
 ## [2026-03-26] — Wave 7b Audit Fixes + TP Expansion + Real-Time ExitMonitor
 
 ### Bug Fixes (30 total across 6 audit iterations)
