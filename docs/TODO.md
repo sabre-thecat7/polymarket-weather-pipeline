@@ -827,6 +827,19 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 - **Blocked by**: Verified CQR calibration working (#44 conformal promotion)
 - **Effort**: 0.5 day
 
+### OLS + XGB Improvement Roadmap
+
+| # | Model | What | Why | How | Risk | Mitigation |
+|---|-------|------|-----|-----|------|------------|
+| #67 | OLS | Running max D-0 signal | D-0 ROI -5.7%. Afternoon: we know temp ±1-2°F, market prices morning forecast. 2.4h edge window. | Blend OLS + posterior(running_max, alpha). Alpha-weighted: morning 90/10 → afternoon 20/80. New trigger every 2 min. Alpha-gated sizing. | Overfitting morning alpha. METAR gaps. Afternoon churn. | Alpha gate >0.5. Skip if METAR >30 min old. Dedup + budget caps. |
+| #68 | OLS | Faster HRRR reaction | Current 90s latency. Pro traders 30-60s faster. HRRR is best US short-range model. | Poll 10s during HH:40-55 only. Fast-path: HRRR → Redis → signal <15s. Delta ≥1.5°F threshold. | 429 rate limits. Signal churn. Over-trading US. | Time-window only (36 req/min, 15 min/hr). Delta + bucket boundary check. Budget caps. |
+| #69a | XGB | Running max feature | Same 2.4h window. XGB handles nonlinearity via tree splits — no explicit blend formula needed. | Add `running_max` as feature. XGB discovers relationship from data. | Future leakage in training. | Only use running max from BEFORE resolution. Walk-forward validation. |
+| #69b | XGB | Market price feature | Market consensus IS information. XGB learns when market is over/under-confident. | Add `market_yes_price` (lagged 1-3h). Lag prevents circular feedback. | Circular feedback. | Use LAGGED price only, never current. |
+| #69c | XGB | Forecast stability | Stable forecasts (3 runs agree) more reliable. XGB can weight accordingly. | Add `forecast_stability_6h` = std of last 3 NWP runs. | More features with 9K samples → overfit. | Monitor walk-forward MAE. Drop if worse. |
+| #70 | XGB | Daily warm-start retrain | Weekly retrain = 0-7 days stale during spring warming. | Warm-start after WU daily (08:00 UTC). Adds trees, preserves existing. <30s. | Forgetting. Bad data. CQR breaks. | Warm-start preserves trees. Outlier filter. Verify CQR first. |
+
+**Build priority**: #67 → #69a → #68 → #69b → #69c → #70
+
 ### #42. Automated tier scoring
 - **Priority**: MEDIUM — current tiers don't match performance (NYC T3 but top earner)
 - **Effort**: 1 day
