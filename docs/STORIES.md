@@ -1,4 +1,4 @@
-# Phase: #70 Daily XGB Retrain + #68 Faster HRRR
+# Phase: Model Improvements (#70, #68, #67, #69a)
 Mode: story
 Started: 2026-03-27
 Last updated: 2026-03-27
@@ -43,13 +43,14 @@ Status: pending
 
 As the signal engine, I want to detect HRRR forecast updates within 15 seconds so that D-0 US signals fire before the market reprices.
 
+**Post-API key update**: With Professional tier (unlimited calls), the rate limit risk (HIGH) is now LOW. The 20s polling interval and HH:30-55 window are still good practice (smart polling) but no longer constrained by free tier limits. The `pause during main collector cycle` mitigation is less critical but kept for clean architecture.
+
 Acceptance criteria:
 - [ ] HRRR polling: 20s interval during HH:30-55 window, silent otherwise
 - [ ] Only polls 11 US cities with HRRR coverage
 - [ ] Delta threshold: ≥1.5°F shift from previous run (data-driven: 88/8655 = 1% trigger rate)
 - [ ] Fast-path: HRRR update → Redis → `hrrr_update` event → signal in <15s
-- [ ] Pauses during main forecast collector cycle (avoid stacking 429s)
-- [ ] Rate limit safe: 33 req/min max during window, 0 outside
+- [ ] Pauses during main forecast collector cycle (good practice, not rate limit driven)
 - [ ] Graceful fallback: if fast-path fails, normal collector catches it
 - [ ] Logged: detection, delta, trigger/skip, latency
 
@@ -64,17 +65,137 @@ Acceptance criteria:
 ### Risks & Mitigations:
 | Risk | Severity | Mitigation |
 |------|----------|------------|
-| 429 rate limits from stacking with collector | HIGH | Pause HRRR poll during main collector cycle. 20s interval (not 10s). |
+| ~~429 rate limits from stacking with collector~~ | ~~HIGH~~ → **LOW** (API key) | Professional tier unlimited. Still pause during collector for clean architecture. |
 | Signal churn from minor HRRR shifts | MEDIUM | Delta ≥1.5°F threshold. 88/8655 = 1% trigger rate (data-validated). |
 | Over-trading US cities | LOW | Budget caps + dedup already constrain. HRRR only adds faster trigger. |
 | Open-Meteo API downtime during HRRR window | LOW | Graceful fallback to normal collector cycle. Log warning. |
-| HRRR publication timing varies (not always HH:45) | MEDIUM | Wide window HH:30-55 (25 min). May miss very early/late publications. |
+| HRRR publication timing varies (not always HH:45) | MEDIUM | Wide window HH:30-55 (25 min). |
 
 ### Data-Driven Decisions:
 - Threshold 1.5°F: 88 triggers / 8,655 updates = 1% (selective, not noisy)
 - Window HH:30-55: covers Open-Meteo HRRR publication timing with margin
-- 20s polling: 33 req/min = sustainable alongside main collector
-- US only: HRRR covers 11 cities (NYC, Chicago, Dallas, Miami, Atlanta, Seattle, Austin, Denver, Houston, LA, SF)
+- 20s polling: 33 req/min during window (smart polling, not wasteful)
+- US only: HRRR covers 11 cities
 
 E2e tests: pending
 Docs updated: no
+
+---
+
+## Story 3: #67 Running Max D-0 Signal Feature
+Status: pending — prerequisites must be verified first
+
+As the signal engine, I want D-0 predictions to incorporate the observed running max temperature so that afternoon signals use real observations instead of stale morning forecasts.
+
+**This is the highest-impact model improvement**: D-0 ROI is 1.1% vs D-1 36.8%. The 2.4-hour edge window (where we know the temperature but the market still prices the forecast) is the biggest untapped opportunity.
+
+Acceptance criteria:
+- [ ] Prerequisites checklist all verified (see below)
+- [ ] Blend function: `weighted_prediction(ols_pred, posterior, alpha)` — alpha-weighted
+- [ ] alpha < 0.3 (morning): 90% forecast / 10% observation
+- [ ] alpha 0.3-0.7 (midday): 60% forecast / 40% observation
+- [ ] alpha > 0.7 (afternoon): 20% forecast / 80% observation
+- [ ] `running_max_change` trigger fires every 2 min on METAR update
+- [ ] Signal engine re-evaluates D-0 buckets on running_max_change trigger
+- [ ] Alpha-gated sizing: alpha > 0.7 → 1.5x Kelly, alpha < 0.3 → 0.5x
+- [ ] Edge cases handled: alpha=0, METAR gap >30 min, no observations yet
+- [ ] D-1 signals unchanged (running max only applies to D-0)
+
+### Prerequisites (verify before building):
+- [ ] live_tracker computes running_max for all 35 cities (not just original 25)
+- [ ] METAR data freshness: all 35 stations reporting every 2 min
+- [ ] alpha computation correct for international timezones (peak hour varies)
+- [ ] Historical simulation: blend on 5 US cities for last 7 days, compare P&L
+- [ ] Blend function edge cases defined (alpha=0, METAR gap, running_max=0)
+- [ ] Signal engine can accept `running_max_change` trigger type
+- [ ] live_tracker output format matches signal engine expectations
+- [ ] XGB feature pipeline can accept 36th feature (#69a prep)
+
+### Chunks:
+- [ ] Chunk 1: Verify all 8 prerequisites
+- [ ] Chunk 2: Build blend function `weighted_prediction(ols_pred, posterior, alpha)`
+- [ ] Chunk 3: Add `running_max_change` trigger to signal engine
+- [ ] Chunk 4: Wire live_tracker → signal engine for D-0 blend
+- [ ] Chunk 5: Alpha-gated sizing multiplier
+- [ ] Chunk 6: Edge case handling + observability logging
+- [ ] Chunk 7: Regression test + historical simulation comparison
+
+### Risks & Mitigations:
+| Risk | Severity | Mitigation |
+|------|----------|------------|
+| Overfitting to running max when alpha low (morning) | MEDIUM | Alpha gate: only blend when alpha > 0.5. Below that, forecast-only. |
+| METAR data gaps (station down, delayed feed) | MEDIUM | Staleness check: skip running max blend if last METAR > 30 min old. |
+| Over-trading afternoon churn (2 min signal cycle) | LOW | Signal dedup requires 5% market move. Budget caps constrain. |
+| Running max wrong for international cities (peak hour varies) | MEDIUM | alpha computation uses city-specific peak hour from config.CITIES[city]["tz"]. |
+| Blend function math error (wrong bucket probabilities) | HIGH | Unit test blend at multiple alpha values. Compare against known posteriors. |
+| D-1 signals accidentally affected | LOW | Lead-hour check: blend only when lead_hours < 12. D-1 path unchanged. |
+
+E2e tests: pending
+Docs updated: no
+
+---
+
+## Story 4: #69a XGB Running Max Feature
+Status: pending — depends on #67
+
+As the XGB model, I want running_max as a training feature so that XGB discovers nonlinear temperature→bucket relationships via tree splits.
+
+**Piggybacks on #67**: Once running max is wired into the signal engine, adding it to XGB is one feature column + retrain.
+
+Acceptance criteria:
+- [ ] `running_max` added as 36th XGB feature
+- [ ] Training data includes running_max from METAR (historical, aligned to resolution time)
+- [ ] Walk-forward validation: compare MAE with vs without running_max
+- [ ] Retrain all 3 regions (global, US, INTL)
+- [ ] V2 model_server loads new model without errors
+- [ ] Feature importance shows running_max contribution
+
+### Chunks:
+- [ ] Chunk 1: Add running_max to XGB training data pipeline
+- [ ] Chunk 2: Verify no future leakage (only use running_max from BEFORE resolution)
+- [ ] Chunk 3: Walk-forward validation (MAE comparison)
+- [ ] Chunk 4: Retrain all 3 regions + hot-reload
+
+### Risks & Mitigations:
+| Risk | Severity | Mitigation |
+|------|----------|------------|
+| Future leakage (running_max from after resolution in training) | HIGH | Only use running_max from BEFORE resolution time. Walk-forward validates. |
+| Overfit with 36 features on 9K samples | MEDIUM | Monitor walk-forward MAE. Drop feature if MAE worsens. |
+| Feature not available for D-1 (no observations yet) | LOW | Feature is NaN for D-1 → XGB handles missing values natively via tree splits. |
+| CQR recalibration needed after adding feature | LOW | CQR runs after retrain in trainer loop. |
+
+E2e tests: pending
+Docs updated: no
+
+---
+
+## Post-API Key: New Data Opportunities
+
+With Open-Meteo Professional, we now have access to data that could improve models WITHOUT overfitting risk:
+
+### Safe to Add (improves signal quality, not feature count):
+
+| Data | What It Does | Overfitting Risk | Why Safe |
+|------|-------------|-----------------|----------|
+| **Ensemble members (51 ECMWF)** | Replace parametric bucket probs with empirical counts | ZERO | Not a feature — replaces the probability calculation method. 15/51 members in bucket → 29% prob. More accurate than normal distribution assumption. |
+| **Previous Model Runs** | Compare current vs prior run for delta detection | ZERO | Not a feature — operational tool for #68 HRRR fast detection and #69c forecast stability. |
+| **15-minutely HRRR** | Sub-hourly model-predicted temperature at forecast location | LOW | Supplements METAR for #67 running max. Same information, different source. Not a new feature dimension — just fresher data. |
+
+### Avoid Adding (high overfit risk):
+
+| Data | Why Avoid |
+|------|-----------|
+| Soil moisture, soil temperature | Weak predictor of daily high. Correlated with precipitation we already have. |
+| Pressure level data (19 levels) | 19 × 7 variables = 133 new features. Way too many for 9K samples. |
+| Cloud cover (low/mid/high) | Correlated with radiation we already collect. Redundant. |
+| Visibility, fog | Not relevant to temperature max prediction. |
+| Dew point, humidity | Weakly correlated with high temp. Already captured implicitly by NWP models. |
+
+### The Rule: Add data that changes HOW we compute, not WHAT we feed the model.
+
+- Ensemble members → better probability math (not a feature)
+- Previous runs → faster detection (not a feature)
+- 15-min HRRR → fresher observations (not a new feature)
+- Running max → ONE feature that's demonstrably the most informative (#67)
+
+Everything else is noise that increases overfit risk without proportional benefit.
