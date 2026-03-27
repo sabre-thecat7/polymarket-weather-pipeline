@@ -401,12 +401,10 @@ positions at 14¢ (20% remaining value) instead of 0¢.
 4. If ExitMonitor catches the 80% threshold in real-time: implement SL on T4 NO only, via ExitMonitor
 5. Expected savings: ~$3-5 per losing T4 NO trade × 42 losers = $125-210
 
-### #67 Running Max D-0 — REFINED (2026-03-27)
+### #67 Running Max D-0 + #68 HRRR Watcher — BUILT (2026-03-27)
 
-**Status**: Design complete, ready to build. See `docs/STORIES.md` Story 3 for full spec.
-
-**Infrastructure assessment (2026-03-27)**: 95% exists. `narrow_posterior()`, `get_decay_alpha()`,
-`pm:obs:{city}.max_so_far`, station events, intraday signal generation — all production-ready.
+**Status**: BUILT, MERGED, COLLECTING DATA. Review target: **2026-04-03** (7 days).
+Run `/edge-analysis` on that date to evaluate both features.
 
 **Prerequisites resolved**:
 - [x] live_tracker: `max_so_far` computed for all 35 cities via station_obs_hourly. 47 stations active.
@@ -438,18 +436,47 @@ positions at 14¢ (20% remaining value) instead of 0¢.
 - After 13:00 local: 21 trades, 38% WR, -$25, **-17.0% ROI**
 - Key insight: edge is in ANTICIPATION (narrowing before market does), not confirmation
 
-**Validation plan (ship enabled, log counterfactual)**:
-1. Every intraday signal logs both `narrowed_edge` (with blend) and `original_edge` (without)
-2. Alpha-gated sizing active from day 1 (alpha > 0.7 → 1.5x, < 0.3 → 0.5x)
-3. After 7 days: `/edge-analysis` compares narrowed vs original by local hour
-4. If narrowed is worse post-13:00 → disable alpha-gated sizing (revert to 1.0x) via config flag
-5. Risk bounded: ~$25 worst-case additional loss over 7 days (current D-0 late-day run rate)
+### 7-Day Validation Checklist — REVIEW 2026-04-03
+
+Run `/edge-analysis` and execute each item below. Mark pass/fail/action.
+
+**#67 Running Max Validation:**
+
+| # | Check | Query / Method | Pass Criteria | Action if Fail |
+|---|-------|---------------|---------------|----------------|
+| 1 | **Narrowed vs original edge (by local hour)** | `SELECT local_hour, AVG(edge) as narrowed, AVG(original_edge) as original FROM v2_signals WHERE trigger_event LIKE '%station%' AND lead_hours <= 12 GROUP BY local_hour` (join with v2_positions for P&L) | Narrowed P&L >= original P&L in hours 10-16 local | Disable alpha-gated sizing (revert to 1.0x) |
+| 2 | **Late-day validation (post-13:00)** | Same query filtered to `local_hour >= 13`. Baseline: -17% ROI on 21 trades. | Narrowed ROI > -17% (improvement over stale-forecast baseline) | If worse, disable intraday blend for post-13:00 entirely |
+| 3 | **Alpha-band P&L** | Group intraday signals by alpha band: `<0.3` (afternoon 1.5x), `0.3-0.7` (1.0x), `>0.7` (skipped). P&L and ROI per band. | Afternoon (1.5x) has highest ROI. Morning gate (>0.7) correctly blocked. | Adjust band thresholds or revert to flat 1.0x |
+| 4 | **Bias correction bucket match** | For each city: compare running max (pre-correction vs post-correction) against WU actual. % landing in correct bucket. | Post-correction bucket match rate > pre-correction for high-bias cities (Shanghai, Chicago) | Recalibrate bias values from latest 30-day window |
+| 5 | **METAR staleness skips** | `grep "Intraday skip.*obs stale" logs/v2_error.log \| wc -l` per city | < 5% of station events skipped per city | Investigate station reliability; consider increasing 30-min threshold |
+| 6 | **Alpha gate effectiveness** | Count signals blocked by alpha > 0.7 gate: `grep "alpha gate" logs/v2_error.log \| wc -l` | Gate fires for morning hours (before ~10:00 local), passes for afternoon | If gate too aggressive (blocks good signals), lower to 0.8 |
+
+**#68 HRRR Watcher Validation:**
+
+| # | Check | Query / Method | Pass Criteria | Action if Fail |
+|---|-------|---------------|---------------|----------------|
+| 7 | **Detection latency** | `grep "TRIGGER" logs/v2_error.log` timestamps vs `v2_signals WHERE trigger_event='hrrr_update'` timestamps | Median < 60s from HRRR detection to signal | Check polling interval, debounce timing |
+| 8 | **Trigger frequency** | `grep -c "TRIGGER" logs/v2_error.log` / days | ~2 city-date events/day (14/week) | If 0: check HrrrWatcher is running. If >10/day: threshold too low. |
+| 9 | **HRRR signal P&L** | `SELECT trigger_event, COUNT(*), SUM(COALESCE(p.pnl,0)) FROM v2_signals s JOIN v2_positions p ... WHERE trigger_event IN ('hrrr_update','forecast_sync') GROUP BY trigger_event` | HRRR-triggered signals P&L >= 0 (not destroying value) | Increase delta threshold to 2.0°F or restrict to peak hours |
+| 10 | **Position invalidation accuracy** | `grep "HRRR INVALIDATION" logs/v2_error.log` — for each flagged position, check final P&L | > 50% of flagged positions were actual losers | If < 50%: invalidation logic too aggressive, widen the 4°F buffer |
+| 11 | **Delta distribution** | `redis-cli HGETALL pm:hrrr:*` → collect delta_f values across all cached entries | Most triggers at 1.5-3°F, few >5°F | If many >5°F: investigate data quality (lead transitions leaking through) |
+| 12 | **Bucket crossing rate** | Of HRRR triggers logged, what % crossed a 2°F bucket boundary? | > 90% (design target: 95.7%) | If lower: threshold too low, false triggers on within-bucket shifts |
+
+**Kill Switches:**
+
+| Condition | Action | Config Location |
+|-----------|--------|----------------|
+| Narrowed ROI < original ROI after 7 days (item 2) | Disable alpha-gated sizing → revert to 1.0x | `utils.py:alpha_sizing_multiplier` → return 1.0 always |
+| HRRR signals P&L negative after 14 days (item 9) | Raise delta threshold to 2.0°F | `v2/hrrr_watcher.py:HRRR_DELTA_THRESHOLD_F` |
+| Bias correction worsens bucket match (item 4) | Zero out bias for that city in `_METAR_WU_BIAS` | `utils.py:_METAR_WU_BIAS` |
+| HRRR invalidation < 50% accurate (item 10) | Widen YES buffer from 4°F to 6°F | `v2/signal_engine.py:_re_evaluate_positions_hrrr` |
 
 ### #69a Prerequisites — depends on #67
-- [ ] Running max wired into signal engine (#67 done)
-- [ ] XGB feature pipeline accepts 36th feature (retrain after #67)
+- [x] Running max wired into signal engine (#67 done, merged 2026-03-27)
+- [ ] XGB feature pipeline accepts 36th feature (retrain after #67 validation)
 - [ ] Walk-forward MAE comparison (with vs without running_max)
 - [ ] No future leakage verified (only use running_max from BEFORE resolution time)
+- [ ] Wait for #67 validation to pass (April 3) before building #69a
 
 ### Slippage Simulation Fix (2026-03-25)
 
