@@ -1,0 +1,379 @@
+"""Real-time exit monitoring driven by WebSocket price updates.
+
+Subscribes to CLOB WebSocket price changes via callback. On each price
+update, checks affected positions for trailing TP activation/pullback
+and price resolution (≥97%). Replaces the 5-minute batch lifecycle check
+as the primary exit path; the batch loop remains as a 60s fallback.
+
+Architecture:
+  WebSocket → on_price_update() → asyncio.Queue → _exit_worker() → SQLite
+
+V1 simulation: TP 3x on gap positions = +$55K vs hold on 882 orders.
+Real-time checks capture sub-minute pullbacks that 5-min polling misses.
+"""
+
+import asyncio
+import logging
+import os
+import sqlite3
+import sys
+from dataclasses import dataclass
+from time import monotonic
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import config
+
+log = logging.getLogger(__name__)
+
+# Config
+QUEUE_MAX_SIZE = 1000  # Bounded queue; drops oldest on overflow
+INDEX_REFRESH_INTERVAL = 60  # Seconds between position index rebuilds
+DEBOUNCE_INTERVAL = 5.0  # Min seconds between checks for same position
+SPREAD_GUARD = 0.20  # Skip prices with bid-ask spread > 20¢
+STATS_LOG_INTERVAL = 300  # Log stats every 5 min
+
+
+@dataclass(frozen=True)
+class PositionSnapshot:
+    """Lightweight position metadata for the reverse token lookup index."""
+
+    position_id: int
+    city: str
+    market_date: str
+    bucket: str
+    side: str  # "YES" or "NO"
+    entry_price: float
+    exit_strategy: str
+    tp_activation: float | None
+    clob_token_yes: str  # YES token ID (WebSocket subscribes to this)
+
+
+class ExitMonitor:
+    """Real-time exit checking driven by WebSocket price updates."""
+
+    def __init__(self, position_manager, mode: str = "dry"):
+        self.pos_mgr = position_manager
+        self.mode = mode
+        self._price_queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX_SIZE)
+        self._token_index: dict[str, list[PositionSnapshot]] = {}
+        self._last_check: dict[int, float] = {}  # position_id → last check timestamp
+        self._running = True
+        self._stats = {
+            "checks": 0,
+            "tp_activations": 0,
+            "tp_exits": 0,
+            "price_resolutions": 0,
+            "queue_drops": 0,
+            "debounced": 0,
+            "spread_skips": 0,
+        }
+
+    # ── Public: called from WebSocket handler ──────────────────────
+
+    def on_price_update(self, token_id: str, best_bid: float, best_ask: float):
+        """Called from clob_ws._handle_price_changes. Non-blocking.
+
+        Pushes (token_id, mid_price) to queue for the exit worker.
+        Uses mid for trigger detection; worker reads best_bid separately
+        for P&L valuation if needed.
+        """
+        # Spread guard: skip unreliable prices
+        spread = best_ask - best_bid
+        if spread > SPREAD_GUARD or best_bid <= 0 or best_ask <= 0:
+            self._stats["spread_skips"] += 1
+            return
+
+        # Only process tokens that have open positions
+        if token_id not in self._token_index:
+            return
+
+        mid = (best_bid + best_ask) / 2.0
+
+        try:
+            self._price_queue.put_nowait((token_id, mid))
+        except asyncio.QueueFull:
+            # Drop oldest by getting and discarding, then putting new
+            try:
+                self._price_queue.get_nowait()
+                self._price_queue.put_nowait((token_id, mid))
+            except asyncio.QueueEmpty:
+                pass
+            self._stats["queue_drops"] += 1
+
+    # ── Index: token_id → positions ────────────────────────────────
+
+    def _refresh_position_index(self):
+        """Rebuild reverse lookup from SQLite + Redis. Runs in thread."""
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+
+            rows = conn.execute(
+                """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
+                          p.entry_price, p.exit_strategy, p.tp_activation,
+                          o.clob_token_id, o.condition_id
+                FROM v2_positions p
+                JOIN v2_orders o ON o.id = p.order_id
+                WHERE p.status = 'open' AND p.mode = ?
+                  AND o.clob_token_id IS NOT NULL""",
+                [self.mode],
+            ).fetchall()
+
+            # Build index keyed by token_id
+            # The WebSocket subscribes to YES tokens. For YES positions,
+            # clob_token_id IS the YES token. For NO positions, we need
+            # the YES token for the same bucket to match WebSocket updates.
+            # Since we don't have clob_token_yes directly, we use the fact
+            # that signal engine stores the side-appropriate token in clob_token_id.
+            # For NO positions: the YES price comes from the same WebSocket
+            # subscription as the complementary YES token. We need to find it.
+
+            # Strategy: group by (city, market_date, bucket) to find YES token
+            # for each bucket, regardless of position side.
+            bucket_yes_tokens: dict[tuple, str] = {}  # (city, date, bucket) → yes_token_id
+            bucket_no_tokens: dict[tuple, str] = {}
+
+            for r in rows:
+                key = (r["city"], r["market_date"], r["bucket"])
+                if r["side"] == "YES":
+                    bucket_yes_tokens[key] = r["clob_token_id"]
+                else:
+                    bucket_no_tokens[key] = r["clob_token_id"]
+
+            # Also check market_snapshots for YES tokens we might be missing
+            # (when we only have NO positions on a bucket)
+            missing_buckets = set(bucket_no_tokens.keys()) - set(bucket_yes_tokens.keys())
+            for city, mdate, bucket in missing_buckets:
+                from models.signals import _short_label
+
+                snap = conn.execute(
+                    """SELECT clob_token_yes FROM market_snapshots
+                    WHERE city = ? AND market_date = ?
+                    ORDER BY fetch_ts DESC LIMIT 50""",
+                    [city, mdate],
+                ).fetchall()
+                for s in snap:
+                    if s[0]:
+                        # We need to match the specific bucket — check label
+                        label_row = conn.execute(
+                            """SELECT bucket_label, clob_token_yes FROM market_snapshots
+                            WHERE city = ? AND market_date = ? AND clob_token_yes IS NOT NULL
+                            ORDER BY fetch_ts DESC""",
+                            [city, mdate],
+                        ).fetchall()
+                        for lr in label_row:
+                            if _short_label(lr[0]) == bucket and lr[1]:
+                                bucket_yes_tokens[(city, mdate, bucket)] = lr[1]
+                                break
+                    break
+
+            # Build the reverse index
+            new_index: dict[str, list[PositionSnapshot]] = {}
+            for r in rows:
+                key = (r["city"], r["market_date"], r["bucket"])
+                yes_token = bucket_yes_tokens.get(key)
+                if not yes_token:
+                    continue  # Can't monitor without YES token
+
+                snap = PositionSnapshot(
+                    position_id=r["id"],
+                    city=r["city"],
+                    market_date=r["market_date"],
+                    bucket=r["bucket"],
+                    side=r["side"],
+                    entry_price=r["entry_price"],
+                    exit_strategy=r["exit_strategy"],
+                    tp_activation=r["tp_activation"],
+                    clob_token_yes=yes_token,
+                )
+
+                if yes_token not in new_index:
+                    new_index[yes_token] = []
+                new_index[yes_token].append(snap)
+
+            self._token_index = new_index
+            log.debug(
+                "ExitMonitor: index refreshed — %d tokens, %d positions",
+                len(new_index),
+                sum(len(v) for v in new_index.values()),
+            )
+
+        except Exception:
+            log.exception("ExitMonitor: index refresh failed")
+        finally:
+            if conn:
+                conn.close()
+
+    # ── Worker: drains queue, dispatches exit checks ───────────────
+
+    async def _exit_worker(self):
+        """Main worker loop. Drains queue, coalesces, dispatches checks."""
+        while self._running:
+            try:
+                # Wait for first item (blocks until available)
+                first = await self._price_queue.get()
+                batch = {first[0]: first[1]}  # token_id → latest price
+
+                # Drain remaining items (non-blocking, coalesce same token)
+                while not self._price_queue.empty():
+                    try:
+                        token_id, price = self._price_queue.get_nowait()
+                        batch[token_id] = price  # Keep latest
+                    except asyncio.QueueEmpty:
+                        break
+
+                # Process each token's positions
+                for token_id, yes_price in batch.items():
+                    positions = self._token_index.get(token_id, [])
+                    for pos in positions:
+                        # Debounce: skip if checked recently
+                        now = monotonic()
+                        last = self._last_check.get(pos.position_id, 0)
+                        if now - last < DEBOUNCE_INTERVAL:
+                            self._stats["debounced"] += 1
+                            continue
+                        self._last_check[pos.position_id] = now
+
+                        # Skip hold positions (no TP to check)
+                        if pos.exit_strategy == "hold" and pos.tp_activation is None:
+                            # Still check price resolution
+                            try:
+                                pr = await asyncio.to_thread(
+                                    self.pos_mgr.check_single_price_resolution,
+                                    pos.position_id,
+                                    yes_price,
+                                )
+                                if pr:
+                                    self._stats["price_resolutions"] += 1
+                                    log.info(
+                                        "RT price resolved: %s %s %s P&L=$%+.0f",
+                                        pr["city"],
+                                        pr["bucket"],
+                                        pr["side"],
+                                        pr["pnl"],
+                                    )
+                            except Exception:
+                                log.debug(
+                                    "RT price resolution check failed for pos %d",
+                                    pos.position_id,
+                                )
+                            self._stats["checks"] += 1
+                            continue
+
+                        # Check trailing TP
+                        try:
+                            tp_result = await asyncio.to_thread(
+                                self.pos_mgr.check_single_trailing,
+                                pos.position_id,
+                                yes_price,
+                            )
+                            if tp_result:
+                                if tp_result.get("activated"):
+                                    self._stats["tp_activations"] += 1
+                                    log.info(
+                                        "RT TP activated: %s %s %s @ %.3f",
+                                        tp_result["city"],
+                                        tp_result["bucket"],
+                                        tp_result["side"],
+                                        yes_price,
+                                    )
+                                if tp_result.get("exited"):
+                                    self._stats["tp_exits"] += 1
+                                    log.warning(
+                                        "RT TP EXIT: %s %s %s P&L=$%+.0f",
+                                        tp_result["city"],
+                                        tp_result["bucket"],
+                                        tp_result["side"],
+                                        tp_result["pnl"],
+                                    )
+                        except Exception:
+                            log.debug(
+                                "RT trailing check failed for pos %d",
+                                pos.position_id,
+                            )
+
+                        # Check price resolution
+                        try:
+                            pr = await asyncio.to_thread(
+                                self.pos_mgr.check_single_price_resolution,
+                                pos.position_id,
+                                yes_price,
+                            )
+                            if pr:
+                                self._stats["price_resolutions"] += 1
+                                log.info(
+                                    "RT price resolved: %s %s %s P&L=$%+.0f",
+                                    pr["city"],
+                                    pr["bucket"],
+                                    pr["side"],
+                                    pr["pnl"],
+                                )
+                        except Exception:
+                            log.debug(
+                                "RT price resolution check failed for pos %d",
+                                pos.position_id,
+                            )
+
+                        self._stats["checks"] += 1
+
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("ExitMonitor worker error")
+                await asyncio.sleep(1)
+
+    # ── Refresh + Stats loops ──────────────────────────────────────
+
+    async def _refresh_loop(self):
+        """Rebuild position index every 60s."""
+        while self._running:
+            try:
+                await asyncio.to_thread(self._refresh_position_index)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("ExitMonitor refresh error")
+            await asyncio.sleep(INDEX_REFRESH_INTERVAL)
+
+    async def _stats_loop(self):
+        """Log stats every 5 min."""
+        while self._running:
+            await asyncio.sleep(STATS_LOG_INTERVAL)
+            s = self._stats
+            n_tokens = len(self._token_index)
+            n_positions = sum(len(v) for v in self._token_index.values())
+            qsize = self._price_queue.qsize()
+            log.info(
+                "ExitMonitor: %d checks, %d TP activations, %d TP exits, "
+                "%d price resolutions, %d debounced, %d spread skips, "
+                "%d queue drops, queue=%d, tokens=%d, positions=%d",
+                s["checks"],
+                s["tp_activations"],
+                s["tp_exits"],
+                s["price_resolutions"],
+                s["debounced"],
+                s["spread_skips"],
+                s["queue_drops"],
+                qsize,
+                n_tokens,
+                n_positions,
+            )
+
+    # ── Main entry point ──────────────────────────────────────────
+
+    async def run(self):
+        """Start all ExitMonitor loops. Called as an asyncio task from main.py."""
+        log.info("ExitMonitor starting (mode=%s)", self.mode)
+
+        # Initial index build
+        await asyncio.to_thread(self._refresh_position_index)
+
+        # Run worker + refresh + stats concurrently
+        await asyncio.gather(
+            self._exit_worker(),
+            self._refresh_loop(),
+            self._stats_loop(),
+        )

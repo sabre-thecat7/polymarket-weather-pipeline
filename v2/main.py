@@ -151,7 +151,7 @@ async def _position_lifecycle_loop(redis, pos_mgr):
         except Exception:
             log.exception("Position lifecycle loop error")
 
-        await asyncio.sleep(300)  # every 5 min
+        await asyncio.sleep(60)  # every 60s (fallback — ExitMonitor is primary real-time path)
 
 
 async def _model_reload_loop(bus, model_server, redis):
@@ -206,7 +206,7 @@ async def main(
 
     # 4. Start components
     bridge = SyncBridge(redis, bus)
-    ws_client = ClobWebsocket(redis, bus)
+    ws_client = ClobWebsocket(redis, bus)  # exit_monitor attached below
 
     # OMS: dry mode by default, live mode via V2_TRADE_MODE env var
     trade_mode = os.environ.get("V2_TRADE_MODE", "dry")
@@ -225,6 +225,13 @@ async def main(
 
     risk_gate = RiskGate(mode=trade_mode)
     pos_mgr = PositionManager(mode=trade_mode, redis=redis)
+
+    # ExitMonitor: real-time TP/resolution checks driven by WebSocket prices
+    from v2.exit_monitor import ExitMonitor
+
+    exit_monitor = ExitMonitor(position_manager=pos_mgr, mode=trade_mode)
+    ws_client._exit_monitor = exit_monitor  # Wire WebSocket → ExitMonitor callback
+
     oms = OMS(
         exchange=exchange,
         mode=trade_mode,
@@ -271,6 +278,7 @@ async def main(
     if not skip_ws:
         tasks.append(asyncio.create_task(ws_client.run(), name="clob_ws"))
         tasks.append(asyncio.create_task(ws_refresh_loop(ws_client), name="ws_refresh"))
+        tasks.append(asyncio.create_task(exit_monitor.run(), name="exit_monitor"))
 
     log.info(
         "V2 running: %d tasks (%s)",

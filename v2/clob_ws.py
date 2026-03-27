@@ -34,9 +34,10 @@ _MAX_TOKENS_PER_SUB = 50
 class ClobWebsocket:
     """Persistent websocket client for Polymarket CLOB price feed."""
 
-    def __init__(self, redis, bus=None):
+    def __init__(self, redis, bus=None, exit_monitor=None):
         self.redis = redis
         self.bus = bus
+        self._exit_monitor = exit_monitor
         self._ws = None
         self._reconnect_delay = v2cfg.WS_RECONNECT_BASE
         self._running = True
@@ -270,6 +271,10 @@ class ClobWebsocket:
 
             # Write L2 depth summary to Redis
             await self._write_depth(asset_id, bid_f, ask_f, now)
+
+            # Notify ExitMonitor for real-time TP/resolution checks
+            if self._exit_monitor:
+                self._exit_monitor.on_price_update(asset_id, bid_f, ask_f)
 
     async def _handle_market_resolved(self, data: dict):
         """Handle market_resolved event — write resolution to Redis for position resolver.

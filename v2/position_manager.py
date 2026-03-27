@@ -444,6 +444,225 @@ class PositionManager:
             if conn:
                 conn.close()
 
+    def check_single_trailing(self, position_id: int, current_yes_price: float) -> dict | None:
+        """Check trailing TP for a single position. Called by ExitMonitor on each price tick.
+
+        Args:
+            position_id: v2_positions.id
+            current_yes_price: Current YES token price from WebSocket mid
+
+        Returns:
+            Dict with {activated: bool, exited: bool, city, bucket, side, pnl} or None.
+        """
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+
+            pos = conn.execute(
+                """SELECT * FROM v2_positions
+                WHERE id = ? AND status = 'open' AND mode = ?
+                  AND exit_strategy != 'hold' AND tp_activation IS NOT NULL""",
+                [position_id, self.mode],
+            ).fetchone()
+
+            if not pos:
+                return None
+
+            # Token price depends on side
+            if pos["side"] == "YES":
+                current_price = current_yes_price
+            else:
+                current_price = 1.0 - current_yes_price
+
+            entry = pos["entry_price"]
+            activation = pos["tp_activation"]
+            pullback = pos["tp_pullback"]
+            take_pct = pos["tp_take_pct"]
+            trail_peak = pos["trail_peak"]
+            tp_activated = pos["tp_activated"]
+
+            now = datetime.now(timezone.utc).isoformat()
+            result = {
+                "city": pos["city"],
+                "market_date": pos["market_date"],
+                "bucket": pos["bucket"],
+                "side": pos["side"],
+                "activated": False,
+                "exited": False,
+                "pnl": 0,
+            }
+
+            # Check activation
+            if not tp_activated and current_price >= entry * activation:
+                conn.execute(
+                    "UPDATE v2_positions SET tp_activated = 1, trail_peak = ?, updated_at = ? WHERE id = ?",
+                    [current_price, now, position_id],
+                )
+                tp_activated = 1
+                trail_peak = current_price
+                result["activated"] = True
+                log.info(
+                    "RT TRAILING TP ACTIVATED: %s %s %s @ %.3f (entry=%.3f, act=%.1fx)",
+                    pos["city"],
+                    pos["bucket"],
+                    pos["side"],
+                    current_price,
+                    entry,
+                    activation,
+                )
+
+            if tp_activated:
+                # Update peak
+                if current_price > trail_peak:
+                    trail_peak = current_price
+                    conn.execute(
+                        "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ?",
+                        [trail_peak, now, position_id],
+                    )
+
+                # Check pullback
+                pullback_threshold = trail_peak * (1 - pullback)
+                if current_price <= pullback_threshold:
+                    shares_to_sell = pos["shares"] * take_pct
+                    remaining = pos["shares"] - shares_to_sell
+                    # Dry mode: fill at mid price
+                    sell_revenue = shares_to_sell * current_price
+                    partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
+
+                    conn.execute(
+                        """UPDATE v2_positions
+                        SET shares = ?, cost_basis = ?,
+                            exit_strategy = 'hold', tp_activation = NULL,
+                            tp_pullback = NULL, tp_take_pct = NULL,
+                            tp_activated = 0, trail_peak = NULL,
+                            pnl = COALESCE(pnl, 0) + ?,
+                            updated_at = ?
+                        WHERE id = ?""",
+                        [
+                            remaining,
+                            pos["cost_basis"] * (1 - take_pct),
+                            round(partial_pnl, 2),
+                            now,
+                            position_id,
+                        ],
+                    )
+
+                    result["exited"] = True
+                    result["pnl"] = round(partial_pnl, 2)
+
+                    log.warning(
+                        "RT TRAILING TP EXIT: %s %s %s — sold %.0f shares @ %.3f "
+                        "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain",
+                        pos["city"],
+                        pos["bucket"],
+                        pos["side"],
+                        shares_to_sell,
+                        current_price,
+                        trail_peak,
+                        pullback * 100,
+                        partial_pnl,
+                        remaining,
+                    )
+
+            conn.commit()
+            return result if (result["activated"] or result["exited"]) else None
+
+        except Exception:
+            log.debug("RT trailing check failed for position %d", position_id)
+            return None
+        finally:
+            if conn:
+                conn.close()
+
+    def check_single_price_resolution(
+        self, position_id: int, current_yes_price: float
+    ) -> dict | None:
+        """Check if market price confirms winner for a single position.
+
+        Args:
+            position_id: v2_positions.id
+            current_yes_price: Current YES token price from WebSocket mid
+
+        Returns:
+            Dict with {city, bucket, side, pnl, resolution} or None.
+        """
+        conn = None
+        try:
+            conn = sqlite3.connect(config.DB_PATH)
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+
+            pos = conn.execute(
+                "SELECT * FROM v2_positions WHERE id = ? AND status = 'open' AND mode = ?",
+                [position_id, self.mode],
+            ).fetchone()
+
+            if not pos:
+                return None
+
+            entry = pos["entry_price"]
+            shares = pos["shares"]
+            cost = pos["cost_basis"]
+
+            if pos["side"] == "YES":
+                current_price = current_yes_price
+            else:
+                current_price = 1.0 - current_yes_price
+
+            # Price-based resolution: winner confirmed
+            won_by_price = False
+            if pos["side"] == "YES" and current_yes_price >= PRICE_RESOLVED_THRESHOLD:
+                won_by_price = True
+            elif pos["side"] == "NO" and current_yes_price <= (1 - PRICE_RESOLVED_THRESHOLD):
+                won_by_price = True
+
+            if not won_by_price:
+                return None
+
+            exit_pnl = (current_price * shares) - cost
+            now = datetime.now(timezone.utc).isoformat()
+
+            conn.execute(
+                """UPDATE v2_positions
+                SET status = 'closed', exit_price = ?, exit_ts = ?,
+                    pnl = COALESCE(pnl, 0) + ?, resolution_source = 'price_resolved',
+                    updated_at = ?
+                WHERE id = ?""",
+                [current_price, now, round(exit_pnl, 2), now, position_id],
+            )
+            conn.commit()
+
+            log.info(
+                "RT PRICE RESOLVED: %s %s %s — entry=%.3f exit=%.3f, P&L=$%+.0f",
+                pos["city"],
+                pos["bucket"],
+                pos["side"],
+                entry,
+                current_price,
+                exit_pnl,
+            )
+
+            return {
+                "position_id": position_id,
+                "city": pos["city"],
+                "market_date": pos["market_date"],
+                "bucket": pos["bucket"],
+                "side": pos["side"],
+                "entry_price": entry,
+                "exit_price": current_price,
+                "pnl": round(exit_pnl, 2),
+                "resolution": "price_resolved",
+            }
+
+        except Exception:
+            log.debug("RT price resolution check failed for position %d", position_id)
+            return None
+        finally:
+            if conn:
+                conn.close()
+
     def check_deep_stop_loss(self, price_map: dict) -> list[dict]:
         """Check NO expensive positions for deep stop-loss (80% loss from entry).
 
