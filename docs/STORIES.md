@@ -15,7 +15,7 @@ Built and audited 2026-03-27. Daily retrain (`_fit_xgb_daily`) runs Mon-Sat afte
 ---
 
 ## Story 2: #68 Faster HRRR Reaction
-Status: pending — refined, ready for decomposition
+Status: in-progress — built, pending audit
 
 As the V2 execution layer, I want a dedicated HrrrWatcher that detects significant HRRR forecast shifts within 60 seconds so that D-0 US signals fire before the market reprices, and existing positions are re-evaluated when the forecast invalidates them.
 
@@ -147,7 +147,7 @@ Docs updated: no
 ---
 
 ## Story 3: #67 Running Max D-0 Signal Feature
-Status: pending — refined, ready for decomposition
+Status: in-progress — built, pending audit
 
 As the V2 signal engine, I want D-0 predictions to incorporate the observed running max temperature so that signals use real observations weighted by time-of-day, and existing positions are re-evaluated when the running max changes the bucket probability landscape.
 
