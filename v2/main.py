@@ -33,6 +33,7 @@ from v2.collector_runner import (
 )
 from v2.collectors.smart_poller import SmartPoller
 from v2.event_bus import EventBus
+from v2.hrrr_watcher import run_hrrr_watcher
 from v2.model_server import ModelServer
 from v2.model_trainer import trainer_loop
 from v2.redis_client import get_async_redis, get_redis, hydrate_from_sqlite
@@ -262,6 +263,7 @@ async def main(
                 asyncio.create_task(run_station_collector(redis, bus), name="collector_station"),
                 asyncio.create_task(run_ensemble_collector(redis, bus), name="collector_ensemble"),
                 asyncio.create_task(run_market_collector(redis, bus), name="collector_market"),
+                asyncio.create_task(run_hrrr_watcher(redis, bus), name="hrrr_watcher"),
             ]
         )
     else:
@@ -311,6 +313,7 @@ async def main(
         task_factories["collector_station"] = lambda: run_station_collector(redis, bus)
         task_factories["collector_ensemble"] = lambda: run_ensemble_collector(redis, bus)
         task_factories["collector_market"] = lambda: run_market_collector(redis, bus)
+        task_factories["hrrr_watcher"] = lambda: run_hrrr_watcher(redis, bus)
     # Sync bridge always registered (runs alongside collectors as safety net)
     task_factories["sync_bridge"] = lambda: bridge.run()
     if not skip_trainer:
