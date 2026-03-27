@@ -169,6 +169,49 @@ Docs updated: no
 
 ---
 
+## Story 5: Ensemble API — Empirical Bucket Probabilities
+Status: backlog — not building now, refine when ready
+
+As the prediction engine, I want empirical bucket probabilities from 122 ensemble members (51 ECMWF + 31 GFS + 40 ICON) so that bucket probability estimates are data-driven instead of parametric assumptions.
+
+**Why this matters**: Currently we compute P(bucket) from a normal distribution centered on OLS/XGB point prediction with fixed residual_std. Ensemble members give us 122 independent temperature predictions → count how many land in each bucket → empirical probability. No distributional assumption needed.
+
+**Benefits both OLS and XGB equally** — replaces the probability calculation, not the model.
+
+### Models to fetch:
+| Model | Members | Coverage | Updates |
+|-------|---------|----------|---------|
+| ifs_025 (ECMWF) | 51 | Global | 4×/day |
+| gfs_ensemble_025 (GFS) | 31 | Global | 4×/day |
+| icon_seamless_eps (ICON) | 40 | Global | 2×/day |
+
+### Request budget:
+- 1,050 requests/day (10 fetches × 105 requests)
+- 31,500/month — 0.6% of 5M Professional limit
+- Fetch only on model update times, not every poll cycle
+
+### Risks & Mitigations:
+| Risk | Severity | Mitigation |
+|------|----------|------------|
+| 122 members still underdispersive (not enough spread) | LOW | More members > fewer. Compare calibration vs current parametric. |
+| Different models have different biases | MEDIUM | Debias each model's members separately before counting. |
+| Adds 1,050 req/day to API usage | LOW | 0.6% of monthly budget. Negligible. |
+| Ensemble data stale between updates (6-12h) | LOW | Same staleness as current single-model forecasts. Not worse. |
+
+### Chunks (to be refined):
+- [ ] Chunk 1: Ensemble collector fetching 3 models × 35 cities (daily variables)
+- [ ] Chunk 2: Parse individual member temperatures from API response
+- [ ] Chunk 3: Per-member debiasing (apply rolling bias correction per model)
+- [ ] Chunk 4: Empirical bucket probability computation (count members per bucket)
+- [ ] Chunk 5: Wire into signal engine as alternative to parametric P(bucket)
+- [ ] Chunk 6: A/B comparison: empirical vs parametric on resolved positions
+- [ ] Chunk 7: If better, replace parametric as primary
+
+E2e tests: pending
+Docs updated: no
+
+---
+
 ## Post-API Key: New Data Opportunities
 
 With Open-Meteo Professional, we now have access to data that could improve models WITHOUT overfitting risk:
