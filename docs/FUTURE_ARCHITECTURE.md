@@ -98,6 +98,41 @@ class MarketPlugin(ABC):
 - Each plugin registers its own collectors, models, and signal generators
 - OMS, risk gate, execution algos don't know what market they're trading
 
+## Multi-Exchange Refactor Plan (pre-Kalshi)
+
+When adding Kalshi (or any second exchange), these components need isolation:
+
+| Component | Current | Needed |
+|-----------|---------|--------|
+| `v2_orders` | No exchange column | Add `exchange` column or use mode isolation (`kalshi-dry`) |
+| `v2_positions` | No exchange column | Same as above |
+| Bankroll | Single pool per mode | Per-exchange bankroll (separate wallets) |
+| Budget tracking | Single `_load_deployed_capital` | Per-exchange deployed capital |
+| Market collector | Polymarket Gamma API only | Add Kalshi market collector |
+| Resolution source | WU (Polymarket) | WU + NWS (Kalshi uses NWS) |
+| Prediction model | OLS/XGB trained on WU actuals | Add NWS-calibrated variant for Kalshi |
+| Exchange adapter | `v2/exchange.py` (Polymarket CLOB) | Add `v2/kalshi_exchange.py` (Kalshi REST) |
+| Dashboard | Single exchange | Exchange filter on all endpoints |
+
+**Quick path (mode isolation)**: Use `kalshi-dry`/`kalshi-live` modes. Existing mode system isolates everything. Zero schema changes. Works immediately.
+
+**Clean path (exchange column)**: Add `exchange` column to `v2_orders`/`v2_positions`. Migration + update queries. Better long-term but more effort.
+
+**Recommendation**: Start with mode isolation. Migrate to exchange column when running 3+ exchanges.
+
+## Precipitation Extension Plan
+
+Minimal changes needed — same exchange, same infrastructure:
+
+| Component | Change |
+|-----------|--------|
+| Prediction model | Retrain OLS/XGB with `precipitation_sum` as target (already collected as feature) |
+| Model Registry | Add `precip-ols`, `precip-xgb` variants |
+| Market discovery | New Polymarket tag for precipitation markets |
+| Bucket parsing | New format ("0-0.5 in", "≥1 in") in `_check_bucket_match` |
+| Signal engine | Route precip signals through separate model variants |
+| Everything else | Unchanged — OMS, risk gate, TP, ExitMonitor all market-agnostic |
+
 ## When to Refactor
 
 After Wave 8 (observability + deployment) is complete and weather trading is live
