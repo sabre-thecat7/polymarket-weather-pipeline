@@ -18,7 +18,7 @@
 | H2P cap | 36 hours max | Live | 36h+ = -$9.5/trade on 125 orders |
 | SL (shallow) | **REMOVED** | Removed | 5.5M snapshots: every SL <50% variant negative |
 | SL (deep 80%) | **DISABLED** | Removed same day | V1 sim looked good but real-time 5-min checks catch intraday dips V1 missed. 35 triggers, 77% would have won. -$287 drag. |
-| Budget | 80% portfolio cap, 40/60 D-0/D-1 split, per-lead position caps (D-0: 150, D-1: 120) | Live | Updated 2026-03-26 |
+| Budget | 80% portfolio cap, 30/70 D-0/D-1 split, per-lead position caps (D-0: 150, D-1: 200) | Live | Updated 2026-03-27 |
 
 ---
 
@@ -371,6 +371,40 @@ D-0 is starved not by budget or model coverage, but by **dedup** — D-1 orders 
 4. Whether HRRR D-0 for US cities outperforms non-HRRR D-0 for INTL cities
 
 Per-lead position caps added to prevent over-diversification (was uncapped — D-1 hit 111 positions on Mar 25). Caps are checked before capital budget in `_load_deployed_capital()` (now returns 8-tuple with position counts).
+
+### T4 NO-Only Deep SL via ExitMonitor — REVIEW BY 2026-04-02
+
+T4 NO positions: 75% WR but only 2% ROI. Expensive entries (70-80¢) with tiny wins (+$1-2)
+and full-cost losses (-$8-15). Prime candidate for deep SL.
+
+**Previous SL attempt failed** because 5-minute lifecycle loop caught prices at 0¢ (too late).
+**ExitMonitor now checks on every WebSocket tick.** At real-time frequency, 80% SL may catch
+positions at 14¢ (20% remaining value) instead of 0¢.
+
+**Test plan (April 2)**:
+1. Review ExitMonitor stats: how fast are price changes detected?
+2. For T4 NO positions that went to zero: at what price did they cross the 80% loss threshold?
+3. Did the ExitMonitor see the price at that moment, or was it already past?
+4. If ExitMonitor catches the 80% threshold in real-time: implement SL on T4 NO only, via ExitMonitor
+5. Expected savings: ~$3-5 per losing T4 NO trade × 42 losers = $125-210
+
+### #67 + #69a Prerequisites — ASSESS BEFORE BUILDING
+
+Before building running max D-0 signal (#67) and XGB running max feature (#69a):
+
+- [ ] Verify live_tracker computes running_max for all 35 cities (not just original 25)
+- [ ] Verify METAR data freshness: are all 35 stations reporting every 2 min?
+- [ ] Verify alpha computation is correct for international timezones (peak hour varies)
+- [ ] Run historical simulation: blend(OLS, posterior) on 5 US cities for last 7 days
+      Compare blended P&L vs OLS-only P&L. Confirm improvement.
+- [ ] Define blend function edge cases: what happens when alpha=0? METAR gap >30 min?
+      running_max = 0 (no observations yet)?
+- [ ] Verify signal engine can accept a new trigger type (`running_max_change`)
+- [ ] Verify live_tracker output format matches what signal engine needs
+- [ ] For #69a: verify XGB feature pipeline can accept a 36th feature without breaking
+      (just retrained at 35, adding 1 more should be fine but verify)
+
+Once all checkboxes are confirmed, #67 and #69a are ready to build.
 
 ### Slippage Simulation Fix (2026-03-25)
 
