@@ -21,12 +21,12 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
-from config import CITIES, USER_AGENT
+from config import CITIES, OPEN_METEO_ARCHIVE_BASE, OPEN_METEO_BASE, USER_AGENT
 
-ERA5_URL = "https://archive-api.open-meteo.com/v1/era5"
-HISTORICAL_URL = "https://archive-api.open-meteo.com/v1/era5"
+ERA5_URL = f"{OPEN_METEO_ARCHIVE_BASE}/era5"
+HISTORICAL_URL = f"{OPEN_METEO_ARCHIVE_BASE}/era5"
 # Open-Meteo forecast API with past_days gives recent obs-quality reanalysis
-FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+FORECAST_URL = f"{OPEN_METEO_BASE}/forecast"
 
 # International cities (no IEM stations)
 INTL_CITIES = [

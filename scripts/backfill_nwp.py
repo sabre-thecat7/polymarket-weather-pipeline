@@ -50,10 +50,26 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
-from config import CITIES, NWP_MODELS, USER_AGENT, _c_to_f
+from config import (
+    CITIES,
+    NWP_MODELS,
+    OPEN_METEO_API_KEY,
+    OPEN_METEO_HISTORICAL_FORECAST_BASE,
+    OPEN_METEO_PREVIOUS_RUNS_BASE,
+    USER_AGENT,
+    _c_to_f,
+)
 
-HISTORICAL_FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
-PREVIOUS_RUNS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
+HISTORICAL_FORECAST_URL = f"{OPEN_METEO_HISTORICAL_FORECAST_BASE}/forecast"
+PREVIOUS_RUNS_URL = f"{OPEN_METEO_PREVIOUS_RUNS_BASE}/forecast"
+
+
+# Attach API key to params if configured
+def _add_api_key(params: dict) -> dict:
+    if OPEN_METEO_API_KEY:
+        return {**params, "apikey": OPEN_METEO_API_KEY}
+    return params
+
 
 US_CITIES = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
 
@@ -229,7 +245,7 @@ def fetch_historical_forecast(
         "models": model,
     }
 
-    resp = client.get(HISTORICAL_FORECAST_URL, params=params, timeout=120)
+    resp = client.get(HISTORICAL_FORECAST_URL, params=_add_api_key(params), timeout=120)
     resp.raise_for_status()
     data = resp.json()
 
@@ -306,7 +322,7 @@ def fetch_previous_runs(
         "models": model,
     }
 
-    resp = client.get(PREVIOUS_RUNS_URL, params=params, timeout=120)
+    resp = client.get(PREVIOUS_RUNS_URL, params=_add_api_key(params), timeout=120)
     resp.raise_for_status()
     data = resp.json()
 
@@ -486,7 +502,7 @@ def fetch_atmospheric_data(
         "models": model,
     }
 
-    resp = client.get(HISTORICAL_FORECAST_URL, params=params, timeout=120)
+    resp = client.get(HISTORICAL_FORECAST_URL, params=_add_api_key(params), timeout=120)
     resp.raise_for_status()
     data = resp.json()
 

@@ -22,7 +22,7 @@ from v2.collectors.base import AsyncCollector, ParsedRecord
 
 log = logging.getLogger(__name__)
 
-ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
+ENSEMBLE_URL = f"{app_cfg.OPEN_METEO_ENSEMBLE_BASE}/ensemble"
 
 
 class AsyncEnsembleCollector(AsyncCollector):

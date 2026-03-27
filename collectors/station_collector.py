@@ -15,7 +15,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import fetch_with_retry, get_db, log_collection, open_db
-from config import CITIES, IEM_BASE, NWS_BASE, STATIONS, USER_AGENT, _c_to_f
+from config import CITIES, IEM_BASE, NWS_BASE, OPEN_METEO_BASE, STATIONS, USER_AGENT, _c_to_f
 
 log = logging.getLogger(__name__)
 
@@ -453,7 +453,7 @@ def collect_international_hourly():
     Fetches in native °C for international cities, stores both temp_f
     (backward compat) and temp_c (native) columns.
     """
-    FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+    FORECAST_URL = f"{OPEN_METEO_BASE}/forecast"
     intl_cities = {
         name: cfg
         for name, cfg in CITIES.items()
@@ -540,7 +540,7 @@ def collect_international_actuals():
     daily max/min temperatures. Fetches in native °C, stores both _f
     (backward compat) and _c (native) columns.
     """
-    FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+    FORECAST_URL = f"{OPEN_METEO_BASE}/forecast"
     intl_cities = {
         name: cfg
         for name, cfg in CITIES.items()

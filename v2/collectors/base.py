@@ -128,6 +128,13 @@ class AsyncCollector(ABC):
         max_retries: int = 3,
     ) -> httpx.Response:
         """Async HTTP GET with exponential backoff on 429/5xx/connection errors."""
+        # Attach Open-Meteo API key if configured and URL is Open-Meteo
+        if params is not None and "open-meteo.com" in url:
+            from config import OPEN_METEO_API_KEY
+
+            if OPEN_METEO_API_KEY:
+                params = {**params, "apikey": OPEN_METEO_API_KEY}
+
         last_exc = None
         for attempt in range(max_retries):
             try:

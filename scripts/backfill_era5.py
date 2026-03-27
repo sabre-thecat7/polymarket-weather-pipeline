@@ -16,9 +16,9 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
-from config import CITIES, USER_AGENT
+from config import CITIES, OPEN_METEO_ARCHIVE_BASE, USER_AGENT
 
-ERA5_URL = "https://archive-api.open-meteo.com/v1/era5"
+ERA5_URL = f"{OPEN_METEO_ARCHIVE_BASE}/era5"
 
 # US cities that have IEM stations (ERA5 is useful globally but
 # these are the ones we can train models for right now)

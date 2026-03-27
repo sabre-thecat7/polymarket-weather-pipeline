@@ -23,9 +23,9 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
-from config import CITIES, NWP_MODELS, USER_AGENT
+from config import CITIES, NWP_MODELS, OPEN_METEO_PREVIOUS_RUNS_BASE, USER_AGENT
 
-PREVIOUS_RUNS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
+PREVIOUS_RUNS_URL = f"{OPEN_METEO_PREVIOUS_RUNS_BASE}/forecast"
 
 # Lead-time suffixes: D-0 = latest run, D-1 = run from 1 day ago, etc.
 LEAD_CONFIGS = [

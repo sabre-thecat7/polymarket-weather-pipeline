@@ -940,7 +940,39 @@ NWP_MODELS = [
 ]
 ENSEMBLE_MODELS = ["gfs_seamless", "ecmwf_ifs025", "icon_seamless"]
 
-OPEN_METEO_BASE = "https://api.open-meteo.com/v1"
+
+# Open-Meteo Professional API (€99/month, unlimited calls, commercial license)
+# 3-layer resolution: env var → .env file → macOS Keychain
+def _get_open_meteo_key() -> str:
+    key = os.environ.get("OPEN_METEO_API_KEY", "")
+    if key:
+        return key
+    try:
+        import subprocess
+
+        result = subprocess.run(
+            ["security", "find-generic-password", "-s", "openmeteo", "-a", "apikey", "-w"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        pass
+    return ""
+
+
+OPEN_METEO_API_KEY = _get_open_meteo_key()
+# Customer URLs for paid tier (higher reliability, no rate limits)
+_OM_PREFIX = "customer-" if OPEN_METEO_API_KEY else ""
+OPEN_METEO_BASE = f"https://{_OM_PREFIX}api.open-meteo.com/v1"
+OPEN_METEO_ENSEMBLE_BASE = f"https://{_OM_PREFIX}ensemble-api.open-meteo.com/v1"
+OPEN_METEO_ARCHIVE_BASE = f"https://{_OM_PREFIX}archive-api.open-meteo.com/v1"
+OPEN_METEO_HISTORICAL_FORECAST_BASE = (
+    f"https://{_OM_PREFIX}historical-forecast-api.open-meteo.com/v1"
+)
+OPEN_METEO_PREVIOUS_RUNS_BASE = f"https://{_OM_PREFIX}previous-runs-api.open-meteo.com/v1"
 IEM_BASE = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 NWS_BASE = "https://api.weather.gov"
 GAMMA_API = "https://gamma-api.polymarket.com"

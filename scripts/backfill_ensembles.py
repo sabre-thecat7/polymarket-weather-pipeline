@@ -17,9 +17,9 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import get_db, init_db, log_collection, store_raw_response
-from config import ENSEMBLE_MODELS, KLGA, USER_AGENT
+from config import ENSEMBLE_MODELS, KLGA, OPEN_METEO_ENSEMBLE_BASE, USER_AGENT
 
-ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
+ENSEMBLE_URL = f"{OPEN_METEO_ENSEMBLE_BASE}/ensemble"
 
 COMMON_PARAMS = {
     "latitude": KLGA["lat"],

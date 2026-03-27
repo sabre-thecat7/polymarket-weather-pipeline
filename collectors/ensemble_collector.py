@@ -15,11 +15,11 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collectors.db import fetch_with_retry, log_collection, open_db, store_raw_response
-from config import CITIES, ENSEMBLE_MODELS, USER_AGENT, _c_to_f
+from config import CITIES, ENSEMBLE_MODELS, OPEN_METEO_ENSEMBLE_BASE, USER_AGENT, _c_to_f
 
 log = logging.getLogger(__name__)
 
-ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
+ENSEMBLE_URL = f"{OPEN_METEO_ENSEMBLE_BASE}/ensemble"
 
 MEMBER_COUNTS = {
     "gfs_seamless": 31,

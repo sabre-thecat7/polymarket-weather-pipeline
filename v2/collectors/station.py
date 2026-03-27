@@ -27,7 +27,7 @@ from v2.collectors.base import AsyncCollector, ParsedRecord
 log = logging.getLogger(__name__)
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
-OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_URL = f"{app_cfg.OPEN_METEO_BASE}/forecast"
 
 
 class AsyncStationCollector(AsyncCollector):
