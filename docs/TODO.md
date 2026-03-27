@@ -840,6 +840,43 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 
 **Build priority**: #67 → #69a → #68 → #69b → #69c → #70
 
+### #71. Open-Meteo Professional API Key — P0 BLOCKER
+- **Priority**: CRITICAL — blocks #68, blocks reliable forecast collection
+- **Status**: PENDING PURCHASE
+- **Problem**: At 22,700 requests/day, we're 2.3x over the free tier (10K/day). 176K 429 errors. Forecast cycles take 766s instead of 50s.
+- **Cost**: €99/month (Professional tier)
+- **What it unlocks**:
+  - Unlimited API calls (eliminates 429s permanently)
+  - **Ensemble Weather API** (51 ECMWF members → empirical bucket probabilities, better than conformal)
+  - **Previous Model Runs API** (HRRR delta detection for #68, forecast stability for #69c)
+  - **Historical Weather API** (backup resolution source, extended training data)
+  - Reserved servers (higher reliability)
+  - Commercial use license
+- **Action**: Purchase key, add to config as `OPENMETEO_API_KEY`, pass in collector requests
+- **Effort**: 15 minutes to wire after purchase
+
+### #72. Kalshi Weather Market Integration — P1
+- **Priority**: HIGH — same models, second exchange, doubles market access
+- **Status**: DESIGN (see docs/KALSHI_DESIGN.md)
+- **Problem**: We only trade on Polymarket. Kalshi has weather markets with different resolution source (NWS vs WU), creating:
+  - Additional liquidity (more markets to trade)
+  - Resolution source arbitrage (NWS says 72°F, WU says 71°F → bet both sides)
+  - Regulatory diversification (Kalshi is CFTC-regulated US exchange)
+- **What we already have**:
+  - NWS station data collecting (station_collector.py)
+  - KALSHI_DESIGN.md with initial architecture
+  - Exchange adapter pattern (v2/exchange.py) ready for Kalshi adapter
+  - Model infrastructure (same OLS/XGB, retrain target to NWS instead of WU)
+- **What we need**:
+  - Kalshi API adapter (REST, different from Polymarket CLOB WebSocket)
+  - NWS resolution model (retrain with NWS actuals as target)
+  - Cross-exchange position manager (track positions on both exchanges)
+  - Kalshi market discovery (map their markets to our city/date/bucket structure)
+  - Resolution source mapping (which NWS station per city per Kalshi contract)
+- **Approach**: Build as a plugin to existing V2 system via Model Registry (add kalshi-ols, kalshi-xgb variants) and Exchange adapter pattern
+- **Effort**: 3-5 days
+- **Dependencies**: #71 (API key — need reliable forecasts for two exchanges)
+
 ### #42. Automated tier scoring
 - **Priority**: MEDIUM — current tiers don't match performance (NYC T3 but top earner)
 - **Effort**: 1 day
