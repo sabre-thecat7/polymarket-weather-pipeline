@@ -54,36 +54,37 @@ def parse_short_bucket(bucket: str) -> tuple[float, float]:
 
     b = bucket.strip()
 
-    # US range: "72-73" → (72, 74)
-    m = re.match(r"^(\d+)-(\d+)$", b)
+    # US range: "72-73" or "-5--4" → (lo, hi+1)
+    # Negative range: first number can be negative, separator is always between digits
+    m = re.match(r"^(-?\d+)-(-?\d+)$", b)
     if m:
         lo = float(m.group(1))
-        hi = float(m.group(2)) + 1  # e.g., 72-73 means [72, 74)
+        hi = float(m.group(2)) + 1
         return (lo, hi)
 
-    # INTL exact: "15°C" → (15, 16)
-    m = re.match(r"^(\d+)°C$", b)
+    # INTL exact: "15°C" or "-3°C" → (val, val+1)
+    m = re.match(r"^(-?\d+)°C$", b)
     if m:
         lo = float(m.group(1))
         return (lo, lo + 1)
 
-    # INTL upper bound: "≥28°C" → (28, 100) — must check °C first
-    m = re.match(r"^[≥>=]+\s*(\d+)°C$", b)
+    # INTL upper bound: "≥28°C" or "≥-2°C" → (val, 100) — must check °C first
+    m = re.match(r"^[≥>=]+\s*(-?\d+)°C$", b)
     if m:
         return (float(m.group(1)), 100.0)
 
-    # INTL lower bound: "≤32°C" → (-50, 33)
-    m = re.match(r"^[≤<=]+\s*(\d+)°C$", b)
+    # INTL lower bound: "≤32°C" or "≤-1°C" → (-50, val+1)
+    m = re.match(r"^[≤<=]+\s*(-?\d+)°C$", b)
     if m:
         return (-50.0, float(m.group(1)) + 1)
 
     # US upper bound: "≥74" → (74, 200) — no °C suffix
-    m = re.match(r"^[≥>=]+\s*(\d+)$", b)
+    m = re.match(r"^[≥>=]+\s*(-?\d+)$", b)
     if m:
         return (float(m.group(1)), 200.0)
 
     # US lower bound: "≤71" → (-50, 72)
-    m = re.match(r"^[≤<=]+\s*(\d+)$", b)
+    m = re.match(r"^[≤<=]+\s*(-?\d+)$", b)
     if m:
         return (-50.0, float(m.group(1)) + 1)
 

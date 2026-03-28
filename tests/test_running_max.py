@@ -109,6 +109,22 @@ class TestParseShortBucket:
     def test_empty(self):
         assert parse_short_bucket("") == (0.0, 0.0)
 
+    def test_negative_intl_exact(self):
+        """'-3°C' → (-3, -2)"""
+        assert parse_short_bucket("-3°C") == (-3.0, -2.0)
+
+    def test_negative_intl_lower(self):
+        """'≤-1°C' → (-50, 0)"""
+        assert parse_short_bucket("≤-1°C") == (-50.0, 0.0)
+
+    def test_negative_intl_upper(self):
+        """'≥-2°C' → (-2, 100)"""
+        assert parse_short_bucket("≥-2°C") == (-2.0, 100.0)
+
+    def test_negative_us_range(self):
+        """'-5--4' → (-5, -3)"""
+        assert parse_short_bucket("-5--4") == (-5.0, -3.0)
+
 
 class TestBiasImpactOnBucket:
     """Test that bias correction shifts bucket classification correctly."""

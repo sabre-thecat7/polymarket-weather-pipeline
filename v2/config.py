@@ -42,7 +42,7 @@ STREAM_HRRR = "pm:stream:hrrr:{city}"
 
 TTL_PRICES = 120  # Price data stale after 2min (websocket refreshes sub-second)
 TTL_OBS = 3600  # Station obs: 1 hour (was 900s — expired between 16-min collector cycles, causing running_max to oscillate)
-TTL_FORECASTS = 7200  # Forecast cache: 2 hours
+TTL_FORECASTS = 14400  # Forecast cache: 4 hours (was 2h — HRRR expired overnight causing US D-1 signal failures 02:00-07:00 ET)
 TTL_ENSEMBLE = 7200
 TTL_MARKET = 300  # REST-polled market prices: 5 min
 TTL_DEPTH = 120  # L2 depth stale after 2min (websocket refreshes sub-second)
