@@ -992,12 +992,13 @@ class SignalEngine:
         hour_local = now_local.hour
         minute = now_local.minute
 
-        # Alpha gate: skip observation blend when alpha > 0.7 (#67)
-        # Morning signals are forecast-only — running max too unreliable
+        # Alpha gate: skip observation blend when alpha > 0.85 (#67)
+        # Very early morning: forecast-only, running max too unreliable
+        # Alpha 0.7-0.85: blend allowed but 0.5x sizing (low confidence)
         alpha = get_decay_alpha(hour_local, city=city, minute=minute)
-        if alpha > 0.7:
+        if alpha > 0.85:
             log.debug(
-                "Intraday alpha gate: %s alpha=%.2f (>0.7) — forecast-only, skipping blend",
+                "Intraday alpha gate: %s alpha=%.2f (>0.85) — forecast-only, skipping blend",
                 city,
                 alpha,
             )

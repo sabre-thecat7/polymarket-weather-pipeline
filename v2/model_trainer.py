@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -158,7 +158,9 @@ def _has_new_wu_data() -> bool:
     try:
         conn = sqlite3.connect(config.DB_PATH)
         conn.execute("PRAGMA busy_timeout=5000")
-        yesterday = datetime.now(ZoneInfo("America/New_York")).date().__str__()
+        yesterday = (
+            datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)
+        ).isoformat()
         row = conn.execute("SELECT COUNT(*) FROM wu_daily WHERE date = ?", [yesterday]).fetchone()
         count = row[0] if row else 0
         if count == 0:

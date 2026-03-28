@@ -133,7 +133,7 @@ class HrrrWatcher:
                 if now.minute >= HRRR_WINDOW_END_MIN:
                     # Past window, wait for next hour
                     next_window = now.replace(minute=HRRR_WINDOW_START_MIN, second=0, microsecond=0)
-                    next_window = next_window.replace(hour=now.hour + 1)
+                    next_window += timedelta(hours=1)
                     sleep_s = (next_window - now).total_seconds()
                     await asyncio.sleep(max(1, min(sleep_s, 3600)))
                     continue
