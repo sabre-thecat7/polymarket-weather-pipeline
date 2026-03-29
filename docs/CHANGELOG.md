@@ -4,6 +4,48 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-29] — New Cities + Conformal Fix + Audit Fixes
+
+### New Cities Onboarded
+- **Istanbul**: 12 NWP models (icon_eu regional), LTBA station, T3 allocation (3%)
+- **Mexico City**: 11 NWP models (global only, no mesoscale), MMMX station, T3 allocation (3%)
+- ERA5 + NWP + WU backfill complete for both. OLS + XGB INTL retrained.
+- Istanbul 100% hit rate, 1.06°C MAE. Mexico City 100%, 0.54°C MAE (best INTL MAE).
+- Total cities: 37
+
+### Conformal Calibration Fix (critical)
+- **Root cause**: Pre-Mar-18 INTL signals had `posterior_mean` in °F (before native °C migration). 30-day calibration window mixed °F and °C residuals → INTL conformal widths inflated 20-47x (London 34.6 → should be 2.2).
+- **Fix**: Added `market_date >= '2026-03-18'` filter to exclude pre-migration data. Narrowed window to 14 days.
+- **Result**: London width 34.6 → 2.16°C. Hong Kong 36.9 → ~2.5°C. US unchanged.
+- Applied to both OLS conformal and XGB CQR calibration.
+- XGB CQR INTL adjustments now correct: D-0 0.55, D-1 0.65 (tightening — INTL 1°C buckets need narrower intervals).
+
+### Audit Fixes (rounds 3-5, 6 bugs)
+- **HIGH**: XGB warm-start `_has_new_wu_data()` checked today instead of yesterday — never fired
+- **HIGH**: `TTL_OBS=900s` shorter than station collector cycle — running max oscillated. Raised to 3600s.
+- **MEDIUM**: Alpha 0.5x sizing dead code — gate at 0.7 blocked it. Lowered gate to 0.85.
+- **P1**: `parse_short_bucket` failed on negative temperatures (≤-1°C, -3°C). Fixed with -?\d+.
+- **P2**: `TTL_FORECASTS=7200s` — HRRR expired overnight. Raised to 14400s.
+- **LOW**: HRRR hour overflow `replace(hour+1)` at hour 23. Fixed with timedelta.
+
+### Health Check Cleanup
+- Budget violations: now checks V2 orders (was V1 at $10K bankroll — false violations)
+- Live equity stale: removed WARNING (V1-only, V2 uses effective_bankroll)
+- Pending redemptions: downgraded to INFO (pre-live cleanup)
+- Market-miss logs: downgraded from WARNING to DEBUG (D+2 markets not existing is expected)
+
+### Dashboard
+- Trade Book: added date filter (All/Today/picker) and status filter (All/Open/Closed)
+
+### Dev Workflow + Skills
+- new-market skill: added retrain + signal testing steps, updated rate limit note for Pro key
+- WU backfill: always fetch imperial, convert to °C for INTL (some stations return empty metric fields)
+
+### Position Fix
+- Re-classified 10 stale `hold` positions to correct exit strategies (created while V2 ran old code pre-TP-expansion)
+
+---
+
 ## [2026-03-27] — #68 HRRR Watcher + #67 Running Max D-0 Signal
 
 ### HRRR Watcher (#68) — US D-0 Forecast Speed
