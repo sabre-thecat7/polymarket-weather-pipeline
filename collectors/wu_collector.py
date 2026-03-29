@@ -21,7 +21,10 @@ from collectors.db import log_collection, open_db
 
 log = logging.getLogger(__name__)
 
-US_CITIES = {"NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"}
+# Derive US cities from config — NOT a hardcoded list (Austin, Denver, Houston, LA, SF were missing)
+US_CITIES = {
+    name for name, cfg in config.CITIES.items() if cfg.get("temperature_unit") != "celsius"
+}
 
 
 def _init_wu_table(conn):
