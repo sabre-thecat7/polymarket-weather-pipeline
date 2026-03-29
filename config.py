@@ -879,6 +879,54 @@ CITIES = {
         "trade_enabled": True,  # enabled 2026-03-24
         "stations": {},
     },
+    # ── New cities onboarded 2026-03-29 ────────────────────────────
+    "Istanbul": {
+        "lat": 41.2753,
+        "lon": 28.7519,
+        "tz": "Europe/Istanbul",
+        "temperature_unit": "celsius",
+        "primary_station": "LTFM",  # Istanbul Airport (new, opened 2019)
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+            "icon_eu",  # European regional ~7km (best short-range for this region)
+            "metno_seamless",  # MET Norway global
+            "gfs_graphcast025",  # AI model
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-03-29, T4
+        "stations": {},
+    },
+    "Mexico City": {
+        "lat": 19.4326,
+        "lon": -99.1332,
+        "tz": "America/Mexico_City",
+        "temperature_unit": "celsius",
+        "primary_station": "MMMX",  # Benito Juárez International Airport
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+            "metno_seamless",
+            "gfs_graphcast025",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-03-29, T4
+        "stations": {},
+    },
 }
 
 # Backward-compatible: KLGA coordinates and flat STATIONS dict
@@ -1022,6 +1070,9 @@ CITY_ALLOCATIONS = {
     "Chongqing": 0.02,  # 97% OLS HR, China
     "Shenzhen": 0.02,  # 96% OLS HR, China
     "Wuhan": 0.02,  # 97% OLS HR, China
+    # ── New cities (2026-03-29) — T3 collect signals + orders ──
+    "Istanbul": 0.03,  # 12 models (icon_eu regional), T3
+    "Mexico City": 0.03,  # 11 models (global only), T3
 }
 
 # ── Hemisphere classification (seasonal bias correction) ─────────
@@ -1059,6 +1110,8 @@ HEMISPHERE = {
         "Toronto",
         "Warsaw",
         "Wuhan",
+        "Istanbul",
+        "Mexico City",
     ],
     "SH": ["Buenos Aires", "Sao Paulo", "Wellington"],
     "EQ": ["Singapore"],
@@ -1118,6 +1171,9 @@ WU_COUNTRY_CODES = {
     "ZUCK": "CN",
     "ZGSZ": "CN",
     "ZHHH": "CN",
+    # New cities (2026-03-29)
+    "LTFM": "TR",  # Istanbul Airport
+    "MMMX": "MX",  # Mexico City Benito Juárez
 }
 
 

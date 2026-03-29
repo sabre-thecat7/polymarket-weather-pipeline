@@ -230,6 +230,8 @@ _METAR_WU_BIAS = {
     "Chongqing": 0.0,
     "Shenzhen": 0.0,
     "Wuhan": 0.0,
+    "Istanbul": 0.0,  # New city — calibrate after 30 days of data
+    "Mexico City": 0.0,  # New city — calibrate after 30 days of data
 }
 
 
