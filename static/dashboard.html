@@ -218,7 +218,19 @@
     <!-- Trades Table (full position book) -->
     <div class="card p-4 mb-6">
         <div class="flex justify-between items-center mb-3">
-            <div class="card-header">Trade Book <span id="trades-count" class="text-white"></span></div>
+            <div class="flex items-center gap-3">
+                <div class="card-header">Trade Book <span id="trades-count" class="text-white"></span></div>
+                <div class="flex items-center gap-1">
+                    <button onclick="setTradeDate('all')" class="px-2 py-0.5 text-xs rounded bg-indigo-600 text-white trade-date-btn" data-date="all">All</button>
+                    <button onclick="setTradeDate('today')" class="px-2 py-0.5 text-xs rounded bg-dark-700 text-slate-400 trade-date-btn" data-date="today">Today</button>
+                    <input type="date" id="trade-date-picker" class="bg-dark-700 text-white text-xs rounded px-2 py-0.5 border border-dark-700" onchange="setTradeDate(this.value)">
+                </div>
+                <div class="flex items-center gap-1">
+                    <button onclick="setTradeStatus('all')" class="px-2 py-0.5 text-xs rounded bg-indigo-600 text-white trade-status-btn" data-status="all">All</button>
+                    <button onclick="setTradeStatus('open')" class="px-2 py-0.5 text-xs rounded bg-dark-700 text-slate-400 trade-status-btn" data-status="open">Open</button>
+                    <button onclick="setTradeStatus('closed')" class="px-2 py-0.5 text-xs rounded bg-dark-700 text-slate-400 trade-status-btn" data-status="closed">Closed</button>
+                </div>
+            </div>
             <div class="flex gap-4 text-sm">
                 <span>Cost: <span id="trades-cost" class="text-white"></span></span>
                 <span>Value: <span id="trades-value" class="text-white"></span></span>
@@ -279,6 +291,70 @@
     let tradeSortDir = -1; // -1 = desc
     let posSortCol = 'unrealized_pnl';
     let posSortDir = -1;
+
+    // Trade Book filter state
+    let tradeDateFilter = 'all';  // 'all', 'today', or 'YYYY-MM-DD'
+    let tradeStatusFilter = 'all';  // 'all', 'open', 'closed'
+
+    function setTradeDate(val) {
+        tradeDateFilter = val;
+        // Update button styles
+        document.querySelectorAll('.trade-date-btn').forEach(btn => {
+            btn.classList.remove('bg-indigo-600', 'text-white');
+            btn.classList.add('bg-dark-700', 'text-slate-400');
+        });
+        if (val === 'all' || val === 'today') {
+            const btn = document.querySelector(`.trade-date-btn[data-date="${val}"]`);
+            if (btn) { btn.classList.add('bg-indigo-600', 'text-white'); btn.classList.remove('bg-dark-700', 'text-slate-400'); }
+        } else {
+            document.getElementById('trade-date-picker').value = val;
+        }
+        applyTradeFilters();
+    }
+
+    function setTradeStatus(val) {
+        tradeStatusFilter = val;
+        document.querySelectorAll('.trade-status-btn').forEach(btn => {
+            btn.classList.remove('bg-indigo-600', 'text-white');
+            btn.classList.add('bg-dark-700', 'text-slate-400');
+        });
+        const btn = document.querySelector(`.trade-status-btn[data-status="${val}"]`);
+        if (btn) { btn.classList.add('bg-indigo-600', 'text-white'); btn.classList.remove('bg-dark-700', 'text-slate-400'); }
+        applyTradeFilters();
+    }
+
+    function applyTradeFilters() {
+        if (!window._tradesData) return;
+        let trades = window._tradesData.trades;
+
+        // Date filter
+        if (tradeDateFilter === 'today') {
+            const today = new Date().toISOString().slice(0, 10);
+            trades = trades.filter(t => t.market_date === today);
+        } else if (tradeDateFilter !== 'all') {
+            trades = trades.filter(t => t.market_date === tradeDateFilter);
+        }
+
+        // Status filter
+        if (tradeStatusFilter !== 'all') {
+            trades = trades.filter(t => t.status === tradeStatusFilter);
+        }
+
+        // Sort
+        trades.sort((a, b) => {
+            const va = a[tradeSortCol] ?? '';
+            const vb = b[tradeSortCol] ?? '';
+            if (typeof va === 'string') return tradeSortDir * va.localeCompare(vb);
+            return tradeSortDir * (va - vb);
+        });
+
+        // Update count
+        const openF = trades.filter(t => t.status === 'open').length;
+        const closedF = trades.filter(t => t.status === 'closed').length;
+        document.getElementById('trades-count').textContent = `(${openF} open, ${closedF} closed)`;
+
+        renderTrades(trades);
+    }
 
     function updateKPIs(data) {
         // Portfolio value = bankroll + unrealized P&L (from positions endpoint)
@@ -672,15 +748,16 @@
         document.getElementById('trades-total').innerHTML = `<span class="${pnlClass(data.summary.total_pnl)}">${fmt(data.summary.total_pnl)}</span>`;
         document.getElementById('trades-avg-slip').textContent = avgSlip;
 
-        // Sort
-        data.trades.sort((a, b) => {
-            const va = a[tradeSortCol] ?? '';
-            const vb = b[tradeSortCol] ?? '';
-            if (typeof va === 'string') return tradeSortDir * va.localeCompare(vb);
-            return tradeSortDir * (va - vb);
-        });
+        // Populate date picker with available dates
+        const dates = [...new Set(data.trades.map(t => t.market_date))].sort();
+        const picker = document.getElementById('trade-date-picker');
+        if (dates.length > 0) {
+            picker.min = dates[0];
+            picker.max = dates[dates.length - 1];
+        }
 
-        renderTrades(data.trades);
+        // Apply filters + sort + render
+        applyTradeFilters();
     }
 
     function renderTrades(trades) {
@@ -754,15 +831,7 @@
             tradeSortCol = col;
             tradeSortDir = -1; // default desc
         }
-        if (window._tradesData) {
-            window._tradesData.trades.sort((a, b) => {
-                const va = a[col] ?? '';
-                const vb = b[col] ?? '';
-                if (typeof va === 'string') return tradeSortDir * va.localeCompare(vb);
-                return tradeSortDir * (va - vb);
-            });
-            renderTrades(window._tradesData.trades);
-        }
+        applyTradeFilters();
     }
 
     function sortPositions(col) {
