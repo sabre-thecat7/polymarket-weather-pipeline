@@ -1000,6 +1000,36 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 
 ---
 
+## Wave 10 — Market Making (Backlog, research phase)
+
+### #73. Weather Market Making on Polymarket
+- **Priority**: LOW — research and planning only. Not implementing from scratch.
+- **Status**: BACKLOG — evaluate after V2 go-live stable
+- **Rationale**:
+  - We have better fair value estimates than anyone (37 cities, 11 NWP models, XGB, running max)
+  - Currently paying the spread as a taker (14% avg slippage on thin weather books)
+  - As a maker, we'd earn the spread (3-10¢ per bucket) + take directional risk only when model has edge
+  - **Polymarket offers maker rewards/rebates** — additional incentive beyond spread capture
+  - Natural evolution: taker → maker once you know fair value better than the market
+- **Approach**: Look for open-source market making frameworks (e.g., Hummingbot, custom CLOB MM scripts) rather than building from scratch. Adapt to Polymarket's CLOB API.
+- **Key components needed**:
+  - Fair value quoting (model bucket_probs as mid, post bid/ask with configurable spread)
+  - Inventory management (track exposure per bucket, widen spread when concentrated)
+  - Cancel-and-replace (reprice as model updates — HRRR shifts, running max changes)
+  - Queue priority (passive limit orders, not aggressive crossing)
+  - Risk limits (max inventory per bucket, max total exposure, kill switch)
+- **Risks**:
+  - **Adverse selection**: Informed traders pick us off when we're stale (mitigate: fast reprice on model updates)
+  - **Inventory risk**: Stuck with large position if market moves against us (mitigate: inventory limits + hedging across buckets)
+  - **Latency**: Polymarket CLOB is not a traditional exchange — cancel latency matters for repricing
+  - **Regulatory**: Market making on prediction markets may have different regulatory treatment than taking
+  - **Capital at risk**: Maker has continuous exposure vs taker's discrete bets. Requires more capital and tighter risk management.
+- **Prerequisites**: V2 go-live stable, live mode validated, slippage data from live fills, understanding of Polymarket maker incentive structure
+- **Effort**: Research 1 week, implementation 2-3 weeks if adapting existing framework
+- **Decision gate**: Evaluate after 30 days of live trading data (mid-May). Need to understand actual fill rates, slippage costs, and whether passive limits would have been better than aggressive fills.
+
+---
+
 ## Backlog — New Cities Model Training
 
 ### Train models for 10 new cities
