@@ -22,6 +22,26 @@ All notable changes to the Polymarket Weather Trading system.
 
 ### Audit Fixes (9 rounds, 28 bugs total)
 
+| Round | Focus | Bugs | Key Findings |
+|-------|-------|------|-------------|
+| 1 | Initial #68/#67 build | 10 | 3 P0 crashes in HRRR re-eval (wrong DB call, wrong parser, bad guard) |
+| 2 | Verification | 3 | Cosmetic (comments, docstrings) |
+| 3 | Post-restart runtime | 4 | XGB warm-start never fired (date bug), running max oscillated (TTL race) |
+| 4 | Deep sweep | 2 | Negative temp parsing, overnight HRRR TTL |
+| 5 | Final sweep | 1 | AUDIT CLEAN (1 stale comment) |
+| 6 | Timezone + temperature units | 4 | **2 CRITICAL**: wu_collector hardcoded US_CITIES (5 cities got °C), conformal °F/°C mixing |
+| 7 | Conformal boundary | 1 | Mar 18 D-1 signals still in °F → changed cutoff to Mar 19 |
+| 8 | Race conditions | 1 | 3 batch UPDATEs missing `AND status='open'` guard |
+| 9 | Final race guards | 2 | 2 more UPDATEs missing guard. All 11 now guarded. |
+
+| Severity | Count | Examples |
+|----------|-------|---------|
+| P0 / CRITICAL | 5 | DB connection crash, short label parser crash, WU °C for US cities |
+| HIGH | 2 | XGB never retrained daily, running max oscillated |
+| P1 | 3 | Month-end crash, double signal gen, negative temp regex |
+| MEDIUM | 6 | Dead alpha code, conformal corruption, race conditions |
+| P2 / LOW / P3 | 12 | Stream subscription, comments, TTL gaps, regex ordering |
+
 **Round 1 (10 bugs)** — Initial build audit:
 - **#1 P0**: `sqlite3.connect(get_db())` passed connection object → use `config.DB_PATH`
 - **#2 P0**: `parse_bucket_boundaries(bucket)` wrong function for short labels → new `parse_short_bucket()`

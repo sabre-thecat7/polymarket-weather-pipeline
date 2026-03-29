@@ -1,7 +1,7 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: Phase 1 COMPLETE (2026-03-20). Phase 2 (async collectors) VALIDATED (2026-03-22, #29 passed). Wave 7 (execution layer) next. Strategy G selected: OLS-US + XGB-INTL region routing. V2 running continuously (25 cities, 271K signals, sync bridge + observability active). Redis fixes applied 2026-03-21: TTL safety net, book streams removed, signal engine per-cycle logging. See `REDIS_ISSUES_2026-03-21.md`.
-> **Last updated**: 2026-03-22
+> **Status**: V2 dry-run ACTIVE. 37 cities (35 original + Istanbul + Mexico City). 14 supervised tasks. +$1,039 realized P&L on $4,520 wagered (23% ROI, 7 trading days). 9 audit rounds, 28 bugs fixed, 0 open. Strategy G (OLS-US + XGB-INTL), trailing TP (100% WR on 164 activations), HRRR watcher (#68), running max D-0 (#67), conformal shadow.
+> **Last updated**: 2026-03-29
 
 ---
 
@@ -1066,7 +1066,40 @@ Both log shadow signals to `v2_signals.variant` column. NOT dispatched to OMS. P
 - `base_posterior_std` — original model σ before conformal overwrite
 - `xgb_q10`, `xgb_q50`, `xgb_q90` — XGB quantile predictions
 
-**Calibration source**: OLS uses v2_signals + wu_daily (30-day rolling residuals). XGB CQR uses v2_signals xgb_base shadow rows (q10/q90 vs actuals).
+**Calibration source**: OLS uses v2_signals + wu_daily (14-day rolling residuals, `>= 2026-03-19` to exclude pre-migration °F data). XGB CQR uses v2_signals xgb_base shadow rows (q10/q90 vs actuals, same date filter).
+
+**Unit handling** (fixed 2026-03-29): `posterior_mean` and `xgb_q10/q50/q90` are in native units (°C for INTL, °F for US) since the Mar 18 native °C migration. Pre-migration signals had INTL predictions in °F, which contaminated conformal calibration with ~40° residuals (London actual 12°C minus predicted 54°F = -42 residual). Date filter `>= 2026-03-19` (Mar 18 was boundary day — D-1 signals still in °F) excludes all contaminated data.
+
+**Corrected widths (post-fix)**: London 2.2°C, Paris 2.5°C, NYC 5.6°F, Dallas 2.3°F. XGB CQR INTL adjustments: D-0 0.55 (tightening 45%), D-1 0.65 (tightening 35%) — INTL 1°C buckets need narrower intervals than US 2°F.
+
+### City Coverage (37 cities, updated 2026-03-29)
+
+| Region | Cities | Models | Short-Range | Notes |
+|--------|--------|--------|-------------|-------|
+| US (11) | NYC, Chicago, Dallas, Miami, Atlanta, Seattle, Austin, Denver, Houston, LA, SF | 10-12 | HRRR (hourly) + NBM | HrrrWatcher (#68) monitors 11 cities |
+| Europe (8) | London, Paris, Munich, Milan, Warsaw, Ankara, Tel Aviv, **Istanbul** | 9-12 | icon_eu (Istanbul, Ankara) | Istanbul new 2026-03-29 |
+| APAC (11) | Tokyo, Seoul, Hong Kong, Shanghai, Singapore, Taipei, Beijing, Chengdu, Chongqing, Shenzhen, Wuhan | 9 | None | Global models only |
+| Americas (5) | Toronto, Wellington, Buenos Aires, Sao Paulo, **Mexico City** | 9-11 | None | Mexico City new 2026-03-29 |
+| Oceania (2) | Wellington, Lucknow | 9 | None | |
+
+### V2 Supervised Tasks (14)
+
+```
+signal_engine      — event-driven signal generation (OLS + XGB)
+model_reload       — hot-reload on trainer refit events
+heartbeat          — Redis pm:v2:heartbeat every 30s
+position_lifecycle — batch TP/resolution checks every 60s
+collector_forecast — 37 cities × 9-12 models every ~65s
+collector_station  — METAR/IEM/NWS/Open-Meteo every 15 min
+collector_ensemble — ensemble spread every 6h
+collector_market   — Polymarket bucket prices every 3 min
+hrrr_watcher       — dedicated HRRR fast-poll (20s in HH:35-55, 12-23 UTC)
+sync_bridge        — SQLite → Redis safety net every 60s
+trainer            — OLS refit 6h, XGB daily warm-start, conformal calibration
+clob_ws            — Polymarket CLOB WebSocket (real-time BBO)
+ws_refresh         — token subscription refresh every 5 min
+exit_monitor       — real-time TP/resolution on WebSocket price ticks
+```
 
 ### Model Architecture (3 Stages)
 
