@@ -268,28 +268,21 @@ def _calibrate_conformal_ols(city: str) -> ConformalOLSWrapper | None:
     """Calibrate conformal wrapper for OLS model using rolling 14-day residuals."""
     import sqlite3
 
-    from utils import is_celsius_city
-
     try:
         conn = sqlite3.connect(config.DB_PATH)
         conn.execute("PRAGMA busy_timeout=5000")
 
-        # posterior_mean is stored in °F (OLS predicts in °F for all cities).
-        # wu_daily.max_temp is in native units (°C for INTL, °F for US).
-        # Must convert to same units before computing residuals.
-        if is_celsius_city(city):
-            # Convert posterior_mean from °F to °C: (F - 32) * 5/9
-            residual_expr = "w.max_temp - (s.posterior_mean - 32) * 5.0 / 9.0"
-        else:
-            residual_expr = "w.max_temp - s.posterior_mean"
-
-        # Get recent residuals: OLS predictions vs actuals from v2_signals + wu_daily (30-day window)
+        # Get recent residuals: OLS predictions vs actuals from v2_signals + wu_daily
+        # NOTE: posterior_mean is in native units (°C for INTL, °F for US) since ~Mar 18.
+        # Pre-Mar-18 data has INTL posterior_mean in °F (pre-migration). Exclude it
+        # by using a 14-day window instead of 30 to avoid mixing units.
         rows = conn.execute(
-            f"""
-            SELECT s.lead_hours, {residual_expr} AS residual
+            """
+            SELECT s.lead_hours, w.max_temp - s.posterior_mean AS residual
             FROM v2_signals s
             JOIN wu_daily w ON s.city = w.city AND s.market_date = w.date
-            WHERE s.city = ? AND s.market_date >= date('now', '-30 days')
+            WHERE s.city = ? AND s.market_date >= date('now', '-14 days')
+              AND s.market_date >= '2026-03-18'
               AND (s.variant IS NULL OR s.variant = 'ols_base')
               AND s.signal_source = 'ols'
               AND s.posterior_mean IS NOT NULL AND w.max_temp IS NOT NULL
@@ -353,20 +346,19 @@ def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrap
         conn = sqlite3.connect(config.DB_PATH)
         conn.execute("PRAGMA busy_timeout=5000")
 
-        # XGB q10/q90 are in °F (XGB predicts in °F). wu_daily.max_temp is in
-        # native units (°C for INTL, °F for US). Convert WU to °F for consistency.
+        # XGB q10/q90 and wu_daily.max_temp are both in native units.
+        # Exclude pre-Mar-18 data where INTL predictions were in °F (pre-migration).
         placeholders = ",".join("?" for _ in cities)
         rows = conn.execute(
             f"""
-            SELECT s.lead_hours, s.xgb_q10, s.xgb_q90,
-                   CASE WHEN w.units = 'm' THEN w.max_temp * 9.0 / 5.0 + 32
-                        ELSE w.max_temp END AS actual_f
+            SELECT s.lead_hours, s.xgb_q10, s.xgb_q90, w.max_temp
             FROM v2_signals s
             JOIN wu_daily w ON s.city = w.city AND s.market_date = w.date
             WHERE s.city IN ({placeholders})
               AND s.variant = 'xgb_base'
               AND s.xgb_q10 IS NOT NULL AND s.xgb_q90 IS NOT NULL
               AND w.max_temp IS NOT NULL
+              AND s.market_date >= '2026-03-18'
             GROUP BY s.market_date, s.lead_hours, s.city
             ORDER BY s.market_date DESC
             """,
@@ -381,7 +373,7 @@ def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrap
         leads = np.array([r[0] for r in rows], dtype=int)
         q10 = np.array([r[1] for r in rows], dtype=float)
         q90 = np.array([r[2] for r in rows], dtype=float)
-        actuals = np.array([r[3] for r in rows], dtype=float)  # now all in °F
+        actuals = np.array([r[3] for r in rows], dtype=float)
 
         wrapper.calibrate(q10, q90, actuals, leads)
 
