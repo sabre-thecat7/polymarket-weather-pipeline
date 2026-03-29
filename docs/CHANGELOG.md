@@ -20,13 +20,44 @@ All notable changes to the Polymarket Weather Trading system.
 - Applied to both OLS conformal and XGB CQR calibration.
 - XGB CQR INTL adjustments now correct: D-0 0.55, D-1 0.65 (tightening — INTL 1°C buckets need narrower intervals).
 
-### Audit Fixes (rounds 3-5, 6 bugs)
-- **HIGH**: XGB warm-start `_has_new_wu_data()` checked today instead of yesterday — never fired
-- **HIGH**: `TTL_OBS=900s` shorter than station collector cycle — running max oscillated. Raised to 3600s.
-- **MEDIUM**: Alpha 0.5x sizing dead code — gate at 0.7 blocked it. Lowered gate to 0.85.
-- **P1**: `parse_short_bucket` failed on negative temperatures (≤-1°C, -3°C). Fixed with -?\d+.
-- **P2**: `TTL_FORECASTS=7200s` — HRRR expired overnight. Raised to 14400s.
-- **LOW**: HRRR hour overflow `replace(hour+1)` at hour 23. Fixed with timedelta.
+### Audit Fixes (9 rounds, 28 bugs total)
+
+**Round 1 (10 bugs)** — Initial build audit:
+- **#1 P0**: `sqlite3.connect(get_db())` passed connection object → use `config.DB_PATH`
+- **#2 P0**: `parse_bucket_boundaries(bucket)` wrong function for short labels → new `parse_short_bucket()`
+- **#3 P0**: Short label `(0,0)` guard was truthy → explicit `lo == 0 and hi == 0` check
+- **#4 P1**: End-of-month crash `replace(day=now.day+1)` → `timedelta(days=1)`
+- **#5 P1**: HRRR event fires signal gen twice → set regular debounce key inside HRRR handler
+- **#6-10 P2**: Duplicate STREAM_HRRR, HRRR streams for 35 cities (should be 11), regex ordering, DB path inconsistency, duplicate constant
+
+**Round 2 (3 bugs)** — Cosmetic:
+- **#11-13 P3**: Misleading comments, docstring overpromising, path construction style
+
+**Round 3 (4 bugs)** — Post-restart:
+- **#14 HIGH**: `_has_new_wu_data()` checked TODAY not YESTERDAY — XGB warm-start never fired
+- **#15 HIGH**: `TTL_OBS=900s` shorter than collector cycle — running max oscillated. Raised to 3600s.
+- **#16 MEDIUM**: Alpha 0.5x sizing dead code — gate at 0.7 blocked it. Lowered to 0.85.
+- **#17 LOW**: HRRR `replace(hour+1)` at hour 23 → `timedelta(hours=1)`
+
+**Round 4 (2 bugs)** — Deep sweep:
+- **#18 P1**: `parse_short_bucket` failed on negative temps (`≤-1°C`, `-3°C`). Fixed with `-?\d+`.
+- **#19 P2**: `TTL_FORECASTS=7200s` — HRRR expired overnight. Raised to 14400s.
+
+**Round 5** — AUDIT CLEAN (1 stale comment fixed)
+
+**Round 6 (4 bugs)** — Timezone/temperature deep audit:
+- **#20 CRITICAL**: `wu_collector.py` hardcoded 6 US cities — Austin/Denver/Houston/LA/SF got °C WU data. 20 bad rows deleted, re-fetched as °F. Derived from `config.CITIES` now.
+- **#21 CRITICAL**: Conformal calibration mixed pre-migration °F data with post-migration °C — widths inflated 20-47x. Added `>= '2026-03-18'` date filter.
+- **#22-23 MEDIUM**: XGB CQR same unit mixing + pre-migration INTL signals in °F (inert, date-filtered)
+
+**Round 7 (1 bug)** — Conformal boundary:
+- **#24 MEDIUM**: Conformal date boundary Mar 18→19 (Mar 18 D-1 signals still in °F). 5 INTL cities (Seoul, Shanghai, Singapore, Tokyo, Wellington) had inflated lead=24 widths.
+
+**Round 8 (1 bug)** — Race condition:
+- **#25 MEDIUM**: 3 batch UPDATEs (resolve_position, check_deep_stop_loss, check_price_resolution) missing `AND status='open'` race guard. Could double-add P&L if ExitMonitor closes concurrently.
+
+**Round 9 (2 bugs)** — Final race guards:
+- **#26-27 LOW**: 2 more UPDATEs (batch TP partial exit, dry_resolver) missing status guard. All 11 UPDATEs now guarded.
 
 ### Health Check Cleanup
 - Budget violations: now checks V2 orders (was V1 at $10K bankroll — false violations)
