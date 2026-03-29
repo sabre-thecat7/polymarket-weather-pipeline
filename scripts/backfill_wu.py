@@ -93,7 +93,9 @@ def backfill_city(conn, city: str, days: int = 30):
         return 0
 
     is_c = cfg.get("temperature_unit") == "celsius"
-    units = "m" if is_c else "e"
+    # Always fetch in imperial (°F) — some stations (e.g., LTBA Istanbul) return
+    # empty metric fields with units=m. Convert to °C ourselves for INTL cities.
+    units = "e"
     unit_label = "°C" if is_c else "°F"
 
     # Check existing data
@@ -114,6 +116,11 @@ def backfill_city(conn, city: str, days: int = 30):
             log.info("  %s %s: no data", city, obs_date)
             continue
 
+        max_temp = result["max_temp"]
+        store_units = "m" if is_c else "e"
+        if is_c:
+            # Convert °F → °C for international cities
+            max_temp = round((max_temp - 32) * 5.0 / 9.0, 1)
         conn.execute(
             """INSERT OR REPLACE INTO wu_daily
                (station, city, date, max_temp, units, n_obs, fetched_at)
@@ -122,8 +129,8 @@ def backfill_city(conn, city: str, days: int = 30):
                 icao,
                 city,
                 obs_date,
-                result["max_temp"],
-                units,
+                max_temp,
+                store_units,
                 result["n_obs"],
                 datetime.now(timezone.utc).isoformat(),
             ],
