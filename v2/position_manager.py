@@ -396,7 +396,7 @@ class PositionManager:
                                 tp_activated = 0, trail_peak = NULL,
                                 pnl = COALESCE(pnl, 0) + ?,
                                 updated_at = ?
-                            WHERE id = ?""",
+                            WHERE id = ? AND status = 'open'""",
                             [
                                 remaining,
                                 pos["cost_basis"] * (1 - take_pct),

@@ -189,7 +189,7 @@ def resolve_v2_dry_positions(target_date: str | None = None, mode: str = "dry") 
                 """UPDATE v2_positions
                 SET status = 'closed', exit_price = ?, exit_ts = ?,
                     pnl = COALESCE(pnl, 0) + ?, resolution_source = ?, updated_at = ?
-                WHERE id = ?""",
+                WHERE id = ? AND status = 'open'""",
                 [resolution_price, now, round(pnl, 2), resolution_source, now, pos["id"]],
             )
             stats["resolved"] += 1
