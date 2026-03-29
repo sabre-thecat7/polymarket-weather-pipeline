@@ -291,8 +291,10 @@ class SignalEngine:
         # Per-cycle summary log — distinguishes "no edge" from "system broken"
         m = self._cycle_metrics
         if m["cities_attempted"] > 0:
-            has_misses = m["forecast_miss"] + m["market_miss"] + m["model_miss"]
-            level = logging.WARNING if has_misses > 0 else logging.DEBUG
+            # Only WARNING for real problems (forecast/model miss), not market miss
+            # (D+2 markets often don't exist yet — expected, not a problem)
+            real_misses = m["forecast_miss"] + m["model_miss"]
+            level = logging.WARNING if real_misses > 0 else logging.DEBUG
             log.log(
                 level,
                 "Signal cycle: city=%s trigger=%s cities=%d/%d signals=%d "
@@ -403,7 +405,10 @@ class SignalEngine:
         market_prices = await self.redis.hgetall(market_key)
         if not market_prices:
             self._cycle_metrics["market_miss"] += 1
-            log.warning("No market prices in Redis for %s %s — market inactive?", city, target_date)
+            # D+2 markets often don't exist yet — DEBUG not WARNING
+            log.debug(
+                "No market prices in Redis for %s %s — market not yet created", city, target_date
+            )
             return
 
         # Build bucket list from market data
