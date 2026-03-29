@@ -681,12 +681,12 @@ def check_order_health(conn, issues):
 
     _section("ORDER HEALTH")
 
-    # 1. Check per-city-date budget violations
+    # 1. Check per-city-date budget violations (V2 orders only — V1 used different bankroll)
     city_date_spend = conn.execute("""
         SELECT city, market_date, SUM(size_usd) AS total_spend, COUNT(*) AS n_orders
-        FROM order_log
-        WHERE status = 'dry_run'
-        AND ts > datetime('now', '-7 days')
+        FROM v2_orders
+        WHERE mode = 'dry' AND status = 'filled'
+        AND DATE(created_at) > date('now', '-7 days')
         GROUP BY city, market_date
         ORDER BY total_spend DESC
     """).fetchall()
@@ -813,11 +813,12 @@ def check_data_api(issues):
             print(f"  Closed positions: FAILED ({e})")
             issues.append(("WARN", f"Data API /closed-positions failed: {e}"))
 
-        # Check for redeemable positions
+        # Check for redeemable positions (info only — will be redeemed before go-live)
         redeemable = [p for p in positions if p.get("redeemable")]
         if redeemable:
-            print(f"  Redeemable: {len(redeemable)} positions pending redemption")
-            issues.append(("WARN", f"{len(redeemable)} positions pending redemption"))
+            print(
+                f"  Redeemable: {len(redeemable)} positions pending redemption (pre-live cleanup)"
+            )
 
     except ImportError:
         print("  Data API: trading.data_api not available")
@@ -855,24 +856,18 @@ def check_live_positions(conn, issues):
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
+        # Live equity log — V1 only. V2 uses effective_bankroll() from compounding.
+        # Skip stale warning since V1 live mode is off.
         if "live_equity_log" in tables:
             eq = conn.execute(
                 "SELECT ts, wallet_balance, effective_bankroll, total_equity, n_open_positions "
                 "FROM live_equity_log ORDER BY ts DESC LIMIT 1"
             ).fetchone()
             if eq:
-                minutes_ago = conn.execute(
-                    "SELECT CAST((julianday('now') - julianday(?)) * 1440 AS INTEGER)",
-                    (eq[0],),
-                ).fetchone()[0]
                 print(
-                    f"  Last equity snapshot: {minutes_ago}m ago — "
+                    f"  Last equity snapshot (V1, historical): "
                     f"wallet=${eq[1]:,.2f}, eff=${eq[2]:,.2f}, total=${eq[3]:,.2f}, pos={eq[4]}"
                 )
-                if minutes_ago > 60:
-                    issues.append(("WARN", f"Live equity snapshot stale: {minutes_ago}m ago"))
-            else:
-                print("  Equity log: empty")
 
         # TP tracking
         if "tp_tracking" in tables:
