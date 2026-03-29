@@ -273,16 +273,16 @@ def _calibrate_conformal_ols(city: str) -> ConformalOLSWrapper | None:
         conn.execute("PRAGMA busy_timeout=5000")
 
         # Get recent residuals: OLS predictions vs actuals from v2_signals + wu_daily
-        # NOTE: posterior_mean is in native units (°C for INTL, °F for US) since ~Mar 18.
-        # Pre-Mar-18 data has INTL posterior_mean in °F (pre-migration). Exclude it
-        # by using a 14-day window instead of 30 to avoid mixing units.
+        # NOTE: posterior_mean is in native units (°C for INTL, °F for US) since Mar 19.
+        # Mar 18 was migration day: lead=24 signals were still in °F for INTL cities.
+        # Use >= '2026-03-19' to exclude the mixed-unit boundary date.
         rows = conn.execute(
             """
             SELECT s.lead_hours, w.max_temp - s.posterior_mean AS residual
             FROM v2_signals s
             JOIN wu_daily w ON s.city = w.city AND s.market_date = w.date
             WHERE s.city = ? AND s.market_date >= date('now', '-14 days')
-              AND s.market_date >= '2026-03-18'
+              AND s.market_date >= '2026-03-19'
               AND (s.variant IS NULL OR s.variant = 'ols_base')
               AND s.signal_source = 'ols'
               AND s.posterior_mean IS NOT NULL AND w.max_temp IS NOT NULL
@@ -347,7 +347,8 @@ def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrap
         conn.execute("PRAGMA busy_timeout=5000")
 
         # XGB q10/q90 and wu_daily.max_temp are both in native units.
-        # Exclude pre-Mar-18 data where INTL predictions were in °F (pre-migration).
+        # Exclude pre-Mar-19 data where INTL predictions were in °F (pre-migration).
+        # Mar 18 was migration day: lead=24 signals were still in °F for INTL cities.
         placeholders = ",".join("?" for _ in cities)
         rows = conn.execute(
             f"""
@@ -358,7 +359,7 @@ def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrap
               AND s.variant = 'xgb_base'
               AND s.xgb_q10 IS NOT NULL AND s.xgb_q90 IS NOT NULL
               AND w.max_temp IS NOT NULL
-              AND s.market_date >= '2026-03-18'
+              AND s.market_date >= '2026-03-19'
             GROUP BY s.market_date, s.lead_hours, s.city
             ORDER BY s.market_date DESC
             """,
