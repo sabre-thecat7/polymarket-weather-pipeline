@@ -278,7 +278,7 @@ class PositionManager:
                 """UPDATE v2_positions
                 SET status = 'closed', exit_price = ?, exit_ts = ?,
                     pnl = COALESCE(pnl, 0) + ?, resolution_source = ?, updated_at = ?
-                WHERE id = ?""",
+                WHERE id = ? AND status = 'open'""",
                 [resolution_price, now, round(pnl, 2), resolution_source, now, position_id],
             )
             if own_conn:
@@ -351,7 +351,7 @@ class PositionManager:
                 if not tp_activated and current_price >= entry * activation:
                     # ACTIVATE trailing
                     conn.execute(
-                        "UPDATE v2_positions SET tp_activated = 1, trail_peak = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE v2_positions SET tp_activated = 1, trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
                         [current_price, now, pos["id"]],
                     )
                     tp_activated = 1
@@ -372,7 +372,7 @@ class PositionManager:
                     if current_price > trail_peak:
                         trail_peak = current_price
                         conn.execute(
-                            "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ?",
+                            "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
                             [trail_peak, now, pos["id"]],
                         )
 
@@ -713,7 +713,7 @@ class PositionManager:
                         SET status = 'closed', exit_price = ?, exit_ts = ?,
                             pnl = COALESCE(pnl, 0) + ?, resolution_source = 'stop_loss',
                             updated_at = ?
-                        WHERE id = ?""",
+                        WHERE id = ? AND status = 'open'""",
                         [current_price, now, round(sl_pnl, 2), now, pos["id"]],
                     )
 
@@ -807,7 +807,7 @@ class PositionManager:
                         """UPDATE v2_positions
                         SET status = 'closed', exit_price = ?, exit_ts = ?,
                             pnl = COALESCE(pnl, 0) + ?, resolution_source = 'price_resolved', updated_at = ?
-                        WHERE id = ?""",
+                        WHERE id = ? AND status = 'open'""",
                         [current_price, now, round(exit_pnl, 2), now, pos["id"]],
                     )
                     exits.append(
