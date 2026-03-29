@@ -885,7 +885,7 @@ CITIES = {
         "lon": 28.7519,
         "tz": "Europe/Istanbul",
         "temperature_unit": "celsius",
-        "primary_station": "LTFM",  # Istanbul Airport (new, opened 2019)
+        "primary_station": "LTBA",  # Ataturk Airport — WU resolution source (LTFM not in WU)
         "nwp_models": [
             "gfs_seamless",
             "ecmwf_ifs025",
@@ -1172,7 +1172,7 @@ WU_COUNTRY_CODES = {
     "ZGSZ": "CN",
     "ZHHH": "CN",
     # New cities (2026-03-29)
-    "LTFM": "TR",  # Istanbul Airport
+    "LTBA": "TR",  # Istanbul Ataturk (WU resolution source — LTFM not in WU)
     "MMMX": "MX",  # Mexico City Benito Juárez
 }
 
