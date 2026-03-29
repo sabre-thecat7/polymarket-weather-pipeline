@@ -561,7 +561,7 @@ class SignalEngine:
             self._cycle_metrics["budget_cap"] += 1
             return
 
-        # City budget — also split by lead (50/50)
+        # City budget — also split by lead (30/70 D-0/D-1)
         city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         city_budget_total = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
         if is_d0:
