@@ -46,27 +46,33 @@ We started collecting BBO on Mar 30. After 7 days (April 6) we can:
 |---|-------|--------|---------------|
 | 1 | #67 running max improves D-0 | Compare narrowed_edge vs original_edge | Narrowed ROI > original for post-13:00 |
 | 2 | #68 HRRR triggers produce value | HRRR signal P&L vs regular signals | HRRR signals ≥ 0 P&L |
-| 3 | Conformal calibration correct | INTL widths 1-5°C, US 2-8°F | No 30°+ widths |
-| 4 | 5-10% edge bucket | Still negative after 14 days? | If yes: raise MIN_EDGE to 10% |
-| 5 | OLS D-0 YES | Still <15% WR? | If yes: disable |
-| 6 | London/Miami/Munich | Still negative? | If yes: demote to T4 or kill |
+| 3 | Conformal OLS calibration | INTL widths 1-5°C, US 2-8°F | No 30°+ widths, all 37 cities calibrated |
+| 4 | Conformal OLS: does width predict outcome? | Group closed trades by conformal width bucket, compare WR and P&L | Narrow width = higher WR (if not, conformal adds no value) |
+| 5 | Conformal OLS: sizing multiplier value | Simulate: scale Kelly by 1/width. Compare P&L vs flat sizing | Conformal-scaled P&L > flat P&L |
+| 6 | XGB CQR calibration | INTL adjustments 0.3-0.8, US adjustments 1.0-3.0 | Adjustments in expected range, not extreme |
+| 7 | XGB CQR: tighter intervals = better predictions? | Group by q90-q10 spread, compare WR | Tight spread = higher WR |
+| 8 | Conformal/CQR promotion decision | If checks 4-5 and 7 pass: promote to primary sizing | Data-driven: only promote if measurably better than flat |
+| 9 | 5-10% edge bucket | Still negative after 14 days? | If yes: raise MIN_EDGE to 10% |
+| 10 | OLS D-0 YES | Still <15% WR? | If yes: disable |
+| 11 | London/Miami/Munich | Still negative? | If yes: demote to T4 or kill |
 
 ### Gate 2: Execution Quality (April 6)
 
 | # | Check | Method | Pass Criteria |
 |---|-------|--------|---------------|
-| 7 | Post-fix slippage | Compare pre-fix 22% vs post-fix | Post-fix < 15% avg |
-| 8 | YES limit fills | % of YES orders filling at signal | > 50% |
-| 9 | BBO spread analysis | 7 days of bbo_history data | Understand spread per city/bucket |
-| 10 | Realistic P&L positive | After all adjustments | > $0 for 7-day post-fix window |
-| 11 | TP exit at bid | Simulate TP sells at actual best_bid | TP P&L still positive at bid |
+| 12 | Post-fix slippage | Compare pre-fix 22% vs post-fix | Post-fix < 15% avg |
+| 13 | YES limit fills | % of YES orders filling at signal | > 50% |
+| 14 | BBO spread analysis | 7 days of bbo_history data | Understand spread per city/bucket/hour |
+| 15 | Realistic P&L positive | After all adjustments | > $0 for 7-day post-fix window |
+| 16 | TP exit at bid | Simulate TP sells at actual best_bid from BBO | TP P&L still positive at bid |
+| 17 | ExitMonitor SPREAD_GUARD | Review: 20¢ blocks all checks. Lower to 30¢ or 40¢? | ExitMonitor should do >0 checks/day |
 
 ### Gate 3: Live Infrastructure (April 7)
 
 | # | Check | Method | Pass Criteria |
 |---|-------|--------|---------------|
-| 12 | Stale order cleanup on restart | Cancel orphaned ACKED orders | Implemented and tested |
-| 13 | WebSocket user channel (#36) | Instant fill detection | Nice-to-have (can poll initially) |
+| 18 | Stale order cleanup on restart | Cancel orphaned ACKED orders | Implemented and tested |
+| 19 | WebSocket user channel (#36) | Instant fill detection | Nice-to-have (can poll initially) |
 | 14 | Redemption working | `python -m trading.redeem --execute` | 60 pending positions redeemed |
 | 15 | CITY_ALLOCATIONS sum = 1.00 | Rebalance 37 cities | Sum within 0.01 of 1.00 |
 | 16 | Live bankroll config | $500 starting, 5 cities | Config set and tested |
