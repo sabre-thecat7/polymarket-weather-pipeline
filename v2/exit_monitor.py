@@ -91,7 +91,8 @@ class ExitMonitor:
         mid = (best_bid + best_ask) / 2.0
 
         try:
-            self._price_queue.put_nowait((token_id, mid))
+            # Queue (token_id, best_bid, mid) — bid for TP trailing (#76), mid for price resolution
+            self._price_queue.put_nowait((token_id, best_bid, mid))
         except asyncio.QueueFull:
             # Drop oldest by getting and discarding, then putting new
             try:
@@ -215,18 +216,19 @@ class ExitMonitor:
             try:
                 # Wait for first item (blocks until available)
                 first = await self._price_queue.get()
-                batch = {first[0]: first[1]}  # token_id → latest price
+                # Queue items are (token_id, best_bid, mid) — bid for TP, mid for resolution (#76)
+                batch = {first[0]: (first[1], first[2])}  # token_id → (best_bid, mid)
 
                 # Drain remaining items (non-blocking, coalesce same token)
                 while not self._price_queue.empty():
                     try:
-                        token_id, price = self._price_queue.get_nowait()
-                        batch[token_id] = price  # Keep latest
+                        token_id, bid, mid = self._price_queue.get_nowait()
+                        batch[token_id] = (bid, mid)  # Keep latest
                     except asyncio.QueueEmpty:
                         break
 
                 # Process each token's positions
-                for token_id, yes_price in batch.items():
+                for token_id, (best_bid, yes_price) in batch.items():
                     positions = self._token_index.get(token_id, [])
                     for pos in positions:
                         # Debounce: skip if checked recently
@@ -263,22 +265,23 @@ class ExitMonitor:
                             self._stats["checks"] += 1
                             continue
 
-                        # Check trailing TP
+                        # Check trailing TP — use best_bid for trailing (#76)
+                        # Trail the bid, not mid. Immune to ask-side manipulation.
                         try:
                             tp_result = await asyncio.to_thread(
                                 self.pos_mgr.check_single_trailing,
                                 pos.position_id,
-                                yes_price,
+                                best_bid,  # #76: trail bid, not mid
                             )
                             if tp_result:
                                 if tp_result.get("activated"):
                                     self._stats["tp_activations"] += 1
                                     log.info(
-                                        "RT TP activated: %s %s %s @ %.3f",
+                                        "RT TP activated: %s %s %s @ bid=%.3f (mid=%.3f)",
                                         tp_result["city"],
                                         tp_result["bucket"],
                                         tp_result["side"],
-                                        yes_price,
+                                        best_bid,
                                     )
                                 if tp_result.get("exited"):
                                     self._stats["tp_exits"] += 1

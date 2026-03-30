@@ -391,8 +391,9 @@ class PositionManager:
                     pullback_threshold = trail_peak * (1 - pullback)
                     if current_price <= pullback_threshold:
                         # TRIGGER: sell take_pct of shares
-                        # Dry mode: fill at mid price (from market snapshot YES price).
-                        # Live mode TODO: route through OMS → exchange for real CLOB fill.
+                        # ExitMonitor path (#76): current_price = best_bid (realistic sell price)
+                        # Batch lifecycle path: current_price = snapshot mid (less accurate fallback)
+                        # Live mode: route through OMS → LimitWithEscalation SELL (#77)
                         shares_to_sell = pos["shares"] * take_pct
                         remaining = pos["shares"] - shares_to_sell
                         sell_revenue = shares_to_sell * current_price
@@ -402,8 +403,8 @@ class PositionManager:
                         conn.execute(
                             """UPDATE v2_positions
                             SET shares = ?, cost_basis = ?,
-                                exit_strategy = 'hold', tp_activation = NULL,
-                                tp_pullback = NULL, tp_take_pct = NULL,
+                                exit_strategy = 'safety', tp_activation = 2.0,
+                                tp_pullback = 0.20, tp_take_pct = 0.75,
                                 tp_activated = 0, trail_peak = NULL,
                                 pnl = COALESCE(pnl, 0) + ?,
                                 updated_at = ?
@@ -538,15 +539,15 @@ class PositionManager:
                 if current_price <= pullback_threshold:
                     shares_to_sell = pos["shares"] * take_pct
                     remaining = pos["shares"] - shares_to_sell
-                    # Dry mode: fill at mid price
+                    # ExitMonitor passes best_bid (#76) — realistic sell price
                     sell_revenue = shares_to_sell * current_price
                     partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
 
                     conn.execute(
                         """UPDATE v2_positions
                         SET shares = ?, cost_basis = ?,
-                            exit_strategy = 'hold', tp_activation = NULL,
-                            tp_pullback = NULL, tp_take_pct = NULL,
+                            exit_strategy = 'safety', tp_activation = 2.0,
+                            tp_pullback = 0.20, tp_take_pct = 0.75,
                             tp_activated = 0, trail_peak = NULL,
                             pnl = COALESCE(pnl, 0) + ?,
                             updated_at = ?

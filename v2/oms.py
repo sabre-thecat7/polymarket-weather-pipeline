@@ -623,39 +623,49 @@ class OMS:
             ask_levels = book.get("asks", {})
             simulated_price = walk_book(ask_levels, order["size_usd"], side="BUY")
 
-        # Slippage-aware fill: use limit order simulation when ask is far from signal
-        # Compare ask vs SIGNAL price (not algo target) to detect true book depth gap
-        LIMIT_ORDER_SLIPPAGE_THRESHOLD = 0.10  # 10% — above this, simulate limit fill
+        # Limit-first execution (#75): all orders simulate as limit orders.
+        # Side-specific slippage tolerance: YES absorbs more (lotto payoff), NO is tight.
+        # If ask is within tolerance: fill at ask (realistic — we'd post limit and get crossed)
+        # If ask is beyond tolerance: fill at signal price (we'd post limit and wait)
+        side = order.get("side", "YES")
+        slip_tolerance = v2cfg.YES_SLIP_TOLERANCE if side == "YES" else v2cfg.NO_SLIP_TOLERANCE
 
         if simulated_price is not None and signal_price > 0:
             slippage_pct = (simulated_price - signal_price) / signal_price
 
-            if slippage_pct > LIMIT_ORDER_SLIPPAGE_THRESHOLD:
-                # High ask spread — simulate limit order at signal price
-                fill_price = signal_price
+            if slippage_pct > slip_tolerance:
+                # Ask beyond tolerance — simulate limit fill at max acceptable price
+                max_price = signal_price * (1 + slip_tolerance)
+                fill_price = round(max_price, 2)  # round to cent (tick size)
                 log.info(
-                    "Limit order sim: %s %s %s signal=%.3f ask=%.3f spread=%.1f%% → fill at signal (saved $%.2f)",
+                    "Limit fill (slip %.1f%% > %s %.0f%%): %s %s %s signal=%.3f ask=%.3f → fill at %.3f",
+                    slippage_pct * 100,
+                    side,
+                    slip_tolerance * 100,
                     order["city"],
                     order["bucket"],
-                    order["side"],
+                    side,
                     signal_price,
                     simulated_price,
-                    slippage_pct * 100,
-                    (simulated_price - signal_price) * (order["size_usd"] / signal_price),
+                    fill_price,
                 )
+            elif slippage_pct <= 0:
+                # Ask is at or below signal — fill at signal (best case)
+                fill_price = signal_price
             else:
-                # Low spread — cross the ask (realistic aggressive fill)
+                # Ask within tolerance — fill at ask (realistic)
                 fill_price = simulated_price
-                if abs(slippage_pct) > 0.001:
-                    log.debug(
-                        "Aggressive fill: %s %s %s signal=%.3f fill=%.3f spread=%.1f%%",
-                        order["city"],
-                        order["bucket"],
-                        order["side"],
-                        signal_price,
-                        simulated_price,
-                        slippage_pct * 100,
-                    )
+                log.debug(
+                    "Fill at ask (slip %.1f%% ≤ %s %.0f%%): %s %s %s signal=%.3f fill=%.3f",
+                    slippage_pct * 100,
+                    side,
+                    slip_tolerance * 100,
+                    order["city"],
+                    order["bucket"],
+                    side,
+                    signal_price,
+                    simulated_price,
+                )
         else:
             fill_price = target_price
             if not book:

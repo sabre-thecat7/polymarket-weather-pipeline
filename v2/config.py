@@ -55,6 +55,14 @@ STREAM_MAXLEN = 10_000
 V2_TRADE_MODE = os.environ.get("V2_TRADE_MODE", "dry")  # "dry" or "live"
 V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # True/False
 
+# ── Execution routing (#75) ────────────────────────────────────────────
+# Limit-first: all orders use PassiveLimit with side-specific slippage tolerance.
+# YES lottos have higher tolerance (asymmetric payoff absorbs slippage).
+# NO has tight tolerance (thin margins, every cent matters).
+YES_SLIP_TOLERANCE = 0.15  # Accept YES fills up to 15% above signal price
+NO_SLIP_TOLERANCE = 0.05  # Accept NO fills up to 5% above signal price
+LIMIT_TIMEOUT_S = 7200  # Cancel unfilled limit orders after 2 hours
+
 # ── Timing ───────────────────────────────────────────────────────────
 
 SYNC_BRIDGE_INTERVAL = 60  # Sync SQLite → Redis every 60s
