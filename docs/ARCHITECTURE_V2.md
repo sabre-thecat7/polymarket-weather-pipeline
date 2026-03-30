@@ -1090,7 +1090,7 @@ model_reload       — hot-reload on trainer refit events
 heartbeat          — Redis pm:v2:heartbeat every 30s
 position_lifecycle — batch TP/resolution checks every 60s
 collector_forecast — 37 cities × 9-12 models every ~65s
-collector_station  — METAR/IEM/NWS/Open-Meteo every 15 min
+collector_station  — METAR batch (37 cities) + IEM/NWS (US) + OM current+hourly (INTL) every 15 min
 collector_ensemble — ensemble spread every 6h
 collector_market   — Polymarket bucket prices every 3 min
 hrrr_watcher       — dedicated HRRR fast-poll (20s in HH:35-55, 12-23 UTC)

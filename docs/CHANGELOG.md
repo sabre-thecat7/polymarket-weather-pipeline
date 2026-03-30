@@ -85,6 +85,22 @@ All notable changes to the Polymarket Weather Trading system.
 - Pending redemptions: downgraded to INFO (pre-live cleanup)
 - Market-miss logs: downgraded from WARNING to DEBUG (D+2 markets not existing is expected)
 
+### V2 METAR Batch Fetch for All 37 Cities
+- **NEW**: `_fetch_metar_batch()` in V2 station collector — single HTTP call to aviationweather.gov
+- Fetches all 37 primary_station ICAOs in one request (was V1-only for original 21 cities)
+- METAR matches WU perfectly: 0.00°C MAE for INTL, 0.72°F for US (same physical instrument)
+- Istanbul (LTBA) and Mexico City (MMMX) now have METAR data for the first time
+- Stores both temp_f and temp_c on every row (consistent with existing pattern)
+- Runs once per cycle BEFORE per-city fetch (cached in _metar_cache, consumed by fetch())
+- Fixed `visibility='6+'` crash (METAR uses "6+" for >6 statute miles — parse_float handles it)
+- Tagged as `source='metar'` for tracking alongside `iem`, `nws`, `current`, `open_meteo`
+- V2 no longer depends on V1 scheduler for METAR data
+
+**Validation strategy**:
+- `redis-cli HGETALL pm:obs:{city}` — latest_time should be within 30-60 min for all INTL cities
+- DB: `SELECT source, COUNT(*), MAX(obs_time) FROM station_obs_hourly WHERE station='MMMX' GROUP BY source` — should show `metar` alongside `current` and `open_meteo`
+- Compare METAR daily max vs WU actual: should be 0.00°C for INTL (same instrument)
+
 ### Open-Meteo Current Weather API for INTL Cities
 - INTL station obs upgraded from hourly historical (1-24h stale) to current weather API (15-min fresh)
 - Fixes Mexico City (was 24h stale — running max broken), improves all 26 INTL cities
