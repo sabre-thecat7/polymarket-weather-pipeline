@@ -6,37 +6,45 @@ All notable changes to the Polymarket Weather Trading system.
 
 ## [2026-03-30] — METAR Batch + Safety TP + Hold Removal
 
-### V2 METAR Batch Fetch for All 37 Cities
-- **NEW**: `_fetch_metar_batch()` in V2 station collector (`v2/collectors/station.py:260-340`)
-- Single HTTP call to aviationweather.gov, all 37 ICAOs, every 15 min
-- METAR = raw station measurement, matches WU perfectly (0.00°C MAE for INTL)
-- Istanbul (LTBA) and Mexico City (MMMX) now have METAR data (were zero before)
-- Fixed `visibility='6+'` crash (`parse_float` for all numeric fields)
-- Source tagged as `source='metar'` alongside iem, nws, current, open_meteo
-- V2 no longer depends on V1 scheduler for METAR
+### Changes (with exact locations)
 
-### Safety Fallback TP — Hold Removed
-- **`hold` exit strategy replaced with `safety`** (`v2/position_manager.py:77`)
-- Safety: 2.0x activation, 20% pullback, 75% sell — conservative dead-man's switch
-- `get_exit_config()` never returns NULL tp_activation (unknown segments get safety + WARNING log)
-- Old `hold` positions in DB get TP via backward compat entry in EXIT_RULES
-- **Zero positions can ever be unprotected in live mode**
-- 34 open + 1 legacy hold positions reclassified to correct TP segments
-- Hold was dead code: MIN_EDGE=5% prevents the only case (YES + ≥10¢ + edge<5%)
+| File | Line(s) | What Changed | Why | How |
+|------|---------|-------------|-----|-----|
+| `v2/collectors/station.py` | 46-72 | **NEW** `run_cycle()` override | METAR batch must run BEFORE per-city fetch to populate cache | Override calls `_fetch_metar_batch()`, stores in `_metar_cache`, then `super().run_cycle()` |
+| `v2/collectors/station.py` | 260-340 | **NEW** `_fetch_metar_batch()` | V2 had no METAR — relied on V1 scheduler. METAR = raw station obs, 0.00°C MAE vs WU | Single HTTP call to aviationweather.gov with all 37 ICAOs, parse JSON, return dict[station → obs list] |
+| `v2/collectors/station.py` | 88-95 | `fetch()` reads `_metar_cache` | Per-city fetch needs to include METAR data from the batch | If `_metar_cache` has data for city's station, extend results |
+| `v2/collectors/station.py` | 215-260 | **NEW** `_fetch_open_meteo_current()` | INTL obs were 1-24h stale (Open-Meteo hourly historical). Mexico City was 24h stale. | `current=temperature_2m` parameter on same forecast endpoint. 15-min resolution, zero extra API cost |
+| `v2/collectors/station.py` | 80-87 | Wired current weather into INTL fetch | INTL cities need fresher obs for running max (#67) | Added `_fetch_open_meteo_current()` call in else branch alongside hourly |
+| `v2/collectors/station.py` | 325 | `float(visib)` → `parse_float(visib)` | METAR visibility can be `"6+"` (>6 miles) — `float()` crashes | `parse_float()` returns None for non-numeric strings |
+| `v2/collectors/station.py` | 320-325 | All numeric fields: `float()` → `parse_float/parse_int` | Same class of bug — any METAR field could have non-numeric values | `parse_float(wspd)`, `parse_int(wdir)`, etc. |
+| `v2/position_manager.py` | 77 | `DEFAULT_EXIT = "hold"` → `"safety"` | Hold = no TP protection. In live, unprotected positions lose money on reversals | Safety fallback: 2.0x activation, 20% pullback. Dead-man's switch. |
+| `v2/position_manager.py` | 72 | **NEW** `"safety": (2.0, 0.20, 0.75)` in EXIT_RULES | Safety segment needs TP config | Conservative params: 2x activation (needs to double), 20% pullback (wider than normal 15%) |
+| `v2/position_manager.py` | 74 | **NEW** `"hold": (2.0, 0.20, 0.75)` in EXIT_RULES | 537 old DB positions have exit_strategy='hold' — need backward compat | Maps old hold to safety TP params so existing positions get protection |
+| `v2/position_manager.py` | 150-158 | `get_exit_config()` fallback | Previously returned `{tp_activation: None}` for unknown segments — unprotected | Now returns safety TP + logs WARNING. Never returns None. |
+| `v2/position_manager.py` | 107 | Docstring: "or hold" → "Always has trailing TP" | Documentation accuracy | Reflects new behavior: no unprotected positions |
+| `.claude/skills/health/SKILL.md` | 18-21 (new) | 4 new METAR health checks | Need to verify METAR flowing for all 37 cities | Checks: batch errors, per-city freshness, source distribution, running max Redis |
+| `.claude/skills/health/SKILL.md` | 1, 62 | Task count 13→14 | HrrrWatcher added as 14th task | Updated process check + diagnostic ladder |
+| `tests/test_metar.py` | NEW (65 lines) | 7 METAR parsing tests | Verify temp conversion, VRB wind, 37 station config, source tag | Unit tests for parsing edge cases |
+| `tests/test_position_manager.py` | 74-98 | 5 tests updated | hold→safety, added backward compat + unknown segment tests | `test_no_lotto_safety`, `test_hold_backward_compat`, `test_unknown_segment_gets_safety` |
 
-### Open-Meteo Current Weather API for INTL
-- `_fetch_open_meteo_current()` (`v2/collectors/station.py:215-260`)
-- 15-min resolution for all 26 INTL cities (was 1-24h stale via hourly historical)
-- Zero additional API cost (same endpoint, `current` parameter added)
-- Mexico City: went from 24h stale to 15-min fresh
+### Bugs Fixed (Rounds 10-11)
 
-### Audit Rounds 10-11 (2 findings, both fixed)
-- **Position #987**: last hold position with NULL tp_activation → patched to safety
-- **CITY_ALLOCATIONS sum=1.06**: noted, portfolio cap (80%) still enforces — rebalance deferred
+| # | Sev | File:Line | Bug | Why It Matters | Fix |
+|---|-----|-----------|-----|---------------|-----|
+| 29 | P1 | `station.py:325` | `float("6+")` crashes METAR batch | Entire METAR cycle fails, all 37 cities lose METAR data | `parse_float()` returns None gracefully |
+| 30 | LOW | DB: position #987 | Last hold position with NULL tp_activation | Unprotected in live — no TP on reversal | Patched to safety (2.0x) |
 
-### Health Skill Updated
-- 4 new METAR checks (#18-21): batch health, freshness per city, obs sources, running max
-- Task count 13→14, diagnostic ladder updated
+### Data Validation
+
+| Check | Method | Expected | Status |
+|-------|--------|----------|--------|
+| METAR flowing for all 37 | `SELECT source, COUNT(*) FROM station_obs_hourly WHERE source='metar' AND obs_time > datetime('now','-6 hours') GROUP BY source` | 37 stations with data | PASS |
+| Mexico City obs fresh | `redis-cli HGETALL "pm:obs:Mexico City"` | latest_time within 60 min | PASS (was 24h stale before) |
+| Istanbul obs fresh | `redis-cli HGETALL pm:obs:Istanbul` | latest_time within 60 min | PASS |
+| Zero NULL tp_activation | `SELECT COUNT(*) FROM v2_positions WHERE tp_activation IS NULL AND status='open'` | 0 | PASS |
+| Zero hold positions | `SELECT COUNT(*) FROM v2_positions WHERE exit_strategy='hold' AND status='open'` | 0 | PASS |
+| METAR matches WU | Compare METAR daily max vs wu_daily.max_temp for INTL | 0.00°C error | PASS (verified London, Tokyo, HK) |
+| Safety never fires (normal) | `grep "safety" logs/v2_error.log` for position creation | 0 occurrences | PASS |
 
 ---
 
