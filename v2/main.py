@@ -233,6 +233,12 @@ async def main(
     exit_monitor = ExitMonitor(position_manager=pos_mgr, mode=trade_mode)
     ws_client._exit_monitor = exit_monitor  # Wire WebSocket → ExitMonitor callback
 
+    # BBO Logger: persist WebSocket bid/ask to SQLite for spread analysis (#74)
+    from v2.bbo_logger import BboLogger
+
+    bbo_logger = BboLogger()
+    ws_client._bbo_logger = bbo_logger  # Wire WebSocket → BboLogger callback
+
     oms = OMS(
         exchange=exchange,
         mode=trade_mode,
@@ -281,6 +287,7 @@ async def main(
         tasks.append(asyncio.create_task(ws_client.run(), name="clob_ws"))
         tasks.append(asyncio.create_task(ws_refresh_loop(ws_client), name="ws_refresh"))
         tasks.append(asyncio.create_task(exit_monitor.run(), name="exit_monitor"))
+        tasks.append(asyncio.create_task(bbo_logger.run(), name="bbo_logger"))
 
     log.info(
         "V2 running: %d tasks (%s)",
@@ -322,6 +329,7 @@ async def main(
         task_factories["clob_ws"] = lambda: ws_client.run()
         task_factories["ws_refresh"] = lambda: ws_refresh_loop(ws_client)
         task_factories["exit_monitor"] = lambda: exit_monitor.run()
+        task_factories["bbo_logger"] = lambda: bbo_logger.run()
 
     try:
         # Supervise tasks: restart crashed ones, exit on shutdown signal
