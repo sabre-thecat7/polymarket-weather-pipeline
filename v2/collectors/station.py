@@ -68,12 +68,20 @@ class AsyncStationCollector(AsyncCollector):
                 except Exception as e:
                     log.warning("%s/%s NWS: %s", city, icao, e)
         else:
-            # International city — fetch from Open-Meteo hourly
+            # International city — fetch from Open-Meteo hourly (historical backfill)
             try:
                 om_rows = await self._fetch_open_meteo_hourly(client, city, city_cfg)
                 results.extend(om_rows)
             except Exception as e:
                 log.warning("%s Open-Meteo hourly: %s", city, e)
+
+            # Also fetch current weather (real-time, 15-min resolution)
+            # This fixes stale obs for cities where hourly historical lags (e.g., Mexico City 24h stale)
+            try:
+                current_rows = await self._fetch_open_meteo_current(client, city, city_cfg)
+                results.extend(current_rows)
+            except Exception as e:
+                log.warning("%s Open-Meteo current: %s", city, e)
 
         return results
 
@@ -211,6 +219,59 @@ class AsyncStationCollector(AsyncCollector):
                 }
             )
         return rows
+
+    async def _fetch_open_meteo_current(self, client, city, city_cfg):
+        """Fetch current weather (real-time, 15-min resolution) for INTL cities.
+
+        The 'current' parameter on the Open-Meteo forecast endpoint returns a
+        model-interpolated temperature snapshot updated every 15 minutes. This is
+        much fresher than the historical hourly endpoint which can lag 1-24 hours
+        for some stations (e.g., Mexico City MMMX).
+
+        Provides the primary obs data for running max (#67) on INTL cities.
+        """
+        native_unit = city_cfg.get("temperature_unit", "fahrenheit")
+        is_celsius = native_unit == "celsius"
+        station = city_cfg["primary_station"]
+
+        resp = await self.fetch_with_retry(
+            client,
+            OPEN_METEO_URL,
+            params={
+                "latitude": city_cfg["lat"],
+                "longitude": city_cfg["lon"],
+                "current": "temperature_2m",
+                "temperature_unit": native_unit,
+                "timezone": city_cfg["tz"],
+                "forecast_days": 0,
+            },
+            timeout=15,
+        )
+        data = resp.json()
+        current = data.get("current", {})
+        temp = current.get("temperature_2m")
+        obs_time = current.get("time")
+
+        if temp is None or obs_time is None:
+            return []
+
+        return [
+            {
+                "station": station,
+                "obs_time": obs_time,
+                "temp_f": c_to_f(temp) if is_celsius else temp,
+                "temp_c": temp if is_celsius else None,
+                "dewpoint_f": None,
+                "wind_dir": None,
+                "wind_speed_kt": None,
+                "wind_gust_kt": None,
+                "pressure_mb": None,
+                "visibility_mi": None,
+                "sky_condition": None,
+                "precip_1hr_in": None,
+                "source": "current",
+            }
+        ]
 
     def parse(self, city: str, raw_data: Any, fetch_ts: str) -> list[ParsedRecord]:
         """Convert raw obs dicts to ParsedRecords."""
