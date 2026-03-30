@@ -71,21 +71,33 @@ class TestExitStrategyAssignment:
         assert seg == "no_expensive"
 
     # Hold: only NO cheap (<10¢) and YES edge <5%
-    def test_no_lotto_holds(self):
-        """NO lotto → hold (no_core requires core, no_expensive requires ≥50¢)."""
+    def test_no_lotto_safety(self):
+        """NO lotto → safety fallback (no_core requires core, no_expensive requires ≥50¢)."""
         seg = classify_exit_segment("NO", edge=-0.10, price=0.04, bucket="≤35")
-        assert seg == "hold"
+        assert seg == "safety"
 
-    def test_yes_low_edge_holds(self):
-        """YES edge <5% (non-lotto) → hold."""
+    def test_yes_low_edge_safety(self):
+        """YES edge <5% (non-lotto) → safety fallback."""
         seg = classify_exit_segment("YES", edge=0.03, price=0.25, bucket="14°C")
-        assert seg == "hold"
+        assert seg == "safety"
 
-    def test_hold_config(self):
-        """Hold strategy has no TP config."""
+    def test_safety_config(self):
+        """Safety fallback has conservative TP (2.0x activation)."""
+        cfg = get_exit_config("safety")
+        assert cfg["strategy"] == "trailing_tp"
+        assert cfg["tp_activation"] == 2.0
+
+    def test_hold_backward_compat(self):
+        """Old 'hold' positions in DB get safety TP via backward compat."""
         cfg = get_exit_config("hold")
-        assert cfg["strategy"] == "hold"
-        assert cfg["tp_activation"] is None
+        assert cfg["strategy"] == "trailing_tp"
+        assert cfg["tp_activation"] == 2.0
+
+    def test_unknown_segment_gets_safety(self):
+        """Unknown segment name → safety fallback with WARNING."""
+        cfg = get_exit_config("nonexistent_garbage")
+        assert cfg["strategy"] == "trailing_tp"
+        assert cfg["tp_activation"] == 2.0
 
 
 class TestPnLComputation:

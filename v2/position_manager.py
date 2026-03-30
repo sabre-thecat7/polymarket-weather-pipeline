@@ -68,13 +68,21 @@ EXIT_RULES = {
     "yes_lotto": (8.0, 0.15, 0.75),  # YES + lotto <10¢ any bucket (was tail-only)
     "no_core": (1.5, 0.15, 0.75),  # NO + core 10-50¢
     "no_expensive": (1.2, 0.15, 0.75),  # NO + expensive >50¢ (V1 sim: +$2.7K vs hold)
+    # Safety fallback: conservative TP for any position that bypasses primary segments.
+    # Should never fire under normal operation (MIN_EDGE=5% prevents the gap case).
+    # Dead-man's switch: if it fires, something unexpected happened — still protected.
+    "safety": (2.0, 0.20, 0.75),  # 2x activation, 20% pullback (conservative)
     # Legacy names (positions created before this change still reference them)
     "yes_edge_5_10": (3.0, 0.15, 0.75),
     "yes_lotto_tail": (8.0, 0.15, 0.75),
+    "hold": (2.0, 0.20, 0.75),  # Backward compat: treat old "hold" as safety
 }
 
-# Default: hold to resolution (no trailing TP)
-DEFAULT_EXIT = "hold"
+# Default: safety fallback with conservative TP (replaces "hold" which had no protection).
+# Every position MUST have trailing TP in live mode. This catches any position that
+# somehow bypasses the 4 primary segments (should never happen with MIN_EDGE=5%, but
+# protects against code bugs, config changes, or new market types).
+DEFAULT_EXIT = "safety"
 
 # Stop-loss: DISABLED for most segments. Shallow SL (<50%) destroys value — binary markets
 # dip through 30% before resolving to $1. SL 30%: -$23K vs hold +$51K.
@@ -104,7 +112,7 @@ def classify_exit_segment(side: str, edge: float, price: float, bucket: str) -> 
         bucket: bucket label (e.g., "≥50", "14°C", "42-43")
 
     Returns:
-        Segment name for EXIT_RULES lookup, or "hold".
+        Segment name for EXIT_RULES lookup. Always has trailing TP (no unprotected positions).
     """
     abs_edge = abs(edge) if edge else 0
     is_lotto = price < 0.10
@@ -147,11 +155,14 @@ def get_exit_config(segment: str) -> dict:
             "tp_pullback": pb,
             "tp_take_pct": take,
         }
+    # Unknown segment — use safety fallback. Every position MUST have TP in live.
+    log.warning("Unknown exit segment '%s' — using safety fallback TP (2.0x, 20%%)", segment)
+    act, pb, take = EXIT_RULES["safety"]
     return {
-        "strategy": "hold",
-        "tp_activation": None,
-        "tp_pullback": None,
-        "tp_take_pct": None,
+        "strategy": "trailing_tp",
+        "tp_activation": act,
+        "tp_pullback": pb,
+        "tp_take_pct": take,
     }
 
 
