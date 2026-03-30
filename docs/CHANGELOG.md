@@ -4,6 +4,42 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-30] — METAR Batch + Safety TP + Hold Removal
+
+### V2 METAR Batch Fetch for All 37 Cities
+- **NEW**: `_fetch_metar_batch()` in V2 station collector (`v2/collectors/station.py:260-340`)
+- Single HTTP call to aviationweather.gov, all 37 ICAOs, every 15 min
+- METAR = raw station measurement, matches WU perfectly (0.00°C MAE for INTL)
+- Istanbul (LTBA) and Mexico City (MMMX) now have METAR data (were zero before)
+- Fixed `visibility='6+'` crash (`parse_float` for all numeric fields)
+- Source tagged as `source='metar'` alongside iem, nws, current, open_meteo
+- V2 no longer depends on V1 scheduler for METAR
+
+### Safety Fallback TP — Hold Removed
+- **`hold` exit strategy replaced with `safety`** (`v2/position_manager.py:77`)
+- Safety: 2.0x activation, 20% pullback, 75% sell — conservative dead-man's switch
+- `get_exit_config()` never returns NULL tp_activation (unknown segments get safety + WARNING log)
+- Old `hold` positions in DB get TP via backward compat entry in EXIT_RULES
+- **Zero positions can ever be unprotected in live mode**
+- 34 open + 1 legacy hold positions reclassified to correct TP segments
+- Hold was dead code: MIN_EDGE=5% prevents the only case (YES + ≥10¢ + edge<5%)
+
+### Open-Meteo Current Weather API for INTL
+- `_fetch_open_meteo_current()` (`v2/collectors/station.py:215-260`)
+- 15-min resolution for all 26 INTL cities (was 1-24h stale via hourly historical)
+- Zero additional API cost (same endpoint, `current` parameter added)
+- Mexico City: went from 24h stale to 15-min fresh
+
+### Audit Rounds 10-11 (2 findings, both fixed)
+- **Position #987**: last hold position with NULL tp_activation → patched to safety
+- **CITY_ALLOCATIONS sum=1.06**: noted, portfolio cap (80%) still enforces — rebalance deferred
+
+### Health Skill Updated
+- 4 new METAR checks (#18-21): batch health, freshness per city, obs sources, running max
+- Task count 13→14, diagnostic ladder updated
+
+---
+
 ## [2026-03-29] — New Cities + Conformal Fix + Audit Fixes
 
 ### New Cities Onboarded
