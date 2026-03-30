@@ -2,7 +2,7 @@
 
 > Status: PLANNING
 > Created: 2026-03-24
-> Updated: 2026-03-25
+> Updated: 2026-03-30
 > Depends on: V2 dry-run validation (#34), go-live stable on Polymarket
 > Blocker: Resolution source study (Wave 1) must complete before any trading
 
@@ -29,52 +29,363 @@ the gate — everything else is blocked until we quantify this.
 
 ## 2. Kalshi API Reference
 
-### Authentication
-- **Method**: RSA-PSS signed requests
-- **Sign**: `timestamp + method + path` with private key PEM
-- **Headers**: Key ID + signature
+### Authentication (RSA-PSS, NOT HMAC)
+- **Method**: RSA-PSS signed requests (SHA256 hash, MGF1 padding, DIGEST_LENGTH salt)
+- **Sign string**: `str(timestamp_ms) + HTTP_METHOD + path` (strip query params before signing)
+- **Headers**: 3 required on every request:
+  - `KALSHI-ACCESS-KEY`: API Key ID (UUID format)
+  - `KALSHI-ACCESS-TIMESTAMP`: current time in milliseconds since epoch
+  - `KALSHI-ACCESS-SIGNATURE`: base64-encoded RSA-PSS signature of sign string
+- **Key generation**: Account Settings > Profile > API Keys > "Create New API Key"
+  - Generates RSA private key (PEM format) + Key ID
+  - **Private key shown ONCE** — cannot be retrieved again
 - **Key storage**: macOS Keychain (same pattern as Polymarket Builder creds)
-- **Demo env**: `https://demo-api.kalshi.co/trade-api/v2` (paper trading)
+- **Demo env**: `https://demo-api.kalshi.co/trade-api/v2` (paper trading, mock funds, separate creds)
+- **Demo WS**: `wss://demo-api.kalshi.co/trade-api/ws/v2`
 - **Production**: `https://api.elections.kalshi.com/trade-api/v2`
+- **Production WS**: `wss://api.elections.kalshi.com/trade-api/ws/v2`
 - **FIX 4.4**: available for low-latency institutional use
 
-### REST Endpoints
+**Python signing implementation:**
+```python
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+import base64, time
+
+def sign_request(private_key, method: str, path: str) -> dict:
+    timestamp = str(int(time.time() * 1000))
+    msg = (timestamp + method + path.split('?')[0]).encode('utf-8')
+    signature = private_key.sign(
+        msg,
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()),
+                     salt_length=padding.PSS.DIGEST_LENGTH),
+        hashes.SHA256()
+    )
+    return {
+        "KALSHI-ACCESS-KEY": KEY_ID,
+        "KALSHI-ACCESS-TIMESTAMP": timestamp,
+        "KALSHI-ACCESS-SIGNATURE": base64.b64encode(signature).decode('utf-8'),
+    }
+```
+
+### REST Endpoints (Full Inventory)
+
+**Market Data (public, no auth required):**
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/events` | GET | List weather events (filter by `series_ticker`) |
-| `/events/{event_ticker}` | GET | Single event details |
-| `/markets` | GET | List markets/brackets within event |
-| `/markets/{ticker}` | GET | Single market details (price, volume, status) |
-| `/markets/{ticker}/orderbook` | GET | Order book depth (bids/asks) |
+| `/events` | GET | List events (filter: `series_ticker`, `status`, `min_close_ts`) |
+| `/events/multivariate` | GET | Multivariate combo events |
+| `/events/{event_ticker}` | GET | Single event + nested markets (`with_nested_markets=true`) |
+| `/events/{event_ticker}/metadata` | GET | Event metadata only |
+| `/markets` | GET | List markets (filter: `series_ticker`, `event_ticker`, `status`, `tickers`, timestamps) |
+| `/markets/{ticker}` | GET | Single market (price, volume, status, strikes, rules) |
+| `/markets/{ticker}/orderbook` | GET | Order book (`depth` param 0-100, 0=all levels) |
+| `/markets/trades` | GET | Public trades across markets |
+| `/series/{series_ticker}` | GET | Series metadata |
+| `/series/{series_ticker}/markets/{ticker}/candlesticks` | GET | OHLC candles (1m, 60m, 1440m) |
+
+**Portfolio (auth required):**
+
+| Endpoint | Method | Purpose |
+|---|---|---|
 | `/portfolio/orders` | POST | Place order |
-| `/portfolio/orders` | GET | List open orders |
+| `/portfolio/orders` | GET | List orders (filter: `ticker`, `status`) |
+| `/portfolio/orders/batched` | POST | Batch create (max 20 per request) |
+| `/portfolio/orders/batched` | DELETE | Batch cancel |
+| `/portfolio/orders/{order_id}` | GET | Single order |
 | `/portfolio/orders/{order_id}` | DELETE | Cancel order |
+| `/portfolio/orders/{order_id}/amend` | POST | Amend price/quantity |
+| `/portfolio/orders/{order_id}/decrease` | POST | Reduce quantity |
+| `/portfolio/orders/{order_id}/queue_position` | GET | Queue position |
 | `/portfolio/positions` | GET | Current positions |
 | `/portfolio/settlements` | GET | Resolved positions + P&L |
+| `/portfolio/balance` | GET | Balance in cents |
+| `/portfolio/fills` | GET | Trade fills (matched orders) |
+| `/portfolio/summary/total_resting_order_value` | GET | Total resting value (FCM only) |
+| `/portfolio/subaccounts` | POST | Create subaccount (max 32) |
 
-### WebSocket
-- **URL**: `wss://api.elections.kalshi.com/trade-api/ws/v2`
-- **Channels**: orderbook_delta, trade, ticker, fill
-- **Auth**: Same RSA-PSS (send auth message after connect)
+**Other:**
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/exchange/status` | GET | Exchange operational status |
+| `/exchange/schedule` | GET | Trading schedule |
+| `/api_keys` | GET/POST | Manage API keys |
+| `/api_keys/generate` | POST | Auto-generate RSA key pair |
+| `/account/limits` | GET | Rate limit tier info |
+| `/historical/fills` | GET | Fills before cutoff |
+| `/historical/orders` | GET | Orders before cutoff |
+| `/historical/markets` | GET | Archived markets |
+
+### WebSocket (Full Spec)
+
+**Connection:**
+- **URL**: `wss://api.elections.kalshi.com/trade-api/ws/v2` (prod)
+- **Demo**: `wss://demo-api.kalshi.co/trade-api/ws/v2`
+- **Auth**: RSA-PSS headers during WebSocket handshake (same 3 headers as REST)
+  - Sign string: `timestamp + "GET" + "/trade-api/ws/v2"`
+- **Keepalive**: Server sends Ping (`0x9`, body="heartbeat") every 10 sec; client must respond Pong (`0xA`)
+- **Python `websockets` lib**: handles ping/pong automatically
+
+**Channels (11 total):**
+
+| Channel | Auth | Purpose |
+|---|---|---|
+| `orderbook_delta` | yes | Snapshot + incremental book updates |
+| `ticker` | no | Price/volume/OI updates (reactive, not interval) |
+| `trade` | no | Public trade feed |
+| `fill` | yes | User fill notifications |
+| `user_orders` | yes | Order status changes (resting/canceled/executed) |
+| `market_lifecycle_v2` | no | Market creation/activation/determination/settlement |
+| `market_positions` | yes | Position changes |
+| `communications` | yes | RFQ/quote notifications |
+| `order_group_updates` | yes | Order group state changes |
+| `multivariate_market_lifecycle` | no | Combo market lifecycle |
+| `multivariate` | no | Multivariate event lookups |
+
+**Subscribe command:**
+```json
+{
+  "id": 1,
+  "cmd": "subscribe",
+  "params": {
+    "channels": ["orderbook_delta", "ticker"],
+    "market_tickers": ["KXHIGHNY-26MAR30-B52"]
+  }
+}
+```
+
+**Orderbook snapshot message:**
+```json
+{
+  "type": "orderbook_snapshot",
+  "sid": 2,
+  "seq": 2,
+  "msg": {
+    "market_ticker": "KXHIGHNY-26MAR30-B52",
+    "market_id": "9b0f6b43-...",
+    "yes_dollars_fp": [["0.0800", "300.00"], ["0.2200", "333.00"]],
+    "no_dollars_fp": [["0.5400", "20.00"], ["0.5600", "146.00"]]
+  }
+}
+```
+
+**Orderbook delta message:**
+```json
+{
+  "type": "orderbook_delta",
+  "sid": 2, "seq": 3,
+  "msg": {
+    "market_ticker": "KXHIGHNY-26MAR30-B52",
+    "price_dollars": "0.960",
+    "delta_fp": "-54.00",
+    "side": "yes",
+    "client_order_id": "abc123",
+    "ts": "2026-03-30T20:44:01Z"
+  }
+}
+```
+
+**Fill message:**
+```json
+{
+  "type": "fill",
+  "sid": 13,
+  "msg": {
+    "trade_id": "d91bc706-...",
+    "order_id": "ee587a1c-...",
+    "market_ticker": "KXHIGHNY-26MAR30-B52",
+    "is_taker": true,
+    "side": "yes",
+    "yes_price_dollars": "0.750",
+    "count_fp": "278.00",
+    "action": "buy",
+    "ts": 1711828997,
+    "post_position_fp": "500.00",
+    "purchased_side": "yes"
+  }
+}
+```
+
+**Market lifecycle message (settlement):**
+```json
+{
+  "type": "market_lifecycle_v2",
+  "msg": {
+    "status": "settled",
+    "result": "yes",
+    "settlement_value": "1.0000",
+    "settled_ts": 1711900800
+  }
+}
+```
+
+**Sequence numbers**: Track `seq` per `sid` to detect gaps. Re-subscribe on gap detection.
+
+**Error codes**: 1-22 (e.g., 6=already subscribed, 8=unknown channel, 9=auth failure, 16=market not found)
 
 ### Rate Limits
 
-| Tier | Reads/sec | Writes/sec | Cost |
+| Tier | Reads/sec | Writes/sec | Qualification |
 |---|---|---|---|
-| Basic | 20 | 10 | Free |
-| Advanced | 30 | 30 | Free (apply) |
-| Premier | 100 | 100 | Apply |
+| Basic | 20 | 10 | Auto on signup |
+| Advanced | 30 | 30 | Apply via typeform |
+| Premier | 100 | 100 | 3.75% of exchange volume/month + technical review |
+| Prime | 400 | 400 | 7.5% of exchange volume/month + technical review |
+
+**Write-limited endpoints only:** CreateOrder, CancelOrder, AmendOrder, DecreaseOrder, BatchCreate, BatchCancel.
+Batch ops: each order = 1 tx, except BatchCancel where each cancel = 0.2 tx.
+**Max open orders:** 200,000 per user.
 
 ### Fees
 
-| Price | Taker | Maker | Formula |
-|---|---|---|---|
-| 5¢ (lotto) | ~0.33¢ | ~0.08¢ | `roundup(rate × C × P × (1-P))` |
-| 10¢ | ~0.63¢ | ~0.16¢ | taker rate=0.07, maker=0.0175 |
-| 50¢ (max) | ~1.75¢ | ~0.44¢ | |
+**Formula:** `fee = ceil(rate * C * P * (1 - P))` where C = contracts, P = price in dollars.
 
-Settlement: free. Interest: 4% on deposited funds.
+| Rate | Taker | Maker |
+|---|---|---|
+| Multiplier | 0.07 | 0.0175 |
+
+| Price | Taker/contract | Maker/contract | % of stake |
+|---|---|---|---|
+| 5¢ (lotto) | 0.33¢ | 0.08¢ | 6.7% / 1.7% |
+| 10¢ | 0.63¢ | 0.16¢ | 6.3% / 1.6% |
+| 25¢ | 1.31¢ | 0.33¢ | 5.3% / 1.3% |
+| 50¢ (max) | 1.75¢ | 0.44¢ | 3.5% / 0.9% |
+| 75¢ | 1.31¢ | 0.33¢ | 1.8% / 0.4% |
+| 90¢ | 0.63¢ | 0.16¢ | 0.7% / 0.2% |
+
+**Key fee details:**
+- Inverted U-shaped curve: max fee at 50¢, drops toward 1¢ and 99¢
+- Settlement: FREE (auto-settled, no redemption needed unlike Polymarket CTF)
+- Cancellation: FREE
+- Rounding: sub-cent amounts accumulate, rebated at $0.01 thresholds
+- Interest: 4% on deposited funds (significant edge over Polymarket's 0%)
+- **Maker strategy critical**: 75% fee reduction vs taker. Use post_only=true.
+
+**Deposit/withdrawal:**
+- ACH: free
+- Wire: free
+- PayPal/Venmo: free
+- Debit card: 2% processing fee
+- Crypto: provider fees + gas
+
+### Order Placement (Full Spec)
+
+**Endpoint:** `POST /portfolio/orders`
+
+**Required fields:**
+- `ticker`: market identifier (e.g., `"KXHIGHNY-26MAR30-B52"`)
+- `side`: `"yes"` or `"no"`
+- `action`: `"buy"` or `"sell"`
+
+**Optional fields:**
+- `count` (int) or `count_fp` (string): contract quantity (whole contracts only, min 1)
+- `yes_price` (int, 1-99 cents) or `yes_price_dollars` (string, up to 6 decimals)
+- `no_price` (int) or `no_price_dollars` (string): alternative pricing
+- `type`: implicit from params (limit if price specified, market otherwise)
+- `time_in_force`: `"good_till_canceled"` (default), `"fill_or_kill"`, `"immediate_or_cancel"`
+- `client_order_id`: UUID4 for deduplication (CRITICAL — always set this)
+- `expiration_ts`: Unix ms for auto-cancel
+- `post_only`: true = maker only (rejects if would cross)
+- `reduce_only`: true = can only reduce existing position
+- `buy_max_cost`: max cost in cents (forces FOK behavior)
+- `self_trade_prevention_type`: `"taker_at_cross"` or `"maker"`
+- `cancel_order_on_pause`: auto-cancel if exchange pauses
+- `subaccount`: 0 (primary) or 1-32
+
+**Example order:**
+```python
+order = {
+    "ticker": "KXHIGHNY-26MAR30-B52",
+    "action": "buy",
+    "side": "yes",
+    "count": 10,
+    "type": "limit",
+    "yes_price": 15,  # 15 cents
+    "client_order_id": str(uuid.uuid4()),
+    "post_only": True,  # maker fee only
+}
+response = post(private_key, KEY_ID, '/trade-api/v2/portfolio/orders', order)
+# 201 = success, 409 = duplicate client_order_id
+```
+
+**Order response fields:**
+- `order_id`, `status` (resting/canceled/executed), `fill_count_fp`, `remaining_count_fp`
+- `taker_fees_dollars`, `maker_fees_dollars`, `taker_fill_cost_dollars`, `maker_fill_cost_dollars`
+- `created_time`, `last_update_time`
+
+**Amend:** `POST /portfolio/orders/{order_id}/amend` — change price and/or quantity
+**Cancel:** `DELETE /portfolio/orders/{order_id}` — partially filled orders reduce to 0 remaining
+**Batch:** `POST /portfolio/orders/batched` — max 20 orders, individual success/failure per order
+
+### Orderbook Structure
+
+Kalshi returns **only bids** (YES bids + NO bids). Asks are derived: YES ask = $1.00 - highest NO bid.
+
+```
+GET /markets/KXHIGHNY-26MAR30-B52/orderbook?depth=10
+
+{
+  "orderbook_fp": {
+    "yes_dollars": [["0.0800", "300.00"], ["0.1500", "200.00"]],
+    "no_dollars": [["0.7500", "150.00"], ["0.8000", "100.00"]]
+  }
+}
+```
+- Fixed-point strings (not floats): `"0.1500"` = $0.15
+- Sorted ascending (best bid = last element)
+- YES spread = (1.00 - highest_no_bid) - highest_yes_bid
+
+### Pricing Format
+
+**Three price level structures per market:**
+- `linear_cent`: $0.01 ticks across $0.00-$1.00 (standard)
+- `tapered_deci_cent`: $0.001 ticks below $0.10 and above $0.90; $0.01 between
+- `deci_cent`: $0.001 ticks across full range
+
+Check `market.price_level_structure` to know which applies. Weather markets likely `linear_cent`.
+
+### SDKs
+
+**Python (official):**
+- Sync: `pip install kalshi_python_sync`
+- Async: `pip install kalshi_python_async`
+- **Deprecated**: `kalshi-python` (old package, do NOT use)
+
+**TypeScript:** `npm install kalshi-typescript`
+
+Both handle auth, signing, type-safe models, retries. New releases weekly (Tue/Wed).
+
+### Position & Settlement Tracking
+
+**Positions:** `GET /portfolio/positions`
+- `position_fp`: contract count (negative=NO, positive=YES)
+- `market_exposure_dollars`: position cost
+- `realized_pnl_dollars`: locked-in P&L
+- `fees_paid_dollars`: total fees
+
+**Settlements:** `GET /portfolio/settlements`
+- `market_result`: yes/no/scalar/void
+- `revenue`: payout in cents (winners = 100 cents/contract)
+- `yes_count_fp`, `no_count_fp`: contracts held at settlement
+- `settled_time`: settlement timestamp
+
+**Balance:** `GET /portfolio/balance`
+- `balance`: available in cents (100000 = $1,000)
+- `portfolio_value`: position value in cents
+
+### Account & Regulatory
+
+- **CFTC regulated**: Designated Contract Market (DCM)
+- **Clearinghouse**: Kalshi Klear (approved DCO 2024)
+- **KYC/AML**: Required for account creation
+- **Account creation**: Web only (kalshi.com), then API keys via settings
+- **No minimum deposit**
+- **Position limit**: $25K per event
+- **Subaccounts**: up to 32 per user (useful for strategy isolation)
+- **Interest**: 4% on deposited funds
+- **No crypto wallet needed**: pure USD, ACH/wire funding
 
 ---
 
@@ -90,28 +401,80 @@ KXHIGHNY-26MAR25-B45
 └── Series: KXHIGH = daily high temp
 ```
 
-### Series Tickers (known)
+### Series Tickers (confirmed via API + web)
 ```
-KXHIGHNY (NYC), KXHIGHCHI (Chicago), KXHIGHMIA (Miami), KXHIGHATL (Atlanta),
-KXHIGHSEA (Seattle), KXHIGHDAL (Dallas), KXHIGHLON (London), KXHIGHTOK (Tokyo),
-KXHIGHSEO (Seoul), KXHIGHBA (Buenos Aires), KXHIGHSIN (Singapore),
-KXHIGHTOR (Toronto), KXHIGHSP (Sao Paulo), KXHIGHMUN (Munich), ...
+US Daily High Temp:
+  KXHIGHNY (NYC), KXHIGHCHI (Chicago), KXHIGHMIA (Miami), KXHIGHATL (Atlanta),
+  KXHIGHSEA (Seattle), KXHIGHDAL (Dallas), KXHIGHLAX (Los Angeles),
+  KXHIGHDEN (Denver), KXHIGHAUS (Austin), + ~20 more US cities
+
+International Daily High Temp:
+  KXHIGHLON (London), KXHIGHTOK (Tokyo), KXHIGHSEO (Seoul),
+  KXHIGHBA (Buenos Aires), KXHIGHSIN (Singapore), KXHIGHTOR (Toronto),
+  KXHIGHSP (Sao Paulo), KXHIGHMUN (Munich), + more INTL
+
+Other Weather Series:
+  KXHMONTHRANGE (monthly temperature increase °C)
+  + precipitation, snowfall series (see CFTC filings)
 ```
 
-### Bracket Structure (6 per event)
+### NWS Station Mapping (confirmed from CFTC filings + help docs)
+
+| City | Series | NWS CLI Station | Station ID | Notes |
+|---|---|---|---|---|
+| NYC | KXHIGHNY | Central Park | KNYC | **Different from Polymarket (KLGA)** — highest risk |
+| Chicago | KXHIGHCHI | Midway Airport | KMDW | Polymarket uses O'Hare (KORD) — verify |
+| Miami | KXHIGHMIA | Miami Intl | KMIA | Same as Polymarket |
+| Austin | KXHIGHAUS | Bergstrom Intl | KAUS | N/A (not on Polymarket) |
+| Los Angeles | KXHIGHLAX | LAX area | KLAX | N/A (not on Polymarket) |
+| Denver | KXHIGHDEN | Denver Intl | KDEN | N/A (not on Polymarket) |
+
+**Critical**: NYC uses Central Park (KNYC) vs our LaGuardia (KLGA). Chicago may use Midway
+(KMDW) vs our O'Hare (KORD). These are different stations with different microclimates.
+
+### Bracket Structure (6 per event, mutually exclusive)
+
 ```
 Example: NYC March 25, center=50°F
-  B45: below 45°F          (≤44)
-  B47: 45-47°F             (45-46)
-  B49: 47-49°F             (47-48)
-  B51: 49-51°F             (49-50)
-  B53: 51-53°F             (51-52)
-  A53: above 53°F          (≥53)
+  B45: below 45°F          (≤44)   — edge bracket (unbounded below)
+  B47: 45-47°F             (45-46) — center bracket (2°F)
+  B49: 47-49°F             (47-48) — center bracket (2°F)
+  B51: 49-51°F             (49-50) — center bracket (2°F)
+  B53: 51-53°F             (51-52) — center bracket (2°F)
+  A53: above 53°F          (≥53)   — edge bracket (unbounded above)
 ```
-- 4 center brackets × 2°F + 2 edge brackets (below/above)
-- Center point shifts daily based on forecast
+
+**Key properties:**
+- 4 center brackets x 2°F + 2 edge brackets (below/above)
+- Center point shifts daily based on NWS forecast
 - US cities: °F, 2°F brackets (same granularity as Polymarket)
 - International: °C, 1°C brackets
+- `mutually_exclusive: true` on event — exactly one bracket resolves YES
+- Market `strike_type`: `"between"` for center, `"greater"`/`"less"` for edges
+- `floor_strike` and `cap_strike` fields define bracket boundaries precisely
+- Market `rules_primary` contains plain-language resolution description
+
+**Ticker suffix decoding:**
+- `B45` = "below 45" (or "between X and Y" for center brackets)
+- `A53` = "above 53"
+- Suffix is part of market ticker, NOT event ticker
+
+**Polymarket comparison:**
+- Polymarket: ~9 variable-width buckets per city-date
+- Kalshi: exactly 6 brackets per city-date (simpler but wider)
+- Our model must sum fine-grained probs into 6 Kalshi brackets
+
+### Market Timing
+
+- **Launch**: Markets open at 10:00 AM local time, D-1 (next day's weather)
+- **Close**: Close time set per event (typically morning of D-0)
+- **Settlement**: NWS CLI published next morning → market determined → settled
+  - `settlement_timer_seconds` field tells delay between determination and settlement
+  - `market_lifecycle_v2` WebSocket fires `determined` then `settled` events
+- **DST**: NWS records temps 1:00 AM to 12:59 AM local time during DST
+  (NOT midnight-to-midnight — shifted by 1 hour)
+- **Settlement delays**: Rare, when high temp is inconsistent with METAR or when
+  final NWS CLI is lower than preliminary report
 
 ### Mapping to Our Model Output
 Our model produces bucket probabilities for arbitrary boundaries. Kalshi's 6 brackets
@@ -141,13 +504,18 @@ kalshi_prob["B49"] = model_probs.get("47-48", 0) + model_probs.get("48-49", 0)
 | City | Kalshi (NWS CLI) | Polymarket (WU) | Expected divergence |
 |---|---|---|---|
 | NYC | Central Park (KNYC) | LaGuardia (KLGA) | 1-3°F (urban heat island) |
-| Chicago | O'Hare (KORD) | O'Hare (KORD) | Low (same station likely) |
+| Chicago | Midway (KMDW) | O'Hare (KORD) | 1-2°F (different airports, ~15 mi apart) |
 | Miami | Miami Intl (KMIA) | Miami Intl (KMIA) | Low |
 | Dallas | DFW (KDFW) | DFW (KDFW) | Low |
+| Atlanta | Hartsfield (KATL) | Hartsfield (KATL) | Low (verify) |
+| Seattle | SeaTac (KSEA) | SeaTac (KSEA) | Low (verify) |
 | London | Heathrow (EGLL) | Heathrow (EGLL) | Low |
+| Tokyo | NRT/Narita area | NRT/Narita area | Low (verify) |
 
-**NYC is the highest-risk city** — Central Park vs LaGuardia can differ by 2-3°F,
-especially on calm clear days (urban heat island effect at Central Park).
+**Highest-risk cities:**
+- NYC: Central Park vs LaGuardia can differ by 2-3°F (urban heat island, elevation)
+- Chicago: Midway vs O'Hare — different microclimates, ~15 mi apart, 1-2°F typical delta
+- **Wave K1 resolution study will quantify these precisely**
 
 ### Impact on Trading
 
@@ -320,34 +688,74 @@ especially on calm clear days (urban heat island effect at Central Park).
 
 | Concern | Polymarket (current) | Kalshi (new) |
 |---|---|---|
-| Wallet | Crypto (Rabby, proxy/Safe) | USD bank account |
-| Order signing | EIP-712 typed data | RSA-PSS |
+| Regulation | Unregulated (crypto) | CFTC-regulated DCM |
+| Wallet | Crypto (Rabby, proxy/Safe) | USD bank account (ACH/wire) |
+| Order signing | EIP-712 typed data | RSA-PSS (SHA256) |
+| Auth headers | POLY_API_KEY + signature | 3 headers (key, timestamp, signature) |
 | Redemption | CTF contract call via Relayer | Auto-settled (no action needed) |
-| Resolution delay | WU hourly (~45 min lag) | NWS CLI next morning |
-| Bracket count | Variable (~9) | Fixed (6) |
-| Fees | None | Taker 0.07, Maker 0.0175 |
+| Interest | 0% on deposited funds | 4% on deposited funds |
+| Resolution source | WU API (hourly, ~45 min lag) | NWS CLI (next morning) |
+| Resolution station | Airport (KLGA for NYC) | City-specific (Central Park for NYC) |
+| Bracket count | Variable (~9 per city-date) | Fixed (6 per city-date) |
+| Bracket width | Variable (2°F typical) | 2°F center + unbounded edges |
+| Fees | None (free trading) | Taker 7%, Maker 1.75% of P(1-P) |
 | Min size | 5 shares | 1 contract |
-| Position limit | None | $25K/event |
-| DST handling | Market timezone per city | "Local Standard Time" — verify |
+| Max open orders | Unlimited | 200,000 |
+| Position limit | None | $25K per event |
+| Batch orders | Not available | Max 20 per batch |
+| Order amend | Cancel + replace | Native amend endpoint |
+| Order types | GTC only | GTC, FOK, IOC, post_only, reduce_only |
+| Price format | Cents (integer) | Fixed-point dollars (string, up to 6 decimals) |
+| Orderbook | Full book (bids + asks) | Bids only (asks derived: 1.00 - no_bid) |
+| WebSocket | CLOB WS (different protocol) | Standard WS with JSON commands |
+| Subpenny pricing | No | Yes (tapered_deci_cent markets: $0.001 ticks) |
+| Subaccounts | No | Up to 32 per user |
+| Demo env | No | Full demo at demo-api.kalshi.co |
+| SDK | py-clob-client (custom) | kalshi_python_sync / kalshi_python_async |
+| DST handling | Market timezone per city | "Local Standard Time" — 1hr offset during DST |
+| Market launch | Variable | 10 AM local D-1 |
+| Cities | 21 (+ 10 new) | 44 (29 US + 15 INTL) |
 
 ---
 
 ## 8. Open Questions
 
+### Resolved by deep research (2026-03-30)
+1. ~~**Auth method**~~: RSA-PSS with SHA256 (NOT HMAC). Sign `timestamp+method+path`. 3 headers.
+2. ~~**Demo env**~~: `demo-api.kalshi.co` — separate creds, mock funds, full API parity.
+3. ~~**Rate limits**~~: Basic 20r/10w, Advanced 30/30, Premier 100/100, Prime 400/400.
+4. ~~**Fees**~~: Taker `ceil(0.07*C*P*(1-P))`, Maker `ceil(0.0175*C*P*(1-P))`. Settlement free.
+5. ~~**Order types**~~: GTC, FOK, IOC, post_only, reduce_only. Native amend. Batch (max 20).
+6. ~~**WebSocket channels**~~: 11 channels. orderbook_delta (snapshot+delta), ticker, trade,
+   fill, user_orders, market_lifecycle_v2, market_positions, + 4 more.
+7. ~~**SDK**~~: `kalshi_python_sync` / `kalshi_python_async`. Official, weekly releases.
+8. ~~**Subpenny pricing**~~: Some markets support $0.001 ticks (`tapered_deci_cent`).
+9. ~~**Bracket structure**~~: 6 brackets (4 center x 2°F + 2 edge), `mutually_exclusive=true`.
+10. ~~**Market timing**~~: Launch 10 AM local D-1. Settle next morning after NWS CLI.
+
+### Still open
 1. **NWS CLI parsing**: CLI products are semi-structured text, not JSON. Need robust parser.
    Example: `HIGHEST TEMPERATURE...........48` — regex extraction.
-2. **NWS station mapping**: Which NWS CLI station does Kalshi use per city? Confirm from
-   Kalshi rules/docs or support.
-3. **DST handling**: Kalshi uses "Local Standard Time" — during DST, this differs from
-   local clock time. Need to verify measurement window matches our model's day boundary.
-4. **Demo env fidelity**: Does demo API match production behavior? Test before building
-   production integration.
-5. **NWS CLI backfill depth**: NCEI may have years of data. How far back is useful for
-   model training? 90 days minimum, 1 year ideal.
-6. **International resolution**: Does Kalshi use NWS CLI for international cities too?
-   NWS only covers US. INTL cities may use a different source — need to check.
-7. **Position limits**: $25K/event. With 35 cities × daily events, unlikely to hit this.
-   But verify per-market (bracket) limits too.
+2. **Chicago station**: Confirmed Midway (KMDW) for Kalshi vs O'Hare (KORD) for Polymarket.
+   Need to quantify divergence in K1.
+3. **DST handling**: Kalshi uses "Local Standard Time" — during DST, NWS records temps
+   1:00 AM to 12:59 AM (shifted 1hr). Verify this matches our model's day boundary.
+4. **NWS CLI backfill depth**: NCEI has years of data. 90 days minimum, 1 year ideal.
+5. **International resolution**: NWS only covers US. Kalshi INTL cities likely use different
+   source — CFTC filing references "NWS Daily Climate Report" but this is US-only.
+   Need to check Kalshi rules for London, Tokyo, etc.
+6. **Position limits**: $25K/event confirmed. With 44 cities x daily, unlikely to hit.
+   But verify per-market (bracket) limits.
+7. **Price level structure**: Which structure do weather markets use? Likely `linear_cent`
+   ($0.01 ticks) but verify via API.
+8. **Subaccount strategy**: Use subaccount 1 for Kalshi dry-run, subaccount 2 for live?
+   Or separate by exchange? 32 max available.
+9. **Historical data cutoff**: Kalshi archives old data. Need to check cutoff timing
+   and use `/historical/*` endpoints for backfill.
+10. **Kalshi-only US cities**: 20 cities without Polymarket overlap. Which have enough
+    liquidity to trade? Need K2 liquidity analysis.
+11. **Fee waivers**: `fee_waiver_expiration_time` field exists on markets. Some weather
+    markets may have temporary fee waivers — monitor this.
 
 ---
 
@@ -366,3 +774,188 @@ Wave K5 (go-live):             Week 5-6                                ███
 **Earliest Kalshi live: ~5-6 weeks after start** (assuming K1 resolution study passes).
 If K1 shows >5% bucket disagreement on most cities, re-evaluate whether Kalshi is worth
 the fully independent pipeline cost.
+
+---
+
+## 10. Technical Integration Architecture
+
+### API Client Design (`kalshi/client.py`)
+
+```python
+class KalshiClient:
+    """Kalshi REST + WebSocket client with RSA-PSS auth."""
+
+    def __init__(self, key_id: str, private_key_path: str, demo: bool = True):
+        self.key_id = key_id
+        self.base_url = (
+            "https://demo-api.kalshi.co/trade-api/v2" if demo
+            else "https://api.elections.kalshi.com/trade-api/v2"
+        )
+        self.ws_url = (
+            "wss://demo-api.kalshi.co/trade-api/ws/v2" if demo
+            else "wss://api.elections.kalshi.com/trade-api/ws/v2"
+        )
+        self._load_key(private_key_path)
+
+    # Market data (public)
+    def get_events(self, series_ticker: str, status: str = "open") -> list[dict]: ...
+    def get_markets(self, series_ticker: str = None, event_ticker: str = None,
+                    status: str = "open", limit: int = 1000) -> list[dict]: ...
+    def get_market(self, ticker: str) -> dict: ...
+    def get_orderbook(self, ticker: str, depth: int = 0) -> dict: ...
+    def get_trades(self, ticker: str = None, limit: int = 100) -> list[dict]: ...
+    def get_series(self, series_ticker: str) -> dict: ...
+
+    # Portfolio (authenticated)
+    def get_balance(self, subaccount: int = 0) -> dict: ...  # cents
+    def get_positions(self, event_ticker: str = None) -> list[dict]: ...
+    def get_fills(self, ticker: str = None, limit: int = 200) -> list[dict]: ...
+    def get_settlements(self, event_ticker: str = None) -> list[dict]: ...
+    def get_orders(self, ticker: str = None, status: str = None) -> list[dict]: ...
+
+    # Trading (authenticated)
+    def place_order(self, ticker: str, side: str, action: str,
+                    count: int, price_cents: int = None,
+                    post_only: bool = True) -> dict: ...
+    def amend_order(self, order_id: str, price_cents: int = None,
+                    count: int = None) -> dict: ...
+    def cancel_order(self, order_id: str) -> dict: ...
+    def batch_create(self, orders: list[dict]) -> list[dict]: ...  # max 20
+    def batch_cancel(self, order_ids: list[str]) -> list[dict]: ...
+
+    # WebSocket
+    async def connect_ws(self) -> websockets.WebSocketClientProtocol: ...
+    async def subscribe(self, ws, channels: list[str],
+                        market_tickers: list[str] = None) -> int: ...
+```
+
+### Key Differences in Client Implementation
+
+**vs Polymarket CLOB client:**
+1. **Auth**: RSA-PSS signature vs EIP-712 typed data. Simpler (no web3/crypto deps).
+2. **Pricing**: Fixed-point dollar strings vs integer cents. Parse with `Decimal`.
+3. **Orderbook**: Bids-only response. Derive asks: `yes_ask = 1.00 - best_no_bid`.
+4. **Settlement**: Auto — no CTF redemption step. Just poll `/portfolio/settlements`.
+5. **Fills**: Server-side tracking via `/portfolio/fills`. No need for on-chain monitoring.
+6. **Order ID**: Server assigns `order_id`. Client provides `client_order_id` for dedup.
+7. **Subaccounts**: Can isolate dry-run vs live in separate subaccounts (1-32).
+
+### WebSocket Integration Points
+
+For our system, we need 4 WebSocket channels:
+
+1. **`orderbook_delta`** — maintain local book for spread analysis + order routing
+   - Subscribe per weather market ticker
+   - Track `seq` numbers for gap detection
+   - Re-subscribe on seq gap
+
+2. **`ticker`** — price/volume updates for dashboard + signal freshness
+   - Subscribe to all weather series tickers
+   - Reactive updates (no polling needed)
+
+3. **`fill`** — trade confirmation for position tracking
+   - Subscribe globally (all markets)
+   - Update `v2_orders` on fill events
+   - Track `is_taker` for fee analysis
+
+4. **`market_lifecycle_v2`** — settlement detection for P&L resolution
+   - Subscribe globally
+   - Watch for `determined` + `settled` events
+   - Auto-resolve positions on settlement
+
+### Market Discovery Flow
+
+```
+1. GET /markets?series_ticker=KXHIGHNY&status=open
+   → Returns all open NYC temperature markets
+
+2. For each market:
+   - Parse ticker: KXHIGHNY-26MAR30-B52
+   - Extract: city=NYC, date=2026-03-30, bracket=below_52
+   - Read floor_strike, cap_strike for exact boundaries
+   - Read rules_primary for confirmation
+
+3. GET /markets/{ticker}/orderbook?depth=10
+   → Book depth for spread/liquidity analysis
+
+4. Map to our model output:
+   kalshi_prob = sum(model_probs[b] for b in our_buckets if in_kalshi_bracket(b))
+```
+
+### Fee Impact on Edge Thresholds
+
+**Current Polymarket**: 0% fee → MIN_EDGE = 3% works directly.
+
+**Kalshi taker**: At 10¢ price, fee = 0.63¢/contract = 6.3% of stake.
+- Need edge > 6.3% just to break even on taker orders at lotto prices
+- At 50¢, fee = 3.5% — more manageable
+
+**Kalshi maker**: At 10¢ price, fee = 0.16¢/contract = 1.6% of stake.
+- Need edge > 1.6% — better than Polymarket's implied spread cost
+- **Maker-only strategy is critical** for lotto bets
+
+**Recommendation**: Different MIN_EDGE per exchange:
+- Polymarket: keep MIN_EDGE = 3%
+- Kalshi maker: MIN_EDGE = 3% (fee is only 1.6% at worst)
+- Kalshi taker: MIN_EDGE = 8% for lotto (<20¢), 5% for core (20-80¢)
+
+### Data Model Changes
+
+```sql
+-- Add exchange column to existing tables
+ALTER TABLE v2_orders ADD COLUMN exchange TEXT DEFAULT 'polymarket';
+ALTER TABLE v2_positions ADD COLUMN exchange TEXT DEFAULT 'polymarket';
+
+-- Kalshi-specific snapshot table (cleaner than shared market_snapshots)
+CREATE TABLE kalshi_snapshots (
+    id INTEGER PRIMARY KEY,
+    market_ticker TEXT NOT NULL,        -- KXHIGHNY-26MAR30-B52
+    event_ticker TEXT NOT NULL,         -- KXHIGHNY-26MAR30
+    series_ticker TEXT NOT NULL,        -- KXHIGHNY
+    city TEXT NOT NULL,
+    target_date TEXT NOT NULL,
+    bracket_lo REAL,                    -- NULL for edge-below
+    bracket_hi REAL,                    -- NULL for edge-above
+    yes_bid REAL,
+    yes_ask REAL,
+    no_bid REAL,
+    no_ask REAL,
+    last_price REAL,
+    volume INTEGER,
+    open_interest INTEGER,
+    fetch_ts TEXT NOT NULL,
+    UNIQUE(market_ticker, fetch_ts)
+);
+
+-- NWS daily actuals (for resolution comparison + model training)
+CREATE TABLE nws_daily (
+    id INTEGER PRIMARY KEY,
+    city TEXT NOT NULL,
+    date TEXT NOT NULL,
+    max_temp REAL NOT NULL,             -- °F for US, °C for INTL
+    station TEXT NOT NULL,              -- e.g., 'KNYC'
+    product_id TEXT,                    -- NWS CLI product ID
+    fetch_ts TEXT NOT NULL,
+    UNIQUE(city, date)
+);
+```
+
+### Potential Blockers
+
+1. **NWS CLI unreliability**: CLI products are published by local NWS offices on varying
+   schedules. Some offices publish by 7 AM, others by 11 AM. Need robust retry logic.
+
+2. **International resolution source unknown**: NWS CLI is US-only. Kalshi INTL cities
+   must use something else. If we cannot determine the source programmatically, we cannot
+   build a resolution comparison for INTL cities.
+
+3. **Rate limit at Basic tier**: 20 reads/sec with 44 cities x 6 brackets = 264 markets.
+   Fetching orderbooks for all: 264/20 = ~13 seconds per sweep. Apply for Advanced tier.
+
+4. **Fixed-point parsing**: All prices/counts are strings (`"0.1500"`, `"300.00"`).
+   Must use `Decimal` not `float` to avoid precision bugs. Different from Polymarket's
+   integer cents.
+
+5. **Subpenny pricing**: If weather markets use `tapered_deci_cent`, our 1-cent price
+   grid assumption breaks. Need to check `price_level_structure` per market and adapt
+   order pricing logic.
