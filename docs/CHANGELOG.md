@@ -85,6 +85,14 @@ All notable changes to the Polymarket Weather Trading system.
 - Pending redemptions: downgraded to INFO (pre-live cleanup)
 - Market-miss logs: downgraded from WARNING to DEBUG (D+2 markets not existing is expected)
 
+### Open-Meteo Current Weather API for INTL Cities
+- INTL station obs upgraded from hourly historical (1-24h stale) to current weather API (15-min fresh)
+- Fixes Mexico City (was 24h stale — running max broken), improves all 26 INTL cities
+- New source tag `current` in station_obs_hourly alongside existing `open_meteo` (historical kept for backfill)
+- Zero additional API cost — `current` parameter added to same forecast endpoint call
+- US cities unaffected (still use IEM 4-min + NWS real-time)
+- Running max (#67), intraday narrowing, and alpha-gated sizing now work properly for ALL 37 cities
+
 ### Dashboard
 - Trade Book: added date filter (All/Today/picker) and status filter (All/Open/Closed)
 
