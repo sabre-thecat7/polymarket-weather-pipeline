@@ -97,7 +97,7 @@ class ExitMonitor:
             # Drop oldest by getting and discarding, then putting new
             try:
                 self._price_queue.get_nowait()
-                self._price_queue.put_nowait((token_id, mid))
+                self._price_queue.put_nowait((token_id, best_bid, mid))
             except asyncio.QueueEmpty:
                 pass
             self._stats["queue_drops"] += 1
