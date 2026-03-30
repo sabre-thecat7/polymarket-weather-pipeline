@@ -8,7 +8,7 @@ Run a health check on the V2 weather trading pipeline.
 
 ## V2 Process Health
 
-1. **Process + CPU**: `ps aux | grep v2.main | grep -v grep` — should be <5% idle. 13 tasks expected.
+1. **Process + CPU**: `ps aux | grep v2.main | grep -v grep` — should be <5% idle. 14 tasks expected.
 2. **Heartbeat**: `python -c "import asyncio; from v2.redis_client import get_async_redis; from v2 import config as v2cfg; r=asyncio.run(get_async_redis()); hb=asyncio.run(r.get(v2cfg.KEY_HEARTBEAT)); print(f'Heartbeat: {hb}')"` — key is `pm:v2:heartbeat`. Should be <2 min old.
 3. **All services**: `launchctl list | grep polymarket` — V2, dashboard, V1 scheduler should all have PIDs.
 
@@ -39,15 +39,54 @@ Run a health check on the V2 weather trading pipeline.
 
 ## Collectors + API
 
-14. **Forecast cycle time**: `grep "forecast.*cycle complete" logs/v2_error.log | tail -3` — should be 50-80s with API key. If >200s, API key may not be loading.
+14. **Forecast cycle time**: `grep "forecast.*cycle complete" logs/v2_error.log | tail -3` — should be 50-80s with API key, 37/37 cities. If >200s, API key may not be loading.
 15. **API key active**: `python -c "from config import OPEN_METEO_API_KEY, OPEN_METEO_BASE; print(f'Key loaded: {bool(OPEN_METEO_API_KEY)}'); print(f'URL: {OPEN_METEO_BASE}')"` — should show `customer-api.open-meteo.com`.
-16. **429 errors**: `grep -c "429" logs/v2_error.log` — should be 0 with Professional API key. If non-zero, check if key is loading correctly.
-17. **All collectors**: `grep "cycle complete" logs/v2_error.log | tail -5` — forecast, station, ensemble, market should all show recent completions.
+16. **429 errors**: `grep -c "HTTP 429" logs/v2_error.log` — should be 0 with Professional API key.
+17. **All collectors**: `grep "cycle complete" logs/v2_error.log | tail -5` — forecast (37/37), station (37/37), ensemble, market should all show recent completions.
+
+## Station Obs + METAR
+
+18. **METAR batch health**: `grep "METAR batch" logs/v2_error.log | tail -3` — should NOT show errors. If "METAR batch fetch failed", check traceback.
+19. **METAR data freshness**: Check all 37 cities have recent METAR:
+    ```python
+    python -c "
+    import sqlite3; conn=sqlite3.connect('data/weather_trading.db')
+    import sys; sys.path.insert(0,'.')
+    from config import CITIES
+    stale = []
+    for city, cfg in CITIES.items():
+        station = cfg.get('primary_station','')
+        r = conn.execute('SELECT MAX(obs_time) FROM station_obs_hourly WHERE station=? AND source=\"metar\"', (station,)).fetchone()
+        if not r[0]:
+            stale.append(f'{city} ({station}): NO METAR')
+        else:
+            from datetime import datetime, timezone
+            latest = datetime.fromisoformat(r[0].replace(' ','+00:00').replace('Z','+00:00') if 'T' not in r[0] else r[0])
+            age_h = (datetime.now(timezone.utc) - latest.replace(tzinfo=timezone.utc)).total_seconds() / 3600
+            if age_h > 2:
+                stale.append(f'{city} ({station}): {age_h:.1f}h old')
+    if stale:
+        print(f'Stale METAR ({len(stale)} cities):')
+        for s in stale: print(f'  {s}')
+    else:
+        print('METAR: all 37 cities fresh (<2h)')
+    "
+    ```
+20. **Obs data sources per city**: Verify all sources flowing:
+    ```python
+    python -c "
+    import sqlite3; conn=sqlite3.connect('data/weather_trading.db')
+    sources = conn.execute('SELECT source, COUNT(*) FROM station_obs_hourly WHERE obs_time > datetime(\"now\", \"-2 hours\") GROUP BY source').fetchall()
+    for s, c in sources: print(f'  {s}: {c} obs')
+    "
+    ```
+    Expected: `metar` (all 37 cities), `iem` (US), `nws` (US), `current` (INTL), `open_meteo` (INTL).
+21. **Running max freshness**: `redis-cli HGETALL pm:obs:Istanbul` and `redis-cli HGETALL "pm:obs:Mexico City"` — `latest_time` should be within 60 min. `max_so_far` should be reasonable temp for the city.
 
 ## V1 Scheduler (minimal — collectors disabled)
 
-18. **V1 status**: `launchctl list com.polymarket.weather` — should be running. V1 only runs WU daily, METAR intraday, autoexec dry-run. Collectors are DISABLED (V2 handles collection).
-19. **WU daily**: `grep "collect_wu_daily" logs/scheduler_error.log | tail -3` — runs at 08:00 UTC.
+22. **V1 status**: `launchctl list com.polymarket.weather` — should be running. V1 only runs WU daily + autoexec dry-run. V1 METAR is now redundant (V2 handles METAR for all 37 cities).
+23. **WU daily**: `grep "collect_wu_daily" logs/scheduler_error.log | tail -3` — runs at 08:00 UTC.
 
 ## Quick Dashboard Check
 
@@ -59,5 +98,5 @@ Run a health check on the V2 weather trading pipeline.
 2. Heartbeat stale → check if training (takes 60-90s), wait, or restart
 3. No signals → check forecast freshness, Redis hydration
 4. API key not working → verify Keychain: `security find-generic-password -s openmeteo -a apikey -w`
-5. ExitMonitor dead → check task list in `grep "V2 running" logs/v2_error.log | tail -1` — should show 13 tasks including exit_monitor
+5. ExitMonitor dead → check task list in `grep "V2 running" logs/v2_error.log | tail -1` — should show 14 tasks including exit_monitor + hrrr_watcher
 6. XGB warm-start not firing → check `_has_new_wu_data()`, check it's past 08:00 UTC, check it's not Sunday
