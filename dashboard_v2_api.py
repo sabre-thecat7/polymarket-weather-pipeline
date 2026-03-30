@@ -54,6 +54,82 @@ async def index():
     return FileResponse(os.path.join(STATIC_DIR, "dashboard.html"))
 
 
+def _execution_quality(conn, mode: str) -> dict:
+    """Compute execution quality metrics for the summary endpoint (#75-77)."""
+    try:
+        # Fill type breakdown: at_signal (limit) vs at_ask (within tolerance) vs capped
+        fill_types = conn.execute(
+            """SELECT
+                SUM(CASE WHEN ABS(p.entry_price - o.price) < 0.002 THEN 1 ELSE 0 END) as at_signal,
+                SUM(CASE WHEN ABS(p.entry_price - o.simulated_fill_price) < 0.002
+                         AND ABS(p.entry_price - o.price) >= 0.002 THEN 1 ELSE 0 END) as at_ask,
+                SUM(CASE WHEN ABS(p.entry_price - o.price) >= 0.002
+                         AND ABS(p.entry_price - o.simulated_fill_price) >= 0.002 THEN 1 ELSE 0 END) as capped,
+                COUNT(*) as total
+            FROM v2_positions p
+            JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL""",
+            [mode],
+        ).fetchone()
+
+        total = fill_types["total"] or 1
+
+        # Estimated live P&L (entry at fill price, TP exit at bid estimate)
+        # Entry slippage cost: sum of (actual_entry - signal_price) * shares
+        entry_slip = (
+            conn.execute(
+                """SELECT ROUND(COALESCE(SUM(
+                (COALESCE(o.simulated_fill_price, o.price) - o.price) * p.shares
+            ), 0), 2)
+            FROM v2_positions p JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL""",
+                [mode],
+            ).fetchone()[0]
+            or 0
+        )
+
+        # TP exit cost estimate (sell at bid vs mid)
+        tp_exit_slip = (
+            conn.execute(
+                """SELECT ROUND(COALESCE(SUM(
+                CASE WHEN p.exit_price > 0.90 THEN 0.02
+                     WHEN p.exit_price > 0.50 THEN 0.04
+                     ELSE 0.03 END
+                * p.shares * COALESCE(p.tp_take_pct, 0.75)
+            ), 0), 2)
+            FROM v2_positions p
+            WHERE p.mode = ? AND p.tp_activated = 1 AND p.status = 'closed'""",
+                [mode],
+            ).fetchone()[0]
+            or 0
+        )
+
+        dry_pnl = conn.execute(
+            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status='closed' AND mode=?",
+            [mode],
+        ).fetchone()[0]
+
+        realistic_pnl = round(dry_pnl - entry_slip * 0.4 - tp_exit_slip, 2)
+
+        return {
+            "fill_at_signal": fill_types["at_signal"] or 0,
+            "fill_at_ask": fill_types["at_ask"] or 0,
+            "fill_capped": fill_types["capped"] or 0,
+            "fill_total": total,
+            "fill_limit_pct": round((fill_types["at_signal"] or 0) / total * 100, 1),
+            "entry_slippage_cost": round(entry_slip, 2),
+            "tp_exit_spread_cost": round(tp_exit_slip, 2),
+            "dry_pnl": round(dry_pnl, 2),
+            "realistic_pnl": realistic_pnl,
+            "pnl_haircut_pct": round((dry_pnl - realistic_pnl) / dry_pnl * 100, 1)
+            if dry_pnl
+            else 0,
+        }
+    except Exception:
+        log.warning("Execution quality metrics failed", exc_info=True)
+        return {}
+
+
 @app.get("/api/summary")
 async def summary(mode: str = "dry"):
     """KPIs: P&L, win rate, profit factor, Sharpe, max drawdown, Brier."""
@@ -273,6 +349,8 @@ async def summary(mode: str = "dry"):
                 ).fetchone()[0],
                 2,
             ),
+            # ── Execution quality (#75-77) ──────────────────────────
+            **_execution_quality(conn, mode),
         }
     finally:
         conn.close()
