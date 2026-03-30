@@ -60,7 +60,7 @@ class AsyncStationCollector(AsyncCollector):
                     len(self._metar_cache),
                 )
         except Exception:
-            log.warning("METAR batch fetch failed — continuing with other sources")
+            log.exception("METAR batch fetch failed — continuing with other sources")
             self._metar_cache = {}
 
         # Run the normal per-city collection cycle (IEM/NWS/OM/current + cached METAR)
