@@ -64,6 +64,7 @@
         <div class="card p-4" id="kpi-exp"><div class="card-header">Expectancy</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-latency"><div class="card-header">Latency (avg)</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-slippage"><div class="card-header">Ask Spread Saved</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-realistic-port" style="border: 2px solid #fbbf24"><div class="card-header" style="color:#fbbf24">Realistic Portfolio</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-realistic" style="border: 1px solid #fbbf24"><div class="card-header" style="color:#fbbf24">Realistic P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-haircut"><div class="card-header">Slippage Haircut</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-fill-type"><div class="card-header">Limit Fills</div><div class="kpi-value neutral">—</div></div>
@@ -378,6 +379,7 @@
             ['kpi-exp', fmt(data.expectancy), pnlClass(data.expectancy), '/trade'],
             ['kpi-latency', `${data.avg_latency_ms || 0}ms`, data.avg_latency_ms < 100 ? 'positive' : 'negative', `p95: ${data.p95_latency_ms || 0}ms`],
             ['kpi-slippage', fmt(data.slippage_saved || 0), (data.slippage_saved || 0) > 0 ? 'positive' : 'neutral', `saved on ${data.slippage_orders || 0} orders`],
+            ['kpi-realistic-port', `$${((data.base_bankroll || 2500) + (data.realistic_pnl || 0)).toLocaleString(undefined, {maximumFractionDigits:0})}`, pnlClass(data.realistic_pnl || 0), `ROI: ${data.base_bankroll ? ((data.realistic_pnl || 0) / data.base_bankroll * 100).toFixed(1) : 0}% (dry: ${data.base_bankroll ? (data.dry_pnl / data.base_bankroll * 100).toFixed(1) : 0}%)`],
             ['kpi-realistic', fmt(data.realistic_pnl || 0), pnlClass(data.realistic_pnl || 0), data.dry_pnl ? `dry: ${fmt(data.dry_pnl)}` : ''],
             ['kpi-haircut', data.pnl_haircut_pct ? `-${data.pnl_haircut_pct}%` : '—', data.pnl_haircut_pct > 30 ? 'negative' : 'neutral', `entry: $${data.entry_slippage_cost || 0} + exit: $${data.tp_exit_spread_cost || 0}`],
             ['kpi-fill-type', data.fill_limit_pct ? `${data.fill_limit_pct}%` : '—', data.fill_limit_pct > 30 ? 'positive' : 'neutral', `${data.fill_at_signal || 0} limit / ${data.fill_at_ask || 0} ask / ${data.fill_capped || 0} cap`],
