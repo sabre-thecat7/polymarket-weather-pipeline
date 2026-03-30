@@ -1,7 +1,49 @@
 # Strategy — Current + Pending Analysis
 
-> Updated: 2026-03-26
-> Status: Live strategy validated. Budget split 40/60 (D-0/D-1). 30 audit bugs fixed (wave 7b). V1 collectors disabled. ICON-EU added to Tel Aviv + Ankara. Pending: seasonal bias correction, Kelly edge cap, conformal prediction promotion.
+> Updated: 2026-03-30
+> Status: V2 dry-run active (37 cities, 14 tasks). Realistic P&L +$218 (7 days, adjusted for slippage). 11 audit rounds, 29 bugs fixed. Slippage is #1 live risk — limit orders mandatory. April 3: #67/#68 validation + edge/city review. Market making is key to consistent profitability.
+
+---
+
+## CRITICAL: Live Execution Reality (2026-03-30 Analysis)
+
+**Dry-run P&L is inflated.** Fills at mid price are fiction. Real execution costs:
+
+| Scenario | 7-Day P&L | Portfolio | Return |
+|----------|-----------|-----------|--------|
+| Dry-run (mid fills) | +$850 | $3,376 | +35% |
+| **Realistic (60% limit, 40% ask)** | **+$218** | **$2,744** | **+9.8%** |
+| Worst case (all aggressive) | -$660 | $1,840 | -26% |
+| Best case (all limit fills) | +$803 | $3,303 | +32% |
+
+**Slippage cost**: $1,463 (entry) + $47 (TP exit) = $1,510 total on $5,900 wagered (25.6%).
+
+### Live Execution Rules (MANDATORY before go-live)
+
+| Rule | Why | Config |
+|------|-----|--------|
+| ALL orders via PassiveLimit | Slippage is 22% avg at ask — destroys all edge | `select_algo()` override |
+| YES: accept fills ≤15% above signal | Lotto payoff (5-20x) absorbs 15% slippage | Limit price = signal × 1.15 |
+| NO: accept fills ≤5% above signal | NO margin is thin ($0.45/trade avg) | Limit price = signal × 1.05 |
+| Trail best_bid, not mid | Mid can be manipulated by high asks | `trail_peak` source change |
+| TP sell via LimitWithEscalation | Don't market-sell into thin bids | TP exit routing |
+| Log BBO history | Need real spread data for backtesting | WebSocket → SQLite |
+| Start $500, 5 cities | Prove execution quality before scaling | Phase 2 config |
+
+### What Survives Live Slippage
+
+| Segment | Dry P&L | After Slippage | Survives? |
+|---------|---------|---------------|-----------|
+| YES lotto (<10¢) | +$616 | +$224 | **YES** |
+| YES core (10-50¢) | +$2 | -$88 | **Breakeven** (need data) |
+| NO cheap (<30¢) | +$189 | ~+$100 | **YES** (with TP) |
+| NO mid (30-60¢) | +$75 | ~+$10 | **Thin** |
+| NO expensive (>60¢) | -$15 | -$40 | **NO** |
+
+### TP is Non-Negotiable (even for NO)
+
+TP sell vs Hold to resolution on 81 NO positions: **TP better 81/81 times, saves $604.**
+Even selling at the bid (worse than mid), TP captures gains before adverse binary resolution.
 
 ---
 

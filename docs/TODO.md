@@ -940,6 +940,54 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 
 ---
 
+## Pre-Live: Execution Quality (BLOCKING go-live)
+
+### #74. Log Historical BBO (best bid/ask) — P0
+- **Priority**: CRITICAL — blocks realistic backtesting
+- **Status**: TODO
+- **Problem**: We only store mid prices. Can't simulate live execution without real bid-ask spreads.
+- **Fix**: On every WebSocket price update, store `best_bid` and `best_ask` alongside mid in a new table or extend `market_snapshots`.
+- **Effort**: 1 day
+- **Blocked by**: Nothing — can start now
+
+### #75. Limit-First Execution Routing — P0
+- **Priority**: CRITICAL — aggressive fills lose money (-$660 in 7 days)
+- **Status**: TODO
+- **Problem**: `select_algo()` routes by edge threshold. In live, ALL orders should use PassiveLimit.
+- **Fix**: Override algo selection: YES → limit at signal × 1.15, NO → limit at signal × 1.05. Cancel unfilled after 2h.
+- **Effort**: 1 day
+- **Blocked by**: Nothing
+
+### #76. Trail best_bid Instead of Mid — P1
+- **Priority**: HIGH — mid can be manipulated by fake asks
+- **Status**: TODO
+- **Problem**: `trail_peak` tracks mid price. Someone posts 95¢ ask → mid inflates → TP triggers at wrong level.
+- **Fix**: ExitMonitor and position_manager use `best_bid` from Redis for trail tracking.
+- **Effort**: 0.5 day
+- **Blocked by**: #74 (need BBO in Redis — already there from WebSocket, just need to USE it)
+
+### #77. TP Sell via LimitWithEscalation — P1
+- **Priority**: HIGH — market-selling into thin bids loses 2-4¢/share
+- **Status**: TODO
+- **Problem**: TP exit currently simulates at mid. Live must post limit sell, escalate if unfilled.
+- **Fix**: Route TP exits through OMS → LimitWithEscalation algo → exchange.place_order(side=SELL)
+- **Effort**: 2 days
+- **Blocked by**: #75 (execution routing)
+
+### #78. Raise MIN_EDGE to 10% — P2
+- **Priority**: MEDIUM — 5-10% edge bucket is -$70 (negative PF 0.86)
+- **Status**: PENDING April 3 review (need 14+ days data to confirm)
+- **Evidence**: 167 trades at 5-10% edge, PF 0.86. 10-15% bucket: 197 trades, PF 1.81.
+- **Risk**: May reduce order volume by ~25%. But cuts losing trades.
+
+### #79. Consider Disabling OLS D-0 YES — P2
+- **Priority**: MEDIUM — 10% WR (worse than random 11%), -$132 on 20 trades
+- **Status**: PENDING April 3 review
+- **Evidence**: OLS D-0 overall is -$129. OLS D-0 YES specifically is catastrophic.
+- **Alternative**: Wait for #67 (running max) validation — may fix D-0 accuracy
+
+---
+
 ## Wave 8 — Observability + Deployment
 
 ### #35. Observability — PARTIALLY COMPLETE
