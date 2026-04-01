@@ -4,11 +4,14 @@
 and execution plan. In dry mode, the plan is logged but not sent to CLOB.
 In live mode, the Exchange adapter places the orders.
 
-Selection:
-  size > $200            → IcebergOrder (depth-aware chunking)
-  edge > 8%              → AggressiveTaker (take best ask immediately)
-  edge > 5%              → LimitWithEscalation (mid price, escalate after 60s)
-  else                   → PassiveLimit (bid+1 tick, cancel after 5 min)
+Selection (post-fee update 2026-03-31):
+  MAKER-FIRST: Polymarket charges 5% taker fee on weather markets.
+  Makers pay 0% + earn 25% rebate. All orders default to PassiveLimit.
+  AggressiveTaker DISABLED — never cross the spread (fee destroys edge).
+  LimitWithEscalation still available but escalation capped at mid (not ask).
+
+  size > $200            → IcebergOrder (passive chunks, not aggressive)
+  all other              → PassiveLimit (post at signal price, wait for fill)
 
 All prices rounded to tick size before submission.
 """
@@ -188,9 +191,10 @@ class LimitWithEscalation(ExecutionAlgo):
                 original = size / mid if mid > 0 else 0
 
                 if filled < original * 0.5:
-                    # Not filled enough — escalate to ask
+                    # Not filled enough — escalate to mid+1tick (stay maker, never cross ask).
+                    # Post fee update: crossing to ask = 5% taker fee, destroys edge.
                     await exchange.cancel_order(resp["orderID"])
-                    escalated_price = round_to_tick(ask) if ask > 0 else mid
+                    escalated_price = round_to_tick(min(mid + DEFAULT_TICK, ask - DEFAULT_TICK))
                     remaining = size - (filled * mid)
                     if remaining > ICEBERG_MIN_CHUNK_USD:
                         resp2 = await exchange.place_order(
@@ -476,13 +480,15 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
             )
             return LimitWithEscalation()
 
-        # ≤2% — spread is tight, pay it
-        return AggressiveTaker()
+        # ≤2% — spread is tight, but taker fee (5% weather) still applies.
+        # Post at mid instead of crossing. Maker = 0% fee + 25% rebate.
+        return LimitWithEscalation()
 
-    # No book data — fall back to edge-based selection
+    # No book data — default to passive (maker-first policy post fee update)
     edge = abs(order.get("edge", 0))
     if edge > EDGE_AGGRESSIVE:
-        return AggressiveTaker()
+        # Was AggressiveTaker — disabled post fee update. Use limit instead.
+        return LimitWithEscalation()
 
     if edge > EDGE_LIMIT_ESCALATION:
         return LimitWithEscalation()
