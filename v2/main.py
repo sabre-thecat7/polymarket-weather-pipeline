@@ -43,6 +43,54 @@ from v2.sync_bridge import SyncBridge
 log = logging.getLogger(__name__)
 
 
+def _cleanup_stale_orders():
+    """Cancel orphaned orders left in non-terminal state from a previous run.
+
+    On restart, orders in 'new', 'sent', or 'acked' state have no backing CLOB
+    order — the exchange state was lost when the process died. Mark them cancelled
+    so the dedup index doesn't block new orders for the same position.
+    """
+    import sqlite3
+    from datetime import datetime, timezone
+
+    conn = sqlite3.connect(config.DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    now = datetime.now(timezone.utc).isoformat()
+
+    stale_statuses = ("new", "sent", "acked")
+    cursor = conn.execute(
+        f"SELECT id, city, market_date, bucket, side, status, mode FROM v2_orders "
+        f"WHERE status IN ({','.join('?' for _ in stale_statuses)})",
+        stale_statuses,
+    )
+    stale = cursor.fetchall()
+
+    if not stale:
+        log.info("Startup cleanup: no stale orders found")
+        return
+
+    ids = [row[0] for row in stale]
+    conn.execute(
+        f"UPDATE v2_orders SET status = 'cancelled', updated_at = ? "
+        f"WHERE id IN ({','.join('?' for _ in ids)})",
+        [now, *ids],
+    )
+    conn.commit()
+    conn.close()
+
+    for row in stale:
+        log.info(
+            "Startup cleanup: cancelled stale %s order #%d (%s %s %s %s)",
+            row[5],
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+        )
+    log.info("Startup cleanup: %d stale orders cancelled", len(stale))
+
+
 async def _heartbeat_loop(redis):
     """Write a heartbeat timestamp to Redis every 30s."""
     from datetime import datetime, timezone
@@ -181,6 +229,15 @@ async def main(
     """V2 event loop. Runs alongside V1 scheduler.py."""
     config.setup_logging()
     log.info("V2 process starting...")
+
+    # 0. Clean up stale orders from previous run (#5 Gate 3).
+    # On restart, any orders left in 'new', 'sent', or 'acked' status are orphaned —
+    # the CLOB state is gone but our DB still thinks they're active. Cancel them so
+    # the dedup index doesn't block new orders for the same (city, date, bucket, side).
+    try:
+        _cleanup_stale_orders()
+    except Exception:
+        log.exception("Stale order cleanup failed (non-fatal)")
 
     # 1. Hydrate Redis from SQLite (sync, one-time)
     log.info("Hydrating Redis from SQLite...")

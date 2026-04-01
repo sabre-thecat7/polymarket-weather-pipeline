@@ -1,14 +1,14 @@
 # Polymarket Weather Trading — Complete Pre-Live TODO
 
-> Updated: 2026-03-26
-> Status: Phase 0-1 COMPLETE → V2 Build-Out (Waves 6-9) → Go Live
-> Goal: V2 execution layer with region routing, then small-scale live test, then scale up.
+> Updated: 2026-03-31
+> Status: V2 validation running (#34, 9 days). Go-live Apr 7 ($500, 5 cities).
+> Goal: Pass Gates 1-3 → Phase 2 live pilot → scale to $2K/10 cities Apr 17.
 >
-> **Signal pipeline**: PROVEN. +$31.7K dry P&L, 1,083 resolved, 35 cities.
-> **Execution pipeline**: V2 Wave 7 COMPLETE. #34 validation running ($2.5K, 131 open, 138 closed, +$15 realized).
-> **Current phase**: Wave 7b audit fixes (22 items: #47-68) → then resume #34 validation
-> **BLOCKER**: V2 stalled 28h — Open-Meteo 429 rate limits (#47). Must fix before anything else.
-> **δ calibration**: NYC only (δ=0.500). 24 cities on default δ=0.15. INTL ~5-6 days to calibrate, US ~14 days.
+> **V2 dry-run**: 38 cities, 766 closed, +$982 dry / +$260 realistic P&L, 68.9% WR, PF 1.57.
+> **Post-fix (Mar 28+)**: 303 trades, 75.6% WR, PF 1.70, +$425 dry / +$168 realistic.
+> **R1 refactor**: V1 scheduler slimmed to 3 data jobs. V2 handles all trading.
+> **Moscow onboarded**: City #38, T3, 100% backtest HR (64 dates, 0.80°C MAE).
+> **Next**: Gate 1 Apr 3, Gate 2 Apr 6, GO LIVE Apr 7. AT2 auto-tier in planning.
 
 ---
 
@@ -1048,11 +1048,30 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 
 ---
 
-## Wave 10 — Market Making (Backlog, research phase)
+## Wave 7c — Pre-Live (Apr 3-7)
+
+### Completed (2026-03-31)
+- [x] **#5 Stale order cleanup** — `v2/main.py:_cleanup_stale_orders()`. Cancels orphaned new/sent/acked on restart.
+- [x] **#7 CITY_ALLOCATIONS rebalance** — 38 cities sum=1.00. Trimmed losers, zero tier changes.
+- [x] **Moscow onboarded (#38)** — 12 models, T3, 100% backtest HR, all backfills done.
+- [x] **R1 V1 scheduler slim** — 5 redundant jobs disabled. WU + portfolio_sim remain.
+- [x] **5 bad WU rows fixed** — Houston/Austin/Denver/LA/SF °C→°F corrected.
+- [x] **MM design doc** — `docs/MARKET_MAKING_DESIGN.md` (13 sections).
+
+### Pending
+- [ ] **#6 Redemption pipeline test** — `python -m trading.redeem --execute`. Deferred, needs discussion.
+- [x] **AT2 Auto-tier script** — `scripts/auto_tier.py`. Built + tested (16 tests, 72 regression). Wired into Sunday trainer loop. Seeded from config.
+- [ ] **Gate 1 review (Apr 3)** — #67/#68 validation, city kills (London/Miami), yes_edge_5_10 kill.
+- [ ] **Gate 2 review (Apr 6)** — BBO analysis, slippage, conformal/CQR decision.
+- [ ] **Gate 3 + GO LIVE (Apr 7)** — $500, 5 cities, 10 days.
+
+---
+
+## Wave 10 — Market Making (Design complete, implementation Apr 13+)
 
 ### #73. Weather Market Making on Polymarket
-- **Priority**: LOW — research and planning only. Not implementing from scratch.
-- **Status**: BACKLOG — evaluate after V2 go-live stable
+- **Priority**: MEDIUM — design doc complete (`docs/MARKET_MAKING_DESIGN.md`), BBO data collecting.
+- **Status**: MM1 BBO analysis Apr 6, MM2 dry-run Apr 13, MM4 live Apr 27.
 - **Rationale**:
   - We have better fair value estimates than anyone (37 cities, 11 NWP models, XGB, running max)
   - Currently paying the spread as a taker (14% avg slippage on thin weather books)

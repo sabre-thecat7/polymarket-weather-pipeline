@@ -490,4 +490,25 @@ async def trainer_loop(redis, bus, model_server=None):
         except Exception:
             log.exception("Conformal calibration failed (non-fatal)")
 
+        # ── Auto-tier: weekly on Sunday (after XGB full retrain + conformal) ──
+        if is_retrain_day:
+            try:
+                from scripts.auto_tier import evaluate
+
+                changes = await asyncio.to_thread(evaluate, False)
+                actions = [c for c in changes if c["action"] != "held"]
+                n_demoted = sum(1 for c in actions if "demot" in c["action"])
+                n_promoted = sum(1 for c in actions if c["action"] == "promoted")
+                n_suggested = sum(1 for c in actions if c["action"] == "suggested")
+                n_killed = sum(1 for c in actions if c["action"] == "killed")
+                log.info(
+                    "Auto-tier: %d demotions, %d promotions, %d suggested, %d kills",
+                    n_demoted,
+                    n_promoted,
+                    n_suggested,
+                    n_killed,
+                )
+            except Exception:
+                log.exception("Auto-tier evaluation failed (non-fatal)")
+
         await asyncio.sleep(v2cfg.TRAINER_INTERVAL)

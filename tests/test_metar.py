@@ -52,7 +52,7 @@ class TestMetarParsing:
         stations = [
             cfg["primary_station"] for cfg in config.CITIES.values() if cfg.get("primary_station")
         ]
-        assert len(stations) == 37
+        assert len(stations) == len(config.CITIES)  # dynamic — survives new city additions
         assert "KLGA" in stations  # US
         assert "EGLC" in stations  # UK
         assert "LTBA" in stations  # Istanbul

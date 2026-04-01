@@ -896,6 +896,80 @@ def check_live_positions(conn, issues):
         issues.append(("WARN", f"Live trading check error: {e}"))
 
 
+def check_auto_tier(conn, issues):
+    """Check auto-tier status: pending promotions, recent kills, last run."""
+    _section("AUTO-TIER")
+
+    try:
+        # Check if tier_overrides exists
+        tables = [
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('tier_overrides', 'tier_audit_log')"
+            ).fetchall()
+        ]
+
+        if "tier_overrides" not in tables:
+            print("  tier_overrides table not found — run: python -m scripts.auto_tier --seed")
+            issues.append(("WARN", "Auto-tier not initialized"))
+            return
+
+        # Pending promotions (action='suggested')
+        pending = conn.execute(
+            "SELECT city, new_tier, pf, wr, trades FROM tier_audit_log "
+            "WHERE action = 'suggested' AND applied_at >= datetime('now', '-14 days') "
+            "ORDER BY applied_at DESC"
+        ).fetchall()
+
+        if pending:
+            print(f"  ⚠ {len(pending)} PENDING PROMOTIONS (need human confirmation):")
+            for city, new_tier, pf, wr, trades in pending:
+                print(
+                    f"    → {city}: promote to {new_tier} (PF={pf:.2f}, WR={wr:.1f}%, {trades} trades)"
+                )
+            issues.append(("WARN", f"{len(pending)} auto-tier promotions pending confirmation"))
+        else:
+            print("  No pending promotions")
+
+        # Recent kills
+        kills = conn.execute(
+            "SELECT city, applied_at FROM tier_audit_log "
+            "WHERE action = 'killed' AND applied_at >= datetime('now', '-7 days') "
+            "ORDER BY applied_at DESC"
+        ).fetchall()
+        if kills:
+            print(f"  {len(kills)} cities killed this week:")
+            for city, ts in kills:
+                print(f"    ✗ {city} (killed {ts[:10]})")
+
+        # Recent demotions
+        demotions = conn.execute(
+            "SELECT COUNT(*) FROM tier_audit_log "
+            "WHERE action IN ('demoted', 'emergency_demoted') AND applied_at >= datetime('now', '-7 days')"
+        ).fetchone()[0]
+        if demotions:
+            print(f"  {demotions} demotions this week")
+
+        # Last auto-tier run
+        last_run = conn.execute("SELECT MAX(applied_at) FROM tier_audit_log").fetchone()[0]
+        if last_run:
+            print(f"  Last auto-tier run: {last_run[:16]}")
+        else:
+            print("  No auto-tier runs yet")
+
+        # Tier distribution
+        tiers = conn.execute(
+            "SELECT tier, COUNT(*) FROM tier_overrides GROUP BY tier ORDER BY tier"
+        ).fetchall()
+        if tiers:
+            dist = ", ".join(f"{t}: {n}" for t, n in tiers)
+            print(f"  Current distribution: {dist}")
+
+    except Exception as e:
+        print(f"  Auto-tier check failed: {e}")
+        issues.append(("WARN", f"Auto-tier check error: {e}"))
+
+
 def check_health():
     issues = []
 
@@ -914,6 +988,7 @@ def check_health():
         check_new_markets(conn, issues)
         check_order_health(conn, issues)
         check_live_positions(conn, issues)
+        check_auto_tier(conn, issues)
     finally:
         conn.close()
 

@@ -967,6 +967,78 @@ genuinely uninformative and should be dropped permanently.
 
 ---
 
+## Conformal/CQR Promotion Plan (2026-03-30 Analysis)
+
+**Status**: Shadow mode. 5 resolved dates. Check again **April 6** (10+ resolved dates needed).
+
+### What's Working
+- **OLS Conformal width predicts WR**: tight (<1.5°) = 81.3% WR, wide (6+°) = 73.2% WR, 8× avg P&L difference
+- **CQR medium band** (0.5-1.0 adj) = 80.6% WR, +$419 P&L. Sweet spot for XGBoost.
+- Both are per-region (US/INTL), not global.
+
+### What's Not Working
+- **CQR tight band** (<0.5 adj) = 73% WR, **-$71 P&L**. XGBoost overconfident when narrow.
+- **Conformal useless for lottos** — tail events outside any reasonable interval. Zero lotto wins in any conformal band.
+- **5 new US cities** (AUS/DEN/HOU/LA/SF) have broken conformal widths (12-32°F) because OLS MAE is 5-11°F. Conformal is correct — model is genuinely bad. Need ~150 samples (est. May 2026).
+
+### Promotion Steps (when data supports)
+1. **Conformal trade filter** — only trade when `conformal_width < threshold` (US: <6°F, INTL: <3°C). Cuts low-confidence trades.
+2. **Kelly sizing by conformal width** — scale position size by `1/conformal_width`. Narrow = big bet, wide = small.
+3. **CQR medium-band filter** — only trade XGB signals in 0.5-1.0 CQR band. Skip tight (overconfident) and wide (uncertain).
+4. **Per-city conformal for NYC/MIA/ATL** — these have enough samples (188+). Conformal adds value by identifying which specific predictions to trust, even though the model itself won't dramatically improve.
+
+### XGBoost Regional CQR
+- **XGB-US**: 586 cal points, CQR adjustments D-0=1.75°F, D-1=2.86°F
+- **XGB-INTL**: 1,421 cal points, CQR adjustments D-0=0.54°C, D-1=0.62°C
+- Per-city XGB not feasible yet — need ~300+ samples/city, most have 90-106
+- XGB retrains daily (50 warm-start rounds Mon-Sat, full 500 on Sunday)
+- CQR recalibrates every 6h with OLS conformal (trainer loop)
+
+### Timeline
+| Date | Action |
+|------|--------|
+| Apr 6 | 10+ resolved shadow dates → re-run conformal width vs WR analysis |
+| Apr 13 | 14+ dates → enough for conformal sizing backtest |
+| May | New US cities reach 150+ OLS samples → conformal widths normalize |
+| May+ | Per-city XGB feasible for top cities (NYC, Dallas, Chicago at 250+ samples) |
+
+## Auto-Tiering System (AT2, built 2026-03-31)
+
+**Automated weekly city tier evaluation. Concentrates capital on proven winners.**
+
+### Design Decisions
+- **Frequency**: Weekly (Sunday after XGB retrain). 30-day rolling data window.
+- **Scoring**: Fixed thresholds (not percentile). PF + WR + resolved trades.
+- **Human-in-loop**: Demotions/kills auto-applied. Promotions require human confirmation.
+- **Implementation**: `tier_overrides` DB table (runtime, no restart). `config.CITY_ALLOCATIONS` becomes seed/fallback only.
+- **MAE/conformal**: NOT tier inputs. Used separately for per-trade sizing (different layer).
+
+### Thresholds
+
+| Tier | Allocation | PF | WR | Resolved Trades |
+|------|-----------|-----|-----|-----------------|
+| T1 | 8% | ≥2.0 | ≥70% | ≥40 |
+| T2 | 5% | ≥1.5 | ≥65% | ≥25 |
+| T3 | 3% | ≥1.0 | ≥55% | ≥15 |
+| T4 | 2% | <1.0 | — | <15 or new |
+| Kill | 0% | <0.5 | — | ≥20, at T4 for ≥1 week |
+
+### Rules
+- **Demote**: 1 bad week → drop one tier. PF <0.3 with 20+ trades → emergency skip to T4.
+- **Promote**: 2 consecutive passing weeks → suggested (human confirms).
+- **Kill**: PF <0.5 after 20+ trades at T4 → disable trading, keep collecting signals.
+- **Reinstate from kill**: 30 days of positive shadow signal data (paper PF ≥1.0, WR ≥55%) → reinstate at T4.
+- **New city**: Starts T4. Needs 30 days data before promotion eligibility.
+
+### Weekly Analysis Checklist (every Sunday)
+1. Run `python -m scripts.auto_tier --dry-run` — review suggested changes
+2. Check: any promotions pending? Review metrics, confirm or reject.
+3. Check: any kills triggered? Verify P&L data is correct before accepting.
+4. Verify `tier_audit_log` entries match expectations.
+5. Monitor reinstated cities for 2 weeks after reinstatement.
+
+---
+
 ## Not Building (Rejected by Data)
 
 | Strategy | Why Rejected |

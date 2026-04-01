@@ -567,7 +567,15 @@ class SignalEngine:
             return
 
         # City budget — also split by lead (30/70 D-0/D-1)
-        city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+        try:
+            from scripts.auto_tier import get_allocation, get_tier
+
+            city_alloc = get_allocation(city)
+            if get_tier(city) == "kill":
+                log.debug("Skipping killed city %s (auto-tier)", city)
+                return
+        except Exception:
+            city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         city_budget_total = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
         if is_d0:
             city_lead_budget = city_budget_total * D0_BUDGET_PCT

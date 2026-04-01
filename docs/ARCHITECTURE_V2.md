@@ -1072,17 +1072,45 @@ Both log shadow signals to `v2_signals.variant` column. NOT dispatched to OMS. P
 
 **Corrected widths (post-fix)**: London 2.2°C, Paris 2.5°C, NYC 5.6°F, Dallas 2.3°F. XGB CQR INTL adjustments: D-0 0.55 (tightening 45%), D-1 0.65 (tightening 35%) — INTL 1°C buckets need narrower intervals than US 2°F.
 
-### City Coverage (37 cities, updated 2026-03-29)
+### City Coverage (38 cities, updated 2026-03-31)
 
 | Region | Cities | Models | Short-Range | Notes |
 |--------|--------|--------|-------------|-------|
 | US (11) | NYC, Chicago, Dallas, Miami, Atlanta, Seattle, Austin, Denver, Houston, LA, SF | 10-12 | HRRR (hourly) + NBM | HrrrWatcher (#68) monitors 11 cities |
-| Europe (8) | London, Paris, Munich, Milan, Warsaw, Ankara, Tel Aviv, **Istanbul** | 9-12 | icon_eu (Istanbul, Ankara) | Istanbul new 2026-03-29 |
+| Europe (9) | London, Paris, Munich, Milan, Warsaw, Ankara, Tel Aviv, Istanbul, **Moscow** | 9-12 | icon_eu (Istanbul, Ankara, Moscow) | Moscow new 2026-03-31 |
 | APAC (11) | Tokyo, Seoul, Hong Kong, Shanghai, Singapore, Taipei, Beijing, Chengdu, Chongqing, Shenzhen, Wuhan | 9 | None | Global models only |
-| Americas (5) | Toronto, Wellington, Buenos Aires, Sao Paulo, **Mexico City** | 9-11 | None | Mexico City new 2026-03-29 |
-| Oceania (2) | Wellington, Lucknow | 9 | None | |
+| Americas (5) | Toronto, Wellington, Buenos Aires, Sao Paulo, Mexico City | 9-11 | None | |
+| Other (2) | Wellington, Lucknow | 9 | None | |
 
-### V2 Supervised Tasks (14)
+### Auto-Tiering System (AT2, built 2026-03-31)
+
+Automated weekly city tier evaluation. Concentrates capital on proven winners.
+
+```
+scripts/auto_tier.py          — evaluation script (CLI + importable)
+  ├── tier_overrides table    — runtime source of truth (replaces config.CITY_ALLOCATIONS)
+  ├── tier_audit_log table    — audit trail for all tier changes
+  └── evaluate()              — called by trainer_loop every Sunday
+
+Flow:
+  Sunday trainer_loop → OLS refit → XGB retrain → conformal → auto_tier.evaluate()
+    → compute 30-day PF/WR/trades per city
+    → demotions/kills auto-applied to tier_overrides
+    → promotions logged as 'suggested' (human confirms)
+    → tier_audit_log records every change
+
+Runtime read:
+  signals.py:_get_city_tier() → scripts.auto_tier.get_tier(city)
+    → reads tier_overrides DB (cached 60s)
+    → falls back to config.CITY_ALLOCATIONS if table empty/missing
+  signal_engine.py:city_alloc → scripts.auto_tier.get_allocation(city)
+    → same DB-first, config-fallback pattern
+```
+
+Thresholds: T1 (PF≥2.0, WR≥70%, 40+ trades), T2 (≥1.5, ≥65%, 25+), T3 (≥1.0, ≥55%, 15+), T4 (below).
+Kill: PF<0.5 at T4 with 20+ trades. Emergency demote: PF<0.3 → skip to T4.
+
+### V2 Supervised Tasks (15)
 
 ```
 signal_engine      — event-driven signal generation (OLS + XGB)
@@ -1095,7 +1123,7 @@ collector_ensemble — ensemble spread every 6h
 collector_market   — Polymarket bucket prices every 3 min
 hrrr_watcher       — dedicated HRRR fast-poll (20s in HH:35-55, 12-23 UTC)
 sync_bridge        — SQLite → Redis safety net every 60s
-trainer            — OLS refit 6h, XGB daily warm-start, conformal calibration
+trainer            — OLS refit 6h, XGB daily warm-start, conformal calibration, auto-tier (Sunday)
 clob_ws            — Polymarket CLOB WebSocket (real-time BBO)
 ws_refresh         — token subscription refresh every 5 min
 exit_monitor       — real-time TP/resolution on WebSocket price ticks

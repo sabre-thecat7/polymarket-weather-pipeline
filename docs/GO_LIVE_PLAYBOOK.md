@@ -143,6 +143,58 @@ See `docs/FUTURE_VERTICALS.md` for detailed MM design.
 
 ---
 
+## Lotto YES Fill Strategy (CRITICAL for Live P&L)
+
+**Problem**: YES lottos (<10¢) drive 80% of dry-run YES P&L (+$853 from 5 winners, 7.5% WR,
+15-40× payoffs). But lotto books are thin — simulated fills show 10-100% slippage. In live,
+many won't fill at all. Without lotto winners, the system loses its outsized returns.
+
+**Dry-run lotto stats** (67 trades):
+- 5 winners: +$853 (avg +$171 each, entered at 2.5-7.5¢)
+- 62 losers: -$549 (avg -$9 each)
+- Net: **+$304** — but only if fills happen
+
+**Evidence from BBO data**: Lotto buckets (2-8¢) show 5K-33K shares traded daily for
+top cities (NYC, Shanghai, Dallas, Wellington). Volume exists — it's just spread over
+hours, not available instantly at one price.
+
+### Phase 2 Lotto Strategy (Apr 7-17)
+
+| Rule | Rationale |
+|------|-----------|
+| **PassiveLimit only** — post at signal price, wait | No market-taking on thin books. Let the order sit. |
+| **D-0 only** — no D-1 lotto orders | D-0 books have 5-10× more volume than D-1 |
+| **Volume gate** — only if bucket volume > 5,000 shares | Skip illiquid buckets entirely |
+| **Spread entry** — split into 3-5 small orders across price levels | e.g., 5×50 shares at 2.5¢/3¢/3.5¢/4¢/4.5¢ instead of 250 at 3¢ |
+| **Accept 30-50% fill rate** — asymmetric payoff covers it | Even at 30% fills, expected value is positive |
+| **Max $5 per lotto order** — small bets, many shots | Risk $5 to win $100. Need 1 in 20 to break even. |
+
+### Phase 4 Lotto Strategy (May — Market Making)
+
+Post bids at 2-3¢ on lotto buckets where model has edge. If someone sells to you,
+you've filled a lotto position while earning maker rewards. If price rises to 5¢,
+you're up 67% before resolution. This converts the fill problem into a spread-earning
+opportunity. See `docs/MARKET_MAKING_DESIGN.md`.
+
+### Success Metrics
+
+| Metric | Target | Kill |
+|--------|--------|------|
+| Lotto fill rate | > 30% | < 10% after 10 days |
+| Avg fill slippage | < 30% of signal price | > 50% |
+| Lotto P&L (10 days) | > -$20 (net, including unfilled opportunity cost) | < -$50 |
+| At least 1 lotto winner | Yes | 0 winners + < 30% fill rate → suspend |
+
+### Open Questions (resolve during Phase 2)
+
+- [ ] Does posting limit orders at 3¢ actually fill within 6 hours?
+- [ ] Is spread-entry (multiple price levels) better than single limit?
+- [ ] Do filled lottos have similar WR to dry-run lottos?
+- [ ] What's the optimal time-of-day to post lotto orders? (morning vs afternoon)
+- [ ] Should we cancel unfilled lotto orders after 4 hours and re-price?
+
+---
+
 ## Risk Management for Live
 
 | Risk | Mitigation |

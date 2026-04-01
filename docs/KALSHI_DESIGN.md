@@ -72,51 +72,51 @@ def sign_request(private_key, method: str, path: str) -> dict:
 
 **Market Data (public, no auth required):**
 
-| Endpoint | Method | Purpose |
-|---|---|---|
-| `/events` | GET | List events (filter: `series_ticker`, `status`, `min_close_ts`) |
-| `/events/multivariate` | GET | Multivariate combo events |
-| `/events/{event_ticker}` | GET | Single event + nested markets (`with_nested_markets=true`) |
-| `/events/{event_ticker}/metadata` | GET | Event metadata only |
-| `/markets` | GET | List markets (filter: `series_ticker`, `event_ticker`, `status`, `tickers`, timestamps) |
-| `/markets/{ticker}` | GET | Single market (price, volume, status, strikes, rules) |
-| `/markets/{ticker}/orderbook` | GET | Order book (`depth` param 0-100, 0=all levels) |
-| `/markets/trades` | GET | Public trades across markets |
-| `/series/{series_ticker}` | GET | Series metadata |
-| `/series/{series_ticker}/markets/{ticker}/candlesticks` | GET | OHLC candles (1m, 60m, 1440m) |
+| Endpoint                                                | Method | Purpose                                                                                 |
+| ------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------- |
+| `/events`                                               | GET    | List events (filter: `series_ticker`, `status`, `min_close_ts`)                         |
+| `/events/multivariate`                                  | GET    | Multivariate combo events                                                               |
+| `/events/{event_ticker}`                                | GET    | Single event + nested markets (`with_nested_markets=true`)                              |
+| `/events/{event_ticker}/metadata`                       | GET    | Event metadata only                                                                     |
+| `/markets`                                              | GET    | List markets (filter: `series_ticker`, `event_ticker`, `status`, `tickers`, timestamps) |
+| `/markets/{ticker}`                                     | GET    | Single market (price, volume, status, strikes, rules)                                   |
+| `/markets/{ticker}/orderbook`                           | GET    | Order book (`depth` param 0-100, 0=all levels)                                          |
+| `/markets/trades`                                       | GET    | Public trades across markets                                                            |
+| `/series/{series_ticker}`                               | GET    | Series metadata                                                                         |
+| `/series/{series_ticker}/markets/{ticker}/candlesticks` | GET    | OHLC candles (1m, 60m, 1440m)                                                           |
 
 **Portfolio (auth required):**
 
-| Endpoint | Method | Purpose |
-|---|---|---|
-| `/portfolio/orders` | POST | Place order |
-| `/portfolio/orders` | GET | List orders (filter: `ticker`, `status`) |
-| `/portfolio/orders/batched` | POST | Batch create (max 20 per request) |
-| `/portfolio/orders/batched` | DELETE | Batch cancel |
-| `/portfolio/orders/{order_id}` | GET | Single order |
-| `/portfolio/orders/{order_id}` | DELETE | Cancel order |
-| `/portfolio/orders/{order_id}/amend` | POST | Amend price/quantity |
-| `/portfolio/orders/{order_id}/decrease` | POST | Reduce quantity |
-| `/portfolio/orders/{order_id}/queue_position` | GET | Queue position |
-| `/portfolio/positions` | GET | Current positions |
-| `/portfolio/settlements` | GET | Resolved positions + P&L |
-| `/portfolio/balance` | GET | Balance in cents |
-| `/portfolio/fills` | GET | Trade fills (matched orders) |
-| `/portfolio/summary/total_resting_order_value` | GET | Total resting value (FCM only) |
-| `/portfolio/subaccounts` | POST | Create subaccount (max 32) |
+| Endpoint                                       | Method | Purpose                                  |
+| ---------------------------------------------- | ------ | ---------------------------------------- |
+| `/portfolio/orders`                            | POST   | Place order                              |
+| `/portfolio/orders`                            | GET    | List orders (filter: `ticker`, `status`) |
+| `/portfolio/orders/batched`                    | POST   | Batch create (max 20 per request)        |
+| `/portfolio/orders/batched`                    | DELETE | Batch cancel                             |
+| `/portfolio/orders/{order_id}`                 | GET    | Single order                             |
+| `/portfolio/orders/{order_id}`                 | DELETE | Cancel order                             |
+| `/portfolio/orders/{order_id}/amend`           | POST   | Amend price/quantity                     |
+| `/portfolio/orders/{order_id}/decrease`        | POST   | Reduce quantity                          |
+| `/portfolio/orders/{order_id}/queue_position`  | GET    | Queue position                           |
+| `/portfolio/positions`                         | GET    | Current positions                        |
+| `/portfolio/settlements`                       | GET    | Resolved positions + P&L                 |
+| `/portfolio/balance`                           | GET    | Balance in cents                         |
+| `/portfolio/fills`                             | GET    | Trade fills (matched orders)             |
+| `/portfolio/summary/total_resting_order_value` | GET    | Total resting value (FCM only)           |
+| `/portfolio/subaccounts`                       | POST   | Create subaccount (max 32)               |
 
 **Other:**
 
-| Endpoint | Method | Purpose |
-|---|---|---|
-| `/exchange/status` | GET | Exchange operational status |
-| `/exchange/schedule` | GET | Trading schedule |
-| `/api_keys` | GET/POST | Manage API keys |
-| `/api_keys/generate` | POST | Auto-generate RSA key pair |
-| `/account/limits` | GET | Rate limit tier info |
-| `/historical/fills` | GET | Fills before cutoff |
-| `/historical/orders` | GET | Orders before cutoff |
-| `/historical/markets` | GET | Archived markets |
+| Endpoint              | Method   | Purpose                     |
+| --------------------- | -------- | --------------------------- |
+| `/exchange/status`    | GET      | Exchange operational status |
+| `/exchange/schedule`  | GET      | Trading schedule            |
+| `/api_keys`           | GET/POST | Manage API keys             |
+| `/api_keys/generate`  | POST     | Auto-generate RSA key pair  |
+| `/account/limits`     | GET      | Rate limit tier info        |
+| `/historical/fills`   | GET      | Fills before cutoff         |
+| `/historical/orders`  | GET      | Orders before cutoff        |
+| `/historical/markets` | GET      | Archived markets            |
 
 ### WebSocket (Full Spec)
 
@@ -130,19 +130,19 @@ def sign_request(private_key, method: str, path: str) -> dict:
 
 **Channels (11 total):**
 
-| Channel | Auth | Purpose |
-|---|---|---|
-| `orderbook_delta` | yes | Snapshot + incremental book updates |
-| `ticker` | no | Price/volume/OI updates (reactive, not interval) |
-| `trade` | no | Public trade feed |
-| `fill` | yes | User fill notifications |
-| `user_orders` | yes | Order status changes (resting/canceled/executed) |
-| `market_lifecycle_v2` | no | Market creation/activation/determination/settlement |
-| `market_positions` | yes | Position changes |
-| `communications` | yes | RFQ/quote notifications |
-| `order_group_updates` | yes | Order group state changes |
-| `multivariate_market_lifecycle` | no | Combo market lifecycle |
-| `multivariate` | no | Multivariate event lookups |
+| Channel                         | Auth | Purpose                                             |
+| ------------------------------- | ---- | --------------------------------------------------- |
+| `orderbook_delta`               | yes  | Snapshot + incremental book updates                 |
+| `ticker`                        | no   | Price/volume/OI updates (reactive, not interval)    |
+| `trade`                         | no   | Public trade feed                                   |
+| `fill`                          | yes  | User fill notifications                             |
+| `user_orders`                   | yes  | Order status changes (resting/canceled/executed)    |
+| `market_lifecycle_v2`           | no   | Market creation/activation/determination/settlement |
+| `market_positions`              | yes  | Position changes                                    |
+| `communications`                | yes  | RFQ/quote notifications                             |
+| `order_group_updates`           | yes  | Order group state changes                           |
+| `multivariate_market_lifecycle` | no   | Combo market lifecycle                              |
+| `multivariate`                  | no   | Multivariate event lookups                          |
 
 **Subscribe command:**
 ```json
@@ -227,12 +227,12 @@ def sign_request(private_key, method: str, path: str) -> dict:
 
 ### Rate Limits
 
-| Tier | Reads/sec | Writes/sec | Qualification |
-|---|---|---|---|
-| Basic | 20 | 10 | Auto on signup |
-| Advanced | 30 | 30 | Apply via typeform |
-| Premier | 100 | 100 | 3.75% of exchange volume/month + technical review |
-| Prime | 400 | 400 | 7.5% of exchange volume/month + technical review |
+| Tier     | Reads/sec | Writes/sec | Qualification                                     |
+| -------- | --------- | ---------- | ------------------------------------------------- |
+| Basic    | 20        | 10         | Auto on signup                                    |
+| Advanced | 30        | 30         | Apply via typeform                                |
+| Premier  | 100       | 100        | 3.75% of exchange volume/month + technical review |
+| Prime    | 400       | 400        | 7.5% of exchange volume/month + technical review  |
 
 **Write-limited endpoints only:** CreateOrder, CancelOrder, AmendOrder, DecreaseOrder, BatchCreate, BatchCancel.
 Batch ops: each order = 1 tx, except BatchCancel where each cancel = 0.2 tx.
@@ -242,18 +242,18 @@ Batch ops: each order = 1 tx, except BatchCancel where each cancel = 0.2 tx.
 
 **Formula:** `fee = ceil(rate * C * P * (1 - P))` where C = contracts, P = price in dollars.
 
-| Rate | Taker | Maker |
-|---|---|---|
-| Multiplier | 0.07 | 0.0175 |
+| Rate       | Taker | Maker  |
+| ---------- | ----- | ------ |
+| Multiplier | 0.07  | 0.0175 |
 
-| Price | Taker/contract | Maker/contract | % of stake |
-|---|---|---|---|
-| 5¢ (lotto) | 0.33¢ | 0.08¢ | 6.7% / 1.7% |
-| 10¢ | 0.63¢ | 0.16¢ | 6.3% / 1.6% |
-| 25¢ | 1.31¢ | 0.33¢ | 5.3% / 1.3% |
-| 50¢ (max) | 1.75¢ | 0.44¢ | 3.5% / 0.9% |
-| 75¢ | 1.31¢ | 0.33¢ | 1.8% / 0.4% |
-| 90¢ | 0.63¢ | 0.16¢ | 0.7% / 0.2% |
+| Price      | Taker/contract | Maker/contract | % of stake  |
+| ---------- | -------------- | -------------- | ----------- |
+| 5¢ (lotto) | 0.33¢          | 0.08¢          | 6.7% / 1.7% |
+| 10¢        | 0.63¢          | 0.16¢          | 6.3% / 1.6% |
+| 25¢        | 1.31¢          | 0.33¢          | 5.3% / 1.3% |
+| 50¢ (max)  | 1.75¢          | 0.44¢          | 3.5% / 0.9% |
+| 75¢        | 1.31¢          | 0.33¢          | 1.8% / 0.4% |
+| 90¢        | 0.63¢          | 0.16¢          | 0.7% / 0.2% |
 
 **Key fee details:**
 - Inverted U-shaped curve: max fee at 50¢, drops toward 1¢ and 99¢
@@ -420,14 +420,14 @@ Other Weather Series:
 
 ### NWS Station Mapping (confirmed from CFTC filings + help docs)
 
-| City | Series | NWS CLI Station | Station ID | Notes |
-|---|---|---|---|---|
-| NYC | KXHIGHNY | Central Park | KNYC | **Different from Polymarket (KLGA)** — highest risk |
-| Chicago | KXHIGHCHI | Midway Airport | KMDW | Polymarket uses O'Hare (KORD) — verify |
-| Miami | KXHIGHMIA | Miami Intl | KMIA | Same as Polymarket |
-| Austin | KXHIGHAUS | Bergstrom Intl | KAUS | N/A (not on Polymarket) |
-| Los Angeles | KXHIGHLAX | LAX area | KLAX | N/A (not on Polymarket) |
-| Denver | KXHIGHDEN | Denver Intl | KDEN | N/A (not on Polymarket) |
+| City        | Series    | NWS CLI Station | Station ID | Notes                                               |
+| ----------- | --------- | --------------- | ---------- | --------------------------------------------------- |
+| NYC         | KXHIGHNY  | Central Park    | KNYC       | **Different from Polymarket (KLGA)** — highest risk |
+| Chicago     | KXHIGHCHI | Midway Airport  | KMDW       | Polymarket uses O'Hare (KORD) — verify              |
+| Miami       | KXHIGHMIA | Miami Intl      | KMIA       | Same as Polymarket                                  |
+| Austin      | KXHIGHAUS | Bergstrom Intl  | KAUS       | N/A (not on Polymarket)                             |
+| Los Angeles | KXHIGHLAX | LAX area        | KLAX       | N/A (not on Polymarket)                             |
+| Denver      | KXHIGHDEN | Denver Intl     | KDEN       | N/A (not on Polymarket)                             |
 
 **Critical**: NYC uses Central Park (KNYC) vs our LaGuardia (KLGA). Chicago may use Midway
 (KMDW) vs our O'Hare (KORD). These are different stations with different microclimates.
@@ -490,27 +490,27 @@ kalshi_prob["B49"] = model_probs.get("47-48", 0) + model_probs.get("48-49", 0)
 
 ### Comparison
 
-| | NWS CLI (Kalshi) | WU (Polymarket) |
-|---|---|---|
-| Source | NWS Climatological Report | Weather Underground API |
-| Station | City-specific (e.g., Central Park KNYC for NYC) | Airport (e.g., KLGA for NYC) |
-| Timing | Published next morning by local NWS office | Hourly updates, ~45 min lag |
-| API | `api.weather.gov/products/types/CLI` | `api.weather.com/v1/location` |
-| Historical | NCEI archive | Our `wu_daily` table (90+ days) |
-| Divergence | **Can vary 1-2°F from WU — different station, rounding** | — |
+|            | NWS CLI (Kalshi)                                         | WU (Polymarket)                 |
+| ---------- | -------------------------------------------------------- | ------------------------------- |
+| Source     | NWS Climatological Report                                | Weather Underground API         |
+| Station    | City-specific (e.g., Central Park KNYC for NYC)          | Airport (e.g., KLGA for NYC)    |
+| Timing     | Published next morning by local NWS office               | Hourly updates, ~45 min lag     |
+| API        | `api.weather.gov/products/types/CLI`                     | `api.weather.com/v1/location`   |
+| Historical | NCEI archive                                             | Our `wu_daily` table (90+ days) |
+| Divergence | **Can vary 1-2°F from WU — different station, rounding** | —                               |
 
 ### Known Station Pairs (overlapping cities)
 
-| City | Kalshi (NWS CLI) | Polymarket (WU) | Expected divergence |
-|---|---|---|---|
-| NYC | Central Park (KNYC) | LaGuardia (KLGA) | 1-3°F (urban heat island) |
-| Chicago | Midway (KMDW) | O'Hare (KORD) | 1-2°F (different airports, ~15 mi apart) |
-| Miami | Miami Intl (KMIA) | Miami Intl (KMIA) | Low |
-| Dallas | DFW (KDFW) | DFW (KDFW) | Low |
-| Atlanta | Hartsfield (KATL) | Hartsfield (KATL) | Low (verify) |
-| Seattle | SeaTac (KSEA) | SeaTac (KSEA) | Low (verify) |
-| London | Heathrow (EGLL) | Heathrow (EGLL) | Low |
-| Tokyo | NRT/Narita area | NRT/Narita area | Low (verify) |
+| City    | Kalshi (NWS CLI)    | Polymarket (WU)   | Expected divergence                      |
+| ------- | ------------------- | ----------------- | ---------------------------------------- |
+| NYC     | Central Park (KNYC) | LaGuardia (KLGA)  | 1-3°F (urban heat island)                |
+| Chicago | Midway (KMDW)       | O'Hare (KORD)     | 1-2°F (different airports, ~15 mi apart) |
+| Miami   | Miami Intl (KMIA)   | Miami Intl (KMIA) | Low                                      |
+| Dallas  | DFW (KDFW)          | DFW (KDFW)        | Low                                      |
+| Atlanta | Hartsfield (KATL)   | Hartsfield (KATL) | Low (verify)                             |
+| Seattle | SeaTac (KSEA)       | SeaTac (KSEA)     | Low (verify)                             |
+| London  | Heathrow (EGLL)     | Heathrow (EGLL)   | Low                                      |
+| Tokyo   | NRT/Narita area     | NRT/Narita area   | Low (verify)                             |
 
 **Highest-risk cities:**
 - NYC: Central Park vs LaGuardia can differ by 2-3°F (urban heat island, elevation)
@@ -534,11 +534,11 @@ kalshi_prob["B49"] = model_probs.get("47-48", 0) + model_probs.get("48-49", 0)
 
 ## 5. City Overlap
 
-| Category | Count | Cities |
-|---|---|---|
-| **Both exchanges** | 21 | All current Polymarket cities |
-| **Kalshi-only US** | 20 | Austin*, Boston, Charlotte, Denver*, Detroit, Houston*, Jacksonville, Las Vegas, Los Angeles*, Minneapolis, Nashville, New Orleans, Oklahoma City, Philadelphia, Phoenix, San Antonio, San Francisco*, Tampa, Washington DC, Aurora |
-| **Total Kalshi** | 44 | 29 US + 15 INTL |
+| Category           | Count | Cities                                                                                                                                                                                                                              |
+| ------------------ | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Both exchanges** | 21    | All current Polymarket cities                                                                                                                                                                                                       |
+| **Kalshi-only US** | 20    | Austin*, Boston, Charlotte, Denver*, Detroit, Houston*, Jacksonville, Las Vegas, Los Angeles*, Minneapolis, Nashville, New Orleans, Oklahoma City, Philadelphia, Phoenix, San Antonio, San Francisco*, Tampa, Washington DC, Aurora |
+| **Total Kalshi**   | 44    | 29 US + 15 INTL                                                                                                                                                                                                                     |
 
 *Already in our system (Polymarket new cities added Mar 24)
 
@@ -686,35 +686,35 @@ kalshi_prob["B49"] = model_probs.get("47-48", 0) + model_probs.get("48-49", 0)
 
 ## 7. Key Differences from Polymarket Integration
 
-| Concern | Polymarket (current) | Kalshi (new) |
-|---|---|---|
-| Regulation | Unregulated (crypto) | CFTC-regulated DCM |
-| Wallet | Crypto (Rabby, proxy/Safe) | USD bank account (ACH/wire) |
-| Order signing | EIP-712 typed data | RSA-PSS (SHA256) |
-| Auth headers | POLY_API_KEY + signature | 3 headers (key, timestamp, signature) |
-| Redemption | CTF contract call via Relayer | Auto-settled (no action needed) |
-| Interest | 0% on deposited funds | 4% on deposited funds |
-| Resolution source | WU API (hourly, ~45 min lag) | NWS CLI (next morning) |
-| Resolution station | Airport (KLGA for NYC) | City-specific (Central Park for NYC) |
-| Bracket count | Variable (~9 per city-date) | Fixed (6 per city-date) |
-| Bracket width | Variable (2°F typical) | 2°F center + unbounded edges |
-| Fees | None (free trading) | Taker 7%, Maker 1.75% of P(1-P) |
-| Min size | 5 shares | 1 contract |
-| Max open orders | Unlimited | 200,000 |
-| Position limit | None | $25K per event |
-| Batch orders | Not available | Max 20 per batch |
-| Order amend | Cancel + replace | Native amend endpoint |
-| Order types | GTC only | GTC, FOK, IOC, post_only, reduce_only |
-| Price format | Cents (integer) | Fixed-point dollars (string, up to 6 decimals) |
-| Orderbook | Full book (bids + asks) | Bids only (asks derived: 1.00 - no_bid) |
-| WebSocket | CLOB WS (different protocol) | Standard WS with JSON commands |
-| Subpenny pricing | No | Yes (tapered_deci_cent markets: $0.001 ticks) |
-| Subaccounts | No | Up to 32 per user |
-| Demo env | No | Full demo at demo-api.kalshi.co |
-| SDK | py-clob-client (custom) | kalshi_python_sync / kalshi_python_async |
-| DST handling | Market timezone per city | "Local Standard Time" — 1hr offset during DST |
-| Market launch | Variable | 10 AM local D-1 |
-| Cities | 21 (+ 10 new) | 44 (29 US + 15 INTL) |
+| Concern            | Polymarket (current)          | Kalshi (new)                                   |
+| ------------------ | ----------------------------- | ---------------------------------------------- |
+| Regulation         | Unregulated (crypto)          | CFTC-regulated DCM                             |
+| Wallet             | Crypto (Rabby, proxy/Safe)    | USD bank account (ACH/wire)                    |
+| Order signing      | EIP-712 typed data            | RSA-PSS (SHA256)                               |
+| Auth headers       | POLY_API_KEY + signature      | 3 headers (key, timestamp, signature)          |
+| Redemption         | CTF contract call via Relayer | Auto-settled (no action needed)                |
+| Interest           | 0% on deposited funds         | 4% on deposited funds                          |
+| Resolution source  | WU API (hourly, ~45 min lag)  | NWS CLI (next morning)                         |
+| Resolution station | Airport (KLGA for NYC)        | City-specific (Central Park for NYC)           |
+| Bracket count      | Variable (~9 per city-date)   | Fixed (6 per city-date)                        |
+| Bracket width      | Variable (2°F typical)        | 2°F center + unbounded edges                   |
+| Fees               | None (free trading)           | Taker 7%, Maker 1.75% of P(1-P)                |
+| Min size           | 5 shares                      | 1 contract                                     |
+| Max open orders    | Unlimited                     | 200,000                                        |
+| Position limit     | None                          | $25K per event                                 |
+| Batch orders       | Not available                 | Max 20 per batch                               |
+| Order amend        | Cancel + replace              | Native amend endpoint                          |
+| Order types        | GTC only                      | GTC, FOK, IOC, post_only, reduce_only          |
+| Price format       | Cents (integer)               | Fixed-point dollars (string, up to 6 decimals) |
+| Orderbook          | Full book (bids + asks)       | Bids only (asks derived: 1.00 - no_bid)        |
+| WebSocket          | CLOB WS (different protocol)  | Standard WS with JSON commands                 |
+| Subpenny pricing   | No                            | Yes (tapered_deci_cent markets: $0.001 ticks)  |
+| Subaccounts        | No                            | Up to 32 per user                              |
+| Demo env           | No                            | Full demo at demo-api.kalshi.co                |
+| SDK                | py-clob-client (custom)       | kalshi_python_sync / kalshi_python_async       |
+| DST handling       | Market timezone per city      | "Local Standard Time" — 1hr offset during DST  |
+| Market launch      | Variable                      | 10 AM local D-1                                |
+| Cities             | 21 (+ 10 new)                 | 44 (29 US + 15 INTL)                           |
 
 ---
 
@@ -959,3 +959,29 @@ CREATE TABLE nws_daily (
 5. **Subpenny pricing**: If weather markets use `tapered_deci_cent`, our 1-cent price
    grid assumption breaks. Need to check `price_level_structure` per market and adapt
    order pricing logic.
+
+ Here's the session summary for continuity:                                                                                                                                                                                
+                                                                                                                                                                                                                          
+  Session Summary (Mar 27-30, 2026)                                                                                                                                                                                         
+                                                                                                                                                                                                                            
+  Built: #68 HRRR Watcher, #67 Running Max, #74 BBO Logger, #75-77 Execution Routing (limit-first, trail bid, TP at bid), V2 METAR batch (37 cities), Open-Meteo current weather (INTL), Safety fallback TP (hold removed), 
+  Istanbul + Mexico City onboarded, Conformal calibration fixed, Dashboard realistic P&L metrics.                                                                                                                           
+                                                                                                                                                                                                                            
+  Fixed: 30 bugs across 13 audit rounds.                                                                                                                                                                                    
+   
+  Performance: $352 realistic P&L on $2,500 (14.1% return, 7 days). Dry fiction is $973 — 64% haircut from slippage.                                                                                                        
+                                                                                                                                                                                                                          
+  Kalshi Research: Complete (961-line design doc). Station divergence study done — NYC/Chicago need separate NWS model. Same-station cities (Miami, Atlanta, Seattle, Dallas) ready in 1-2 weeks.                           
+                                                                                                                                                                                                                          
+  Key docs created/updated:                                                                                                                                                                                                 
+  - docs/GO_LIVE_PLAYBOOK.md — 21 pre-live checks across 3 gates                                                                                                                                                          
+  - docs/FUTURE_VERTICALS.md — expansion plan + pre-build playbook                                                                                                                                                          
+  - docs/SESSION_2026-03-27_30.md — all 30 bugs with file:line                                                                                                                                                            
+  - docs/KALSHI_DESIGN.md — full API research (961 lines)                                                                                                                                                                   
+  - docs/CHANGELOG.md — detailed tabular format for Mar 29-30                                                                                                                                                               
+  - docs/STRATEGY_NEXT.md — live execution reality section                                                                                                                                                                  
+  - docs/TODO.md — pre-live items #74-79                                                                                                                                                                                    
+                                                                                                                                                                                                                            
+  What's next: Wait for data (BBO history, #67/#68 dual logs, post-fix execution). April 3: Gate 1 review. April 6: Gate 2 (BBO analysis). April 7: Go live ($500, 5 cities).                                               
+                                                                                                                                                                                                                            
+  15 supervised tasks running: signal_engine, model_reload, heartbeat, position_lifecycle, 4 collectors, hrrr_watcher, sync_bridge, trainer, clob_ws, ws_refresh, exit_monitor, bbo_logger.   

@@ -1,3 +1,77 @@
+# Phase: AT2 — Auto-Tiering System
+Mode: batch
+Started: 2026-03-31
+Last updated: 2026-03-31
+
+---
+
+## Story 1: Tier Overrides Table + Runtime Read
+Status: done
+
+As the signal engine, I want to read city tier from a `tier_overrides` DB table
+at runtime so that tier changes take effect without code changes or restarts.
+
+Acceptance criteria:
+- [ ] `tier_overrides` table: (city PK, allocation, tier, reason, updated_at)
+- [ ] `tier_audit_log` table: (id PK, city, old_tier, new_tier, old_alloc, new_alloc, pf, wr, trades, action, applied_at)
+- [ ] `_get_city_tier()` reads tier_overrides first, falls back to config
+- [ ] Allocation lookup checks tier_overrides (for budget calculations)
+- [ ] Cache per signal cycle (not per signal)
+- [ ] If tier_overrides empty/missing, behavior identical to current
+- [ ] Error: DB read fails → log WARNING, fall back to config
+
+### Chunks:
+- [x] Chunk 1: Create tables in scripts/auto_tier.py (decoupled from OMS) — verified
+- [x] Chunk 2: Modify _get_city_tier() + allocation with cached DB lookup — verified
+- [x] Chunk 3: Unit test — 3 tests: fallback, DB override, unknown city — verified
+
+---
+
+## Story 2: Auto-Tier Evaluation Script
+Status: done
+
+As the operations team, I want a script that evaluates city performance and
+applies/suggests tier changes so that capital allocation adapts to data.
+
+Acceptance criteria:
+- [ ] `scripts/auto_tier.py` computes 30-day rolling PF, WR, resolved trades
+- [ ] Thresholds: T1 (PF≥2.0, WR≥70%, trades≥40), T2 (≥1.5, ≥65%, ≥25), T3 (≥1.0, ≥55%, ≥15), T4 (below)
+- [ ] Kill: PF<0.5 AND trades≥20 AND at T4 ≥1 week
+- [ ] Emergency demote: PF<0.3 AND trades≥20 → skip to T4
+- [ ] Demotions auto-applied + logged to tier_audit_log
+- [ ] Promotions: 2 consecutive qualifying weeks → action='suggested'
+- [ ] CLI: table, --dry-run, --json
+- [ ] Error: DB locked → log ERROR, exit 1
+
+### Chunks:
+- [x] Chunk 1: Metric computation (PF, WR, trades) — verified
+- [x] Chunk 2: Threshold evaluation + demotion/promotion/kill logic — verified
+- [x] Chunk 3: DB writes (tier_overrides upsert + audit log) — verified
+- [x] Chunk 4: CLI (table, --dry-run, --json, --seed) — verified with real data
+- [x] Chunk 5: 10 unit tests — edge cases, 2-week rule, kill, emergency demote — 16/16 passing
+
+---
+
+## Story 3: Wire into Sunday Trainer Loop
+Status: done
+
+As the V2 system, I want auto-tier to run every Sunday after XGB retrain.
+
+Acceptance criteria:
+- [ ] evaluate() called in trainer_loop after conformal calibration
+- [ ] Sunday gate (reuse _XGB_RETRAIN_DAY)
+- [ ] Demotions applied, promotions logged as pending
+- [ ] Log: "Auto-tier: N demotions, N suggested, N kills"
+- [ ] Non-fatal: exception → log, continue trainer loop
+
+### Chunks:
+- [x] Chunk 1: Add evaluate() call + Sunday gate (is_retrain_day) in trainer_loop — verified
+- [x] Chunk 2: Non-fatal wrapper with log summary — verified
+
+---
+
+## Previous Phase (archived)
+
 # Phase: Model Improvements (#70, #68, #67, #69a)
 Mode: story
 Started: 2026-03-27

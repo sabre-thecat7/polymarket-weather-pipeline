@@ -323,6 +323,7 @@ TIER_SIDE_POLICY = {
     "T1": {"yes_factor": 1.0, "no_factor": 1.0, "yes_min_edge": None},
     "T2": {"yes_factor": 1.0, "no_factor": 1.0, "yes_min_edge": None},
     "T3": {"yes_factor": 0.5, "no_factor": 1.0, "yes_min_edge": 0.05},
+    "kill": {"yes_factor": 0.0, "no_factor": 0.0, "yes_min_edge": None},  # killed — no trading
     "T4": {
         "yes_factor": 0.0,
         "no_factor": 1.0,
@@ -383,15 +384,21 @@ def _xgb_confidence_factor(
 
 
 def _get_city_tier(city: str) -> str:
-    """Determine allocation tier for a city."""
-    alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
-    if alloc >= 0.08:
-        return "T1"
-    if alloc >= 0.05:
-        return "T2"
-    if alloc >= 0.03:
-        return "T3"
-    return "T4"
+    """Determine allocation tier for a city. DB-first, config fallback."""
+    try:
+        from scripts.auto_tier import get_tier
+
+        return get_tier(city)
+    except Exception:
+        # Fallback to config if auto_tier module fails (import error, DB locked, etc.)
+        alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+        if alloc >= 0.08:
+            return "T1"
+        if alloc >= 0.05:
+            return "T2"
+        if alloc >= 0.03:
+            return "T3"
+        return "T4"
 
 
 def generate_signals(

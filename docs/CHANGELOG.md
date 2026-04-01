@@ -4,6 +4,43 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-03-31] — Moscow Onboarding + R1 Refactor + Auto-Tier + Data Fixes
+
+### Features
+
+| Change | Details |
+|--------|---------|
+| **Moscow onboarded (#38)** | 12 NWP models (icon_eu + metno regional), UUWW station, °C, Europe/Moscow TZ, T3 at 3%. 100% backtest HR (64 dates, 0.80°C MAE). ERA5 23,742 rows, WU 90 days, NWP 1,171 rows, 83% atmospheric coverage. |
+| **R1: V1 scheduler slimmed** | Disabled 5 redundant V1 jobs (autoexec, risk_check, d0_fast, hrrr_morning, metar_intraday). V2 handles all trading. V1 now runs WU collector + cross-check + portfolio_sim only. |
+| **Stale order cleanup on restart** | `v2/main.py` — new `_cleanup_stale_orders()` runs before Redis hydration. Cancels orphaned new/sent/acked orders from previous run so dedup index doesn't block new orders. Gate 3 requirement. |
+| **CITY_ALLOCATIONS rebalanced** | 38 cities sum to 1.0000. Trimmed losers: Shanghai 7→6%, London 6→5%, Paris 6→5%, Chicago/Munich/Miami/Tel Aviv/Toronto 4→3%, Singapore 2→1%. Zero tier changes. |
+| **MM design doc** | `docs/MARKET_MAKING_DESIGN.md` — 13-section design for weather market making (quote placement, inventory mgmt, adverse selection, implementation waves MM1-MM4). |
+| **Lotto fill strategy** | Added to `docs/GO_LIVE_PLAYBOOK.md` — PassiveLimit only, D-0 only, volume gate >5K, spread entry, $5 max per lotto, 30-50% fill rate target. |
+| **Conformal/CQR promotion plan** | Added to `docs/STRATEGY_NEXT.md` — shadow analysis results, promotion steps, timeline (Apr 6 re-check, Apr 13 sizing backtest). |
+| **AT2 Auto-tier system** | `scripts/auto_tier.py` — weekly evaluation of 30-day rolling PF/WR/trades. Demotions auto-applied, promotions require 2 consecutive weeks + human confirm. DB-based `tier_overrides` table (no restart needed). Kill at PF<0.5. Emergency demote at PF<0.3. Wired into Sunday trainer loop. 16 unit tests. |
+
+### Bugs Fixed
+
+| Bug | Root Cause | Fix |
+|-----|-----------|-----|
+| **5 US cities WU data in °C** | `wu_collector` Mar 29 fetch used old code (scheduler not restarted after fix commit). Houston/Austin/Denver/LA/SF stored as metric. | Converted 5 rows °C→°F in wu_daily. Restarted scheduler. |
+| **Conformal widths 30-60° for new US cities** | WU °C data created residuals of 49°F → conformal thought model is wildly inaccurate. | Fixed WU data. Forced conformal recalibration. 5 cities still have high widths (model accuracy issue, not calibration bug). |
+| **Istanbul/Mexico City/Moscow tier comments** | Config comments said "T4" but allocation was 0.03 (T3 threshold). | Fixed comments to "T3". |
+
+### Analysis Performed
+
+| Analysis | Key Finding |
+|----------|------------|
+| Post-fix performance (Mar 28+) | 303 trades, 75.6% WR, PF 1.70, +$425 dry / +$168 realistic |
+| Exit strategy breakdown | `yes_edge_5_10` is -$157 (11% WR, 18 trades) — kill candidate |
+| City profit factors | London PF 0.15, Miami PF 0.18 — kill candidates. HK PF 4.48, Shanghai PF 5.33 — top performers |
+| OLS conformal shadow | Width predicts WR (81% tight vs 72% wide) but weak on NO side specifically |
+| XGB CQR shadow | Medium band (0.5-1.0) is sweet spot: 80.6% WR, +$419. Tight band overconfident (-$71). CQR <0.7 on YES lotto = profitable, ≥0.7 = 0 winners. |
+| New US cities | 93-98 OLS samples, MAE 5-11°F. Model maturity issue, not data backfill. Need 150+ samples (~May). |
+| D-0 Mar 31 low positions | Only 3 cities (NYC, Istanbul, Toronto) had Polymarket markets for Mar 31. System correct. |
+
+---
+
 ## [2026-03-30] — METAR Batch + Safety TP + Hold Removal
 
 ### Changes (with exact locations)

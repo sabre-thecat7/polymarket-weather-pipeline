@@ -668,33 +668,36 @@ def main():
     # scheduler.add_job(collect_ensembles, "interval", hours=6, id="ensembles")
     # scheduler.add_job(collect_stations, "interval", minutes=15, id="stations")
     # scheduler.add_job(collect_markets, "interval", minutes=3, id="markets")
-    scheduler.add_job(run_risk_check, "interval", minutes=3, id="risk_check")
-    scheduler.add_job(run_metar_intraday, "interval", minutes=2, id="metar_intraday")
-    scheduler.add_job(run_auto_execute_unified, "interval", minutes=30, id="autoexec_unified")
-    scheduler.add_job(run_d0_fast, "interval", minutes=5, id="d0_fast")
-    scheduler.add_job(
-        run_hrrr_morning,
-        "cron",
-        hour="8-12",
-        minute=15,
-        timezone="America/New_York",
-        id="hrrr_morning",
-    )
+    # V1 trading jobs DISABLED (R1 refactor, 2026-03-31) — V2 handles all signal
+    # generation, execution, risk monitoring, and position management.
+    # V2 equivalents: signal_engine (event-driven), oms, risk_gate, exit_monitor,
+    # position_manager, hrrr_watcher. Disabling saves CPU and prevents duplicate
+    # dry-run orders in order_log. Safe because:
+    #   - V2 doesn't read order_log for trading decisions (has v2_orders)
+    #   - V2 doesn't import from trading/ (except exchange.py → _get_clob_client)
+    #   - WU collector, cross-check, and portfolio_sim remain active below
+    # scheduler.add_job(run_risk_check, "interval", minutes=3, id="risk_check")
+    # scheduler.add_job(run_metar_intraday, "interval", minutes=2, id="metar_intraday")
+    # scheduler.add_job(run_auto_execute_unified, "interval", minutes=30, id="autoexec_unified")
+    # scheduler.add_job(run_d0_fast, "interval", minutes=5, id="d0_fast")
+    # scheduler.add_job(
+    #     run_hrrr_morning,
+    #     "cron",
+    #     hour="8-12",
+    #     minute=15,
+    #     timezone="America/New_York",
+    #     id="hrrr_morning",
+    # )
+
+    # V1 data jobs — STILL ACTIVE (V2 has no WU collector or portfolio sim)
     scheduler.add_job(collect_wu_daily, "cron", hour=8, minute=0, id="collect_wu_daily")
     scheduler.add_job(run_wu_cross_check, "cron", hour=9, minute=0, id="wu_cross_check")
     scheduler.add_job(run_portfolio_sim, "cron", hour=9, minute=30, id="portfolio_sim")
 
-    log.info("Scheduler started. Ctrl+C to stop.")
+    log.info("Scheduler started (R1 slim mode — V2 handles trading). Ctrl+C to stop.")
+    log.info("  ACTIVE: wu_daily 08:00 UTC | wu_cross_check 09:00 UTC | portfolio_sim 09:30 UTC")
     log.info(
-        "  forecasts: every 60m | ensembles: every 6h | stations: every 15m | markets: every 3m"
-    )
-    live_mode = os.environ.get("LIVE_MODE", "false").lower()
-    log.info(
-        "  metar_intraday: every 2m | risk_check: every 3m | autoexec_unified: every 30m (dry+live=%s) | d0_fast: every 5m",
-        live_mode,
-    )
-    log.info(
-        "  hrrr_morning: 8:15-12:15 ET | wu_daily: 08:00 UTC | wu_cross_check: 09:00 UTC | portfolio_sim: 09:30 UTC"
+        "  DISABLED (V2 handles): collectors, autoexec, risk_check, d0_fast, hrrr_morning, metar_intraday"
     )
 
     try:

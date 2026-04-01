@@ -901,7 +901,7 @@ CITIES = {
             "gfs_graphcast025",  # AI model
         ],
         "bias_direction": "unknown",
-        "trade_enabled": True,  # onboarded 2026-03-29, T4
+        "trade_enabled": True,  # onboarded 2026-03-29, T3
         "stations": {},
     },
     "Mexico City": {
@@ -924,7 +924,32 @@ CITIES = {
             "gfs_graphcast025",
         ],
         "bias_direction": "unknown",
-        "trade_enabled": True,  # onboarded 2026-03-29, T4
+        "trade_enabled": True,  # onboarded 2026-03-29, T3
+        "stations": {},
+    },
+    # ── New city onboarded 2026-03-30 ────────────────────────────────
+    "Moscow": {
+        "lat": 55.7558,
+        "lon": 37.6173,
+        "tz": "Europe/Moscow",  # UTC+3, no DST (Russia abolished DST 2014)
+        "temperature_unit": "celsius",
+        "primary_station": "UUWW",  # Vnukovo Airport
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+            "gfs_graphcast025",
+            "icon_eu",  # European regional ~7km, covers Moscow
+            "metno_seamless",  # MET Norway global
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-03-30, T3
         "stations": {},
     },
 }
@@ -1031,48 +1056,49 @@ GAMMA_API = "https://gamma-api.polymarket.com"
 # Derived from walk-forward D-0 backtest (2026-03-12, 7113 predictions).
 # Tiers based on hit rate + MAE. Sum = 1.00.
 CITY_ALLOCATIONS = {
-    # Tier 1 — High conviction (top P&L + accuracy)
-    "Shanghai": 0.07,  # 96% HR, XGB-INTL primary
-    "London": 0.06,  # 93% HR, XGB-INTL primary
-    "Paris": 0.06,  # 92% HR, XGB-INTL primary
-    "Dallas": 0.05,  # OLS-US, +$8.9K V1 P&L
-    # Tier 2 — Standard
-    "Hong Kong": 0.04,  # 96% HR
-    "Toronto": 0.04,  # 92% HR
-    "Chicago": 0.04,  # 43% HR but +$5.7K V1 P&L
-    "Munich": 0.04,  # 89% HR, +$2K V1 P&L
-    "Tel Aviv": 0.04,  # 95% HR, +$946 V1 P&L
-    "Miami": 0.04,  # 24% HR but +$4.7K V1 P&L (lotto edge)
-    "NYC": 0.05,  # 28% HR but +$15.4K V1 P&L — top earner, promoted from T4
-    # Tier 3 — Light (evaluation + established)
+    # Rebalanced 2026-03-31 (38 cities, sum=1.00). Tiers: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
+    # Trimmed losing cities (London, Paris, Miami, Chicago, Munich) and Singapore.
+    # T2 — High conviction
+    "Shanghai": 0.06,  # PF 5.33, +$423 V2 P&L
+    "London": 0.05,  # PF 0.15 — kill candidate, trimmed from 0.06
+    "Paris": 0.05,  # PF 0.29 — kill candidate, trimmed from 0.06
+    "Dallas": 0.05,  # PF 3.13, +$246 V2 P&L
+    "NYC": 0.05,  # PF 1.43, +$134 V2 P&L
+    # T3 — Standard
+    "Hong Kong": 0.04,  # PF 4.48, +$264 V2 P&L
+    "Toronto": 0.03,  # PF 2.23, +$142 V2 P&L
+    "Chicago": 0.03,  # PF 0.60, trimmed from 0.04
+    "Munich": 0.03,  # PF 0.54, trimmed from 0.04
+    "Tel Aviv": 0.03,  # PF 2.94, +$80 V2 P&L
+    "Miami": 0.03,  # PF 0.18 — kill candidate, trimmed from 0.04
+    "Istanbul": 0.03,  # 100% backtest HR, 12 models, T3
+    "Mexico City": 0.03,  # 100% backtest HR, 11 models, T3
+    "Moscow": 0.03,  # 100% backtest HR, 12 models, T3 — new 2026-03-30
+    # T4 — Light / evaluation
     "Lucknow": 0.02,
     "Ankara": 0.02,
     "Tokyo": 0.02,
     "Seoul": 0.02,
     "Sao Paulo": 0.02,
-    "Wellington": 0.02,  # +$2.2K V1 P&L
+    "Wellington": 0.02,
     "Buenos Aires": 0.02,
     "Seattle": 0.02,
-    "Singapore": 0.02,
     "Madrid": 0.02,
     "Milan": 0.02,
     "Taipei": 0.02,
     "Warsaw": 0.02,
-    "Atlanta": 0.01,  # -$3.2K V1 P&L, watchlist
-    # ── New cities (2026-03-24) — T3 evaluation, YES+NO data collection ──
-    "Austin": 0.02,  # 81% OLS HR, US
-    "Denver": 0.02,  # 77% OLS HR, US
-    "Houston": 0.02,  # 79% OLS HR, US
-    "Los Angeles": 0.02,  # 64% OLS HR, US
-    "San Francisco": 0.02,  # 55% OLS HR, US
-    "Beijing": 0.02,  # 97% OLS HR, China
-    "Chengdu": 0.02,  # 97% OLS HR, China
-    "Chongqing": 0.02,  # 97% OLS HR, China
-    "Shenzhen": 0.02,  # 96% OLS HR, China
-    "Wuhan": 0.02,  # 97% OLS HR, China
-    # ── New cities (2026-03-29) — T3 collect signals + orders ──
-    "Istanbul": 0.03,  # 12 models (icon_eu regional), T3
-    "Mexico City": 0.03,  # 11 models (global only), T3
+    "Austin": 0.02,  # new US, 93 samples, model maturing
+    "Denver": 0.02,  # new US, 98 samples
+    "Houston": 0.02,  # new US, 97 samples
+    "Los Angeles": 0.02,  # new US, 98 samples
+    "San Francisco": 0.02,  # new US, 98 samples
+    "Beijing": 0.02,
+    "Chengdu": 0.02,
+    "Chongqing": 0.02,
+    "Shenzhen": 0.02,
+    "Wuhan": 0.02,
+    "Singapore": 0.01,  # PF -10%, trimmed from 0.02
+    "Atlanta": 0.01,  # watchlist
 }
 
 # ── Hemisphere classification (seasonal bias correction) ─────────
@@ -1112,6 +1138,7 @@ HEMISPHERE = {
         "Wuhan",
         "Istanbul",
         "Mexico City",
+        "Moscow",
     ],
     "SH": ["Buenos Aires", "Sao Paulo", "Wellington"],
     "EQ": ["Singapore"],
@@ -1174,6 +1201,7 @@ WU_COUNTRY_CODES = {
     # New cities (2026-03-29)
     "LTBA": "TR",  # Istanbul Ataturk (WU resolution source — LTFM not in WU)
     "MMMX": "MX",  # Mexico City Benito Juárez
+    "UUWW": "RU",  # Moscow Vnukovo
 }
 
 
