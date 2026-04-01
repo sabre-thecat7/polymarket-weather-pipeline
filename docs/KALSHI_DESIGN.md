@@ -401,36 +401,73 @@ KXHIGHNY-26MAR25-B45
 └── Series: KXHIGH = daily high temp
 ```
 
-### Series Tickers (confirmed via API + web)
+### Series Tickers (confirmed 2026-04-01)
+
+**Kalshi is US-only. No international markets.** All resolve via NWS CLI (°F).
+
 ```
-US Daily High Temp:
-  KXHIGHNY (NYC), KXHIGHCHI (Chicago), KXHIGHMIA (Miami), KXHIGHATL (Atlanta),
-  KXHIGHSEA (Seattle), KXHIGHDAL (Dallas), KXHIGHLAX (Los Angeles),
-  KXHIGHDEN (Denver), KXHIGHAUS (Austin), + ~20 more US cities
+Daily High Temp (20 cities):
+  KXHIGHNY, KXHIGHMIA, KXHIGHLAX, KXHIGHAUS, KXHIGHCHI,
+  KXHIGHPHX, KXHIGHSFO, KXHIGHATL, KXHIGHPHIL, KXHIGHDC,
+  KXHIGHDEN, KXHIGHSEA, KXHIGHTHOU, KXHIGHTMIN, KXHIGHTBOS,
+  KXHIGHTLV, KXHIGHTOKC, KXHIGHTNOLA, KXHIGHTDAL, KXHIGHTSATX
 
-International Daily High Temp:
-  KXHIGHLON (London), KXHIGHTOK (Tokyo), KXHIGHSEO (Seoul),
-  KXHIGHBA (Buenos Aires), KXHIGHSIN (Singapore), KXHIGHTOR (Toronto),
-  KXHIGHSP (Sao Paulo), KXHIGHMUN (Munich), + more INTL
-
-Other Weather Series:
-  KXHMONTHRANGE (monthly temperature increase °C)
-  + precipitation, snowfall series (see CFTC filings)
+Daily Low Temp (7 cities — future opportunity, not priority):
+  KXLOWTCHI, KXLOWTNYC, KXLOWTAUS, KXLOWTDEN, KXLOWTPHIL,
+  KXLOWTMIA, KXLOWTLAX
 ```
 
-### NWS Station Mapping (confirmed from CFTC filings + help docs)
+### Complete City × Station Mapping (20 high temp cities)
 
-| City        | Series    | NWS CLI Station | Station ID | Notes                                               |
-| ----------- | --------- | --------------- | ---------- | --------------------------------------------------- |
-| NYC         | KXHIGHNY  | Central Park    | KNYC       | **Different from Polymarket (KLGA)** — highest risk |
-| Chicago     | KXHIGHCHI | Midway Airport  | KMDW       | Polymarket uses O'Hare (KORD) — verify              |
-| Miami       | KXHIGHMIA | Miami Intl      | KMIA       | Same as Polymarket                                  |
-| Austin      | KXHIGHAUS | Bergstrom Intl  | KAUS       | N/A (not on Polymarket)                             |
-| Los Angeles | KXHIGHLAX | LAX area        | KLAX       | N/A (not on Polymarket)                             |
-| Denver      | KXHIGHDEN | Denver Intl     | KDEN       | N/A (not on Polymarket)                             |
+| # | City | Ticker | Station | Station Name | Resolves | Poly Station | Divergence Risk |
+|---|------|--------|---------|-------------|----------|-------------|----------------|
+| 1 | NYC | KXHIGHNY | KNYC | Central Park | °F NWS | KLGA | **HIGH** (2-3°F) |
+| 2 | Miami | KXHIGHMIA | KMIA | Miami Intl | °F NWS | KMIA | None (same) |
+| 3 | Los Angeles | KXHIGHLAX | KLAX | LAX Airport | °F NWS | KLAX | None (same) |
+| 4 | Austin | KXHIGHAUS | KAUS | Austin-Bergstrom | °F NWS | KAUS | None (same) |
+| 5 | Chicago | KXHIGHCHI | KMDW | Midway Airport | °F NWS | KORD | **MEDIUM** (1-2°F) |
+| 6 | Phoenix | KXHIGHPHX | KPHX | Sky Harbor Intl | °F NWS | — | New city |
+| 7 | San Francisco | KXHIGHSFO | KSFO | SFO Airport | °F NWS | KSFO | None (same) |
+| 8 | Atlanta | KXHIGHATL | KATL | Hartsfield-Jackson | °F NWS | KATL | None (same) |
+| 9 | Philadelphia | KXHIGHPHIL | KPHL | PHL Airport | °F NWS | — | New city |
+| 10 | Washington DC | KXHIGHDC | KDCA | Reagan National | °F NWS | — | New city |
+| 11 | Denver | KXHIGHDEN | KDEN | Denver Intl | °F NWS | KDEN | None (same) |
+| 12 | Seattle | KXHIGHSEA | KSEA | Sea-Tac Intl | °F NWS | KSEA | None (same) |
+| 13 | Houston | KXHIGHTHOU | KHOU | Hobby Airport | °F NWS | KIAH | **MEDIUM** (different airport) |
+| 14 | Minneapolis | KXHIGHTMIN | KMSP | MSP Airport | °F NWS | — | New city |
+| 15 | Boston | KXHIGHTBOS | KBOS | Logan Intl | °F NWS | — | New city |
+| 16 | Las Vegas | KXHIGHTLV | KLAS | Harry Reid Intl | °F NWS | — | New city |
+| 17 | Oklahoma City | KXHIGHTOKC | KOKC | Will Rogers World | °F NWS | — | New city |
+| 18 | New Orleans | KXHIGHTNOLA | KMSY | Louis Armstrong | °F NWS | — | New city |
+| 19 | Dallas | KXHIGHTDAL | KDFW | DFW Airport | °F NWS | KDAL | **MEDIUM** (different airport) |
+| 20 | San Antonio | KXHIGHTSATX | KSAT | San Antonio Intl | °F NWS | — | New city |
 
-**Critical**: NYC uses Central Park (KNYC) vs our LaGuardia (KLGA). Chicago may use Midway
-(KMDW) vs our O'Hare (KORD). These are different stations with different microclimates.
+### Station Overlap Summary
+
+| Category | Cities | Count | Model Strategy |
+|----------|--------|-------|---------------|
+| **Same station** (Poly = Kalshi) | Miami, LA, Austin, SF, Atlanta, Denver, Seattle | 7 | Same model, just swap resolution source |
+| **Different station** (divergence risk) | NYC, Chicago, Dallas, Houston | 4 | Need NWS-trained model + divergence study |
+| **Kalshi-only** (new cities) | Phoenix, Philadelphia, DC, Minneapolis, Boston, Las Vegas, OKC, New Orleans, San Antonio | 9 | Need full onboarding (NWP backfill + NWS model) |
+
+### NWS Data Collection Architecture (updated 2026-04-01)
+
+**Recommended: NOAA CDO API** (not NWS CLI scraping)
+- Token-based (free, register at ncdc.noaa.gov)
+- Rate limit: 5 req/sec, 10K/day — generous
+- JSON response with TMAX/TMIN per station per date
+- Dataset: `daily-summaries` (GHCND)
+- 90-day backfill: ~6 minutes for all 21 stations
+- **Requires ICAO → GHCND station ID mapping** (one-time lookup)
+
+**Alternative: NWS CLI scraping** (for real-time resolution matching)
+- HTML text product, not JSON
+- Published ~4-5 PM local per NWS office
+- This is what Kalshi actually resolves against
+- Use as cross-check, not primary data source
+
+**Moscow (Polymarket)**: Same weather.gov/wrh/timeseries system.
+UUWW is the only non-US station. Collect alongside Kalshi stations.
 
 ### Bracket Structure (6 per event, mutually exclusive)
 
