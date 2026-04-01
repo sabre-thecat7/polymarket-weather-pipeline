@@ -161,10 +161,39 @@ Re-check April 3.
 - **Pass**: PF > 1.5 → market inefficiency is real
 - **Fail**: PF < 1.0 → add INTL post-peak gate
 
+## Option 4 Analysis: US D-0 YES Lotto Only — REJECTED
+
+| US D-0 Strategy | Trades | Wins | P&L | PF |
+|----------------|--------|------|-----|-----|
+| yes_lotto | 10 | **0** | **-$57** | 0.0 |
+| yes_edge_5_10 | 6 | 1 | -$63 | 0.07 |
+| no_expensive | 29 | 24 | -$7 | 0.76 |
+| hold NO | 32 | 20 | -$7 | 0.90 |
+
+Zero lotto wins on 10 US D-0 trades. Compare US D-1 lotto: 1 win on 22 trades, +$58.
+Lotto math doesn't save US D-0. **Every US D-0 strategy is negative.**
+
+## Why US D-0 Is Broken (model is fine, market is efficient)
+
+GraphCast AND HRRR are already in the D-0 OLS regression (12 models for lead=0).
+The model has every available NWP source. The problem is:
+
+- D-0 weather is **observable**. Anyone sees METAR, hourly forecast, their phone.
+- By noon, the day's trajectory is clear. Our ensemble doesn't beat common knowledge.
+- On D-1, nobody knows tomorrow's high — that's where the ensemble has real edge.
+- Same model, same accuracy: D-1 PF 1.65 (+$353), D-0 PF 0.48 (-$154).
+
+## Recommendation: Kill US D-0 Entirely
+
+Data supports full kill, not just gating:
+- US D-0 negative at every h2p bucket, every exit strategy, every side
+- US D-0 lotto: 0/10 wins
+- US D-1 is +$353 — the same model works at D-1
+- Noon gate reduces damage but doesn't fix it
+
 ## Open Questions
 
-1. Should US D-0 be killed entirely? Data shows -$154 at ALL h2p buckets.
-   The noon gate helps but may not fix the fundamental model accuracy issue.
+1. ~~Should US D-0 be killed entirely?~~ **YES — data is conclusive.**
 
 2. Is APAC D-0 edge real or lotto-dependent? Remove one $228 winner and
    it's +$43 on 112 trades. Need more lotto outcomes to confirm.
