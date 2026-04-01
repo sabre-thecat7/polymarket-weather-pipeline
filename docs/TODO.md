@@ -1061,6 +1061,7 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 ### Pending
 - [ ] **#6 Redemption pipeline test** — `python -m trading.redeem --execute`. Deferred, needs discussion.
 - [x] **AT2 Auto-tier script** — `scripts/auto_tier.py`. Built + tested (16 tests, 72 regression). Wired into Sunday trainer loop. Seeded from config.
+- [ ] **Fee-aware execution strategy** — Design maker-first order lifecycle: post-and-wait, reprice cadence, TP exit as maker, fill rate monitoring. AggressiveTaker disabled (5% taker fee). See fee analysis in commit `6072005`.
 - [ ] **Gate 1 review (Apr 3)** — #67/#68 validation, city kills (London/Miami), yes_edge_5_10 kill.
 - [ ] **Gate 2 review (Apr 6)** — BBO analysis, slippage, conformal/CQR decision.
 - [ ] **Gate 3 + GO LIVE (Apr 7)** — $500, 5 cities, 10 days.

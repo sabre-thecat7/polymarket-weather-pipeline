@@ -4,7 +4,7 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
-## [2026-03-31] — Moscow Onboarding + R1 Refactor + Auto-Tier + Data Fixes
+## [2026-03-31] — Moscow + Auto-Tier + Maker-First Execution + R1 Refactor
 
 ### Features
 
@@ -17,7 +17,8 @@ All notable changes to the Polymarket Weather Trading system.
 | **MM design doc** | `docs/MARKET_MAKING_DESIGN.md` — 13-section design for weather market making (quote placement, inventory mgmt, adverse selection, implementation waves MM1-MM4). |
 | **Lotto fill strategy** | Added to `docs/GO_LIVE_PLAYBOOK.md` — PassiveLimit only, D-0 only, volume gate >5K, spread entry, $5 max per lotto, 30-50% fill rate target. |
 | **Conformal/CQR promotion plan** | Added to `docs/STRATEGY_NEXT.md` — shadow analysis results, promotion steps, timeline (Apr 6 re-check, Apr 13 sizing backtest). |
-| **AT2 Auto-tier system** | `scripts/auto_tier.py` — weekly evaluation of 30-day rolling PF/WR/trades. Demotions auto-applied, promotions require 2 consecutive weeks + human confirm. DB-based `tier_overrides` table (no restart needed). Kill at PF<0.5. Emergency demote at PF<0.3. Wired into Sunday trainer loop. 16 unit tests. |
+| **AT2 Auto-tier system** | `scripts/auto_tier.py` — weekly evaluation of 30-day rolling PF/WR/trades. Demotions auto-applied, promotions require 2 consecutive weeks + human confirm. DB-based `tier_overrides` table (no restart needed). Kill at PF<0.5. Emergency demote at PF<0.3. Allocation normalization (sum=1.00). Wired into Sunday trainer loop. Health check shows pending promotions. 16 unit tests. |
+| **Maker-first execution** | AggressiveTaker disabled in `v2/execution.py`. All orders now post as limit (maker = 0% fee + 25% rebate). LimitWithEscalation capped at mid+1tick (never crosses ask). Polymarket 5% taker fee on weather makes taker unviable. Analysis: 60% maker fill rate (+$623) vs 100% taker (+$867) — breakeven at ~75% fill rate. |
 
 ### Bugs Fixed
 
