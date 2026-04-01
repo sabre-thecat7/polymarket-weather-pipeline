@@ -61,14 +61,46 @@ We started collecting BBO on Mar 30. After 7 days (April 6) we can:
 **Ready to act (Apr 3):**
 1. Kill `yes_edge_5_10` — 18 trades, -$157, 11% WR, PF 0.07. No ambiguity.
 2. Kill `no_expensive` at <10% edge — 82 trades at 8-10% = -$24, PF 0.82. Fee makes it worse.
-3. Kill or restrict US D-0 — 94 trades, PF 0.48, -$154. Only broken region×lead quadrant.
+3. **US D-0 = intraday only** — block morning D-0 signals for US cities. Wait until
+   running max + HRRR have data (after 12 PM local), then allow signals. Saves -$154
+   from bad morning predictions while preserving the intraday edge (+$243 on diverged signals).
+
+**US D-0 Restructure (implement Apr 3):**
+
+The morning US D-0 forecast is the problem (MAE 1-3°F on 2°F buckets = coin flip). The
+intraday tools (#67 running max, #68 HRRR watcher) can't fix a bad starting prediction.
+The fix: don't trade US D-0 until intraday data narrows the uncertainty.
+
+```
+BEFORE (broken, PF 0.48, -$154):
+  6 AM → OLS morning forecast → signal → order → loses money
+
+AFTER (proposed):
+  6 AM → OLS morning forecast → LOG ONLY (shadow, no order)
+  12 PM+ → Running max narrows posterior, HRRR updates forecast
+  IF narrowed edge diverges >2% from morning AND local_hour >= 12:
+    → signal → order (this is where the +$243 edge comes from)
+```
+
+Implementation: in signal_engine.py, add a gate for US cities at lead=0:
+- Before 12 PM local: log signal but skip OMS dispatch
+- After 12 PM local: only dispatch if `abs(narrowed - morning) > 2%`
+- INTL D-0 unchanged (already PF 1.73, working fine)
+
+Evidence:
+- US D-0 overall: 94 trades, PF 0.48, -$154 (morning signals dominate)
+- US intraday only: 14 trades, -$11 (small sample, mixed)
+- INTL intraday only: 25 trades, +$14 (running max works for INTL)
+- Diverged intraday signals (all regions): +$243 on 116 trades
+- Agreed intraday signals: -$32 on 40 trades (duplicate waste)
+- Local hour 12-15: +$44. Before 10 AM: -$40.
 
 **#67 Running Max — Initial Analysis (39 resolved trades):**
-- Total intraday P&L: +$3.56 (barely breakeven, PF 1.05)
-- BUT: when narrowed edge diverges >2% from morning signal → +$243 on 116 trades
-- When narrowed edge agrees with morning (<2% diff) → -$32 on 40 trades (duplicate waste)
-- Best time window: local hour 12-15 (+$44), outside is -$40
-- Actionable: only trade intraday when `abs(narrowed - morning) > 2%` AND `10 ≤ local_hour ≤ 16`
+- INTL intraday: 25 trades, 76% WR, +$14 (running max alone, no HRRR — works)
+- US intraday: 14 trades, 57% WR, -$11 (running max + HRRR — US D-0 model is the problem)
+- Diverged >2% from morning: +$243 on 116 signals (new info = profitable)
+- Agreed <2% with morning: -$32 on 40 signals (duplicate = waste)
+- Best window: local hour 12-15 (+$44), outside is -$40
 - Status: 39 trades is preliminary. Need 100+ for confidence. Re-check Apr 6.
 
 **#68 HRRR Watcher — Initial Analysis:**
