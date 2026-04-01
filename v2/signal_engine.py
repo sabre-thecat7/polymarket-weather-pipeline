@@ -350,52 +350,35 @@ class SignalEngine:
             log.debug("H2P cap: %s %s blocked (%.1fh > 36h max)", city, target_date, hours_to_peak)
             return
 
-        # D-0 information window gate.
+        # D-0 gates (statistically validated 2026-04-01):
         #
-        # Strategy: only trade D-0 when we have information advantage over the market.
-        # Two gates work together:
+        # Gate 1 — US D-0 KILL: block ALL US D-0 signals (p=0.017, PF 0.48, -$154).
+        #   Market is too efficient on same-day US weather. Model has 12 NWP sources
+        #   including GraphCast + HRRR but can't beat the market on 2°F buckets.
+        #   US D-1 is PF 1.68 (+$368) with the same model — edge is at D-1.
+        #   Shadow signals still logged for running max/HRRR validation.
         #
-        # Gate A — Before noon local: block. Running max has no data, model is guessing.
-        #   US morning PF 0.48, Europe morning PF 1.06. No edge.
-        #
-        # Gate B — Same-day past peak: block. If it's past 5 PM local AND the market_date
-        #   is today (same local calendar day), the peak already happened and the market
-        #   knows it. No edge betting on resolved outcomes. (-$17 on 18 US post-peak trades)
-        #
-        # APAC exception: when ET morning signals fire for APAC D-0, the city's local time
-        #   is 8-9 PM (past peak). BUT market_date is today's date from ET perspective,
-        #   which is yesterday's date from the city's perspective. The peak happened but
-        #   the market hasn't resolved yet — that IS our edge (PF 2.16, +$271).
-        #   Gate B doesn't fire because target_date != local today.
+        # Gate 2 — INTL D-0 noon gate: block before noon local.
+        #   APAC D-0 works (PF 2.16) because ET morning = APAC evening (peak known).
+        #   Europe D-0 is marginal (PF 1.06) — noon gate blocks the worst entries.
         is_intl = _is_international(city)
 
-        # Gate A: before noon local → block
+        # Gate 1: US D-0 → block entirely
+        if not is_intl and lead_hours < 12:
+            log.debug("US D-0 kill: %s %s blocked (p=0.017)", city, target_date)
+            return
+
+        # Gate 2: INTL D-0 before noon local → block
         if lead_hours < 12 and local_hour < 12:
             log.debug(
-                "D-0 morning gate: %s %s skipped (local_hour=%d < 12)",
+                "D-0 noon gate: %s %s skipped (local_hour=%d < 12)",
                 city,
                 target_date,
                 local_hour,
             )
             return
 
-        # Gate B: US/Europe same-day post-peak → block.
-        # After 5 PM local on the SAME calendar day as market_date, the peak is in
-        # and the market has priced it. No edge. (-$17 on 18 US post-peak trades)
-        # APAC is exempt: at ET 8AM their local date may equal market_date but their
-        #   peak was hours ago with market not yet resolved — that's a different edge
-        #   (PF 2.16, +$271). The is_intl check preserves this.
-        # TODO: revisit with h2p-based gate once we have 100+ post-peak trades per region.
-        _POST_PEAK_HOUR = 17
-        if not is_intl and lead_hours < 12 and local_hour >= _POST_PEAK_HOUR:
-            log.debug(
-                "D-0 post-peak gate: %s %s skipped (local_hour=%d >= %d, US/domestic)",
-                city,
-                target_date,
-                local_hour,
-                _POST_PEAK_HOUR,
-            )
-            return
+        # Note: Gate B (US post-5PM) removed — Gate 1 above blocks ALL US D-0.
 
         # INTL hours-to-peak gate (match V1 autoexec.py:561-573)
         # Blocks signals when too close to or past peak — INTL D-0 is -55% ROI without this
