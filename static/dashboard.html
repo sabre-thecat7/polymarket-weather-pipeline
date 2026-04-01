@@ -70,23 +70,30 @@
         <div class="card p-4" id="kpi-fill-type"><div class="card-header">Limit Fills</div><div class="kpi-value neutral">—</div></div>
     </div>
 
-    <!-- Equity Curve + Risk Gate + Exit Strategy -->
-    <div class="grid grid-cols-1 lg:grid-cols-4 gap-3 mb-6">
+    <!-- Exit Strategy + Trailing TP (small KPI tiles) -->
+    <div class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3 mb-6">
+        <div class="card p-3" id="kpi-exit-hold"><div class="card-header text-xs">Hold</div><div class="kpi-value text-sm neutral">—</div></div>
+        <div class="card p-3" id="kpi-exit-lotto"><div class="card-header text-xs">Lotto</div><div class="kpi-value text-sm neutral">—</div></div>
+        <div class="card p-3" id="kpi-exit-expensive"><div class="card-header text-xs">NO Expensive</div><div class="kpi-value text-sm neutral">—</div></div>
+        <div class="card p-3" id="kpi-exit-safety"><div class="card-header text-xs">Safety</div><div class="kpi-value text-sm neutral">—</div></div>
+        <div class="card p-3" id="kpi-tp-active"><div class="card-header text-xs">TP Active</div><div class="kpi-value text-sm neutral">—</div></div>
+        <div class="card p-3" id="kpi-tp-armed"><div class="card-header text-xs">TP Armed</div><div class="kpi-value text-sm neutral">—</div></div>
+    </div>
+
+    <!-- Equity Curve + Risk Gate -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 mb-6">
         <div class="card p-4 lg:col-span-2">
             <div class="card-header mb-2">Equity Curve</div>
-            <canvas id="equity-chart" height="120"></canvas>
+            <canvas id="equity-chart" height="140"></canvas>
         </div>
         <div class="card p-4">
             <div class="card-header mb-3">Risk Gate</div>
             <div id="risk-content" class="space-y-3 text-sm"></div>
         </div>
-        <div class="card p-4">
-            <div class="card-header mb-3">Exit Strategy</div>
-            <div id="exit-content" class="space-y-2"></div>
-            <div class="card-header mt-4 mb-2">Trailing TP</div>
-            <div id="trailing-content" class="space-y-1 text-sm"></div>
-        </div>
     </div>
+    <!-- Hidden containers for backward compat with updateExit/updateTrailing -->
+    <div id="exit-content" class="hidden"></div>
+    <div id="trailing-content" class="hidden"></div>
 
     <!-- Bucket Probability Distribution -->
     <div class="mb-6">
@@ -591,18 +598,35 @@
     }
 
     function updateTrailing(data) {
+        // Populate exit strategy KPI tiles
+        const stratMap = {};
+        (data.strategies || []).forEach(s => { stratMap[s.exit_strategy] = s; });
+
+        const setTile = (id, strat) => {
+            const s = stratMap[strat];
+            const el = document.getElementById(id);
+            if (el && s) {
+                el.querySelector('.kpi-value').textContent = `${s.n}`;
+                el.querySelector('.kpi-value').className = `kpi-value text-sm ${s.activated > 0 ? 'positive' : 'neutral'}`;
+                if (s.activated > 0) el.querySelector('.kpi-value').textContent += ` (${s.activated} TP)`;
+            }
+        };
+        setTile('kpi-exit-hold', 'hold');
+        setTile('kpi-exit-lotto', 'yes_lotto');
+        setTile('kpi-exit-expensive', 'no_expensive');
+        setTile('kpi-exit-safety', 'safety');
+
+        // TP tiles
+        const tpActive = document.getElementById('kpi-tp-active');
+        if (tpActive) { tpActive.querySelector('.kpi-value').textContent = data.activated || 0; tpActive.querySelector('.kpi-value').className = `kpi-value text-sm ${data.activated > 0 ? 'positive' : 'neutral'}`; }
+        const tpArmed = document.getElementById('kpi-tp-armed');
+        if (tpArmed) { tpArmed.querySelector('.kpi-value').textContent = (data.strategies || []).reduce((sum, s) => sum + (s.n - (s.activated || 0)), 0); }
+
+        // Keep hidden containers for backward compat
         const el = document.getElementById('trailing-content');
-        el.innerHTML = `
-            <div class="flex justify-between"><span>Activated</span><span class="text-white">${data.activated}</span></div>
-            <div class="flex justify-between"><span>Partial exits</span><span class="text-white">${data.partial_exits}</span></div>
-        `;
+        if (el) el.innerHTML = '';
         const exitEl = document.getElementById('exit-content');
-        exitEl.innerHTML = data.strategies.map(s => `
-            <div class="flex justify-between text-sm">
-                <span>${s.exit_strategy === 'hold' ? '<span class="pill pill-hold">HOLD</span>' : `<span class="pill pill-trail">${s.exit_strategy.toUpperCase()}</span>`}</span>
-                <span class="text-white">${s.n} ${s.activated > 0 ? `<span class="text-yellow-400">(${s.activated} active)</span>` : ''}</span>
-            </div>
-        `).join('');
+        if (exitEl) exitEl.innerHTML = '';
     }
 
     function updateOrders(data) {
