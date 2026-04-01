@@ -329,8 +329,13 @@ class SignalEngine:
             return
         delta_days = (target_dt.date() - now_local.date()).days
         lead_hours = max(0, delta_days * 24)
-        if lead_hours > 24:  # D-2+ killed — only trade D-0 and D-1
+        if lead_hours > 48:  # D-3+ killed — only trade D-0, D-1, D-2
             return
+
+        # D-2: shadow only — log signals but don't dispatch to OMS.
+        # V1 data: US D-2 NO is PF 1.82 (+$2,291 on 48 trades) but YES is -$5,889.
+        # Need V2 validation before trading. Shadow signals collect in v2_signals.
+        _d2_shadow = lead_hours > 24
 
         # Avoid-hours filter (PF < 1.0 at these ET hours, saves ~$5K losses)
         et_hour = datetime.now(ZoneInfo("America/New_York")).hour
@@ -765,7 +770,7 @@ class SignalEngine:
                 log.debug("Skipping OMS dispatch for killed city %s (auto-tier)", city)
 
             # Dispatch to OMS (signal → order pipeline)
-            if self.oms is not None and not is_killed:
+            if self.oms is not None and not is_killed and not _d2_shadow:
                 # Look up token IDs from Redis (fast) with SQLite fallback
                 token_map = await self._lookup_token_ids_redis(city, target_date)
 
