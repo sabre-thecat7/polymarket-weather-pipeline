@@ -47,7 +47,12 @@
             <span class="text-xs text-slate-500" id="last-update">Loading...</span>
         </div>
         <div class="flex items-center gap-4">
-            <span class="text-sm" id="mode-badge"></span>
+            <div class="flex rounded overflow-hidden text-xs font-medium">
+                <button onclick="setMode('dry')" id="btn-mode-dry"
+                    class="px-3 py-1 bg-blue-600 text-white">DRY RUN</button>
+                <button onclick="setMode('live')" id="btn-mode-live"
+                    class="px-3 py-1 bg-dark-700 text-slate-400">LIVE</button>
+            </div>
             <span class="text-sm font-mono" id="bankroll-display"></span>
         </div>
     </div>
@@ -285,6 +290,23 @@
 
     <script>
     let equityChart = null;
+    let currentMode = 'dry';
+
+    function setMode(mode) {
+        currentMode = mode;
+        document.getElementById('btn-mode-dry').className = `px-3 py-1 ${mode === 'dry' ? 'bg-blue-600 text-white' : 'bg-dark-700 text-slate-400'}`;
+        document.getElementById('btn-mode-live').className = `px-3 py-1 ${mode === 'live' ? 'bg-red-600 text-white' : 'bg-dark-700 text-slate-400'}`;
+        // Red border on entire page when live
+        document.body.style.borderTop = mode === 'live' ? '3px solid #ef4444' : 'none';
+        document.querySelector('h1').textContent = mode === 'live' ? 'V2 Trading Dashboard — LIVE' : 'V2 Trading Dashboard';
+        refreshAll(); // Immediately reload with new mode
+    }
+
+    function mq(endpoint) {
+        // Append mode param to all API calls
+        const sep = endpoint.includes('?') ? '&' : '?';
+        return `${endpoint}${sep}mode=${currentMode}`;
+    }
 
     function fmt(n, prefix='$') {
         if (n === null || n === undefined) return '—';
@@ -903,7 +925,7 @@
 
     async function loadBucketProbs(city, date) {
         try {
-            const data = await fetch(`/api/bucket_probs?city=${encodeURIComponent(city)}&date=${date}&lead=${bpLead}`).then(r => r.json());
+            const data = await fetch(`/api/bucket_probs?city=${encodeURIComponent(city)}&date=${date}&lead=${bpLead}&mode=${currentMode}`).then(r => r.json());
 
             // Populate dropdowns on first load
             if (!bpInitialized && data.city_dates && data.city_dates.length > 0) {
@@ -1106,14 +1128,14 @@
     async function refresh() {
         try {
             const [summary, equity, positions, risk, trailing, orders, cities, trades] = await Promise.all([
-                fetch('/api/summary').then(r => r.json()),
-                fetch('/api/equity').then(r => r.json()),
-                fetch('/api/positions').then(r => r.json()),
-                fetch('/api/risk').then(r => r.json()),
-                fetch('/api/trailing').then(r => r.json()),
-                fetch('/api/orders').then(r => r.json()),
-                fetch('/api/cities').then(r => r.json()),
-                fetch('/api/trades').then(r => r.json()),
+                fetch(mq('/api/summary')).then(r => r.json()),
+                fetch(mq('/api/equity')).then(r => r.json()),
+                fetch(mq('/api/positions')).then(r => r.json()),
+                fetch(mq('/api/risk')).then(r => r.json()),
+                fetch(mq('/api/trailing')).then(r => r.json()),
+                fetch(mq('/api/orders')).then(r => r.json()),
+                fetch(mq('/api/cities')).then(r => r.json()),
+                fetch(mq('/api/trades')).then(r => r.json()),
             ]);
             updateKPIs(summary);
             // Only redraw equity chart if data changed (avoid flicker)
@@ -1139,7 +1161,9 @@
         }
     }
 
-    // Initial load + auto-refresh every 10s
+    function refreshAll() { refresh(); }
+
+    // Initial load + auto-refresh every 30s
     refresh();
     setInterval(refresh, 30000);
     </script>
