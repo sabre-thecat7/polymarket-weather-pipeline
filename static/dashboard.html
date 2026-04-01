@@ -426,7 +426,8 @@
             }
         });
         document.getElementById('bankroll-display').textContent = `Bankroll: $${data.bankroll.toLocaleString()}`;
-        document.getElementById('mode-badge').innerHTML = data.compounding
+        const modeBadge = document.getElementById('mode-badge');
+        if (modeBadge) modeBadge.innerHTML = data.compounding
             ? '<span class="pill" style="background:#1a3329;color:#4ade80">COMPOUND ON</span>'
             : '<span class="pill" style="background:#3b2f1a;color:#fbbf24">FIXED</span>';
     }
