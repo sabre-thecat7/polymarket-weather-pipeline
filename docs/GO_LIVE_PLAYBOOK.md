@@ -235,46 +235,75 @@ hours, not available instantly at one price.
 | **Accept 30-50% fill rate** — asymmetric payoff covers it | Even at 30% fills, expected value is positive |
 | **Max $5 per lotto order** — small bets, many shots | Risk $5 to win $100. Need 1 in 20 to break even. |
 
-### Dynamic Lotto Fill Strategy (design needed, pre-live)
+### Adaptive Limit Execution — All Orders (design needed, pre-live)
 
-Problem: lotto books are thin. A single limit at 3¢ may fill 50% or 0%.
-As the day progresses, volume increases and price may move. We need to
-fill gradually, not all-or-nothing.
+Problem: ALL weather books are thin, not just lottos. A single limit order
+may fill 0-50%. Volume comes in waves. Price moves as forecasts update.
+We need adaptive execution that fills gradually while staying below our
+edge ceiling.
 
-**Proposed: TWAP-like lotto execution**
+**Core principle: edge ceiling**
+
+For every order at every moment: `fill_price < model_fair_value - MIN_EDGE`.
+If the market price moves up and we still have edge → fill more at the new price.
+If edge evaporates at the new price → stop filling, hold partial position.
+This applies to lottos, NO expensive, core — everything.
+
+**Proposed: AdaptiveLimit algo (replaces PassiveLimit/LimitWithEscalation)**
 
 ```
-1. Initial post: place limit at signal price (3¢), 50% of target size
-2. Monitor: every 30 min, check fill + book state
-3. If partially filled:
-   - Recalculate average cost = (filled_shares × fill_price + ...) / total_shares
-   - Update TP activation based on weighted avg cost (not first fill)
-   - If model still has edge at current ask → fill remaining at ask
-4. If price moved up (3¢ → 5¢):
-   - Check: does model still have edge at 5¢? (our_prob - 0.05 > MIN_EDGE?)
-   - If yes → fill remaining at 5¢, update avg cost
-   - If no → stop filling, hold partial position
-5. If unfilled after 4 hours:
-   - Reprice to current ask - 1 tick (still maker)
-   - If no fill after 6 hours → cancel
+1. INITIAL: post limit at signal price, 100% of target size (maker, 0% fee)
+
+2. MONITOR (every 5 min for first hour, then every 15 min):
+   a. Check fill status (partial? full? nothing?)
+   b. Re-check model edge: our_prob vs current mkt_prob
+   c. Check book depth (real volume or spoofed?)
+
+3. IF partially filled:
+   - Update weighted avg cost = total_cost / total_shares
+   - TP activation recalculated on avg cost (not first fill)
+   - If edge still exists → leave remaining order, or reprice
+
+4. IF unfilled AND price moved:
+   - Price moved TOWARD us (cheaper): leave limit, will fill eventually
+   - Price moved AWAY (more expensive):
+     * Recalculate: does model still have edge at ask - 1 tick?
+     * If YES → cancel old order, repost at ask - 1 tick (still maker)
+     * If NO → cancel, accept partial fill or no fill
+
+5. IF unfilled after timeout:
+   - Lotto (<10¢): wait 4h, reprice once, cancel after 6h
+   - NO expensive (>50¢): wait 1h, reprice twice, cancel after 3h
+   - Core (10-50¢): wait 2h, reprice once, cancel after 4h
+
+6. ANTI-SPOOFING:
+   - Track L2 book depth via WebSocket
+   - If bid depth drops >50% within 1 min of our order → flag
+   - Don't reprice toward spoofed levels
+   - BBO history (collecting since Mar 30) will reveal spoof patterns
 ```
 
-**Anti-spoofing**: Track bid depth changes. If top-of-book bid drops >50%
-within 1 minute of our order, flag as potential spoof. Don't chase.
+**Volume-aware timing:**
+- Thin overnight → post early, wide limit, patient
+- 8-12 AM ET → volume increasing, tighten limits
+- 12-4 PM ET → peak volume, most aggressive repricing
+- After resolution → cancel unfilled orders
 
-**Average cost management**: position_manager.py already tracks cost_basis
-and shares. Partial fills via the existing fills.py mechanism update
-cost_basis correctly. TP activation should use `cost_basis / shares`
-(weighted avg) not first fill price.
+**Average cost → TP management:**
+position_manager already tracks cost_basis and shares. Partial fills update
+cost_basis correctly. TP activation uses `cost_basis / shares` (weighted avg).
+Multi-fill sequence: buy 50@3¢ + 50@5¢ = avg 4¢ → TP activates at 32¢ (8× avg).
 
-**Volume-adjusted repricing**: compare model `our_prob` vs current `mkt_prob`
-at each reprice interval. Only chase if edge still exceeds MIN_EDGE at the
-new price. This prevents buying at 10¢ when the model says fair value is 8¢.
+**What this replaces:**
+- PassiveLimit (post and wait 5 min) → too short, cancels good orders
+- LimitWithEscalation (escalate to mid after 60s) → too aggressive, may cross ask
+- IcebergOrder (chunk by depth) → good for large orders, but doesn't adapt to price
 
-**Implementation**: new execution algo `LottoTWAP` in v2/execution.py.
-Inherits from ExecutionAlgo, manages multi-fill lifecycle.
+**Implementation**: single `AdaptiveLimit` algo in v2/execution.py. Manages
+the full lifecycle: initial post → monitor → reprice → partial fill tracking.
+Requires: WebSocket book data, model re-evaluation, position partial fill updates.
 
-**Status**: design needed. Add to pre-live or Phase 2 TODO.
+**Status**: design. Build as part of fee-aware execution strategy (pre-live or Phase 2).
 
 ### Phase 4 Lotto Strategy (May — Market Making)
 
