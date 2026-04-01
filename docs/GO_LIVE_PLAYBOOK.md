@@ -137,7 +137,15 @@ This tells us:
 **Implementation**: `scripts/backtest_adaptive_limit.py` — reads v2_signals +
 bbo_history, replays fill simulation. Run on Apr 6 with full 7 days.
 
-### April 7 — Go Live ($500, 5 Cities)
+### April 6 (Sunday) — Final Gate + Analysis Day
+
+1. Auto-tier first live Sunday run (confirm T1/T2 promotions)
+2. BBO backtest → run `scripts/backtest_adaptive_limit.py` on 7 days data
+3. AdaptiveLimit decision: backtest shows >75% fill rate? → build + deploy
+4. Gate 2 decisions: CQR promotion, HRRR validation, no_expensive fee impact
+5. DB maintenance: run archive, verify retention, VACUUM
+
+### April 7 (Monday) — Go Live ($500, 5 Cities)
 
 | Parameter | Value | Rationale |
 |-----------|-------|-----------|
