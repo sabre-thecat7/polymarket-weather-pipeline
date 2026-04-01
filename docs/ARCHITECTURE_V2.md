@@ -1227,6 +1227,58 @@ Background trainer publishes new coefficients → Redis → model server picks u
 
 > TODO: Finalize trainer scheduling — timer-based (every 6-12h) or event-based (new actuals arrive)?
 
+### OLS Per-Lead NWP Model Sets (updated 2026-04-01)
+
+Per-lead separate regressions. Higher leads have fewer models (HRRR/GraphCast D-0 only).
+
+**US cities (NYC, Dallas, Chicago, etc.):**
+
+| Lead | Models | Key Models | Residual Std (NYC) |
+|------|--------|-----------|-------------------|
+| D-0 | 12 | GFS, ECMWF, NBM, **HRRR**, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege, **GraphCast** | 1.54°F |
+| D-1 | 11 | GFS, ECMWF, NBM, **HRRR**, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege | 2.23°F |
+| D-2 | 10 | GFS, ECMWF, NBM, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege | 3.10°F |
+| D-3 | 10 | Same as D-2 | 3.29°F |
+
+**INTL cities (Shanghai, Tokyo, etc.):**
+
+| Lead | Models | Residual Std (Shanghai) |
+|------|--------|------------------------|
+| D-0 | 9-10 | GFS, ECMWF, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege (+regional if available) | 0.65°C |
+| D-1 | 9-10 | Same set | 0.93°C |
+| D-2 | 9-10 | Same (minus HRRR/GraphCast) | 1.11°C |
+
+Regional models by location:
+- icon_eu: Istanbul, Ankara, Moscow, Warsaw, Milan, Munich, Paris, London, Madrid
+- metno_seamless: Istanbul, Moscow
+- jma_msm: Tokyo, Shanghai (+ other APAC via spillover)
+- gfs_graphcast025: US D-0 only (6 cities)
+
+### XGBoost Model B — 35 Features (updated 2026-04-01)
+
+Regional models (US + INTL trained separately). Quantile regression (q10/q50/q90).
+
+**NWP forecasts (12 features):**
+nwp_gfs, nwp_ecmwf, nwp_nbm, nwp_hrrr, nwp_icon, nwp_gem, nwp_ukmo, nwp_jma, nwp_kma, nwp_cma, nwp_arpege, nwp_graphcast
+
+**Ensemble statistics (4):**
+ens_mean, ens_std, ens_range, ens_count
+
+**Temporal/spatial (6):**
+lead_hours, lead_days, city_id, month, days_since_equinox, is_celsius
+
+**Atmospheric (6):**
+shortwave_radiation, sunshine_hours, precip_hours, wind_gust_mph, et0_mm, wind_dir_dominant
+
+**Weather context (2):**
+wind_max_mph, precip_sum_in
+
+**Autoregressive / model quality (5):**
+yesterday_actual, forecast_drift (D-1→D-0 cross-lead), avg_rolling_bias (7-day), max_abs_rolling_bias, bias_drift
+
+**Training**: Weekly full (500 rounds Sunday), daily warm-start (250 rounds Mon-Sat + 500 fallback).
+**Shadow mode**: Logs to xgb_signal_log, not traded directly. CQR wrapper for uncertainty.
+
 ### Planned: Conformal Prediction (MAPIE) — Adaptive Uncertainty
 
 Current bucket probability computation uses a fixed `residual_std` per model, assuming errors
