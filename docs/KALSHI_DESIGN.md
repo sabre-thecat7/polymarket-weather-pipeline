@@ -899,6 +899,44 @@ For our system, we need 4 WebSocket channels:
 - Kalshi maker: MIN_EDGE = 3% (fee is only 1.6% at worst)
 - Kalshi taker: MIN_EDGE = 8% for lotto (<20¢), 5% for core (20-80¢)
 
+### Model Architecture for Kalshi
+
+Both OLS and XGBoost need Kalshi-specific variants trained on NWS actuals:
+
+```python
+# Model Registry entries (v2/model_registry.py)
+# Polymarket (existing — trained on WU actuals)
+ModelConfig(name="ols", variant="ols_base", region="US", exchange="polymarket")
+ModelConfig(name="xgb", variant="xgb_base", region="US", exchange="polymarket")
+
+# Kalshi (new — trained on NWS actuals)
+ModelConfig(name="ols", variant="ols_nws", region="US", exchange="kalshi")
+ModelConfig(name="xgb", variant="xgb_nws", region="US", exchange="kalshi")
+```
+
+**What's shared** (same for both exchanges):
+- NWP forecast inputs (GFS, ECMWF, HRRR, etc.)
+- XGB 34 features (atmospheric, forecast drift, rolling bias)
+- OLS regression architecture (per-city, per-lead)
+- Conformal/CQR calibration pipeline
+- Signal engine logic (edge calculation, tier policy, sizing)
+
+**What differs** (per exchange):
+- Training target: WU `max_temp` (Polymarket) vs NWS CLI `max_temp` (Kalshi)
+- Resolution source for dry P&L: WU (Poly) vs NWS (Kalshi)
+- Bucket mapping: Polymarket 2°F buckets vs Kalshi 6-bracket structure
+
+**Implementation**: Add `resolution_source` parameter to both model classes:
+```python
+BayesianTempModel(city="NYC", use_wu=True)    # Polymarket
+BayesianTempModel(city="NYC", use_nws=True)   # Kalshi
+XGBoostTempModel(region="us", use_wu=True)    # Polymarket
+XGBoostTempModel(region="us", use_nws=True)   # Kalshi
+```
+
+Same model class, different training actuals. The `nws_daily` table provides the Kalshi
+training targets, mirroring `wu_daily` schema.
+
 ### Data Model Changes
 
 ```sql
