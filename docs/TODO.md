@@ -1061,7 +1061,7 @@ Code audit + health check findings. **All 14 P0-P2 items fixed, merged, deployed
 ### Pending
 - [ ] **#6 Redemption pipeline test** — `python -m trading.redeem --execute`. Deferred, needs discussion.
 - [x] **AT2 Auto-tier script** — `scripts/auto_tier.py`. Built + tested (16 tests, 72 regression). Wired into Sunday trainer loop. Seeded from config.
-- [ ] **Fee-aware execution strategy** — Design maker-first order lifecycle: post-and-wait, reprice cadence, TP exit as maker, fill rate monitoring. AggressiveTaker disabled (5% taker fee). See fee analysis in commit `6072005`.
+- [ ] **AdaptiveLimit execution algo** — Replace PassiveLimit/LimitWithEscalation/IcebergOrder with single adaptive algo. Always maker (0% fee + 25% rebate), never crosses ask. Posts at signal price, reprices toward ask as volume confirms, stops if edge evaporates. Tracks weighted avg cost for TP on partial fills. Anti-spoofing via L2 depth monitoring. BBO backtest Apr 6, build for live. See `GO_LIVE_PLAYBOOK.md` for full design.
 - [ ] **Gate 1 review (Apr 3)** — #67/#68 validation, city kills (London/Miami), yes_edge_5_10 kill.
 - [ ] **Gate 2 review (Apr 6)** — BBO analysis, slippage, conformal/CQR decision.
 - [ ] **Gate 3 + GO LIVE (Apr 7)** — $500, 5 cities, 10 days.
