@@ -95,10 +95,47 @@ We started collecting BBO on Mar 30. After 7 days (April 6) we can:
 | Decision | Data Needed | What We're Looking For |
 |----------|-------------|----------------------|
 | Promote CQR medium to active sizing | 186 NO trades (close) | Medium band PF >2.0, still outperforms? |
-| BBO spread analysis | 7 days BBO (ready Apr 6) | Expected fill rate as maker |
+| BBO spread analysis | 7 days BBO (ready Apr 6) | Spread per city/bucket/hour/price tier |
+| **AdaptiveLimit backtest** | **7 days BBO** | **Simulated fill rate with adaptive repricing** |
 | no_expensive <10% with fee impact | Fee data from live | Does 5% taker make it -EV? |
 | HRRR watcher validation | 3+ daytime cycles | Improve D-0 or noise? |
 | Conformal OLS sizing | Need 14+ dates | Defer to Apr 13 |
+
+### BBO Backtest Plan (April 6)
+
+Using 7 days of BBO history (collecting since Mar 30), simulate AdaptiveLimit
+fill behavior on every historical signal:
+
+```
+For each v2_signal where an order was placed:
+  1. Get signal_time, signal_price, model_fair_value, side, bucket
+  2. Replay BBO snapshots from signal_time forward (every 3 min)
+  3. At each snapshot:
+     - Would our limit at signal_price have filled? (ask <= signal_price?)
+     - If not, would a reprice at ask-1tick have edge? (ask-1tick < fair_value - MIN_EDGE?)
+     - Track time_to_fill, final_fill_price, partial_fill_%
+  4. Compute weighted avg cost if multi-fill
+  5. Compare: AdaptiveLimit fill_rate vs current instant-fill assumption
+```
+
+**Output per price tier:**
+
+| Metric | Lotto (<10¢) | Core (10-50¢) | Expensive (>50¢) |
+|--------|-------------|---------------|------------------|
+| Fill rate at signal price | ?% | ?% | ?% |
+| Fill rate with 1 reprice | ?% | ?% | ?% |
+| Avg time to fill | ?h | ?h | ?h |
+| Avg slippage (fill - signal) | ?¢ | ?¢ | ?¢ |
+| % needing reprice | ?% | ?% | ?% |
+
+This tells us:
+1. Can we expect >75% fill rate as maker? (breakeven vs taker)
+2. How much repricing is needed? (complexity of AdaptiveLimit)
+3. Which price tiers are hardest to fill? (where MM adds most value)
+4. Optimal reprice interval (5 min? 15 min? 30 min?)
+
+**Implementation**: `scripts/backtest_adaptive_limit.py` — reads v2_signals +
+bbo_history, replays fill simulation. Run on Apr 6 with full 7 days.
 
 ### April 7 — Go Live ($500, 5 Cities)
 
