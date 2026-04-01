@@ -602,24 +602,19 @@
             <div class="flex justify-between text-xs">
                 <span>Deployed</span><span class="text-white">${fmtUsd(data.deployed)} <span class="text-slate-500">(${data.bankroll > 0 ? Math.round(data.deployed / data.bankroll * 100) : 0}%)</span></span>
             </div>
-            <div class="text-xs mt-1 pt-1 text-slate-500" style="border-top: 1px solid #1e1e3f">
-                Budget cap: ${fmtUsd(data.total_budget)}
+            <div class="text-xs mt-2 pt-1 space-y-1" style="border-top: 1px solid #1e1e3f">
+                <div class="flex justify-between text-slate-500"><span>Budget</span><span>${fmtUsd(data.total_budget)}</span></div>
+                <div class="flex justify-between">
+                    <span class="text-slate-400">US</span>
+                    <span class="${data.us_deployed > data.us_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.us_deployed)} / ${fmtUsd(data.us_budget)} <span class="text-slate-500">${data.us_d0_pos + data.us_d1_pos} pos</span></span>
+                </div>
+                <div class="text-slate-600 text-right">D-0: ${data.us_d0_pos} ($${Math.round(data.us_d0_deployed)}) · D-1: ${data.us_d1_pos} ($${Math.round(data.us_d1_deployed)})</div>
+                <div class="flex justify-between">
+                    <span class="text-slate-400">INTL</span>
+                    <span class="${data.intl_deployed > data.intl_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.intl_deployed)} / ${fmtUsd(data.intl_budget)} <span class="text-slate-500">${data.intl_d0_pos + data.intl_d1_pos} pos</span></span>
+                </div>
+                <div class="text-slate-600 text-right">D-0: ${data.intl_d0_pos} ($${Math.round(data.intl_d0_deployed)}) · D-1: ${data.intl_d1_pos} ($${Math.round(data.intl_d1_deployed)})</div>
             </div>
-            <table class="w-full text-xs" style="border-spacing: 0">
-                <tr class="text-slate-500"><td></td><td class="text-right pr-1">D-0</td><td class="text-right pr-1">D-1</td><td class="text-right">Deployed</td></tr>
-                <tr>
-                    <td class="text-slate-400">US</td>
-                    <td class="text-right pr-1"><span class="text-slate-300">${fmtUsd(data.us_d0_deployed)}</span><span class="text-slate-600">/${fmtUsd(data.us_d0_budget)}</span> <span class="text-slate-600">(${data.us_d0_pos})</span></td>
-                    <td class="text-right pr-1"><span class="text-slate-300">${fmtUsd(data.us_d1_deployed)}</span><span class="text-slate-600">/${fmtUsd(data.us_d1_budget)}</span> <span class="text-slate-600">(${data.us_d1_pos})</span></td>
-                    <td class="text-right ${data.us_deployed > data.us_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.us_deployed)}/${fmtUsd(data.us_budget)}</td>
-                </tr>
-                <tr>
-                    <td class="text-slate-400">INTL</td>
-                    <td class="text-right pr-1"><span class="text-slate-300">${fmtUsd(data.intl_d0_deployed)}</span><span class="text-slate-600">/${fmtUsd(data.intl_d0_budget)}</span> <span class="text-slate-600">(${data.intl_d0_pos})</span></td>
-                    <td class="text-right pr-1"><span class="text-slate-300">${fmtUsd(data.intl_d1_deployed)}</span><span class="text-slate-600">/${fmtUsd(data.intl_d1_budget)}</span> <span class="text-slate-600">(${data.intl_d1_pos})</span></td>
-                    <td class="text-right ${data.intl_deployed > data.intl_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.intl_deployed)}/${fmtUsd(data.intl_budget)}</td>
-                </tr>
-            </table>
             <div class="flex justify-between text-xs mt-1">
                 <span>Rejections</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>
             </div>
