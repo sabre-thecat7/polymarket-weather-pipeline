@@ -350,17 +350,15 @@ class SignalEngine:
             log.debug("H2P cap: %s %s blocked (%.1fh > 36h max)", city, target_date, hours_to_peak)
             return
 
-        # D-0 afternoon gate: only trade D-0 after noon LOCAL time for ALL cities.
-        # The model needs running max (observed temp) to have real information.
-        # Before noon local, the day's high hasn't been reached — prediction is guessing.
-        # Evidence:
-        #   US D-0 morning: PF 0.48, -$154 (coin flip before peak)
-        #   INTL D-0: PF 1.73 — but APAC works because ET morning = APAC afternoon
-        #   Europe D-0: PF 1.06 — same timezone problem as US
-        #   Paris Apr 1: orders placed at 3 AM local (h2p=36h), blind entries
-        #   Intraday after noon with >2% divergence: +$243 (real edge)
-        # Gate: block D-0 signals when local_hour < 12 for ALL cities.
-        # APAC cities are unaffected — ET signal time is already their afternoon.
+        # D-0 afternoon gate: only trade D-0 after noon LOCAL time.
+        # Before noon: running max has no data, model is guessing.
+        #   US D-0 morning: PF 0.48, -$154. Europe D-0: PF 1.06.
+        # After noon: running max near peak, HRRR updated, real information advantage.
+        #   Intraday after noon with >2% divergence: +$243.
+        # Note: APAC cities at ET morning have local_hour 20-21 (past noon) → unaffected.
+        # Note: no post-peak cutoff — APAC D-0 fires at local hours 0-7 (next-day morning
+        #   from city perspective) with h2p 7-15h. A post-5PM gate would break this.
+        #   Post-peak US trades (h2p<0, -$17 on 18 trades) are small drag, revisit with more data.
         is_intl = _is_international(city)
         if lead_hours < 12 and local_hour < 12:
             log.debug(
