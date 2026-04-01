@@ -565,6 +565,54 @@ async def orders(mode: str = "dry"):
         conn.close()
 
 
+_US_CITIES = frozenset(
+    c for c, cfg in config.CITIES.items() if cfg.get("temperature_unit") != "celsius"
+)
+
+
+def _region_budget_data(conn, mode: str, bankroll: float) -> dict:
+    """Compute per-region budget and deployed capital."""
+    max_exp = 0.80
+    us_alloc = sum(config.CITY_ALLOCATIONS.get(c, 0) for c in _US_CITIES)
+    intl_alloc = sum(
+        config.CITY_ALLOCATIONS.get(c, 0) for c in config.CITIES if c not in _US_CITIES
+    )
+    us_total = bankroll * max_exp * us_alloc
+    intl_total = bankroll * max_exp * intl_alloc
+
+    # Deployed by region
+    us_deployed = conn.execute(
+        """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+        LEFT JOIN v2_positions p ON p.order_id = o.id
+        WHERE o.status = 'filled' AND o.mode = ? AND o.city IN ({})
+        AND (p.status IS NULL OR p.status = 'open')""".format(",".join("?" for _ in _US_CITIES)),
+        [mode, *_US_CITIES],
+    ).fetchone()[0]
+
+    intl_deployed = conn.execute(
+        """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+        LEFT JOIN v2_positions p ON p.order_id = o.id
+        WHERE o.status = 'filled' AND o.mode = ? AND o.city NOT IN ({})
+        AND (p.status IS NULL OR p.status = 'open')""".format(",".join("?" for _ in _US_CITIES)),
+        [mode, *_US_CITIES],
+    ).fetchone()[0]
+
+    return {
+        "us_budget": round(us_total, 2),
+        "us_d0_budget": round(us_total * 0.10, 2),
+        "us_d1_budget": round(us_total * 0.90, 2),
+        "us_deployed": round(us_deployed, 2),
+        "us_d0_pct": 10,
+        "us_d1_pct": 90,
+        "intl_budget": round(intl_total, 2),
+        "intl_d0_budget": round(intl_total * 0.35, 2),
+        "intl_d1_budget": round(intl_total * 0.65, 2),
+        "intl_deployed": round(intl_deployed, 2),
+        "intl_d0_pct": 35,
+        "intl_d1_pct": 65,
+    }
+
+
 @app.get("/api/risk")
 async def risk(mode: str = "dry"):
     """Risk gate status."""
@@ -639,30 +687,7 @@ async def risk(mode: str = "dry"):
             # Per-region budget split (US 10/90, INTL 35/65)
             "budget_d0": round(bankroll * 0.80 * 0.25, 2),
             "budget_d1": round(bankroll * 0.80 * 0.75, 2),
-            "us_budget": round(
-                bankroll
-                * 0.80
-                * sum(
-                    config.CITY_ALLOCATIONS.get(c, 0)
-                    for c in config.CITIES
-                    if config.CITIES[c].get("temperature_unit") != "celsius"
-                ),
-                2,
-            ),
-            "intl_budget": round(
-                bankroll
-                * 0.80
-                * sum(
-                    config.CITY_ALLOCATIONS.get(c, 0)
-                    for c in config.CITIES
-                    if config.CITIES[c].get("temperature_unit") == "celsius"
-                ),
-                2,
-            ),
-            "us_d0_pct": 10,
-            "us_d1_pct": 90,
-            "intl_d0_pct": 35,
-            "intl_d1_pct": 65,
+            **_region_budget_data(conn, mode, bankroll),
             "positions_d0": conn.execute(
                 """SELECT COUNT(*) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id

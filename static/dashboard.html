@@ -576,11 +576,13 @@
             <div class="flex justify-between text-xs">
                 <span>D-1 budget</span><span class="${data.deployed_d1 > data.budget_d1 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d1)} / ${fmt(data.budget_d1)} <span class="text-slate-500">(${data.positions_d1}/${data.max_positions_d1} pos)</span></span>
             </div>
-            <div class="flex justify-between text-xs mt-1 pt-1" style="border-top: 1px solid #1e1e3f">
-                <span>US budget</span><span class="text-slate-300">${fmt(data.us_budget)} <span class="text-slate-500">D-0 ${data.us_d0_pct || 10}% / D-1 ${data.us_d1_pct || 90}%</span></span>
+            <div class="text-xs mt-1 pt-1" style="border-top: 1px solid #1e1e3f">
+                <div class="flex justify-between"><span>US Budget</span><span class="text-slate-300">D-0 ${data.us_d0_pct}% (${fmt(data.us_d0_budget)}) / D-1 ${data.us_d1_pct}% (${fmt(data.us_d1_budget)})</span></div>
+                <div class="flex justify-between"><span>US Orders</span><span class="text-slate-400">${fmt(data.us_deployed)} / ${fmt(data.us_budget)}</span></div>
             </div>
-            <div class="flex justify-between text-xs">
-                <span>INTL budget</span><span class="text-slate-300">${fmt(data.intl_budget)} <span class="text-slate-500">D-0 ${data.intl_d0_pct || 35}% / D-1 ${data.intl_d1_pct || 65}%</span></span>
+            <div class="text-xs mt-1 pt-1" style="border-top: 1px solid #1e1e3f">
+                <div class="flex justify-between"><span>INTL Budget</span><span class="text-slate-300">D-0 ${data.intl_d0_pct}% (${fmt(data.intl_d0_budget)}) / D-1 ${data.intl_d1_pct}% (${fmt(data.intl_d1_budget)})</span></div>
+                <div class="flex justify-between"><span>INTL Orders</span><span class="text-slate-400">${fmt(data.intl_deployed)} / ${fmt(data.intl_budget)}</span></div>
             </div>
             <div class="flex justify-between text-xs">
                 <span>Rejections today</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>
