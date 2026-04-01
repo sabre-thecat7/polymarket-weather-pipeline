@@ -191,6 +191,30 @@ Data supports full kill, not just gating:
 - US D-1 is +$353 — the same model works at D-1
 - Noon gate reduces damage but doesn't fix it
 
+## Case Study: Chicago 40-41°F YES (Apr 1) — Why D-1 Works and D-0 Doesn't
+
+**D-1 entry (Mar 31, 7:57 AM ET):**
+- Model predicted Chicago high 40-42°F. Market priced 40-41 bucket at 15¢ (15% likely).
+- Signal placed via forecast_sync (D-1, regular NWP ensemble).
+- Nobody knows tomorrow's high yet → model has information advantage.
+
+**D-0 resolution (Apr 1):**
+- Chicago temp climbed into 40s. Price rose 15¢ → 66.6¢.
+- Trailing TP activated at 30¢ (2x entry). Sold 75% at 56.6¢ (peak pullback 15%).
+- P&L: +$22.08 on $8.77 cost (277% ROI).
+
+**Key insight:** Running max tracked the actual temperature in real-time for TP management,
+but the TRADE was placed D-1 when the model had forecast edge. If this same signal had
+been placed D-0 morning, the market would have already priced the 40°F trajectory from
+overnight METAR data — no edge.
+
+**The pattern:**
+- D-1: model knows tomorrow's weather before the market → edge → PF 1.65
+- D-0 morning: model and market both see same METAR/forecast → no edge → PF 0.48
+- D-0 afternoon (running max): temp already near peak, market priced it → no edge
+
+Running max role = **position management** (trailing TP), not signal generation for US.
+
 ## Open Questions
 
 1. ~~Should US D-0 be killed entirely?~~ **YES — data is conclusive.**
