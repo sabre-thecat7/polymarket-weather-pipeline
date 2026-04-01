@@ -56,6 +56,34 @@ We started collecting BBO on Mar 30. After 7 days (April 6) we can:
 | 10 | OLS D-0 YES | Still <15% WR? | If yes: disable |
 | 11 | London/Miami/Munich | Still negative? | If yes: demote to T4 or kill |
 
+### Gate 1 Action Plan (from 2026-03-31 analysis)
+
+**Ready to act (Apr 3):**
+1. Kill `yes_edge_5_10` — 18 trades, -$157, 11% WR, PF 0.07. No ambiguity.
+2. Kill `no_expensive` at <10% edge — 82 trades at 8-10% = -$24, PF 0.82. Fee makes it worse.
+3. Kill or restrict US D-0 — 94 trades, PF 0.48, -$154. Only broken region×lead quadrant.
+
+**#67 Running Max — Initial Analysis (39 resolved trades):**
+- Total intraday P&L: +$3.56 (barely breakeven, PF 1.05)
+- BUT: when narrowed edge diverges >2% from morning signal → +$243 on 116 trades
+- When narrowed edge agrees with morning (<2% diff) → -$32 on 40 trades (duplicate waste)
+- Best time window: local hour 12-15 (+$44), outside is -$40
+- Actionable: only trade intraday when `abs(narrowed - morning) > 2%` AND `10 ≤ local_hour ≤ 16`
+- Status: 39 trades is preliminary. Need 100+ for confidence. Re-check Apr 6.
+
+**#68 HRRR Watcher — Initial Analysis:**
+- Zero resolved positions from hrrr_update triggers. Only 5 direct + 33 shadow signals.
+- Watcher is time-gated (12-23 UTC, minute 35-55 only). Stats before restart: 655 polls, 20 triggers.
+- After V2 restart at 23:59 UTC, watcher correctly slept (outside active window).
+- Verdict: no data to evaluate. Need US daytime cycles (8 AM - 7 PM ET) to generate triggers.
+- Re-check Apr 3 after 3+ full daytime cycles.
+
+**Kill switches (from current data):**
+- 5-10% edge bucket still negative → raise MIN_EDGE to 10% for no_expensive ✓
+- US D-0 PF 0.48 → disable or require 15%+ edge ✓
+- yes_edge_5_10 PF 0.07 → kill entirely ✓
+- London/Miami/LA auto-killed by AT2 ✓
+
 ### Gate 2: Execution Quality (April 6)
 
 | # | Check | Method | Pass Criteria |
