@@ -597,17 +597,45 @@ def _region_budget_data(conn, mode: str, bankroll: float) -> dict:
         [mode, *_US_CITIES],
     ).fetchone()[0]
 
+    def _dep_region_lead(is_us: bool, d0: bool) -> tuple[int, float]:
+        op = "IN" if is_us else "NOT IN"
+        lead_cond = "< 12" if d0 else ">= 12"
+        row = conn.execute(
+            f"""SELECT COUNT(*), COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+            LEFT JOIN v2_positions p ON p.order_id = o.id
+            WHERE o.status = 'filled' AND o.mode = ?
+            AND o.lead_hours {lead_cond}
+            AND o.city {op} ({",".join("?" for _ in _US_CITIES)})
+            AND (p.status IS NULL OR p.status = 'open')""",
+            [mode, *_US_CITIES],
+        ).fetchone()
+        return row[0], round(row[1], 2)
+
+    us_d0_pos, us_d0_dep = _dep_region_lead(True, True)
+    us_d1_pos, us_d1_dep = _dep_region_lead(True, False)
+    intl_d0_pos, intl_d0_dep = _dep_region_lead(False, True)
+    intl_d1_pos, intl_d1_dep = _dep_region_lead(False, False)
+
     return {
+        "total_budget": round((us_total + intl_total), 2),
         "us_budget": round(us_total, 2),
         "us_d0_budget": round(us_total * 0.10, 2),
         "us_d1_budget": round(us_total * 0.90, 2),
         "us_deployed": round(us_deployed, 2),
+        "us_d0_deployed": us_d0_dep,
+        "us_d1_deployed": us_d1_dep,
+        "us_d0_pos": us_d0_pos,
+        "us_d1_pos": us_d1_pos,
         "us_d0_pct": 10,
         "us_d1_pct": 90,
         "intl_budget": round(intl_total, 2),
         "intl_d0_budget": round(intl_total * 0.35, 2),
         "intl_d1_budget": round(intl_total * 0.65, 2),
         "intl_deployed": round(intl_deployed, 2),
+        "intl_d0_deployed": intl_d0_dep,
+        "intl_d1_deployed": intl_d1_dep,
+        "intl_d0_pos": intl_d0_pos,
+        "intl_d1_pos": intl_d1_pos,
         "intl_d0_pct": 35,
         "intl_d1_pct": 65,
     }
