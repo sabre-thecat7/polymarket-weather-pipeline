@@ -137,25 +137,48 @@ This tells us:
 **Implementation**: `scripts/backtest_adaptive_limit.py` — reads v2_signals +
 bbo_history, replays fill simulation. Run on Apr 6 with full 7 days.
 
-### April 6 (Sunday) — Final Gate + Analysis Day
+### April 6 (Sunday) — Final Gate + Live Shadow Deploy
 
+**Analysis:**
 1. Auto-tier first live Sunday run (confirm T1/T2 promotions)
-2. BBO backtest → run `scripts/backtest_adaptive_limit.py` on 7 days data
-3. AdaptiveLimit decision: backtest shows >75% fill rate? → build + deploy
-4. Gate 2 decisions: CQR promotion, HRRR validation, no_expensive fee impact
-5. DB maintenance: run archive, verify retention, VACUUM
+2. Review 5 days of post-cut dry-run performance
+3. BBO backtest → run `scripts/backtest_adaptive_limit.py` on 7 days data
+4. AdaptiveLimit decision: backtest shows >75% fill rate? → build
+5. Gate 2 decisions: CQR promotion, HRRR validation, no_expensive fee impact
+6. DB maintenance: run archive, verify retention, VACUUM
+
+**Live Shadow Deploy (evening Apr 6):**
+7. Deploy V2 in live mode with `trade_enabled=False` for ALL cities
+8. Verify: CLOB auth, wallet signing, WebSocket connection, API keys
+9. Signals generate and log in live mode but NO orders placed
+10. Monitor for errors overnight — if clean, proceed to Apr 7
+
+**Live-only allocation config:**
+- Only 5 cities enabled for live: Shanghai, HK, Dallas, Toronto, Tel Aviv
+- Live CITY_ALLOCATIONS: each city gets 20% ($80/city at $400 deployed)
+- Dry-run continues separately on all 38 cities (mode isolation)
 
 ### April 7 (Monday) — Go Live ($500, 5 Cities)
+
+**Morning (8 AM ET):**
+1. Verify live shadow ran clean overnight (no auth errors, no crashes)
+2. Flip `trade_enabled=True` for 5 live cities
+3. First live signals fire for INTL D-0 (APAC afternoon) + all D-1
+
+**Config:**
 
 | Parameter | Value | Rationale |
 |-----------|-------|-----------|
 | Bankroll | $500 | Small enough to learn, big enough for signal |
+| Max exposure | $400 (80%) | 20% cash reserve |
 | Cities | Shanghai, Hong Kong, Dallas, Toronto, Tel Aviv | Top 5 by PF (T1+T2) |
+| Per-city budget | $80 (20% each) | 5-city live allocation, not 38-city |
 | Leads | D-1 only for US (Dallas). D-0+D-1 for INTL. | US D-0 killed |
-| Execution | Maker-only (PassiveLimit) | 0% fee + 25% rebate |
+| Execution | Maker-only (PassiveLimit or AdaptiveLimit) | 0% fee + 25% rebate |
 | Edge | 10%+ for no_expensive, 3% for others | <10% no_expensive is neutral |
 | Strategies | yes_lotto, no_expensive 10%+, hold, safety, yes_edge_5_plus | yes_edge_5_10 killed |
 | Auto-tier | Active (Sunday evaluation) | Demotions auto, promotions confirmed |
+| Dry-run | Continues on all 38 cities in parallel | Mode isolation |
 
 ### Ongoing
 
