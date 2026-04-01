@@ -328,7 +328,8 @@ class IcebergOrder(ExecutionAlgo):
         return round(chunk, 2)
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
-        target_price = round_to_tick(ask) if ask > 0 else round_to_tick(order["price"])
+        # Post at signal price (passive maker), not ask (5% taker fee)
+        target_price = round_to_tick(order["price"])
         total_size = order["size_usd"]
         chunk_size = self.compute_chunk_size(total_size, book_depth)
         n_chunks = max(1, int(total_size / chunk_size + 0.5))

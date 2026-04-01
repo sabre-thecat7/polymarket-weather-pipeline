@@ -568,12 +568,9 @@ class SignalEngine:
 
         # City budget — also split by lead (30/70 D-0/D-1)
         try:
-            from scripts.auto_tier import get_allocation, get_tier
+            from scripts.auto_tier import get_allocation
 
             city_alloc = get_allocation(city)
-            if get_tier(city) == "kill":
-                log.debug("Skipping killed city %s (auto-tier)", city)
-                return
         except Exception:
             city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         city_budget_total = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
@@ -727,8 +724,19 @@ class SignalEngine:
                 variant=variant,
             )
 
+            # Kill check: skip OMS dispatch for killed cities, but still log signals + shadows
+            is_killed = False
+            try:
+                from scripts.auto_tier import get_tier
+
+                is_killed = get_tier(city) == "kill"
+            except Exception:
+                pass
+            if is_killed:
+                log.debug("Skipping OMS dispatch for killed city %s (auto-tier)", city)
+
             # Dispatch to OMS (signal → order pipeline)
-            if self.oms is not None:
+            if self.oms is not None and not is_killed:
                 # Look up token IDs from Redis (fast) with SQLite fallback
                 token_map = await self._lookup_token_ids_redis(city, target_date)
 

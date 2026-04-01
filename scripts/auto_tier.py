@@ -205,165 +205,169 @@ def evaluate(dry_run: bool = False) -> list[dict]:
     Actions: 'demoted', 'emergency_demoted', 'killed', 'suggested' (promotion), 'held'
     """
     conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.row_factory = None
-    ensure_tables(conn)
-
-    metrics_list = compute_city_metrics(conn)
-    now = datetime.now(timezone.utc).isoformat()
-
-    # Load current tiers (from tier_overrides, fallback to config)
-    existing = {}
-    for row in conn.execute(
-        "SELECT city, tier, allocation, updated_at FROM tier_overrides"
-    ).fetchall():
-        existing[row[0]] = {"tier": row[1], "alloc": row[2], "updated_at": row[3]}
-
-    # Load recent audit log for 2-week promotion check
-    recent_suggestions = set()
-    for row in conn.execute(
-        "SELECT city FROM tier_audit_log WHERE action = 'suggested' AND applied_at >= datetime('now', '-14 days')"
-    ).fetchall():
-        recent_suggestions.add(row[0])
-
-    changes = []
-
-    for m in metrics_list:
-        city = m["city"]
-
-        # Current tier
-        if city in existing:
-            current_tier = existing[city]["tier"]
-            current_alloc = existing[city]["alloc"]
-        else:
-            current_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
-            current_tier = (
-                "T1"
-                if current_alloc >= 0.08
-                else "T2"
-                if current_alloc >= 0.05
-                else "T3"
-                if current_alloc >= 0.03
-                else "T4"
-            )
-
-        current_rank = _tier_rank(current_tier)
-
-        # Determine target tier from metrics
-        if _qualifies_for_tier(m, "T1"):
-            target_tier = "T1"
-        elif _qualifies_for_tier(m, "T2"):
-            target_tier = "T2"
-        elif _qualifies_for_tier(m, "T3"):
-            target_tier = "T3"
-        else:
-            target_tier = "T4"
-
-        target_rank = _tier_rank(target_tier)
-
-        # ── Kill check ──
-        if m["pf"] < KILL_PF and m["trades"] >= KILL_MIN_TRADES and current_tier == "T4":
-            action = "killed"
-            new_tier = "kill"
-            new_alloc = 0.0
-
-        # ── Emergency demote (PF < 0.3 → skip to T4) ──
-        elif m["pf"] < EMERGENCY_DEMOTE_PF and m["trades"] >= KILL_MIN_TRADES and current_rank < 4:
-            action = "emergency_demoted"
-            new_tier = "T4"
-            new_alloc = TIER_THRESHOLDS["T4"]["allocation"]
-
-        # ── Demotion (one tier at a time) ──
-        elif target_rank > current_rank:
-            demote_rank = min(current_rank + 1, 4)
-            new_tier = {1: "T1", 2: "T2", 3: "T3", 4: "T4"}[demote_rank]
-            new_alloc = TIER_THRESHOLDS[new_tier]["allocation"]
-            action = "demoted"
-
-        # ── Promotion (requires 2 consecutive qualifying weeks) ──
-        elif target_rank < current_rank:
-            if city in recent_suggestions:
-                # Second consecutive week qualifying → apply promotion (one tier up)
-                promote_rank = max(current_rank - 1, 1)
-                new_tier = {1: "T1", 2: "T2", 3: "T3", 4: "T4"}[promote_rank]
-                new_alloc = TIER_THRESHOLDS[new_tier]["allocation"]
-                action = "promoted"
-            else:
-                # First qualifying week → suggest only
-                promote_rank = max(current_rank - 1, 1)
-                new_tier = {1: "T1", 2: "T2", 3: "T3", 4: "T4"}[promote_rank]
-                new_alloc = TIER_THRESHOLDS[new_tier]["allocation"]
-                action = "suggested"
-
-        # ── Hold ──
-        else:
-            new_tier = current_tier
-            new_alloc = current_alloc
-            action = "held"
-
-        change = {
-            "city": city,
-            "old_tier": current_tier,
-            "new_tier": new_tier,
-            "old_alloc": current_alloc,
-            "new_alloc": new_alloc,
-            "action": action,
-            "pf": m["pf"],
-            "wr": m["wr"],
-            "trades": m["trades"],
-            "net_pnl": m["net_pnl"],
-        }
-        changes.append(change)
-
-        # ── Apply to DB (unless dry_run or suggestion-only) ──
-        if not dry_run and action in ("demoted", "emergency_demoted", "killed", "promoted"):
-            conn.execute(
-                """INSERT OR REPLACE INTO tier_overrides (city, allocation, tier, reason, updated_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                [
-                    city,
-                    new_alloc,
-                    new_tier,
-                    f"{action}: PF={m['pf']}, WR={m['wr']}%, trades={m['trades']}",
-                    now,
-                ],
-            )
-            conn.execute(
-                """INSERT INTO tier_audit_log (city, old_tier, new_tier, old_alloc, new_alloc, pf, wr, trades, action, applied_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                [
-                    city,
-                    current_tier,
-                    new_tier,
-                    current_alloc,
-                    new_alloc,
-                    m["pf"],
-                    m["wr"],
-                    m["trades"],
-                    action,
-                    now,
-                ],
-            )
-        elif not dry_run and action == "suggested":
-            # Log suggestion for 2-week promotion tracking
-            conn.execute(
-                """INSERT INTO tier_audit_log (city, old_tier, new_tier, old_alloc, new_alloc, pf, wr, trades, action, applied_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                [
-                    city,
-                    current_tier,
-                    new_tier,
-                    current_alloc,
-                    new_alloc,
-                    m["pf"],
-                    m["wr"],
-                    m["trades"],
-                    "suggested",
-                    now,
-                ],
-            )
-
     try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.row_factory = None
+        ensure_tables(conn)
+
+        metrics_list = compute_city_metrics(conn)
+        now = datetime.now(timezone.utc).isoformat()
+
+        # Load current tiers (from tier_overrides, fallback to config)
+        existing = {}
+        for row in conn.execute(
+            "SELECT city, tier, allocation, updated_at FROM tier_overrides"
+        ).fetchall():
+            existing[row[0]] = {"tier": row[1], "alloc": row[2], "updated_at": row[3]}
+
+        # Load recent audit log for 2-week promotion check
+        recent_suggestions = set()
+        for row in conn.execute(
+            "SELECT city FROM tier_audit_log WHERE action = 'suggested' AND applied_at >= datetime('now', '-14 days')"
+        ).fetchall():
+            recent_suggestions.add(row[0])
+
+        changes = []
+
+        for m in metrics_list:
+            city = m["city"]
+
+            # Current tier
+            if city in existing:
+                current_tier = existing[city]["tier"]
+                current_alloc = existing[city]["alloc"]
+            else:
+                current_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+                current_tier = (
+                    "T1"
+                    if current_alloc >= 0.08
+                    else "T2"
+                    if current_alloc >= 0.05
+                    else "T3"
+                    if current_alloc >= 0.03
+                    else "T4"
+                )
+
+            current_rank = _tier_rank(current_tier)
+
+            # Determine target tier from metrics
+            if _qualifies_for_tier(m, "T1"):
+                target_tier = "T1"
+            elif _qualifies_for_tier(m, "T2"):
+                target_tier = "T2"
+            elif _qualifies_for_tier(m, "T3"):
+                target_tier = "T3"
+            else:
+                target_tier = "T4"
+
+            target_rank = _tier_rank(target_tier)
+
+            # ── Kill check ──
+            if m["pf"] < KILL_PF and m["trades"] >= KILL_MIN_TRADES and current_tier == "T4":
+                action = "killed"
+                new_tier = "kill"
+                new_alloc = 0.0
+
+            # ── Emergency demote (PF < 0.3 → skip to T4) ──
+            elif (
+                m["pf"] < EMERGENCY_DEMOTE_PF
+                and m["trades"] >= KILL_MIN_TRADES
+                and current_rank < 4
+            ):
+                action = "emergency_demoted"
+                new_tier = "T4"
+                new_alloc = TIER_THRESHOLDS["T4"]["allocation"]
+
+            # ── Demotion (one tier at a time) ──
+            elif target_rank > current_rank:
+                demote_rank = min(current_rank + 1, 4)
+                new_tier = {1: "T1", 2: "T2", 3: "T3", 4: "T4"}[demote_rank]
+                new_alloc = TIER_THRESHOLDS[new_tier]["allocation"]
+                action = "demoted"
+
+            # ── Promotion (requires 2 consecutive qualifying weeks) ──
+            elif target_rank < current_rank:
+                if city in recent_suggestions:
+                    # Second consecutive week qualifying → apply promotion (one tier up)
+                    promote_rank = max(current_rank - 1, 1)
+                    new_tier = {1: "T1", 2: "T2", 3: "T3", 4: "T4"}[promote_rank]
+                    new_alloc = TIER_THRESHOLDS[new_tier]["allocation"]
+                    action = "promoted"
+                else:
+                    # First qualifying week → suggest only
+                    promote_rank = max(current_rank - 1, 1)
+                    new_tier = {1: "T1", 2: "T2", 3: "T3", 4: "T4"}[promote_rank]
+                    new_alloc = TIER_THRESHOLDS[new_tier]["allocation"]
+                    action = "suggested"
+
+            # ── Hold ──
+            else:
+                new_tier = current_tier
+                new_alloc = current_alloc
+                action = "held"
+
+            change = {
+                "city": city,
+                "old_tier": current_tier,
+                "new_tier": new_tier,
+                "old_alloc": current_alloc,
+                "new_alloc": new_alloc,
+                "action": action,
+                "pf": m["pf"],
+                "wr": m["wr"],
+                "trades": m["trades"],
+                "net_pnl": m["net_pnl"],
+            }
+            changes.append(change)
+
+            # ── Apply to DB (unless dry_run or suggestion-only) ──
+            if not dry_run and action in ("demoted", "emergency_demoted", "killed", "promoted"):
+                conn.execute(
+                    """INSERT OR REPLACE INTO tier_overrides (city, allocation, tier, reason, updated_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    [
+                        city,
+                        new_alloc,
+                        new_tier,
+                        f"{action}: PF={m['pf']}, WR={m['wr']}%, trades={m['trades']}",
+                        now,
+                    ],
+                )
+                conn.execute(
+                    """INSERT INTO tier_audit_log (city, old_tier, new_tier, old_alloc, new_alloc, pf, wr, trades, action, applied_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [
+                        city,
+                        current_tier,
+                        new_tier,
+                        current_alloc,
+                        new_alloc,
+                        m["pf"],
+                        m["wr"],
+                        m["trades"],
+                        action,
+                        now,
+                    ],
+                )
+            elif not dry_run and action == "suggested":
+                # Log suggestion for 2-week promotion tracking
+                conn.execute(
+                    """INSERT INTO tier_audit_log (city, old_tier, new_tier, old_alloc, new_alloc, pf, wr, trades, action, applied_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [
+                        city,
+                        current_tier,
+                        new_tier,
+                        current_alloc,
+                        new_alloc,
+                        m["pf"],
+                        m["wr"],
+                        m["trades"],
+                        "suggested",
+                        now,
+                    ],
+                )
+
         # ── Normalize allocations so they sum to 1.00 ──
         if not dry_run:
             _normalize_allocations(conn)

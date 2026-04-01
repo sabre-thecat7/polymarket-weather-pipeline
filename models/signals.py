@@ -10,6 +10,7 @@ Usage:
     python -m models.signals 2026-03-10 --lead 48  # At D-2 lead
 """
 
+import logging
 import re
 import sqlite3
 import sys
@@ -19,9 +20,10 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
 from models.bayesian_temp import BayesianTempModel
+
+log = logging.getLogger(__name__)
 
 
 def _c_to_f(c: float) -> float:
@@ -390,7 +392,7 @@ def _get_city_tier(city: str) -> str:
 
         return get_tier(city)
     except Exception:
-        # Fallback to config if auto_tier module fails (import error, DB locked, etc.)
+        log.warning("auto_tier import failed for %s — using config fallback", city, exc_info=True)
         alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         if alloc >= 0.08:
             return "T1"

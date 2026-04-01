@@ -14,7 +14,6 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from v2.execution import (
-    AggressiveTaker,
     IcebergOrder,
     LimitWithEscalation,
     PassiveLimit,
@@ -36,10 +35,10 @@ class TestAlgoSelection:
         algo = select_algo({"size_usd": 500, "edge": 0.15})
         assert isinstance(algo, IcebergOrder)
 
-    def test_high_edge_aggressive(self):
-        """Edge > 8% + normal size → AggressiveTaker."""
+    def test_high_edge_limit_escalation(self):
+        """Edge > 8% → LimitWithEscalation (AggressiveTaker disabled post fee update)."""
         algo = select_algo({"size_usd": 50, "edge": 0.09})
-        assert isinstance(algo, AggressiveTaker)
+        assert isinstance(algo, LimitWithEscalation)
 
     def test_medium_edge_limit_escalation(self):
         """Edge 5-8% → LimitWithEscalation."""
@@ -64,7 +63,7 @@ class TestAlgoSelection:
     def test_negative_edge_uses_abs(self):
         """Negative edge (NO side) → uses absolute value for selection."""
         algo = select_algo({"size_usd": 50, "edge": -0.09})
-        assert isinstance(algo, AggressiveTaker)
+        assert isinstance(algo, LimitWithEscalation)  # AggressiveTaker disabled post fee update
 
 
 class TestLimitEscalationMid:

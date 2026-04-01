@@ -127,6 +127,9 @@ class TestDryModeSafety:
 
         mock_exchange = MagicMock()
         mock_exchange.place_order = AsyncMock(return_value={"orderID": "test-order-123"})
+        # LimitWithEscalation awaits get_order/cancel_order after placing
+        mock_exchange.get_order = AsyncMock(return_value={"size_matched": "30"})
+        mock_exchange.cancel_order = AsyncMock()
 
         from v2.oms import OMS
 

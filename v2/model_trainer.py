@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 # XGB retrains weekly (Sunday). OLS retrains every TRAINER_INTERVAL (6h).
 # Daily warm-start (Mon-Sat) adds 50 rounds on top of existing model.
 _XGB_RETRAIN_DAY = 6  # 0=Mon, 6=Sun
-_XGB_WARM_START_ROUNDS = 50  # Additional boosting rounds for daily warm-start
+_XGB_WARM_START_ROUNDS = 250  # Daily retrain rounds (was 50 — too few, caused 83% MAE regression vs Sunday 500-round model)
 _XGB_MAX_OUTLIER_CITIES = 3  # Skip warm-start if >3 cities have WU outliers
 
 
@@ -236,13 +236,37 @@ def _fit_xgb_daily() -> bool:
             # Sanity check: MAE should not worsen by more than 20%
             if old_mae > 0 and new_mae > old_mae * 1.2:
                 log.warning(
-                    "XGB-%s daily FAILED sanity check: MAE %.3f → %.3f (+%.0f%%). Keeping old model.",
+                    "XGB-%s daily: %d-round retrain MAE %.3f → %.3f (+%.0f%%). Trying full 500-round fallback.",
                     region.upper(),
+                    _XGB_WARM_START_ROUNDS,
                     old_mae,
                     new_mae,
                     (new_mae / old_mae - 1) * 100,
                 )
-                continue
+                # Fallback: full retrain with 500 rounds (same as Sunday)
+                fallback = XGBoostTempModel(
+                    use_wu=config.WU_TRAIN_ENABLED,
+                    train_cities=cities,
+                    region=region,
+                )
+                fallback.fit(params={"n_estimators": 500})
+                fb_mae = _compute_xgb_mae(fallback.train_metrics)
+                if old_mae > 0 and fb_mae > old_mae * 1.2:
+                    log.warning(
+                        "XGB-%s daily: 500-round fallback also failed (MAE %.3f → %.3f). Keeping old model.",
+                        region.upper(),
+                        old_mae,
+                        fb_mae,
+                    )
+                    continue
+                new_model = fallback
+                new_mae = fb_mae
+                log.info(
+                    "XGB-%s daily: 500-round fallback succeeded (MAE %.3f → %.3f)",
+                    region.upper(),
+                    old_mae,
+                    fb_mae,
+                )
 
             new_model.save_state()
             duration = time.monotonic() - t0
