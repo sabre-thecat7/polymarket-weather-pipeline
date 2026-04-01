@@ -597,7 +597,10 @@ async def risk(mode: str = "dry"):
         return {
             "daily_pnl": round(daily_pnl, 2),
             "daily_loss_cap": -loss_cap,
-            "pnl_pct_of_cap": round((abs(daily_pnl) / loss_cap * 100) if loss_cap > 0 else 0, 1),
+            # Only show loss progress when actually losing (positive P&L = 0% toward cap)
+            "pnl_pct_of_cap": round(
+                (abs(daily_pnl) / loss_cap * 100) if daily_pnl < 0 and loss_cap > 0 else 0, 1
+            ),
             "open_positions": open_count,
             "max_positions": MAX_OPEN_POSITIONS,
             "positions_pct": round(open_count / MAX_OPEN_POSITIONS * 100, 1),
@@ -636,6 +639,26 @@ async def risk(mode: str = "dry"):
             # Per-region budget split (US 10/90, INTL 35/65)
             "budget_d0": round(bankroll * 0.80 * 0.25, 2),
             "budget_d1": round(bankroll * 0.80 * 0.75, 2),
+            "us_budget": round(
+                bankroll
+                * 0.80
+                * sum(
+                    config.CITY_ALLOCATIONS.get(c, 0)
+                    for c in config.CITIES
+                    if config.CITIES[c].get("temperature_unit") != "celsius"
+                ),
+                2,
+            ),
+            "intl_budget": round(
+                bankroll
+                * 0.80
+                * sum(
+                    config.CITY_ALLOCATIONS.get(c, 0)
+                    for c in config.CITIES
+                    if config.CITIES[c].get("temperature_unit") == "celsius"
+                ),
+                2,
+            ),
             "us_d0_pct": 10,
             "us_d1_pct": 90,
             "intl_d0_pct": 35,
