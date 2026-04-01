@@ -350,9 +350,23 @@ class SignalEngine:
             log.debug("H2P cap: %s %s blocked (%.1fh > 36h max)", city, target_date, hours_to_peak)
             return
 
+        # US D-0 morning block: don't trade US D-0 before noon local.
+        # Morning US D-0 OLS is a coin flip (PF 0.48, -$154 on 94 trades).
+        # Wait for running max (#67) + HRRR (#68) to narrow the prediction.
+        # Intraday signals after noon with >2% divergence are profitable (+$243).
+        # INTL D-0 is unaffected (PF 1.73, running max alone works).
+        is_intl = _is_international(city)
+        if not is_intl and lead_hours < 12 and local_hour < 12:
+            log.debug(
+                "US D-0 morning block: %s %s skipped (local_hour=%d < 12)",
+                city,
+                target_date,
+                local_hour,
+            )
+            return
+
         # INTL hours-to-peak gate (match V1 autoexec.py:561-573)
         # Blocks signals when too close to or past peak — INTL D-0 is -55% ROI without this
-        is_intl = _is_international(city)
         min_htp = (
             config.INTL_MIN_HOURS_TO_PEAK if is_intl else getattr(config, "US_MIN_HOURS_TO_PEAK", 0)
         )
