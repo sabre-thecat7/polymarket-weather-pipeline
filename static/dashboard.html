@@ -70,14 +70,16 @@
         <div class="card p-4" id="kpi-fill-type"><div class="card-header">Limit Fills</div><div class="kpi-value neutral">—</div></div>
     </div>
 
-    <!-- Exit Strategy + Trailing TP (small KPI tiles) -->
-    <div class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3 mb-6">
-        <div class="card p-3" id="kpi-exit-hold"><div class="card-header text-xs">Hold</div><div class="kpi-value text-sm neutral">—</div></div>
-        <div class="card p-3" id="kpi-exit-lotto"><div class="card-header text-xs">Lotto</div><div class="kpi-value text-sm neutral">—</div></div>
-        <div class="card p-3" id="kpi-exit-expensive"><div class="card-header text-xs">NO Expensive</div><div class="kpi-value text-sm neutral">—</div></div>
-        <div class="card p-3" id="kpi-exit-safety"><div class="card-header text-xs">Safety</div><div class="kpi-value text-sm neutral">—</div></div>
-        <div class="card p-3" id="kpi-tp-active"><div class="card-header text-xs">TP Active</div><div class="kpi-value text-sm neutral">—</div></div>
-        <div class="card p-3" id="kpi-tp-armed"><div class="card-header text-xs">TP Armed</div><div class="kpi-value text-sm neutral">—</div></div>
+    <!-- Exit Strategy — single row, inline -->
+    <div class="card p-2 px-4 mb-4 flex items-center gap-4 text-xs overflow-x-auto" style="white-space:nowrap">
+        <span class="text-slate-500 font-medium">Exit Strategy</span>
+        <span id="kpi-exit-hold" class="neutral">Hold: —</span>
+        <span id="kpi-exit-lotto" class="neutral">Lotto: —</span>
+        <span id="kpi-exit-expensive" class="neutral">NO Exp: —</span>
+        <span id="kpi-exit-safety" class="neutral">Safety: —</span>
+        <span class="text-slate-600">│</span>
+        <span id="kpi-tp-active" class="neutral">TP Active: —</span>
+        <span id="kpi-tp-armed" class="neutral">TP Armed: —</span>
     </div>
 
     <!-- Equity Curve + Risk Gate -->
@@ -572,61 +574,48 @@
                 </div>
             </div>
             <div class="flex justify-between text-xs mt-2">
-                <span>Bankroll</span><span class="text-white">${fmt(data.bankroll)}</span>
+                <span>Bankroll</span><span class="text-white">${fmtUsd(data.bankroll)}</span>
             </div>
             <div class="flex justify-between text-xs">
-                <span>Deployed</span><span class="text-white">${fmt(data.deployed)} <span class="text-slate-500">(${data.bankroll > 0 ? Math.round(data.deployed / data.bankroll * 100) : 0}%)</span></span>
-            </div>
-            <div class="flex justify-between text-xs">
-                <span>D-0 budget</span><span class="${data.deployed_d0 > data.budget_d0 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d0)} / ${fmt(data.budget_d0)} <span class="text-slate-500">(${data.positions_d0}/${data.max_positions_d0} pos)</span></span>
-            </div>
-            <div class="flex justify-between text-xs">
-                <span>D-1 budget</span><span class="${data.deployed_d1 > data.budget_d1 ? 'text-red-400' : 'text-green-400'}">${fmt(data.deployed_d1)} / ${fmt(data.budget_d1)} <span class="text-slate-500">(${data.positions_d1}/${data.max_positions_d1} pos)</span></span>
+                <span>Deployed</span><span class="text-white">${fmtUsd(data.deployed)} <span class="text-slate-500">(${data.bankroll > 0 ? Math.round(data.deployed / data.bankroll * 100) : 0}%)</span></span>
             </div>
             <div class="text-xs mt-1 pt-1" style="border-top: 1px solid #1e1e3f">
-                <div class="flex justify-between"><span>US Budget</span><span class="text-slate-300">D-0 ${data.us_d0_pct}% (${fmt(data.us_d0_budget)}) / D-1 ${data.us_d1_pct}% (${fmt(data.us_d1_budget)})</span></div>
-                <div class="flex justify-between"><span>US Orders</span><span class="text-slate-400">${fmt(data.us_deployed)} / ${fmt(data.us_budget)}</span></div>
+                <div class="flex justify-between"><span>US</span><span>D-0 ${data.us_d0_pct}% <span class="text-slate-500">(${fmtUsd(data.us_d0_budget)})</span> / D-1 ${data.us_d1_pct}% <span class="text-slate-500">(${fmtUsd(data.us_d1_budget)})</span></span></div>
+                <div class="flex justify-between"><span></span><span class="${data.us_deployed > data.us_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.us_deployed)} / ${fmtUsd(data.us_budget)}</span></div>
             </div>
             <div class="text-xs mt-1 pt-1" style="border-top: 1px solid #1e1e3f">
-                <div class="flex justify-between"><span>INTL Budget</span><span class="text-slate-300">D-0 ${data.intl_d0_pct}% (${fmt(data.intl_d0_budget)}) / D-1 ${data.intl_d1_pct}% (${fmt(data.intl_d1_budget)})</span></div>
-                <div class="flex justify-between"><span>INTL Orders</span><span class="text-slate-400">${fmt(data.intl_deployed)} / ${fmt(data.intl_budget)}</span></div>
+                <div class="flex justify-between"><span>INTL</span><span>D-0 ${data.intl_d0_pct}% <span class="text-slate-500">(${fmtUsd(data.intl_d0_budget)})</span> / D-1 ${data.intl_d1_pct}% <span class="text-slate-500">(${fmtUsd(data.intl_d1_budget)})</span></span></div>
+                <div class="flex justify-between"><span></span><span class="${data.intl_deployed > data.intl_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.intl_deployed)} / ${fmtUsd(data.intl_budget)}</span></div>
             </div>
-            <div class="flex justify-between text-xs">
-                <span>Rejections today</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>
+            <div class="flex justify-between text-xs mt-1">
+                <span>Rejections</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>
             </div>
         `;
     }
 
     function updateTrailing(data) {
-        // Populate exit strategy KPI tiles
         const stratMap = {};
         (data.strategies || []).forEach(s => { stratMap[s.exit_strategy] = s; });
 
-        const setTile = (id, strat) => {
+        const set = (id, label, strat) => {
             const s = stratMap[strat];
             const el = document.getElementById(id);
-            if (el && s) {
-                el.querySelector('.kpi-value').textContent = `${s.n}`;
-                el.querySelector('.kpi-value').className = `kpi-value text-sm ${s.activated > 0 ? 'positive' : 'neutral'}`;
-                if (s.activated > 0) el.querySelector('.kpi-value').textContent += ` (${s.activated} TP)`;
+            if (el) {
+                const n = s ? s.n : 0;
+                const tp = s && s.activated > 0 ? ` (${s.activated} TP)` : '';
+                el.textContent = `${label}: ${n}${tp}`;
+                el.className = s && s.activated > 0 ? 'text-yellow-400' : 'text-slate-300';
             }
         };
-        setTile('kpi-exit-hold', 'hold');
-        setTile('kpi-exit-lotto', 'yes_lotto');
-        setTile('kpi-exit-expensive', 'no_expensive');
-        setTile('kpi-exit-safety', 'safety');
+        set('kpi-exit-hold', 'Hold', 'hold');
+        set('kpi-exit-lotto', 'Lotto', 'yes_lotto');
+        set('kpi-exit-expensive', 'NO Exp', 'no_expensive');
+        set('kpi-exit-safety', 'Safety', 'safety');
 
-        // TP tiles
-        const tpActive = document.getElementById('kpi-tp-active');
-        if (tpActive) { tpActive.querySelector('.kpi-value').textContent = data.activated || 0; tpActive.querySelector('.kpi-value').className = `kpi-value text-sm ${data.activated > 0 ? 'positive' : 'neutral'}`; }
-        const tpArmed = document.getElementById('kpi-tp-armed');
-        if (tpArmed) { tpArmed.querySelector('.kpi-value').textContent = (data.strategies || []).reduce((sum, s) => sum + (s.n - (s.activated || 0)), 0); }
-
-        // Keep hidden containers for backward compat
-        const el = document.getElementById('trailing-content');
-        if (el) el.innerHTML = '';
-        const exitEl = document.getElementById('exit-content');
-        if (exitEl) exitEl.innerHTML = '';
+        const tpA = document.getElementById('kpi-tp-active');
+        if (tpA) { tpA.textContent = `TP Active: ${data.activated || 0}`; tpA.className = data.activated > 0 ? 'text-green-400' : 'text-slate-300'; }
+        const tpR = document.getElementById('kpi-tp-armed');
+        if (tpR) { tpR.textContent = `TP Armed: ${(data.strategies || []).reduce((s, x) => s + (x.n - (x.activated || 0)), 0)}`; }
     }
 
     function updateOrders(data) {
