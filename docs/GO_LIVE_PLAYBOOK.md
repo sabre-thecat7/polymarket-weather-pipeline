@@ -147,11 +147,17 @@ bbo_history, replays fill simulation. Run on Apr 6 with full 7 days.
 5. Gate 2 decisions: CQR promotion, HRRR validation, no_expensive fee impact
 6. DB maintenance: run archive, verify retention, VACUUM
 
+**Build live mode infrastructure:**
+7. Add `mode` column to `tier_overrides` — separate dry/live allocations
+8. Seed 5 live city rows (20% each: Shanghai, HK, Dallas, Toronto, Tel Aviv)
+9. Thread `mode` through `get_tier()`, `get_allocation()`, `evaluate()`
+10. Test: dry-run unaffected, live reads only 5 cities
+
 **Live Shadow Deploy (evening Apr 6):**
-7. Deploy V2 in live mode with `trade_enabled=False` for ALL cities
-8. Verify: CLOB auth, wallet signing, WebSocket connection, API keys
-9. Signals generate and log in live mode but NO orders placed
-10. Monitor for errors overnight — if clean, proceed to Apr 7
+11. Deploy V2 in live mode with `trade_enabled=False` for ALL cities
+12. Verify: CLOB auth, wallet signing, WebSocket connection, API keys
+13. Signals generate and log in live mode but NO orders placed
+14. Monitor for errors overnight — if clean, proceed to Apr 7
 
 **Live-only allocation config:**
 - Only 5 cities enabled for live: Shanghai, HK, Dallas, Toronto, Tel Aviv
