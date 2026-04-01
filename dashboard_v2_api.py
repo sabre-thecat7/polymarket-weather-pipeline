@@ -633,12 +633,13 @@ async def risk(mode: str = "dry"):
                 ).fetchone()[0],
                 2,
             ),
-            # Weighted average budget split (US 10/90, INTL 35/65)
-            # Approximate: ~60% of cities are INTL → weighted D-0 ≈ 25%, D-1 ≈ 75%
+            # Per-region budget split (US 10/90, INTL 35/65)
             "budget_d0": round(bankroll * 0.80 * 0.25, 2),
             "budget_d1": round(bankroll * 0.80 * 0.75, 2),
-            "budget_d0_note": "US 10% / INTL 35% (per-region in signal_engine)",
-            "budget_d1_note": "US 90% / INTL 65% (per-region in signal_engine)",
+            "us_d0_pct": 10,
+            "us_d1_pct": 90,
+            "intl_d0_pct": 35,
+            "intl_d1_pct": 65,
             "positions_d0": conn.execute(
                 """SELECT COUNT(*) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
