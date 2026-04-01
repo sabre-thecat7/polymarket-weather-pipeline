@@ -4,6 +4,58 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-01] — Gate 1 Executed + D-0 Kill + D-2 Shadow + Audit Round
+
+### Statistically Validated Cuts (deployed in code)
+
+| Cut | Trades | p-value | P&L Saved | Implementation |
+|-----|--------|---------|-----------|---------------|
+| US D-0 killed | 94 | 0.017 | +$154 | signal_engine: block US lead<12h entirely |
+| yes_edge_5_10 killed | 18 | 0.003 | +$157 | Legacy — no new positions assigned |
+| London/Miami/LA killed | 76 | <0.0001 | +$314 | Auto-tier (AT2) |
+
+After cuts: 621 trades, PF 2.32, +$1,821. Rest excluding top 10: +$418.
+
+### Watch List (not cut, monitoring)
+
+| Item | p-value | Reason |
+|------|---------|--------|
+| no_expensive <10% | 0.978 | Neutral — mean +$0.01/trade. Monitor with fee impact. |
+| yes_edge_5_plus | 0.944 | Neutral — high variance, not sig negative. |
+| Europe D-0 | — | 33 trades, too few. Noon gate active. |
+
+### Features
+
+| Feature | Details |
+|---------|---------|
+| D-2 shadow collection | Signals logged for lead=24-48h, OMS dispatch blocked. V1 US D-2 NO was PF 1.82 (+$2,291). |
+| D-0 dual gate | Gate A: noon local (all cities). Gate B: US D-0 full kill. APAC/INTL D-0 preserved. |
+| INTL D-0 noon gate | Blocks INTL D-0 before noon local. APAC unaffected (ET morning = their evening). |
+
+### Audit Round (7 bugs fixed, 529 tests passing)
+
+| Bug | Fix |
+|-----|-----|
+| IcebergOrder crossed at ask (5% taker fee) | Changed to signal price (passive maker) |
+| _get_city_tier() silent exception | Added log.warning on import failure |
+| evaluate() connection leak | Wrapped full body in try/finally |
+| Kill early-return skipped shadow logging | Moved kill check after shadow logging |
+| LimitWithEscalation escalated to ask | Capped at mid+1tick |
+| XGB warm-start 50 rounds (underfits) | Increased to 250 + 500-round fallback |
+| TIER_SIDE_POLICY["kill"] missing NO block | Added no_factor=0.0 |
+
+### Analysis & Documentation
+
+| Doc | Content |
+|-----|---------|
+| ISSUE_D0_TIMING.md | Full D-0 analysis: root cause, running max/HRRR assessment, case study, 4 hypotheses |
+| ARCHITECTURE_V2.md | OLS per-lead model sets (12 at D-0, 10 at D-2), XGB 35 features listed |
+| GO_LIVE_PLAYBOOK.md | Gate 1 executed, Gate 2 plan, go-live config, ongoing cadence |
+| STRATEGY_NEXT.md | Auto-tier design, conformal/CQR promotion plan |
+| MARKET_MAKING_DESIGN.md | 13-section MM design (from Mar 31 session) |
+
+---
+
 ## [2026-03-31] — Moscow + Auto-Tier + Maker-First Execution + R1 Refactor
 
 ### Features
