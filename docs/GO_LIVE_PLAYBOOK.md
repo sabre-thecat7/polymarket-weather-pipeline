@@ -56,65 +56,71 @@ We started collecting BBO on Mar 30. After 7 days (April 6) we can:
 | 10 | OLS D-0 YES | Still <15% WR? | If yes: disable |
 | 11 | London/Miami/Munich | Still negative? | If yes: demote to T4 or kill |
 
-### Gate 1 Action Plan (from 2026-03-31 analysis)
+### Gate 1 — EXECUTED (2026-04-01, statistically validated)
 
-**Ready to act (Apr 3):**
-1. Kill `yes_edge_5_10` — 18 trades, -$157, 11% WR, PF 0.07. No ambiguity.
-2. Kill `no_expensive` at <10% edge — 82 trades at 8-10% = -$24, PF 0.82. Fee makes it worse.
-3. **US D-0 = intraday only** — block morning D-0 signals for US cities. Wait until
-   running max + HRRR have data (after 12 PM local), then allow signals. Saves -$154
-   from bad morning predictions while preserving the intraday edge (+$243 on diverged signals).
+**KILLED (deployed in code):**
 
-**US D-0 Restructure (implement Apr 3):**
+| Cut | Trades | P&L Saved | p-value | How |
+|-----|--------|-----------|---------|-----|
+| US D-0 (all signals) | 94 | +$154 | 0.017 | signal_engine: block US lead<12h |
+| yes_edge_5_10 | 18 | +$157 | 0.003 | Legacy — no new positions assigned |
+| London/Miami/LA | 76 | +$314 | <0.0001 | Auto-tier killed |
 
-The morning US D-0 forecast is the problem (MAE 1-3°F on 2°F buckets = coin flip). The
-intraday tools (#67 running max, #68 HRRR watcher) can't fix a bad starting prediction.
-The fix: don't trade US D-0 until intraday data narrows the uncertainty.
+**WATCH LIST (not statistically significant, monitoring):**
 
-```
-BEFORE (broken, PF 0.48, -$154):
-  6 AM → OLS morning forecast → signal → order → loses money
+| Item | Trades | P&L | p-value | Status |
+|------|--------|-----|---------|--------|
+| no_expensive <10% edge | 115 | +$0.01 avg | 0.978 | Neutral. May go -EV with 5% taker fee. Monitor. |
+| yes_edge_5_plus | 38 | -$0.20 avg | 0.944 | Neutral. High variance (lotto-like). Keep. |
+| Europe D-0 | 33 | +$10 | — | Too few trades. Noon gate active. Monitor. |
 
-AFTER (proposed):
-  6 AM → OLS morning forecast → LOG ONLY (shadow, no order)
-  12 PM+ → Running max narrows posterior, HRRR updates forecast
-  IF narrowed edge diverges >2% from morning AND local_hour >= 12:
-    → signal → order (this is where the +$243 edge comes from)
-```
+**After cuts: 621 trades, PF 2.32, +$1,821. Rest excluding top 10: +$418 (vs -$12 before cuts).**
 
-Implementation: in signal_engine.py, add a gate for US cities at lead=0:
-- Before 12 PM local: log signal but skip OMS dispatch
-- After 12 PM local: only dispatch if `abs(narrowed - morning) > 2%`
-- INTL D-0 unchanged (already PF 1.73, working fine)
+**#67 Running Max — role clarified:**
+- NOT a signal generator for US (US D-0 killed entirely)
+- INTL intraday: 25 trades, +$14 (running max alone works for INTL D-0)
+- Primary role: position management (trailing TP monitors real-time temp)
+- Diverged signals (>2% from morning): +$243 — edge exists when new info arrives
+- See `docs/ISSUE_D0_TIMING.md` for full analysis
 
-Evidence:
-- US D-0 overall: 94 trades, PF 0.48, -$154 (morning signals dominate)
-- US intraday only: 14 trades, -$11 (small sample, mixed)
-- INTL intraday only: 25 trades, +$14 (running max works for INTL)
-- Diverged intraday signals (all regions): +$243 on 116 trades
-- Agreed intraday signals: -$32 on 40 trades (duplicate waste)
-- Local hour 12-15: +$44. Before 10 AM: -$40.
+**#68 HRRR Watcher:**
+- Zero resolved trades. Cannot evaluate.
+- Still collecting shadow signals for future validation.
+- See `docs/ISSUE_D0_TIMING.md`
 
-**#67 Running Max — Initial Analysis (39 resolved trades):**
-- INTL intraday: 25 trades, 76% WR, +$14 (running max alone, no HRRR — works)
-- US intraday: 14 trades, 57% WR, -$11 (running max + HRRR — US D-0 model is the problem)
-- Diverged >2% from morning: +$243 on 116 signals (new info = profitable)
-- Agreed <2% with morning: -$32 on 40 signals (duplicate = waste)
-- Best window: local hour 12-15 (+$44), outside is -$40
-- Status: 39 trades is preliminary. Need 100+ for confidence. Re-check Apr 6.
+---
 
-**#68 HRRR Watcher — Initial Analysis:**
-- Zero resolved positions from hrrr_update triggers. Only 5 direct + 33 shadow signals.
-- Watcher is time-gated (12-23 UTC, minute 35-55 only). Stats before restart: 655 polls, 20 triggers.
-- After V2 restart at 23:59 UTC, watcher correctly slept (outside active window).
-- Verdict: no data to evaluate. Need US daytime cycles (8 AM - 7 PM ET) to generate triggers.
-- Re-check Apr 3 after 3+ full daytime cycles.
+### Gate 2 (April 6) — Validate + Decide
 
-**Kill switches (from current data):**
-- 5-10% edge bucket still negative → raise MIN_EDGE to 10% for no_expensive ✓
-- US D-0 PF 0.48 → disable or require 15%+ edge ✓
-- yes_edge_5_10 PF 0.07 → kill entirely ✓
-- London/Miami/LA auto-killed by AT2 ✓
+| Decision | Data Needed | What We're Looking For |
+|----------|-------------|----------------------|
+| Promote CQR medium to active sizing | 186 NO trades (close) | Medium band PF >2.0, still outperforms? |
+| BBO spread analysis | 7 days BBO (ready Apr 6) | Expected fill rate as maker |
+| no_expensive <10% with fee impact | Fee data from live | Does 5% taker make it -EV? |
+| HRRR watcher validation | 3+ daytime cycles | Improve D-0 or noise? |
+| Conformal OLS sizing | Need 14+ dates | Defer to Apr 13 |
+
+### April 7 — Go Live ($500, 5 Cities)
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| Bankroll | $500 | Small enough to learn, big enough for signal |
+| Cities | Shanghai, Hong Kong, Dallas, Toronto, Tel Aviv | Top 5 by PF (T1+T2) |
+| Leads | D-1 only for US (Dallas). D-0+D-1 for INTL. | US D-0 killed |
+| Execution | Maker-only (PassiveLimit) | 0% fee + 25% rebate |
+| Edge | 10%+ for no_expensive, 3% for others | <10% no_expensive is neutral |
+| Strategies | yes_lotto, no_expensive 10%+, hold, safety, yes_edge_5_plus | yes_edge_5_10 killed |
+| Auto-tier | Active (Sunday evaluation) | Demotions auto, promotions confirmed |
+
+### Ongoing
+
+| Cadence | Action |
+|---------|--------|
+| Weekly (Sunday) | Auto-tier evaluation + confirm promotions |
+| Weekly | Review ISSUE_D0_TIMING.md — running max/HRRR data |
+| Apr 13 | CQR promotion, conformal sizing backtest, MM Wave 2 |
+| Apr 17 | Scale decision ($2K, 10 cities) + Kalshi K1/K2 |
+| Apr 27 | MM Wave 4 live ($500 separate bankroll) |
 
 ### Gate 2: Execution Quality (April 6)
 
