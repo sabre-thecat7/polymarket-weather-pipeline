@@ -235,6 +235,47 @@ hours, not available instantly at one price.
 | **Accept 30-50% fill rate** — asymmetric payoff covers it | Even at 30% fills, expected value is positive |
 | **Max $5 per lotto order** — small bets, many shots | Risk $5 to win $100. Need 1 in 20 to break even. |
 
+### Dynamic Lotto Fill Strategy (design needed, pre-live)
+
+Problem: lotto books are thin. A single limit at 3¢ may fill 50% or 0%.
+As the day progresses, volume increases and price may move. We need to
+fill gradually, not all-or-nothing.
+
+**Proposed: TWAP-like lotto execution**
+
+```
+1. Initial post: place limit at signal price (3¢), 50% of target size
+2. Monitor: every 30 min, check fill + book state
+3. If partially filled:
+   - Recalculate average cost = (filled_shares × fill_price + ...) / total_shares
+   - Update TP activation based on weighted avg cost (not first fill)
+   - If model still has edge at current ask → fill remaining at ask
+4. If price moved up (3¢ → 5¢):
+   - Check: does model still have edge at 5¢? (our_prob - 0.05 > MIN_EDGE?)
+   - If yes → fill remaining at 5¢, update avg cost
+   - If no → stop filling, hold partial position
+5. If unfilled after 4 hours:
+   - Reprice to current ask - 1 tick (still maker)
+   - If no fill after 6 hours → cancel
+```
+
+**Anti-spoofing**: Track bid depth changes. If top-of-book bid drops >50%
+within 1 minute of our order, flag as potential spoof. Don't chase.
+
+**Average cost management**: position_manager.py already tracks cost_basis
+and shares. Partial fills via the existing fills.py mechanism update
+cost_basis correctly. TP activation should use `cost_basis / shares`
+(weighted avg) not first fill price.
+
+**Volume-adjusted repricing**: compare model `our_prob` vs current `mkt_prob`
+at each reprice interval. Only chase if edge still exceeds MIN_EDGE at the
+new price. This prevents buying at 10¢ when the model says fair value is 8¢.
+
+**Implementation**: new execution algo `LottoTWAP` in v2/execution.py.
+Inherits from ExecutionAlgo, manages multi-fill lifecycle.
+
+**Status**: design needed. Add to pre-live or Phase 2 TODO.
+
 ### Phase 4 Lotto Strategy (May — Market Making)
 
 Post bids at 2-3¢ on lotto buckets where model has edge. If someone sells to you,
