@@ -506,6 +506,18 @@ def run_metar_intraday():
         log.error("METAR intraday failed: %s", e)
 
 
+def _collect_nws():
+    """Collect NWS/NOAA daily temps (K1 — Kalshi data). Scheduled at 10:00 UTC."""
+    try:
+        from collectors.nws_collector import collect_nws_daily
+
+        n = collect_nws_daily()
+        if n:
+            log.info("NWS daily: %d rows collected", n)
+    except Exception as e:
+        log.error("NWS daily collection failed: %s", e)
+
+
 def run_portfolio_sim():
     """Re-run portfolio simulation daily so dashboard stays current.
 
@@ -693,9 +705,13 @@ def main():
     scheduler.add_job(collect_wu_daily, "cron", hour=8, minute=0, id="collect_wu_daily")
     scheduler.add_job(run_wu_cross_check, "cron", hour=9, minute=0, id="wu_cross_check")
     scheduler.add_job(run_portfolio_sim, "cron", hour=9, minute=30, id="portfolio_sim")
+    # NWS/NOAA daily collector (K1 — Kalshi data, decoupled from WU)
+    scheduler.add_job(_collect_nws, "cron", hour=10, minute=0, id="collect_nws_daily")
 
     log.info("Scheduler started (R1 slim mode — V2 handles trading). Ctrl+C to stop.")
-    log.info("  ACTIVE: wu_daily 08:00 UTC | wu_cross_check 09:00 UTC | portfolio_sim 09:30 UTC")
+    log.info(
+        "  ACTIVE: wu_daily 08:00 UTC | wu_cross_check 09:00 UTC | portfolio_sim 09:30 UTC | nws_daily 10:00 UTC"
+    )
     log.info(
         "  DISABLED (V2 handles): collectors, autoexec, risk_check, d0_fast, hrrr_morning, metar_intraday"
     )

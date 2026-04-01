@@ -1,7 +1,7 @@
 """V2 dry-run position resolver.
 
 Resolves V2 dry-run positions against actual outcomes using:
-  1. Polymarket market snapshots (winning bucket YES price ≥ 95¢)
+  1. Polymarket market snapshots (winning bucket YES price ≥ 97¢)
   2. WU daily temps (fallback — _bucket_contains_temp)
 
 Runs as standalone CLI or wired into V2 main loop.
