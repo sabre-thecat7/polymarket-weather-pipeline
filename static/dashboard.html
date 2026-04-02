@@ -936,7 +936,30 @@
             if (!bpInitialized && data.city_dates && data.city_dates.length > 0) {
                 const citySet = [...new Set(data.city_dates.map(cd => cd.city))].sort();
                 const citySelect = document.getElementById('bp-city');
-                citySelect.innerHTML = citySet.map(c => `<option value="${c}" ${c === city ? 'selected' : ''}>${c}</option>`).join('');
+                const regions = {
+                    'US': ['NYC','Chicago','Dallas','Miami','Atlanta','Seattle','Austin','Denver','Houston','Los Angeles','San Francisco'],
+                    'APAC': ['Tokyo','Seoul','Hong Kong','Shanghai','Singapore','Taipei','Beijing','Chengdu','Chongqing','Shenzhen','Wuhan','Lucknow'],
+                    'Europe': ['London','Paris','Munich','Milan','Warsaw','Ankara','Tel Aviv','Istanbul','Moscow','Madrid'],
+                    'Americas': ['Toronto','Buenos Aires','Sao Paulo','Wellington','Mexico City'],
+                };
+                let html = '';
+                for (const [region, cities] of Object.entries(regions)) {
+                    const regionCities = cities.filter(c => citySet.includes(c));
+                    if (regionCities.length > 0) {
+                        html += `<optgroup label="${region}">`;
+                        html += regionCities.map(c => `<option value="${c}" ${c === city ? 'selected' : ''}>${c}</option>`).join('');
+                        html += '</optgroup>';
+                    }
+                }
+                // Any cities not in a region
+                const grouped = Object.values(regions).flat();
+                const ungrouped = citySet.filter(c => !grouped.includes(c));
+                if (ungrouped.length > 0) {
+                    html += `<optgroup label="Other">`;
+                    html += ungrouped.map(c => `<option value="${c}" ${c === city ? 'selected' : ''}>${c}</option>`).join('');
+                    html += '</optgroup>';
+                }
+                citySelect.innerHTML = html;
                 citySelect.onchange = () => updateBpDates();
                 updateBpDates(data.city_dates, city, date);
                 bpInitialized = true;
