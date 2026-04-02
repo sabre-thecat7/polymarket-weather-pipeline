@@ -127,6 +127,25 @@ _DEFAULT_ENTRIES: list[ModelConfig] = [
         role="disabled",
         predict_fn="predict_xgb",
     ),
+    # ── Kalshi exchange variants (NWS-trained, disabled until K4 wires them) ──
+    ModelConfig(
+        name="ols",
+        variant="ols_nws",
+        region="US",
+        leads=[0, 24],
+        role="disabled",  # Enabled when Kalshi signal engine is built (K4)
+        predict_fn="predict",
+        exchange="kalshi",
+    ),
+    ModelConfig(
+        name="xgb",
+        variant="xgb_nws",
+        region="US",
+        leads=[0, 24],
+        role="disabled",
+        predict_fn="predict_xgb",
+        exchange="kalshi",
+    ),
 ]
 
 

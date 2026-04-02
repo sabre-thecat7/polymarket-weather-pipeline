@@ -108,14 +108,36 @@ class BayesianTempModel:
     # At max, wide spread (2× mean) doubles σ.
     MAX_DELTA = 0.50
 
-    def __init__(self, db_path: Optional[str] = None, city: str = "NYC", use_wu: bool = False):
+    # Kalshi station mapping: Polymarket city → Kalshi NWS station (ICAO).
+    # Only listed where Kalshi station differs from Polymarket. Same-station
+    # cities (Miami, Austin, SF, etc.) use primary_station from config.
+    # Decoupled: this dict is the ONLY place Kalshi station info lives in models.
+    KALSHI_STATION_MAP = {
+        "NYC": "KNYC",  # Poly=KLGA, Kalshi=KNYC (Central Park)
+        "Chicago": "KMDW",  # Poly=KORD, Kalshi=KMDW (Midway)
+        "Dallas": "KDFW",  # Poly=KDAL, Kalshi=KDFW (DFW Airport)
+        "Houston": "KHOU",  # Poly=KIAH, Kalshi=KHOU (Hobby)
+    }
+
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        city: str = "NYC",
+        use_wu: bool = False,
+        use_nws: bool = False,
+    ):
         self.db_path = db_path or config.DB_PATH
         self.city = city
-        self.use_wu = use_wu  # Train against WU API actuals (Polymarket resolution source)
+        if use_wu and use_nws:
+            raise ValueError("use_wu and use_nws are mutually exclusive")
+        self.use_wu = use_wu  # Train against WU API actuals (Polymarket resolution)
+        self.use_nws = use_nws  # Train against NWS/NOAA actuals (Kalshi resolution)
         city_cfg = config.CITIES.get(city)
         if not city_cfg:
             raise ValueError(f"Unknown city: {city}")
         self.station = city_cfg["primary_station"]
+        # Kalshi station: use divergent mapping if exists, else same as Polymarket
+        self.nws_station = self.KALSHI_STATION_MAP.get(city, self.station)
         self.is_celsius = city_cfg.get("temperature_unit") == "celsius"
         # Use per-city model list (includes regional models), deduplicated
         self.candidate_models = list(
@@ -273,7 +295,33 @@ class BayesianTempModel:
             else:
                 fc_col = "n.high_f"
 
-            if self.use_wu:
+            if self.use_nws:
+                # NWS/NOAA actuals — matches Kalshi resolution source.
+                # nws_daily.icao is the ICAO code (KNYC, KMDW, etc.).
+                # All Kalshi cities are US/°F. nws_daily stores °F.
+                nws_params = [self.nws_station, self.city]
+                if as_of_date:
+                    nws_params.append(as_of_date)
+
+                rows = conn.execute(
+                    f"""
+                    SELECT n.valid_date, n.lead_hours, n.model,
+                           {fc_col} AS forecast,
+                           w.max_temp AS actual
+                    FROM nwp_forecasts n
+                    JOIN nws_daily w
+                      ON n.valid_date = w.date
+                     AND w.icao = ?
+                    WHERE n.high_f IS NOT NULL
+                      AND w.max_temp IS NOT NULL
+                      AND n.lead_hours IN (0, 24, 48, 72)
+                      AND n.city = ?
+                      {date_filter}
+                    ORDER BY n.valid_date, n.lead_hours, n.model
+                """,
+                    nws_params,
+                ).fetchall()
+            elif self.use_wu:
                 # WU API actuals — matches Polymarket resolution source.
                 # wu_daily stores native units (°C for intl, °F for US).
                 # Forecasts are in native units too, so no conversion needed.

@@ -115,12 +115,16 @@ class XGBoostTempModel:
         db_path: Optional[str] = None,
         city: Optional[str] = None,
         use_wu: bool = False,
+        use_nws: bool = False,
         train_cities: Optional[list[str]] = None,
         region: str = "global",
     ):
         self.db_path = db_path or config.DB_PATH
         self.city = city  # None = global; set for prediction filtering
+        if use_wu and use_nws:
+            raise ValueError("use_wu and use_nws are mutually exclusive")
         self.use_wu = use_wu
+        self.use_nws = use_nws
         self.train_cities = train_cities  # None = all cities; set for regional split
         self.region = region  # "global", "us", or "intl" — used for save/load row ID
         self.model_q50 = None
@@ -152,7 +156,9 @@ class XGBoostTempModel:
             if city_name not in config.CITIES:
                 continue
             try:
-                btm = BayesianTempModel(self.db_path, city=city_name, use_wu=self.use_wu)
+                btm = BayesianTempModel(
+                    self.db_path, city=city_name, use_wu=self.use_wu, use_nws=self.use_nws
+                )
                 rows = btm._load_training_data(as_of_date=as_of_date)
                 for row in rows:
                     row["city"] = city_name
@@ -268,13 +274,17 @@ class XGBoostTempModel:
         try:
             q = "AND n.valid_date < ?" if as_of_date else ""
             p = [as_of_date] if as_of_date else []
-            # Join D-0 forecasts with WU actuals, compute per-model per-day error
+            # Join D-0 forecasts with actuals (WU for Polymarket, NWS for Kalshi)
+            if self.use_nws:
+                actuals_join = "JOIN nws_daily w ON n.city = w.city AND n.valid_date = w.date"
+            else:
+                actuals_join = "JOIN wu_daily w ON n.city = w.city AND n.valid_date = w.date"
             rows = conn.execute(
                 f"""
                 SELECT n.city, n.valid_date, n.model,
                        n.high_f - w.max_temp as error
                 FROM nwp_forecasts n
-                JOIN wu_daily w ON n.city = w.city AND n.valid_date = w.date
+                {actuals_join}
                 WHERE n.lead_hours = 0
                   AND n.high_f IS NOT NULL
                   AND w.max_temp IS NOT NULL
@@ -916,20 +926,29 @@ class XGBoostTempModel:
                 [city, target_date, max_lead],
             ).fetchone()
 
-            # Yesterday's actual (best effort from wu_daily or station_daily)
+            # Yesterday's actual (best effort from wu_daily/nws_daily/station_daily)
             yesterday = (datetime.strptime(target_date, "%Y-%m-%d") - timedelta(days=1)).strftime(
                 "%Y-%m-%d"
             )
             yesterday_actual = None
 
-            # Try wu_daily first
-            wu_tables = {
+            all_tables = {
                 r[0]
                 for r in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-            if "wu_daily" in wu_tables:
+
+            # Try NWS first if use_nws, then WU, then station_daily
+            if self.use_nws and "nws_daily" in all_tables:
+                nws_row = conn.execute(
+                    "SELECT max_temp FROM nws_daily WHERE city = ? AND date = ?",
+                    [city, yesterday],
+                ).fetchone()
+                if nws_row and nws_row[0] is not None:
+                    yesterday_actual = nws_row[0]
+
+            if yesterday_actual is None and "wu_daily" in all_tables:
                 wu_row = conn.execute(
                     "SELECT max_temp FROM wu_daily WHERE city = ? AND date = ?",
                     [city, yesterday],
@@ -937,7 +956,7 @@ class XGBoostTempModel:
                 if wu_row and wu_row[0] is not None:
                     yesterday_actual = wu_row[0]
 
-            if yesterday_actual is None and "station_daily" in wu_tables:
+            if yesterday_actual is None and "station_daily" in all_tables:
                 station = config.CITIES.get(city, {}).get("primary_station", "")
                 if station:
                     temp_col = "max_temp_c" if is_celsius else "max_temp_f"
@@ -968,14 +987,18 @@ class XGBoostTempModel:
             if drift_row and drift_row[0] is not None:
                 drift = drift_row[0]
 
-            # Rolling 7-day model bias
+            # Rolling 7-day model bias (NWS for Kalshi, WU for Polymarket)
             avg_bias = None
             max_abs_bias = None
+            if self.use_nws:
+                bias_join = "JOIN nws_daily w ON n.city = w.city AND n.valid_date = w.date"
+            else:
+                bias_join = "JOIN wu_daily w ON n.city = w.city AND n.valid_date = w.date"
             bias_rows = conn.execute(
-                """
+                f"""
                 SELECT n.model, n.high_f - w.max_temp as error
                 FROM nwp_forecasts n
-                JOIN wu_daily w ON n.city = w.city AND n.valid_date = w.date
+                {bias_join}
                 WHERE n.city = ? AND n.lead_hours = 0
                   AND n.high_f IS NOT NULL AND w.max_temp IS NOT NULL
                   AND n.valid_date >= date(?, '-7 days') AND n.valid_date < ?

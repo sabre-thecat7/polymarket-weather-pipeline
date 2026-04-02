@@ -85,8 +85,32 @@ Run a health check on the V2 weather trading pipeline.
 
 ## V1 Scheduler (minimal — collectors disabled)
 
-22. **V1 status**: `launchctl list com.polymarket.weather` — should be running. V1 only runs WU daily + autoexec dry-run. V1 METAR is now redundant (V2 handles METAR for all 37 cities).
+22. **V1 status**: `launchctl list com.polymarket.weather` — should be running. R1 slim mode: 4 data jobs only (WU 08:00, cross-check 09:00, portfolio_sim 09:30, NWS 10:00 UTC). All trading disabled.
 23. **WU daily**: `grep "collect_wu_daily" logs/scheduler_error.log | tail -3` — runs at 08:00 UTC.
+23b. **NWS daily**: `grep "NWS daily\|nws" logs/scheduler_error.log | tail -3` — runs at 10:00 UTC. 20 Kalshi US stations.
+
+## Kalshi / NWS Data Collection
+
+24. **NWS collector status**: `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); r=conn.execute('SELECT COUNT(DISTINCT icao), COUNT(*), MAX(date) FROM nws_daily').fetchone(); print(f'Stations: {r[0]}/20, Rows: {r[1]}, Latest: {r[2]}')"`
+   - Should show 20/20 stations with data within 7 days of today (NCEI has 5-7 day lag)
+   - If 0 stations: run `python -m collectors.nws_collector --days 90`
+25. **NWS scheduler job**: `grep "nws_daily\|NWS daily" logs/scheduler_error.log | tail -3` — runs at 10:00 UTC daily
+26. **Moscow (UUWW)**: KILLED — not in NCEI. Needs aviationweather.gov scraper (deferred).
+   - Shadow signals still collecting for potential reinstatement
+27. **Divergence alert**: If building Kalshi models, verify WU vs NWS divergence hasn't changed:
+   ```
+   python -c "
+   import sqlite3; conn=sqlite3.connect('data/weather_trading.db')
+   for r in conn.execute('''
+       SELECT n.icao, ROUND(AVG(ABS(w.max_temp - n.max_temp)),2) as mae
+       FROM nws_daily n JOIN wu_daily w ON n.date=w.date
+       AND ((n.icao='KNYC' AND w.city='NYC') OR (n.icao='KMIA' AND w.city='Miami')
+       OR (n.icao='KMDW' AND w.city='Chicago') OR (n.icao='KDFW' AND w.city='Dallas'))
+       GROUP BY n.icao
+   ''').fetchall(): print(f'  {r[0]}: MAE={r[1]}F')
+   "
+   ```
+   - NYC/Chicago should be ~1.3°F, Miami ~0.8°F, Dallas ~0.8°F
 
 ## Quick Dashboard Check
 
