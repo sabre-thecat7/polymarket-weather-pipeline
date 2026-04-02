@@ -896,6 +896,66 @@ def check_live_positions(conn, issues):
         issues.append(("WARN", f"Live trading check error: {e}"))
 
 
+def check_kalshi_nws(conn, issues):
+    """Check Kalshi NWS/NOAA data collection health."""
+    _section("KALSHI / NWS")
+
+    try:
+        tables = [
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='nws_daily'"
+            ).fetchall()
+        ]
+
+        if "nws_daily" not in tables:
+            print("  nws_daily table not found — run: python -m collectors.nws_collector --days 90")
+            issues.append(("WARN", "NWS collector not initialized"))
+            return
+
+        # Row count and freshness
+        total = conn.execute("SELECT COUNT(*) FROM nws_daily").fetchone()[0]
+        stations = conn.execute("SELECT COUNT(DISTINCT icao) FROM nws_daily").fetchone()[0]
+        latest = conn.execute("SELECT MAX(date) FROM nws_daily").fetchone()[0]
+        oldest = conn.execute("SELECT MIN(date) FROM nws_daily").fetchone()[0]
+
+        print(f"  Stations: {stations}/20")
+        print(f"  Rows: {total}")
+        print(f"  Date range: {oldest} to {latest}")
+
+        if stations < 20:
+            missing = conn.execute("""
+                SELECT icao FROM (VALUES ('KNYC'),('KMIA'),('KLAX'),('KAUS'),('KMDW'),
+                    ('KPHX'),('KSFO'),('KATL'),('KPHL'),('KDCA'),('KDEN'),('KSEA'),
+                    ('KHOU'),('KMSP'),('KBOS'),('KLAS'),('KOKC'),('KMSY'),('KDFW'),('KSAT'))
+                WHERE icao NOT IN (SELECT DISTINCT icao FROM nws_daily)
+            """).fetchall()
+            if missing:
+                print(f"  Missing stations: {[r[0] for r in missing]}")
+                issues.append(("WARN", f"NWS missing {len(missing)} stations"))
+
+        # Data freshness — should be within 7 days of today (NCEI has 5-7 day lag)
+        from datetime import date
+
+        days_old = (date.today() - date.fromisoformat(latest)).days if latest else 999
+        if days_old > 10:
+            print(f"  ⚠ Latest data is {days_old} days old (NCEI lag is normally 5-7 days)")
+            issues.append(("WARN", f"NWS data {days_old} days stale"))
+        else:
+            print(f"  Freshness: {days_old} days old (NCEI lag ~5-7 days — OK)")
+
+        # Moscow UUWW status
+        moscow = conn.execute("SELECT COUNT(*) FROM nws_daily WHERE icao='UUWW'").fetchone()[0]
+        if moscow == 0:
+            print("  Moscow (UUWW): not in NCEI — needs weather.gov scraper")
+        else:
+            print(f"  Moscow (UUWW): {moscow} rows")
+
+    except Exception as e:
+        print(f"  Kalshi/NWS check failed: {e}")
+        issues.append(("WARN", f"Kalshi/NWS check error: {e}"))
+
+
 def check_auto_tier(conn, issues):
     """Check auto-tier status: pending promotions, recent kills, last run."""
     _section("AUTO-TIER")
@@ -989,6 +1049,7 @@ def check_health():
         check_order_health(conn, issues)
         check_live_positions(conn, issues)
         check_auto_tier(conn, issues)
+        check_kalshi_nws(conn, issues)
     finally:
         conn.close()
 
