@@ -223,6 +223,9 @@
                             <th class="text-center p-1">Source</th>
                             <th class="text-right p-1">Orders</th>
                             <th class="text-right p-1">Open</th>
+                            <th class="text-right p-1 text-slate-600">D-0/D-1</th>
+                            <th class="text-right p-1">Closed</th>
+                            <th class="text-right p-1 text-slate-600">D-0/D-1</th>
                             <th class="text-right p-1">P&L</th>
                             <th class="p-1">Distribution</th>
                         </tr>
@@ -774,6 +777,9 @@
                 <td class="p-1 text-center">${sources}</td>
                 <td class="p-1 text-right">${c.orders}</td>
                 <td class="p-1 text-right">${c.open}</td>
+                <td class="p-1 text-right text-slate-500 text-xs">${c.open_d0 || 0}/${c.open_d1 || 0}</td>
+                <td class="p-1 text-right">${c.trades || 0}</td>
+                <td class="p-1 text-right text-slate-500 text-xs">${c.closed_d0 || 0}/${c.closed_d1 || 0}</td>
                 <td class="p-1 text-right font-mono ${pnlClass(c.pnl)}">${fmt(c.pnl)}</td>
                 <td class="p-1"><div class="w-full bg-dark-700 rounded h-2"><div class="h-2 rounded ${barClass}" style="width:${barWidth}%"></div></div></td>
             </tr>`;

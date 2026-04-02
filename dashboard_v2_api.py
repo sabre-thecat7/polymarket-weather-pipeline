@@ -799,11 +799,28 @@ async def cities(mode: str = "dry"):
             [mode],
         ).fetchall()
 
-        # Open position count by city (scoped to mode)
+        # Open positions by city + lead
         open_rows = conn.execute(
-            """SELECT city, COUNT(*) as n
-            FROM v2_positions WHERE status = 'open' AND mode = ?
-            GROUP BY city""",
+            """SELECT p.city,
+                      COUNT(*) as n,
+                      SUM(CASE WHEN o.lead_hours < 12 THEN 1 ELSE 0 END) as d0,
+                      SUM(CASE WHEN o.lead_hours >= 12 THEN 1 ELSE 0 END) as d1
+            FROM v2_positions p
+            JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.status = 'open' AND p.mode = ?
+            GROUP BY p.city""",
+            [mode],
+        ).fetchall()
+
+        # Closed positions by city + lead
+        closed_lead = conn.execute(
+            """SELECT p.city,
+                      SUM(CASE WHEN o.lead_hours < 12 THEN 1 ELSE 0 END) as closed_d0,
+                      SUM(CASE WHEN o.lead_hours >= 12 THEN 1 ELSE 0 END) as closed_d1
+            FROM v2_positions p
+            JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.status = 'closed' AND p.mode = ?
+            GROUP BY p.city""",
             [mode],
         ).fetchall()
 
@@ -820,6 +837,10 @@ async def cities(mode: str = "dry"):
                     "wins": 0,
                     "trades": 0,
                     "open": 0,
+                    "open_d0": 0,
+                    "open_d1": 0,
+                    "closed_d0": 0,
+                    "closed_d1": 0,
                 }
             city_data[city]["orders"] += r["orders"]
             city_data[city]["wagered"] += r["wagered"] or 0
@@ -834,6 +855,13 @@ async def cities(mode: str = "dry"):
         for r in open_rows:
             if r["city"] in city_data:
                 city_data[r["city"]]["open"] = r["n"]
+                city_data[r["city"]]["open_d0"] = r["d0"]
+                city_data[r["city"]]["open_d1"] = r["d1"]
+
+        for r in closed_lead:
+            if r["city"] in city_data:
+                city_data[r["city"]]["closed_d0"] = r["closed_d0"]
+                city_data[r["city"]]["closed_d1"] = r["closed_d1"]
 
         return {"cities": sorted(city_data.values(), key=lambda x: x["pnl"], reverse=True)}
     finally:
