@@ -541,12 +541,12 @@ class SignalEngine:
         is_intl = _is_international(city)
 
         # P5: Portfolio + city budget gates (DB-backed, survives restarts)
-        # D-0/D-1 budget split — per-region since US D-0 is killed:
+        # D-0/D-1 budget split — per-region:
         #   US: 10/90 (D-0 killed, 10% reserve for validated intraday)
-        #   INTL: 35/65 (D-0 works at PF 2.16 for APAC)
+        #   INTL: 20/80 (D-0 works but D-1 is where the edge is — PF 2.95 APAC D-1)
         if is_intl:
-            D0_BUDGET_PCT = 0.35
-            D1_BUDGET_PCT = 0.65
+            D0_BUDGET_PCT = 0.20
+            D1_BUDGET_PCT = 0.80
         else:
             D0_BUDGET_PCT = 0.10
             D1_BUDGET_PCT = 0.90

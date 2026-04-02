@@ -629,15 +629,15 @@ def _region_budget_data(conn, mode: str, bankroll: float) -> dict:
         "us_d0_pct": 10,
         "us_d1_pct": 90,
         "intl_budget": round(intl_total, 2),
-        "intl_d0_budget": round(intl_total * 0.35, 2),
-        "intl_d1_budget": round(intl_total * 0.65, 2),
+        "intl_d0_budget": round(intl_total * 0.20, 2),
+        "intl_d1_budget": round(intl_total * 0.80, 2),
         "intl_deployed": round(intl_deployed, 2),
         "intl_d0_deployed": intl_d0_dep,
         "intl_d1_deployed": intl_d1_dep,
         "intl_d0_pos": intl_d0_pos,
         "intl_d1_pos": intl_d1_pos,
-        "intl_d0_pct": 35,
-        "intl_d1_pct": 65,
+        "intl_d0_pct": 20,
+        "intl_d1_pct": 80,
     }
 
 
