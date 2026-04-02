@@ -274,7 +274,10 @@ class XGBoostTempModel:
         try:
             q = "AND n.valid_date < ?" if as_of_date else ""
             p = [as_of_date] if as_of_date else []
-            # Join D-0 forecasts with actuals (WU for Polymarket, NWS for Kalshi)
+            # Join D-0 forecasts with actuals (WU for Polymarket, NWS for Kalshi).
+            # Uses city-based JOIN (not icao) because this query spans ALL cities at once.
+            # OLS _load_training_data uses icao for per-city precision, but here
+            # nws_daily has exactly one row per (city, date) so city JOIN is equivalent.
             if self.use_nws:
                 actuals_join = "JOIN nws_daily w ON n.city = w.city AND n.valid_date = w.date"
             else:
@@ -987,7 +990,8 @@ class XGBoostTempModel:
             if drift_row and drift_row[0] is not None:
                 drift = drift_row[0]
 
-            # Rolling 7-day model bias (NWS for Kalshi, WU for Polymarket)
+            # Rolling 7-day model bias (NWS for Kalshi, WU for Polymarket).
+            # Per-city query — uses city JOIN (consistent with _load_rolling_bias).
             avg_bias = None
             max_abs_bias = None
             if self.use_nws:

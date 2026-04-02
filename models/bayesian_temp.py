@@ -208,7 +208,12 @@ class BayesianTempModel:
                 [self.city],
             ).fetchone()
 
-            if self.use_wu:
+            if self.use_nws:
+                actuals = conn.execute(
+                    "SELECT COUNT(*) FROM nws_daily WHERE icao = ? AND max_temp IS NOT NULL",
+                    [self.nws_station],
+                ).fetchone()
+            elif self.use_wu:
                 actuals = conn.execute(
                     "SELECT COUNT(*) FROM wu_daily WHERE station = ? AND max_temp IS NOT NULL",
                     [self.station],
