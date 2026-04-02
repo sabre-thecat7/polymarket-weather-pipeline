@@ -123,11 +123,54 @@ class ClobWebsocket:
         )
 
     async def _load_token_metadata(self):
-        """Build token_id → {city, date, bucket} mapping from Redis market keys."""
-        # Token → bucket metadata is not available in Redis market keys
-        # (they only store bucket_label → yes_price). The signal engine
-        # will map tokens to buckets via market_snapshots when needed.
-        pass
+        """Build token_id → {city, bucket, side} mapping from Redis pm:tokens:* keys.
+
+        Each pm:tokens:{city}:{date} hash has fields:
+            bucket_label → "condition_id|clob_token_yes|clob_token_no"
+        We invert this to: {token_id: {city, bucket, side}} for both YES and NO tokens.
+        Passed to BboLogger for denormalization of bbo_history rows.
+        """
+        from models.signals import _short_label
+
+        token_map: dict[str, dict] = {}
+        cursor = b"0"
+        try:
+            while True:
+                cursor, keys = await self.redis.scan(cursor, match="pm:tokens:*:*", count=200)
+                for key in keys:
+                    # Extract city from key: "pm:tokens:{city}:{date}"
+                    key_str = key if isinstance(key, str) else key.decode()
+                    parts = key_str.split(":")
+                    if len(parts) < 4:
+                        continue
+                    city = parts[2]
+
+                    data = await self.redis.hgetall(key)
+                    for label, val in data.items():
+                        pieces = val.split("|")
+                        if len(pieces) != 3:
+                            continue
+                        _, tok_yes, tok_no = pieces
+
+                        try:
+                            bucket = _short_label(label)
+                        except Exception:
+                            bucket = label
+
+                        token_map[tok_yes] = {"city": city, "bucket": bucket, "side": "YES"}
+                        token_map[tok_no] = {"city": city, "bucket": bucket, "side": "NO"}
+
+                if cursor == b"0" or cursor == 0:
+                    break
+        except Exception:
+            log.warning("Failed to build token metadata map", exc_info=True)
+
+        self._token_meta = token_map
+
+        # Update BboLogger denormalization map
+        if self._bbo_logger and token_map:
+            self._bbo_logger.update_token_map(token_map)
+            log.info("Token metadata: %d tokens mapped for BBO denormalization", len(token_map))
 
     @staticmethod
     def _sub_msg(assets_ids: list[str]) -> dict:
@@ -413,6 +456,9 @@ class ClobWebsocket:
                 await ws.send(msg)
                 self._subscribed_tokens.update(batch)
             log.info("Subscribed to %d new tokens (level=2)", len(new_tokens))
+
+        # Refresh token metadata for BBO denormalization (picks up new markets)
+        await self._load_token_metadata()
 
     def stop(self):
         """Signal the websocket loop to stop."""
