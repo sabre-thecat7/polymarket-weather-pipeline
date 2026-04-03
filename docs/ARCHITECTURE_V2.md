@@ -1663,6 +1663,80 @@ Daily loss cap and position count scoped to `mode` — dry and live are independ
 
 ---
 
+## 13b. External Data Sources & Model Training Pipeline
+
+> **Last updated**: 2026-04-03
+
+### Data Sources
+
+| Source | API/Endpoint | What It Provides | Used By | Rate Limit |
+|--------|-------------|------------------|---------|------------|
+| **Open-Meteo Forecast** | `api.open-meteo.com` | NWP model predictions (12 models, daily high temp) | OLS + XGB training features | 5M/month (paid) |
+| **Open-Meteo Archive** | `archive-api.open-meteo.com` | ERA5 reanalysis (1960–2024, daily high temp) | OLS climatological prior | 5M/month (paid) |
+| **Open-Meteo Historical** | `previous-runs-api.open-meteo.com` | Historical NWP forecasts (backfill) | NWP backfill (92-day lookback) | 5M/month (paid) |
+| **Open-Meteo Atmospheric** | `api.open-meteo.com` | Radiation, sunshine, precip, wind, ET0 | XGB atmospheric features | 5M/month (paid) |
+| **Weather Underground** | `api.weather.com/v2` | Daily max temp (actuals, resolution source) | Training target + Polymarket resolution | ~1,500/day |
+| **METAR** | `aviationweather.gov` | Hourly obs, all 38 cities via ICAO | V2 intraday running max (D-0 signals) | Generous |
+| **IEM (Iowa Mesonet)** | `mesonet.agron.iastate.edu` | US ASOS hourly obs (11 US cities) | V2 station collector (US supplement) | Generous |
+| **Open-Meteo Current** | `api.open-meteo.com/v1/forecast` | INTL hourly obs (current weather) | V2 station collector (INTL fallback) | 5M/month (paid) |
+| **NOAA/NCEI** | `ncei.noaa.gov` | NWS daily summaries (GHCND) | Kalshi resolution source (K1) | Free, 5-7 day lag |
+| **Polymarket** | CLOB WebSocket + Gamma API | Market prices, order book, token IDs, resolutions | Signal engine, BBO, trading | No limit |
+
+### What Each Model Trains On
+
+#### OLS (BayesianTempModel)
+
+```
+Features:  12 NWP model forecasts (Open-Meteo)
+           + sin/cos seasonal terms (day-of-year)
+           + lead-time interaction terms (β·f + γ·f·L)
+Target:    WU daily max temp (Weather Underground API)
+Prior:     ERA5 climatology (Open-Meteo Archive, 65 years)
+Bias:      Pre-regression debiasing (decay-weighted, per model per lead)
+           + Post-prediction rolling bias (7-21 day adaptive window)
+Fit:       Ridge regression with exponential decay sample weights (half-life 14 days)
+Calibration: Per-bucket isotonic regression (v2/bucket_calibrator.py)
+Retrain:   Every 6 hours (v2/model_trainer.py)
+```
+
+#### XGB (XGBoostTempModel)
+
+```
+Features (37):
+  - 12 NWP forecasts (Open-Meteo)
+  - 4 ensemble stats (mean, std, range, count)
+  - 2 lead (hours, days)
+  - 1 city ID (encoded integer)
+  - 5 seasonality (month, days_since_equinox, is_celsius, sin_doy, cos_doy)
+  - 2 weather (wind, precip — Open-Meteo)
+  - 6 atmospheric (shortwave, sunshine, precip_hours, wind_gust, ET0, wind_dir — Open-Meteo)
+  - 5 DB-derived (yesterday_actual, forecast_drift, avg/max rolling bias, bias_drift)
+Target:    WU daily max temp (Weather Underground API)
+Prior:     ERA5 climatology (same as OLS)
+Fit:       XGBoost quantile regression (q10, q50, q90) — regional US + INTL models
+CQR:       Conformalized Quantile Regression (sizing: adj < 0.5 → 0.5x on INTL NO)
+Retrain:   Weekly full (Sunday), daily warm-start (Mon-Sat)
+```
+
+### Intraday Observation Sources (D-0 running max)
+
+| Source | Cities | Update Freq | Used For |
+|--------|--------|-------------|----------|
+| METAR (aviationweather.gov) | All 38 cities | ~2 min | Running max temp, D-0 signal narrowing |
+| IEM ASOS | 11 US cities | ~5 min | Supplement to METAR (US only) |
+| Open-Meteo Current | 27 INTL cities | ~15 min | Fallback when METAR unavailable |
+
+### Data Backfill Status (2026-04-03)
+
+| Data | Status | Coverage | Bottleneck |
+|------|--------|----------|------------|
+| NWP forecasts | Backfilling | 14/38 cities have 460 days, 24 cities have ~120 days | Open-Meteo (running now, ~2 hours) |
+| WU daily | Backfilling | 1/38 full year (Shanghai), rest ~100 days | WU API rate limit (~7 days for all) |
+| ERA5 | Complete | 65 years, all cities | — |
+| Atmospheric | ~79% | Some new cities low | Open-Meteo (fast) |
+
+---
+
 ## 14. NWP Model Inventory
 
 ### Model Reference Table
