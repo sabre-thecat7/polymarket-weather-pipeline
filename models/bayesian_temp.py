@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 from scipy.stats import norm
+from sklearn.linear_model import Ridge
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
@@ -595,8 +596,6 @@ class BayesianTempModel:
         # NOTE: equinox feature tested 2026-03-25 but coefficient was ~0 with
         # only 100 days single-season data. Reverted — revisit with multi-season data.
         X_aug = np.column_stack([np.ones(self.n_samples), X])
-        from sklearn.linear_model import Ridge
-
         _ridge_alpha = max(1.0, 2 * k / max(self.n_samples, 1) * 10)
         ridge = Ridge(alpha=_ridge_alpha, fit_intercept=False)
         ridge.fit(X_aug, y)
@@ -686,8 +685,6 @@ class BayesianTempModel:
                 continue
 
             X_l_aug = np.column_stack([np.ones(n_l), X_l])
-            from sklearn.linear_model import Ridge
-
             _ridge_alpha_l = max(1.0, k_l / max(n_l, 1) * 10)
             ridge_l = Ridge(alpha=_ridge_alpha_l, fit_intercept=False)
             ridge_l.fit(X_l_aug, y_l)

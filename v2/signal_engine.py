@@ -511,7 +511,7 @@ class SignalEngine:
                     if cqr_adj is not None and cqr_adj < _CQR_CAUTION_THRESHOLD:
                         cqr_sizing_mult = _CQR_CAUTION_MULTIPLIER
                 except Exception:
-                    pass  # CQR unavailable — use default 1.0x
+                    log.debug("CQR sizing unavailable for %s — using 1.0x", city)
             else:
                 prediction = self.model_server.predict(
                     city,
@@ -526,8 +526,10 @@ class SignalEngine:
             return
 
         # Unit sanity check: catch °F/°C mismatches before they contaminate signals
+        # INTL: hottest cities ~50°C (Lucknow). 55°C threshold catches °F contamination.
+        # US: coldest realistic is ~-40°F (polar vortex). Below that = °C contamination.
         _pred_mean = prediction.get("posterior_mean", 0)
-        if is_intl and _pred_mean > 60:
+        if is_intl and _pred_mean > 55:
             log.error(
                 "Unit mismatch: %s predicted %.1f for INTL city %s (expected °C, got °F?). Skipping.",
                 signal_source,
@@ -535,7 +537,7 @@ class SignalEngine:
                 city,
             )
             return
-        if not is_intl and _pred_mean < -10:
+        if not is_intl and _pred_mean < -40:
             log.error(
                 "Unit mismatch: %s predicted %.1f for US city %s (expected °F, got °C?). Skipping.",
                 signal_source,

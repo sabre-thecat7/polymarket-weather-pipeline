@@ -493,9 +493,8 @@ class BucketCalibrator:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
 
-            from models.signals import parse_bucket_boundaries
-
-            city_filter = f"AND s.city = '{city}'" if city else ""
+            city_filter = "AND s.city = ?" if city else ""
+            params = [city] if city else []
 
             rows = conn.execute(
                 f"""
@@ -505,8 +504,10 @@ class BucketCalibrator:
                 WHERE s.signal_source = 'ols'
                 AND (s.variant IS NULL OR s.variant = 'ols_base')
                 AND s.our_prob IS NOT NULL
+                AND s.posterior_mean BETWEEN -30 AND 130
                 {city_filter}
-                """
+                """,
+                params,
             ).fetchall()
 
             probs = []
@@ -515,7 +516,7 @@ class BucketCalibrator:
                 if actual is None:
                     continue
                 try:
-                    lo, hi = parse_bucket_boundaries(bucket, None)
+                    lo, hi = _parse_short_bucket(bucket)
                     if lo == 0 and hi == 0:
                         continue
                     hit = 1.0 if _actual_in_bucket(actual, lo, hi) else 0.0
