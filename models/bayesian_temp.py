@@ -589,11 +589,18 @@ class BayesianTempModel:
 
         self._training_data = {"X": X, "y": y, "dates_leads": dates_leads, "leads": leads}
 
-        # OLS: y = α + β·f + γ·f·L
+        # Ridge regression: y = α + β·f + γ·f·L
+        # Ridge prevents gamma explosion from multicollinearity when n_samples is
+        # small relative to 2k+1 parameters. Alpha scales with parameter count.
         # NOTE: equinox feature tested 2026-03-25 but coefficient was ~0 with
         # only 100 days single-season data. Reverted — revisit with multi-season data.
         X_aug = np.column_stack([np.ones(self.n_samples), X])
-        beta_vec, *_ = np.linalg.lstsq(X_aug, y, rcond=None)
+        from sklearn.linear_model import Ridge
+
+        _ridge_alpha = max(1.0, 2 * k / max(self.n_samples, 1) * 10)
+        ridge = Ridge(alpha=_ridge_alpha, fit_intercept=False)
+        ridge.fit(X_aug, y)
+        beta_vec = ridge.coef_
 
         self.intercept = float(beta_vec[0])
         for i, m in enumerate(self.models_used):
@@ -679,7 +686,12 @@ class BayesianTempModel:
                 continue
 
             X_l_aug = np.column_stack([np.ones(n_l), X_l])
-            b_l, *_ = np.linalg.lstsq(X_l_aug, y_l, rcond=None)
+            from sklearn.linear_model import Ridge
+
+            _ridge_alpha_l = max(1.0, k_l / max(n_l, 1) * 10)
+            ridge_l = Ridge(alpha=_ridge_alpha_l, fit_intercept=False)
+            ridge_l.fit(X_l_aug, y_l)
+            b_l = ridge_l.coef_
 
             self.per_lead_models[lh] = lead_models
             self.per_lead_intercept[lh] = float(b_l[0])
