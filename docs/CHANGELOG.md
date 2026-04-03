@@ -4,6 +4,32 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-03] — Per-Bucket Calibration + Ridge Regression + CQR Sizing
+
+### Critical Fixes
+
+| Fix | Root Cause | Impact |
+|-----|-----------|--------|
+| Ridge regression (OLS) | `np.linalg.lstsq` gamma explosion: 9 correlated NWPs + ~100 samples → γ=±511 | Shenzhen D-1 was 1200.8°C, now 26.5°C. All cities max\|γ\|<5 |
+| °F/°C unit guard | Mar 12-16 signals stored °F for °C cities (90K contaminated) | 3-layer defense: signal_engine blocks, calibrator filters, health_check detects |
+
+### Features
+
+| Feature | Details |
+|---------|---------|
+| Per-bucket isotonic calibration | Replaces conformal OLS. IsotonicRegression per (city, lead) on 293K data points. Brier -18-39%. Applied directly in ModelServer.predict() |
+| CQR binary sizing | Simplified 3-band → binary: adj<0.5 = 0.5x size on INTL NO (p=0.022). "Wide" band was empty |
+| BBO denormalization | 787K bbo_history rows backfilled with city/bucket/side. Token map refreshes every 5min |
+| Health check: model units | Flags INTL cities with °F predictions and US with °C as CRITICAL |
+
+### Data
+
+- 64 (city, lead) calibration pairs active
+- 787K BBO rows, 38 cities, 4+ days (Mar 30-Apr 3)
+- Post-cut performance (Apr 1+): 76.5% WR, PF 2.93 on 51 closed trades
+
+---
+
 ## [2026-04-01] — Gate 1 Executed + D-0 Kill + D-2 Shadow + Audit Round
 
 ### Statistically Validated Cuts (deployed in code)
