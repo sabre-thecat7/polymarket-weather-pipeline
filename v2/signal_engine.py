@@ -482,6 +482,11 @@ class SignalEngine:
             signal_source = "ols"
             variant = "ols_base"
 
+        # CQR sizing multiplier: adj < 0.5 → 0.5x (overconfident), adj ≥ 0.5 → 1.0x
+        _CQR_CAUTION_THRESHOLD = 0.5
+        _CQR_CAUTION_MULTIPLIER = 0.5
+        cqr_sizing_mult = 1.0  # default: no adjustment
+
         try:
             if signal_source == "xgb":
                 prediction = self.model_server.predict_xgb(
@@ -492,6 +497,21 @@ class SignalEngine:
                     ensemble_spread=ensemble_spread,
                     buckets=model_buckets,
                 )
+                # Get CQR adjustment for sizing (XGB primary → CQR available)
+                try:
+                    cqr_pred = self.model_server.predict_cqr(
+                        city,
+                        forecasts_f,
+                        target_date,
+                        lead_hours,
+                        ensemble_spread=ensemble_spread,
+                        buckets=model_buckets,
+                    )
+                    cqr_adj = cqr_pred.get("cqr_adjustment", 0)
+                    if cqr_adj is not None and cqr_adj < _CQR_CAUTION_THRESHOLD:
+                        cqr_sizing_mult = _CQR_CAUTION_MULTIPLIER
+                except Exception:
+                    pass  # CQR unavailable — use default 1.0x
             else:
                 prediction = self.model_server.predict(
                     city,
@@ -676,6 +696,10 @@ class SignalEngine:
 
             if side == "YES" and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
+
+            # CQR sizing: reduce size when XGB is overconfident (adj < 0.5)
+            if cqr_sizing_mult < 1.0 and side == "NO":
+                size *= cqr_sizing_mult
 
             # P5: Per-signal budget cap (tier-aware, match V1)
             per_signal_pct = _PER_SIGNAL_PCT.get(city_tier, 0.30)
