@@ -956,6 +956,74 @@ def check_kalshi_nws(conn, issues):
         issues.append(("WARN", f"Kalshi/NWS check error: {e}"))
 
 
+def check_model_units(conn, issues):
+    """Check for °F/°C unit contamination in recent model predictions."""
+    _section("MODEL UNIT VALIDATION")
+
+    try:
+        import config
+
+        intl_cities = [
+            c for c, cfg in config.CITIES.items() if cfg.get("temperature_unit") == "celsius"
+        ]
+        us_cities = [c for c in config.CITIES if c not in intl_cities]
+
+        # Check recent INTL signals for °F contamination (posterior_mean > 50°C is impossible)
+        intl_bad = conn.execute(
+            """SELECT city, COUNT(*), ROUND(AVG(posterior_mean), 1)
+               FROM v2_signals
+               WHERE signal_source = 'ols' AND posterior_mean > 50
+               AND city IN ({})
+               AND DATE(ts) >= date('now', '-2 days')
+               GROUP BY city""".format(",".join(f"'{c}'" for c in intl_cities))
+        ).fetchall()
+
+        if intl_bad:
+            for city, cnt, avg in intl_bad:
+                msg = (
+                    f"°F/°C contamination: {city} has {cnt} signals with mean={avg}° (expected °C)"
+                )
+                print(f"  ✗ CRITICAL: {msg}")
+                issues.append(("CRIT", msg))
+        else:
+            print(f"  INTL ({len(intl_cities)} cities): no °F contamination in last 48h")
+
+        # Check recent US signals for °C contamination (posterior_mean < -10°F is very unlikely)
+        us_bad = conn.execute(
+            """SELECT city, COUNT(*), ROUND(AVG(posterior_mean), 1)
+               FROM v2_signals
+               WHERE signal_source = 'ols' AND posterior_mean < -10
+               AND city IN ({})
+               AND DATE(ts) >= date('now', '-2 days')
+               GROUP BY city""".format(",".join(f"'{c}'" for c in us_cities))
+        ).fetchall()
+
+        if us_bad:
+            for city, cnt, avg in us_bad:
+                msg = (
+                    f"°C/°F contamination: {city} has {cnt} signals with mean={avg}° (expected °F)"
+                )
+                print(f"  ✗ CRITICAL: {msg}")
+                issues.append(("CRIT", msg))
+        else:
+            print(f"  US ({len(us_cities)} cities): no °C contamination in last 48h")
+
+        # Check calibration health
+        try:
+            cal_count = conn.execute(
+                "SELECT COUNT(*) FROM bucket_calibration_state WHERE isotonic_json IS NOT NULL"
+            ).fetchone()[0]
+            print(f"  Bucket calibrations: {cal_count} (city, lead) pairs")
+            if cal_count == 0:
+                issues.append(("WARN", "No bucket calibrations — recalibrate needed"))
+        except Exception:
+            print("  Bucket calibration: not initialized yet")
+
+    except Exception as e:
+        print(f"  Error: {e}")
+        issues.append(("WARN", f"Model unit check failed: {e}"))
+
+
 def check_auto_tier(conn, issues):
     """Check auto-tier status: pending promotions, recent kills, last run."""
     _section("AUTO-TIER")
@@ -1048,6 +1116,7 @@ def check_health():
         check_new_markets(conn, issues)
         check_order_health(conn, issues)
         check_live_positions(conn, issues)
+        check_model_units(conn, issues)
         check_auto_tier(conn, issues)
         check_kalshi_nws(conn, issues)
     finally:
