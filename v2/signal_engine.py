@@ -525,6 +525,25 @@ class SignalEngine:
             log.exception("Prediction failed (%s): %s %s", signal_source, city, target_date)
             return
 
+        # Unit sanity check: catch °F/°C mismatches before they contaminate signals
+        _pred_mean = prediction.get("posterior_mean", 0)
+        if is_intl and _pred_mean > 60:
+            log.error(
+                "Unit mismatch: %s predicted %.1f for INTL city %s (expected °C, got °F?). Skipping.",
+                signal_source,
+                _pred_mean,
+                city,
+            )
+            return
+        if not is_intl and _pred_mean < -10:
+            log.error(
+                "Unit mismatch: %s predicted %.1f for US city %s (expected °F, got °C?). Skipping.",
+                signal_source,
+                _pred_mean,
+                city,
+            )
+            return
+
         # Shadow models: run all registered shadows for comparison logging
         shadow_cfgs = self.model_server.registry.get_shadows(city, lead_hours)
         shadow_results: list[tuple] = []  # (cfg, prediction)

@@ -262,6 +262,7 @@ class BucketCalibrator:
                 AND (s.variant IS NULL OR s.variant = 'ols_base')
                 AND s.our_prob IS NOT NULL
                 AND s.market_date <= date('now', '-1 day')
+                AND s.posterior_mean BETWEEN -30 AND 130
                 {city_filter}
                 ORDER BY s.city, s.lead_hours, s.market_date
                 """,
