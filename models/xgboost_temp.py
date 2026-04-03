@@ -67,8 +67,8 @@ def _build_feature_names() -> list[str]:
     names.extend(["lead_hours", "lead_days"])
     # City (1)
     names.append("city_id")
-    # Seasonality (3)
-    names.extend(["month", "days_since_equinox", "is_celsius"])
+    # Seasonality (5)
+    names.extend(["month", "days_since_equinox", "is_celsius", "seasonal_sin", "seasonal_cos"])
     # Auxiliary weather — existing (2)
     names.extend(["wind_max_mph", "precip_sum_in"])
     # Atmospheric — new collection (6): decorrelated from OLS temp-only features
@@ -426,6 +426,14 @@ class XGBoostTempModel:
         except (KeyError, ValueError):
             features.extend([nan] * 2)
         features.append(1.0 if row.get("is_celsius", False) else 0.0)
+        # Sin/cos seasonal features (smooth, cyclical)
+        try:
+            doy = dt.timetuple().tm_yday
+            angle = 2 * np.pi * doy / 365.25
+            features.append(float(np.sin(angle)))
+            features.append(float(np.cos(angle)))
+        except Exception:
+            features.extend([nan] * 2)
 
         # Auxiliary weather (wind, precip + atmospheric features)
         key = (city, row.get("date", ""), lead_hours)
