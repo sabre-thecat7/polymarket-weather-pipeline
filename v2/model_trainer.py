@@ -508,11 +508,24 @@ async def trainer_loop(redis, bus, model_server=None):
             else:
                 log.debug("Daily XGB warm-start skipped — no new WU data")
 
-        # ── Conformal calibration: after every OLS/XGB refit ──
+        # ── Per-bucket isotonic calibration: after every OLS/XGB refit ──
+        # Replaces conformal OLS (which used fixed width per lead).
+        # Isotonic regression maps raw bucket_probs → calibrated probs per (city, lead).
+        if model_server is not None:
+            try:
+                cal = model_server._bucket_calibrator
+                summary = await asyncio.to_thread(cal.calibrate_from_db)
+                if summary:
+                    saved = await asyncio.to_thread(cal.save_to_db)
+                    log.info("Bucket calibration: %d cities, %d saved to DB", len(summary), saved)
+            except Exception:
+                log.exception("Bucket calibration failed (non-fatal)")
+
+        # ── Legacy conformal (CQR XGB only — OLS conformal removed) ──
         try:
             await calibrate_conformal(model_server)
         except Exception:
-            log.exception("Conformal calibration failed (non-fatal)")
+            log.exception("CQR conformal calibration failed (non-fatal)")
 
         # ── Auto-tier: weekly on Sunday (after XGB full retrain + conformal) ──
         if is_retrain_day:

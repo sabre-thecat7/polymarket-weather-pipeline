@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from models.bayesian_temp import BayesianTempModel
 from models.xgboost_temp import XGBoostTempModel
+from v2.bucket_calibrator import BucketCalibrator
 from v2.conformal import ConformalOLSWrapper, ConformalXGBWrapper
 from v2.model_registry import ModelConfig, ModelRegistry, is_us
 
@@ -33,7 +34,9 @@ class ModelServer:
         self._conformal_ols: dict[str, ConformalOLSWrapper] = {}  # city → wrapper
         self._conformal_xgb_us: ConformalXGBWrapper | None = None
         self._conformal_xgb_intl: ConformalXGBWrapper | None = None
-        # Register conformal shadow variants
+        # Per-bucket isotonic calibration (replaces conformal OLS)
+        self._bucket_calibrator = BucketCalibrator()
+        # Register shadow variants (CQR only — conformal OLS replaced by calibrator)
         self._register_conformal_shadows()
 
     @property
@@ -211,6 +214,14 @@ class ModelServer:
         # Load XGB global model (SQLite only — not stored in Redis)
         self.load_xgb()
 
+        # Load per-bucket calibration state (SQLite)
+        try:
+            loaded_cal = self._bucket_calibrator.load_from_db()
+            if loaded_cal == 0:
+                log.info("No bucket calibrations in DB — will calibrate on first trainer cycle")
+        except Exception:
+            log.warning("Failed to load bucket calibrations", exc_info=True)
+
         return count
 
     def predict(
@@ -243,13 +254,22 @@ class ModelServer:
         if ensemble_spread is not None:
             ensemble_spread = float(ensemble_spread)
 
-        return model.predict(
+        result = model.predict(
             forecasts,
             target_date,
             lead_hours,
             ensemble_spread=ensemble_spread,
             buckets=buckets,
         )
+
+        # Apply per-bucket isotonic calibration if available
+        if self._bucket_calibrator.is_calibrated(city, lead_hours):
+            raw_probs = result["bucket_probs"]
+            result["raw_bucket_probs"] = dict(raw_probs)
+            result["bucket_probs"] = self._bucket_calibrator.apply(city, lead_hours, raw_probs)
+            result["calibrated"] = True
+
+        return result
 
     def predict_xgb(
         self,
@@ -295,17 +315,11 @@ class ModelServer:
         return "ols"
 
     def _register_conformal_shadows(self):
-        """Register conformal prediction variants as shadow entries in registry."""
-        self._registry.add(
-            ModelConfig(
-                name="ols",
-                variant="ols_conformal",
-                region="*",
-                leads=[0, 24],
-                role="shadow",
-                predict_fn="predict_conformal",
-            )
-        )
+        """Register shadow prediction variants in registry.
+
+        Note: ols_conformal removed — replaced by per-bucket isotonic calibration
+        applied directly in predict(). Only CQR remains as shadow.
+        """
         self._registry.add(
             ModelConfig(
                 name="xgb",

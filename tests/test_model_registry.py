@@ -256,11 +256,11 @@ class TestModelServerConformalShadows:
         from v2.model_server import ModelServer
 
         ms = ModelServer()
-        # NYC D-0: should have xgb_base + ols_conformal + xgb_cqr as shadows
+        # NYC D-0: should have xgb_base + xgb_cqr as shadows
+        # (ols_conformal removed — replaced by per-bucket isotonic calibration in predict())
         shadows = ms.registry.get_shadows("NYC", 0)
         variants = {s.variant for s in shadows}
         assert "xgb_base" in variants
-        assert "ols_conformal" in variants
         assert "xgb_cqr" in variants
 
     def test_conformal_shadows_have_valid_predict_fn(self):
@@ -281,7 +281,6 @@ class TestModelServerConformalShadows:
         shadows = ms.registry.get_shadows("Tokyo", 24)
         variants = {s.variant for s in shadows}
         assert "xgb_base" not in variants  # disabled
-        assert "ols_conformal" in variants
         assert "xgb_cqr" in variants
 
     def test_shadow_predict_fn_getattr_matches_signal_engine_pattern(self):
