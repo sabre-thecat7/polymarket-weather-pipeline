@@ -30,6 +30,22 @@ import config
 
 log = logging.getLogger(__name__)
 
+# Exponential decay half-life for sample weights in training.
+# Recent data weighted more — yesterday=1.0, 14 days ago=0.5.
+# Widens to 30 after 12-month backfill (Phase 2).
+DECAY_HALF_LIFE_DAYS = 14
+
+
+def _doy_features(date_str: str) -> tuple[float, float]:
+    """Compute sin/cos seasonal features from date string.
+
+    Returns (sin(2π·doy/365), cos(2π·doy/365)).
+    """
+    dt = datetime.strptime(date_str, "%Y-%m-%d")
+    doy = dt.timetuple().tm_yday
+    angle = 2 * np.pi * doy / 365.25
+    return float(np.sin(angle)), float(np.cos(angle))
+
 
 # Default Polymarket NYC high-temp buckets (2°F wide).
 DEFAULT_BUCKETS = [
@@ -149,6 +165,9 @@ class BayesianTempModel:
         self.beta: dict[str, float] = {}
         # γ_m: lead-time interaction per model (weight shift per lead_day)
         self.gamma: dict[str, float] = {}
+        # Seasonal coefficients: δ·sin(2π·doy/365) + ε·cos(2π·doy/365)
+        self.seasonal_sin: float = 0.0
+        self.seasonal_cos: float = 0.0
         self.intercept: float = 0.0
         self.residual_std: float = 0.0
         # Per-lead residual std for more accurate uncertainty
@@ -493,17 +512,38 @@ class BayesianTempModel:
             for lh, vals in _bias_errors[m].items():
                 self.biases[m][lh] = float(np.mean(vals))
 
-        # --- Pre-regression debiasing (>=10 samples required) ---
-        # Compute model_biases: only for model-lead combos with enough data.
+        # --- Pre-regression debiasing with decay weights (>=10 samples required) ---
+        # Compute model_biases: recent observations weighted more via exponential decay.
         # These biases are subtracted from forecasts BEFORE OLS, allowing
         # the regression to focus on noise rather than systematic offset.
         MIN_DEBIAS_SAMPLES = 10
+        ref_date_str = max(obs["date"] for obs in raw_data)
+        ref_dt = datetime.strptime(ref_date_str, "%Y-%m-%d")
+
+        # Collect errors with dates for decay weighting
+        _bias_dated: dict[str, dict[int, list[tuple[float, str]]]] = {
+            m: {} for m in all_models_seen
+        }
+        for obs in raw_data:
+            lh = obs["lead_hours"]
+            for m in all_models_seen:
+                if m in obs:
+                    if lh not in _bias_dated[m]:
+                        _bias_dated[m][lh] = []
+                    _bias_dated[m][lh].append((obs[m] - obs["actual"], obs["date"]))
+
         self.model_biases = {}
         for m in all_models_seen:
             self.model_biases[m] = {}
-            for lh, vals in _bias_errors[m].items():
-                if len(vals) >= MIN_DEBIAS_SAMPLES:
-                    self.model_biases[m][lh] = float(np.mean(vals))
+            for lh, dated_vals in _bias_dated[m].items():
+                if len(dated_vals) >= MIN_DEBIAS_SAMPLES:
+                    errors = np.array([v[0] for v in dated_vals])
+                    ages = np.array(
+                        [(ref_dt - datetime.strptime(v[1], "%Y-%m-%d")).days for v in dated_vals],
+                        dtype=float,
+                    )
+                    weights = np.exp(-ages * np.log(2) / DECAY_HALF_LIFE_DAYS)
+                    self.model_biases[m][lh] = float(np.average(errors, weights=weights))
 
         # Log debiasing summary
         n_debiased = sum(len(leads) for leads in self.model_biases.values())
@@ -569,7 +609,8 @@ class BayesianTempModel:
             lead_days = obs["lead_hours"] / 24.0
             base = [obs[m] for m in self.models_used]
             interaction = [obs[m] * lead_days for m in self.models_used]
-            X_rows.append(base + interaction)
+            sin_doy, cos_doy = _doy_features(obs["date"])
+            X_rows.append(base + interaction + [sin_doy, cos_doy])
             y_rows.append(obs["actual"])
             dates_leads.append((obs["date"], obs["lead_hours"]))
             lead_hours_arr.append(obs["lead_hours"])
@@ -582,29 +623,42 @@ class BayesianTempModel:
         self.n_samples = len(y)
         k = len(self.models_used)
 
-        if self.n_samples < 2 * k + 2:
+        n_params = 2 * k + 3  # intercept + k betas + k gammas + sin + cos
+        if self.n_samples < n_params + 1:
             raise RuntimeError(
-                f"Only {self.n_samples} samples for {2 * k + 1} parameters — "
-                f"need at least {2 * k + 2}."
+                f"Only {self.n_samples} samples for {n_params} parameters — "
+                f"need at least {n_params + 1}."
             )
 
         self._training_data = {"X": X, "y": y, "dates_leads": dates_leads, "leads": leads}
 
-        # Ridge regression: y = α + β·f + γ·f·L
-        # Ridge prevents gamma explosion from multicollinearity when n_samples is
-        # small relative to 2k+1 parameters. Alpha scales with parameter count.
-        # NOTE: equinox feature tested 2026-03-25 but coefficient was ~0 with
-        # only 100 days single-season data. Reverted — revisit with multi-season data.
+        # Ridge regression: y = α + β·f + γ·f·L + δ·sin(2π·doy/365) + ε·cos(2π·doy/365)
+        # Ridge prevents gamma explosion from multicollinearity.
+        # Decay weights: recent data weighted more (half-life = DECAY_HALF_LIFE_DAYS).
         X_aug = np.column_stack([np.ones(self.n_samples), X])
-        _ridge_alpha = max(1.0, 2 * k / max(self.n_samples, 1) * 10)
+        _ridge_alpha = max(1.0, n_params / max(self.n_samples, 1) * 10)
+
+        # Compute exponential decay sample weights
+        ref_date = max(d for d, _ in dates_leads)
+        age_days = np.array(
+            [
+                (datetime.strptime(ref_date, "%Y-%m-%d") - datetime.strptime(d, "%Y-%m-%d")).days
+                for d, _ in dates_leads
+            ],
+            dtype=float,
+        )
+        decay_weights = np.exp(-age_days * np.log(2) / DECAY_HALF_LIFE_DAYS)
+
         ridge = Ridge(alpha=_ridge_alpha, fit_intercept=False)
-        ridge.fit(X_aug, y)
+        ridge.fit(X_aug, y, sample_weight=decay_weights)
         beta_vec = ridge.coef_
 
         self.intercept = float(beta_vec[0])
         for i, m in enumerate(self.models_used):
             self.beta[m] = float(beta_vec[1 + i])
             self.gamma[m] = float(beta_vec[1 + k + i])
+        self.seasonal_sin = float(beta_vec[1 + 2 * k])
+        self.seasonal_cos = float(beta_vec[1 + 2 * k + 1])
 
         # Global residuals.
         y_hat = X_aug @ beta_vec
@@ -954,7 +1008,14 @@ class BayesianTempModel:
 
         import json
 
-        coefs = json.dumps({"beta": self.beta, "gamma": self.gamma})
+        coefs = json.dumps(
+            {
+                "beta": self.beta,
+                "gamma": self.gamma,
+                "seasonal_sin": self.seasonal_sin,
+                "seasonal_cos": self.seasonal_cos,
+            }
+        )
         std_by_lead = json.dumps({str(k): v for k, v in self.residual_std_by_lead.items()})
         rolling_bias = json.dumps({str(k): v for k, v in self.rolling_bias.items()})
         rolling_n = json.dumps({str(k): v for k, v in self.rolling_n.items()})
@@ -1065,6 +1126,8 @@ class BayesianTempModel:
         coefs = json.loads(row["regression_coefs"])
         self.beta = coefs["beta"]
         self.gamma = coefs["gamma"]
+        self.seasonal_sin = coefs.get("seasonal_sin", 0.0)
+        self.seasonal_cos = coefs.get("seasonal_cos", 0.0)
 
         self.residual_std = row["residual_std"]
         self.residual_std_by_lead = {
@@ -1268,7 +1331,9 @@ class BayesianTempModel:
                 debiased[m] = debiased[m] - self.model_biases[m][lh]
         return debiased
 
-    def _regression_predict(self, forecasts: dict[str, float], lead_hours: int) -> float:
+    def _regression_predict(
+        self, forecasts: dict[str, float], lead_hours: int, target_date: str = "2026-04-01"
+    ) -> float:
         """Apply fitted regression for specific forecasts and lead time.
 
         Forecasts are debiased before being fed to the regression, matching
@@ -1289,12 +1354,15 @@ class BayesianTempModel:
                 return float(result)
             # else: fall through to global model
 
-        # Fall back to global interaction model
+        # Fall back to global interaction model with seasonal terms
         L = lead_hours / 24.0
         result = self.intercept
         for m in self.models_used:
             f = db_forecasts[m]
             result += self.beta[m] * f + self.gamma[m] * f * L
+        # Seasonal correction: δ·sin(2π·doy/365) + ε·cos(2π·doy/365)
+        sin_doy, cos_doy = _doy_features(target_date)
+        result += self.seasonal_sin * sin_doy + self.seasonal_cos * cos_doy
         return float(result)
 
     def _dynamic_sigma(self, lead_hours: int, ensemble_spread: Optional[float] = None) -> float:
@@ -1361,7 +1429,7 @@ class BayesianTempModel:
         stale_count = sum(1 for f in staleness.values() if f < 1.0)
 
         # --- Likelihood from lead-aware regression ---
-        reg_mean = self._regression_predict(forecasts, lead_hours)
+        reg_mean = self._regression_predict(forecasts, lead_hours, target_date)
         reg_std = self._dynamic_sigma(lead_hours, ensemble_spread)
 
         # Inflate σ when stale models are contributing

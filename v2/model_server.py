@@ -127,6 +127,8 @@ class ModelServer:
             coefs = json.loads(data.get("regression_coefs", "{}"))
             model.beta = coefs.get("beta", {})
             model.gamma = coefs.get("gamma", {})
+            model.seasonal_sin = coefs.get("seasonal_sin", 0.0)
+            model.seasonal_cos = coefs.get("seasonal_cos", 0.0)
             model.intercept = float(data.get("intercept", 0))
             model.residual_std = float(data.get("residual_std", 0))
             model.residual_std_by_lead = {
