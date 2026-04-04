@@ -1718,6 +1718,34 @@ CQR:       Conformalized Quantile Regression (sizing: adj < 0.5 → 0.5x on INTL
 Retrain:   Weekly full (Sunday), daily warm-start (Mon-Sat)
 ```
 
+### Calibration & Sizing Layers
+
+#### Isotonic Calibration (OLS)
+
+Replaces conformal OLS (removed Apr 3). Per-bucket probability calibration via `sklearn.IsotonicRegression`.
+
+- **What it does**: Maps raw OLS bucket_probs → calibrated probs using historical (our_prob, actually_hit) pairs
+- **Where**: Applied in `ModelServer.predict()` — every OLS signal uses calibrated probs
+- **Scope**: Per (city, lead_hours), 69 pairs calibrated
+- **Retrains**: Every 6h in trainer loop
+- **Code**: `v2/bucket_calibrator.py`
+
+#### CQR Binary Sizing (XGB)
+
+Conformalized Quantile Regression on XGB's q10/q50/q90 predictions. Controls position sizing for INTL NO trades.
+
+```
+OLD (3 bands, removed Apr 3):        NEW (binary, active):
+  tight  (adj < 0.5)  PF 0.81         caution (adj < 0.5) → 0.5x size
+  medium (adj 0.5-1.0) PF 1.88         go      (adj ≥ 0.5) → 1.0x size
+  wide   (adj ≥ 1.0)  EMPTY           (removed — all adjustments < 1.0)
+```
+
+- **What it does**: XGB produces quantile predictions → MAPIE CQR computes adjustment → if adjustment < 0.5, XGB is overconfident → reduce position size to 0.5x
+- **Where**: Applied in `signal_engine.py` after `predict_xgb()`, only for INTL NO trades (XGB primary)
+- **Significance**: p=0.022 (Welch t-test), go band PF 1.26 vs caution PF 1.04
+- **Code**: `v2/conformal.py` (ConformalXGBWrapper), `v2/signal_engine.py` (sizing logic)
+
 ### Intraday Observation Sources (D-0 running max)
 
 | Source | Cities | Update Freq | Used For |
