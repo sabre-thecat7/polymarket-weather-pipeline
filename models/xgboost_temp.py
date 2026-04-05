@@ -37,6 +37,10 @@ log = logging.getLogger(__name__)
 # H1 fix: include GraphCast — NaN for international cities, XGBoost handles natively.
 NWP_FEATURE_MODELS = sorted(set(config.NWP_MODELS) | {"gfs_graphcast025"})
 
+# US-only NWP models: always NaN for INTL cities, 0% feature importance in INTL model.
+# Removed from INTL feature set to reduce noise.
+_INTL_EXCLUDE_NWP = {"ncep_hrrr_conus", "ncep_nbm_conus"}
+
 # City encoding: alphabetical order -> integer label.
 CITY_ENCODING = {city: i for i, city in enumerate(sorted(config.CITIES.keys()))}
 
@@ -55,11 +59,22 @@ DEFAULT_PARAMS = {
 }
 
 
-def _build_feature_names() -> list[str]:
-    """Return canonical feature column names."""
+def _build_feature_names(region: str = "global") -> list[str]:
+    """Return canonical feature column names for a region.
+
+    Args:
+        region: "global", "us", or "intl". INTL excludes US-only NWP models
+                (HRRR, NBM) that are always NaN for international cities.
+    """
+    # Filter NWP models: INTL drops US-only models (0% importance, always NaN)
+    if region == "intl":
+        nwp_models = [m for m in NWP_FEATURE_MODELS if m not in _INTL_EXCLUDE_NWP]
+    else:
+        nwp_models = list(NWP_FEATURE_MODELS)
+
     names = []
-    # NWP model forecasts (~12, includes GraphCast)
-    for m in NWP_FEATURE_MODELS:
+    # NWP model forecasts
+    for m in nwp_models:
         names.append(f"nwp_{m}")
     # Ensemble stats (4)
     names.extend(["ens_mean", "ens_std", "ens_range", "ens_count"])
@@ -67,8 +82,8 @@ def _build_feature_names() -> list[str]:
     names.extend(["lead_hours", "lead_days"])
     # City (1)
     names.append("city_id")
-    # Seasonality (5)
-    names.extend(["month", "days_since_equinox", "is_celsius", "seasonal_sin", "seasonal_cos"])
+    # Seasonality (4) — is_celsius removed: constant per region, 0% importance
+    names.extend(["month", "days_since_equinox", "seasonal_sin", "seasonal_cos"])
     # Auxiliary weather — existing (2)
     names.extend(["wind_max_mph", "precip_sum_in"])
     # Atmospheric — new collection (6): decorrelated from OLS temp-only features
@@ -82,7 +97,7 @@ def _build_feature_names() -> list[str]:
             "wind_dir_dominant",
         ]
     )
-    # DB-derived — no new collection needed (4): autoregressive + drift + rolling bias
+    # DB-derived — no new collection needed (5): autoregressive + drift + rolling bias
     names.extend(
         [
             "yesterday_actual",
@@ -95,7 +110,8 @@ def _build_feature_names() -> list[str]:
     return names
 
 
-FEATURE_NAMES = _build_feature_names()
+# Default feature names (US/global = 36 features, INTL = 34 features)
+FEATURE_NAMES = _build_feature_names("global")
 
 
 class XGBoostTempModel:
@@ -130,7 +146,12 @@ class XGBoostTempModel:
         self.model_q50 = None
         self.model_q10 = None
         self.model_q90 = None
-        self.feature_names = FEATURE_NAMES
+        # Region-aware feature names and NWP model list
+        self.feature_names = _build_feature_names(region)
+        if region == "intl":
+            self._nwp_feature_models = [m for m in NWP_FEATURE_MODELS if m not in _INTL_EXCLUDE_NWP]
+        else:
+            self._nwp_feature_models = list(NWP_FEATURE_MODELS)
         self.models_used = []  # backtester compat — XGBoost handles missing via NaN
         self.n_samples = 0
         self.residual_std = 2.0  # fallback
@@ -162,7 +183,6 @@ class XGBoostTempModel:
                 rows = btm._load_training_data(as_of_date=as_of_date)
                 for row in rows:
                     row["city"] = city_name
-                    row["is_celsius"] = btm.is_celsius
                 all_data.extend(rows)
             except Exception as e:
                 log.warning("Skipping %s: %s", city_name, e)
@@ -393,12 +413,12 @@ class XGBoostTempModel:
         features = []
         nan = float("nan")
 
-        # NWP model forecasts (includes GraphCast)
-        for m in NWP_FEATURE_MODELS:
+        # NWP model forecasts (region-filtered: INTL excludes HRRR/NBM)
+        for m in self._nwp_feature_models:
             features.append(row.get(m, nan))
 
-        # Ensemble stats from available NWP
-        nwp_vals = [row[m] for m in NWP_FEATURE_MODELS if m in row and row[m] is not None]
+        # Ensemble stats from available NWP (region-filtered)
+        nwp_vals = [row[m] for m in self._nwp_feature_models if m in row and row[m] is not None]
         if len(nwp_vals) >= 2:
             features.append(np.mean(nwp_vals))  # ens_mean
             features.append(np.std(nwp_vals))  # ens_std
@@ -416,7 +436,7 @@ class XGBoostTempModel:
         city = row.get("city", self.city or "NYC")
         features.append(float(CITY_ENCODING.get(city, -1)))  # -1 = unknown city
 
-        # Seasonality
+        # Seasonality (is_celsius removed — constant per region, 0% importance)
         from models.seasonal import days_since_equinox as _dse
 
         try:
@@ -425,7 +445,6 @@ class XGBoostTempModel:
             features.append(_dse(city, row["date"]))
         except (KeyError, ValueError):
             features.extend([nan] * 2)
-        features.append(1.0 if row.get("is_celsius", False) else 0.0)
         # Sin/cos seasonal features (smooth, cyclical)
         try:
             doy = dt.timetuple().tm_yday
@@ -762,17 +781,15 @@ class XGBoostTempModel:
             raise RuntimeError("Model must be fit() before predict().")
 
         city = self.city or "NYC"
-        is_celsius = config.CITIES.get(city, {}).get("temperature_unit") == "celsius"
 
         # Build feature vector for this prediction
         row = {
             "date": target_date,
             "lead_hours": lead_hours,
             "city": city,
-            "is_celsius": is_celsius,
         }
-        # Add NWP forecasts
-        for m in NWP_FEATURE_MODELS:
+        # Add NWP forecasts (region-filtered)
+        for m in self._nwp_feature_models:
             if m in forecasts:
                 row[m] = forecasts[m]
 
@@ -857,7 +874,7 @@ class XGBoostTempModel:
 
         # Effective weights: use feature importances for NWP models
         eff_weights = {}
-        for m in NWP_FEATURE_MODELS:
+        for m in self._nwp_feature_models:
             key = f"nwp_{m}"
             if key in self.feature_importances:
                 eff_weights[m] = round(self.feature_importances[key], 4)
@@ -1160,7 +1177,18 @@ class XGBoostTempModel:
             return False
 
         self.n_samples = row["n_samples"]
-        self.feature_names = json.loads(row["feature_names"])
+        saved_feature_names = json.loads(row["feature_names"])
+        expected_features = _build_feature_names(self.region)
+        if len(saved_feature_names) != len(expected_features):
+            log.warning(
+                "XGB-%s feature count mismatch: saved=%d, expected=%d. "
+                "Model needs retrain with new feature set.",
+                self.region.upper(),
+                len(saved_feature_names),
+                len(expected_features),
+            )
+        # Use saved feature names (model was trained with these)
+        self.feature_names = saved_feature_names
         self.residual_std = row["residual_std"]
         self.residual_std_by_lead = {
             int(k): v for k, v in json.loads(row["residual_std_by_lead"]).items()
@@ -1186,11 +1214,18 @@ class XGBoostTempModel:
             CITY_ENCODING = json.loads(saved_encoding)
             log.info("Restored saved city_encoding (%d cities)", len(CITY_ENCODING))
 
+        # Rebuild NWP model list from saved feature names
+        # (ensures predict() uses same NWP set as training)
+        self._nwp_feature_models = [
+            name.replace("nwp_", "") for name in self.feature_names if name.startswith("nwp_")
+        ]
+
         self.is_fitted = True
         self.last_updated = row["last_updated"]
         log.info(
-            "XGBoost state loaded: %d samples, version=%s, updated=%s",
+            "XGBoost state loaded: %d samples, %d features, version=%s, updated=%s",
             self.n_samples,
+            len(self.feature_names),
             row["model_version"],
             self.last_updated,
         )

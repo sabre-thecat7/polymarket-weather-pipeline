@@ -224,11 +224,13 @@ class BucketCalibrator:
 
         return calibrated
 
-    def calibrate_from_db(self, city: str | None = None) -> dict[str, int]:
+    def calibrate_from_db(
+        self, city: str | None = None, signal_source: str = "ols"
+    ) -> dict[str, int]:
         """Load calibration data from v2_signals + wu_daily and fit all cities.
 
         For each resolved (city, date):
-          - Get all OLS signal bucket probs
+          - Get signal bucket probs for the given source
           - Get actual temp from wu_daily
           - Determine which bucket was hit
           - Build (our_prob, hit) pairs
@@ -236,6 +238,9 @@ class BucketCalibrator:
 
         Args:
             city: Optional city to calibrate. If None, calibrates all cities.
+            signal_source: "ols" or "xgb" — which model's signals to calibrate.
+                           OLS and XGB produce structurally different bucket probs
+                           and MUST be calibrated separately.
 
         Returns:
             {city: n_pairs_calibrated} summary.
@@ -251,15 +256,24 @@ class BucketCalibrator:
                 city_filter = "AND s.city = ?"
                 params = [city]
 
-            # Load all OLS signals with actual temps
+            # Source-specific variant filter
+            if signal_source == "xgb":
+                source_filter = (
+                    "s.signal_source = 'xgb' AND (s.variant = 'xgb_base' OR s.variant IS NULL)"
+                )
+            else:
+                source_filter = (
+                    "s.signal_source = 'ols' AND (s.variant IS NULL OR s.variant = 'ols_base')"
+                )
+
+            # Load signals with actual temps for the given source
             rows = conn.execute(
                 f"""
                 SELECT s.city, s.market_date, s.lead_hours, s.bucket, s.our_prob,
                        w.max_temp, w.units
                 FROM v2_signals s
                 JOIN wu_daily w ON w.city = s.city AND w.date = s.market_date
-                WHERE s.signal_source = 'ols'
-                AND (s.variant IS NULL OR s.variant = 'ols_base')
+                WHERE {source_filter}
                 AND s.our_prob IS NOT NULL
                 AND s.market_date <= date('now', '-1 day')
                 AND s.posterior_mean BETWEEN -30 AND 130
@@ -270,7 +284,7 @@ class BucketCalibrator:
             ).fetchall()
 
             if not rows:
-                log.warning("BucketCalibrator: no calibration data found")
+                log.warning("BucketCalibrator[%s]: no calibration data found", signal_source)
                 return {}
 
             # Group by (city, lead_hours)
@@ -324,7 +338,8 @@ class BucketCalibrator:
                 summary[cal_city] = summary.get(cal_city, 0) + len(probs_list)
 
             log.info(
-                "BucketCalibrator: %d (city, lead) pairs calibrated from %d total data points",
+                "BucketCalibrator[%s]: %d (city, lead) pairs calibrated from %d total data points",
+                signal_source,
                 total_calibrated,
                 sum(len(p) for p, _ in pairs_by_key.values()),
             )
@@ -337,8 +352,11 @@ class BucketCalibrator:
             if conn:
                 conn.close()
 
-    def save_to_db(self) -> int:
+    def save_to_db(self, signal_source: str = "ols") -> int:
         """Persist calibration state to SQLite.
+
+        Args:
+            signal_source: "ols" or "xgb" — stored in DB to separate calibrations.
 
         Returns number of calibrations saved.
         """
@@ -346,10 +364,12 @@ class BucketCalibrator:
         try:
             conn = sqlite3.connect(config.DB_PATH)
             conn.execute("PRAGMA busy_timeout=5000")
+            # New schema with signal_source in PK for OLS/XGB separation
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS bucket_calibration_state (
                     city TEXT NOT NULL,
                     lead_hours INTEGER NOT NULL,
+                    signal_source TEXT NOT NULL DEFAULT 'ols',
                     n_pairs INTEGER,
                     prob_min REAL,
                     prob_max REAL,
@@ -357,9 +377,17 @@ class BucketCalibrator:
                     brier_calibrated REAL,
                     calibrated_at TEXT,
                     isotonic_json TEXT,
-                    PRIMARY KEY (city, lead_hours)
+                    PRIMARY KEY (city, lead_hours, signal_source)
                 )
             """)
+            # Migrate old rows without signal_source column
+            try:
+                conn.execute(
+                    "ALTER TABLE bucket_calibration_state ADD COLUMN signal_source TEXT NOT NULL DEFAULT 'ols'"
+                )
+                log.info("BucketCalibrator: migrated DB schema — added signal_source column")
+            except Exception:
+                pass  # Column already exists
 
             saved = 0
             for (city, lead_h), cal in self._calibrations.items():
@@ -379,12 +407,13 @@ class BucketCalibrator:
 
                 conn.execute(
                     """INSERT OR REPLACE INTO bucket_calibration_state
-                       (city, lead_hours, n_pairs, prob_min, prob_max,
+                       (city, lead_hours, signal_source, n_pairs, prob_min, prob_max,
                         brier_raw, brier_calibrated, calibrated_at, isotonic_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         city,
                         lead_h,
+                        signal_source,
                         cal.n_pairs,
                         cal.prob_min,
                         cal.prob_max,
@@ -406,8 +435,11 @@ class BucketCalibrator:
             if conn:
                 conn.close()
 
-    def load_from_db(self) -> int:
+    def load_from_db(self, signal_source: str = "ols") -> int:
         """Restore calibration state from SQLite.
+
+        Args:
+            signal_source: "ols" or "xgb" — load only calibrations for this source.
 
         Returns number of calibrations loaded.
         """
@@ -424,11 +456,23 @@ class BucketCalibrator:
                 log.debug("BucketCalibrator: no calibration table yet")
                 return 0
 
+            # Check if signal_source column exists (backward compat)
+            cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(bucket_calibration_state)").fetchall()
+            }
+            if "signal_source" in cols:
+                source_filter = "AND (signal_source = ? OR signal_source IS NULL)"
+                params: list = [signal_source]
+            else:
+                source_filter = ""
+                params = []
+
             rows = conn.execute(
-                """SELECT city, lead_hours, n_pairs, prob_min, prob_max,
+                f"""SELECT city, lead_hours, n_pairs, prob_min, prob_max,
                           brier_raw, brier_calibrated, calibrated_at, isotonic_json
                    FROM bucket_calibration_state
-                   WHERE isotonic_json IS NOT NULL"""
+                   WHERE isotonic_json IS NOT NULL {source_filter}""",
+                params,
             ).fetchall()
 
             loaded = 0
