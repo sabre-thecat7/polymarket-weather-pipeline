@@ -118,13 +118,14 @@ _DEFAULT_ENTRIES: list[ModelConfig] = [
         role="primary",
         predict_fn="predict",
     ),
-    # INTL D-1: XGB disabled (not even shadow — too noisy)
+    # INTL D-1: XGB shadow (was disabled — PF 0.57 pre-seasonal.
+    # Re-enabled as shadow Apr 5 to collect post-seasonal data. Evaluate Apr 13.)
     ModelConfig(
         name="xgb",
         variant="xgb_base",
         region="INTL",
         leads=[24],
-        role="disabled",
+        role="shadow",
         predict_fn="predict_xgb",
     ),
     # ── Kalshi exchange variants (NWS-trained, disabled until K4 wires them) ──
