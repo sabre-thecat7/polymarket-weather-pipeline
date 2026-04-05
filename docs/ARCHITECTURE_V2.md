@@ -1,7 +1,7 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 dry-run ACTIVE. 37 cities (35 original + Istanbul + Mexico City). 14 supervised tasks. +$1,039 realized P&L on $4,520 wagered (23% ROI, 7 trading days). 9 audit rounds, 28 bugs fixed, 0 open. Strategy G (OLS-US + XGB-INTL), trailing TP (100% WR on 164 activations), HRRR watcher (#68), running max D-0 (#67), conformal shadow.
-> **Last updated**: 2026-03-29
+> **Status**: V2 dry-run ACTIVE. 38 cities. Seasonal features + isotonic calibration + CQR binary sizing deployed. Post-fix: 98% WR on 54 trades. Full-year data backfill complete (NWP 461d, WU 366d). Ridge regression prevents gamma explosion. 188 open positions.
+> **Last updated**: 2026-04-05
 
 ---
 

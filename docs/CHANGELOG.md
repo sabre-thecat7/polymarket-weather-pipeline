@@ -4,6 +4,26 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-04] — Full Retrain + WU Backfill Complete
+
+### Model Improvements
+- OLS: seasonal features (sin/cos doy) + decay weights (half-life 14d) + Ridge regression
+- XGB: seasonal features added (35→37 features), retrained US + INTL
+- MAE improvement: 1.97° → 0.85° (57% reduction), 32/36 cities better
+- US MAE: 3.41→0.85 (-75%), INTL MAE: 1.34→0.85 (-37%)
+
+### Data Backfill
+- NWP: all 38 cities at 461 days (Jan 2025→Apr 2026) via Open-Meteo
+- WU: all 38 cities at 366 days (Apr 2025→Apr 2026) — full year
+- OLS training samples doubled (NYC 205→408)
+
+### Early Results (54 post-fix trades)
+- WR: 98.1% (53/54 wins), PF: 1,350
+- no_expensive: 36/36 wins (was PF 0.98 pre-fix)
+- Pre-fix comparison: 63% WR, PF 1.07 on 1,195 trades
+
+---
+
 ## [2026-04-03] — Per-Bucket Calibration + Ridge Regression + CQR Sizing
 
 ### Critical Fixes
