@@ -710,9 +710,51 @@ class SignalEngine:
                 if yes_min and abs(edge) < yes_min:
                     continue
 
+            # ── Strategy J Shadow Filters (log-only, collecting data for stat tests) ──
+            # These filters are NOT blocking trades yet. They log what WOULD be blocked
+            # so we can measure P&L impact over 2+ weeks before activating.
+            entry_cost = mkt_prob if side == "YES" else (1.0 - mkt_prob)
+            _shadow_tags = []
+
+            # Shadow: NO 70-85c dead zone (p=0.053, borderline)
+            if side == "NO" and 0.70 <= entry_cost < 0.85:
+                _shadow_tags.append("no_70_85c")
+
+            # Shadow: XGB confirmation for NO (p=0.266)
+            if side == "NO":
+                _xgb_agrees = False
+                for scfg, spred in shadow_results:
+                    if scfg.name == "xgb" and scfg.variant == "xgb_base":
+                        xgb_prob = spred.get("bucket_probs", {}).get(b["label"], 0)
+                        xgb_edge = xgb_prob - mkt_prob
+                        if xgb_edge < -0.03:  # XGB also says NO
+                            _xgb_agrees = True
+                        break
+                if not _xgb_agrees:
+                    _shadow_tags.append("xgb_disagree")
+
+            # Shadow: CQR caution for NO (p=0.114)
+            if side == "NO" and cqr_sizing_mult < 1.0:
+                _shadow_tags.append("cqr_caution")
+
+            # Shadow: Edge > 15% (p=0.686)
+            if abs(edge) > 0.15:
+                _shadow_tags.append("edge_15pct")
+
+            if _shadow_tags:
+                log.info(
+                    "SHADOW_FILTER: %s %s %s %s entry=%.2f edge=%.1f%% tags=[%s]",
+                    city,
+                    target_date,
+                    b["short"],
+                    side,
+                    entry_cost,
+                    abs(edge) * 100,
+                    ",".join(_shadow_tags),
+                )
+
             # Size
             raw_size = abs(kelly) * bankroll
-            entry_cost = mkt_prob if side == "YES" else (1.0 - mkt_prob)
             size = tier_cap(side, entry_cost, raw_size, bankroll)
 
             if side == "YES" and policy["yes_factor"] < 1.0:

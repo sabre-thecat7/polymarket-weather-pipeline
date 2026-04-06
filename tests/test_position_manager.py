@@ -34,7 +34,7 @@ class TestExitStrategyAssignment:
         seg = classify_exit_segment("YES", edge=0.15, price=0.04, bucket="≥50")
         assert seg == "yes_lotto"
         cfg = get_exit_config(seg)
-        assert cfg["tp_activation"] == 8.0
+        assert cfg["tp_activation"] == 3.0  # Changed from 8x: 96% hit 3x intraday
 
     def test_yes_lotto_celsius(self):
         seg = classify_exit_segment("YES", edge=0.20, price=0.03, bucket="≤9°C")
@@ -46,7 +46,7 @@ class TestExitStrategyAssignment:
         assert seg == "yes_lotto"
 
     def test_yes_lotto_priority_over_edge(self):
-        """YES lotto with edge ≥5% → yes_lotto (lotto checked first, 8x > 3x)."""
+        """YES lotto with edge ≥5% → yes_lotto (lotto checked first, 3x)."""
         seg = classify_exit_segment("YES", edge=0.07, price=0.05, bucket="10°C")
         assert seg == "yes_lotto"
 

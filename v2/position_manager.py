@@ -65,7 +65,11 @@ def _check_bucket_match(short_label: str, actual_temp: float, is_celsius: bool) 
 EXIT_RULES = {
     # segment_name: (activation_mult, pullback_pct, take_pct)
     "yes_edge_5_plus": (3.0, 0.15, 0.75),  # YES + edge ≥5% (was 5-10%, ceiling removed)
-    "yes_lotto": (8.0, 0.15, 0.75),  # YES + lotto <10¢ any bucket (was tail-only)
+    "yes_lotto": (
+        3.0,
+        0.15,
+        0.75,
+    ),  # YES + lotto <10¢ — 3x activation (was 8x, 96% hit 3x intraday)
     "no_core": (1.5, 0.15, 0.75),  # NO + core 10-50¢
     "no_expensive": (1.2, 0.15, 0.75),  # NO + expensive >50¢ (V1 sim: +$2.7K vs hold)
     # Safety fallback: conservative TP for any position that bypasses primary segments.
@@ -74,7 +78,7 @@ EXIT_RULES = {
     "safety": (2.0, 0.20, 0.75),  # 2x activation, 20% pullback (conservative)
     # Legacy names (positions created before this change still reference them)
     "yes_edge_5_10": (3.0, 0.15, 0.75),
-    "yes_lotto_tail": (8.0, 0.15, 0.75),
+    "yes_lotto_tail": (3.0, 0.15, 0.75),  # Legacy name, same as yes_lotto
     "hold": (2.0, 0.20, 0.75),  # Backward compat: treat old "hold" as safety
 }
 

@@ -511,15 +511,32 @@ async def trainer_loop(redis, bus, model_server=None):
         # ── Per-bucket isotonic calibration: after every OLS/XGB refit ──
         # Replaces conformal OLS (which used fixed width per lead).
         # Isotonic regression maps raw bucket_probs → calibrated probs per (city, lead).
+        # OLS and XGB are calibrated SEPARATELY (different probability distributions).
         if model_server is not None:
+            # OLS calibration
             try:
                 cal = model_server._bucket_calibrator
-                summary = await asyncio.to_thread(cal.calibrate_from_db)
+                summary = await asyncio.to_thread(cal.calibrate_from_db, None, "ols")
                 if summary:
-                    saved = await asyncio.to_thread(cal.save_to_db)
-                    log.info("Bucket calibration: %d cities, %d saved to DB", len(summary), saved)
+                    saved = await asyncio.to_thread(cal.save_to_db, "ols")
+                    log.info(
+                        "OLS bucket calibration: %d cities, %d saved to DB", len(summary), saved
+                    )
             except Exception:
-                log.exception("Bucket calibration failed (non-fatal)")
+                log.exception("OLS bucket calibration failed (non-fatal)")
+            # XGB calibration (separate calibrator, separate DB rows)
+            try:
+                xgb_cal = model_server._xgb_bucket_calibrator
+                xgb_summary = await asyncio.to_thread(xgb_cal.calibrate_from_db, None, "xgb")
+                if xgb_summary:
+                    xgb_saved = await asyncio.to_thread(xgb_cal.save_to_db, "xgb")
+                    log.info(
+                        "XGB bucket calibration: %d cities, %d saved to DB",
+                        len(xgb_summary),
+                        xgb_saved,
+                    )
+            except Exception:
+                log.exception("XGB bucket calibration failed (non-fatal)")
 
         # ── Legacy conformal (CQR XGB only — OLS conformal removed) ──
         try:
@@ -547,5 +564,18 @@ async def trainer_loop(redis, bus, model_server=None):
                 )
             except Exception:
                 log.exception("Auto-tier evaluation failed (non-fatal)")
+
+        # ── WAL checkpoint: prevent WAL bloat (was 104GB from duplicate processes) ──
+        try:
+            import sqlite3
+
+            _wal_conn = sqlite3.connect(config.DB_PATH)
+            _wal_conn.execute("PRAGMA journal_size_limit=1073741824")  # 1GB max WAL
+            result = _wal_conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            _wal_conn.close()
+            if result:
+                log.info("WAL checkpoint: busy=%d, pages=%d, moved=%d", *result)
+        except Exception:
+            log.warning("WAL checkpoint failed (non-fatal)", exc_info=True)
 
         await asyncio.sleep(v2cfg.TRAINER_INTERVAL)

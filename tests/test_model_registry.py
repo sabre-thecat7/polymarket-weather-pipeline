@@ -78,11 +78,11 @@ class TestINTLRouting:
         assert primary.variant == "ols_base"
 
     @pytest.mark.parametrize("city", ["Tokyo", "London", "Shanghai", "Paris", "Dubai", "Singapore"])
-    def test_intl_d1_xgb_disabled_not_shadow(self, registry, city):
-        """XGB D-1 is disabled for INTL — should NOT appear in shadows."""
+    def test_intl_d1_xgb_shadow(self, registry, city):
+        """XGB D-1 is shadow for INTL (re-enabled Apr 5 to collect post-seasonal data)."""
         shadows = registry.get_shadows(city, 24)
-        xgb_shadows = [s for s in shadows if s.name == "xgb"]
-        assert len(xgb_shadows) == 0
+        xgb_shadows = [s for s in shadows if s.name == "xgb" and s.variant == "xgb_base"]
+        assert len(xgb_shadows) == 1
 
 
 # ── Exchange filtering ────────────────────────────────────────────────────
@@ -273,14 +273,14 @@ class TestModelServerConformalShadows:
             assert fn is not None, f"ModelServer missing {s.predict_fn} for {s.variant}"
             assert callable(fn), f"{s.predict_fn} not callable"
 
-    def test_intl_d1_conformal_shadows_no_xgb_base(self):
-        """INTL D-1: xgb_base disabled, but conformal shadows still present."""
+    def test_intl_d1_conformal_shadows_include_xgb_base(self):
+        """INTL D-1: xgb_base is shadow (re-enabled Apr 5), CQR also present."""
         from v2.model_server import ModelServer
 
         ms = ModelServer()
         shadows = ms.registry.get_shadows("Tokyo", 24)
         variants = {s.variant for s in shadows}
-        assert "xgb_base" not in variants  # disabled
+        assert "xgb_base" in variants  # re-enabled as shadow
         assert "xgb_cqr" in variants
 
     def test_shadow_predict_fn_getattr_matches_signal_engine_pattern(self):

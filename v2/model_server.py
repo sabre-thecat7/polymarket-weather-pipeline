@@ -35,7 +35,8 @@ class ModelServer:
         self._conformal_xgb_us: ConformalXGBWrapper | None = None
         self._conformal_xgb_intl: ConformalXGBWrapper | None = None
         # Per-bucket isotonic calibration (replaces conformal OLS)
-        self._bucket_calibrator = BucketCalibrator()
+        self._bucket_calibrator = BucketCalibrator()  # OLS calibrations
+        self._xgb_bucket_calibrator = BucketCalibrator()  # XGB calibrations (separate)
         # Register shadow variants (CQR only — conformal OLS replaced by calibrator)
         self._register_conformal_shadows()
 
@@ -216,11 +217,14 @@ class ModelServer:
         # Load XGB global model (SQLite only — not stored in Redis)
         self.load_xgb()
 
-        # Load per-bucket calibration state (SQLite)
+        # Load per-bucket calibration state (SQLite) — OLS + XGB separate
         try:
-            loaded_cal = self._bucket_calibrator.load_from_db()
-            if loaded_cal == 0:
+            loaded_ols = self._bucket_calibrator.load_from_db(signal_source="ols")
+            loaded_xgb = self._xgb_bucket_calibrator.load_from_db(signal_source="xgb")
+            if loaded_ols == 0 and loaded_xgb == 0:
                 log.info("No bucket calibrations in DB — will calibrate on first trainer cycle")
+            else:
+                log.info("Loaded bucket calibrations: OLS=%d, XGB=%d", loaded_ols, loaded_xgb)
         except Exception:
             log.warning("Failed to load bucket calibrations", exc_info=True)
 
@@ -297,13 +301,22 @@ class ModelServer:
         if ensemble_spread is not None:
             ensemble_spread = float(ensemble_spread)
 
-        return xgb_local.predict(
+        result = xgb_local.predict(
             forecasts,
             target_date,
             lead_hours,
             ensemble_spread=ensemble_spread,
             buckets=buckets,
         )
+
+        # Apply per-bucket isotonic calibration for XGB if available
+        if self._xgb_bucket_calibrator.is_calibrated(city, lead_hours):
+            raw_probs = result["bucket_probs"]
+            result["raw_bucket_probs"] = dict(raw_probs)
+            result["bucket_probs"] = self._xgb_bucket_calibrator.apply(city, lead_hours, raw_probs)
+            result["xgb_calibrated"] = True
+
+        return result
 
     def primary_model(self, city: str, lead_hours: int = 0) -> str:
         """Strategy G routing via registry. Returns model name ("ols" or "xgb")."""
