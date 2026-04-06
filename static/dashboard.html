@@ -135,10 +135,17 @@
         <div class="card p-4">
             <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
                 <div class="card-header">Open Positions <span id="pos-count" class="text-white"></span></div>
-                <div class="flex gap-4 text-sm">
-                    <span id="unrealized-total"></span>
-                    <span>Value: <span id="pos-total-value" class="text-white"></span></span>
-                    <span>Cost: <span id="pos-total-cost" class="text-white"></span></span>
+                <div class="flex gap-3 items-center">
+                    <div class="flex gap-1 text-xs">
+                        <button onclick="filterPositionDate('all')" id="pos-date-all" class="px-2 py-0.5 rounded bg-indigo-600 text-white">All</button>
+                        <button onclick="filterPositionDate('today')" id="pos-date-today" class="px-2 py-0.5 rounded bg-dark-700 text-slate-400">Today</button>
+                        <input type="date" id="pos-date-picker" class="px-1 py-0.5 rounded bg-dark-700 text-slate-300 text-xs border border-slate-600" onchange="filterPositionDate(this.value)">
+                    </div>
+                    <div class="flex gap-4 text-sm">
+                        <span id="unrealized-total"></span>
+                        <span>Value: <span id="pos-total-value" class="text-white"></span></span>
+                        <span>Cost: <span id="pos-total-cost" class="text-white"></span></span>
+                    </div>
                 </div>
             </div>
             <div class="overflow-x-auto max-h-96 overflow-y-auto">
@@ -329,6 +336,18 @@
     let tradeSortDir = -1; // -1 = desc
     let posSortCol = 'unrealized_pnl';
     let posSortDir = -1;
+    let posDateFilter = 'all';
+
+    function filterPositionDate(val) {
+        posDateFilter = val;
+        // Update button styles
+        ['all', 'today'].forEach(id => {
+            const btn = document.getElementById(`pos-date-${id}`);
+            if (btn) { btn.classList.remove('bg-indigo-600', 'text-white', 'bg-dark-700', 'text-slate-400');
+                btn.classList.add(val === id ? 'bg-indigo-600' : 'bg-dark-700', val === id ? 'text-white' : 'text-slate-400'); }
+        });
+        if (window._posData) updatePositions(window._posData);
+    }
 
     // Trade Book filter state
     let tradeDateFilter = 'all';  // 'all', 'today', or 'YYYY-MM-DD'
@@ -504,34 +523,44 @@
             subEl.textContent = `ROI: ${roi}%`;
         }
 
-        // Store for sorting
+        // Store for sorting/filtering
         window._posData = data;
 
+        // Apply date filter
+        let filteredPositions = data.positions;
+        if (posDateFilter === 'today') {
+            const today = new Date().toISOString().slice(0, 10);
+            filteredPositions = data.positions.filter(p => p.market_date === today);
+        } else if (posDateFilter !== 'all') {
+            filteredPositions = data.positions.filter(p => p.market_date === posDateFilter);
+        }
+
         // Sort positions
-        data.positions.sort((a, b) => {
+        filteredPositions.sort((a, b) => {
             const va = a[posSortCol] ?? '';
             const vb = b[posSortCol] ?? '';
             if (typeof va === 'string') return posSortDir * va.localeCompare(vb);
             return posSortDir * (va - vb);
         });
 
-        // Compute totals
-        const totalValue = data.positions.reduce((s, p) => s + (p.current_value || p.cost_basis), 0);
-        const totalCost = data.positions.reduce((s, p) => s + p.cost_basis, 0);
+        // Compute totals (on filtered set)
+        const totalValue = filteredPositions.reduce((s, p) => s + (p.current_value || p.cost_basis), 0);
+        const totalCost = filteredPositions.reduce((s, p) => s + p.cost_basis, 0);
         document.getElementById('pos-total-value').textContent = fmtUsd(totalValue);
         document.getElementById('pos-total-cost').textContent = fmtUsd(totalCost);
 
-        // TP summary counts
-        const trailing = data.positions.filter(p => p.tp_activated).length;
-        const armed = data.positions.filter(p => !p.tp_activated && p.exit_strategy !== 'hold' && p.tp_activation).length;
-        const holds = data.positions.filter(p => p.exit_strategy === 'hold').length;
-        const tpPnl = data.positions.reduce((s, p) => s + (p.partial_pnl || 0), 0);
+        // TP summary counts (on filtered set)
+        const trailing = filteredPositions.filter(p => p.tp_activated).length;
+        const armed = filteredPositions.filter(p => !p.tp_activated && p.exit_strategy !== 'hold' && p.tp_activation).length;
+        const holds = filteredPositions.filter(p => p.exit_strategy === 'hold').length;
+        const tpPnl = filteredPositions.reduce((s, p) => s + (p.partial_pnl || 0), 0);
         let tpSummary = `<span class="text-yellow-400">${trailing} trailing</span> · ${armed} armed · ${holds} hold`;
         if (tpPnl !== 0) tpSummary += ` · TP locked: <span class="${pnlClass(tpPnl)}">${fmt(tpPnl)}</span>`;
-        document.getElementById('pos-count').innerHTML = `(${data.count}) — ${tpSummary}`;
+        const filterNote = posDateFilter !== 'all' ? ` <span class="text-slate-500">showing ${filteredPositions.length}/${data.count}</span>` : '';
+        document.getElementById('pos-count').innerHTML = `(${data.count}) — ${tpSummary}${filterNote}`;
 
         const tbody = document.getElementById('positions-body');
-        tbody.innerHTML = data.positions.map(p => {
+        tbody.innerHTML = filteredPositions.map(p => {
             const plClass = pnlClass(p.unrealized_pnl);
             const exitPill = p.exit_strategy === 'hold'
                 ? '<span class="pill pill-hold">HOLD</span>'
