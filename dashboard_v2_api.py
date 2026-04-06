@@ -503,11 +503,10 @@ async def orders(mode: str = "dry"):
                       o.shares, o.edge, o.signal_source, o.status, o.mode, o.lead_hours,
                       o.simulated_fill_price
             FROM v2_orders o
-            LEFT JOIN v2_positions p ON p.order_id = o.id
             WHERE o.status IN ('filled', 'rejected') AND o.mode = ?
-            AND (p.status IS NULL OR p.status != 'legacy')
+            AND o.market_date >= ?
             ORDER BY o.ts DESC LIMIT 100""",
-            [mode],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         orders = [dict(r) for r in rows]
@@ -522,9 +521,9 @@ async def orders(mode: str = "dry"):
                     ELSE 'passive'
                 END as algo,
                 COUNT(*) as n
-            FROM v2_orders WHERE status = 'filled' AND mode = ?
+            FROM v2_orders WHERE status = 'filled' AND mode = ? AND market_date >= ?
             GROUP BY algo""",
-            [mode],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         # Lead day distribution
@@ -535,9 +534,9 @@ async def orders(mode: str = "dry"):
                      ELSE 'D-2+' END as lead,
                 COUNT(*) as n,
                 ROUND(SUM(size_usd), 0) as wagered
-            FROM v2_orders WHERE status = 'filled' AND mode = ?
+            FROM v2_orders WHERE status = 'filled' AND mode = ? AND market_date >= ?
             GROUP BY lead""",
-            [mode],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         # Tier distribution (from actual city allocation in config)
