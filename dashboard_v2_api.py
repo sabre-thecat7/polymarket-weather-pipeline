@@ -541,7 +541,7 @@ async def orders(mode: str = "dry"):
 
         # Tier distribution (from actual city allocation in config)
         tier_rows = conn.execute(
-            "SELECT city, signal_source, COUNT(*) as n, ROUND(SUM(size_usd), 0) as wagered FROM v2_orders o JOIN v2_positions p ON p.order_id = o.id WHERE o.status = 'filled' AND o.mode = ? AND p.market_date >= ? GROUP BY city, signal_source",
+            "SELECT o.city, o.signal_source, COUNT(*) as n, ROUND(SUM(o.size_usd), 0) as wagered FROM v2_orders o WHERE o.status = 'filled' AND o.mode = ? AND o.market_date >= ? GROUP BY o.city, o.signal_source",
             [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
         tier_map = {}
