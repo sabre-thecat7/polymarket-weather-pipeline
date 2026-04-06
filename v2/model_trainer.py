@@ -565,4 +565,17 @@ async def trainer_loop(redis, bus, model_server=None):
             except Exception:
                 log.exception("Auto-tier evaluation failed (non-fatal)")
 
+        # ── WAL checkpoint: prevent WAL bloat (was 104GB from duplicate processes) ──
+        try:
+            import sqlite3
+
+            _wal_conn = sqlite3.connect(config.DB_PATH)
+            _wal_conn.execute("PRAGMA journal_size_limit=1073741824")  # 1GB max WAL
+            result = _wal_conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            _wal_conn.close()
+            if result:
+                log.info("WAL checkpoint: busy=%d, pages=%d, moved=%d", *result)
+        except Exception:
+            log.warning("WAL checkpoint failed (non-fatal)", exc_info=True)
+
         await asyncio.sleep(v2cfg.TRAINER_INTERVAL)

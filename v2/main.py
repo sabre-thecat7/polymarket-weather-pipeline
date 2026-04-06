@@ -460,8 +460,57 @@ async def main(
         log.info("V2 process stopped.")
 
 
+_LOCK_FILE = "/tmp/polymarket_v2.lock"
+
+
+def _acquire_lock() -> int:
+    """Acquire PID lockfile. Returns lock fd or exits if another instance is running."""
+    import fcntl
+
+    try:
+        fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_WRONLY, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(fd, str(os.getpid()).encode())
+        os.fsync(fd)
+        log.info("PID lockfile acquired: %s (pid=%d)", _LOCK_FILE, os.getpid())
+        return fd
+    except OSError:
+        # Check if the holding process is still alive
+        try:
+            with open(_LOCK_FILE) as f:
+                old_pid = int(f.read().strip())
+            os.kill(old_pid, 0)  # signal 0 = check if alive
+            log.error(
+                "V2 already running (pid=%d). Refusing to start. Remove %s to force.",
+                old_pid,
+                _LOCK_FILE,
+            )
+            sys.exit(1)
+        except (ValueError, ProcessLookupError, PermissionError):
+            # Stale lockfile — previous process died without cleanup
+            log.warning("Stale lockfile found (old process dead). Overwriting.")
+            os.unlink(_LOCK_FILE)
+            return _acquire_lock()
+
+
+def _release_lock(fd: int):
+    """Release PID lockfile."""
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+        os.unlink(_LOCK_FILE)
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
-    skip = "--no-trainer" in sys.argv
-    no_ws = "--no-ws" in sys.argv
-    no_collectors = "--no-collectors" in sys.argv
-    asyncio.run(main(skip_trainer=skip, skip_ws=no_ws, skip_collectors=no_collectors))
+    lock_fd = _acquire_lock()
+    try:
+        skip = "--no-trainer" in sys.argv
+        no_ws = "--no-ws" in sys.argv
+        no_collectors = "--no-collectors" in sys.argv
+        asyncio.run(main(skip_trainer=skip, skip_ws=no_ws, skip_collectors=no_collectors))
+    finally:
+        _release_lock(lock_fd)
