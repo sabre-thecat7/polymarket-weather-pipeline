@@ -155,7 +155,7 @@ async def summary(mode: str = "dry"):
                       MAX(pnl) as max_win,
                       MIN(pnl) as max_loss
             FROM v2_positions WHERE status = 'closed' AND mode = ?
-            AND p.market_date >= ?""",
+            AND market_date >= ?""",
             [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchone()
 
@@ -175,7 +175,7 @@ async def summary(mode: str = "dry"):
         daily = conn.execute(
             """SELECT DATE(exit_ts) as d, SUM(pnl) as daily_pnl
             FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
-            AND p.market_date >= ?
+            AND market_date >= ?
             GROUP BY DATE(exit_ts) ORDER BY d""",
             [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
@@ -215,7 +215,7 @@ async def summary(mode: str = "dry"):
             open_rows = conn.execute(
                 """SELECT city, market_date, bucket, side, entry_price, shares, pnl
                 FROM v2_positions WHERE status = 'open' AND mode = ?
-                AND p.market_date >= ?""",
+                AND market_date >= ?""",
                 [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
             ).fetchall()
             for orow in open_rows:
@@ -470,7 +470,7 @@ async def equity(mode: str = "dry"):
                       SUM(pnl) as daily_pnl,
                       COUNT(*) as trades
             FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
-            AND p.market_date >= ?
+            AND market_date >= ?
             GROUP BY DATE(exit_ts) ORDER BY d""",
             [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
@@ -808,7 +808,7 @@ async def cities(mode: str = "dry"):
                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
                       COALESCE(SUM(pnl), 0) as pnl
             FROM v2_positions WHERE status = 'closed' AND mode = ?
-            AND p.market_date >= ?
+            AND market_date >= ?
             GROUP BY city ORDER BY pnl DESC""",
             [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
