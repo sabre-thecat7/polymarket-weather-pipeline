@@ -18,7 +18,7 @@ Perform a comprehensive code audit of the polymarket weather trading system (V1 
    - `v2/signal_engine.py` — Strategy G routing, OMS dispatch, budget tracking, avoid-hours, h2p gate, bid/ask passthrough
    - `v2/oms.py` — state machine, dedup, opposing positions, trade_enabled, size cap, risk gate, dry/live mode
    - `v2/risk_gate.py` — 5 checks (daily loss 20%, max positions 150, bid/ask spread, stale data, ensemble sizing)
-   - `v2/position_manager.py` — exit strategy assignment, trailing TP monitor, partial exit, position resolver (`_check_bucket_match`)
+   - `v2/position_manager.py` — exit strategy assignment, TP shadow mode (`TP_EXECUTE_SELLS`), position resolver (`_check_bucket_match`)
    - `v2/bankroll.py` — effective_bankroll, compounding toggle, 10% floor
    - `v2/execution.py` — 4 algos (AggressiveTaker, LimitWithEscalation, PassiveLimit, IcebergOrder), select_algo
    - `v2/exchange.py` — CLOB adapter, round_to_tick
@@ -37,7 +37,7 @@ Perform a comprehensive code audit of the polymarket weather trading system (V1 
 
 6. Audit V1 code: scheduler, collectors, models, trading
    - Focus on interactions between V1 and V2 (shared DB, shared config)
-   - Check for V1 code that assumes $10K bankroll (now $1K)
+   - Check for V1 code that assumes $10K bankroll (now $5K)
    - Check for V1 budget violations that leak into V2 metrics
 
 ## Report

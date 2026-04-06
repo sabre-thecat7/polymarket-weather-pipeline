@@ -59,7 +59,10 @@
 
     <!-- KPI Cards -->
     <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 xl:grid-cols-10 gap-3 mb-6" id="kpi-grid">
-        <div class="card p-4" id="kpi-portfolio"><div class="card-header">Portfolio Value</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-portfolio" style="border: 1px solid #22c55e"><div class="card-header" style="color:#22c55e">Portfolio Value (Best)</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-best-case" style="border: 1px solid #22c55e"><div class="card-header" style="color:#22c55e">Best Case P&L</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-pessimistic-port" style="border: 2px solid #fbbf24"><div class="card-header" style="color:#fbbf24">Pessimistic Portfolio</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-pessimistic" style="border: 1px solid #fbbf24"><div class="card-header" style="color:#fbbf24">Pessimistic P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pnl"><div class="card-header">Realized P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-unrealized"><div class="card-header">Unrealized P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-wr"><div class="card-header">Win Rate</div><div class="kpi-value neutral">—</div></div>
@@ -68,10 +71,7 @@
         <div class="card p-4" id="kpi-mdd"><div class="card-header">Max Drawdown</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-exp"><div class="card-header">Expectancy</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-latency"><div class="card-header">Latency (avg)</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-slippage"><div class="card-header">Ask Spread Saved</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-realistic-port" style="border: 2px solid #fbbf24"><div class="card-header" style="color:#fbbf24">Pessimistic Portfolio</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-realistic" style="border: 1px solid #fbbf24"><div class="card-header" style="color:#fbbf24">Pessimistic P&L</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-haircut"><div class="card-header">Slippage Haircut</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-haircut"><div class="card-header">Slippage Range</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-fill-type"><div class="card-header">Limit Fills</div><div class="kpi-value neutral">—</div></div>
     </div>
 
@@ -421,7 +421,10 @@
         const baseBank = data.base_bankroll || 2500;
         const roi = baseBank > 0 ? ((data.total_pnl / baseBank) * 100).toFixed(1) : '0';
         const kpis = [
-            ['kpi-portfolio', fmt(data.bankroll), 'text-white', `ROI: ${roi}%`],
+            ['kpi-portfolio', `$${((data.base_bankroll || 5000) + (data.best_case_pnl || 0) + (data.unrealized_best || data.unrealized_pnl || 0)).toLocaleString(undefined, {maximumFractionDigits:0})}`, 'positive', `best case | ROI: ${(((data.best_case_pnl || 0) + (data.unrealized_best || data.unrealized_pnl || 0)) / (data.base_bankroll || 5000) * 100).toFixed(1)}%`],
+            ['kpi-best-case', fmt((data.best_case_pnl || 0) + (data.unrealized_best || data.unrealized_pnl || 0)), pnlClass((data.best_case_pnl || 0) + (data.unrealized_best || data.unrealized_pnl || 0)), `realized: ${fmt(data.best_case_pnl || 0)}`],
+            ['kpi-pessimistic-port', `$${((data.base_bankroll || 5000) + (data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)).toLocaleString(undefined, {maximumFractionDigits:0})}`, pnlClass((data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)), `worst case | ROI: ${(((data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)) / (data.base_bankroll || 5000) * 100).toFixed(1)}%`],
+            ['kpi-pessimistic', fmt((data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)), pnlClass((data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)), `realized: ${fmt(data.pessimistic_pnl || 0)}`],
             ['kpi-pnl', fmt(data.total_pnl), pnlClass(data.total_pnl), `Total: ${fmt(data.total_pnl_incl_unrealized || data.total_pnl)}`],
             ['kpi-unrealized', fmt(data.unrealized_pnl || 0), pnlClass(data.unrealized_pnl || 0), `${data.open_positions} open`],
             ['kpi-wr', `${data.win_rate}%`, data.win_rate > 50 ? 'positive' : 'neutral',
@@ -431,10 +434,7 @@
             ['kpi-mdd', fmt(data.max_drawdown), 'negative'],
             ['kpi-exp', fmt(data.expectancy), pnlClass(data.expectancy), '/trade'],
             ['kpi-latency', `${data.avg_latency_ms || 0}ms`, data.avg_latency_ms < 100 ? 'positive' : 'negative', `p95: ${data.p95_latency_ms || 0}ms`],
-            ['kpi-slippage', fmt(data.slippage_saved || 0), (data.slippage_saved || 0) > 0 ? 'positive' : 'neutral', `saved on ${data.slippage_orders || 0} orders`],
-            ['kpi-realistic-port', `$${((data.base_bankroll || 2500) + (data.realistic_pnl || 0) + (data.unrealized_pnl || 0)).toLocaleString(undefined, {maximumFractionDigits:0})}`, pnlClass((data.realistic_pnl || 0) + (data.unrealized_pnl || 0)), `ROI: ${(((data.realistic_pnl || 0) + (data.unrealized_pnl || 0)) / (data.base_bankroll || 2500) * 100).toFixed(1)}% | rlzd: ${fmt(data.realistic_pnl || 0)}`],
-            ['kpi-realistic', fmt((data.realistic_pnl || 0) + (data.unrealized_pnl || 0)), pnlClass((data.realistic_pnl || 0) + (data.unrealized_pnl || 0)), `realized: ${fmt(data.realistic_pnl || 0)}`],
-            ['kpi-haircut', data.pnl_haircut_pct ? `-${data.pnl_haircut_pct}%` : '—', data.pnl_haircut_pct > 30 ? 'negative' : 'neutral', `entry: $${data.entry_slippage_cost || 0} + exit: $${data.tp_exit_spread_cost || 0}`],
+            ['kpi-haircut', data.pnl_haircut_pct ? `${data.pnl_haircut_pct}%` : '—', data.pnl_haircut_pct > 30 ? 'negative' : 'neutral', `entry slip: $${data.entry_slippage_cost || 0}`],
             ['kpi-fill-type', data.fill_limit_pct ? `${data.fill_limit_pct}%` : '—', data.fill_limit_pct > 30 ? 'positive' : 'neutral', `${data.fill_at_signal || 0} limit / ${data.fill_at_ask || 0} ask / ${data.fill_capped || 0} cap`],
         ];
         kpis.forEach(([id, value, cls, sub]) => {
@@ -509,19 +509,7 @@
             `Unrealized: <span class="${totalClass}">${fmt(inclTp)}</span>`
             + (data.total_partial_tp ? ` <span class="text-yellow-400 text-xs">(MTM ${fmt(data.total_unrealized)} + TP ${fmt(data.total_partial_tp)})</span>` : '');
 
-        // Update portfolio value KPI with unrealized
-        if (window._kpiData) {
-            const portfolioValue = window._kpiData.bankroll + data.total_unrealized;
-            const totalPnl = (window._kpiData.total_pnl || 0) + data.total_unrealized;
-            const baseBank = window._kpiData.base_bankroll || 2500;
-            const roi = ((portfolioValue - baseBank) / baseBank * 100).toFixed(1);
-            const el = document.getElementById('kpi-portfolio');
-            el.querySelector('.kpi-value').textContent = fmt(portfolioValue);
-            el.querySelector('.kpi-value').className = `kpi-value ${pnlClass(portfolioValue - baseBank)}`;
-            let subEl = el.querySelector('.kpi-sub');
-            if (!subEl) { subEl = document.createElement('div'); subEl.className = 'kpi-sub text-xs text-slate-500 mt-1'; el.appendChild(subEl); }
-            subEl.textContent = `ROI: ${roi}%`;
-        }
+        // Portfolio value already set by summary KPIs (best case) — do not overwrite
 
         // Store for sorting/filtering
         window._posData = data;

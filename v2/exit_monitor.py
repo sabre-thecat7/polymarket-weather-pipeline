@@ -277,7 +277,7 @@ class ExitMonitor:
                                 if tp_result.get("activated"):
                                     self._stats["tp_activations"] += 1
                                     log.info(
-                                        "RT TP activated: %s %s %s @ bid=%.3f (mid=%.3f)",
+                                        "RT TP activated: %s %s %s @ bid=%.3f",
                                         tp_result["city"],
                                         tp_result["bucket"],
                                         tp_result["side"],

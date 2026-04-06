@@ -78,8 +78,8 @@ def _execution_quality(conn, mode: str) -> dict:
 
         total = fill_types["total"] or 1
 
-        # Estimated live P&L (entry at fill price, TP exit at bid estimate)
-        # Entry slippage cost: sum of (actual_entry - signal_price) * shares
+        # Entry slippage cost (informational): sum of (raw_ask - signal_price) * shares
+        epoch = DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
         entry_slip = (
             conn.execute(
                 """SELECT ROUND(COALESCE(SUM(
@@ -88,34 +88,42 @@ def _execution_quality(conn, mode: str) -> dict:
             FROM v2_positions p JOIN v2_orders o ON o.id = p.order_id
             WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL
             AND p.market_date >= ?""",
-                [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+                [mode, epoch],
             ).fetchone()[0]
             or 0
         )
 
-        # TP exit cost estimate (sell at bid vs mid)
-        tp_exit_slip = (
+        # Best case P&L: what if all entries filled at signal price (no slippage)?
+        # actual_pnl + (entry_price - signal_price) * shares = saved slippage per position
+        best_case_pnl = round(
             conn.execute(
-                """SELECT ROUND(COALESCE(SUM(
-                CASE WHEN p.exit_price > 0.90 THEN 0.02
-                     WHEN p.exit_price > 0.50 THEN 0.04
-                     ELSE 0.03 END
-                * p.shares * COALESCE(p.tp_take_pct, 0.75)
-            ), 0), 2)
-            FROM v2_positions p
-            WHERE p.mode = ? AND p.tp_activated = 1 AND p.status = 'closed'
-            AND p.market_date >= ?""",
-                [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
-            ).fetchone()[0]
-            or 0
+                """SELECT COALESCE(SUM(
+                    CASE WHEN p.status = 'closed' THEN
+                        p.pnl + (p.entry_price - o.price) * p.shares
+                    ELSE 0 END
+                ), 0)
+                FROM v2_positions p JOIN v2_orders o ON o.id = p.order_id
+                WHERE p.mode = ? AND p.market_date >= ? AND p.status = 'closed'""",
+                [mode, epoch],
+            ).fetchone()[0],
+            2,
         )
 
-        dry_pnl = conn.execute(
-            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status='closed' AND mode=? AND market_date >= ?",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
-        ).fetchone()[0]
-
-        realistic_pnl = round(dry_pnl - entry_slip * 0.4 - tp_exit_slip, 2)
+        # Pessimistic P&L: what if all entries filled at raw book ask (max slippage)?
+        # actual_pnl - (raw_ask - entry_price) * shares = extra slippage per position
+        pessimistic_pnl = round(
+            conn.execute(
+                """SELECT COALESCE(SUM(
+                    CASE WHEN p.status = 'closed' THEN
+                        p.pnl - (COALESCE(o.simulated_fill_price, o.price) - p.entry_price) * p.shares
+                    ELSE 0 END
+                ), 0)
+                FROM v2_positions p JOIN v2_orders o ON o.id = p.order_id
+                WHERE p.mode = ? AND p.market_date >= ? AND p.status = 'closed'""",
+                [mode, epoch],
+            ).fetchone()[0],
+            2,
+        )
 
         return {
             "fill_at_signal": fill_types["at_signal"] or 0,
@@ -124,11 +132,10 @@ def _execution_quality(conn, mode: str) -> dict:
             "fill_total": total,
             "fill_limit_pct": round((fill_types["at_signal"] or 0) / total * 100, 1),
             "entry_slippage_cost": round(entry_slip, 2),
-            "tp_exit_spread_cost": round(tp_exit_slip, 2),
-            "dry_pnl": round(dry_pnl, 2),
-            "realistic_pnl": realistic_pnl,
-            "pnl_haircut_pct": round((dry_pnl - realistic_pnl) / dry_pnl * 100, 1)
-            if dry_pnl
+            "best_case_pnl": best_case_pnl,
+            "pessimistic_pnl": pessimistic_pnl,
+            "pnl_haircut_pct": round((best_case_pnl - pessimistic_pnl) / best_case_pnl * 100, 1)
+            if best_case_pnl
             else 0,
         }
     except Exception:
@@ -205,15 +212,22 @@ async def summary(mode: str = "dry"):
         ).fetchone()[0]
 
         # Mark-to-market for open positions (unrealized P&L from Redis prices)
+        # Compute 3 variants: realistic (actual entry), best-case (signal price), worst-case (raw ask)
         unrealized_pnl = 0.0
+        unrealized_best = 0.0
+        unrealized_worst = 0.0
         try:
             r = _get_redis()
             from models.signals import _short_label
 
             open_rows = conn.execute(
-                """SELECT city, market_date, bucket, side, entry_price, shares, pnl
-                FROM v2_positions WHERE status = 'open' AND mode = ?
-                AND market_date >= ?""",
+                """SELECT p.city, p.market_date, p.bucket, p.side, p.entry_price,
+                          p.shares, p.pnl, p.cost_basis, o.price as signal_price,
+                          o.simulated_fill_price as raw_ask
+                FROM v2_positions p
+                LEFT JOIN v2_orders o ON o.id = p.order_id
+                WHERE p.status = 'open' AND p.mode = ?
+                AND p.market_date >= ?""",
                 [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
             ).fetchall()
             for orow in open_rows:
@@ -223,10 +237,24 @@ async def summary(mode: str = "dry"):
                     if _short_label(label) == orow["bucket"]:
                         yp = float(price_str)
                         cp = yp if orow["side"] == "YES" else (1.0 - yp)
+                        # Realistic: actual entry price
                         unrealized_pnl += (cp - orow["entry_price"]) * orow["shares"]
+                        # Best case: if entered at signal price (lower cost, more shares)
+                        sig = orow["signal_price"] or orow["entry_price"]
+                        best_shares = (orow["cost_basis"] or 0) / sig if sig > 0 else orow["shares"]
+                        unrealized_best += (cp - sig) * best_shares
+                        # Worst case: if entered at raw book ask (higher cost, fewer shares)
+                        raw = orow["raw_ask"] or orow["entry_price"]
+                        worst_shares = (
+                            (orow["cost_basis"] or 0) / raw if raw > 0 else orow["shares"]
+                        )
+                        unrealized_worst += (cp - raw) * worst_shares
                         break
                 # Add partial trailing TP pnl from open positions
-                unrealized_pnl += orow["pnl"] or 0
+                partial = orow["pnl"] or 0
+                unrealized_pnl += partial
+                unrealized_best += partial
+                unrealized_worst += partial
             r.close()
         except Exception:
             log.warning("Failed to compute unrealized P&L from Redis", exc_info=True)
@@ -264,6 +292,8 @@ async def summary(mode: str = "dry"):
             "gross_loss": round(gl, 2),
             "open_positions": open_count,
             "unrealized_pnl": round(unrealized_pnl, 2),
+            "unrealized_best": round(unrealized_best, 2),
+            "unrealized_worst": round(unrealized_worst, 2),
             "total_pnl_incl_unrealized": round(total_pnl + unrealized_pnl, 2),
             "bankroll": round(bankroll, 2),
             "base_bankroll": config.BANKROLL,
@@ -310,54 +340,19 @@ async def summary(mode: str = "dry"):
                 conn.execute(
                     """SELECT AVG(o.simulated_fill_price - o.price)
                     FROM v2_orders o
-                    LEFT JOIN v2_positions p ON p.order_id = o.id
                     WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
-                    AND (p.status IS NULL OR p.status != 'legacy')""",
-                    [mode],
+                    AND o.market_date >= ?""",
+                    [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
                 ).fetchone()[0]
                 or 0,
                 4,
             ),
             "slippage_orders": conn.execute(
                 """SELECT COUNT(*) FROM v2_orders o
-                LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.simulated_fill_price IS NOT NULL AND o.mode = ?
-                AND (p.status IS NULL OR p.status != 'legacy')""",
-                [mode],
+                WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
+                AND o.market_date >= ?""",
+                [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
             ).fetchone()[0],
-            "slippage_paid": round(
-                conn.execute(
-                    """SELECT COALESCE(SUM(
-                        CASE WHEN ABS(o.simulated_fill_price - o.price) < 0.001
-                             AND o.simulated_fill_price > 0
-                             THEN (o.simulated_fill_price - (SELECT o2.edge FROM v2_signals o2 WHERE o2.id = o.signal_id)) * o.shares
-                             ELSE 0 END
-                    ), 0)
-                    FROM v2_orders o
-                    LEFT JOIN v2_positions p ON p.order_id = o.id
-                    WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
-                    AND (p.status IS NULL OR p.status != 'legacy')""",
-                    [mode],
-                ).fetchone()[0]
-                if False
-                else 0,  # Can't compute pre-fix slippage cost — target price was overwritten
-                2,
-            ),
-            "slippage_saved": round(
-                conn.execute(
-                    """SELECT COALESCE(SUM(
-                        CASE WHEN o.simulated_fill_price > o.price * 1.05
-                             THEN (o.simulated_fill_price - o.price) * o.shares
-                             ELSE 0 END
-                    ), 0)
-                    FROM v2_orders o
-                    LEFT JOIN v2_positions p ON p.order_id = o.id
-                    WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
-                    AND (p.status IS NULL OR p.status != 'legacy')""",
-                    [mode],
-                ).fetchone()[0],
-                2,
-            ),
             # ── Execution quality (#75-77) ──────────────────────────
             **_execution_quality(conn, mode),
         }

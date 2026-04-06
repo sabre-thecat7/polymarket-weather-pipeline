@@ -28,7 +28,24 @@ Run a health check on the V2 weather trading pipeline.
    - Manual trigger: `python -c "from v2.model_trainer import _fit_xgb_warm_start; print(_fit_xgb_warm_start())"`
 8. **Feature mismatch**: `grep -c "Feature shape mismatch" logs/v2_error.log` — should be 0.
 9. **OLS training**: `grep "Training cycle complete" logs/v2_error.log | tail -3` — should show 35/35 cities every 6h.
-10. **Conformal calibration**: `grep "Conformal" logs/v2_error.log | tail -5` — should show calibration after each OLS/XGB cycle.
+10. **Isotonic bucket calibration** (replaced conformal OLS):
+    ```
+    python -c "
+    import sqlite3; conn=sqlite3.connect('data/weather_trading.db')
+    for r in conn.execute('SELECT signal_source, COUNT(*) as n FROM bucket_calibration_state GROUP BY signal_source').fetchall():
+        print(f'  {r[0]}: {r[1]} calibrations')
+    print()
+    # Verify PK includes signal_source (bug fix 2026-04-06)
+    schema = conn.execute(\"SELECT sql FROM sqlite_master WHERE type='table' AND name='bucket_calibration_state'\").fetchone()[0]
+    has_3col_pk = 'signal_source' in schema.split('PRIMARY KEY')[1] if 'PRIMARY KEY' in schema else False
+    print(f'  PK includes signal_source: {has_3col_pk}')
+    "
+    ```
+    - Expected: OLS ≥70 calibrations, XGB ≥50 calibrations
+    - PK must be `(city, lead_hours, signal_source)` — if only `(city, lead_hours)`, XGB saves overwrite OLS
+    - If OLS < 70: trainer may not be running `calibrate_from_db(None, "ols")` for all cities
+    - Verify loaded on startup: `grep "Loaded bucket calibrations" logs/v2_error.log | tail -1` — should show OLS=73, XGB=53
+    - CQR conformal (legacy, XGB only): `grep "CQR calibration" logs/v2_error.log | tail -3`
 
 ## Position Management + ExitMonitor
 

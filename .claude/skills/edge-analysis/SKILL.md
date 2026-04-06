@@ -9,29 +9,40 @@ whether the system has real edge, where it comes from, and how to optimize it.
 
 ## CRITICAL RULES
 
-**Clean slate epoch**: Dashboard and bankroll use `DRY_EPOCH_DATE = '2026-04-06'`.
-Only analyze positions with `market_date >= '2026-04-06'` for current performance.
-Use `created_at >= '2026-04-03'` for post-seasonal training data (broader context).
+**Clean slate epoch**: Dashboard and bankroll use `DRY_EPOCH_DATE = '2026-04-07'`.
+Only analyze positions with `market_date >= '2026-04-07'` for current performance.
 Positions before epoch are `mode='legacy'` — reference only.
 
-**Strategy J** is the active strategy (deployed Apr 6):
+**Strategy J** is the active strategy (deployed Apr 6, updated Apr 6):
 - OLS primary for ALL segments (MAE 2.17 vs XGB 4.74)
-- XGB shadow provides confirmation + CQR data (not primary)
-- Lotto TP at 3x (was 8x — 96% hit 3x intraday, +$4,196 simulated)
-- Shadow filters logging (not blocking): NO 70-85c, XGB confirm, CQR gate, edge >15%
+- XGB shadow provides confirmation data (not primary)
+- **Hold-to-binary** for all tiers (TP disabled, `TP_EXECUTE_SELLS=False`)
+  - Backtest: hold $30.6K vs TP $3.9K — TP destroys 87% of P&L on binary markets
+  - ExitMonitor still tracks activations + trail_peak (shadow data)
+  - Shadow TP events: `grep "TP SHADOW" logs/v2_error.log`
 - SL disabled (validated — destroys value on binary markets)
+- CQR dropped (zero effect in backtest)
+- US D-0 killed (PF 0.48). INTL D-0 noon-gated only.
+- D-2 shadow only (signals not yet dispatched to OMS)
 
 **Bankroll**: $5,000 (config.BANKROLL), V2_COMPOUNDING=True
 
-**Isotonic calibration**: Separate for OLS and XGB.
-- OLS: helps INTL NO (+$91), hurts YES (removes lotto winners), mixed US NO
-- XGB: newly wired, collecting data
-- NEVER gate YES trades on isotonic (removes best lottos)
+**Isotonic calibration**: Live for all 38 cities (fixed PK bug 2026-04-06).
+- DB table: `bucket_calibration_state` with PK `(city, lead_hours, signal_source)`
+- OLS: 73 calibrations (all 38 cities × D-0/D-1). Backtest: +35% P&L ($22.7K→$30.6K)
+- XGB: 53 calibrations. Separate calibrator, separate DB rows.
+- Top improvers: Toronto +$7.1K, Chicago +$1.1K, Munich +$1.1K, Dallas +$867
+- Cities hurt (overcorrection): Seattle -$1.3K, Paris -$1.2K — net positive overall
+- CQR: zero effect in backtest (2.5% flagged), NOT recommended for production
 
-**CQR**: Alive (49/51 caution/go split). Apply to NO only.
-- Caution NO = PF 0.79 (bad) → shadow filter collecting data
-- Go NO = PF 1.14 (good)
-- Caution YES = PF 2.73 (best lottos!) → NEVER gate YES on CQR
+**Backtest data sources**:
+- OLS results: `backtest_results` table (14,630 predictions, 38 cities)
+- XGB results: `xgb_backtest_results` table (separate — NEVER use `save_results()` for XGB)
+- Market entry prices: earliest tradeable snapshot from `market_snapshots` (NOT terminal/resolved prices)
+- Isotonic simulation: `scripts/backtest_analysis.py` — walk-forward per (city, lead)
+
+**CQR**: DEPRECATED. Zero effect in backtest (only 2.5% flagged). Not recommended for production.
+Legacy shadow data may still exist in v2_signals where `variant = 'xgb_cqr'`.
 
 **Edge reality**:
 - YES has real edge: 21% WR vs 9% random (2.3x)

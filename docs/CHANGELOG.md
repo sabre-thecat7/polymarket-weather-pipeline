@@ -4,6 +4,61 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-06b] — Isotonic PK Fix, Hold-to-Binary, D-2 Shadow, XGB Batch
+
+### Isotonic Calibration PK Bug — CRITICAL FIX
+- `bucket_calibration_state` table had PK `(city, lead_hours)` — missing `signal_source`
+- XGB `save_to_db("xgb")` silently overwrote OLS rows via `INSERT OR REPLACE` every 6h
+- Result: only 20 INTL OLS calibrations survived (US cities completely uncalibrated)
+- **Fix**: Recreated table with PK `(city, lead_hours, signal_source)`, recalibrated all 38 cities
+- Now: OLS=73 + XGB=53 = 126 calibrations, verified stable through full trainer cycle
+- US cities now calibrated: NYC D-1 45% Brier improvement, Atlanta 42%, Chicago 29%
+
+### OLS + Isotonic Backtest Simulation (3,944 trades, Mar 2026+)
+- Isotonic: +$7,917 P&L (+35%), PF 1.52 → 1.71, WR 74.4% → 75.1%
+- Top gains: Toronto +$7.1K, Chicago +$1.1K, Munich +$1.1K, Dallas +$867
+- 4 cities hurt by overcorrection: Seattle -$1.3K, Paris -$1.2K (net positive)
+- CQR: zero effect (2.5% flagged) — dropped from production consideration
+- NO side is engine: 89% WR, PF 2.02, 98% of total P&L
+
+### Hold-to-Binary Strategy (all tiers)
+- Simulated Hold vs TP across all price buckets, edge buckets, sides
+- Hold beats TP in every segment — $30,598 vs $3,854 (TP destroys 87% of P&L)
+- Binary resolution pays $1.00; TP sells winners early at $0.06-$0.65
+- **Implemented**: `TP_EXECUTE_SELLS=False` in v2/config.py (env: `V2_TP_EXECUTE_SELLS`)
+- ExitMonitor still tracks tp_activated + trail_peak as shadow data
+- Shadow TP events logged: `grep "TP SHADOW" logs/v2_error.log`
+
+### D-2 Shadow Signals Enabled
+- Added D+2 to signal engine target_dates (was only D-0 + D-1)
+- Fixed h2p cap: 36h for trading leads, 60h for D-2 shadow
+- D-2 signals now flowing to v2_signals (shadow only, no OMS dispatch)
+- Backtest: D-2 raw PF 1.28 (marginal), D-2 + isotonic PF 1.71 (unproven live)
+- All INTL, zero US D-2 data — need 7+ days shadow data before any promotion
+
+### XGB Walk-Forward Batch Job
+- Created `scripts/xgb_backtest_batch.py` with progress tracking
+- Saves to `xgb_backtest_results` table (separate from OLS — prevents data wipe)
+- Progress: `logs/xgb_backtest_progress.json` (per-city), completion: `logs/xgb_backtest_COMPLETE`
+- Running overnight (~4-6h for 38 cities)
+
+### Bug Fixes
+- exit_monitor.py: format string had 5 placeholders but 4 args (TypeError on TP activation)
+- RT shadow log: added market_date, shares, entry_price for self-contained replay
+- Backtest market_prices: stores terminal/resolved prices not entry — noted for future fix
+
+### Skills & Docs Updated
+- `/health`: isotonic calibration check replaces conformal, PK validation added
+- `/validate`: calibration table integrity, XGB backtest table, bankroll corrected to $5K
+- `/edge-analysis`: hold-to-binary, CQR deprecated, D-2 shadow, epoch date fixed to 2026-04-07
+- `/audit`: TP shadow mode reference, bankroll corrected to $5K
+
+### BBO Data Status
+- 2.8M rows collecting across 44 cities (8 days, Mar 30 — Apr 6)
+- bbo_logger running in V2 (30s sample or 1c delta)
+- Avg spread: 5.1% (NYC 2.0% tightest, Lucknow/Taipei 5-5.8% widest)
+- Analysis pending — feeds spread-aware execution routing + market making feasibility
+
 ## [2026-04-06] — XGB Calibration Fix + Strategy J + Infrastructure Cleanup
 
 ### XGB Model

@@ -205,12 +205,14 @@ class SignalEngine:
         if not city or city not in config.CITIES:
             return
 
-        # Determine target dates (today and tomorrow in city's local time)
+        # Determine target dates (today, tomorrow, D+2 in city's local time)
+        # D-0 and D-1 trade live; D-2 is shadow only (_d2_shadow flag at line 338)
         tz = ZoneInfo(config.CITIES[city]["tz"])
         now_local = datetime.now(tz)
         target_dates = [
             now_local.date().isoformat(),
             (now_local.date() + timedelta(days=1)).isoformat(),
+            (now_local.date() + timedelta(days=2)).isoformat(),
         ]
 
         now_ts = datetime.now(timezone.utc).timestamp()
@@ -348,11 +350,19 @@ class SignalEngine:
         hours_to_peak = round((peak_dt - now_local).total_seconds() / 3600, 1)
         local_lead = max(0, delta_days * 24)
 
-        # Max hours-to-peak gate: 36h+ is -$1,186 on 125 V1 orders (-$9.5 avg).
-        # Timezone-normalized — prevents far-ahead cities (Wellington UTC+13) from
+        # Max hours-to-peak gate: 36h for trading leads, 60h for D-2 shadow.
+        # Original 36h gate prevents far-ahead cities (Wellington UTC+13) from
         # trading D+2 (ET perspective) that passes the crude delta_days check.
-        if hours_to_peak > 36:
-            log.debug("H2P cap: %s %s blocked (%.1fh > 36h max)", city, target_date, hours_to_peak)
+        # D-2 shadow needs up to ~60h (peak is 2 days out).
+        h2p_cap = 60 if lead_hours > 24 else 36
+        if hours_to_peak > h2p_cap:
+            log.debug(
+                "H2P cap: %s %s blocked (%.1fh > %dh max)",
+                city,
+                target_date,
+                hours_to_peak,
+                h2p_cap,
+            )
             return
 
         # D-0 gates (statistically validated 2026-04-01):

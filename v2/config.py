@@ -55,10 +55,16 @@ STREAM_MAXLEN = 10_000
 # ── Strategy J clean slate ──────────────────────────────────────────
 # Only show/count positions for markets on or after this date.
 # Positions before this are mode='legacy' and excluded from dashboard + bankroll.
-DRY_EPOCH_DATE = "2026-04-06"
+DRY_EPOCH_DATE = "2026-04-07"
 
 V2_TRADE_MODE = os.environ.get("V2_TRADE_MODE", "dry")  # "dry" or "live"
 V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # True/False
+
+# ── TP execution toggle ───────────────────────────────────────────
+# When False: ExitMonitor still tracks activations + trail_peak (shadow data)
+# but does NOT execute partial sells. Positions hold to binary resolution.
+# Backtest evidence: hold beats TP by 8x on binary markets ($30.6K vs $3.9K).
+TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "false").lower() == "true"
 
 # ── Execution routing (#75) ────────────────────────────────────────────
 # Limit-first: all orders use PassiveLimit with side-specific slippage tolerance.

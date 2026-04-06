@@ -398,59 +398,76 @@ class PositionManager:
                         # ExitMonitor path (#76): current_price = best_bid (realistic sell price)
                         # Batch lifecycle path: current_price = snapshot mid (less accurate fallback)
                         # Live mode: route through OMS → LimitWithEscalation SELL (#77)
-                        shares_to_sell = pos["shares"] * take_pct
-                        remaining = pos["shares"] - shares_to_sell
-                        sell_revenue = shares_to_sell * current_price
-                        partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
+                        from v2 import config as v2cfg
 
-                        # Update position: reduce shares, record partial exit
-                        conn.execute(
-                            """UPDATE v2_positions
-                            SET shares = ?, cost_basis = ?,
-                                exit_strategy = 'safety', tp_activation = 2.0,
-                                tp_pullback = 0.20, tp_take_pct = 0.75,
-                                tp_activated = 0, trail_peak = NULL,
-                                pnl = COALESCE(pnl, 0) + ?,
-                                updated_at = ?
-                            WHERE id = ? AND status = 'open'""",
-                            [
+                        if not v2cfg.TP_EXECUTE_SELLS:
+                            # Shadow mode: log what WOULD happen, don't execute
+                            log.info(
+                                "TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
+                                "(peak=%.3f, pullback=%.0f%%)",
+                                pos["city"],
+                                pos["market_date"],
+                                pos["bucket"],
+                                pos["side"],
+                                take_pct * 100,
+                                current_price,
+                                trail_peak,
+                                pullback * 100,
+                            )
+                        else:
+                            shares_to_sell = pos["shares"] * take_pct
+                            remaining = pos["shares"] - shares_to_sell
+                            sell_revenue = shares_to_sell * current_price
+                            partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
+
+                            # Update position: reduce shares, record partial exit
+                            conn.execute(
+                                """UPDATE v2_positions
+                                SET shares = ?, cost_basis = ?,
+                                    exit_strategy = 'safety', tp_activation = 2.0,
+                                    tp_pullback = 0.20, tp_take_pct = 0.75,
+                                    tp_activated = 0, trail_peak = NULL,
+                                    pnl = COALESCE(pnl, 0) + ?,
+                                    updated_at = ?
+                                WHERE id = ? AND status = 'open'""",
+                                [
+                                    remaining,
+                                    pos["cost_basis"] * (1 - take_pct),
+                                    round(partial_pnl, 2),
+                                    now,
+                                    pos["id"],
+                                ],
+                            )
+
+                            exits.append(
+                                {
+                                    "position_id": pos["id"],
+                                    "city": pos["city"],
+                                    "market_date": pos["market_date"],
+                                    "bucket": pos["bucket"],
+                                    "side": pos["side"],
+                                    "exit_price": current_price,
+                                    "shares_sold": shares_to_sell,
+                                    "shares_remaining": remaining,
+                                    "partial_pnl": round(partial_pnl, 2),
+                                    "peak": trail_peak,
+                                }
+                            )
+
+                            log.warning(
+                                "TRAILING TP EXIT: %s %s %s %s — sold %.0f shares @ %.3f "
+                                "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain (hold)",
+                                pos["city"],
+                                pos["market_date"],
+                                pos["bucket"],
+                                pos["side"],
+                                shares_to_sell,
+                                current_price,
+                                trail_peak,
+                                pullback * 100,
+                                partial_pnl,
                                 remaining,
-                                pos["cost_basis"] * (1 - take_pct),
-                                round(partial_pnl, 2),
-                                now,
-                                pos["id"],
-                            ],
-                        )
-
-                        exits.append(
-                            {
-                                "position_id": pos["id"],
-                                "city": pos["city"],
-                                "market_date": pos["market_date"],
-                                "bucket": pos["bucket"],
-                                "side": pos["side"],
-                                "exit_price": current_price,
-                                "shares_sold": shares_to_sell,
-                                "shares_remaining": remaining,
-                                "partial_pnl": round(partial_pnl, 2),
-                                "peak": trail_peak,
-                            }
-                        )
-
-                        log.warning(
-                            "TRAILING TP EXIT: %s %s %s %s — sold %.0f shares @ %.3f "
-                            "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain (hold)",
-                            pos["city"],
-                            pos["market_date"],
-                            pos["bucket"],
-                            pos["side"],
-                            shares_to_sell,
-                            current_price,
-                            trail_peak,
-                            pullback * 100,
-                            partial_pnl,
-                            remaining,
-                        )
+                            )
 
             conn.commit()
 
@@ -541,46 +558,65 @@ class PositionManager:
                 # Check pullback
                 pullback_threshold = trail_peak * (1 - pullback)
                 if current_price <= pullback_threshold:
-                    shares_to_sell = pos["shares"] * take_pct
-                    remaining = pos["shares"] - shares_to_sell
-                    # ExitMonitor passes best_bid (#76) — realistic sell price
-                    sell_revenue = shares_to_sell * current_price
-                    partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
+                    from v2 import config as v2cfg
 
-                    conn.execute(
-                        """UPDATE v2_positions
-                        SET shares = ?, cost_basis = ?,
-                            exit_strategy = 'safety', tp_activation = 2.0,
-                            tp_pullback = 0.20, tp_take_pct = 0.75,
-                            tp_activated = 0, trail_peak = NULL,
-                            pnl = COALESCE(pnl, 0) + ?,
-                            updated_at = ?
-                        WHERE id = ? AND status = 'open'""",
-                        [
+                    if not v2cfg.TP_EXECUTE_SELLS:
+                        # Shadow mode: log what WOULD happen, don't execute
+                        log.info(
+                            "RT TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
+                            "(peak=%.3f, pullback=%.0f%%, shares=%.0f, entry=%.3f)",
+                            pos["city"],
+                            pos["market_date"],
+                            pos["bucket"],
+                            pos["side"],
+                            take_pct * 100,
+                            current_price,
+                            trail_peak,
+                            pullback * 100,
+                            pos["shares"],
+                            entry,
+                        )
+                    else:
+                        shares_to_sell = pos["shares"] * take_pct
+                        remaining = pos["shares"] - shares_to_sell
+                        # ExitMonitor passes best_bid (#76) — realistic sell price
+                        sell_revenue = shares_to_sell * current_price
+                        partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
+
+                        conn.execute(
+                            """UPDATE v2_positions
+                            SET shares = ?, cost_basis = ?,
+                                exit_strategy = 'safety', tp_activation = 2.0,
+                                tp_pullback = 0.20, tp_take_pct = 0.75,
+                                tp_activated = 0, trail_peak = NULL,
+                                pnl = COALESCE(pnl, 0) + ?,
+                                updated_at = ?
+                            WHERE id = ? AND status = 'open'""",
+                            [
+                                remaining,
+                                pos["cost_basis"] * (1 - take_pct),
+                                round(partial_pnl, 2),
+                                now,
+                                position_id,
+                            ],
+                        )
+
+                        result["exited"] = True
+                        result["pnl"] = round(partial_pnl, 2)
+
+                        log.warning(
+                            "RT TRAILING TP EXIT: %s %s %s — sold %.0f shares @ %.3f "
+                            "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain",
+                            pos["city"],
+                            pos["bucket"],
+                            pos["side"],
+                            shares_to_sell,
+                            current_price,
+                            trail_peak,
+                            pullback * 100,
+                            partial_pnl,
                             remaining,
-                            pos["cost_basis"] * (1 - take_pct),
-                            round(partial_pnl, 2),
-                            now,
-                            position_id,
-                        ],
-                    )
-
-                    result["exited"] = True
-                    result["pnl"] = round(partial_pnl, 2)
-
-                    log.warning(
-                        "RT TRAILING TP EXIT: %s %s %s — sold %.0f shares @ %.3f "
-                        "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain",
-                        pos["city"],
-                        pos["bucket"],
-                        pos["side"],
-                        shares_to_sell,
-                        current_price,
-                        trail_peak,
-                        pullback * 100,
-                        partial_pnl,
-                        remaining,
-                    )
+                        )
 
             conn.commit()
             return result if (result["activated"] or result["exited"]) else None
