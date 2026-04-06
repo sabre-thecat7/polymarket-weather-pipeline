@@ -334,6 +334,8 @@ class XGBoostTempModel:
         for city in city_dates:
             city_dates[city] = sorted(set(city_dates[city]))
 
+        from bisect import bisect_left
+
         for city, dates in city_dates.items():
             for i, date in enumerate(dates):
                 dt = datetime.strptime(date, "%Y-%m-%d")
@@ -343,9 +345,9 @@ class XGBoostTempModel:
                 short_errors = []
                 long_errors = []
                 model_errors = defaultdict(list)
-                for prior_date in dates[:i]:
-                    if prior_date < cutoff_21:
-                        continue
+                # Binary search: jump directly to 21-day window (O(21) vs O(n))
+                start = bisect_left(dates, cutoff_21)
+                for prior_date in dates[start:i]:
                     for model, error in daily_errors.get((city, prior_date), []):
                         long_errors.append(error)
                         model_errors[model].append(error)
