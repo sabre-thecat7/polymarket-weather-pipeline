@@ -4,6 +4,52 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-06] — XGB Calibration Fix + Strategy J + Infrastructure Cleanup
+
+### XGB Model
+- Removed dead features: is_celsius (both regions), HRRR/NBM (INTL only)
+- Feature count: US 36 (was 37), INTL 34 (was 37)
+- Region-aware `_build_feature_names(region)` and `_nwp_feature_models` per instance
+- Retrained: US 6,034 samples, INTL 14,825 samples
+- Top features: US=NBM 21%/GFS 16%/ICON 14%, INTL=ensemble 45%/ECMWF 14%/ICON 11%
+
+### Isotonic Calibration
+- Extended to XGB: separate `_xgb_bucket_calibrator` in ModelServer
+- `calibrate_from_db()` accepts `signal_source` param (ols/xgb)
+- DB schema: `signal_source` column added to `bucket_calibration_state` PK
+- OLS and XGB calibrations fully separated (no cross-contamination)
+
+### Performance Fix
+- Fixed O(n^2) rolling bias in `_load_rolling_bias()`: bisect_left replaces linear scan
+- Retrain time: 3+ hours → ~68 min (still bottlenecked by data loading)
+
+### Strategy J Defined (A/B analysis on 869 matched trades)
+- OLS+Isotonic: PF 1.11, +$280 (best overall model)
+- XGB as NO confirmation filter + CQR gate (not primary)
+- CQR: 49% caution / 51% go. Caution NO = PF 0.79, Go NO = PF 1.14
+- CQR backwards for YES: caution YES = PF 2.73 (never gate YES)
+- Lotto TP 3x optimal: +$3,797 vs hold -$399 (96% hit 3x intraday)
+- Kill NO 70-85c dead zone (PF 0.90, 518 trades)
+- Cap MAX_EDGE at 15% (15%+ PF 0.92, model overconfident)
+- Edge sweet spot: 7-15% (PF 2.0-2.66)
+- YES edge real: 21% WR vs 9% random (2.3x)
+- NO edge negative: 76% WR vs 91% random
+
+### Post-Seasonal Performance (225 trades, Apr 3-5)
+- Overall: PF 1.46, Sharpe 1.2, ROI +17%, MAE 2.17
+- INTL YES: PF 2.64, INTL D-1: PF 1.80
+- US still negative: PF 0.89
+
+### Infrastructure
+- Cleaned 104GB WAL (from 7 duplicate V2 instances via launchd)
+- Found 162GB backup directory (8 daily × 32GB)
+- Dashboard: date filter added to open positions
+- Architecture audit completed (coupling matrix, scaling limits, migration path)
+
+### Branch: feat/xgb-calibration-fix (3 commits, pending merge)
+
+---
+
 ## [2026-04-04] — Full Retrain + WU Backfill Complete
 
 ### Model Improvements
