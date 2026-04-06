@@ -87,8 +87,9 @@ def _execution_quality(conn, mode: str) -> dict:
                 (COALESCE(o.simulated_fill_price, o.price) - o.price) * p.shares
             ), 0), 2)
             FROM v2_positions p JOIN v2_orders o ON o.id = p.order_id
-            WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL""",
-                [mode],
+            WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL
+            AND p.created_at >= ?""",
+                [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
             ).fetchone()[0]
             or 0
         )
@@ -103,8 +104,9 @@ def _execution_quality(conn, mode: str) -> dict:
                 * p.shares * COALESCE(p.tp_take_pct, 0.75)
             ), 0), 2)
             FROM v2_positions p
-            WHERE p.mode = ? AND p.tp_activated = 1 AND p.status = 'closed'""",
-                [mode],
+            WHERE p.mode = ? AND p.tp_activated = 1 AND p.status = 'closed'
+            AND p.created_at >= ?""",
+                [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
             ).fetchone()[0]
             or 0
         )
@@ -753,8 +755,8 @@ async def trailing(mode: str = "dry"):
     conn = _get_db()
     try:
         activated = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1 AND mode = ? AND status IN ('open', 'closed')",
-            [mode],
+            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1 AND mode = ? AND status IN ('open', 'closed') AND created_at >= ?",
+            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
         ).fetchone()[0]
 
         exits = conn.execute(
@@ -805,8 +807,9 @@ async def cities(mode: str = "dry"):
                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
                       COALESCE(SUM(pnl), 0) as pnl
             FROM v2_positions WHERE status = 'closed' AND mode = ?
+            AND created_at >= ?
             GROUP BY city ORDER BY pnl DESC""",
-            [mode],
+            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         # Open positions by city + lead
@@ -818,8 +821,9 @@ async def cities(mode: str = "dry"):
             FROM v2_positions p
             JOIN v2_orders o ON o.id = p.order_id
             WHERE p.status = 'open' AND p.mode = ?
+            AND p.created_at >= ?
             GROUP BY p.city""",
-            [mode],
+            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         # Closed positions by city + lead
@@ -830,8 +834,9 @@ async def cities(mode: str = "dry"):
             FROM v2_positions p
             JOIN v2_orders o ON o.id = p.order_id
             WHERE p.status = 'closed' AND p.mode = ?
+            AND p.created_at >= ?
             GROUP BY p.city""",
-            [mode],
+            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         city_data = {}

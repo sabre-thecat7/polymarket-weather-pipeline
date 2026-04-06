@@ -63,14 +63,21 @@ def effective_bankroll(compounding: bool = None, mode: str = None) -> float:
 
 
 def _get_realized_pnl(mode: str = "dry") -> float:
-    """Sum realized P&L from closed v2_positions, scoped to mode."""
+    """Sum realized P&L from closed v2_positions, scoped to mode.
+
+    For dry mode, only counts positions created after Strategy J clean slate
+    (DRY_EPOCH) so the bankroll computation starts fresh.
+    """
+    # Strategy J clean slate epoch — positions before this are mode='legacy'
+    DRY_EPOCH = "2026-04-06T04:15:00"
     conn = None
     try:
         conn = sqlite3.connect(config.DB_PATH)
         conn.execute("PRAGMA busy_timeout=5000")
+        epoch = DRY_EPOCH if mode == "dry" else "2000-01-01"
         row = conn.execute(
-            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status = 'closed' AND mode = ?",
-            [mode],
+            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status = 'closed' AND mode = ? AND created_at >= ?",
+            [mode, epoch],
         ).fetchone()
         return row[0] if row else 0.0
     except Exception:
