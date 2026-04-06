@@ -467,8 +467,9 @@ async def equity(mode: str = "dry"):
                       SUM(pnl) as daily_pnl,
                       COUNT(*) as trades
             FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
+            AND created_at >= ?
             GROUP BY DATE(exit_ts) ORDER BY d""",
-            [mode],
+            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         curve = [{"date": "start", "equity": bankroll_start, "pnl": 0, "trades": 0}]
