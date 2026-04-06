@@ -18,7 +18,7 @@ def setup_logging(level=logging.INFO):
 DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 
 MIN_CALIBRATION_SAMPLES = 30
-BANKROLL = 2_500.0
+BANKROLL = 5_000.0  # Strategy J clean slate (was $2,500, raised Apr 6)
 
 # ── V1 Live trading config (DEPRECATED — V2 uses v2/config.py) ────
 # Kept for V1 autoexec.py / equity.py backward compat. Do not use for V2.
