@@ -68,8 +68,8 @@ def _get_realized_pnl(mode: str = "dry") -> float:
     For dry mode, only counts positions created after Strategy J clean slate
     (DRY_EPOCH) so the bankroll computation starts fresh.
     """
-    # Strategy J clean slate — only count Apr 6+ market positions
-    DRY_EPOCH_DATE = "2026-04-06"
+    # Strategy J clean slate — single source of truth in v2/config.py
+    DRY_EPOCH_DATE = v2cfg.DRY_EPOCH_DATE
     conn = None
     try:
         conn = sqlite3.connect(config.DB_PATH)

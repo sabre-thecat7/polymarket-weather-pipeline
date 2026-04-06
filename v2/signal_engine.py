@@ -722,15 +722,17 @@ class SignalEngine:
 
             # Shadow: XGB confirmation for NO (p=0.266)
             if side == "NO":
+                _xgb_available = False
                 _xgb_agrees = False
                 for scfg, spred in shadow_results:
                     if scfg.name == "xgb" and scfg.variant == "xgb_base":
+                        _xgb_available = True
                         xgb_prob = spred.get("bucket_probs", {}).get(b["label"], 0)
                         xgb_edge = xgb_prob - mkt_prob
                         if xgb_edge < -0.03:  # XGB also says NO
                             _xgb_agrees = True
                         break
-                if not _xgb_agrees:
+                if _xgb_available and not _xgb_agrees:
                     _shadow_tags.append("xgb_disagree")
 
             # Shadow: CQR caution for NO (p=0.114)

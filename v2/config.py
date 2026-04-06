@@ -52,6 +52,11 @@ STREAM_MAXLEN = 10_000
 
 # ── OMS ──────────────────────────────────────────────────────────────
 
+# ── Strategy J clean slate ──────────────────────────────────────────
+# Only show/count positions for markets on or after this date.
+# Positions before this are mode='legacy' and excluded from dashboard + bankroll.
+DRY_EPOCH_DATE = "2026-04-06"
+
 V2_TRADE_MODE = os.environ.get("V2_TRADE_MODE", "dry")  # "dry" or "live"
 V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # True/False
 

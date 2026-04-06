@@ -54,29 +54,31 @@ def _cleanup_stale_orders():
     from datetime import datetime, timezone
 
     conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
-    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        now = datetime.now(timezone.utc).isoformat()
 
-    stale_statuses = ("new", "sent", "acked")
-    cursor = conn.execute(
-        f"SELECT id, city, market_date, bucket, side, status, mode FROM v2_orders "
-        f"WHERE status IN ({','.join('?' for _ in stale_statuses)})",
-        stale_statuses,
-    )
-    stale = cursor.fetchall()
+        stale_statuses = ("new", "sent", "acked")
+        cursor = conn.execute(
+            f"SELECT id, city, market_date, bucket, side, status, mode FROM v2_orders "
+            f"WHERE status IN ({','.join('?' for _ in stale_statuses)})",
+            stale_statuses,
+        )
+        stale = cursor.fetchall()
 
-    if not stale:
-        log.info("Startup cleanup: no stale orders found")
-        return
+        if not stale:
+            log.info("Startup cleanup: no stale orders found")
+            return
 
-    ids = [row[0] for row in stale]
-    conn.execute(
-        f"UPDATE v2_orders SET status = 'cancelled', updated_at = ? "
-        f"WHERE id IN ({','.join('?' for _ in ids)})",
-        [now, *ids],
-    )
-    conn.commit()
-    conn.close()
+        ids = [row[0] for row in stale]
+        conn.execute(
+            f"UPDATE v2_orders SET status = 'cancelled', updated_at = ? "
+            f"WHERE id IN ({','.join('?' for _ in ids)})",
+            [now, *ids],
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
     for row in stale:
         log.info(
@@ -213,7 +215,7 @@ async def _position_lifecycle_loop(redis, pos_mgr):
             if _wr and _wr[1] > 0:
                 log.debug("WAL checkpoint: moved %d/%d pages", _wr[2], _wr[1])
         except Exception:
-            pass  # Non-critical
+            log.debug("WAL checkpoint failed", exc_info=True)
 
         await asyncio.sleep(60)  # every 60s (fallback — ExitMonitor is primary real-time path)
 
@@ -483,7 +485,7 @@ def _acquire_lock() -> int:
     import fcntl
 
     try:
-        fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_WRONLY, 0o644)
+        fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.write(fd, str(os.getpid()).encode())
         os.fsync(fd)
@@ -503,9 +505,21 @@ def _acquire_lock() -> int:
             sys.exit(1)
         except (ValueError, ProcessLookupError, PermissionError):
             # Stale lockfile — previous process died without cleanup
-            log.warning("Stale lockfile found (old process dead). Overwriting.")
-            os.unlink(_LOCK_FILE)
-            return _acquire_lock()
+            log.warning("Stale lockfile found (old process dead). Removing.")
+            try:
+                os.unlink(_LOCK_FILE)
+            except OSError:
+                log.error("Cannot remove stale lockfile %s. Exiting.", _LOCK_FILE)
+                sys.exit(1)
+            # Retry once (no recursion)
+            fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(fd, str(os.getpid()).encode())
+            os.fsync(fd)
+            log.info(
+                "PID lockfile acquired after stale cleanup: %s (pid=%d)", _LOCK_FILE, os.getpid()
+            )
+            return fd
 
 
 def _release_lock(fd: int):

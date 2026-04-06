@@ -27,10 +27,8 @@ log = logging.getLogger(__name__)
 
 app = FastAPI(title="V2 Trading Dashboard")
 
-# Strategy J clean slate: only show positions for Apr 6+ markets.
-# Filters by market_date (not created_at) so D-1 signals created on Apr 4/5 for Apr 6 markets are included.
-# Pre-Apr-6 positions are marked mode='legacy' and excluded separately.
-DRY_EPOCH_DATE = "2026-04-06"
+# Strategy J clean slate — single source of truth in v2/config.py
+DRY_EPOCH_DATE = v2cfg.DRY_EPOCH_DATE
 
 # Serve static files
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -796,9 +794,10 @@ async def cities(mode: str = "dry"):
                       ROUND(SUM(o.size_usd), 0) as wagered
             FROM v2_orders o
             WHERE o.status = 'filled' AND o.mode = ?
+            AND o.market_date >= ?
             GROUP BY o.city, o.signal_source
             ORDER BY o.city""",
-            [mode],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         # From positions (closed with P&L, scoped to mode)
