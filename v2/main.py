@@ -200,6 +200,21 @@ async def _position_lifecycle_loop(redis, pos_mgr):
         except Exception:
             log.exception("Position lifecycle loop error")
 
+        # WAL checkpoint every cycle — prevents unbounded WAL growth.
+        # V2's persistent connections prevent passive checkpoint from outside.
+        # Running it HERE, between cycles, briefly allows the checkpoint.
+        try:
+            import sqlite3 as _sql
+
+            _wconn = _sql.connect(config.DB_PATH)
+            _wconn.execute("PRAGMA journal_size_limit=1073741824")
+            _wr = _wconn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            _wconn.close()
+            if _wr and _wr[1] > 0:
+                log.debug("WAL checkpoint: moved %d/%d pages", _wr[2], _wr[1])
+        except Exception:
+            pass  # Non-critical
+
         await asyncio.sleep(60)  # every 60s (fallback — ExitMonitor is primary real-time path)
 
 
