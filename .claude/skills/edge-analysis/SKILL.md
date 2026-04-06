@@ -1,6 +1,6 @@
 ---
 name: edge-analysis
-description: Backtest edge analysis, P&L calibration, model vs market comparison, V2 Strategy G performance, entry timing optimization
+description: Backtest edge analysis, P&L calibration, model vs market comparison, V2 Strategy J performance, shadow filter review, TP optimization
 user-invocable: true
 ---
 
@@ -9,233 +9,189 @@ whether the system has real edge, where it comes from, and how to optimize it.
 
 ## CRITICAL RULES
 
-**Signal filtering**: XGB signals from `xgb_signal_log` are RAW (no filters applied).
-When analyzing XGB, ALWAYS apply budget filters (top 8 per city-date by |edge|, per-city
-budget caps, min edge 3%) or the numbers will be misleading. Raw XGB core showed -$4,837
-but filtered core is +$15,787. The filters ARE the edge for XGB.
+**Clean slate epoch**: Dashboard and bankroll use `DRY_EPOCH_DATE = '2026-04-06'`.
+Only analyze positions with `market_date >= '2026-04-06'` for current performance.
+Use `created_at >= '2026-04-03'` for post-seasonal training data (broader context).
+Positions before epoch are `mode='legacy'` — reference only.
 
-**Timezone**: `local_hour` and `hours_to_peak` in order_log/v2_signals are in CITY LOCAL
-TIME, not ET. Shanghai hour 0 = midnight Shanghai (noon ET yesterday). Always analyze
-timing relative to city's peak (3pm local), not ET.
+**Strategy J** is the active strategy (deployed Apr 6):
+- OLS primary for ALL segments (MAE 2.17 vs XGB 4.74)
+- XGB shadow provides confirmation + CQR data (not primary)
+- Lotto TP at 3x (was 8x — 96% hit 3x intraday, +$4,196 simulated)
+- Shadow filters logging (not blocking): NO 70-85c, XGB confirm, CQR gate, edge >15%
+- SL disabled (validated — destroys value on binary markets)
 
-**Strategy G routing**: OLS for US cities (NYC, Chicago, Dallas, Miami, Atlanta, Seattle),
-XGB for all other cities. Always break down by source — combined numbers hide model-specific
-patterns.
+**Bankroll**: $5,000 (config.BANKROLL), V2_COMPOUNDING=True
 
-**Exit strategies**: When simulating, apply hybrid exit rules:
-- `yes_lotto` (YES, <10¢ any bucket) → trail 8x activation, 15% pullback, sell 75%
-- `yes_edge_5_plus` (YES, edge ≥5%) → trail 3x activation
-- `no_core` (NO, 10-50¢) → trail 1.5x activation
-- `no_expensive` (NO, ≥50¢) → trail 1.2x activation + deep SL at 80% loss
-- Hold → everything else (very few positions now)
-- Legacy: `yes_edge_5_10`, `yes_lotto_tail` (old names, same TP params)
+**Isotonic calibration**: Separate for OLS and XGB.
+- OLS: helps INTL NO (+$91), hurts YES (removes lotto winners), mixed US NO
+- XGB: newly wired, collecting data
+- NEVER gate YES trades on isotonic (removes best lottos)
 
-**Deep SL (NO expensive only)**: 80% loss from entry closes position. V1 sim: +$482 vs hold.
-Only kills 3% of winners. Monitor: false positive rate, recovered positions.
+**CQR**: Alive (49/51 caution/go split). Apply to NO only.
+- Caution NO = PF 0.79 (bad) → shadow filter collecting data
+- Go NO = PF 1.14 (good)
+- Caution YES = PF 2.73 (best lottos!) → NEVER gate YES on CQR
 
-Compare all 4 scenarios: hold flat, hybrid flat, hold compound, hybrid compound.
-Also track: TP activation rate, SL trigger rate, partial exit P&L, early-kill analysis.
+**Edge reality**:
+- YES has real edge: 21% WR vs 9% random (2.3x)
+- NO has negative edge: 76% WR vs 91% random
+- Edge sweet spot: 7-15% (PF 2.0-2.66). 15%+ loses.
 
-## Backtest Analysis
+## Strategy J Expected PF Scenarios
 
-1. Run `python -m scripts.agents.edge_analysis` for the automated report
-2. Analyze: hit rate, MAE, edge calibration, P&L concentration, US vs INTL, D-0 vs D-1
-3. Run `python -m scripts.backtester --walk-forward` if stale (>7 days)
+Track these scenarios on every `/edge-analysis` run. Compare actual vs expected.
 
-## Strategy G Analysis (filtered signals)
+```
+┌──────────────────────────────┬──────┬──────────┬─────────────────────┐
+│ Scenario                     │   PF │ P&L est  │ Status              │
+├──────────────────────────────┼──────┼──────────┼─────────────────────┤
+│ A) Current (as-is)           │ 1.47 │  +$343   │ BASELINE            │
+│ B) With 3x lotto TP         │ 2.36 │  +$983   │ ACTIVE (deployed)   │
+│ C) B + kill 70-85c NO       │ 2.88 │  +$978   │ SHADOW (p=0.053)    │
+│ D) C + XGB confirm NO       │ ~3.0 │  ~+$1K   │ SHADOW (p=0.266)    │
+│ E) D + CQR gate NO          │ ~3.5 │  ~+$1K   │ SHADOW (p=0.114)    │
+│ F) E + kill edge >15%       │ ~3.5 │  ~+$1K   │ SHADOW (p=0.686)    │
+└──────────────────────────────┴──────┴──────────┴─────────────────────┘
+```
 
-4. **OLS-US** (from `order_log` — already filtered by V1):
-   - P&L by tier (lotto/core/expensive), by side (YES/NO), by lead (D-0/D-1)
-   - Filter: `city IN US_CITIES AND lead_hours < 48 AND price <= 0.50 AND ABS(edge) >= 0.03`
+## Shadow Filter Review (every run)
 
-5. **XGB-INTL** (from `xgb_signal_log` — MUST budget-filter):
-   - Group by (city, market_date), sort by |edge| DESC, take top 8 per group
-   - Apply per-city budget: `CITY_ALLOCATIONS[city] × bankroll`
-   - Apply per-signal tier cap: T1 25%, T2 30%, T3 35%, T4 50%
-   - Then analyze P&L by tier, side, lead
-   - Compare raw vs filtered to show filter effectiveness
+Query `SHADOW_FILTER` from v2_error.log and compare against resolved P&L:
 
-6. **Combined Strategy G**: merge filtered OLS-US + filtered XGB-INTL
-   - Total P&L, win rate, profit factor, Sharpe, max drawdown
-   - Compare vs OLS-everywhere and XGB-everywhere
+```sql
+-- Count shadow filter tags in signals
+SELECT
+    CASE WHEN s.ts LIKE '%SHADOW_FILTER%' THEN 'would_block' ELSE 'passed' END,
+    COUNT(*), SUM(p.pnl)
+FROM v2_positions p
+JOIN v2_signals s ON s.city = p.city AND s.market_date = p.market_date AND s.bucket = p.bucket
+WHERE p.status = 'closed' AND p.mode = 'dry' AND p.market_date >= '2026-04-06'
+```
 
-7. **Concentration analysis**:
-   - Top 5/10 trades as % of total P&L
-   - P&L without top 5 — still profitable?
-   - Statistical significance: YES win rate vs random (z-test against 9% null for 11 buckets)
+For each shadow filter, run the stat test:
+```python
+from scipy.stats import mannwhitneyu, ttest_ind
 
-## Exit Strategy Comparison
+# NO 70-85c: compare P&L of 70-85c vs rest of NO
+# XGB confirm: compare P&L when XGB agrees vs disagrees
+# CQR caution: compare P&L when CQR < 0.5 vs >= 0.5
+# Edge >15%: compare P&L of >15% vs 7-15%
 
-8. Simulate all 4 scenarios on common resolved dates:
-   - Hold (flat bankroll) — baseline
-   - Hybrid (flat) — selective trailing TP on 3 segments
-   - Hold (compounding) — reinvest profits
-   - Hybrid (compounding) — full strategy
-   - Report: P&L, ROI, WR, PF, Sharpe, max DD per scenario
-   - Breakdown by tier + exit segment for each scenario
+# Kill threshold: p < 0.05 (two-tailed)
+# Monitor threshold: p < 0.10 (directional)
+```
 
-## Entry Timing Analysis (city local time)
+**Review gate**: Apr 20 (2 weeks of shadow data). Re-run stat tests.
+If p < 0.05 → implement the filter (convert shadow to block).
+If p > 0.10 → drop the filter (remove shadow logging).
 
-9. **Hours-to-peak analysis** — the key timing metric:
-   ```sql
-   -- P&L by h2p bucket (CITY LOCAL TIME, not ET)
-   SELECT city,
-       CASE WHEN hours_to_peak < 0 THEN 'past peak'
-            WHEN hours_to_peak < 6 THEN '0-6h (near peak)'
-            WHEN hours_to_peak < 12 THEN '6-12h (morning)'
-            WHEN hours_to_peak < 18 THEN '12-18h (early)'
-            WHEN hours_to_peak < 24 THEN '18-24h (day before)'
-            ELSE '24h+ (far out)' END as h2p_bucket,
-       COUNT(*) as n, ROUND(SUM(pnl),0) as pnl, ROUND(AVG(pnl),1) as avg_pnl
-   FROM order_log WHERE status='dry_run' AND resolved=1
-   AND hours_to_peak IS NOT NULL
-   GROUP BY city, h2p_bucket ORDER BY city, MIN(hours_to_peak)
-   ```
+## Trailing TP Analysis
 
-10. **Per-city optimal entry window**:
-    - For each city: which h2p bucket has highest avg P&L?
-    - Group cities by region and look for patterns:
-      - US cities: optimal h2p window
-      - Europe: optimal h2p window
-      - APAC: optimal h2p window
-      - Americas (LATAM): optimal h2p window
-    - Correlate with NWP update cycles (GFS 00/06/12/18Z + ~4h processing)
+TP is the profit engine. On every run, verify:
 
-11. **Top 20 winners timing**:
-    - List top 20 trades by P&L with: city, h2p, local_hour, lead, timezone
-    - What h2p window produces the biggest wins?
-    - Is there a "golden hour" per region?
+```
+TP activated:     should be 100% WR, positive P&L
+TP not activated: expected ~48% WR, negative P&L
+```
 
-12. **D-0 vs D-1 by region** (at equal sizing for fair comparison):
-    - US D-0 vs US D-1: ROI, expectancy
-    - INTL D-0 vs INTL D-1: ROI, expectancy
-    - Should we kill XGB-INTL D-0? (was -1.4% ROI in last analysis)
+**Key metric**: TP saves = (TP P&L) - (hold P&L for same positions)
 
-## Shadow Model Comparison & Verification
+By strategy:
+- `no_expensive` (1.2x): TP should save ~$400 vs hold
+- `safety` (2.0x): TP should add ~$200
+- `yes_lotto` (3.0x NEW): watch activation rate (target: >90% hit 3x intraday)
+- `yes_edge_5_plus` (3.0x): TP should save ~$400
 
-13. **Compare shadow vs primary predictions on resolved dates**:
-    ```sql
-    -- Shadow vs primary bucket_probs for resolved positions (hit rate comparison)
-    SELECT s.city, s.target_date, s.signal_source, s.variant,
-           s.bucket, s.our_prob, s.mkt_prob, s.edge,
-           CASE WHEN p.pnl > 0 THEN 1 ELSE 0 END as won
-    FROM v2_signals s
-    JOIN v2_positions p ON p.city = s.city AND p.market_date = s.target_date AND p.bucket = s.bucket
-    WHERE p.status = 'closed' AND p.mode = 'dry'
-    ORDER BY s.target_date, s.city
-    ```
+**Lotto 3x validation**: Compare 3x activation rate vs old 8x.
+Simulate on new data: did 3x capture more winners?
 
-14. **OLS conformal vs base OLS**:
-    - Query `v2_signals` where `variant = 'ols_conformal'` — compare conformal_bucket_probs vs base_bucket_probs
-    - Check coverage: do 80% prediction intervals contain actual temp? (calibration target = 80%)
-    - Per-city conformal width: narrow = well-calibrated, wide = uncertain
-    - Run: `python -c "from v2.model_server import ModelServer; ms = ModelServer(); ms.load_all_from_sqlite(); [print(f'{c}: width={w.quantiles}') for c, w in ms._conformal_ols.items() if w.is_calibrated]"`
+## Core Analysis (run every time)
 
-15. **XGB CQR vs base XGB**:
-    - Query `v2_signals` where `variant = 'xgb_cqr'` — compare CQR-adjusted intervals vs raw q10/q90
-    - CQR adjusts quantile widths based on calibration residuals (via MAPIE conformalize())
-    - Check: is CQR coverage closer to target than raw XGB quantiles?
-    - Compare XGB shadow P&L vs OLS primary on same city/date/bucket — reveals decorrelation value
+### 1. Post-Seasonal Performance
+```sql
+SELECT side, COUNT(*), SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END),
+       SUM(pnl), SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END),
+       ABS(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END))
+FROM v2_positions WHERE status='closed' AND mode='dry' AND market_date >= '2026-04-06'
+GROUP BY side
+```
 
-16. **Shadow disagreement analysis**:
-    - Find cases where shadow and primary disagree on side (YES vs NO for same bucket)
-    - Check: when they disagree, who is right more often?
-    - This reveals if the shadow model has independent signal value or just noise
-    - Run: query v2_signals for same (city, date, bucket) with different signal_source, compare edge signs
+### 2. Breakdowns (all required)
+- By side (YES/NO)
+- By region (US/INTL)
+- By region x side (US YES, US NO, INTL YES, INTL NO)
+- By lead (D-0/D-1)
+- By tier (lotto <10c, core 10-50c, mid 50-70c, expensive 70-85c, very_exp 85c+)
+- By edge bucket (<3%, 3-5%, 5-7%, 7-10%, 10-15%, 15%+)
+- By exit strategy
+- By city (top/bottom 10)
 
-17. **Shadow model registry health**:
-    - Verify all shadow variants are running: `grep "shadow" logs/v2_error.log | tail -5`
-    - Check for feature mismatch errors: `grep "Feature shape mismatch" logs/v2_error.log`
-    - Confirm conformal wrappers calibrated: `grep "Conformal OLS calibrated" logs/v2_error.log | wc -l` (should be 25+ cities)
-    - Confirm CQR calibrated: `grep "CQR calibration" logs/v2_error.log | tail -3`
+### 3. KPIs (all required per segment)
+- N, WR, P&L, PF, Sharpe, Sortino, Brier, ROI, MAE, MaxDD, Expectancy, Concentration
 
-18. **Segment all findings by lead + tier + region**:
-    - Every actionable finding (conformal gate, edge calibration, XGB disagreement) must be
-      broken down by: D-0 vs D-1, US vs INTL, lotto (<10¢) vs core (10-50¢) vs expensive (>50¢)
-    - A filter that helps D-1 INTL may hurt D-0 US. Aggregated numbers hide this.
-    - Example: conformal gate may block good D-0 lottos (where uncertainty is inherently high)
-      while correctly blocking bad D-1 core trades. Need the segmented data to know.
-    - Minimum data requirement: 7+ resolved dates with shadow coverage before recommending
-      production changes. Use `/edge-analysis` review date in strategy_next.md.
+### 4. Edge Calibration
+For each side, check: does higher edge = higher WR?
+```
+YES 7-10%:  target WR ~25-30%
+YES 10-15%: target WR ~25-30%
+YES 15%+:   should be WORSE (overconfident)
+
+NO 7-10%:   target WR ~85%
+NO 10-15%:  should be near random (~91%)
+NO 15%+:    should be WORSE than random
+```
+
+### 5. Model Comparison (4 variants)
+- OLS Raw (actual trades)
+- OLS + Isotonic (calibrated, simulated)
+- XGB + Isotonic (if XGB was primary, simulated)
+- XGB + Isotonic + CQR (with sizing, simulated)
+
+Run `python scripts/xgb_ab_comparison.py` for formatted output.
+
+### 6. CQR Band Analysis
+```sql
+SELECT
+    CASE WHEN c.cqr_adjustment < 0.5 THEN 'caution' ELSE 'go' END as band,
+    p.side, COUNT(*), SUM(p.pnl)
+FROM v2_positions p
+JOIN v2_signals c ON c.city = p.city AND c.market_date = p.market_date
+    AND c.bucket = p.bucket AND c.variant = 'xgb_cqr'
+WHERE p.status = 'closed' AND p.mode = 'dry' AND p.market_date >= '2026-04-06'
+GROUP BY band, p.side
+```
+
+Key: Caution NO should be losing. Go NO should be winning. Caution YES should be BEST.
+
+### 7. Isotonic Impact
+Compare raw vs calibrated probabilities by side and region.
+Isotonic should help INTL NO and hurt YES (removes lotto winners).
 
 ## V2 Execution Quality
 
-19. From v2_orders + v2_positions (if V2 has resolved trades):
-    - Strategy G P&L by source
-    - Algo distribution (aggressive/passive/limit/iceberg)
-    - Latency: avg/P95 from v2_orders.latency_ms
-    - Risk gate rejections by reason
-    - Trailing TP: activations, exits, saves vs cost
-    - Compounding: effective_bankroll() trajectory
-
-## #67 Running Max Validation (post-build)
-
-20. **Narrowed vs original signal comparison** (requires #67 built and 7+ days of data):
-    ```sql
-    -- Compare narrowed_edge vs original_edge on intraday signals
-    SELECT local_hour,
-        COUNT(*) as signals,
-        ROUND(AVG(CASE WHEN narrowed_edge IS NOT NULL THEN narrowed_edge ELSE edge END), 4) as avg_narrowed_edge,
-        ROUND(AVG(edge), 4) as avg_original_edge,
-        SUM(CASE WHEN p.pnl > 0 THEN 1 ELSE 0 END) as wins,
-        ROUND(SUM(COALESCE(p.pnl, 0)), 2) as total_pnl
-    FROM v2_signals s
-    LEFT JOIN v2_positions p ON p.city = s.city AND p.market_date = s.market_date AND p.bucket = s.bucket
-    WHERE s.trigger_event LIKE '%station%' AND s.lead_hours <= 12
-    AND p.status = 'closed'
-    GROUP BY local_hour ORDER BY local_hour
-    ```
-
-21. **Late-day validation (the key question)**:
-    - Compare post-13:00 local P&L with narrowing vs without
-    - Current baseline: -17% ROI post-13:00 (21 trades)
-    - If narrowed signals improve: keep alpha-gated sizing
-    - If narrowed is WORSE: disable alpha-gated sizing (revert to 1.0x), investigate
-    - Check per-city: Shanghai (crossover 10:00), Tokyo (crossover 15:00) behave differently
-
-22. **Alpha-gated sizing impact**:
-    - Break down intraday signals by alpha band (< 0.3, 0.3-0.7, > 0.7)
-    - P&L and ROI per band — does sizing multiplier improve Sharpe?
-    - Position count per band — is the high-alpha window generating signals?
-
-23. **METAR-WU bias correction validation**:
-    - Track pre-correction vs post-correction running max per city
-    - Compare bucket match rate: does bias correction improve the % of time running max
-      lands in the correct WU-actual bucket?
-    - Shanghai (-0.77°C) is the critical test — 1 bucket shift if uncorrected
-
-## #68 HRRR Watcher Validation (post-build)
-
-24. **HRRR detection latency**:
-    - Time from HRRR publication (fetch_ts) to signal generation (v2_signals.ts)
-    - Target: <60s. Compare to pre-#68 baseline (6.5 min median)
-
-25. **HRRR-triggered signal quality**:
-    - P&L on signals with `trigger_event = 'hrrr_update'` vs `forecast_sync`
-    - Are HRRR-triggered signals finding edge the regular cycle misses?
-    - Break down by delta magnitude (1.5-2°F, 2-3°F, 3°F+)
-
-26. **Position invalidation effectiveness**:
-    - How many HRRR-invalidated positions were flagged?
-    - Of those flagged: how many were eventually losers? (validation of 73% correctness)
-    - Did ExitMonitor act on the invalidation? If so, P&L saved.
+From v2_orders + v2_positions (market_date >= '2026-04-06'):
+- Strategy G P&L by source (OLS primary, XGB shadow)
+- Trailing TP: activations, exits, saves vs cost
+- Shadow filter hit counts (from SHADOW_FILTER logs)
+- Compounding: effective_bankroll() trajectory
+- Latency: avg/P95 from v2_orders.latency_ms
 
 ## Recommendations
 
-27. Produce actionable recommendations:
-    - Cities to disable/add (check 10 new cities collecting data)
-    - Edge thresholds (MIN_EDGE, MAX_EDGE)
-    - Timing optimization (per-city h2p entry windows)
-    - Strategy G routing changes (kill XGB-INTL D-0?)
-    - Position sizing (Kelly fraction, tier caps)
-    - #67 narrowed vs original: keep or disable alpha-gated sizing?
-    - #68 HRRR watcher: is the latency improvement producing better P&L?
-    - Ready for live / scale up?
+Produce actionable recommendations:
+- Update Strategy J scenario PF table with actual data
+- Shadow filter promotion/demotion decisions
+- Cities to disable/add
+- TP activation rate validation (3x lotto target >90%)
+- Edge threshold adjustments
+- Ready for live / scale up? (target: PF > 1.5 sustained 2 weeks)
 
 ## Key Data Sources
-- V1: `order_log` (status='dry_run', has local_hour/hours_to_peak/local_lead)
 - V2: `v2_orders`, `v2_positions`, `v2_signals`, `v2_fills`
-- XGB shadow: `xgb_signal_log` (RAW — must budget-filter before analysis)
-- Models: `calibration_state`, `xgb_calibration_state`
+- Models: `calibration_state`, `xgb_calibration_state`, `bucket_calibration_state`
 - Dashboard: http://localhost:8070/api/summary, /api/trades, /api/cities
-- Bankroll: $1K (config.BANKROLL), V2_COMPOUNDING=True
+- Shadow filters: `grep SHADOW_FILTER logs/v2_error.log`
+- Scripts: `python scripts/xgb_ab_comparison.py`
+- Bankroll: $5K (config.BANKROLL), V2_COMPOUNDING=True
+- DRY_EPOCH_DATE: '2026-04-06' (clean slate)
