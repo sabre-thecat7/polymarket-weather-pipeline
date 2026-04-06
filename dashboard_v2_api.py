@@ -27,10 +27,10 @@ log = logging.getLogger(__name__)
 
 app = FastAPI(title="V2 Trading Dashboard")
 
-# Strategy J clean slate: only show positions created after seasonal retrain + Strategy J deploy.
-# Positions before this are marked mode='legacy' and won't appear in dry mode queries.
-# This epoch is used as an additional safety filter in summary/trades endpoints.
-DRY_EPOCH = "2026-04-06T04:15:00"
+# Strategy J clean slate: only show positions for Apr 6+ markets.
+# Filters by market_date (not created_at) so D-1 signals created on Apr 4/5 for Apr 6 markets are included.
+# Pre-Apr-6 positions are marked mode='legacy' and excluded separately.
+DRY_EPOCH_DATE = "2026-04-06"
 
 # Serve static files
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -74,8 +74,8 @@ def _execution_quality(conn, mode: str) -> dict:
             FROM v2_positions p
             JOIN v2_orders o ON o.id = p.order_id
             WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL
-            AND p.created_at >= ?""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            AND p.market_date >= ?""",
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchone()
 
         total = fill_types["total"] or 1
@@ -89,8 +89,8 @@ def _execution_quality(conn, mode: str) -> dict:
             ), 0), 2)
             FROM v2_positions p JOIN v2_orders o ON o.id = p.order_id
             WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL
-            AND p.created_at >= ?""",
-                [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            AND p.market_date >= ?""",
+                [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
             ).fetchone()[0]
             or 0
         )
@@ -106,15 +106,15 @@ def _execution_quality(conn, mode: str) -> dict:
             ), 0), 2)
             FROM v2_positions p
             WHERE p.mode = ? AND p.tp_activated = 1 AND p.status = 'closed'
-            AND p.created_at >= ?""",
-                [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            AND p.market_date >= ?""",
+                [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
             ).fetchone()[0]
             or 0
         )
 
         dry_pnl = conn.execute(
-            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status='closed' AND mode=? AND created_at >= ?",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status='closed' AND mode=? AND market_date >= ?",
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchone()[0]
 
         realistic_pnl = round(dry_pnl - entry_slip * 0.4 - tp_exit_slip, 2)
@@ -155,8 +155,8 @@ async def summary(mode: str = "dry"):
                       MAX(pnl) as max_win,
                       MIN(pnl) as max_loss
             FROM v2_positions WHERE status = 'closed' AND mode = ?
-            AND created_at >= ?""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            AND p.market_date >= ?""",
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchone()
 
         n = closed["n"] or 0
@@ -175,9 +175,9 @@ async def summary(mode: str = "dry"):
         daily = conn.execute(
             """SELECT DATE(exit_ts) as d, SUM(pnl) as daily_pnl
             FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
-            AND created_at >= ?
+            AND p.market_date >= ?
             GROUP BY DATE(exit_ts) ORDER BY d""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         daily_returns = [r["daily_pnl"] for r in daily]
@@ -202,8 +202,8 @@ async def summary(mode: str = "dry"):
 
         # Open positions count (scoped to mode)
         open_count = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ? AND created_at >= ?",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ? AND market_date >= ?",
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchone()[0]
 
         # Mark-to-market for open positions (unrealized P&L from Redis prices)
@@ -215,8 +215,8 @@ async def summary(mode: str = "dry"):
             open_rows = conn.execute(
                 """SELECT city, market_date, bucket, side, entry_price, shares, pnl
                 FROM v2_positions WHERE status = 'open' AND mode = ?
-                AND created_at >= ?""",
-                [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+                AND p.market_date >= ?""",
+                [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
             ).fetchall()
             for orow in open_rows:
                 market_key = v2cfg.KEY_MARKET.format(city=orow["city"], date=orow["market_date"])
@@ -381,9 +381,9 @@ async def positions(mode: str = "dry"):
             FROM v2_positions p
             LEFT JOIN v2_orders o ON o.id = p.order_id
             WHERE p.status = 'open' AND p.mode = ?
-            AND p.created_at >= ?
+            AND p.market_date >= ?
             ORDER BY p.market_date, p.city""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         positions = []
@@ -470,9 +470,9 @@ async def equity(mode: str = "dry"):
                       SUM(pnl) as daily_pnl,
                       COUNT(*) as trades
             FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
-            AND created_at >= ?
+            AND p.market_date >= ?
             GROUP BY DATE(exit_ts) ORDER BY d""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         curve = [{"date": "start", "equity": bankroll_start, "pnl": 0, "trades": 0}]
@@ -542,8 +542,8 @@ async def orders(mode: str = "dry"):
 
         # Tier distribution (from actual city allocation in config)
         tier_rows = conn.execute(
-            "SELECT city, signal_source, COUNT(*) as n, ROUND(SUM(size_usd), 0) as wagered FROM v2_orders WHERE status = 'filled' AND mode = ? AND created_at >= ? GROUP BY city, signal_source",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            "SELECT city, signal_source, COUNT(*) as n, ROUND(SUM(size_usd), 0) as wagered FROM v2_orders o JOIN v2_positions p ON p.order_id = o.id WHERE o.status = 'filled' AND o.mode = ? AND p.market_date >= ? GROUP BY city, signal_source",
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
         tier_map = {}
         for r in tier_rows:
@@ -673,8 +673,8 @@ async def risk(mode: str = "dry"):
         ).fetchone()[0]
 
         open_count = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ? AND created_at >= ?",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ? AND market_date >= ?",
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchone()[0]
 
         rejected = conn.execute(
@@ -756,8 +756,8 @@ async def trailing(mode: str = "dry"):
     conn = _get_db()
     try:
         activated = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1 AND mode = ? AND status IN ('open', 'closed') AND created_at >= ?",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1 AND mode = ? AND status IN ('open', 'closed') AND market_date >= ?",
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchone()[0]
 
         exits = conn.execute(
@@ -808,9 +808,9 @@ async def cities(mode: str = "dry"):
                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
                       COALESCE(SUM(pnl), 0) as pnl
             FROM v2_positions WHERE status = 'closed' AND mode = ?
-            AND created_at >= ?
+            AND p.market_date >= ?
             GROUP BY city ORDER BY pnl DESC""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         # Open positions by city + lead
@@ -822,9 +822,9 @@ async def cities(mode: str = "dry"):
             FROM v2_positions p
             JOIN v2_orders o ON o.id = p.order_id
             WHERE p.status = 'open' AND p.mode = ?
-            AND p.created_at >= ?
+            AND p.market_date >= ?
             GROUP BY p.city""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         # Closed positions by city + lead
@@ -835,9 +835,9 @@ async def cities(mode: str = "dry"):
             FROM v2_positions p
             JOIN v2_orders o ON o.id = p.order_id
             WHERE p.status = 'closed' AND p.mode = ?
-            AND p.created_at >= ?
+            AND p.market_date >= ?
             GROUP BY p.city""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         city_data = {}
@@ -900,9 +900,9 @@ async def trades(mode: str = "dry"):
             FROM v2_positions p
             LEFT JOIN v2_orders o ON p.order_id = o.id
             WHERE p.status IN ('open', 'closed') AND p.mode = ?
-            AND p.created_at >= ?
+            AND p.market_date >= ?
             ORDER BY p.status ASC, p.market_date DESC, p.city""",
-            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
+            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
         ).fetchall()
 
         all_trades = []
