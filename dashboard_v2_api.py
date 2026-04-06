@@ -73,8 +73,9 @@ def _execution_quality(conn, mode: str) -> dict:
                 COUNT(*) as total
             FROM v2_positions p
             JOIN v2_orders o ON o.id = p.order_id
-            WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL""",
-            [mode],
+            WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL
+            AND p.created_at >= ?""",
+            [mode, DRY_EPOCH if mode == "dry" else "2000-01-01"],
         ).fetchone()
 
         total = fill_types["total"] or 1
