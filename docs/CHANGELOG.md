@@ -4,6 +4,27 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-07c] — MM Engine v1 Build (Hybrid Informed Market Making)
+
+### MM Engine (7 stories, 71 tests, 10 new files, ~5,000 lines)
+- Full build of hybrid informed market-making engine, wired into V2 as 16th async task
+- 4-agent audit (health_ops, code_audit, edge_analysis, integration_test) with 18 fixes applied
+- Key components:
+  - `v2/mm_schema.py` — 5 tables (mm_orders, mm_positions, mm_fill_log, mm_quote_log, mm_pnl_daily) + 11 indexes
+  - `v2/mm_config.py` — all MM constants, inventory limits, spread params, fee structure, TOD schedule
+  - `v2/mm_bankroll.py` — effective_mm_bankroll(), compounding, $200 floor, separate from directional
+  - `v2/analytics.py` — reusable P&L decomposition, adverse selection, fill quality, sliceable by city/tier/hour/mode
+  - `v2/mm_oms.py` — MMOrderManager, state machine (quoting/sent/filled/cancelled/resolved), inventory tracker
+  - `v2/mm_engine.py` — QuoteEngine, isotonic-calibrated bucket_probs as fair value, lean/symmetric modes, TOD sizing
+  - `v2/mm_loop.py` — 30s requote cycle, METAR surprise pull, price spike widening, circuit breaker
+  - `v2/mm_dry_sim.py` — BBO fill simulation, FIFO round-trip matching, rebate estimation
+  - `mm_dashboard_api.py` — FastAPI on port 8071, 9 endpoints, kill metrics, P&L decomposition, inventory grid
+- Wired into `v2/main.py` as peer task alongside signal_engine
+- EOD jobs: resolve dry positions + compute_daily_rollup("mm") at 00:15 UTC
+- All 44 cities active from day 1 in dry-run mode
+
+---
+
 ## [2026-04-07b] — 6 New Cities Onboarded + Trainer Bug Fix + Data Audit
 
 ### 6 New Cities Onboarded (44 total)

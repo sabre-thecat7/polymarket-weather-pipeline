@@ -1,7 +1,7 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 dry-run ACTIVE. 38 cities. Seasonal features + isotonic calibration + CQR binary sizing deployed. Post-fix: 98% WR on 54 trades. Full-year data backfill complete (NWP 461d, WU 366d). Ridge regression prevents gamma explosion. 188 open positions.
-> **Last updated**: 2026-04-05
+> **Status**: V2 dry-run ACTIVE. 44 cities. Seasonal features + isotonic calibration + CQR binary sizing deployed. MM engine wired as 16th task. Hold-to-binary + isotonic. Go-live decision Apr 13.
+> **Last updated**: 2026-04-07
 
 ---
 
@@ -34,6 +34,7 @@
 25. [Appendix A: V1 As-Built Implementation Record](#appendix-a-v1-as-built-implementation-record)
 26. [Appendix B: Phase 1 Implementation Record](#appendix-b-phase-1-implementation-record)
 27. [Appendix C: XGBoost Model Status](#appendix-c-xgboost-model-status-2026-03-20)
+28. [MM Engine Architecture](#28-mm-engine-architecture)
 
 ---
 
@@ -3487,3 +3488,52 @@ Walk-forward backtest and dry-run P&L analysis showed that neither model dominat
 - **Features**: 12 NWP forecasts + GraphCast, ensemble stats (4), lead/city/season (6), wind/precip (2), atmospheric (6), DB-derived (4: yesterday_actual, forecast_drift, avg_rolling_bias, max_abs_rolling_bias)
 - **Training**: Weekly (Sunday after WU collection). `python -m scripts.train_xgboost [--walk-forward] [--compare] [--save]`
 - **Dashboard**: "OLS vs XGBoost" tab in `dashboard_v2.py`
+
+---
+
+## 28. MM Engine Architecture
+
+> Added 2026-04-07. See `docs/STORIES.md` for full story breakdown and `docs/MARKET_MAKING_DESIGN.md` for design rationale.
+
+### Relationship to Directional
+
+The MM engine is a **peer** of `signal_engine`, not a child. Both run as independent async tasks in `v2/main.py`. They share the `Exchange` adapter and `RiskGate` for order submission, but maintain entirely separate state:
+
+- **Separate tables**: `mm_orders`, `mm_positions`, `mm_fill_log`, `mm_quote_log`, `mm_pnl_daily` (vs directional's `orders`, `positions`, `fill_log`, etc.)
+- **Separate order manager**: `MMOrderManager` (`v2/mm_oms.py`) with its own state machine (`quoting -> sent -> filled -> resolved`, plus `cancelled`/`pulled`), independent from directional OMS
+- **Separate bankroll**: `v2/mm_bankroll.py` — `effective_mm_bankroll()` with compounding and $200 floor, isolated from directional capital
+
+### Fair Value & Quoting
+
+`QuoteEngine` (`v2/mm_engine.py`) uses isotonic-calibrated `bucket_probs` from `ModelServer.predict()` as fair value. When calibration samples are sparse (<50), falls back to 70% calibrated + 30% market blend. Directional signals on the same bucket shift quotes in the signal direction (lean mode) to avoid duplicate positions.
+
+Quote modes are tagged for analytics: `symmetric`, `lean_mild`, `lean_strong`.
+
+### Risk Architecture (3 layers)
+
+1. **Inventory limits** — per-bucket $25 net, per-city $100 gross, portfolio capped at MM bankroll
+2. **Adverse selection defense** — METAR surprise >2F pulls city quotes for 10 min; price spike >5c/5min widens 2x with cooldown
+3. **Time-aware sizing** — TOD multiplier (1x overnight, 1.5x morning, 2x peak, 1x evening for next-day)
+
+Daily loss exceeding -10% of MM bankroll triggers a circuit breaker that pulls all quotes.
+
+### Reusable Analytics
+
+`v2/analytics.py` is strategy-agnostic. Functions operate on any fills/positions table via table name parameters:
+- P&L decomposition: spread_pnl (round trips), inventory_pnl (binary resolution), rebates, adverse_selection_cost
+- Fill quality: fill_rate, rt_completion_rate, toxicity_score, avg_spread_captured
+- Model quality: calibration_curve, lean_vs_symmetric, edge_vs_outcome
+- All metrics sliceable by city, tier, hour (ET), and quote_mode via `slice_by()`
+- `compute_daily_rollup(strategy, date)` writes to the strategy's pnl_daily table
+
+### Dry-Run Simulation
+
+`v2/mm_dry_sim.py` simulates fills when live BBO crosses quote levels. FIFO round-trip matching pairs opposite-side fills and books spread P&L. Single-side fills hold to binary resolution via `dry_resolver.py` (extended with `positions_table`/`orders_table` params).
+
+### Dashboard
+
+`mm_dashboard_api.py` — FastAPI on port 8071 (dark theme), 9 endpoints. Tier 1 kill metrics (fill rate, RT%, adverse selection, daily P&L, lean vs symmetric) with color-coded pass/warn/kill thresholds. P&L decomposition, fills by dimension, inventory grid, model quality.
+
+### EOD Jobs
+
+At 00:15 UTC: resolve dry MM positions via `dry_resolver`, then `analytics.compute_daily_rollup("mm")` writes to `mm_pnl_daily`.

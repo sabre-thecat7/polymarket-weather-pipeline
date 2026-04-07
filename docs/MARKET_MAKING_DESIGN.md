@@ -1,10 +1,10 @@
 # Market Making Design — Polymarket Weather Markets
 
-> **Status**: APPROVED — building dry-run this week (Apr 7-13)
+> **Status**: BUILT — dry-run active since 2026-04-07
 > **Created**: 2026-03-30 | **Updated**: 2026-04-07
 > **Depends on**: BBO history (3M rows analyzed), V2 dry-run validation (#34)
 > **Bankroll**: $2,000 separate from directional ($2,500), dynamic/compounding
-> **Target**: Dry-run all 44 cities by Apr 14, live after 7-day validation
+> **Target**: Validate dry-run through Apr 14, live after 7-day validation
 >
 > **Key decisions (Apr 7)**:
 > - Informed/hybrid MM — isotonic-calibrated `bucket_probs` as fair value, NOT symmetric
@@ -577,7 +577,7 @@ The BBO logger currently samples every 30s. For MM, we need the raw tick feed in
 
 ## 10. Implementation Waves
 
-### Wave MM1: BBO Analysis (Target: April 6)
+### Wave MM1: BBO Analysis (Target: April 6) — COMPLETE
 
 **Prerequisite**: 7 days of BBO data (Mar 30 - April 6).
 
@@ -596,7 +596,7 @@ The BBO logger currently samples every 30s. For MM, we need the raw tick feed in
 
 **Decision gate**: If median spread < 4 cents on >50% of target buckets, MM is not viable. Pivot to Kalshi where spreads may be wider.
 
-### Wave MM2: QuoteManager Dry-Run (Target: April 13)
+### Wave MM2: QuoteManager Dry-Run (Target: April 13) — COMPLETE
 
 **Build**:
 1. `v2/quote_manager.py` -- core quoting logic
@@ -615,6 +615,13 @@ The BBO logger currently samples every 30s. For MM, we need the raw tick feed in
 - Theoretical spread capture per fill
 - Theoretical daily P&L (target >$5/day)
 - Inventory patterns: does inventory stay within limits?
+
+**Implementation deviations from original design (MM1+MM2)**:
+- Separate `MMOrderManager` instead of shared OMS with `order_type` column
+- Separate `mm_positions` table instead of `origin` column on `v2_positions`
+- Reusable analytics engine (`v2/analytics.py`) instead of inline dashboard queries
+- 44 cities from day 1 (not phased 5-city rollout)
+- $2,000 bankroll (not $500)
 
 ### Wave MM3: Adverse Selection + Inventory Logic (Target: April 20)
 

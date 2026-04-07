@@ -156,7 +156,7 @@ BUILT, COLLECTING DATA. Running max is NOT a signal generator for US (US D-0 kil
 
 ---
 
-## Market Making (Priority: This Week)
+## Market Making (Dry-Run Active Since 2026-04-07)
 
 Hybrid informed MM -- quote idle buckets for spread capture, lean quotes on edge buckets.
 - Architecture: standalone module, no dependency on signal engine or models
@@ -166,6 +166,7 @@ Hybrid informed MM -- quote idle buckets for spread capture, lean quotes on edge
 - Phase 1: passive symmetric quotes on idle buckets (no model needed)
 - Phase 2: leaned quotes using model fair value (optional model input)
 - See: `docs/MARKET_MAKING_DESIGN.md` for full design
+- **MM dry-run active**: 44 cities, $2,000 bankroll, separate MMOrderManager + mm_positions table. Results will supplement the Apr 13 go-live decision.
 
 ---
 
@@ -368,9 +369,9 @@ D-0 shadow data gives us the expansion answer without contaminating the primary 
 | Scale 3 | $10,000 | 37 cities |
 | Kalshi | Split across 2 exchanges | Same-station cities only |
 
-### Phase 4: Market Making (May)
+### Phase 4: Market Making (Dry-Run Active, Live TBD)
 
-Post bid/ask on buckets where model agrees with market (earn spread). Take directional bets where model disagrees (earn edge). Maker rewards from Polymarket. See `docs/FUTURE_VERTICALS.md`.
+MM dry-run launched 2026-04-07 (44 cities, $2,000 bankroll). Post bid/ask on buckets where model agrees with market (earn spread). Take directional bets where model disagrees (earn edge). Maker rewards from Polymarket. See `docs/MARKET_MAKING_DESIGN.md` for full design.
 
 ### Ongoing Cadence
 

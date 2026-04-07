@@ -1,7 +1,7 @@
 # Phase: MM Engine v1 — Hybrid Informed Market Making
 Mode: tight
 Started: 2026-04-07
-Last updated: 2026-04-08
+Last updated: 2026-04-07
 
 Design doc: `docs/MARKET_MAKING_DESIGN.md`
 Branch: `feat/mm-engine-v1`

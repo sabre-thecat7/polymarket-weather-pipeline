@@ -13,20 +13,33 @@
 
 ## This Week (Apr 7-13) — Actionable
 
-### MM Hybrid (P0 — build this week)
+### MM Hybrid — DONE (2026-04-07)
 
-| # | Task | Blocker? | Est |
-|---|------|----------|-----|
-| MM-1 | **Architecture + MMOrderManager**: `v2/mm_engine.py` + `v2/mm_oms.py` — separate state machine, shares Exchange + RiskGate. Separate `mm_positions` + `mm_orders` tables. Dynamic bankroll ($2K, compounding). | None | 1 day |
-| MM-2 | **Informed quote engine**: isotonic-calibrated `bucket_probs` as fair value. Lean = signal direction. Symmetric when no signal. 3-layer risk (inventory/adverse selection/time-aware). | MM-1 | 1 day |
-| MM-3 | **Requote loop**: 30s base cycle + event-driven (BBO >1c, model reprice, METAR alert). `post_only=true` always. | MM-2 | 0.5 day |
-| MM-4 | **Inventory + risk**: per-bucket $25 net, per-city $100 gross, portfolio = bankroll. Daily loss -10% circuit breaker. Regional correlation caps. | MM-2 | 0.5 day |
-| MM-5 | **Dry-run MM**: simulate fills from BBO, track shadow P&L in `mm_pnl_daily`. All 44 cities. Validate 7 days. | MM-4 | 1 day |
-| MM-6 | **MM dashboard**: separate from directional. Fill rate, RT%, spread P&L, inventory, rebates, adverse selection. | MM-5 | 0.5 day |
+7 stories, 71 tests, 10 new files, ~5,000 lines. 4-agent audit with 18 fixes. Wired into `v2/main.py` as 16th task. MM dashboard on port 8071. EOD jobs: resolve + rollup at 00:15 UTC. See `docs/STORIES.md` for full story breakdown.
 
-Architecture: `mm_engine` is a **peer** of `signal_engine` — both read WS/Redis independently. Separate `MMOrderManager` (own state machine, own tables), shared `Exchange` + `RiskGate`. Dir signal on same bucket → lean MM quotes harder (no duplicate positions). Isotonic-calibrated `bucket_probs` as fair value.
+| # | Task | Status |
+|---|------|--------|
+| MM-1 | **Architecture + MMOrderManager**: `v2/mm_oms.py`, `v2/mm_schema.py`, `v2/mm_bankroll.py` | DONE |
+| MM-2 | **Informed quote engine**: `v2/mm_engine.py` — isotonic fair value, lean/symmetric modes | DONE |
+| MM-3 | **Requote loop**: `v2/mm_loop.py` — 30s cycle + event-driven triggers | DONE |
+| MM-4 | **Inventory + risk**: per-bucket $25 net, per-city $100 gross, -10% circuit breaker | DONE |
+| MM-5 | **Dry-run MM**: `v2/mm_dry_sim.py` — BBO fill sim, RT matching, all 44 cities | DONE |
+| MM-6 | **MM dashboard**: `mm_dashboard_api.py` — port 8071, fill rate, RT%, P&L, inventory | DONE |
+| MM-W | **Wiring**: v2/main.py integration as 16th async task, EOD resolve + rollup | DONE |
 
-**Fee-aware**: 0% maker + 25% taker rebate = negative cost. Quote tight (65% of spread), all 44 cities. `post_only=true` always (5% taker fee = death). Position for future liquidity rewards program (>85% uptime).
+### MM Engine Deferred Items (low priority, from 4-agent audit)
+
+| # | Item | Severity | Notes |
+|---|------|----------|-------|
+| MM-D1 | DST: analytics hour slicer hardcoded -4h (EDT only), off by 1h Nov-Mar | Low | Only affects hour-dimension analytics |
+| MM-D2 | Redis pipeline: O(N) round trips per city per cycle in `mm_loop._get_city_bbo` | Low | Perf, not correctness |
+| MM-D3 | Dashboard XSS: innerHTML with unescaped DB values | Low | Controlled data, internal dashboard only |
+| MM-D4 | Dashboard 500s: no global exception handler, raw stack traces on DB error | Low | Internal dashboard only |
+| MM-D5 | `_mid_history` leak: keys for resolved markets never cleaned (restart clears) | Low | Memory, bounded by cycle count |
+| MM-D6 | Spike shares: widened price doesn't recalculate shares (minor P&L skew in dry-run) | Low | Dry-run only |
+| MM-D7 | API limit param: `/api/mm/fills?limit=999999` unbounded | Low | Internal dashboard only |
+| MM-D8 | `local_hour`: listed in `slice_by` docstring but not implemented as dimension | Low | Analytics gap |
+| MM-D9 | Monotonic clock: cooldown timers use `time.time()` instead of `time.monotonic()` | Low | NTP jump risk, unlikely |
 
 ### Directional Validation (P0 — runs in parallel)
 
