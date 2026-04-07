@@ -302,8 +302,8 @@ V1 is a single-process batch system. `scheduler.py` runs APScheduler with fixed 
 │  Cron 8-12 ET ──→ hrrr_morning       ──→ SQLite (order_log)        │
 │                                                                      │
 │  All collectors are synchronous (httpx sync client).                │
-│  All writes go to a single SQLite DB (WAL mode).                    │
-│  All reads come from the same SQLite DB.                            │
+│  All writes go to 3 tier SQLite DBs via db_router (WAL mode).      │
+│  All reads route through db_router.get_conn(tier).                  │
 │                                                                      │
 │  Model fitting happens inside the autoexec loop (blocking).          │
 │  Signal generation reads market_snapshots from SQLite.               │
@@ -987,17 +987,18 @@ Current:     WAL mode allows concurrent reads, so readers never block writers
 #### 3. DB Size Growth
 
 ```
-Risk level:  MEDIUM (5GB and growing)
-Trigger:     market_snapshots grows ~700K rows/day = ~200MB/day
+Risk level:  LOW (mitigated by 3-tier split + archive)
+Trigger:     market_ts.db grows ~200MB/day (market_snapshots + bbo_history)
 Symptom:     Queries slow, backup takes too long, disk fills
-Current:     No archival or cleanup. DB will hit 20GB in ~3 months.
+Current:     Archived to gzip CSV + per-tier retention. trading.db and weather.db stable.
 ```
 
-**Scaling path**:
-- Archive market_snapshots older than 30 days to a separate file
-- Keep nwp_forecasts, order_log, v2_orders permanent (small)
-- Automated backup every 6h (see WAVE7_DESIGN.md #35)
-- Monitor: `PRAGMA page_count * PRAGMA page_size` for actual size
+**Scaling path** (implemented):
+- Archive: gzip CSV to `data/archive/`, retention: snapshots 14d, raw 7d, BBO 30d
+- Backup: 3 daily + 2 weekly, gzip compressed, per-tier schedules
+- trading.db + weather.db stay small (no archive needed)
+- market_ts.db: archive + VACUUM keeps it bounded
+- Monitor: `PRAGMA page_count * PRAGMA page_size` for actual size per tier
 
 #### 4. Connection Churn
 
@@ -3195,7 +3196,7 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 3. Monitor 24h
 4. V2 is production
 
-**Rollback**: At any phase, kill V2 → restart V1 scheduler.py. Both write to same SQLite.
+**Rollback**: At any phase, kill V2 → restart V1 scheduler.py. Both use db_router (3 tier DBs).
 
 ---
 

@@ -33,7 +33,7 @@ Run a health check on the V2 weather trading pipeline.
 ## Models + Training
 
 7. **XGB daily warm-start**: Check if today's warm-start ran (should trigger ~08:15 UTC Mon-Sat):
-   `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); [print(f'{r[0]}: version={r[1]}, N={r[2]}, updated={r[3]}') for r in conn.execute('SELECT id, model_version, n_samples, last_updated FROM xgb_calibration_state')]"`
+   `python -c "from db_router import get_conn; conn=get_conn('trading'); [print(f'{r[0]}: version={r[1]}, N={r[2]}, updated={r[3]}') for r in conn.execute('SELECT id, model_version, n_samples, last_updated FROM xgb_calibration_state')]"`
    - US + INTL models should show today's date if warm-start ran
    - If stale (yesterday or older on a weekday): check `grep "warm-start" logs/v2_error.log | tail -5`
    - Manual trigger: `python -c "from v2.model_trainer import _fit_xgb_warm_start; print(_fit_xgb_warm_start())"`
@@ -42,7 +42,8 @@ Run a health check on the V2 weather trading pipeline.
 10. **Isotonic bucket calibration** (replaced conformal OLS):
     ```
     python -c "
-    import sqlite3; conn=sqlite3.connect('data/weather_trading.db')
+    from db_router import get_conn
+    conn = get_conn('trading')
     for r in conn.execute('SELECT signal_source, COUNT(*) as n FROM bucket_calibration_state GROUP BY signal_source').fetchall():
         print(f'  {r[0]}: {r[1]} calibrations')
     print()
@@ -61,7 +62,7 @@ Run a health check on the V2 weather trading pipeline.
 ## Position Management + ExitMonitor
 
 11. **Trailing TP status**:
-    `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); print('Trailing:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE tp_activated=1 AND status=\"open\"').fetchone()[0]); print('Armed:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE tp_activation IS NOT NULL AND tp_activated=0 AND status=\"open\"').fetchone()[0]); print('Hold:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE exit_strategy=\"hold\" AND status=\"open\"').fetchone()[0])"`
+    `python -c "from db_router import get_conn; conn=get_conn('trading'); print('Trailing:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE tp_activated=1 AND status=\"open\"').fetchone()[0]); print('Armed:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE tp_activation IS NOT NULL AND tp_activated=0 AND status=\"open\"').fetchone()[0]); print('Hold:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE exit_strategy=\"hold\" AND status=\"open\"').fetchone()[0])"`
 12. **ExitMonitor**: `grep "ExitMonitor" logs/v2_error.log | tail -5` — should show stats every 5 min (checks, activations, exits, queue depth).
 13. **Position resolver**: `grep "Position resolver\|price resolved\|TRAILING TP" logs/v2_error.log | tail -10`
 
