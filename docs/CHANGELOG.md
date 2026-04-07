@@ -4,6 +4,31 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-07b] — 6 New Cities Onboarded + Trainer Bug Fix + Data Audit
+
+### 6 New Cities Onboarded (44 total)
+- Amsterdam (EHAM, NL), Busan (RKPK, KR), Helsinki (EFHK, FI), Jakarta (WIII, ID), Kuala Lumpur (WMKK, MY), Panama City (MPTO, PA)
+- All international, °C, 9 NWP models each, T4 allocation (0.01)
+- ERA5: 142K rows (23.7K per city, 65 years), NWP: ~4.5K rows (90 days), WU: 87-90 days
+- Atmospheric: 87-98% coverage after full backfill
+- All 6 generating signals and placing dry orders within minutes of onboarding
+- Config allocations rebalanced to 1.000 (trimmed London, Paris, Chicago, Munich, Miami, Singapore, Atlanta)
+
+### Bug Fixes
+- **Trainer crash loop**: `is_retrain_day` referenced outside its `if XGB_TRAINING_ENABLED` block — moved assignment before the branch. Was crashing every ~55 min since process start.
+- **WU backfill writing to monolithic DB**: `scripts/backfill_wu.py` used `sqlite3.connect(config.DB_PATH)` instead of `get_conn("weather")`. Fixed + migrated 537 rows to weather.db.
+- **ERA5 station name aliases**: Dallas (KDAL vs KDFW), London (EGLC vs EGLL), Seoul (RKSI vs RKSS) — ERA5 stored under different ICAO than config `primary_station`. Created alias rows.
+- **Milan atmospheric**: backfilled to 62% (structural ceiling — 6/16 models don't provide atmospheric vars)
+
+### Data Audit (all 44 cities verified)
+- 44/44 ERA5 (23.7K+ rows), NWP (4.5K-611K), WU (87-367 days)
+- Atmospheric: 87-98% (new INTL), 71-73% (US — HRRR/NBM ceiling), 78-94% (established INTL)
+- Collectors: 44/44 forecast, ensemble, station, market
+- Trainer: 44/44 fitted, zero crashes post-fix
+- XGB backtest batch: `--cities` flag added for targeted runs
+
+---
+
 ## [2026-04-07a] — Kalshi Data Pipeline + Forecast Collector Fix
 
 ### Kalshi Data Collection (no trading — data only)

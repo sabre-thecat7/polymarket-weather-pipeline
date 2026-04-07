@@ -197,8 +197,9 @@ def main():
     parser.add_argument("--compare", action="store_true", help="Compare WU vs station_daily")
     args = parser.parse_args()
 
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    from db_router import get_conn
+
+    conn = get_conn("weather")
     conn.row_factory = sqlite3.Row
     init_wu_table(conn)
 

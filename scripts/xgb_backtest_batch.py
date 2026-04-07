@@ -117,6 +117,14 @@ def _save_xgb_results(results):
 
 
 def main():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cities", nargs="+", help="Run only these cities (default: all)")
+    args = parser.parse_args()
+
+    city_list = args.cities if args.cities else ALL_CITIES
+
     from scripts.backtester import run_backtest
 
     os.makedirs("logs", exist_ok=True)
@@ -128,22 +136,22 @@ def main():
 
     progress = {
         "started": datetime.now().isoformat(),
-        "total": len(ALL_CITIES),
+        "total": len(city_list),
         "completed": 0,
         "cities": {},
     }
 
     print("=== XGB Walk-Forward Backtest ===")
     print(f"Started: {datetime.now().isoformat()}")
-    print(f"Cities: {len(ALL_CITIES)}")
+    print(f"Cities: {len(city_list)}")
     print(f"Progress: {PROGRESS_FILE}")
     print()
 
     all_results = []
     total_start = time.time()
 
-    for i, city in enumerate(ALL_CITIES, 1):
-        print(f"[{i}/{len(ALL_CITIES)}] {city}...", flush=True)
+    for i, city in enumerate(city_list, 1):
+        print(f"[{i}/{len(city_list)}] {city}...", flush=True)
         city_start = time.time()
 
         try:

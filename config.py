@@ -952,6 +952,133 @@ CITIES = {
         "trade_enabled": True,  # onboarded 2026-03-30, T3
         "stations": {},
     },
+    # ── New cities (2026-04-07) ──────────────────────────────────────
+    "Amsterdam": {
+        "lat": 52.31,
+        "lon": 4.77,
+        "tz": "Europe/Amsterdam",
+        "temperature_unit": "celsius",
+        "primary_station": "EHAM",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-07, T4
+        "stations": {},
+    },
+    "Busan": {
+        "lat": 35.18,
+        "lon": 128.94,
+        "tz": "Asia/Seoul",
+        "temperature_unit": "celsius",
+        "primary_station": "RKPK",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-07, T4
+        "stations": {},
+    },
+    "Helsinki": {
+        "lat": 60.32,
+        "lon": 24.97,
+        "tz": "Europe/Helsinki",
+        "temperature_unit": "celsius",
+        "primary_station": "EFHK",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-07, T4
+        "stations": {},
+    },
+    "Jakarta": {
+        "lat": -6.13,
+        "lon": 106.65,
+        "tz": "Asia/Jakarta",
+        "temperature_unit": "celsius",
+        "primary_station": "WIII",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-07, T4
+        "stations": {},
+    },
+    "Kuala Lumpur": {
+        "lat": 3.13,
+        "lon": 101.55,
+        "tz": "Asia/Kuala_Lumpur",
+        "temperature_unit": "celsius",
+        "primary_station": "WMKK",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-07, T4
+        "stations": {},
+    },
+    "Panama City": {
+        "lat": 9.07,
+        "lon": -79.38,
+        "tz": "America/Panama",
+        "temperature_unit": "celsius",
+        "primary_station": "MPTO",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-07, T4
+        "stations": {},
+    },
 }
 
 # Backward-compatible: KLGA coordinates and flat STATIONS dict
@@ -1056,21 +1183,21 @@ GAMMA_API = "https://gamma-api.polymarket.com"
 # Derived from walk-forward D-0 backtest (2026-03-12, 7113 predictions).
 # Tiers based on hit rate + MAE. Sum = 1.00.
 CITY_ALLOCATIONS = {
-    # Rebalanced 2026-03-31 (38 cities, sum=1.00). Tiers: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
+    # Rebalanced 2026-04-07 (44 cities, sum=1.00). Tiers: T1 ≥8%, T2 ≥5%, T3 ≥3%, T4 <3%.
     # Trimmed losing cities (London, Paris, Miami, Chicago, Munich) and Singapore.
     # T2 — High conviction
     "Shanghai": 0.06,  # PF 5.33, +$423 V2 P&L
-    "London": 0.05,  # PF 0.15 — kill candidate, trimmed from 0.06
-    "Paris": 0.05,  # PF 0.29 — kill candidate, trimmed from 0.06
+    "London": 0.04,  # PF 0.15 — kill candidate, trimmed from 0.05
+    "Paris": 0.04,  # PF 0.29 — kill candidate, trimmed from 0.05
     "Dallas": 0.05,  # PF 3.13, +$246 V2 P&L
     "NYC": 0.05,  # PF 1.43, +$134 V2 P&L
     # T3 — Standard
     "Hong Kong": 0.04,  # PF 4.48, +$264 V2 P&L
     "Toronto": 0.03,  # PF 2.23, +$142 V2 P&L
-    "Chicago": 0.03,  # PF 0.60, trimmed from 0.04
-    "Munich": 0.03,  # PF 0.54, trimmed from 0.04
+    "Chicago": 0.02,  # PF 0.60, trimmed from 0.03
+    "Munich": 0.02,  # PF 0.54, trimmed from 0.03
     "Tel Aviv": 0.03,  # PF 2.94, +$80 V2 P&L
-    "Miami": 0.03,  # PF 0.18 — kill candidate, trimmed from 0.04
+    "Miami": 0.02,  # PF 0.18 — kill candidate, trimmed from 0.03
     "Istanbul": 0.03,  # 100% backtest HR, 12 models, T3
     "Mexico City": 0.03,  # 100% backtest HR, 11 models, T3
     "Moscow": 0.03,  # 100% backtest HR, 12 models, T3 — new 2026-03-30
@@ -1097,8 +1224,15 @@ CITY_ALLOCATIONS = {
     "Chongqing": 0.02,
     "Shenzhen": 0.02,
     "Wuhan": 0.02,
-    "Singapore": 0.01,  # PF -10%, trimmed from 0.02
-    "Atlanta": 0.01,  # watchlist
+    "Singapore": 0.005,  # PF -10%, near-kill
+    "Atlanta": 0.005,  # watchlist, near-kill
+    # New cities (2026-04-07)
+    "Amsterdam": 0.01,  # new INTL, T4, onboarded 2026-04-07
+    "Busan": 0.01,  # new INTL, T4, onboarded 2026-04-07
+    "Helsinki": 0.01,  # new INTL, T4, onboarded 2026-04-07
+    "Jakarta": 0.01,  # new INTL, T4, onboarded 2026-04-07
+    "Kuala Lumpur": 0.01,  # new INTL, T4, onboarded 2026-04-07
+    "Panama City": 0.01,  # new INTL, T4, onboarded 2026-04-07
 }
 
 # ── Hemisphere classification (seasonal bias correction) ─────────
@@ -1139,8 +1273,13 @@ HEMISPHERE = {
         "Istanbul",
         "Mexico City",
         "Moscow",
+        "Amsterdam",
+        "Busan",
+        "Helsinki",
+        "Kuala Lumpur",
+        "Panama City",
     ],
-    "SH": ["Buenos Aires", "Sao Paulo", "Wellington"],
+    "SH": ["Buenos Aires", "Jakarta", "Sao Paulo", "Wellington"],
     "EQ": ["Singapore"],
 }
 # Derived lookup: city → hemisphere
@@ -1202,6 +1341,13 @@ WU_COUNTRY_CODES = {
     "LTBA": "TR",  # Istanbul Ataturk (WU resolution source — LTFM not in WU)
     "MMMX": "MX",  # Mexico City Benito Juárez
     "UUWW": "RU",  # Moscow Vnukovo
+    # New cities (2026-04-07)
+    "EHAM": "NL",  # Amsterdam Schiphol
+    "RKPK": "KR",  # Busan Gimhae
+    "EFHK": "FI",  # Helsinki Vantaa
+    "WIII": "ID",  # Jakarta Soekarno-Hatta
+    "WMKK": "MY",  # Kuala Lumpur KLIA
+    "MPTO": "PA",  # Panama City Tocumen
 }
 
 

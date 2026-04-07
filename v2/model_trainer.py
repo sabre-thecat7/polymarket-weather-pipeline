@@ -484,10 +484,11 @@ async def trainer_loop(redis, bus, model_server=None):
 
         now = datetime.now(timezone.utc)
 
+        is_retrain_day = now.weekday() == _XGB_RETRAIN_DAY
+
         if not v2cfg.XGB_TRAINING_ENABLED:
             log.debug("XGB training disabled (V2_XGB_TRAINING=false)")
         else:
-            is_retrain_day = now.weekday() == _XGB_RETRAIN_DAY
             already_retrained_today = (
                 last_xgb_retrain is not None and last_xgb_retrain.date() == now.date()
             )

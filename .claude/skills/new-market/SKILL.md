@@ -33,18 +33,14 @@ Onboard a new city for the polymarket weather trading system. This skill handles
 
 4. **Backfill historical data (3 steps — all required)**
 
-   **RATE LIMITING — CRITICAL**: All backfill steps use Open-Meteo APIs which enforce
-   rate limits (429 Too Many Requests). When onboarding multiple cities:
-   - Run ONE city at a time per API endpoint
-   - Wait **30 seconds** between cities for the same API
-   - Wait **60 seconds** between different API endpoints (ERA5 archive vs forecast vs atmospheric)
-   - If 429 error occurs, wait **2 minutes** before retrying
-   - Never parallelize API calls across cities — sequential only
-   - For batch onboarding (5+ cities), use a shell loop with `sleep 30`:
+   **RATE LIMITING**: We have Open-Meteo **Professional tier** (`customer-api.open-meteo.com`).
+   Rate limits are generous — no need for aggressive throttling between cities.
+   - Can run cities sequentially without sleep between them
+   - If 429 error occurs (rare on Pro), wait **30 seconds** before retrying
+   - Batch onboarding is straightforward:
      ```bash
      for city in "City1" "City2" "City3"; do
          python -m scripts.backfill_era5 --city "$city"
-         sleep 30
      done
      ```
 
@@ -55,7 +51,7 @@ Onboard a new city for the polymarket weather trading system. This skill handles
    - Uses Open-Meteo Previous Runs API to fetch historical forecasts (up to 92 days)
    - Inserts into `nwp_forecasts` table with proper schema (high_f, high_c, etc.)
    - Fetches station observations from Open-Meteo Historical API for actuals
-   - **Wait 60s before Step 4b** (different API endpoint, shared rate limit)
+   - Professional tier: proceed directly to Step 4b (no wait needed)
 
    **Step 4b: ERA5 climatology (REQUIRED — model won't predict without it)**
    ```python
@@ -65,7 +61,6 @@ Onboard a new city for the polymarket weather trading system. This skill handles
    - Stored in `station_daily` with `source='era5'` and station `{ICAO}_ERA5`
    - Without ERA5, `climatological_prior()` raises RuntimeError → ALL predictions fail silently
    - ~23,742 rows per city, single API call
-   - **Wait 30s before next city, 60s before Step 4c**
 
    **Step 4c: Atmospheric data (REQUIRED — XGB unusable without it)**
    ```python
@@ -75,7 +70,6 @@ Onboard a new city for the polymarket weather trading system. This skill handles
    - Updates existing `nwp_forecasts` rows with atmospheric columns
    - Without this, XGB has ~15% feature coverage (vs 76%+ for existing cities)
    - Slower than other backfills — fetches per-model per-date-range
-   - **Wait 30s between cities**
 
    **Step 4d: WU daily temps**
    ```python
@@ -89,12 +83,14 @@ Onboard a new city for the polymarket weather trading system. This skill handles
    **Backfill verification (run after all 4 steps):**
    ```python
    python3 -c "
+   import sys; sys.path.insert(0, '.')
    from db_router import get_conn
    city = 'CityName'
    wconn = get_conn('weather')
    nwp = wconn.execute('SELECT COUNT(*) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0]
-   era5 = wconn.execute(\"SELECT COUNT(*) FROM station_daily WHERE station LIKE ? AND source='era5'\", [f'%_ERA5']).fetchone()[0]
-   atmo = wconn.execute('SELECT SUM(CASE WHEN shortwave_radiation_sum IS NOT NULL THEN 1 ELSE 0 END)*100.0/COUNT(*) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0] or 0
+   era5_station = city.upper().replace(' ', '_') + '_ERA5'  # e.g. AMSTERDAM_ERA5
+   era5 = wconn.execute(\"SELECT COUNT(*) FROM station_daily WHERE station=? AND source='era5'\", [era5_station]).fetchone()[0]
+   atmo = wconn.execute('SELECT SUM(CASE WHEN shortwave_radiation_sum IS NOT NULL THEN 1 ELSE 0 END)*100.0/NULLIF(COUNT(*),0) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0] or 0
    wu = wconn.execute('SELECT COUNT(*) FROM wu_daily WHERE city=?', [city]).fetchone()[0]
    print(f'NWP: {nwp} rows | ERA5: {era5} rows | Atmospheric: {atmo:.0f}% | WU: {wu} days')
    status = 'READY' if nwp > 1000 and era5 > 20000 and atmo > 70 and wu > 30 else 'INCOMPLETE'
