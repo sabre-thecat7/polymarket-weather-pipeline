@@ -57,8 +57,15 @@ def _bucket_contains_temp(bucket: str, temp: float) -> bool:
     return False
 
 
-def resolve_v2_dry_positions(target_date: str | None = None, mode: str = "dry") -> dict:
-    """Resolve open V2 dry-run positions.
+def resolve_v2_dry_positions(
+    target_date: str | None = None,
+    mode: str = "dry",
+    positions_table: str = "v2_positions",
+    orders_table: str = "v2_orders",
+) -> dict:
+    """Resolve open dry-run positions against actual outcomes.
+
+    Works with both directional (v2_positions) and MM (mm_positions/mm_orders).
 
     Returns dict with counts: {resolved, polymarket, wu, skipped, errors}.
     """
@@ -77,8 +84,8 @@ def resolve_v2_dry_positions(target_date: str | None = None, mode: str = "dry") 
         SELECT p.id, p.order_id, p.city, p.market_date, p.bucket, p.side,
                p.entry_price, p.shares, p.cost_basis, p.status,
                o.condition_id
-        FROM v2_positions p
-        JOIN v2_orders o ON p.order_id = o.id
+        FROM {positions_table} p
+        JOIN {orders_table} o ON p.order_id = o.id
         WHERE p.mode = ? AND p.status = 'open'
           {date_filter}
         ORDER BY p.market_date
@@ -189,7 +196,7 @@ def resolve_v2_dry_positions(target_date: str | None = None, mode: str = "dry") 
 
         try:
             conn.execute(
-                """UPDATE v2_positions
+                f"""UPDATE {positions_table}
                 SET status = 'closed', exit_price = ?, exit_ts = ?,
                     pnl = COALESCE(pnl, 0) + ?, resolution_source = ?, updated_at = ?
                 WHERE id = ? AND status = 'open'""",
