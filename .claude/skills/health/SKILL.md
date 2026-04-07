@@ -6,6 +6,17 @@ user-invocable: true
 
 Run a health check on the V2 weather trading pipeline.
 
+## DB Split Health
+
+0. **Verify split DBs exist and are being written to**:
+   ```
+   ls -lh data/trading.db data/weather.db data/market_ts.db
+   python -c "from db_router import get_conn, is_split; print(f'Split: {is_split()}')"
+   ```
+   - All 3 files should exist with non-zero size. `is_split()` should return `True`.
+   - **No writes to monolithic DB**: `lsof data/weather_trading.db` — should show NO open file handles (read-only archive). If processes hold it open, they still use the old `config.DB_PATH` directly instead of `db_router.get_conn()`.
+   - **Tier sizes**: trading ~200MB, weather ~8GB, market_ts ~2-5GB.
+
 ## V2 Process Health
 
 1. **Process + CPU**: `ps aux | grep v2.main | grep -v grep` — should be <5% idle. 14 tasks expected.
@@ -15,9 +26,9 @@ Run a health check on the V2 weather trading pipeline.
 ## Signals + Orders
 
 4. **Signal freshness**: Latest signal should be <5 min old. Check:
-   `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); print('Latest signal:', conn.execute('SELECT MAX(ts) FROM v2_signals').fetchone()[0][:19]); print('Latest order:', conn.execute('SELECT MAX(created_at) FROM v2_orders WHERE mode=\"dry\" AND status=\"filled\"').fetchone()[0][:19])"`
+   `python -c "from db_router import get_conn; conn=get_conn('trading'); print('Latest signal:', conn.execute('SELECT MAX(ts) FROM v2_signals').fetchone()[0][:19]); print('Latest order:', conn.execute('SELECT MAX(created_at) FROM v2_orders WHERE mode=\"dry\" AND status=\"filled\"').fetchone()[0][:19])"`
 5. **Orders today**: `curl -s http://localhost:8070/api/summary | python3 -m json.tool` — check orders_today, rejected_today, P&L, WR, PF.
-6. **Rejections**: If rejected_today > 0, check why: `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); [print(r) for r in conn.execute('SELECT city, bucket, side, edge FROM v2_orders WHERE status=\"rejected\" AND DATE(created_at)=date(\"now\") LIMIT 10').fetchall()]"`
+6. **Rejections**: If rejected_today > 0, check why: `python -c "from db_router import get_conn; conn=get_conn('trading'); [print(r) for r in conn.execute('SELECT city, bucket, side, edge FROM v2_orders WHERE status=\"rejected\" AND DATE(created_at)=date(\"now\") LIMIT 10').fetchall()]"`
 
 ## Models + Training
 

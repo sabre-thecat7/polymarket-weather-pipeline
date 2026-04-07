@@ -904,19 +904,44 @@ HOT PATH (Redis, <1ms):                    COLD PATH (SQLite, 1-10ms):
   Trailing TP reads current market           Validation scripts
 ```
 
-### SQLite (Source of Truth)
+### SQLite (Source of Truth) — 3-Tier Split
 
-Single WAL-mode database: `data/weather_trading.db` (~5GB).
+As of 2026-04-06, the monolithic `weather_trading.db` is replaced by three
+purpose-built databases, each in WAL mode:
+
+| Tier | File | Size | Contents |
+|------|------|------|----------|
+| **trading** | `data/trading.db` | 94 MB | orders, positions, signals, calibration, equity |
+| **weather** | `data/weather.db` | 4.2 GB | nwp_forecasts, station_daily, wu_daily, ensemble |
+| **market** | `data/market_ts.db` | 30 GB | market_snapshots, bbo_history, raw_responses |
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│  db_router.py — get_conn(tier)                                     │
+│                                                                    │
+│  "trading"  ──→  data/trading.db     (94 MB, fast queries)        │
+│  "weather"  ──→  data/weather.db     (4.2 GB, model training)     │
+│  "market"   ──→  data/market_ts.db   (30 GB, time-series bulk)    │
+│                                                                    │
+│  Cross-tier JOINs: automatic ATTACH in router                      │
+│  e.g. ATTACH 'data/weather.db' AS weather — then JOIN across DBs  │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+**Connection routing**: `db_router.get_conn(tier)` returns a connection to the
+correct file. All 25+ modules import `get_conn` instead of raw `sqlite3.connect`.
+Cross-tier JOINs (e.g., signal engine reading forecasts + snapshots) use SQLite
+ATTACH, handled automatically by the router.
 
 **Write path**: Every write sets `PRAGMA busy_timeout=5000` to handle contention.
 No connection pooling — each operation opens/closes its own connection.
 
-**Current writers**: V1 scheduler (collectors + autoexec) + V2 process
-(collectors + signal engine + OMS + position manager + model trainer).
+**Current writers**: V2 process (collectors + signal engine + OMS + position
+manager + model trainer). Each tier has at most 1-2 concurrent writers.
 
-**Concurrency model**: WAL mode allows unlimited concurrent readers + one writer
-at a time. Multiple writers serialize via SQLite's internal lock with busy_timeout
-as the retry window. Works for 2 writers (V1 + V2); breaks at 3+ sustained writers.
+**Concurrency model**: WAL mode per DB allows unlimited concurrent readers + one
+writer at a time per file. Splitting into 3 files means 3 independent write locks,
+reducing contention vs the old monolithic DB.
 
 ### Redis (Hot Cache)
 

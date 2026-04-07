@@ -64,6 +64,7 @@ TIER_TABLES: dict[str, list[str]] = {
         "nws_daily",
         "ensemble_forecasts",
         "model_calibration",
+        "era5_daily",
     ],
     "market": [
         "market_snapshots",
