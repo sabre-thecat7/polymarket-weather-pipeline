@@ -4,17 +4,24 @@
 
 ---
 
-## Current Strategy (Strategy G + Hold-to-Binary)
+## Current Strategy (Strategy J + Hold-to-Binary)
 
 | Component | Setting | Status |
 |---|---|---|
-| Routing | OLS for US, XGB for INTL | Live |
-| XGB filter | Top 8 per city-date by \|edge\|, min 3% edge | Live |
-| Trailing TP | 3 segments: yes_edge_5_10 (3x), yes_lotto_tail (8x), no_core (1.5x) | Live |
+| Model | OLS primary, all segments. XGB shadow. | Live |
+| Isotonic calibration | OLS=73, XGB=53 (PK fix 2026-04-06) | Live |
+| Exit strategy | **Hold-to-binary** (`TP_EXECUTE_SELLS=False`) | Live |
+| TP shadow | ExitMonitor tracks activations/peaks, logs shadow events | Collecting |
 | Price resolution | Close winners at >=97% market price | Live |
-| H2P cap | 36 hours max | Live |
-| SL | **REMOVED** — every SL variant negative on 5.5M snapshots | Removed |
-| Budget | 80% portfolio cap, 30/70 D-0/D-1 split, per-lead position caps (D-0: 150, D-1: 200) | Live |
+| SL | **REMOVED** — destroys value on binary markets | Removed |
+| CQR | **DROPPED** — zero effect in backtest (2.5% flagged) | Removed |
+| D-0 US | **KILLED** (Gate 1, PF 0.48 raw). Shadow collecting. | Shadow |
+| D-0 INTL | Noon-gated only | Live |
+| D-1 | Primary trading lead | Live |
+| D-2 | **Shadow only** (enabled 2026-04-06, PF 1.71 backtest) | Shadow |
+| H2P cap | 36h trading, 60h D-2 shadow | Live |
+| Budget | 80% portfolio cap, $5K bankroll, compounding | Live |
+| DB | 3-tier split: trading.db / weather.db / market_ts.db | Live |
 
 ### Live Execution Rules
 
@@ -278,6 +285,43 @@ Also on April 6: CQR promotion decision, BBO backtest (AdaptiveLimit fill simula
 | Stale orders on restart | Cancel-all-open on V2 startup |
 | Wrong resolution (WU API fails) | Fallback to METAR running max -> market price |
 | Bug in live code | 13 audit rounds, 30 bugs fixed |
+
+---
+
+## Dry Run Validation Strategy (Apr 7 → Apr 13)
+
+**Principle**: Validate one variable at a time. Don't mix D-0/D-2 enablement with
+isotonic + hold-to-binary validation in the same window.
+
+```
+NOW → Apr 13 (go-live decision):
+  D-1: TRADE (dry run)    ← validate isotonic + hold-to-binary
+  D-0: SHADOW (collect)   ← signals log to v2_signals, no orders
+  D-2: SHADOW (collect)   ← signals log to v2_signals, no orders
+
+Apr 13 analysis:
+  1. Evaluate D-1 dry run P&L (the clean signal)
+     Target: PF > 1.5 sustained across 6+ resolved dates
+  2. Simulate D-0 returns from shadow signals + actual WU resolutions
+  3. Simulate D-2 returns from shadow signals + actual WU resolutions
+  4. Decide: enable D-0/D-2 for live, or keep D-1 only
+
+Post go-live expansion:
+  Week 1: D-1 only ($5K, all cities)
+  Week 2: Enable INTL D-0 if shadow validates (PF > 1.3)
+  Week 3: Enable US D-0 if shadow validates (PF > 1.5)
+  Week 4: Enable D-2 if shadow validates (PF > 1.3)
+```
+
+**D-0 backtest context** (OLS + Isotonic, Mar 2026+):
+- D-0 ALL: 1,288 trades, PF 1.74, +$10,629 — looks strong with isotonic
+- D-0 US: PF 1.82, +$3,225 — was PF 0.48 without isotonic (the kill decision)
+- D-0 INTL: PF 1.71, +$7,404
+- But: backtest ≠ live. Shadow data will confirm if isotonic edge holds in production.
+
+**Why not enable D-0 now?** The dry run validates D-1 isotonic + hold-to-binary. Adding
+D-0 mixes two variables. On Apr 13, we need a clean answer: "does isotonic + hold work?"
+D-0 shadow data gives us the expansion answer without contaminating the primary validation.
 
 ---
 
