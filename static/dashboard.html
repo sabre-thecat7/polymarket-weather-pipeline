@@ -220,7 +220,14 @@
     <!-- P&L by City (full width) -->
     <div class="mb-6">
         <div class="card p-4">
-            <div class="card-header mb-3">P&L by City</div>
+            <div class="flex items-center gap-3 mb-3">
+                <div class="card-header">P&L by City</div>
+                <div class="flex gap-1 text-xs">
+                    <button onclick="sortCities('pnl')" class="px-2 py-0.5 rounded bg-indigo-600 text-white city-sort-btn" data-sort="pnl">P&L</button>
+                    <button onclick="sortCities('city')" class="px-2 py-0.5 rounded bg-dark-700 text-slate-400 city-sort-btn" data-sort="city">City</button>
+                    <button onclick="sortCities('source')" class="px-2 py-0.5 rounded bg-dark-700 text-slate-400 city-sort-btn" data-sort="source">Source</button>
+                </div>
+            </div>
             <div class="overflow-y-auto max-h-80">
                 <table class="w-full text-xs">
                     <thead class="text-slate-500">
@@ -788,9 +795,33 @@
         }).join('');
     }
 
+    let citySortKey = 'pnl'; // default sort by P&L
+    let citySortDir = -1; // descending (highest P&L first)
+    let lastCityData = null;
+
+    function sortCities(key) {
+        if (citySortKey === key) { citySortDir *= -1; }
+        else { citySortKey = key; citySortDir = key === 'city' || key === 'source' ? 1 : -1; }
+        document.querySelectorAll('.city-sort-btn').forEach(b => {
+            b.className = b.dataset.sort === key
+                ? 'px-2 py-0.5 rounded bg-indigo-600 text-white city-sort-btn'
+                : 'px-2 py-0.5 rounded bg-dark-700 text-slate-400 city-sort-btn';
+        });
+        if (lastCityData) updateCities(lastCityData);
+    }
+
     function updateCities(data) {
-        // Sort cities alphabetically by name
-        data.cities.sort((a, b) => a.city.localeCompare(b.city));
+        lastCityData = data;
+        // Sort by selected key
+        data.cities.sort((a, b) => {
+            if (citySortKey === 'city') return citySortDir * a.city.localeCompare(b.city);
+            if (citySortKey === 'source') {
+                const sa = Object.keys(a.sources || {}).join('');
+                const sb = Object.keys(b.sources || {}).join('');
+                return citySortDir * sa.localeCompare(sb);
+            }
+            return citySortDir * ((a.pnl || 0) - (b.pnl || 0));
+        });
         const maxPnl = Math.max(...data.cities.map(c => Math.abs(c.pnl)), 1);
         const tbody = document.getElementById('cities-body');
         tbody.innerHTML = data.cities.map(c => {
