@@ -89,12 +89,13 @@ Onboard a new city for the polymarket weather trading system. This skill handles
    **Backfill verification (run after all 4 steps):**
    ```python
    python3 -c "
-   import sqlite3; conn = sqlite3.connect('data/weather_trading.db')
+   from db_router import get_conn
    city = 'CityName'
-   nwp = conn.execute('SELECT COUNT(*) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0]
-   era5 = conn.execute(\"SELECT COUNT(*) FROM station_daily WHERE station LIKE ? AND source='era5'\", [f'%_ERA5']).fetchone()[0]
-   atmo = conn.execute('SELECT SUM(CASE WHEN shortwave_radiation_sum IS NOT NULL THEN 1 ELSE 0 END)*100.0/COUNT(*) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0] or 0
-   wu = conn.execute('SELECT COUNT(*) FROM wu_daily WHERE city=?', [city]).fetchone()[0]
+   wconn = get_conn('weather')
+   nwp = wconn.execute('SELECT COUNT(*) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0]
+   era5 = wconn.execute(\"SELECT COUNT(*) FROM station_daily WHERE station LIKE ? AND source='era5'\", [f'%_ERA5']).fetchone()[0]
+   atmo = wconn.execute('SELECT SUM(CASE WHEN shortwave_radiation_sum IS NOT NULL THEN 1 ELSE 0 END)*100.0/COUNT(*) FROM nwp_forecasts WHERE city=?', [city]).fetchone()[0] or 0
+   wu = wconn.execute('SELECT COUNT(*) FROM wu_daily WHERE city=?', [city]).fetchone()[0]
    print(f'NWP: {nwp} rows | ERA5: {era5} rows | Atmospheric: {atmo:.0f}% | WU: {wu} days')
    status = 'READY' if nwp > 1000 and era5 > 20000 and atmo > 70 and wu > 30 else 'INCOMPLETE'
    print(f'Status: {status}')
