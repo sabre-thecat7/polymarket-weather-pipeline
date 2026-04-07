@@ -1,35 +1,89 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-06
-> Status: V2 dry-run active. Hold-to-binary + isotonic calibration. Go-live decision Apr 13.
+> Updated: 2026-04-07
+> Status: V2 dry-run active. Hold-to-binary + isotonic. Go-live decision Apr 13.
+> MM hybrid prioritized — modular build this week.
 >
 > **Architecture**: 3-tier split DB (trading 94MB, weather 4.2GB, market 30GB).
 > **Strategy**: OLS + isotonic (73 cal), hold-to-binary, D-1 trades, D-0/D-2 shadow.
 > **Dry run (Apr 7+)**: 142 positions (141 open, 1W), $2,404 deployed of $5K.
-> **XGB**: training disabled, walk-forward backtest running overnight (1/38 cities).
+> **BBO**: 2.8M rows analyzed — avg spread 5.1c, 66% of buckets idle (MM opportunity).
 
-## What's Next
+---
 
-| Priority | Item | Status | ETA |
-|----------|------|--------|-----|
-| **P0** | Apr 7 positions resolve → first batch results | Waiting | Apr 8 |
-| **P0** | XGB backtest completes → analyze results | Running (1/38) | Apr 7 morning |
-| **P1** | Compress remaining backups + delete monolithic DB | After XGB done | Apr 7 |
-| **P1** | Dashboard verify (screenshot review after redesign) | Ready | Next session |
-| **P1** | D-0 shadow signal analysis (accumulate 7d) | Collecting | Apr 13 |
-| **P1** | D-2 shadow signal analysis (accumulate 7d) | Collecting | Apr 13 |
-| **P2** | BBO spread analysis (2.8M rows, 44 cities) | Data ready | This week |
-| **P2** | V1 legacy files → db_router migration | Low priority | Backlog |
-| **P3** | Kalshi integration | Pre-build design done | After go-live |
-| **P3** | Market making / BBO strategy | Pre-build design done | After BBO analysis |
-| **P3** | New city onboarding (10 cities collecting) | Data ready | After go-live |
-| **P3** | DuckDB/Parquet for market tier (Phase 4) | If market_ts > 10GB | Backlog |
+## This Week (Apr 7-13) — Actionable
+
+### MM Hybrid (P0 — build this week)
+
+| # | Task | Blocker? | Est |
+|---|------|----------|-----|
+| MM-1 | **Architecture: `v2/mm_engine.py`** — standalone module, reads BBO WebSocket, no model dependency | None | 1 day |
+| MM-2 | **Quote engine**: identify idle buckets per city-date, place symmetric bid/ask at best ± 1 tick | MM-1 | 1 day |
+| MM-3 | **Cancel/re-quote loop**: update quotes every 30s when BBO changes, cancel stale | MM-2 | 0.5 day |
+| MM-4 | **Inventory tracking**: separate table `mm_positions`, cap per bucket ($50) and per city ($500) | MM-2 | 0.5 day |
+| MM-5 | **Dry-run MM mode**: simulate fills from BBO data, track shadow P&L | MM-4 | 1 day |
+| MM-6 | **Leaned quotes (Phase 2)**: optional fair_value input from model, lean toward edge | MM-5 validated | Next week |
+
+Architecture principle: `mm_engine` is a **peer** of `signal_engine`, not a child. Both read from WebSocket/Redis independently. MM writes to `mm_positions` (separate from `v2_positions`). Separate P&L attribution.
+
+### Directional Validation (P0 — runs in parallel)
+
+| # | Task | Blocker? | ETA |
+|---|------|----------|-----|
+| V-1 | Apr 7 positions resolve → first batch P&L | Time (WU publishes) | Apr 8 |
+| V-2 | XGB backtest analysis (when batch completes) | XGB running (2/38) | Apr 7-8 |
+| V-3 | Daily P&L review + signal quality check | None | Daily |
+| V-4 | Accumulate 6+ resolved dates for go-live | Time | Apr 13 |
+
+### Infrastructure (P1 — do when convenient)
+
+| # | Task | Blocker? | Est |
+|---|------|----------|-----|
+| I-1 | Compress remaining backups + delete monolithic DB | XGB batch | After XGB |
+| I-2 | Dashboard screenshot verify | None | 10 min |
+
+---
+
+## Next Week (Apr 14-20)
+
+### If go-live passes (PF > 1.5 on Apr 13):
+
+| # | Task | Notes |
+|---|------|-------|
+| L-1 | Go live D-1 ($5K, all cities) | Flip trade_enabled |
+| L-2 | MM hybrid live (symmetric quotes on idle buckets) | mm_engine ready from this week |
+| L-3 | D-0 shadow analysis → enable INTL D-0 if PF > 1.3 | Week 2 expansion |
+| L-4 | Scale bankroll to $10-25K in tight-spread cities | Based on depth analysis |
+
+### If go-live fails:
+
+| # | Task | Notes |
+|---|------|-------|
+| F-1 | Diagnose: which cities/leads are losing? | Per-city P&L breakdown |
+| F-2 | Tighten edge filters (raise MIN_EDGE?) | If PF 1.0-1.5 |
+| F-3 | Extend dry run 1 more week | If inconclusive (<6 resolved dates) |
+
+---
+
+## Quant Backlog (from Apr 6 review)
+
+| # | Item | Value | Effort | Priority |
+|---|------|-------|--------|----------|
+| Q-1 | **Alpha decay analysis** — how fast does signal lose edge after generation? | Optimizes entry timing | Low (BBO + signals data exists) | This week |
+| Q-2 | **Cross-city correlation** — does city A's error predict city B's? | New signal source | Medium (residual correlation study) | Next week |
+| Q-3 | **Regime sizing** — size up when ensemble spread is tight (models agree) | Better sizing | Low (ensemble_spread already in data) | Next week |
+| Q-4 | **Kalshi arbitrage** — same weather, different exchange/price | Risk-free overlay | High (exchange integration) | After go-live |
+| Q-5 | **Multi-exchange MM** — MM on Kalshi + Polymarket simultaneously | 2x MM surface area | High | After Kalshi |
+| Q-6 | **Flow toxicity** — detect informed orders in BBO to avoid adverse selection | Improves MM edge | Medium (BBO pattern analysis) | After MM live |
+
+---
 
 ## Go-Live Decision (Apr 13)
 
 Target: PF > 1.5 sustained across 6+ resolved dates with isotonic + hold-to-binary.
 - D-1 dry run P&L is the primary signal
 - D-0/D-2 shadow simulation informs expansion
+- MM dry-run data supplements the decision (spread capture validation)
 - See `docs/STRATEGY_AND_GO_LIVE.md` for full gates and checklist
 
 ---
