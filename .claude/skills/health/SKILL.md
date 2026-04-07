@@ -79,8 +79,8 @@ Run a health check on the V2 weather trading pipeline.
 19. **METAR data freshness**: Check all 37 cities have recent METAR:
     ```python
     python -c "
-    import sqlite3; conn=sqlite3.connect('data/weather_trading.db')
-    import sys; sys.path.insert(0,'.')
+    from db_router import get_conn
+    conn = get_conn('weather')
     from config import CITIES
     stale = []
     for city, cfg in CITIES.items():
@@ -104,7 +104,8 @@ Run a health check on the V2 weather trading pipeline.
 20. **Obs data sources per city**: Verify all sources flowing:
     ```python
     python -c "
-    import sqlite3; conn=sqlite3.connect('data/weather_trading.db')
+    from db_router import get_conn
+    conn = get_conn('weather')
     sources = conn.execute('SELECT source, COUNT(*) FROM station_obs_hourly WHERE obs_time > datetime(\"now\", \"-2 hours\") GROUP BY source').fetchall()
     for s, c in sources: print(f'  {s}: {c} obs')
     "
@@ -120,7 +121,7 @@ Run a health check on the V2 weather trading pipeline.
 
 ## Kalshi / NWS Data Collection
 
-24. **NWS collector status**: `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); r=conn.execute('SELECT COUNT(DISTINCT icao), COUNT(*), MAX(date) FROM nws_daily').fetchone(); print(f'Stations: {r[0]}/20, Rows: {r[1]}, Latest: {r[2]}')"`
+24. **NWS collector status**: `python -c "from db_router import get_conn; conn=get_conn('weather'); r=conn.execute('SELECT COUNT(DISTINCT icao), COUNT(*), MAX(date) FROM nws_daily').fetchone(); print(f'Stations: {r[0]}/20, Rows: {r[1]}, Latest: {r[2]}')"`
    - Should show 20/20 stations with data within 7 days of today (NCEI has 5-7 day lag)
    - If 0 stations: run `python -m collectors.nws_collector --days 90`
 25. **NWS scheduler job**: `grep "nws_daily\|NWS daily" logs/scheduler_error.log | tail -3` — runs at 10:00 UTC daily
@@ -129,7 +130,8 @@ Run a health check on the V2 weather trading pipeline.
 27. **Divergence alert**: If building Kalshi models, verify WU vs NWS divergence hasn't changed:
    ```
    python -c "
-   import sqlite3; conn=sqlite3.connect('data/weather_trading.db')
+   from db_router import get_conn
+   conn = get_conn('weather')
    for r in conn.execute('''
        SELECT n.icao, ROUND(AVG(ABS(w.max_temp - n.max_temp)),2) as mae
        FROM nws_daily n JOIN wu_daily w ON n.date=w.date

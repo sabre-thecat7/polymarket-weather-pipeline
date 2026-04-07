@@ -198,11 +198,16 @@ Produce actionable recommendations:
 - Edge threshold adjustments
 - Ready for live / scale up? (target: PF > 1.5 sustained 2 weeks)
 
-## Key Data Sources
-- V2: `v2_orders`, `v2_positions`, `v2_signals`, `v2_fills`
-- Models: `calibration_state`, `xgb_calibration_state`, `bucket_calibration_state`
+## Key Data Sources (split DB)
+
+Data lives in 3 tier DBs. Use `from db_router import get_conn` instead of `sqlite3.connect(config.DB_PATH)`.
+
+- **trading.db** (`get_conn('trading')`): `v2_orders`, `v2_positions`, `v2_signals`, `v2_fills`, `calibration_state`, `xgb_calibration_state`, `bucket_calibration_state`, `backtest_results`, `xgb_backtest_results`
+- **market_ts.db** (`get_conn('market')`): `market_snapshots`, `bbo_history` (entry price lookups, price path analysis)
+- **weather.db** (`get_conn('weather')`): `nwp_forecasts`, `wu_daily`, `station_obs_hourly` (resolution, model evaluation)
+- Cross-tier JOINs work automatically via ATTACH (e.g., `get_conn('trading')` can still `SELECT ... FROM market_snapshots`).
 - Dashboard: http://localhost:8070/api/summary, /api/trades, /api/cities
 - Shadow filters: `grep SHADOW_FILTER logs/v2_error.log`
 - Scripts: `python scripts/xgb_ab_comparison.py`
 - Bankroll: $5K (config.BANKROLL), V2_COMPOUNDING=True
-- DRY_EPOCH_DATE: '2026-04-06' (clean slate)
+- DRY_EPOCH_DATE: '2026-04-07' (clean slate)

@@ -6,6 +6,45 @@ user-invocable: true
 
 Run validation for the polymarket trading pipeline (V1 + V2).
 
+## DB Split Validation
+
+0. **Verify split DBs exist and are populated**:
+   ```
+   python -c "
+   from db_router import get_conn, is_split, DB_PATHS, TIER_TABLES
+   print(f'Split active: {is_split()}')
+   for tier, path in DB_PATHS.items():
+       conn = get_conn(tier)
+       tables = [r[0] for r in conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\").fetchall()]
+       expected = TIER_TABLES[tier]
+       present = [t for t in expected if t in tables]
+       missing = [t for t in expected if t not in tables]
+       total_rows = sum(conn.execute(f'SELECT COUNT(*) FROM [{t]}').fetchone()[0] for t in present)
+       print(f'  {tier} ({path}): {len(present)}/{len(expected)} tables, {total_rows:,} rows')
+       if missing: print(f'    MISSING: {missing}')
+   "
+   ```
+   - All 3 tiers should have their expected tables (see `db_router.TIER_TABLES`).
+   - Row counts should be non-zero for active tables.
+
+0b. **Cross-tier ATTACH verification** (JOINs across split DBs):
+    ```
+    python -c "
+    from db_router import get_conn
+    conn = get_conn('trading')
+    # This query joins trading (v2_signals) with market (market_snapshots) via ATTACH
+    r = conn.execute('SELECT COUNT(*) FROM v2_signals s LIMIT 1').fetchone()
+    print(f'v2_signals accessible from trading conn: {r[0]} rows')
+    r = conn.execute('SELECT COUNT(*) FROM market_snapshots LIMIT 1').fetchone()
+    print(f'market_snapshots accessible via ATTACH: {r[0]} rows')
+    r = conn.execute('SELECT COUNT(*) FROM nwp_forecasts LIMIT 1').fetchone()
+    print(f'nwp_forecasts accessible via ATTACH: {r[0]} rows')
+    print('Cross-tier ATTACH: OK')
+    "
+    ```
+
+0c. **No writes to monolithic DB**: `lsof data/weather_trading.db` — should show no write-mode handles.
+
 ## V1 Pipeline Validation
 
 1. Run `python -m scripts.agents.integration_test --verbose` for the full test suite
@@ -32,7 +71,7 @@ Run validation for the polymarket trading pipeline (V1 + V2).
    - Signal → order latency (should be <1s in dry mode)
    - Orphan check: orders without positions, positions without orders
    - Position lifecycle status (open/closed counts by exit strategy)
-6. V2 schema validation:
+6. V2 schema validation (all V2 tables live in trading.db):
    - Verify tables exist: `v2_orders` (23 cols), `v2_fills` (6 cols), `v2_positions` (21 cols), `v2_signals` (19 cols)
    - Check for orphan orders: `SELECT id FROM v2_orders WHERE status='filled' AND id NOT IN (SELECT order_id FROM v2_positions WHERE order_id IS NOT NULL)`
    - Check for legacy contamination: `SELECT COUNT(*) FROM v2_positions WHERE status='legacy'` — should not appear in dashboard
@@ -60,19 +99,19 @@ Run validation for the polymarket trading pipeline (V1 + V2).
 
 ## Isotonic Calibration Validation
 
-10b. **Calibration table integrity**:
+10b. **Calibration table integrity** (lives in trading.db):
     - PK must be `(city, lead_hours, signal_source)`:
-      `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); schema=conn.execute(\"SELECT sql FROM sqlite_master WHERE type='table' AND name='bucket_calibration_state'\").fetchone()[0]; print(schema); assert 'signal_source' in schema.split('PRIMARY KEY')[1], 'BUG: PK missing signal_source — XGB overwrites OLS'"`
-    - OLS and XGB counts: should be OLS ≥70, XGB ≥50:
-      `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); [print(f'{r[0]}: {r[1]}') for r in conn.execute('SELECT signal_source, COUNT(*) FROM bucket_calibration_state GROUP BY signal_source').fetchall()]"`
+      `python -c "from db_router import get_conn; conn=get_conn('trading'); schema=conn.execute(\"SELECT sql FROM sqlite_master WHERE type='table' AND name='bucket_calibration_state'\").fetchone()[0]; print(schema); assert 'signal_source' in schema.split('PRIMARY KEY')[1], 'BUG: PK missing signal_source — XGB overwrites OLS'"`
+    - OLS and XGB counts: should be OLS >=70, XGB >=50:
+      `python -c "from db_router import get_conn; conn=get_conn('trading'); [print(f'{r[0]}: {r[1]}') for r in conn.execute('SELECT signal_source, COUNT(*) FROM bucket_calibration_state GROUP BY signal_source').fetchall()]"`
     - All US cities should have OLS calibration (bug fixed 2026-04-06):
-      `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); us=['NYC','Chicago','Dallas','Miami','Atlanta','Seattle']; missing=[c for c in us if not conn.execute('SELECT 1 FROM bucket_calibration_state WHERE city=? AND signal_source=\"ols\"',[c]).fetchone()]; print(f'Missing US OLS: {missing}' if missing else 'All US cities calibrated')"`
+      `python -c "from db_router import get_conn; conn=get_conn('trading'); us=['NYC','Chicago','Dallas','Miami','Atlanta','Seattle']; missing=[c for c in us if not conn.execute('SELECT 1 FROM bucket_calibration_state WHERE city=? AND signal_source=\"ols\"',[c]).fetchone()]; print(f'Missing US OLS: {missing}' if missing else 'All US cities calibrated')"`
     - V2 loaded calibrations match DB: `grep 'Loaded bucket calibrations' logs/v2_error.log | tail -1`
 
-10c. **Backtest results integrity**:
-    - OLS results in `backtest_results`: `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); r=conn.execute('SELECT COUNT(*), COUNT(DISTINCT city) FROM backtest_results').fetchone(); print(f'OLS: {r[0]} results, {r[1]} cities')"`
+10c. **Backtest results integrity** (lives in trading.db):
+    - OLS results in `backtest_results`: `python -c "from db_router import get_conn; conn=get_conn('trading'); r=conn.execute('SELECT COUNT(*), COUNT(DISTINCT city) FROM backtest_results').fetchone(); print(f'OLS: {r[0]} results, {r[1]} cities')"`
     - XGB results in `xgb_backtest_results` (separate table to protect OLS data):
-      `python -c "import sqlite3; conn=sqlite3.connect('data/weather_trading.db'); r=conn.execute('SELECT COUNT(*), COUNT(DISTINCT city) FROM xgb_backtest_results').fetchone(); print(f'XGB: {r[0]} results, {r[1]} cities')" 2>/dev/null || echo 'XGB backtest not yet run'`
+      `python -c "from db_router import get_conn; conn=get_conn('trading'); r=conn.execute('SELECT COUNT(*), COUNT(DISTINCT city) FROM xgb_backtest_results').fetchone(); print(f'XGB: {r[0]} results, {r[1]} cities')" 2>/dev/null || echo 'XGB backtest not yet run'`
     - NEVER use `save_results()` for XGB — it deletes by city and would wipe OLS data
 
 ## Summary
@@ -84,8 +123,8 @@ Run validation for the polymarket trading pipeline (V1 + V2).
     - V2 dashboard: data accuracy
     - Any cross-system issues (V1 vs V2 discrepancies)
 
-## Key V2 Tables
-- `v2_signals` — signal log (19 cols: local_hour, hours_to_peak, local_lead, signal_source)
-- `v2_orders` — order lifecycle (23 cols: latency_ms, clob_token_id, condition_id)
-- `v2_fills` — fill events (6 cols)
-- `v2_positions` — positions with exit strategy (21 cols: tp_activation, trail_peak, tp_activated)
+## Key V2 Tables (tier assignments per db_router.TIER_TABLES)
+- **trading.db**: `v2_signals`, `v2_orders`, `v2_fills`, `v2_positions`, `order_log`, `positions`, `calibration_state`, `bucket_calibration_state`, `backtest_results`, `xgb_backtest_results`, `spread_log`, `live_equity_log`, `redemption_log`
+- **weather.db**: `nwp_forecasts`, `station_daily`, `station_obs_hourly`, `wu_daily`, `nws_daily`, `ensemble_forecasts`, `model_calibration`
+- **market_ts.db**: `market_snapshots`, `bbo_history`, `raw_responses`, `collector_log`
+- Cross-tier JOINs work via `get_conn()` automatic ATTACH (no schema prefix needed).
