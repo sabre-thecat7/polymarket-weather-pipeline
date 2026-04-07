@@ -572,9 +572,24 @@ async def trainer_loop(redis, bus, model_server=None):
             except Exception:
                 log.exception("Auto-tier evaluation failed (non-fatal)")
 
-        # ── NCEI GHCND removed (2026-04-07): replaced by NWS CLI collector ──
-        # Historical NCEI data in nws_daily (92 days backfill) is sufficient.
-        # NWS CLI provides same-day resolution data — see collectors/nws_cli_collector.py
+        # ── NWS CLI: Kalshi resolution data (every 6h) ──
+        # Fetches official daily max/min from NWS Climatological Reports.
+        # Published ~4-5 PM local per office. 4x/day covers all timezones.
+        try:
+            if (
+                not hasattr(trainer_loop, "_last_nws_cli")
+                or (now - trainer_loop._last_nws_cli).total_seconds() > 21600
+            ):
+                n_cli = await asyncio.to_thread(
+                    lambda: __import__(
+                        "collectors.nws_cli_collector", fromlist=["collect_nws_cli"]
+                    ).collect_nws_cli()
+                )
+                trainer_loop._last_nws_cli = now
+                if n_cli:
+                    log.info("NWS CLI: %d rows collected (Kalshi resolution)", n_cli)
+        except Exception:
+            log.warning("NWS CLI collection failed (non-fatal)", exc_info=True)
 
         # ── WAL checkpoint: prevent WAL bloat (was 104GB from duplicate processes) ──
         try:

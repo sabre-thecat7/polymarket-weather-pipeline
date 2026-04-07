@@ -269,6 +269,25 @@ class AsyncStationCollector(AsyncCollector):
         all_icaos = [
             cfg["primary_station"] for cfg in app_cfg.CITIES.values() if cfg.get("primary_station")
         ]
+        # Kalshi-only stations: not in config.CITIES but needed for resolution data.
+        # These stations only feed METAR obs — no signal generation, no model training.
+        kalshi_extra = [
+            "KNYC",
+            "KMDW",
+            "KHOU",  # Kalshi uses different stations than Polymarket
+            "KPHX",
+            "KPHL",
+            "KDCA",
+            "KMSP",
+            "KBOS",  # Kalshi-only cities
+            "KLAS",
+            "KOKC",
+            "KMSY",
+            "KSAT",  # Kalshi-only cities
+        ]
+        for icao in kalshi_extra:
+            if icao not in all_icaos:
+                all_icaos.append(icao)
         ids = ",".join(all_icaos)
 
         resp = await client.get(
