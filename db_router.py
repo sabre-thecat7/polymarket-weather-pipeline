@@ -95,6 +95,12 @@ def get_conn(tier: str = "trading", **kwargs) -> sqlite3.Connection:
     conn = sqlite3.connect(path, **kwargs)
     conn.execute("PRAGMA busy_timeout=10000")
 
+    # Disable FK enforcement for split DBs — cross-tier FKs (e.g.,
+    # nwp_forecasts.raw_response_id REFERENCES raw_responses) can't resolve
+    # when the referenced table is in a different tier file.
+    if is_split():
+        conn.execute("PRAGMA foreign_keys=OFF")
+
     # When DBs are split, ATTACH other tiers so cross-tier JOINs still work.
     # Tables from attached DBs are accessible as-is (no schema prefix needed)
     # because SQLite searches all attached databases for unqualified table names.

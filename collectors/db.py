@@ -267,7 +267,8 @@ def get_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = get_conn("trading")
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
+    # FK enforcement disabled for split DBs (cross-tier FKs can't resolve).
+    # get_conn() already sets foreign_keys=OFF when is_split().
     return conn
 
 
@@ -282,9 +283,39 @@ def open_db():
 
 
 def init_db():
+    """Initialize DB schema. With split DBs, run schema on each tier separately."""
+    from db_router import is_split
+
     with open_db() as conn:
         conn.executescript(SCHEMA_SQL)
         _migrate(conn)
+
+    # With split DBs, init_db creates shadow tables in trading.db (main)
+    # that mask the real tables in weather.db/market_ts.db. Drop them.
+    if is_split():
+        import sqlite3 as _sql
+
+        wrong_tier = [
+            "nwp_forecasts",
+            "station_daily",
+            "station_obs_hourly",
+            "ensemble_forecasts",
+            "model_calibration",
+            "wu_daily",
+            "nws_daily",
+            "market_snapshots",
+            "bbo_history",
+            "raw_responses",
+            "collector_log",
+        ]
+        tconn = _sql.connect(get_conn("trading").execute("PRAGMA database_list").fetchone()[2])
+        for table in wrong_tier:
+            try:
+                tconn.execute(f'DROP TABLE IF EXISTS "{table}"')
+            except Exception:
+                pass
+        tconn.commit()
+        tconn.close()
 
 
 def _migrate(conn):
