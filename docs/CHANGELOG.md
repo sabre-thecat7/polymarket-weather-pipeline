@@ -4,6 +4,53 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-07d] — MM Post-Build: Audit Fixes, Risk Gate, Doc Sync
+
+### 4-Agent Audit (18 fixes)
+- **CRITICAL**: Tick-improvement logic was a no-op (inverted min/max) — rewritten
+- **CRITICAL**: Rebate formula corrected: `p*(1-p)` → `min(p, 1-p)` per Polymarket fee spec
+- **CRITICAL**: Partial RT match skips unequal shares (was orphaning positions)
+- **CRITICAL**: Portfolio gross cap added to `can_quote()` — checks total vs bankroll
+- **HIGH**: `pull_all` now async + cancels CLOB orders in live mode
+- **HIGH**: All state transitions use atomic `WHERE status=?` guards
+- **HIGH**: `_rebuild_active()` restores quote dict from DB on process restart
+- **HIGH**: `on_fill` validates order status='sent' before transitioning
+- **HIGH**: `dir_edge=0.0` / `model_edge=0.0` no longer treated as falsy (Python truthiness bug)
+- **MEDIUM**: TOD spread widening applied AFTER market cap (was negated by min)
+- **MEDIUM**: `_dir_signals` 6h expiry prevents stale lean accumulation
+- **MEDIUM**: Circuit breaker fail-closed on DB error (was fail-open)
+- **MEDIUM**: 4 connection leaks fixed (try/finally on _log_quote, pull_all, dry_sim helpers)
+- **MEDIUM**: `lean_vs_symmetric` SQL SELECT matches GROUP BY CASE
+- **LOW**: `dry_resolver` table name allowlist, exit_type for MM, pnl replace (not accumulate)
+
+### MM Risk Gate Fix
+- Shared directional `RiskGate` was blocking ALL MM quotes (`spread_wide: 23% > 10%`)
+- Wide spreads are exactly what MM wants to quote — set `risk_gate=None` for MMOrderManager
+- MM has its own inventory limits ($25/bucket, $100/city, portfolio=bankroll)
+
+### MM Operational Status
+- MM loop running: 16 tasks, 44 cities, 30s cycle
+- Only 4/44 cities have D+1 BBO data (most weather books empty until closer to market)
+- APAC/Europe D-0 expected to have active books overnight
+- MM dashboard live at port 8071 (launchd plist installed)
+
+### Doc Sync (deep audit)
+- `MARKET_MAKING_DESIGN.md`: 17 edits — isotonic FV, 3 quote modes, correct rebate formula, separate mm_* tables, actual class signatures, fee structure
+- `STRATEGY_AND_GO_LIVE.md`: updated stats (44 cities, 15 dates, PF 1.21), flagged expensive NO risk
+- `STORIES.md`: all 83 acceptance criteria checked
+- `ARCHITECTURE_V2.md`: clarified pull vs cancel state
+- All docs now match actual implementation
+
+### Edge Analysis — Apr 7 Post-Fix
+- Apr 7 resolved: 41/41 wins, +$620 (100% WR — all easy NOs)
+- Apr 7 unresolved: 36 confirmed losers (-$434), 14 unknown (-$219 if dead)
+- **Apr 7 net: -$32 worst case, +$187 excl still-open**
+- Expensive NO: 38/56 WR (68%), -$81 net — below 75% breakeven threshold
+- Istanbul lotto: +$444 (single trade carried the day)
+- **Expensive NO structural issue**: 3.2% ROI, PF 1.14, lose 3.1x more per loss than win. Need 73%+ WR to break even. MM is better approach for this tier.
+
+---
+
 ## [2026-04-07c] — MM Engine v1 Build (Hybrid Informed Market Making)
 
 ### MM Engine (7 stories, 71 tests, 10 new files, ~5,000 lines)
