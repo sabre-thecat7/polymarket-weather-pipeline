@@ -73,8 +73,9 @@ class MMLoop:
                 await asyncio.sleep(60)
             return
 
-        # Start event listener in background
+        # Start event listener + EOD jobs in background
         event_task = asyncio.create_task(self._event_listener(), name="mm_events")
+        eod_task = asyncio.create_task(self._eod_loop(), name="mm_eod")
 
         cycle = 0
         while self._running:
@@ -87,6 +88,7 @@ class MMLoop:
             await asyncio.sleep(mmcfg.REQUOTE_INTERVAL_S)
 
         event_task.cancel()
+        eod_task.cancel()
 
     async def _requote_cycle(self, cycle: int):
         """One full requote pass across all cities."""
@@ -429,6 +431,67 @@ class MMLoop:
             from datetime import timedelta
 
             return (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    async def _eod_loop(self):
+        """End-of-day jobs: resolve positions + compute daily rollup.
+
+        Runs at 00:15 UTC daily (after WU publishes, after markets resolve).
+        """
+        from v2.mm_dry_sim import MMDrySimulator
+
+        sim = MMDrySimulator(self.oms)
+
+        while self._running:
+            try:
+                now_utc = datetime.now(timezone.utc)
+                # Calculate seconds until next 00:15 UTC
+                target_hour, target_min = 0, 15
+                next_run = now_utc.replace(
+                    hour=target_hour, minute=target_min, second=0, microsecond=0
+                )
+                if now_utc >= next_run:
+                    from datetime import timedelta
+
+                    next_run += timedelta(days=1)
+                wait_s = (next_run - now_utc).total_seconds()
+                log.info(
+                    "MM EOD: next run in %.0f min at %s", wait_s / 60, next_run.isoformat()[:16]
+                )
+                await asyncio.sleep(wait_s)
+
+                if not self._running:
+                    break
+
+                # 1. Resolve yesterday's MM positions
+                yesterday = (
+                    datetime.now(timezone.utc) - __import__("datetime").timedelta(days=1)
+                ).strftime("%Y-%m-%d")
+                log.info("MM EOD: resolving positions for %s", yesterday)
+                resolve_stats = sim.resolve_positions(target_date=yesterday)
+                log.info(
+                    "MM EOD resolve: %d resolved (%d polymarket, %d wu), %d skipped",
+                    resolve_stats["resolved"],
+                    resolve_stats["polymarket"],
+                    resolve_stats["wu"],
+                    resolve_stats["skipped"],
+                )
+
+                # 2. Compute daily rollup for yesterday
+                rollup = sim.daily_rollup(date=yesterday)
+                if rollup:
+                    log.info(
+                        "MM EOD rollup: date=%s net_pnl=$%.2f fills=%d RT=%d",
+                        yesterday,
+                        rollup["net_pnl"],
+                        rollup["total_fills"],
+                        rollup["rt_matched"],
+                    )
+                else:
+                    log.warning("MM EOD rollup: no data for %s", yesterday)
+
+            except Exception:
+                log.exception("MM EOD job failed")
+                await asyncio.sleep(300)  # retry in 5 min
 
     def stop(self):
         """Graceful shutdown."""
