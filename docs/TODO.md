@@ -12,6 +12,16 @@
 
 ---
 
+## Backlog: D-0 Timing — Kill US D-0 Signals (#67/#68)
+
+> Condensed from `ISSUE_D0_TIMING.md` (archived 2026-04-06). Full analysis: `docs/archive/ISSUE_D0_TIMING.md`.
+
+- **US D-0 is negative at every hours-to-peak bucket** (94 trades, PF 0.48, -$154). Model can't beat an efficient market when weather is observable same-day. D-1 with the same model: PF 1.65, +$353.
+- **Running max (#67) is breakeven** (+$3.56, PF 1.05 on 39 trades). Useful for position management (trailing TP), not signal generation. Narrowing divergence >2% is the only profitable intraday signal (+$243 vs -$32 when <2%).
+- **Action**: Kill US D-0 signal generation entirely. Keep running max for TP management only. APAC D-0 tentatively retain (PF 2.16, but lotto-dependent). Europe D-0 needs 100+ trades before decision.
+
+---
+
 ## Roadmap — Phases to Live
 
 ### Phase 0 — Validate Current Fixes (Mar 18–20) ✅ COMPLETE (2026-03-20)
