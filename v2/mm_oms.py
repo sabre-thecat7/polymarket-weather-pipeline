@@ -136,6 +136,13 @@ class InventoryTracker:
         if city_gross >= mmcfg.MAX_GROSS_PER_CITY_USD:
             return False, f"city_gross={city_gross:.0f} >= limit={mmcfg.MAX_GROSS_PER_CITY_USD}"
 
+        # Portfolio-level cap: gross total cannot exceed MM bankroll
+        from v2.mm_bankroll import effective_mm_bankroll
+
+        bankroll = effective_mm_bankroll(mode=self.mode)
+        if self._total_gross >= bankroll:
+            return False, f"portfolio_gross={self._total_gross:.0f} >= bankroll={bankroll:.0f}"
+
         return True, ""
 
 
@@ -164,11 +171,30 @@ class MMOrderManager:
         # Ensure tables exist
         init_mm_tables()
         self.inventory.refresh()
+        self._rebuild_active()  # #7: restore active quotes from DB on restart
         log.info(
-            "MMOrderManager started: mode=%s, inventory_gross=$%.0f",
+            "MMOrderManager started: mode=%s, inventory_gross=$%.0f, active_quotes=%d",
             self.mode,
             self.inventory.gross_total(),
+            len(self._active),
         )
+
+    def _rebuild_active(self):
+        """Restore _active dict from DB on restart (fix #7: stale SENT orders)."""
+        conn = get_conn("trading")
+        try:
+            rows = conn.execute(
+                "SELECT id, city, bucket, quote_side FROM mm_orders WHERE status='sent' AND mode=?",
+                [self.mode],
+            ).fetchall()
+            for row in rows:
+                self._active[(row[1], row[2], row[3])] = row[0]
+            if rows:
+                log.info("Rebuilt %d active MM quotes from DB", len(rows))
+        except Exception:
+            log.exception("_rebuild_active failed")
+        finally:
+            conn.close()
 
     async def post_quote(self, quote: dict) -> dict | None:
         """Post a new MM quote (bid or ask).
@@ -276,6 +302,16 @@ class MMOrderManager:
 
         except Exception:
             log.exception("post_quote failed: %s/%s/%s", city, bucket, qside)
+            # #3: Clean up orphaned QUOTING row
+            try:
+                if order_id:
+                    conn.execute(
+                        "UPDATE mm_orders SET status=?, updated_at=? WHERE id=? AND status=?",
+                        [MMOrderState.CANCELLED.value, now, order_id, MMOrderState.QUOTING.value],
+                    )
+                    conn.commit()
+            except Exception:
+                pass
             return None
         finally:
             conn.close()
@@ -352,10 +388,19 @@ class MMOrderManager:
 
             o = dict(order)
 
-            # Transition order to FILLED
+            # #8: Guard state transition — only fill SENT orders
+            if o["status"] != MMOrderState.SENT.value:
+                log.warning(
+                    "on_fill: order %d status='%s', expected 'sent' — skipping",
+                    order_id,
+                    o["status"],
+                )
+                return None
+
+            # Transition order to FILLED (atomic: only if still sent)
             conn.execute(
-                "UPDATE mm_orders SET status=?, updated_at=? WHERE id=?",
-                [MMOrderState.FILLED.value, now, order_id],
+                "UPDATE mm_orders SET status=?, updated_at=? WHERE id=? AND status=?",
+                [MMOrderState.FILLED.value, now, order_id, MMOrderState.SENT.value],
             )
 
             cost_basis = fill_price * fill_shares
@@ -469,8 +514,11 @@ class MMOrderManager:
         finally:
             conn.close()
 
-    def pull_all(self, reason: str = "circuit_breaker") -> int:
-        """Cancel all active MM quotes. Returns count cancelled."""
+    async def pull_all(self, reason: str = "circuit_breaker") -> int:
+        """Cancel all active MM quotes. Returns count cancelled.
+
+        In live mode, also cancels CLOB orders (#6 fix).
+        """
         count = 0
         for key in list(self._active.keys()):
             city, bucket, qside = key
@@ -478,18 +526,33 @@ class MMOrderManager:
             if order_id is None:
                 continue
             now = datetime.now(timezone.utc).isoformat()
+            conn = None
             try:
                 conn = get_conn("trading")
                 conn.execute("PRAGMA busy_timeout=5000")
+
+                # Live: cancel on CLOB first
+                if self.mode == "live" and self.exchange:
+                    row = conn.execute(
+                        "SELECT clob_order_id FROM mm_orders WHERE id=?", [order_id]
+                    ).fetchone()
+                    if row and row[0]:
+                        try:
+                            await self.exchange.cancel_order(row[0])
+                        except Exception:
+                            log.warning("pull_all: CLOB cancel failed for %s", row[0])
+
                 conn.execute(
-                    "UPDATE mm_orders SET status=?, updated_at=? WHERE id=?",
-                    [MMOrderState.CANCELLED.value, now, order_id],
+                    "UPDATE mm_orders SET status=?, updated_at=? WHERE id=? AND status=?",
+                    [MMOrderState.CANCELLED.value, now, order_id, MMOrderState.SENT.value],
                 )
                 conn.commit()
-                conn.close()
                 count += 1
             except Exception:
                 log.exception("pull_all: failed to cancel order %d", order_id)
+            finally:
+                if conn:
+                    conn.close()
 
             self._log_quote(
                 {"city": city, "bucket": bucket, "quote_side": qside},
@@ -509,6 +572,7 @@ class MMOrderManager:
         self, quote: dict, action: str, reason: str = None, order_id: int = None
     ) -> None:
         """Write to mm_quote_log for audit trail."""
+        conn = None
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -536,6 +600,8 @@ class MMOrderManager:
                 ],
             )
             conn.commit()
-            conn.close()
         except Exception:
             log.debug("_log_quote failed (non-critical)")
+        finally:
+            if conn:
+                conn.close()

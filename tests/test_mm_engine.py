@@ -70,14 +70,17 @@ class TestComputeSpread:
         spread = compute_spread(market_spread=0.10, fair_value=0.30)
         assert spread == pytest.approx(0.065, abs=0.005)
 
-    def test_never_wider_than_market(self, monkeypatch):
+    def test_base_capped_at_market_before_tod(self, monkeypatch):
         monkeypatch.setattr("v2.mm_config.QUOTE_WIDTH_FLOOR", 0.03)
         monkeypatch.setattr("v2.mm_config.QUOTE_WIDTH_RATIO", 0.65)
         from v2.mm_engine import compute_spread
 
-        # Even with TOD=2x, spread stays <= market spread
-        spread = compute_spread(market_spread=0.04, fair_value=0.30, local_hour=15)
-        assert spread <= 0.04
+        # Without TOD, base capped at market spread
+        spread_no_tod = compute_spread(market_spread=0.04, fair_value=0.30, local_hour=5)
+        assert spread_no_tod <= 0.04
+        # With TOD=2x, base is capped THEN widened (intentional: adverse selection defense)
+        spread_tod = compute_spread(market_spread=0.04, fair_value=0.30, local_hour=15)
+        assert spread_tod > spread_no_tod  # TOD actually widens now
 
     def test_tod_widens_spread(self, monkeypatch):
         monkeypatch.setattr("v2.mm_config.QUOTE_WIDTH_FLOOR", 0.03)

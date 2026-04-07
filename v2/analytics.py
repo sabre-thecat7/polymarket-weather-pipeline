@@ -84,8 +84,9 @@ def compute_pnl_decomposition(
         shares = shares or 0.0
 
         # Rebate: 25% of taker fee on each fill
+        # Polymarket fee formula: shares * FEE_RATE * min(price, 1-price)
         if price > 0 and price < 1 and shares > 0:
-            taker_fee = shares * mmcfg.TAKER_FEE * price * (1 - price)
+            taker_fee = shares * mmcfg.TAKER_FEE * min(price, 1 - price)
             rebate_income += taker_fee * mmcfg.TAKER_REBATE_PCT
 
         # RT vs inventory
@@ -374,13 +375,13 @@ def lean_vs_symmetric(
     """
     try:
         rows = conn.execute(
-            f"""SELECT quote_mode,
+            f"""SELECT CASE WHEN quote_mode LIKE '%lean%' THEN 'lean' ELSE 'symmetric' END as grp,
                        COUNT(*) as n,
                        COALESCE(SUM(pnl), 0) as total_pnl,
                        COALESCE(AVG(pnl), 0) as avg_pnl
                 FROM {table}
                 WHERE mode = ? AND pnl IS NOT NULL
-                GROUP BY CASE WHEN quote_mode LIKE '%lean%' THEN 'lean' ELSE 'symmetric' END""",
+                GROUP BY grp""",
             [mode],
         ).fetchall()
     except Exception:

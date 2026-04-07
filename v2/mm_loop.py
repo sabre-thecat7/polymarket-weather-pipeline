@@ -103,7 +103,7 @@ class MMLoop:
 
         if not self._check_daily_loss():
             self._circuit_broken = True
-            self.oms.pull_all(reason="circuit_breaker")
+            await self.oms.pull_all(reason="circuit_breaker")
             log.error("MM CIRCUIT BREAKER: daily loss exceeded, all quotes pulled")
             return
 
@@ -305,8 +305,8 @@ class MMLoop:
                 return False
             return True
         except Exception:
-            log.exception("_check_daily_loss failed — allowing (fail-open)")
-            return True
+            log.error("_check_daily_loss failed — BLOCKING (fail-closed for safety)")
+            return False
 
     def _check_circuit_resume(self) -> bool:
         """Check if circuit breaker can be cleared (new day or loss recovered)."""
@@ -433,5 +433,12 @@ class MMLoop:
     def stop(self):
         """Graceful shutdown."""
         self._running = False
-        self.oms.pull_all(reason="shutdown")
+        # Note: stop() is sync — schedule pull_all in the event loop if available
+        try:
+            import asyncio
+
+            loop = asyncio.get_running_loop()
+            loop.create_task(self.oms.pull_all(reason="shutdown"))
+        except RuntimeError:
+            log.warning("MMLoop.stop: no event loop — quotes may remain active")
         log.info("MMLoop stopped")

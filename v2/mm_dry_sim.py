@@ -168,23 +168,24 @@ class MMDrySimulator:
                 b = bids[bi]
                 a = asks[ai]
 
-                # Match: min shares of both sides
-                match_shares = min(b["shares"], a["shares"])
-                spread_pnl = (a["entry_price"] - b["entry_price"]) * match_shares
+                # Only match equal share counts (v1: no partial splits)
+                if abs(b["shares"] - a["shares"]) > 0.1:
+                    # Skip the smaller side, try next
+                    if b["shares"] < a["shares"]:
+                        bi += 1
+                    else:
+                        ai += 1
+                    continue
+
+                spread_pnl = (a["entry_price"] - b["entry_price"]) * b["shares"]
 
                 # Close both positions
-                for pos_id, shares_remaining in [
-                    (b["id"], b["shares"]),
-                    (a["id"], a["shares"]),
-                ]:
-                    if match_shares >= shares_remaining:
-                        # Fully matched
-                        conn.execute(
-                            """UPDATE mm_positions SET status='closed', exit_type='rt_match',
-                               pnl=?, exit_ts=?, updated_at=? WHERE id=?""",
-                            [round(spread_pnl / 2, 4), now, now, pos_id],
-                        )
-                    # Partial match: would need to split position — skip for v1, match full only
+                for pos_id in [b["id"], a["id"]]:
+                    conn.execute(
+                        """UPDATE mm_positions SET status='closed', exit_type='rt_match',
+                           pnl=?, exit_ts=?, updated_at=? WHERE id=?""",
+                        [round(spread_pnl / 2, 4), now, now, pos_id],
+                    )
 
                 # Update fill_log: mark both as RT matched
                 conn.execute(
@@ -254,23 +255,29 @@ class MMDrySimulator:
 
     def _get_order_price(self, order_id: int) -> float | None:
         """Get price from mm_orders."""
+        conn = None
         try:
             conn = get_conn("trading")
             row = conn.execute("SELECT price FROM mm_orders WHERE id=?", [order_id]).fetchone()
-            conn.close()
             return row[0] if row else None
         except Exception:
             return None
+        finally:
+            if conn:
+                conn.close()
 
     def _get_order_shares(self, order_id: int) -> float:
         """Get shares from mm_orders."""
+        conn = None
         try:
             conn = get_conn("trading")
             row = conn.execute("SELECT shares FROM mm_orders WHERE id=?", [order_id]).fetchone()
-            conn.close()
             return row[0] if row else 0.0
         except Exception:
             return 0.0
+        finally:
+            if conn:
+                conn.close()
 
     @property
     def fill_count(self) -> int:

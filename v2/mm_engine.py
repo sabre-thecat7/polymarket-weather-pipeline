@@ -77,14 +77,14 @@ def compute_spread(
     Returns:
         Quote spread in price units (e.g., 0.06 = 6 cents).
     """
+    # Base spread: fraction of market, floored
     base = max(mmcfg.QUOTE_WIDTH_FLOOR, market_spread * mmcfg.QUOTE_WIDTH_RATIO)
+    # Cap base at market spread (before TOD — we want to improve best bid/ask)
+    base = min(base, market_spread) if market_spread > 0 else base
 
-    # Time-of-day multiplier
+    # Time-of-day multiplier: applied AFTER market cap so widening works
     tod_mult = get_tod_multiplier(local_hour)
     spread = base * tod_mult
-
-    # Never wider than market spread (we want to improve best bid/ask)
-    spread = min(spread, market_spread) if market_spread > 0 else spread
 
     return round(max(spread, mmcfg.QUOTE_WIDTH_FLOOR), 4)
 
@@ -172,11 +172,13 @@ class QuoteEngine:
     def on_directional_signal(self, city: str, bucket: str, edge: float) -> None:
         """Register a directional signal for quote leaning.
 
-        Called by signal_engine when a new signal fires. Clears when market resolves.
+        Called by signal_engine when a new signal fires. Expires after 6h.
         """
-        self._dir_signals[(city, bucket)] = edge
+        import time
 
-    def clear_signals(self, city: str, market_date: str = None) -> None:
+        self._dir_signals[(city, bucket)] = (edge, time.time())
+
+    def clear_signals(self, city: str) -> None:
         """Clear directional signals for a city (on market resolution)."""
         to_remove = [k for k in self._dir_signals if k[0] == city]
         for k in to_remove:
@@ -236,8 +238,10 @@ class QuoteEngine:
 
             best_bid = bb.get("best_bid", 0)
             best_ask = bb.get("best_ask", 0)
-            mid = bb.get("mid") or ((best_bid + best_ask) / 2 if best_bid and best_ask else 0)
-            mkt_spread = bb.get("spread") or (best_ask - best_bid if best_ask > best_bid else 0)
+            if not best_bid or not best_ask or best_ask <= best_bid:
+                continue  # Empty or invalid book
+            mid = bb.get("mid") or (best_bid + best_ask) / 2
+            mkt_spread = bb.get("spread") or (best_ask - best_bid)
 
             if mkt_spread < mmcfg.MIN_SPREAD_TO_QUOTE:
                 continue
@@ -251,15 +255,24 @@ class QuoteEngine:
             # Model edge
             model_edge = (fv - mid) if cal_prob else None
 
-            # Directional signal lean
-            dir_edge = self._dir_signals.get((city, label))
+            # Directional signal lean (with 6h expiry)
+            dir_entry = self._dir_signals.get((city, label))
+            dir_edge = None
+            if dir_entry is not None:
+                import time
+
+                edge_val, edge_ts = dir_entry
+                if time.time() - edge_ts < 21600:  # 6 hours
+                    dir_edge = edge_val
+                else:
+                    del self._dir_signals[(city, label)]  # expired
             if dir_edge is not None:
                 # Shift fair value toward directional signal
                 fv = fv + dir_edge * 0.3  # 30% of directional edge as lean
                 fv = max(0.01, min(0.99, fv))
 
             # Quote mode
-            effective_edge = dir_edge if dir_edge else model_edge
+            effective_edge = dir_edge if dir_edge is not None else model_edge
             qmode = classify_quote_mode(effective_edge)
 
             # Spread + size
@@ -271,10 +284,12 @@ class QuoteEngine:
             ask_price = round(min(fv + spread / 2, 0.99), 2)
 
             # Improve best bid/ask by 1 tick (be top of book)
-            if bid_price < best_bid:
-                bid_price = min(bid_price, best_bid + 0.01)
-            if ask_price > best_ask:
-                ask_price = max(ask_price, best_ask - 0.01)
+            # If our bid is below best, raise to best+1tick (only if still below FV)
+            if bid_price <= best_bid and best_bid + 0.01 < fv:
+                bid_price = round(best_bid + 0.01, 2)
+            # If our ask is above best, lower to best-1tick (only if still above FV)
+            if ask_price >= best_ask and best_ask - 0.01 > fv:
+                ask_price = round(best_ask - 0.01, 2)
 
             if ask_price <= bid_price + 0.01:
                 continue  # Crossed or too tight
@@ -286,7 +301,7 @@ class QuoteEngine:
                 "market_date": market_date,
                 "bucket": label,
                 "fair_value": round(fv, 4),
-                "model_edge": round(model_edge, 4) if model_edge else None,
+                "model_edge": round(model_edge, 4) if model_edge is not None else None,
                 "quote_mode": qmode,
                 "spread_posted": round(ask_price - bid_price, 4),
                 "condition_id": b.get("condition_id"),

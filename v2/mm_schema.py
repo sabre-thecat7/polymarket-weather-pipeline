@@ -154,7 +154,7 @@ CREATE TABLE IF NOT EXISTS mm_pnl_daily (
     inventory_pnl REAL DEFAULT 0,     -- single-side → binary resolution
     rebate_income REAL DEFAULT 0,     -- 25% of taker fees on our fills
     adverse_selection_cost REAL DEFAULT 0,  -- P&L on fills near info events
-    net_pnl REAL DEFAULT 0,           -- spread + inventory + rebates - adverse
+    net_pnl REAL DEFAULT 0,           -- spread + inventory + rebates (adverse_cost is subset, not subtracted)
     -- Fill metrics
     total_fills INTEGER DEFAULT 0,
     bid_fills INTEGER DEFAULT 0,

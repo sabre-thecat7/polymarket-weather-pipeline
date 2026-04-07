@@ -69,6 +69,10 @@ def resolve_v2_dry_positions(
 
     Returns dict with counts: {resolved, polymarket, wu, skipped, errors}.
     """
+    # #10: Allowlist table names to prevent SQL injection
+    _ALLOWED = {"v2_positions", "mm_positions", "v2_orders", "mm_orders"}
+    if positions_table not in _ALLOWED or orders_table not in _ALLOWED:
+        raise ValueError(f"Invalid table: {positions_table}/{orders_table}")
     # TODO(phase3): split to separate tier connections — market_snapshots is market, wu_daily is weather
     conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
@@ -195,10 +199,14 @@ def resolve_v2_dry_positions(
         pnl = (resolution_price * shares) - cost_basis
 
         try:
+            # exit_type: 'binary_resolution' for MM, NULL ok for directional (no exit_type col)
+            exit_type_clause = (
+                ", exit_type = 'binary_resolution'" if positions_table == "mm_positions" else ""
+            )
             conn.execute(
                 f"""UPDATE {positions_table}
                 SET status = 'closed', exit_price = ?, exit_ts = ?,
-                    pnl = COALESCE(pnl, 0) + ?, resolution_source = ?, updated_at = ?
+                    pnl = ?, resolution_source = ?{exit_type_clause}, updated_at = ?
                 WHERE id = ? AND status = 'open'""",
                 [resolution_price, now, round(pnl, 2), resolution_source, now, pos["id"]],
             )

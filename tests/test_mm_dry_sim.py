@@ -134,17 +134,17 @@ class TestRTMatching:
         conn, oms, get_conn_fn = mm_env
         from v2.mm_dry_sim import MMDrySimulator
 
-        # Post and fill bid
-        _post_quote(oms, quote_side="bid", price=0.30)
+        # Post and fill bid (price=0.25, size=10 → shares=40)
+        _post_quote(oms, quote_side="bid", price=0.25)
         sim = MMDrySimulator(oms)
         asyncio.run(
-            sim.on_bbo_update("NYC", "60-61", best_bid=0.28, best_ask=0.29, context=FILL_CTX)
+            sim.on_bbo_update("NYC", "60-61", best_bid=0.23, best_ask=0.24, context=FILL_CTX)
         )
 
-        # Post and fill ask
-        _post_quote(oms, quote_side="ask", price=0.36)
+        # Post and fill ask (same price → same shares for RT match)
+        _post_quote(oms, quote_side="ask", price=0.25)
         asyncio.run(
-            sim.on_bbo_update("NYC", "60-61", best_bid=0.37, best_ask=0.40, context=FILL_CTX)
+            sim.on_bbo_update("NYC", "60-61", best_bid=0.26, best_ask=0.40, context=FILL_CTX)
         )
 
         # Check RT matched — at least 1 pair closed (both sides)

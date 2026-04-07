@@ -132,15 +132,15 @@ class TestPnlDecomposition:
         assert result["spread_pnl"] == 0.0
 
     def test_rebate_calculation(self, analytics_db):
-        """Rebate = shares * 5% taker fee * p*(1-p) * 25%."""
+        """Rebate = shares * 5% taker fee * min(p, 1-p) * 25%."""
         from v2.analytics import compute_pnl_decomposition
 
         # fill_price=0.30, shares=33.3
-        # taker_fee = 33.3 * 0.05 * 0.30 * 0.70 = 0.34965
-        # rebate = 0.34965 * 0.25 = 0.0874
+        # taker_fee = 33.3 * 0.05 * min(0.30, 0.70) = 33.3 * 0.05 * 0.30 = 0.4995
+        # rebate = 0.4995 * 0.25 = 0.1249
         _insert_fill(analytics_db, fill_price=0.30, fill_shares=33.3, pnl=0)
         result = compute_pnl_decomposition(analytics_db)
-        assert 0.08 < result["rebate_income"] < 0.10
+        assert 0.10 < result["rebate_income"] < 0.15
 
     def test_adverse_selection(self, analytics_db):
         """Fills near METAR with negative P&L flagged as adverse selection cost."""
