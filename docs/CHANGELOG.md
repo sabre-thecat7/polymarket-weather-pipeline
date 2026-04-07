@@ -4,6 +4,36 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-06d] — Dashboard Redesign + XGB Training Disabled + Doc Cleanup
+
+### Dashboard Redesign
+- KPI cards: 14 → 10 (2 rows of 5). Removed: Best/Pessimistic P&L, Expectancy, Latency, Slippage Range, Limit Fills. Added: Positions (open/closed), Deployed Capital ($/%).
+- Trade book: 16 → 8 columns (City, Date, Side, Lead, Entry, Cost, MTM, P&L). Removed: Bucket, Source, Current, Shares, Value, Edge, Slip%, ROI%, Exit, Status.
+- Recent Orders: "aggressive" badge → "Dry Fill" mode indicator. Added segment summary (NO exp, YES lotto counts). Added D-2 filter button.
+- P&L by City: default sort by P&L (was alphabetical). Added sort buttons: P&L | City | Source.
+- Removed stale metrics: Partial TP, avg slippage, ROI% (meaningless on lottos).
+
+### XGB Training Disabled
+- `XGB_TRAINING_ENABLED = False` (env: `V2_XGB_TRAINING`). No weekly retrain, no daily warm-start.
+- OLS is primary model; XGB shadow uses existing weights.
+- Isotonic calibration (OLS=73, XGB=53) still runs every 6h (<1s per cycle).
+- XGB walk-forward backtest running overnight (1/38 cities done, batch job separate from trainer).
+
+### Doc Cleanup
+- Archived 9 docs (70KB): WAVE7_DESIGN, SESSION, ISSUES, FUTURE_ARCHITECTURE, FUTURE_VERTICALS, GO_LIVE_PLAYBOOK, STRATEGY_NEXT, STATIONS, ISSUE_D0_TIMING
+- Merged: STRATEGY_NEXT + GO_LIVE_PLAYBOOK → `STRATEGY_AND_GO_LIVE.md` (13KB, was 72KB)
+- Merged: STATIONS → ARCHITECTURE_V2.md (station reference in NWP section)
+- Condensed: ISSUE_D0_TIMING → TODO.md backlog item
+- Active docs: 18 → 8
+
+### Dry Run Validation Strategy
+- D-1: TRADE (validate isotonic + hold-to-binary)
+- D-0: SHADOW (collect signals for Apr 13 simulation)
+- D-2: SHADOW (collect signals for expansion analysis)
+- Go-live decision: Apr 13 — need PF > 1.5 across 6+ resolved dates
+
+---
+
 ## [2026-04-06c] — Wave 9: DB Split into 3-Tier Architecture
 
 ### DB Split (Story 4 complete)

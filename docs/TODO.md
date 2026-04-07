@@ -1,14 +1,36 @@
-# Polymarket Weather Trading — Complete Pre-Live TODO
+# Polymarket Weather Trading — TODO
 
-> Updated: 2026-03-31
-> Status: V2 validation running (#34, 9 days). Go-live Apr 7 ($500, 5 cities).
-> Goal: Pass Gates 1-3 → Phase 2 live pilot → scale to $2K/10 cities Apr 17.
+> Updated: 2026-04-06
+> Status: V2 dry-run active. Hold-to-binary + isotonic calibration. Go-live decision Apr 13.
 >
-> **V2 dry-run**: 38 cities, 766 closed, +$982 dry / +$260 realistic P&L, 68.9% WR, PF 1.57.
-> **Post-fix (Mar 28+)**: 303 trades, 75.6% WR, PF 1.70, +$425 dry / +$168 realistic.
-> **R1 refactor**: V1 scheduler slimmed to 3 data jobs. V2 handles all trading.
-> **Moscow onboarded**: City #38, T3, 100% backtest HR (64 dates, 0.80°C MAE).
-> **Next**: Gate 1 Apr 3, Gate 2 Apr 6, GO LIVE Apr 7. AT2 auto-tier in planning.
+> **Architecture**: 3-tier split DB (trading 94MB, weather 4.2GB, market 30GB).
+> **Strategy**: OLS + isotonic (73 cal), hold-to-binary, D-1 trades, D-0/D-2 shadow.
+> **Dry run (Apr 7+)**: 142 positions (141 open, 1W), $2,404 deployed of $5K.
+> **XGB**: training disabled, walk-forward backtest running overnight (1/38 cities).
+
+## What's Next
+
+| Priority | Item | Status | ETA |
+|----------|------|--------|-----|
+| **P0** | Apr 7 positions resolve → first batch results | Waiting | Apr 8 |
+| **P0** | XGB backtest completes → analyze results | Running (1/38) | Apr 7 morning |
+| **P1** | Compress remaining backups + delete monolithic DB | After XGB done | Apr 7 |
+| **P1** | Dashboard verify (screenshot review after redesign) | Ready | Next session |
+| **P1** | D-0 shadow signal analysis (accumulate 7d) | Collecting | Apr 13 |
+| **P1** | D-2 shadow signal analysis (accumulate 7d) | Collecting | Apr 13 |
+| **P2** | BBO spread analysis (2.8M rows, 44 cities) | Data ready | This week |
+| **P2** | V1 legacy files → db_router migration | Low priority | Backlog |
+| **P3** | Kalshi integration | Pre-build design done | After go-live |
+| **P3** | Market making / BBO strategy | Pre-build design done | After BBO analysis |
+| **P3** | New city onboarding (10 cities collecting) | Data ready | After go-live |
+| **P3** | DuckDB/Parquet for market tier (Phase 4) | If market_ts > 10GB | Backlog |
+
+## Go-Live Decision (Apr 13)
+
+Target: PF > 1.5 sustained across 6+ resolved dates with isotonic + hold-to-binary.
+- D-1 dry run P&L is the primary signal
+- D-0/D-2 shadow simulation informs expansion
+- See `docs/STRATEGY_AND_GO_LIVE.md` for full gates and checklist
 
 ---
 
