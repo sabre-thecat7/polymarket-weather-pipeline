@@ -156,6 +156,19 @@ BUILT, COLLECTING DATA. Running max is NOT a signal generator for US (US D-0 kil
 
 ---
 
+## Market Making (Priority: This Week)
+
+Hybrid informed MM -- quote idle buckets for spread capture, lean quotes on edge buckets.
+- Architecture: standalone module, no dependency on signal engine or models
+- Data: BBO history collecting (2.8M rows, 44 cities), WebSocket feed live
+- Revenue: $45-226/day estimated (moderate-aggressive)
+- Risk: bounded by binary resolution ($1 max loss per share)
+- Phase 1: passive symmetric quotes on idle buckets (no model needed)
+- Phase 2: leaned quotes using model fair value (optional model input)
+- See: `docs/MARKET_MAKING_DESIGN.md` for full design
+
+---
+
 ## Rejected Strategies
 
 | Strategy | Why Rejected |

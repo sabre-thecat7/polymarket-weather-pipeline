@@ -8,6 +8,47 @@
 
 ---
 
+## Hybrid MM + Directional Edge (2026-04-06 BBO Analysis)
+
+### Market Structure
+- 44 cities, avg 10 buckets per city-date = ~400 quotable markets
+- We trade 3.4 buckets directionally (edge signals), 6.6 sit idle (66%)
+- Avg spread: US 2.4c median, INTL 4.4c median
+- Tight markets (<3c): NYC, London, Chicago, Sao Paulo (16 cities)
+- Wide markets (>6c): Busan, Panama City, Amsterdam, Helsinki
+
+### Three Modes Per Bucket
+1. **MM only** (no edge, ~7 buckets): symmetric bid/ask, earn spread
+2. **Edge + leaned MM** (~3 buckets): lean toward signal, earn spread + directional
+3. **No quote** (spread too thin or no depth): skip
+
+### Revenue Estimates (38 cities)
+| Scenario | Fill% | Size | Daily | Monthly | Annual |
+|----------|-------|------|-------|---------|--------|
+| Conservative | 10% | $5 | $8 | $226 | $2.7K |
+| Moderate | 15% | $10 | $45 | $1,354 | $16.5K |
+| Aggressive | 25% | $15 | $226 | $6,768 | $82K |
+
+### Spread vs Edge (our positions)
+| Segment | Avg Edge | Avg Spread | Edge Eaten |
+|---------|----------|-----------|-----------|
+| NO expensive | 16.1% | 4.3c | 27% |
+| YES lotto | 12.5% | 5.2c | 41% |
+| YES edge 5%+ | 15.2% | 4.9c | 32% |
+
+### Best Entry Time
+- Tightest spreads: 18:00-19:00 ET (4.0c avg)
+- Widest spreads: 3:00-4:00 ET (6.3c avg)
+
+### Architecture (modular, no model dependency)
+- MM engine is a standalone module -- reads BBO from WebSocket, quotes independently
+- Does NOT depend on signal engine, OLS, or XGB models
+- Only input: current BBO + optional fair value from model (for leaned quotes)
+- Separate position tracking from directional positions
+- Separate P&L attribution (MM revenue vs directional edge)
+
+---
+
 ## 1. Executive Summary
 
 The directional strategy has a 64% haircut from dry P&L to realistic P&L, almost entirely from slippage. On $5,900 wagered over 7 days, $1,510 was lost to entry/exit slippage (25.6%). Market making eliminates this problem: instead of crossing the spread, we *are* the spread.
