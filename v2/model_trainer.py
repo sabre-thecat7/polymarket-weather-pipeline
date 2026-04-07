@@ -572,6 +572,24 @@ async def trainer_loop(redis, bus, model_server=None):
             except Exception:
                 log.exception("Auto-tier evaluation failed (non-fatal)")
 
+        # ── NWS daily: collect NCEI GHCND data for Kalshi resolution (every 8h) ──
+        # NCEI publishes with 5-7 day lag, updates once/day. 3x/day catches corrections.
+        try:
+            if (
+                not hasattr(trainer_loop, "_last_nws")
+                or (now - trainer_loop._last_nws).total_seconds() > 28800
+            ):
+                n_nws = await asyncio.to_thread(
+                    lambda: __import__(
+                        "collectors.nws_collector", fromlist=["collect_nws_daily"]
+                    ).collect_nws_daily()
+                )
+                trainer_loop._last_nws = now
+                if n_nws:
+                    log.info("NWS daily: %d rows collected (Kalshi resolution data)", n_nws)
+        except Exception:
+            log.warning("NWS daily collection failed (non-fatal)", exc_info=True)
+
         # ── WAL checkpoint: prevent WAL bloat (was 104GB from duplicate processes) ──
         try:
             from db_router import get_conn as _get_conn
