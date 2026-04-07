@@ -4,6 +4,31 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-06c] — Wave 9: DB Split into 3-Tier Architecture
+
+### DB Split (Story 4 complete)
+- Monolithic `weather_trading.db` replaced by 3 purpose-built databases:
+  - `data/trading.db` (94 MB) — orders, positions, signals, calibration, equity
+  - `data/weather.db` (4.2 GB) — nwp_forecasts, station_daily, wu_daily, ensemble
+  - `data/market_ts.db` (30 GB) — market_snapshots, bbo_history, raw_responses
+- `db_router.py` routes all connections via `get_conn(tier)` — trading/weather/market
+- Cross-tier JOINs use SQLite ATTACH (automatic in router)
+- 25+ modules migrated from raw `sqlite3.connect` to `get_conn(tier)`
+- Migration verified: row counts match per table (trading 377K, weather 16.5M, market re-copied after V1 race)
+
+### Per-Tier Maintenance (Story 4.4)
+- `db_maintenance.py` updated for per-tier backup, archive, and VACUUM schedules
+- Archive: gzip CSV to `data/archive/` — snapshots 14d, raw_responses 7d, BBO 30d
+- Backup: 3 daily + 2 weekly retained, gzip compressed, per-tier schedules
+
+### Wave 9 Summary (all 4 stories complete)
+- Story 1: Archive old data — 7M rows archived to 976 MB gzip
+- Story 2: Backup optimization — 3 daily + 2 weekly, gzip, ~150 GB savings
+- Story 3: Connection router — `db_router.py` with tier-aware `get_conn()`, 25+ files migrated
+- Story 4: DB split — 3 separate files, per-tier maintenance, end-to-end verified
+
+---
+
 ## [2026-04-06b] — Isotonic PK Fix, Hold-to-Binary, D-2 Shadow, XGB Batch
 
 ### Isotonic Calibration PK Bug — CRITICAL FIX

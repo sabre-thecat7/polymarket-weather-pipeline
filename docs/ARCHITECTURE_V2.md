@@ -400,7 +400,7 @@ Phase 1: PARALLEL INFRASTRUCTURE ✅ COMPLETE (validated 2026-03-20)
   │
   │  V2 components running alongside V1.
   │  269K signals generated across 25 cities over 56h continuous run.
-  │  V2 reads from the SAME SQLite DB that V1 writes to.
+  │  V2 reads from the same SQLite DBs that V1 writes to (via db_router).
   │  V2 does NOT write orders or positions yet.
   │
   │  What was built:
@@ -2117,33 +2117,28 @@ The Bayesian model's 75% coverage filter automatically drops models that don't h
 
 ## 15. Data Lifecycle & Cleanup
 
-### The Growth Problem
+### Current State (post-DB split, 2026-04-06)
 
-At current rates (V1):
+Data is split across 3 tier databases (see Section 8). Each tier has independent
+retention, archive, backup, and VACUUM schedules managed by `db_maintenance.py`.
 
-| Table | Daily Growth | Monthly | Yearly | What Drives It |
-|-------|-------------|---------|--------|----------------|
-| `market_snapshots` | **~25,000 rows** | 750k | 9M | 25 cities × ~20 buckets × every 3 min |
-| `nwp_forecasts` | ~600 rows | 18k | 216k | 25 cities × 11 models × 3 days × hourly |
-| `station_obs_hourly` | ~700 rows | 21k | 252k | ~30 stations × 24 hours |
-| `raw_responses` | ~140 rows (**~750 KB**) | 4.2k (22 MB) | 50k (264 MB) | Full JSON API responses |
-| `collector_log` | ~50 rows | 1.5k | 18k | Audit trail per collection run |
-| `station_daily` | ~30 rows | 900 | 11k | 1 per station per day (real obs only) |
-| `ensemble_forecasts` | ~30 rows | 900 | 11k | 3 models × 25 cities × 4/day |
+| Tier | DB File | Size | Growth Rate | Archive Policy |
+|------|---------|------|-------------|----------------|
+| **trading** | `data/trading.db` | 94 MB | ~1 MB/day | None needed (small, permanent) |
+| **weather** | `data/weather.db` | 4.2 GB | ~5 MB/day | Dedup old forecasts (7d) |
+| **market** | `data/market_ts.db` | 30 GB | ~200 MB/day | Snapshots 14d, raw 7d, BBO 30d |
 
-With V2 (more models, more frequent polling):
+**Archive pipeline**: `db_maintenance.py` exports expired rows to gzip CSV in
+`data/archive/`, verifies row counts match, then DELETEs. VACUUM runs per-tier
+after archive completes.
 
-| Table | V2 Daily Growth | Reason |
-|-------|----------------|--------|
-| `market_snapshots` | ~25,000 (same) | Still 3-min REST poll as fallback |
-| `nwp_forecasts` | **~900 rows** (+50%) | 15-17 models per city vs 11 |
-| `station_obs_hourly` | ~1,000 (+43%) | More frequent polling (60s vs 15min for hot cities) |
-
-**Projected DB size at 1 year: ~2-3 GB** (dominated by `market_snapshots` and `raw_responses`).
-
-Not catastrophic, but worth managing.
+**Backup schedule**: 3 daily + 2 weekly retained, gzip compressed. Per-tier
+backups (trading.db is tiny and fast; market_ts.db is large but tolerant of
+slightly stale backups).
 
 ### What We Need to Keep (and For How Long)
+
+Each tier has its own retention policy:
 
 | Data | Needed For | Retention |
 |------|-----------|-----------|
@@ -2163,76 +2158,39 @@ Not catastrophic, but worth managing.
 | `backtest_results` | Dashboard | **Keep last 3 runs** per city |
 | `calibration_state` | Model serving | **Current only** (overwritten per city) |
 
-### Cleanup Strategy
+### Cleanup Strategy (implemented via `db_maintenance.py`)
 
-A scheduled job runs daily (or weekly) and does:
+Archive + delete runs on a schedule per tier. Each step:
+1. Export expired rows to gzip CSV in `data/archive/`
+2. Verify row count matches
+3. DELETE expired rows
+4. VACUUM the tier DB to reclaim space
 
-```sql
--- 1. raw_responses: delete after 3 days (biggest space saver)
-DELETE FROM raw_responses
-WHERE fetch_ts < datetime('now', '-3 days');
+```
+market_ts.db (daily):
+  market_snapshots  → archive after 14 days, keep latest per (market_date, city, bucket)
+  bbo_history       → archive after 30 days
+  raw_responses     → archive after 7 days
 
--- 2. market_snapshots: keep only latest snapshot per market for dates > 30 days ago
-DELETE FROM market_snapshots
-WHERE fetch_ts NOT IN (
-    SELECT MAX(fetch_ts)
-    FROM market_snapshots
-    WHERE market_date < date('now', '-30 days')
-    GROUP BY market_date, city, bucket_label
-)
-AND market_date < date('now', '-30 days');
+weather.db (weekly):
+  nwp_forecasts     → dedup: keep latest per (valid_date, model, city) after 7 days
+  ensemble_forecasts → same dedup pattern
+  station_obs_hourly → delete after 7 days (daily rollup preserves max)
 
--- 3. nwp_forecasts: keep only latest fetch per (valid_date, model, city) for dates > 7 days ago
-DELETE FROM nwp_forecasts
-WHERE id NOT IN (
-    SELECT MAX(id)
-    FROM nwp_forecasts
-    WHERE valid_date < date('now', '-7 days')
-    GROUP BY valid_date, model, city
-)
-AND valid_date < date('now', '-7 days');
-
--- 4. ensemble_forecasts: same pattern
-DELETE FROM ensemble_forecasts
-WHERE id NOT IN (
-    SELECT MAX(id)
-    FROM ensemble_forecasts
-    WHERE valid_date < date('now', '-7 days')
-    GROUP BY valid_date, model, city
-)
-AND valid_date < date('now', '-7 days');
-
--- 5. station_obs_hourly: delete after 7 days (daily rollup preserves max)
-DELETE FROM station_obs_hourly
-WHERE obs_time < datetime('now', '-7 days');
-
--- 6. collector_log: delete after 30 days
-DELETE FROM collector_log
-WHERE ts < datetime('now', '-30 days');
-
--- 7. backtest_results: keep only last 3 runs
-DELETE FROM backtest_results
-WHERE run_ts NOT IN (
-    SELECT DISTINCT run_ts FROM backtest_results
-    ORDER BY run_ts DESC LIMIT 3
-);
-
--- 8. VACUUM to reclaim space
-VACUUM;
+trading.db (no cleanup needed — small, permanent data):
+  order_log, positions, exits, calibration_state, backtest_results
 ```
 
-### Projected Size With Cleanup
+### Projected Size Per Tier (steady state with cleanup)
 
-| Table | Without Cleanup (1yr) | With Cleanup (1yr) |
-|-------|----------------------|-------------------|
-| `market_snapshots` | 9M rows (~500 MB) | ~50k rows (~3 MB) |
-| `nwp_forecasts` | 216k rows (~15 MB) | ~40k rows (~3 MB) |
-| `raw_responses` | 264 MB | **~2 MB** (3 days only) |
-| `station_obs_hourly` | 252k rows (~15 MB) | ~5k rows (~300 KB) |
-| `station_daily` | 440k rows (mostly ERA5, static) | Same (no cleanup needed) |
-| **Total DB** | **~2-3 GB** | **~200 MB** (stable) |
+| Tier | Without Cleanup (1yr) | With Cleanup (1yr) |
+|------|----------------------|-------------------|
+| **trading.db** | ~200 MB | ~200 MB (no cleanup needed) |
+| **weather.db** | ~8 GB | ~5 GB (dedup saves ~40%) |
+| **market_ts.db** | ~70 GB | ~5-10 GB (archive + VACUUM) |
+| **Total** | ~78 GB | **~10-15 GB** (bounded) |
 
-The DB stays roughly the same size it is today (~191 MB). Growth is bounded.
+Backup: 3 daily + 2 weekly per tier, gzip compressed.
 
 ### Test Data Preservation
 
@@ -3203,7 +3161,7 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 ## 24. Open Questions
 
 - [ ] **Redis deployment**: Local Redis on Mac Mini, or cloud (Upstash/Redis Cloud)?
-- [x] ~~**DuckDB vs keeping SQLite**~~: **Decision: Keep SQLite.** Our data volume (~50k rows) and concurrency (1 writer, short ops) are well within SQLite WAL limits. DuckDB adds migration complexity for zero practical gain. Redis handles the hot-path latency problem.
+- [x] ~~**DuckDB vs keeping SQLite**~~: **Decision: Keep SQLite (3-tier split).** Split into trading/weather/market DBs (2026-04-06) gives independent write locks, backup schedules, and VACUUM cycles. DuckDB unnecessary. Redis handles hot-path latency.
 - [ ] **Websocket API specifics**: Need to confirm exact Polymarket CLOB websocket URL, subscription format, and message schema.
 - [ ] **Open-Meteo rate limits**: Adding ~80 more API calls/hour. Are we within free tier? Need to check.
 - [ ] **Model refit trigger**: Timer-based (every 6-12h) or event-based (new actuals arrive)?
@@ -3211,7 +3169,7 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 - [ ] **Docker vs bare metal**: Is Docker Compose worth it for a single-machine deployment?
 - [x] ~~**Bankroll scaling**~~: **Decision: $50k dry-run (hypothetical), $10k live start.** See Section 17 for full sizing profiles, per-city allocation, and scaling path.
 - [ ] **Correlation groups validation**: Backtest correlated losses — how often do 3+ cities lose on the same date? Quantify the correlation discount factor.
-- [ ] **SQLite backup strategy**: Daily copy to external drive/cloud? WAL mode is durable but doesn't protect against disk failure.
+- [x] ~~**SQLite backup strategy**~~: **Decision: Per-tier backups.** 3 daily + 2 weekly, gzip compressed. Managed by `db_maintenance.py`. See Section 15.
 - [ ] **Polymarket account limits**: Any per-account position limits, daily order limits, or compliance requirements at $50k+ volume?
 
 ---
@@ -3245,8 +3203,8 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 │  │                                                        │
 │  └── dry_pnl.resolve_dry_orders() → auto-resolve          │
 │                                                           │
-│  Storage: SQLite (~/polymarket/data/weather_trading.db)   │
-│  Size: ~407 MB (512K station_daily, 394K snapshots)       │
+│  Storage: SQLite (3 tier DBs via db_router.py)            │
+│  trading.db 94MB | weather.db 4.2GB | market_ts.db 30GB  │
 │  Secrets: env → .env → macOS Keychain                     │
 └───────────────────────────────────────────────────────────┘
 ```
