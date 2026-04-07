@@ -450,21 +450,29 @@ Daily Low Temp (7 cities — future opportunity, not priority):
 | **Different station** (divergence risk) | NYC, Chicago, Dallas, Houston | 4 | Need NWS-trained model + divergence study |
 | **Kalshi-only** (new cities) | Phoenix, Philadelphia, DC, Minneapolis, Boston, Las Vegas, OKC, New Orleans, San Antonio | 9 | Need full onboarding (NWP backfill + NWS model) |
 
-### NWS Data Collection Architecture (updated 2026-04-01)
+### NWS Data Collection Architecture (updated 2026-04-07)
 
-**Recommended: NOAA CDO API** (not NWS CLI scraping)
-- Token-based (free, register at ncdc.noaa.gov)
-- Rate limit: 5 req/sec, 10K/day — generous
-- JSON response with TMAX/TMIN per station per date
-- Dataset: `daily-summaries` (GHCND)
-- 90-day backfill: ~6 minutes for all 21 stations
-- **Requires ICAO → GHCND station ID mapping** (one-time lookup)
-
-**Alternative: NWS CLI scraping** (for real-time resolution matching)
-- HTML text product, not JSON
-- Published ~4-5 PM local per NWS office
+**LIVE: NWS CLI collector** (`collectors/nws_cli_collector.py`)
+- Fetches official daily max/min from `api.weather.gov/products?type=CLI`
 - This is what Kalshi actually resolves against
-- Use as cross-check, not primary data source
+- Published ~4-5 PM local per NWS office
+- Runs every 6h in V2 trainer loop
+- 18/20 cities collected on first run (Apr 6 data)
+- Stores in `nws_cli_daily` table (weather.db)
+
+**LIVE: METAR hourly obs** (13 Kalshi stations added to V2 station collector)
+- KNYC, KMDW, KHOU (different stations from Polymarket)
+- KPHX, KPHL, KDCA, KMSP, KBOS, KLAS, KOKC, KMSY, KSAT (Kalshi-only)
+- Real-time hourly temps for intraday monitoring
+
+**LIVE: ERA5 climatology** (65 years, 9 Kalshi-only cities backfilled 2026-04-07)
+- 214K rows across 9 cities, stored as `{ICAO}_ERA5` in station_daily
+- Enables climatological prior for OLS model training on Kalshi cities
+
+**Historical: NCEI GHCND** (`nws_daily` table)
+- 92 days backfill (Jan-Apr 2026), 20 stations
+- Same data as CLI but 5-7 day lag — kept for training, not daily collection
+- NCEI daily collection DROPPED from V2 (replaced by CLI)
 
 **Moscow (Polymarket)**: Same weather.gov/wrh/timeseries system.
 UUWW is the only non-US station. Collect alongside Kalshi stations.

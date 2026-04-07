@@ -4,6 +4,26 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-07a] — Kalshi Data Pipeline + Forecast Collector Fix
+
+### Kalshi Data Collection (no trading — data only)
+- NWS CLI collector: fetches official daily max/min from api.weather.gov (Kalshi resolution source)
+  - 18/20 cities on first run (Apr 6 data), runs every 6h in V2 trainer
+  - Stores in `nws_cli_daily` table (weather.db)
+- METAR: 13 Kalshi stations added to batch fetch (KNYC, KMDW, KHOU + 9 Kalshi-only)
+- ERA5: 214K rows backfilled for 9 Kalshi-only cities (65 years each)
+- NCEI GHCND dropped from daily collection (5-7 day lag, replaced by NWS CLI)
+- Historical NCEI retained (92 days, 20 stations) for training
+
+### Forecast Collector Fix (38 errors → 0)
+- Root cause: init_db() created shadow tables in trading.db that masked weather.db tables
+- nwp_forecasts FK to raw_responses couldn't resolve across split tiers
+- Fix: PRAGMA foreign_keys=OFF for split DBs, drop wrong-tier shadow tables
+- collectors/db.py FK=ON override removed (contradicted router setting)
+- Result: 38/38 cities, 1239 rows, 0 errors per cycle
+
+---
+
 ## [2026-04-06d] — Dashboard Redesign + XGB Training Disabled + Doc Cleanup
 
 ### Dashboard Redesign
