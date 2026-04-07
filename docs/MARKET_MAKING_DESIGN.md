@@ -1,10 +1,20 @@
 # Market Making Design — Polymarket Weather Markets
 
-> **Status**: DESIGN (pending BBO analysis April 6)
-> **Created**: 2026-03-30
-> **Depends on**: BBO history (collecting since Mar 30), V2 dry-run validation (#34), Phase 2 live pilot
-> **Bankroll**: $500 separate from directional ($4K)
-> **Target**: Live MM on 5 cities by late April
+> **Status**: APPROVED — building dry-run this week (Apr 7-13)
+> **Created**: 2026-03-30 | **Updated**: 2026-04-07
+> **Depends on**: BBO history (3M rows analyzed), V2 dry-run validation (#34)
+> **Bankroll**: $2,000 separate from directional ($2,500), dynamic/compounding
+> **Target**: Dry-run all 44 cities by Apr 14, live after 7-day validation
+>
+> **Key decisions (Apr 7)**:
+> - Informed/hybrid MM — isotonic-calibrated `bucket_probs` as fair value, NOT symmetric
+> - Separate `MMOrderManager` (own state machine, own tables), shares `Exchange` + `RiskGate`
+> - 0% maker fee + 25% taker rebate → quote ALL 44 cities, quote tight (65% of spread)
+> - `post_only=true` always (5% taker fee destroys edge)
+> - Dir signal on same bucket → lean MM quotes harder (no duplicate positions)
+> - 30s requote cycle + event-driven immediate (BBO >1c, model reprice, METAR alert)
+> - 3-layer risk: inventory limits → adverse selection defense → time-aware sizing
+> - Separate MM dashboard
 
 ---
 
@@ -362,10 +372,13 @@ MM has its own risk budget, independent from directional:
 
 | Parameter | MM Book | Directional Book |
 |-----------|---------|-----------------|
-| Bankroll | $500 | $4,000 |
-| Daily loss cap | -$50 (10%) | -$500 |
-| Max positions | 40 (across all cities) | 200 |
-| Max exposure | 80% ($400) | 80% ($3,200) |
+| Bankroll | $2,000 (dynamic, compounding) | $2,500 |
+| Daily loss cap | -$200 (10%) | -$500 |
+| Max positions | 264 (44 cities × 6 buckets) | 350 |
+| Max exposure | 80% ($1,600) | 80% ($2,000) |
+| Per-bucket net | $25 | — |
+| Per-city gross | $100 | Per-city allocation |
+| Quote width | MAX(3c, spread × 0.65) | — |
 
 ### 8.2 Daily P&L Circuit Breaker
 
@@ -691,14 +704,17 @@ Add "Market Making" tab to `dashboard_v2.py`:
 
 Both strategies share the same V2 pipeline: OMS -> execution -> position_manager -> resolution. They are distinguished by `order_type` and `origin` columns.
 
-### 12.2 Position Coordination
+### 12.2 Position Coordination (Revised Apr 7)
 
-| Scenario | Example | Treatment |
-|----------|---------|-----------|
-| **MM fill aligns with existing directional position** | We hold NYC 60-61 YES directional. MM bid fills on NYC 60-61 YES. | Merge into directional position (add shares to existing position, blend cost basis). Apply directional trailing TP. |
-| **MM fill creates opposing position** | We hold NYC 60-61 YES directional. MM ask fills (someone buys our YES offer, effectively giving us NO). | Keep as separate MM position. Close quickly if inventory limit approached. Do NOT net against directional. |
-| **MM fills both sides (matched pair)** | Bid fills at 30 cents, ask fills at 38 cents. | Book the 8-cent spread as realized P&L. Positions cancel out. No net inventory. |
-| **MM fill, no directional signal** | We have no opinion on Dallas 72-73. MM quotes fill on both sides. | Pure spread capture. Hold to resolution if only one side fills. |
+**Core rule**: Directional signal on a bucket → lean MM quotes in signal direction. NO duplicate positions (dir + MM) on same bucket/side.
+
+| Scenario | Treatment |
+|----------|-----------|
+| **Dir signal fires on MM bucket** | Lean MM quotes toward signal. MM position IS the directional position for that bucket. No separate OMS order. |
+| **Dir wants more size than MM cap** | Excess size goes through OMS as pure directional (separate position). |
+| **MM fills both sides (round-trip)** | Book spread as realized P&L. Positions cancel out. |
+| **MM single-side fill, no signal** | Hold to binary resolution. Spread was the edge. |
+| **MM single-side fill, model-informed** | Lean gives us favorable inventory. EV = calibrated_prob - entry_price. |
 
 ### 12.3 Budget Isolation
 
@@ -713,6 +729,59 @@ else:
 ```
 
 Daily loss caps, position limits, and bankroll are fully independent. A bad day for MM does not affect directional capacity, and vice versa.
+
+---
+
+## 13. Cross-City Signals & Regime Detection (Week 2 Enhancement)
+
+Not in v1 dry-run. Documented here for Week 2 build after fill rate validation.
+
+### 13.1 Spatial Correlation (Neighbor Alert)
+
+Weather fronts propagate geographically. Cold front in Philly → NYC gets it 2-6h later.
+Our model treats each city independently — this is a blind spot for MM adverse selection.
+
+**v1 implementation**: Group cities by region. If any city in group shows METAR surprise >2°F
+above/below model expectation, widen all quotes in that group for 10 min.
+
+| Region | Cities |
+|--------|--------|
+| US Northeast | NYC, (future: Philadelphia, Boston) |
+| US South | Miami, Atlanta, Dallas, Houston, Austin |
+| US West | Seattle, SF, LA, Denver |
+| Europe West | London, Paris, Amsterdam, Munich, Milan, Madrid |
+| Europe East | Warsaw, Istanbul, Ankara, Moscow, Helsinki |
+| East Asia | Tokyo, Seoul, Busan, Shanghai, Beijing, Chengdu, Chongqing, Taipei, Shenzhen, Wuhan, HK |
+| Southeast Asia | Singapore, Jakarta, KL |
+| South America | Sao Paulo, Buenos Aires, Mexico City, Panama City |
+| Other | Wellington, Lucknow, Tel Aviv |
+
+### 13.2 Forecast Bust Propagation
+
+When GFS busts on Chicago (forecast error >3°F), it likely busts on nearby US cities too.
+Same NWP model, same synoptic pattern driving the error.
+
+**v1 implementation**: Track per-model forecast error at resolution. If model X busts on 2+
+cities in same region → flag model X as unreliable for that region → widen MM quotes on
+all cities using that model as primary predictor.
+
+### 13.3 Synoptic Regime Detection
+
+Polar vortex, heat dome, jet stream position affect entire regions simultaneously.
+If 5+ cities bust in same direction (all too warm or all too cold) → regime shift.
+
+**v1 implementation**: After daily resolution, count cities with same-sign error. If >5 in
+same region → "regime alert" → widen all quotes in that region by 1.5x next day.
+
+**v2 (future)**: Explicit regime feature for XGB — rolling count of same-sign errors by
+region as a training feature. Regime state affects sizing and spread width dynamically.
+
+### 13.4 Data Sources (already in system)
+
+- `station_obs_hourly` — METAR for all 44 cities, updated every 1-2 min
+- `nwp_forecasts` — same NWP models for nearby cities, can detect correlated busts
+- `v2_signals` — edge direction on one city may predict neighbor
+- `wu_daily` — resolution actuals for forecast error tracking
 
 ### 12.4 P&L Tracking
 

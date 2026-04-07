@@ -1,13 +1,13 @@
 # Polymarket Weather Trading — TODO
 
 > Updated: 2026-04-07
-> Status: V2 dry-run active. Hold-to-binary + isotonic. Go-live decision Apr 13.
-> MM hybrid prioritized — modular build this week.
+> Status: V2 dry-run active, 44 cities. Hold-to-binary + isotonic. Go-live decision Apr 13.
+> MM hybrid prioritized — modular build this week (informed quotes, model as core edge).
 >
 > **Architecture**: 3-tier split DB (trading 94MB, weather 4.2GB, market 30GB).
-> **Strategy**: OLS + isotonic (73 cal), hold-to-binary, D-1 trades, D-0/D-2 shadow.
-> **Dry run (Apr 7+)**: 142 positions (141 open, 1W), $2,404 deployed of $5K.
-> **BBO**: 2.8M rows analyzed — avg spread 5.1c, 66% of buckets idle (MM opportunity).
+> **Strategy**: OLS + isotonic (74 cal), hold-to-binary, D-1 trades, D-0/D-2 shadow.
+> **Cities**: 44 total (38 established + 6 new: Amsterdam, Busan, Helsinki, Jakarta, KL, Panama City).
+> **BBO**: 3M rows analyzed — avg spread 5.1c, 66% of buckets idle (MM opportunity).
 
 ---
 
@@ -17,21 +17,24 @@
 
 | # | Task | Blocker? | Est |
 |---|------|----------|-----|
-| MM-1 | **Architecture: `v2/mm_engine.py`** — standalone module, reads BBO WebSocket, no model dependency | None | 1 day |
-| MM-2 | **Quote engine**: identify idle buckets per city-date, place symmetric bid/ask at best ± 1 tick | MM-1 | 1 day |
-| MM-3 | **Cancel/re-quote loop**: update quotes every 30s when BBO changes, cancel stale | MM-2 | 0.5 day |
-| MM-4 | **Inventory tracking**: separate table `mm_positions`, cap per bucket ($50) and per city ($500) | MM-2 | 0.5 day |
-| MM-5 | **Dry-run MM mode**: simulate fills from BBO data, track shadow P&L | MM-4 | 1 day |
-| MM-6 | **Leaned quotes (Phase 2)**: optional fair_value input from model, lean toward edge | MM-5 validated | Next week |
+| MM-1 | **Architecture + MMOrderManager**: `v2/mm_engine.py` + `v2/mm_oms.py` — separate state machine, shares Exchange + RiskGate. Separate `mm_positions` + `mm_orders` tables. Dynamic bankroll ($2K, compounding). | None | 1 day |
+| MM-2 | **Informed quote engine**: isotonic-calibrated `bucket_probs` as fair value. Lean = signal direction. Symmetric when no signal. 3-layer risk (inventory/adverse selection/time-aware). | MM-1 | 1 day |
+| MM-3 | **Requote loop**: 30s base cycle + event-driven (BBO >1c, model reprice, METAR alert). `post_only=true` always. | MM-2 | 0.5 day |
+| MM-4 | **Inventory + risk**: per-bucket $25 net, per-city $100 gross, portfolio = bankroll. Daily loss -10% circuit breaker. Regional correlation caps. | MM-2 | 0.5 day |
+| MM-5 | **Dry-run MM**: simulate fills from BBO, track shadow P&L in `mm_pnl_daily`. All 44 cities. Validate 7 days. | MM-4 | 1 day |
+| MM-6 | **MM dashboard**: separate from directional. Fill rate, RT%, spread P&L, inventory, rebates, adverse selection. | MM-5 | 0.5 day |
 
-Architecture principle: `mm_engine` is a **peer** of `signal_engine`, not a child. Both read from WebSocket/Redis independently. MM writes to `mm_positions` (separate from `v2_positions`). Separate P&L attribution.
+Architecture: `mm_engine` is a **peer** of `signal_engine` — both read WS/Redis independently. Separate `MMOrderManager` (own state machine, own tables), shared `Exchange` + `RiskGate`. Dir signal on same bucket → lean MM quotes harder (no duplicate positions). Isotonic-calibrated `bucket_probs` as fair value.
+
+**Fee-aware**: 0% maker + 25% taker rebate = negative cost. Quote tight (65% of spread), all 44 cities. `post_only=true` always (5% taker fee = death). Position for future liquidity rewards program (>85% uptime).
 
 ### Directional Validation (P0 — runs in parallel)
 
 | # | Task | Blocker? | ETA |
 |---|------|----------|-----|
 | V-1 | Apr 7 positions resolve → first batch P&L | Time (WU publishes) | Apr 8 |
-| V-2 | XGB backtest analysis (when batch completes) | XGB running (2/38) | Apr 7-8 |
+| V-2 | XGB backtest analysis (batch 1: 38 cities) | XGB running (8/38) | ~Apr 9 |
+| V-2b | XGB backtest batch 2: 6 new cities | After V-2 | `python -m scripts.xgb_backtest_batch --cities Amsterdam Busan Helsinki Jakarta "Kuala Lumpur" "Panama City"` |
 | V-3 | Daily P&L review + signal quality check | None | Daily |
 | V-4 | Accumulate 6+ resolved dates for go-live | Time | Apr 13 |
 
@@ -70,7 +73,8 @@ Architecture principle: `mm_engine` is a **peer** of `signal_engine`, not a chil
 | # | Item | Value | Effort | Priority |
 |---|------|-------|--------|----------|
 | Q-1 | **Alpha decay analysis** — how fast does signal lose edge after generation? | Optimizes entry timing | Low (BBO + signals data exists) | This week |
-| Q-2 | **Cross-city correlation** — does city A's error predict city B's? | New signal source | Medium (residual correlation study) | Next week |
+| Q-2 | **Cross-city spatial correlation** — Philly cold → NYC cold 2-6h later. Neighbor alert: if any city in region shows METAR surprise >2°F, widen all quotes in that group 10 min. Also: forecast bust propagation (GFS busts Chicago → likely busts nearby). | MM adverse selection defense, new signal source | Medium | MM Week 2 |
+| Q-2b | **Synoptic regime detection** — polar vortex, heat dome, jet stream position affect entire regions. If 5+ cities bust same direction → regime shift → widen ALL regional quotes. Explicit regime state feature for XGB. | Better risk mgmt + model feature | High | MM Week 2 |
 | Q-3 | **Regime sizing** — size up when ensemble spread is tight (models agree) | Better sizing | Low (ensemble_spread already in data) | Next week |
 | Q-4 | **Kalshi arbitrage** — same weather, different exchange/price | Risk-free overlay | High (exchange integration) | After go-live |
 | Q-5 | **Multi-exchange MM** — MM on Kalshi + Polymarket simultaneously | 2x MM surface area | High | After Kalshi |
