@@ -66,6 +66,11 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # Backtest evidence: hold beats TP by 8x on binary markets ($30.6K vs $3.9K).
 TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "false").lower() == "true"
 
+# ── XGB training toggle ──────────────────────────────────────────────
+# When False: skip XGB weekly retrain + daily warm-start entirely.
+# OLS is primary model; XGB is shadow only. Disable to reduce CPU + DB load.
+XGB_TRAINING_ENABLED = os.environ.get("V2_XGB_TRAINING", "false").lower() == "true"
+
 # ── Execution routing (#75) ────────────────────────────────────────────
 # Limit-first: all orders use PassiveLimit with side-specific slippage tolerance.
 # YES lottos have higher tolerance (asymmetric payoff absorbs slippage).

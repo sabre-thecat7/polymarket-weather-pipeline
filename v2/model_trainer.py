@@ -479,33 +479,39 @@ async def trainer_loop(redis, bus, model_server=None):
         else:
             log.info("Training cycle complete: %d/%d cities fitted", fitted, len(config.CITIES))
 
-        # ── XGB: weekly on Sunday ──
+        # ── XGB: weekly on Sunday + daily warm-start ──
+        from v2 import config as v2cfg
+
         now = datetime.now(timezone.utc)
-        is_retrain_day = now.weekday() == _XGB_RETRAIN_DAY
-        already_retrained_today = (
-            last_xgb_retrain is not None and last_xgb_retrain.date() == now.date()
-        )
 
-        if is_retrain_day and not already_retrained_today:
-            log.info("Sunday XGB full retrain triggered")
-            if await retrain_xgb(model_server):
-                last_xgb_retrain = now
+        if not v2cfg.XGB_TRAINING_ENABLED:
+            log.debug("XGB training disabled (V2_XGB_TRAINING=false)")
+        else:
+            is_retrain_day = now.weekday() == _XGB_RETRAIN_DAY
+            already_retrained_today = (
+                last_xgb_retrain is not None and last_xgb_retrain.date() == now.date()
+            )
 
-        # ── XGB: daily warm-start (Mon-Sat, after WU ~08:00 UTC) ──
-        is_post_wu = now.hour >= 8  # WU collector runs at 08:00 UTC
-        is_warmstart_day = not is_retrain_day  # Mon-Sat only
-        already_warmstarted_today = (
-            last_xgb_retrain is not None and last_xgb_retrain.date() == now.date()
-        )
-
-        if is_warmstart_day and is_post_wu and not already_warmstarted_today:
-            if _has_new_wu_data():
-                log.info("Daily XGB warm-start triggered (Mon-Sat, post-WU)")
-                ok = await asyncio.to_thread(_fit_xgb_daily)
-                if ok and model_server is not None:
-                    model_server.load_xgb()
-                    log.info("XGB warm-start hot-reloaded into ModelServer")
+            if is_retrain_day and not already_retrained_today:
+                log.info("Sunday XGB full retrain triggered")
+                if await retrain_xgb(model_server):
                     last_xgb_retrain = now
+
+            # ── XGB: daily warm-start (Mon-Sat, after WU ~08:00 UTC) ──
+            is_post_wu = now.hour >= 8  # WU collector runs at 08:00 UTC
+            is_warmstart_day = not is_retrain_day  # Mon-Sat only
+            already_warmstarted_today = (
+                last_xgb_retrain is not None and last_xgb_retrain.date() == now.date()
+            )
+
+            if is_warmstart_day and is_post_wu and not already_warmstarted_today:
+                if _has_new_wu_data():
+                    log.info("Daily XGB warm-start triggered (Mon-Sat, post-WU)")
+                    ok = await asyncio.to_thread(_fit_xgb_daily)
+                    if ok and model_server is not None:
+                        model_server.load_xgb()
+                        log.info("XGB warm-start hot-reloaded into ModelServer")
+                        last_xgb_retrain = now
             else:
                 log.debug("Daily XGB warm-start skipped — no new WU data")
 
