@@ -337,7 +337,7 @@ async def main(
 
         mm_oms = MMOrderManager(
             exchange=exchange,  # shared with directional
-            risk_gate=risk_gate,  # shared
+            risk_gate=None,  # MM has own inventory limits; directional spread gate kills MM quotes
             mode=mmcfg.MM_TRADE_MODE,
             books=ws_client._books,
         )
