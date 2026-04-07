@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 import config
+from db_router import get_conn
 from models.bayesian_temp import BayesianTempModel
 
 log = logging.getLogger(__name__)
@@ -91,9 +92,7 @@ def load_market_buckets(
     Returns list of dicts with keys:
         label, mid_f, lo, hi, yes_price, volume, condition_id, clob_token_yes
     """
-    db_path = db_path or config.DB_PATH
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("market")
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -199,8 +198,7 @@ def _load_deployed_capital(
     mode="dry": count dry-run orders (for dry-run budget tracking).
     mode="live": count only live positions (ignore dry-run orders).
     """
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
     try:
         total = 0.0
 
@@ -280,8 +278,7 @@ def _load_city_deployed_capital(
     db_path: str, city: str, target_date: str, mode: str = "dry"
 ) -> float:
     """Sum capital already deployed for a specific city + market date."""
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
     try:
         total = 0.0
         exists = conn.execute(

@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import config
+from db_router import get_conn
 from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
@@ -192,7 +192,7 @@ class OMS:
         """Check if trading is enabled for this city (dashboard toggle)."""
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             row = conn.execute(
                 "SELECT trade_enabled FROM calibration_state WHERE city = ?",
@@ -237,7 +237,7 @@ class OMS:
         """
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
 
             city = signal.get("city", "")
@@ -304,7 +304,7 @@ class OMS:
         """Create v2_orders/fills/positions tables if they don't exist."""
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(_CREATE_V2_ORDERS)
@@ -460,7 +460,7 @@ class OMS:
         """
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
 
             # Rejected orders bypass dedup constraint (no conflict possible)
@@ -796,7 +796,7 @@ class OMS:
         """Update order status in DB."""
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
                 "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
@@ -815,7 +815,7 @@ class OMS:
             return
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
                 "UPDATE v2_orders SET simulated_fill_price = ? WHERE id = ?",
@@ -832,7 +832,7 @@ class OMS:
         """Update order with CLOB order ID and ACKED status."""
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
                 "UPDATE v2_orders SET status = ?, clob_order_id = ?, updated_at = ? WHERE id = ?",
@@ -854,7 +854,7 @@ class OMS:
         """Record a fill event in v2_fills."""
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
                 """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)

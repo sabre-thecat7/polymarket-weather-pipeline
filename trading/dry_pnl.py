@@ -20,6 +20,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -109,8 +110,8 @@ def _bucket_contains_temp(bucket, temp):
 
 def resolve_dry_orders():
     """Match dry-run orders against actual outcomes, compute P&L."""
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    # TODO(phase3): split to separate connections per tier (weather for wu_daily/station, market for snapshots)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     # Ensure result columns exist
@@ -383,8 +384,8 @@ def resolve_xgb_shadow():
     Mirrors resolve_dry_orders() logic but for xgb_signal_log table.
     Uses same temperature sources (Polymarket snapshots, WU, station).
     """
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    # TODO(phase3): split to separate connections per tier (weather for wu_daily/station, market for snapshots)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     # Check table exists
@@ -495,8 +496,7 @@ def _temp_to_bucket_label(temp, market_date, city, conn):
 
 def print_dry_pnl():
     """Print dry-run P&L summary."""
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     # Check columns exist
@@ -613,8 +613,8 @@ def compare_resolution_sources():
     Shows which orders would change outcome if resolved against WU API
     instead of station_daily. Answers: "do we need to re-simulate?"
     """
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    # TODO(phase3): split to separate connections per tier (weather for wu_daily/station)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     # Ensure resolution_source column exists
@@ -793,8 +793,8 @@ def spot_check(city=None, market_date=None, check_all=False):
     """
     from models.signals import _short_label
 
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    # TODO(phase3): split to separate connections per tier (weather for wu_daily/station, market for snapshots)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     city_stations = {}

@@ -2,11 +2,11 @@
 
 import logging
 import os
-import sqlite3
 import time
 from contextlib import contextmanager
 
 from config import DB_PATH
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -265,9 +265,8 @@ CREATE TABLE IF NOT EXISTS tp_tracking (
 def get_db():
     """Open a new database connection with standard pragmas."""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_conn("trading")
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 

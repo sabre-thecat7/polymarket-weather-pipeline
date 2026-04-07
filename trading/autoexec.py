@@ -17,7 +17,6 @@ Usage:
 
 import logging
 import os
-import sqlite3
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -27,6 +26,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from collectors.db import log_collection
+from db_router import get_conn
 from trading.fills import FillTracker
 from trading.positions import PositionManager
 from trading.risk import RiskLimits
@@ -71,9 +71,7 @@ def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> lis
         - Date is today (D-0) or tomorrow (D-1)
         - Market is not yet resolved
     """
-    db_path = db_path or config.DB_PATH
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("market")
     try:
         # Use the city's local timezone to determine "today", not NYC server time.
         # This fixes lead-time mislabeling for international cities:
@@ -134,8 +132,7 @@ def _get_trade_enabled_cities() -> list[str]:
     its value overrides config. Falls back to config.trade_enabled for
     cities without a calibration_state row.
     """
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
     try:
         # Check if calibration_state table exists
         has_table = conn.execute(
@@ -177,8 +174,7 @@ def _run_xgb_shadow(run_id: str, all_dates: list, ols_results: dict):
         return
 
     now_str = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M:%S")
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
 
     # Load XGBoost model once (global model, shared across cities)
     xgb = XGBoostTempModel(city="NYC")

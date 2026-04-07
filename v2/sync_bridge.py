@@ -15,6 +15,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from db_router import get_conn
 from v2 import config as v2cfg
 from v2.redis_client import (
     _hydrate_ensemble,
@@ -75,15 +76,16 @@ class SyncBridge:
         import redis as redis_sync
 
         r = redis_sync.from_url(v2cfg.REDIS_URL, decode_responses=True)
-        conn = sqlite3.connect(config.DB_PATH)
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.row_factory = sqlite3.Row
+        weather_conn = get_conn("weather")
+        weather_conn.row_factory = sqlite3.Row
+        market_conn = get_conn("market")
+        market_conn.row_factory = sqlite3.Row
 
         try:
-            fc = _hydrate_forecasts(r, conn)
-            ens = _hydrate_ensemble(r, conn)
-            obs = _hydrate_obs(r, conn)
-            mkt = _hydrate_market_prices(r, conn)
+            fc = _hydrate_forecasts(r, weather_conn)
+            ens = _hydrate_ensemble(r, weather_conn)
+            obs = _hydrate_obs(r, weather_conn)
+            mkt = _hydrate_market_prices(r, market_conn)
             total = fc + ens + obs + mkt
             if total == 0:
                 log.warning("Sync cycle: 0 keys updated (possible stale data)")
@@ -98,7 +100,8 @@ class SyncBridge:
                 # Publish events so SignalEngine triggers on new data
                 self._publish_sync_events(r, fc, obs)
         finally:
-            conn.close()
+            weather_conn.close()
+            market_conn.close()
             r.close()
 
     def _publish_sync_events(self, r, forecast_count, obs_count):

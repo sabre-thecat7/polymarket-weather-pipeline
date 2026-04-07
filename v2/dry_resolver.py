@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -61,8 +62,8 @@ def resolve_v2_dry_positions(target_date: str | None = None, mode: str = "dry") 
 
     Returns dict with counts: {resolved, polymarket, wu, skipped, errors}.
     """
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    # TODO(phase3): split to separate tier connections — market_snapshots is market, wu_daily is weather
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     date_filter = "AND p.market_date = ?" if target_date else ""
@@ -113,6 +114,7 @@ def resolve_v2_dry_positions(target_date: str | None = None, mode: str = "dry") 
         city_dates.add((pos["city"], pos["market_date"]))
 
     # ── Source 1: Polymarket market snapshot (winning bucket YES ≥ 95¢) ──
+    # TODO(phase3): market_snapshots reads should use get_conn("market")
     from models.signals import _short_label
 
     pm_winners: dict[tuple, str] = {}  # (city, date) → winning bucket short label
@@ -133,6 +135,7 @@ def resolve_v2_dry_positions(target_date: str | None = None, mode: str = "dry") 
             pm_winners[(city, mdate)] = _short_label(row["bucket_label"])
 
     # ── Source 2: WU daily temps (fallback) ──
+    # TODO(phase3): wu_daily reads should use get_conn("weather")
     wu_temps: dict[tuple, float] = {}  # (city, date) → actual temp
     for city, mdate in city_dates:
         if (city, mdate) in pm_winners:

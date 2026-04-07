@@ -19,6 +19,7 @@ import redis as redis_lib
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_conn
 from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
@@ -56,24 +57,30 @@ def hydrate_from_sqlite(
     # Verify Redis is reachable before flushing
     r.ping()
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    trading_conn = get_conn("trading")
+    trading_conn.row_factory = sqlite3.Row
+    weather_conn = get_conn("weather")
+    weather_conn.row_factory = sqlite3.Row
+    market_conn = get_conn("market")
+    market_conn.row_factory = sqlite3.Row
 
     try:
         if flush:
             r.flushdb()
 
         counts = {}
-        counts["models"] = _hydrate_models(r, conn)
-        counts["forecasts"] = _hydrate_forecasts(r, conn)
-        counts["ensemble"] = _hydrate_ensemble(r, conn)
-        counts["obs"] = _hydrate_obs(r, conn)
-        counts["market"] = _hydrate_market_prices(r, conn)
-        counts["tokens"] = _hydrate_active_tokens(r, conn)
-        counts["positions"] = _hydrate_positions(r, conn)
-        counts["risk"] = _hydrate_risk_state(r, conn)
+        counts["models"] = _hydrate_models(r, trading_conn)
+        counts["forecasts"] = _hydrate_forecasts(r, weather_conn)
+        counts["ensemble"] = _hydrate_ensemble(r, weather_conn)
+        counts["obs"] = _hydrate_obs(r, weather_conn)
+        counts["market"] = _hydrate_market_prices(r, market_conn)
+        counts["tokens"] = _hydrate_active_tokens(r, market_conn)
+        counts["positions"] = _hydrate_positions(r, trading_conn)
+        counts["risk"] = _hydrate_risk_state(r, trading_conn)
     finally:
-        conn.close()
+        trading_conn.close()
+        weather_conn.close()
+        market_conn.close()
 
     elapsed = time.time() - t0
     total = sum(counts.values())

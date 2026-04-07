@@ -30,6 +30,7 @@ from web3 import Web3
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from collectors.db import open_db
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -102,12 +103,11 @@ def find_redeemable_positions(db_path: Optional[str] = None) -> list[dict]:
     - OR positions that are closed with positive P&L exit type 'resolved'
     - Excluding condition_ids already in redemption_log with status='confirmed'
     """
-    db_path = db_path or config.DB_PATH
     _init_redemption_log()
 
-    conn = sqlite3.connect(db_path)
+    # TODO(phase3): split to separate connections per tier (has order_log JOIN market_snapshots)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
     try:
         # Method 1: From order_log — live orders that won
         redeemable = []

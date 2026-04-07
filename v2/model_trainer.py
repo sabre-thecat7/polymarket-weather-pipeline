@@ -151,13 +151,13 @@ def _fit_xgb() -> bool:
 
 def _has_new_wu_data() -> bool:
     """Check if WU daily data arrived for yesterday."""
-    import sqlite3
     from zoneinfo import ZoneInfo
+
+    from db_router import get_conn
 
     conn = None
     try:
-        conn = sqlite3.connect(config.DB_PATH)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         yesterday = (
             datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)
         ).isoformat()
@@ -290,16 +290,17 @@ def _fit_xgb_daily() -> bool:
 
 def _calibrate_conformal_ols(city: str) -> ConformalOLSWrapper | None:
     """Calibrate conformal wrapper for OLS model using rolling 14-day residuals."""
-    import sqlite3
+    from db_router import get_conn
 
     try:
-        conn = sqlite3.connect(config.DB_PATH)
-        conn.execute("PRAGMA busy_timeout=5000")
+        # TODO(phase3): split to separate tier connections — v2_signals is trading, wu_daily is weather
+        conn = get_conn("trading")
 
         # Get recent residuals: OLS predictions vs actuals from v2_signals + wu_daily
         # NOTE: posterior_mean is in native units (°C for INTL, °F for US) since Mar 19.
         # Mar 18 was migration day: lead=24 signals were still in °F for INTL cities.
         # Use >= '2026-03-19' to exclude the mixed-unit boundary date.
+        # TODO(phase3): v2_signals JOIN wu_daily spans trading + weather tiers
         rows = conn.execute(
             """
             SELECT s.lead_hours, w.max_temp - s.posterior_mean AS residual
@@ -342,8 +343,7 @@ def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrap
     Tries MAPIE-based calibration first (requires fitted XGB models + raw features).
     Falls back to hand-rolled CQR from pre-computed q10/q90 in v2_signals.
     """
-    import sqlite3
-
+    from db_router import get_conn
     from models.xgboost_temp import XGBoostTempModel
 
     wrapper = ConformalXGBWrapper(alpha=0.10)
@@ -367,13 +367,14 @@ def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrap
 
     # --- Fallback: hand-rolled CQR from v2_signals q10/q90 ---
     try:
-        conn = sqlite3.connect(config.DB_PATH)
-        conn.execute("PRAGMA busy_timeout=5000")
+        # TODO(phase3): split to separate tier connections — v2_signals is trading, wu_daily is weather
+        conn = get_conn("trading")
 
         # XGB q10/q90 and wu_daily.max_temp are both in native units.
         # Exclude pre-Mar-19 data where INTL predictions were in °F (pre-migration).
         # Mar 18 was migration day: lead=24 signals were still in °F for INTL cities.
         placeholders = ",".join("?" for _ in cities)
+        # TODO(phase3): v2_signals JOIN wu_daily spans trading + weather tiers
         rows = conn.execute(
             f"""
             SELECT s.lead_hours, s.xgb_q10, s.xgb_q90, w.max_temp
@@ -567,9 +568,9 @@ async def trainer_loop(redis, bus, model_server=None):
 
         # ── WAL checkpoint: prevent WAL bloat (was 104GB from duplicate processes) ──
         try:
-            import sqlite3
+            from db_router import get_conn as _get_conn
 
-            _wal_conn = sqlite3.connect(config.DB_PATH)
+            _wal_conn = _get_conn("trading")
             _wal_conn.execute("PRAGMA journal_size_limit=1073741824")  # 1GB max WAL
             result = _wal_conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
             _wal_conn.close()

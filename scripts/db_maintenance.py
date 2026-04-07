@@ -30,15 +30,17 @@ ARCHIVE_DIR = os.path.join(os.path.dirname(DB_PATH), "archive")
 BACKUP_DIR = os.path.join(os.path.dirname(DB_PATH), "backups")
 
 # Archival config: table → (date_column, retention_days)
+# Archives to gzip CSV before deleting. Data is preserved, not lost.
 ARCHIVE_TABLES = {
-    "market_snapshots": ("fetch_ts", 28),
-    "raw_responses": ("fetch_ts", 28),
-    "collector_log": ("ts", 90),
+    "market_snapshots": ("fetch_ts", 14),  # 14d (was 28) — entry price sim needs ~7d
+    "raw_responses": ("fetch_ts", 7),  # 7d — raw JSON, already parsed into nwp_forecasts
+    "bbo_history": ("ts", 30),  # 30d — BBO spread data for MM analysis
+    "collector_log": ("ts", 90),  # 90d — unchanged
 }
 
-# Backup retention
-DAILY_BACKUPS_KEEP = 7
-WEEKLY_BACKUPS_KEEP = 4
+# Backup retention — 3 daily + 2 weekly Sundays (was 7+4, saves ~150GB)
+DAILY_BACKUPS_KEEP = 3
+WEEKLY_BACKUPS_KEEP = 2
 
 
 # ── Archival ───────────────────────────────────────────────────
@@ -189,12 +191,25 @@ def run_archive(dry_run: bool = False) -> list[dict]:
 # ── Backup ────────────────────────────────────────────────────
 
 
-def run_backup() -> dict:
-    """Create verified backup with retention management."""
+def run_backup(compress: bool = True) -> dict:
+    """Create verified backup with optional gzip compression and retention management.
+
+    Args:
+        compress: If True, gzip the backup after creation + verification.
+                  Reduces ~40GB → ~8-10GB. Restore: gunzip then open.
+    """
+    import gzip as gzip_mod
+    import shutil
+
     os.makedirs(BACKUP_DIR, exist_ok=True)
     today = datetime.now().strftime("%Y-%m-%d")
     backup_path = os.path.join(BACKUP_DIR, f"weather_trading_{today}.db")
+    gz_path = backup_path + ".gz"
 
+    # Check if compressed backup already exists
+    if os.path.exists(gz_path):
+        log.info("Compressed backup already exists for today: %s", gz_path)
+        return {"status": "exists", "path": gz_path}
     if os.path.exists(backup_path):
         log.info("Backup already exists for today: %s", backup_path)
         return {"status": "exists", "path": backup_path}
@@ -211,10 +226,10 @@ def run_backup() -> dict:
         dst.close()
         src.close()
 
-    duration = time.time() - t0
+    duration_backup = time.time() - t0
     size_mb = os.path.getsize(backup_path) / (1024 * 1024)
 
-    # Verify integrity
+    # Verify integrity on raw backup
     log.info("Verifying backup integrity...")
     verify_conn = sqlite3.connect(backup_path)
     try:
@@ -234,38 +249,104 @@ def run_backup() -> dict:
         "Backup verified: %s (%.0f MB, %.1fs)",
         backup_path,
         size_mb,
-        duration,
+        duration_backup,
     )
+
+    # Gzip compression
+    final_path = backup_path
+    if compress:
+        log.info("Compressing backup to %s ...", gz_path)
+        t1 = time.time()
+        try:
+            with open(backup_path, "rb") as f_in:
+                with gzip_mod.open(gz_path, "wb", compresslevel=6) as f_out:
+                    shutil.copyfileobj(f_in, f_out, length=16 * 1024 * 1024)
+            gz_size_mb = os.path.getsize(gz_path) / (1024 * 1024)
+            ratio = gz_size_mb / size_mb * 100 if size_mb > 0 else 0
+            log.info(
+                "Compressed: %.0f MB → %.0f MB (%.0f%%, %.1fs)",
+                size_mb,
+                gz_size_mb,
+                ratio,
+                time.time() - t1,
+            )
+            # Remove uncompressed backup
+            os.remove(backup_path)
+            # Also remove any sidecars from the raw backup
+            for ext in [".db-shm", ".db-wal"]:
+                sc = backup_path.replace(".db", ext)
+                if os.path.exists(sc):
+                    os.remove(sc)
+            final_path = gz_path
+            size_mb = gz_size_mb
+        except Exception:
+            log.exception("Gzip compression failed — keeping uncompressed backup")
+            if os.path.exists(gz_path):
+                os.remove(gz_path)  # Remove partial gz
+            final_path = backup_path
 
     # Retention cleanup
     _cleanup_backups()
 
     return {
         "status": "ok",
-        "path": backup_path,
+        "path": final_path,
         "size_mb": round(size_mb, 0),
-        "duration_s": round(duration, 1),
+        "duration_s": round(time.time() - t0, 1),
+        "compressed": compress and final_path.endswith(".gz"),
     }
 
 
 def _cleanup_backups():
-    """Keep DAILY_BACKUPS_KEEP most recent + WEEKLY_BACKUPS_KEEP weekly (Sundays)."""
-    backups = sorted(Path(BACKUP_DIR).glob("weather_trading_*.db"), reverse=True)
+    """Keep DAILY_BACKUPS_KEEP most recent + WEEKLY_BACKUPS_KEEP weekly (Sundays).
+
+    Handles both raw .db and compressed .db.gz backups.
+    Cleans up sidecar files (.db-shm, .db-wal) when deleting a .db backup.
+    """
+    # Find both raw and compressed backups
+    raw_backups = sorted(Path(BACKUP_DIR).glob("weather_trading_*.db"), reverse=True)
+    gz_backups = sorted(Path(BACKUP_DIR).glob("weather_trading_*.db.gz"), reverse=True)
+
+    # Unified list: (path, date, is_compressed)
+    all_backups = []
+    for path in raw_backups:
+        try:
+            date_str = path.stem.replace("weather_trading_", "")
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+            all_backups.append((path, dt, False))
+        except ValueError:
+            continue
+    for path in gz_backups:
+        try:
+            # stem of .db.gz is "weather_trading_YYYY-MM-DD.db"
+            date_str = path.name.replace("weather_trading_", "").replace(".db.gz", "")
+            dt = datetime.strptime(date_str, "%Y-%m-%d")
+            all_backups.append((path, dt, True))
+        except ValueError:
+            continue
+
+    # Sort by date descending, prefer compressed if same date
+    all_backups.sort(key=lambda x: (x[1], x[2]), reverse=True)
+
+    # Deduplicate: if same date has both raw and compressed, keep compressed only
+    seen_dates = set()
+    unique_backups = []
+    for path, dt, is_gz in all_backups:
+        date_key = dt.date()
+        if date_key in seen_dates:
+            # Duplicate date — delete the raw one (keep compressed)
+            if not is_gz:
+                _delete_backup_files(path)
+            continue
+        seen_dates.add(date_key)
+        unique_backups.append((path, dt, is_gz))
 
     keep = set()
     daily_kept = 0
     weekly_kept = 0
 
-    for path in backups:
-        # Extract date from filename
-        try:
-            date_str = path.stem.replace("weather_trading_", "")
-            dt = datetime.strptime(date_str, "%Y-%m-%d")
-        except ValueError:
-            continue
-
+    for path, dt, _ in unique_backups:
         is_sunday = dt.weekday() == 6
-
         if daily_kept < DAILY_BACKUPS_KEEP:
             keep.add(path)
             daily_kept += 1
@@ -275,13 +356,22 @@ def _cleanup_backups():
 
     # Delete backups not in keep set
     deleted = 0
-    for path in backups:
-        if path not in keep and path.suffix == ".db":
-            path.unlink()
+    for path, _, _ in unique_backups:
+        if path not in keep:
+            _delete_backup_files(path)
             deleted += 1
 
     if deleted:
         log.info("Backup retention: deleted %d old backups, kept %d", deleted, len(keep))
+
+
+def _delete_backup_files(path: Path):
+    """Delete a backup file and its sidecars (.db-shm, .db-wal)."""
+    path.unlink(missing_ok=True)
+    for ext in [".db-shm", ".db-wal"]:
+        sidecar = path.with_name(path.name.replace(".db.gz", ext).replace(".db", ext))
+        if sidecar.exists():
+            sidecar.unlink()
 
 
 # ── Integrity Check ──────────────────────────────────────────

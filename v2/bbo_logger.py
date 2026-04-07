@@ -18,12 +18,11 @@ Schema: bbo_history(token_id, ts, best_bid, best_ask, mid, spread, city, bucket,
 
 import asyncio
 import logging
-import sqlite3
 import time
 from collections import deque
 from datetime import datetime, timezone
 
-import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +81,7 @@ class BboLogger:
     def _ensure_table(self):
         """Create bbo_history table if not exists."""
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("market")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(_CREATE_TABLE)
             conn.execute(_CREATE_INDEX)
@@ -183,7 +182,7 @@ class BboLogger:
 
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("market")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.executemany(
                 """INSERT INTO bbo_history

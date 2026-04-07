@@ -13,12 +13,12 @@ Config: v2/config.py V2_COMPOUNDING, main config.py BANKROLL
 
 import logging
 import os
-import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from db_router import get_conn
 from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
@@ -72,7 +72,7 @@ def _get_realized_pnl(mode: str = "dry") -> float:
     DRY_EPOCH_DATE = v2cfg.DRY_EPOCH_DATE
     conn = None
     try:
-        conn = sqlite3.connect(config.DB_PATH)
+        conn = get_conn("trading")
         conn.execute("PRAGMA busy_timeout=5000")
         epoch = DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
         row = conn.execute(

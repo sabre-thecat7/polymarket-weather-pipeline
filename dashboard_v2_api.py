@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
+from db_router import get_conn
 from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
@@ -37,8 +38,8 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def _get_db():
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    # TODO(phase3): split to separate connections per tier (market for snapshots)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
     return conn
 

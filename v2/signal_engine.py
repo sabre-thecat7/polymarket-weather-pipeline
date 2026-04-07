@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from db_router import get_conn
 from models.signals import (
     MAX_EDGE,
     MAX_PORTFOLIO_EXPOSURE,
@@ -162,7 +163,7 @@ class SignalEngine:
         """Create v2_signals table if it doesn't exist, and migrate new columns."""
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.execute(_CREATE_V2_SIGNALS)
             # Migrate: add columns if missing (safe to run on every startup)
             for stmt in _MIGRATE_V2_SIGNALS:
@@ -1008,7 +1009,7 @@ class SignalEngine:
         # Load open positions for this city-date
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
             positions = conn.execute(
                 """SELECT p.id, p.bucket, p.side, p.entry_price, o.edge as original_edge,
@@ -1459,8 +1460,7 @@ class SignalEngine:
             conn = None
             ids = []
             try:
-                conn = sqlite3.connect(config.DB_PATH)
-                conn.execute("PRAGMA busy_timeout=5000")
+                conn = get_conn("trading")
                 for row in rows:
                     cur = conn.execute(
                         "INSERT INTO v2_signals "
@@ -1500,8 +1500,7 @@ class SignalEngine:
             from v2 import config as v2cfg
 
             mode = v2cfg.V2_TRADE_MODE
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
 
             _open_filter = """
                 o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
@@ -1594,8 +1593,7 @@ class SignalEngine:
         """Fallback: look up token IDs from SQLite when Redis key missing."""
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("market")
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """SELECT DISTINCT bucket_label, condition_id, clob_token_yes, clob_token_no
@@ -1660,7 +1658,7 @@ if __name__ == "__main__":
             await engine.generate_all_now()
 
             # Show what was logged
-            conn = sqlite3.connect(config.DB_PATH)
+            conn = get_conn("trading")
             rows = conn.execute(
                 "SELECT city, market_date, bucket, side, edge, size_usd "
                 "FROM v2_signals ORDER BY ts DESC LIMIT 20"

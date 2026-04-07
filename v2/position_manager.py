@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -201,8 +202,7 @@ class PositionManager:
 
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             cur = conn.execute(
                 """INSERT INTO v2_positions
                 (order_id, city, market_date, bucket, side, entry_price, shares,
@@ -268,8 +268,7 @@ class PositionManager:
         own_conn = conn is None
         try:
             if own_conn:
-                conn = sqlite3.connect(config.DB_PATH)
-                conn.execute("PRAGMA busy_timeout=5000")
+                conn = get_conn("trading")
                 conn.row_factory = sqlite3.Row
             pos = conn.execute("SELECT * FROM v2_positions WHERE id = ?", [position_id]).fetchone()
 
@@ -329,8 +328,7 @@ class PositionManager:
         conn = None
         exits = []
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
             # Get all open positions with trailing TP config (scoped to mode)
@@ -489,8 +487,7 @@ class PositionManager:
         """
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
             pos = conn.execute(
@@ -642,8 +639,7 @@ class PositionManager:
         """
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
             pos = conn.execute(
@@ -731,8 +727,7 @@ class PositionManager:
         conn = None
         exits = []
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
             positions = conn.execute(
@@ -820,8 +815,7 @@ class PositionManager:
         conn = None
         exits = []
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
             positions = conn.execute(
@@ -920,8 +914,8 @@ class PositionManager:
         conn = None
         resolutions = []
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            # TODO(phase3): split to separate tier connections — market_snapshots is market, wu_daily is weather
+            conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
             today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
@@ -942,6 +936,7 @@ class PositionManager:
             from models.signals import _short_label
 
             city_dates = set((p["city"], p["market_date"]) for p in positions)
+            # TODO(phase3): market_snapshots reads should use get_conn("market")
             snapshot_winners: dict[tuple, str] = {}  # (city, date) → winning bucket
             for city, mdate in city_dates:
                 row = conn.execute(
@@ -989,6 +984,7 @@ class PositionManager:
                         source = "snapshot"
 
                 # --- Source 2: WU daily temps (fallback) ---
+                # TODO(phase3): wu_daily reads should use get_conn("weather")
                 if won is None:
                     station = config.CITIES.get(pos["city"], {}).get("primary_station")
                     if not station:

@@ -22,14 +22,13 @@ from __future__ import annotations
 import json
 import logging
 import math
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import numpy as np
 from sklearn.isotonic import IsotonicRegression
 
-import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -247,8 +246,8 @@ class BucketCalibrator:
         """
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=10000")
+            # TODO(phase3): split to separate tier connections — v2_signals is trading, wu_daily is weather
+            conn = get_conn("trading")
 
             city_filter = ""
             params: list = []
@@ -267,6 +266,7 @@ class BucketCalibrator:
                 )
 
             # Load signals with actual temps for the given source
+            # TODO(phase3): v2_signals JOIN wu_daily spans trading + weather tiers
             rows = conn.execute(
                 f"""
                 SELECT s.city, s.market_date, s.lead_hours, s.bucket, s.our_prob,
@@ -362,8 +362,7 @@ class BucketCalibrator:
         """
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             # New schema with signal_source in PK for OLS/XGB separation
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS bucket_calibration_state (
@@ -445,8 +444,7 @@ class BucketCalibrator:
         """
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
 
             # Check if table exists
             exists = conn.execute(
@@ -534,12 +532,13 @@ class BucketCalibrator:
         """
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            # TODO(phase3): split to separate tier connections — v2_signals is trading, wu_daily is weather
+            conn = get_conn("trading")
 
             city_filter = "AND s.city = ?" if city else ""
             params = [city] if city else []
 
+            # TODO(phase3): v2_signals JOIN wu_daily spans trading + weather tiers
             rows = conn.execute(
                 f"""
                 SELECT s.city, s.bucket, s.our_prob, w.max_temp

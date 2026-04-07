@@ -22,7 +22,7 @@ from time import monotonic
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -108,8 +108,8 @@ class ExitMonitor:
         """Rebuild reverse lookup from SQLite + Redis. Runs in thread."""
         conn = None
         try:
-            conn = sqlite3.connect(config.DB_PATH)
-            conn.execute("PRAGMA busy_timeout=5000")
+            # TODO(phase3): market_snapshots reads for token lookup should use get_conn("market")
+            conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
             rows = conn.execute(

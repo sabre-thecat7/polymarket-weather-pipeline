@@ -29,6 +29,7 @@ from scipy.stats import norm
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
+from db_router import get_conn
 from models.bayesian_temp import LEAD_HOURS, BayesianTempModel
 
 log = logging.getLogger(__name__)
@@ -196,8 +197,7 @@ class XGBoostTempModel:
         Includes wind, precip, and atmospheric features (radiation, sunshine,
         precip hours, gusts, ET0, wind direction).
         """
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             date_filter = ""
             params = []
@@ -251,8 +251,7 @@ class XGBoostTempModel:
         High drift = models changed their minds as event approached = higher uncertainty.
         OLS uses static debiasing and doesn't see this temporal revision signal.
         """
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             q = "AND a.valid_date < ?" if as_of_date else ""
             p = [as_of_date] if as_of_date else []
@@ -289,8 +288,7 @@ class XGBoostTempModel:
         100% coverage for any city with 7+ days of history.
         OLS uses static mean debiasing from training; this captures dynamic regime shifts.
         """
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             q = "AND n.valid_date < ?" if as_of_date else ""
             p = [as_of_date] if as_of_date else []
@@ -909,8 +907,7 @@ class XGBoostTempModel:
         city = self.city or "NYC"
         is_celsius = config.CITIES.get(city, {}).get("temperature_unit") == "celsius"
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             if is_celsius:
                 fc_col = "COALESCE(high_c, ROUND((high_f - 32) * 5.0 / 9.0, 2))"
@@ -1092,8 +1089,7 @@ class XGBoostTempModel:
             raw_bytes = model.get_booster().save_raw()
             blobs[attr] = raw_bytes
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("trading")
         try:
             # Ensure table exists
             conn.execute("""
@@ -1154,8 +1150,7 @@ class XGBoostTempModel:
         """
         import xgboost as xgb
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("trading")
         conn.row_factory = sqlite3.Row
         try:
             # Check if table exists

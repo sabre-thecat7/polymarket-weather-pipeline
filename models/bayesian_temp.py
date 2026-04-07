@@ -27,6 +27,7 @@ from sklearn.linear_model import Ridge
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -213,8 +214,7 @@ class BayesianTempModel:
             tier 2: + ensemble spread + bias correction (enough actuals)
             tier 3: + station obs (regime detection, future)
         """
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             nwp = conn.execute(
                 "SELECT COUNT(*), COUNT(DISTINCT model) FROM nwp_forecasts "
@@ -303,8 +303,7 @@ class BayesianTempModel:
         Polymarket resolution) instead of station_daily. Falls back to
         station_daily for dates not in wu_daily.
         """
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         conn.row_factory = sqlite3.Row
         try:
             date_filter = ""
@@ -434,8 +433,7 @@ class BayesianTempModel:
             if candidate not in era5_stations:
                 era5_stations.append(candidate)
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             rows = []
             for era5_stn in era5_stations:
@@ -793,8 +791,7 @@ class BayesianTempModel:
 
         If as_of_date is provided, only uses ensemble data before that date.
         """
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             date_filter = ""
             params = [self.city]
@@ -943,8 +940,7 @@ class BayesianTempModel:
             return
 
         cal_ts = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%dT%H:%M:%SZ")
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("trading")
         try:
             # Per-model per-lead raw bias (forecast - actual)
             for m in self.models_used:
@@ -1045,8 +1041,7 @@ class BayesianTempModel:
 
         tier = self.detect_features()["tier"]
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("trading")
         try:
             # Ensure new columns exist
             cols = {r[1] for r in conn.execute("PRAGMA table_info(calibration_state)").fetchall()}
@@ -1106,8 +1101,7 @@ class BayesianTempModel:
         """
         import json
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("trading")
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute(
@@ -1206,8 +1200,7 @@ class BayesianTempModel:
         STALE_THRESHOLD_HOURS = 12
         DEWEIGHT_FACTOR = 0.3  # Stale models contribute 30% of normal weight
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             factors = {}
             for model in forecasts:
@@ -1702,8 +1695,7 @@ class BayesianTempModel:
         else:
             spread_col = "high_spread_f"
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             row = conn.execute(
                 f"""
@@ -1740,8 +1732,7 @@ class BayesianTempModel:
         # Also fetch global models as fallback
         all_needed = list(set(required) | set(self.models_used))
 
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("weather")
         try:
             placeholders = ",".join("?" * len(all_needed))
             # Use native °C for international cities, °F for US

@@ -15,6 +15,7 @@ import sqlite3
 from typing import Optional
 
 import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -81,9 +82,9 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     except Exception as e:
         log.warning("Data API equity failed, falling back to DB: %s", e)
         # DB fallback
-        conn = sqlite3.connect(db_path)
+        # TODO(phase3): split to separate connections per tier (market for snapshots JOIN)
+        conn = get_conn("trading")
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
         try:
             row = conn.execute(
                 """
@@ -152,9 +153,7 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
 
 def log_equity_snapshot(equity_data: dict, db_path: Optional[str] = None):
     """Insert equity snapshot into live_equity_log. Called each autoexec cycle."""
-    db_path = db_path or config.DB_PATH
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
     try:
         conn.execute(
             """
@@ -180,9 +179,7 @@ def log_equity_snapshot(equity_data: dict, db_path: Optional[str] = None):
 
 def get_live_pnl(db_path: Optional[str] = None) -> float:
     """Get total realized P&L from live (non-dry-run) orders."""
-    db_path = db_path or config.DB_PATH
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
     try:
         # Check if order_log has the columns we need
         cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}

@@ -11,13 +11,13 @@ Usage:
 
 import logging
 import os
-import sqlite3
 import sys
 from datetime import datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from db_router import get_conn
 from trading.positions import PositionManager
 
 log = logging.getLogger(__name__)
@@ -325,8 +325,7 @@ class FillTracker:
     def _update_order_log_size(self, order_id: str, filled_usd: float):
         """Update order_log size_usd to reflect actual filled amount."""
         try:
-            conn = sqlite3.connect(self.pm.db_path)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             try:
                 conn.execute(
                     "UPDATE order_log SET size_usd = ? WHERE order_id = ?",
@@ -341,8 +340,7 @@ class FillTracker:
     def _update_order_log_status(self, order_id: str, status: str):
         """Update order_log status (e.g., 'placed' → 'filled')."""
         try:
-            conn = sqlite3.connect(self.pm.db_path)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             try:
                 cur = conn.execute(
                     "UPDATE order_log SET status = ? WHERE order_id = ?",
@@ -361,8 +359,7 @@ class FillTracker:
     def _update_spread_on_fill(self, order_id: str, fill_price: float):
         """Update spread_log with actual fill price and compute slippage."""
         try:
-            conn = sqlite3.connect(self.pm.db_path)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             try:
                 conn.execute(
                     """
@@ -624,8 +621,7 @@ class FillTracker:
     def _log_repriced_order(self, pos: dict, new_order_id: str, new_price: float, size_usd: float):
         """Log the new repriced order to order_log."""
         try:
-            conn = sqlite3.connect(self.pm.db_path)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn = get_conn("trading")
             try:
                 conn.execute(
                     "INSERT INTO order_log (market_date, bucket, side, price, size_usd, "
@@ -724,8 +720,7 @@ class FillTracker:
 
         Returns dict with final_price and method, or None if not resolved.
         """
-        conn = sqlite3.connect(self.pm.db_path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("market")
         try:
             # Method 1: Check latest snapshot price
             row = conn.execute(

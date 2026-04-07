@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -54,15 +55,14 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
     """
     from v2.bankroll import effective_bankroll
 
-    path = db_path or config.DB_PATH
     loss_cap = -(effective_bankroll(mode=mode) * DAILY_LOSS_CAP_PCT)
 
     conn = None
     try:
         from zoneinfo import ZoneInfo
 
-        conn = sqlite3.connect(path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        # TODO(phase3): market_snapshots reads for MtM should use get_conn("market")
+        conn = get_conn("trading") if not db_path else sqlite3.connect(db_path)
         today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
 
         # Realized P&L from closed positions today
@@ -91,6 +91,7 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
             if not cond_id or not token_id:
                 continue
             if token_id not in _price_cache:
+                # TODO(phase3): market_snapshots should use get_conn("market")
                 # Use condition_id index, match specific bucket by token
                 snap = conn.execute(
                     """SELECT yes_price FROM market_snapshots
@@ -126,11 +127,9 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
 
 def check_max_positions(db_path: str = None, mode: str = "dry") -> tuple[bool, str]:
     """Check if open position count exceeds limit. Scoped to mode."""
-    path = db_path or config.DB_PATH
     conn = None
     try:
-        conn = sqlite3.connect(path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn = get_conn("trading") if not db_path else sqlite3.connect(db_path)
         row = conn.execute(
             "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ?",
             [mode],
