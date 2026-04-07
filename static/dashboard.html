@@ -176,10 +176,11 @@
     <div class="mb-6">
         <div class="card p-4">
             <div class="card-header mb-3">Recent Orders <span id="orders-header-count" class="text-white text-sm"></span></div>
-            <div class="flex gap-4 mb-3 flex-wrap">
-                <div><span class="text-xs text-slate-500">Algo:</span> <span id="algo-dist" class="flex gap-1"></span></div>
+            <div class="flex gap-4 mb-3 flex-wrap items-center">
+                <div><span id="algo-dist"></span></div>
                 <div><span class="text-xs text-slate-500">Lead:</span> <span id="lead-dist" class="flex gap-1"></span></div>
                 <div><span class="text-xs text-slate-500">Tier:</span> <span id="tier-dist" class="flex gap-1"></span></div>
+                <div><span class="text-xs text-slate-500">Segment:</span> <span id="segment-dist" class="flex gap-1"></span></div>
             </div>
             <!-- Filters -->
             <div class="flex gap-2 flex-wrap mb-2">
@@ -187,6 +188,7 @@
                 <button onclick="filterOrders('today')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="today">Today</button>
                 <button onclick="filterOrders('d0')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="d0">D-0</button>
                 <button onclick="filterOrders('d1')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="d1">D-1</button>
+                <button onclick="filterOrders('d2')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="d2" id="d2-filter-btn">D-2 (0)</button>
                 <button onclick="filterOrders('ols')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="ols">OLS</button>
                 <button onclick="filterOrders('xgb')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="xgb">XGB</button>
                 <button onclick="filterOrders('slippage')" class="px-2 py-0.5 text-xs rounded bg-dark-700 hover:bg-dark-600 text-slate-400 order-filter" data-filter="slippage">Has Slippage</button>
@@ -258,11 +260,12 @@
             </div>
             <div class="flex gap-4 text-sm">
                 <span>Cost: <span id="trades-cost" class="text-white"></span></span>
-                <span>Value: <span id="trades-value" class="text-white"></span></span>
+                <span class="text-slate-600">|</span>
                 <span>Realized: <span id="trades-realized"></span></span>
+                <span class="text-slate-600">|</span>
                 <span>Unrealized: <span id="trades-unrealized"></span></span>
+                <span class="text-slate-600">|</span>
                 <span>Total: <span id="trades-total"></span></span>
-                <span>Avg Slip: <span id="trades-avg-slip" class="text-yellow-400"></span></span>
             </div>
         </div>
         <div class="overflow-x-auto max-h-96 overflow-y-auto">
@@ -271,20 +274,12 @@
                     <tr>
                         <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortTrades('city')">City ⇅</th>
                         <th class="text-left p-2 cursor-pointer hover:text-white" onclick="sortTrades('market_date')">Date ⇅</th>
-                        <th class="text-left p-2">Bucket</th>
                         <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('side')">Side ⇅</th>
                         <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('lead')">Lead ⇅</th>
-                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('source')">Source ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('entry_price')">Entry ⇅</th>
-                        <th class="text-right p-2">Current</th>
-                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('shares')">Shares ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('cost_basis')">Cost ⇅</th>
-                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('value')">Value ⇅</th>
-                        <th class="text-right p-2">Edge</th>
-                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('unrealized_pnl')">Unrlzd ⇅</th>
-                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('total_pnl')">Total P&L ⇅</th>
-                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('exit_strategy')">Exit ⇅</th>
-                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('status')">Status ⇅</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('unrealized_pnl')">MTM ⇅</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('total_pnl')">P&L ⇅</th>
                     </tr>
                 </thead>
                 <tbody id="trades-body"></tbody>
@@ -655,16 +650,12 @@
     }
 
     function updateOrders(data) {
-        // Algo / mode distribution
+        // Mode badge
         const distEl = document.getElementById('algo-dist');
         if (currentMode === 'dry') {
-            const totalOrders = data.orders ? data.orders.length : 0;
-            distEl.innerHTML = `<span class="pill" style="background:#1e3a5f;color:#60a5fa">Dry Fill: ${totalOrders}</span>`;
+            distEl.innerHTML = `<span class="pill" style="background:#1e3a5f;color:#60a5fa">Dry Run</span>`;
         } else {
-            const colors = { aggressive: '#ef4444', limit_esc: '#f59e0b', passive: '#3b82f6', iceberg: '#8b5cf6' };
-            distEl.innerHTML = data.algo_distribution.map(a =>
-                `<span class="pill" style="background:${colors[a.algo] || '#374151'};color:white">${a.algo}: ${a.n}</span>`
-            ).join('');
+            distEl.innerHTML = `<span class="pill" style="background:#164e1a;color:#4ade80">Live</span>`;
         }
 
         // Lead distribution
@@ -683,6 +674,24 @@
             tierEl.innerHTML = data.tier_distribution.map(t =>
                 `<span class="pill" style="background:${tierColors[t.tier] || '#374151'};color:white">${t.tier}/${t.signal_source}: ${t.n}</span>`
             ).join('');
+        }
+
+        // Segment distribution (side + exit_strategy grouping)
+        const segmentEl = document.getElementById('segment-dist');
+        if (data.orders && data.orders.length > 0) {
+            const segCounts = {};
+            data.orders.forEach(o => {
+                const key = `${o.side || '?'} ${(o.exit_strategy || 'hold').replace('yes_','').replace('no_','')}`;
+                segCounts[key] = (segCounts[key] || 0) + 1;
+            });
+            const segColors = { 'YES lotto': '#22c55e', 'NO expensive': '#3b82f6', 'YES hold': '#4ade80', 'NO hold': '#60a5fa', 'YES safety': '#f59e0b', 'NO safety': '#f59e0b' };
+            segmentEl.innerHTML = Object.entries(segCounts)
+                .sort((a, b) => b[1] - a[1])
+                .map(([seg, n]) =>
+                    `<span class="pill" style="background:${segColors[seg] || '#374151'};color:white">${seg}: ${n}</span>`
+                ).join('');
+        } else {
+            segmentEl.innerHTML = '';
         }
 
         // Store for filtering/sorting
@@ -713,11 +722,17 @@
     function renderOrders(orders) {
         const today = new Date().toISOString().slice(0, 10);
 
+        // Update D-2 button count
+        const d2Count = orders.filter(o => (o.lead_hours || 0) > 24 && (o.lead_hours || 0) <= 48).length;
+        const d2Btn = document.getElementById('d2-filter-btn');
+        if (d2Btn) d2Btn.textContent = `D-2 (${d2Count})`;
+
         // Filter
         let filtered = orders;
         if (orderFilter === 'today') filtered = orders.filter(o => (o.ts || '').slice(0, 10) === today);
         else if (orderFilter === 'd0') filtered = orders.filter(o => (o.lead_hours || 0) < 12);
-        else if (orderFilter === 'd1') filtered = orders.filter(o => (o.lead_hours || 0) >= 12);
+        else if (orderFilter === 'd1') filtered = orders.filter(o => (o.lead_hours || 0) >= 12 && (o.lead_hours || 0) <= 24);
+        else if (orderFilter === 'd2') filtered = orders.filter(o => (o.lead_hours || 0) > 24 && (o.lead_hours || 0) <= 48);
         else if (orderFilter === 'ols') filtered = orders.filter(o => o.signal_source === 'ols');
         else if (orderFilter === 'xgb') filtered = orders.filter(o => o.signal_source === 'xgb');
         else if (orderFilter === 'slippage') filtered = orders.filter(o => o.simulated_fill_price);
@@ -774,6 +789,8 @@
     }
 
     function updateCities(data) {
+        // Sort cities alphabetically by name
+        data.cities.sort((a, b) => a.city.localeCompare(b.city));
         const maxPnl = Math.max(...data.cities.map(c => Math.abs(c.pnl)), 1);
         const tbody = document.getElementById('cities-body');
         tbody.innerHTML = data.cities.map(c => {
@@ -803,21 +820,12 @@
             const cp = t.current_price || t.exit_price || t.entry_price;
             t.value = Math.round(cp * t.shares);
         });
-        const totalValue = data.trades.reduce((s, t) => s + (t.value || 0), 0);
-
-        // Avg slippage across trades that have book data
-        const slipTrades = data.trades.filter(t => t.slippage_pct !== null && t.slippage_pct !== undefined);
-        const avgSlip = slipTrades.length > 0
-            ? (slipTrades.reduce((s, t) => s + t.slippage_pct, 0) / slipTrades.length).toFixed(2) + '%'
-            : 'n/a';
 
         document.getElementById('trades-count').textContent = `(${data.summary.open} open, ${data.summary.closed} closed)`;
         document.getElementById('trades-cost').textContent = fmtUsd(data.summary.total_cost);
-        document.getElementById('trades-value').textContent = fmt(totalValue);
         document.getElementById('trades-realized').innerHTML = `<span class="${pnlClass(data.summary.realized_pnl)}">${fmt(data.summary.realized_pnl)}</span>`;
         document.getElementById('trades-unrealized').innerHTML = `<span class="${pnlClass(data.summary.unrealized_pnl)}">${fmt(data.summary.unrealized_pnl)}</span>`;
         document.getElementById('trades-total').innerHTML = `<span class="${pnlClass(data.summary.total_pnl)}">${fmt(data.summary.total_pnl)}</span>`;
-        document.getElementById('trades-avg-slip').textContent = avgSlip;
 
         // Populate date picker with available dates
         const dates = [...new Set(data.trades.map(t => t.market_date))].sort();
@@ -835,46 +843,15 @@
         const tbody = document.getElementById('trades-body');
         tbody.innerHTML = trades.map(t => {
             const plClass = pnlClass(t.total_pnl);
-            const srcPill = t.source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
-            const exitPill = t.exit_strategy === 'hold'
-                ? '<span class="pill pill-hold">HOLD</span>'
-                : `<span class="pill pill-trail">${t.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}${t.tp_activated ? ' ✦' : ''}</span>`;
-            const statusColor = t.status === 'open' ? 'text-green-400' : 'text-slate-500';
-            const cp = t.current_price || t.exit_price || t.entry_price;
-            const value = Math.round(cp * t.shares);
-            const valueClass = value > t.cost_basis ? 'positive' : value < t.cost_basis ? 'negative' : 'neutral';
-            const resColors = {
-                'polymarket': 'text-purple-400',
-                'price_resolved': 'text-green-400',
-                'stop_loss': 'text-red-400',
-                'wu': 'text-orange-400',
-            };
-            const resLabels = {
-                'polymarket': 'PM',
-                'price_resolved': 'PR',
-                'stop_loss': 'SL',
-                'wu': 'WU',
-            };
-            const resBadge = t.resolution_source
-                ? ` <span class="text-xs ${resColors[t.resolution_source] || 'text-slate-400'}">${resLabels[t.resolution_source] || t.resolution_source}</span>`
-                : '';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-2 text-white">${t.city}</td>
                 <td class="p-2">${t.market_date.slice(5)}</td>
-                <td class="p-2 font-mono">${t.bucket}</td>
                 <td class="p-2 text-center"><span class="${t.side === 'YES' ? 'positive' : 'text-blue-400'}">${t.side}</span></td>
                 <td class="p-2 text-center">${t.lead}</td>
-                <td class="p-2 text-center">${srcPill}</td>
                 <td class="p-2 text-right font-mono">${t.entry_price.toFixed(3)}</td>
-                <td class="p-2 text-right font-mono">${t.current_price ? t.current_price.toFixed(3) : t.exit_price ? t.exit_price.toFixed(3) : '—'}</td>
-                <td class="p-2 text-right">${t.shares}</td>
                 <td class="p-2 text-right">${fmtUsd(t.cost_basis)}</td>
-                <td class="p-2 text-right font-mono ${valueClass}">${fmtUsd(value)}</td>
-                <td class="p-2 text-right font-mono">${(t.edge * 100).toFixed(1)}%</td>
                 <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
                 <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}</td>
-                <td class="p-2 text-center">${exitPill}</td>
-                <td class="p-2 text-center ${statusColor}">${t.status.toUpperCase()}${resBadge}</td>
             </tr>`;
         }).join('');
     }
