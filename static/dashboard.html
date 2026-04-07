@@ -59,21 +59,17 @@
     </div>
 
     <!-- KPI Cards -->
-    <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 xl:grid-cols-10 gap-3 mb-6" id="kpi-grid">
+    <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3 mb-6" id="kpi-grid">
         <div class="card p-4" id="kpi-portfolio" style="border: 1px solid #22c55e"><div class="card-header" style="color:#22c55e">Portfolio Value (Best)</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-best-case" style="border: 1px solid #22c55e"><div class="card-header" style="color:#22c55e">Best Case P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pessimistic-port" style="border: 2px solid #fbbf24"><div class="card-header" style="color:#fbbf24">Pessimistic Portfolio</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-pessimistic" style="border: 1px solid #fbbf24"><div class="card-header" style="color:#fbbf24">Pessimistic P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pnl"><div class="card-header">Realized P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-unrealized"><div class="card-header">Unrealized P&L</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-wr"><div class="card-header">Win Rate</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-pf"><div class="card-header">Profit Factor</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-positions-count"><div class="card-header">Positions</div><div class="kpi-value neutral">—</div></div>
+        <div class="card p-4" id="kpi-deployed"><div class="card-header">Deployed Capital</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-sharpe"><div class="card-header">Sharpe (Ann)</div><div class="kpi-value neutral">—</div></div>
         <div class="card p-4" id="kpi-mdd"><div class="card-header">Max Drawdown</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-exp"><div class="card-header">Expectancy</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-latency"><div class="card-header">Latency (avg)</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-haircut"><div class="card-header">Slippage Range</div><div class="kpi-value neutral">—</div></div>
-        <div class="card p-4" id="kpi-fill-type"><div class="card-header">Limit Fills</div><div class="kpi-value neutral">—</div></div>
     </div>
 
     <!-- Exit Strategy — single row, inline -->
@@ -264,7 +260,6 @@
                 <span>Cost: <span id="trades-cost" class="text-white"></span></span>
                 <span>Value: <span id="trades-value" class="text-white"></span></span>
                 <span>Realized: <span id="trades-realized"></span></span>
-                <span>Partial TP: <span id="trades-partial-tp"></span></span>
                 <span>Unrealized: <span id="trades-unrealized"></span></span>
                 <span>Total: <span id="trades-total"></span></span>
                 <span>Avg Slip: <span id="trades-avg-slip" class="text-yellow-400"></span></span>
@@ -286,10 +281,8 @@
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('cost_basis')">Cost ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('value')">Value ⇅</th>
                         <th class="text-right p-2">Edge</th>
-                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('slippage_pct')">Slip% ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('unrealized_pnl')">Unrlzd ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('total_pnl')">Total P&L ⇅</th>
-                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('roi_pct')">ROI% ⇅</th>
                         <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('exit_strategy')">Exit ⇅</th>
                         <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('status')">Status ⇅</th>
                     </tr>
@@ -423,20 +416,16 @@
         const roi = baseBank > 0 ? ((data.total_pnl / baseBank) * 100).toFixed(1) : '0';
         const kpis = [
             ['kpi-portfolio', `$${((data.base_bankroll || 5000) + (data.best_case_pnl || 0) + (data.unrealized_best || data.unrealized_pnl || 0)).toLocaleString(undefined, {maximumFractionDigits:0})}`, 'positive', `best case | ROI: ${(((data.best_case_pnl || 0) + (data.unrealized_best || data.unrealized_pnl || 0)) / (data.base_bankroll || 5000) * 100).toFixed(1)}%`],
-            ['kpi-best-case', fmt((data.best_case_pnl || 0) + (data.unrealized_best || data.unrealized_pnl || 0)), pnlClass((data.best_case_pnl || 0) + (data.unrealized_best || data.unrealized_pnl || 0)), `realized: ${fmt(data.best_case_pnl || 0)}`],
             ['kpi-pessimistic-port', `$${((data.base_bankroll || 5000) + (data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)).toLocaleString(undefined, {maximumFractionDigits:0})}`, pnlClass((data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)), `worst case | ROI: ${(((data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)) / (data.base_bankroll || 5000) * 100).toFixed(1)}%`],
-            ['kpi-pessimistic', fmt((data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)), pnlClass((data.pessimistic_pnl || 0) + (data.unrealized_worst || data.unrealized_pnl || 0)), `realized: ${fmt(data.pessimistic_pnl || 0)}`],
             ['kpi-pnl', fmt(data.total_pnl), pnlClass(data.total_pnl), `Total: ${fmt(data.total_pnl_incl_unrealized || data.total_pnl)}`],
             ['kpi-unrealized', fmt(data.unrealized_pnl || 0), pnlClass(data.unrealized_pnl || 0), `${data.open_positions} open`],
             ['kpi-wr', `${data.win_rate}%`, data.win_rate > 50 ? 'positive' : 'neutral',
              `${data.wins}W / ${data.losses}L (${data.trades})`],
             ['kpi-pf', data.profit_factor.toFixed(2), data.profit_factor > 1.5 ? 'positive' : data.profit_factor > 1 ? 'neutral' : 'negative'],
+            ['kpi-positions-count', `${data.open_positions} / ${data.trades - data.open_positions}`, 'neutral', 'open / closed'],
+            ['kpi-deployed', '—', 'neutral'],
             ['kpi-sharpe', data.sharpe.toFixed(2), data.sharpe > 1 ? 'positive' : 'neutral'],
             ['kpi-mdd', fmt(data.max_drawdown), 'negative'],
-            ['kpi-exp', fmt(data.expectancy), pnlClass(data.expectancy), '/trade'],
-            ['kpi-latency', `${data.avg_latency_ms || 0}ms`, data.avg_latency_ms < 100 ? 'positive' : 'negative', `p95: ${data.p95_latency_ms || 0}ms`],
-            ['kpi-haircut', data.pnl_haircut_pct ? `${data.pnl_haircut_pct}%` : '—', data.pnl_haircut_pct > 30 ? 'negative' : 'neutral', `entry slip: $${data.entry_slippage_cost || 0}`],
-            ['kpi-fill-type', data.fill_limit_pct ? `${data.fill_limit_pct}%` : '—', data.fill_limit_pct > 30 ? 'positive' : 'neutral', `${data.fill_at_signal || 0} limit / ${data.fill_at_ask || 0} ask / ${data.fill_capped || 0} cap`],
         ];
         kpis.forEach(([id, value, cls, sub]) => {
             const el = document.getElementById(id);
@@ -581,6 +570,17 @@
     }
 
     function updateRisk(data) {
+        // Populate Deployed Capital KPI card from risk data
+        const deployedEl = document.getElementById('kpi-deployed');
+        if (deployedEl && data.deployed !== undefined) {
+            const deployedPct = data.bankroll > 0 ? Math.round(data.deployed / data.bankroll * 100) : 0;
+            deployedEl.querySelector('.kpi-value').textContent = `${fmtUsd(data.deployed)}`;
+            deployedEl.querySelector('.kpi-value').className = `kpi-value ${deployedPct > 80 ? 'negative' : deployedPct > 50 ? 'neutral' : 'positive'}`;
+            let subEl = deployedEl.querySelector('.kpi-sub');
+            if (!subEl) { subEl = document.createElement('div'); subEl.className = 'kpi-sub text-xs text-slate-500 mt-1'; deployedEl.appendChild(subEl); }
+            subEl.textContent = `${deployedPct}% of bankroll`;
+        }
+
         const pnlPct = data.pnl_pct_of_cap;
         const posPct = data.positions_pct;
         document.getElementById('risk-content').innerHTML = `
@@ -655,12 +655,17 @@
     }
 
     function updateOrders(data) {
-        // Algo distribution
+        // Algo / mode distribution
         const distEl = document.getElementById('algo-dist');
-        const colors = { aggressive: '#ef4444', limit_esc: '#f59e0b', passive: '#3b82f6', iceberg: '#8b5cf6' };
-        distEl.innerHTML = data.algo_distribution.map(a =>
-            `<span class="pill" style="background:${colors[a.algo] || '#374151'};color:white">${a.algo}: ${a.n}</span>`
-        ).join('');
+        if (currentMode === 'dry') {
+            const totalOrders = data.orders ? data.orders.length : 0;
+            distEl.innerHTML = `<span class="pill" style="background:#1e3a5f;color:#60a5fa">Dry Fill: ${totalOrders}</span>`;
+        } else {
+            const colors = { aggressive: '#ef4444', limit_esc: '#f59e0b', passive: '#3b82f6', iceberg: '#8b5cf6' };
+            distEl.innerHTML = data.algo_distribution.map(a =>
+                `<span class="pill" style="background:${colors[a.algo] || '#374151'};color:white">${a.algo}: ${a.n}</span>`
+            ).join('');
+        }
 
         // Lead distribution
         const leadEl = document.getElementById('lead-dist');
@@ -792,12 +797,11 @@
     }
 
     function updateTrades(data) {
-        // Compute value + ROI for each trade
+        // Compute value for each trade
         window._tradesData = data;
         data.trades.forEach(t => {
             const cp = t.current_price || t.exit_price || t.entry_price;
             t.value = Math.round(cp * t.shares);
-            t.roi_pct = t.cost_basis > 0 ? (t.total_pnl / t.cost_basis * 100) : 0;
         });
         const totalValue = data.trades.reduce((s, t) => s + (t.value || 0), 0);
 
@@ -811,7 +815,6 @@
         document.getElementById('trades-cost').textContent = fmtUsd(data.summary.total_cost);
         document.getElementById('trades-value').textContent = fmt(totalValue);
         document.getElementById('trades-realized').innerHTML = `<span class="${pnlClass(data.summary.realized_pnl)}">${fmt(data.summary.realized_pnl)}</span>`;
-        document.getElementById('trades-partial-tp').innerHTML = `<span class="${pnlClass(data.summary.partial_tp_pnl)}">${fmt(data.summary.partial_tp_pnl)}</span>`;
         document.getElementById('trades-unrealized').innerHTML = `<span class="${pnlClass(data.summary.unrealized_pnl)}">${fmt(data.summary.unrealized_pnl)}</span>`;
         document.getElementById('trades-total').innerHTML = `<span class="${pnlClass(data.summary.total_pnl)}">${fmt(data.summary.total_pnl)}</span>`;
         document.getElementById('trades-avg-slip').textContent = avgSlip;
@@ -840,20 +843,6 @@
             const cp = t.current_price || t.exit_price || t.entry_price;
             const value = Math.round(cp * t.shares);
             const valueClass = value > t.cost_basis ? 'positive' : value < t.cost_basis ? 'negative' : 'neutral';
-            // Slippage: if simulated_fill > target_price, show as saved (green) or paid (red)
-            let slipStr = '<span class="text-slate-600">—</span>';
-            if (t.simulated_fill !== null && t.simulated_fill !== undefined && t.target_price && t.target_price > 0) {
-                const realSlip = ((t.simulated_fill - t.target_price) / t.target_price * 100);
-                if (t.entry_price < t.simulated_fill * 0.95) {
-                    // Limit sim: filled at target, avoided slippage
-                    slipStr = `<span class="positive">saved ${realSlip.toFixed(0)}%</span>`;
-                } else if (Math.abs(realSlip) > 0.5) {
-                    // Aggressive: paid the ask
-                    slipStr = `<span class="${realSlip > 4 ? 'negative' : 'text-slate-500'}">${realSlip > 0 ? '+' : ''}${realSlip.toFixed(1)}%</span>`;
-                } else {
-                    slipStr = '<span class="text-slate-500">0%</span>';
-                }
-            }
             const resColors = {
                 'polymarket': 'text-purple-400',
                 'price_resolved': 'text-green-400',
@@ -882,10 +871,8 @@
                 <td class="p-2 text-right">${fmtUsd(t.cost_basis)}</td>
                 <td class="p-2 text-right font-mono ${valueClass}">${fmtUsd(value)}</td>
                 <td class="p-2 text-right font-mono">${(t.edge * 100).toFixed(1)}%</td>
-                <td class="p-2 text-right font-mono">${slipStr}</td>
                 <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
-                <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}${t.partial_tp_pnl ? ' <span class="text-yellow-400 text-xs">(TP:' + fmt(t.partial_tp_pnl) + ')</span>' : ''}</td>
-                <td class="p-2 text-right font-mono ${plClass}">${t.cost_basis > 0 ? (t.total_pnl / t.cost_basis * 100).toFixed(1) + '%' : '—'}</td>
+                <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}</td>
                 <td class="p-2 text-center">${exitPill}</td>
                 <td class="p-2 text-center ${statusColor}">${t.status.toUpperCase()}${resBadge}</td>
             </tr>`;
