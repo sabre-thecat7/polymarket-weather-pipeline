@@ -326,12 +326,47 @@ async def main(
     signal_engine = SignalEngine(model_server, redis, bus, oms=oms)
     poller = SmartPoller()
 
+    # ── MM Engine (peer of signal_engine) ──────────────────────────
+    from v2 import mm_config as mmcfg
+
+    mm_loop_instance = None
+    if mmcfg.MM_ENABLED:
+        from v2.mm_engine import QuoteEngine
+        from v2.mm_loop import MMLoop
+        from v2.mm_oms import MMOrderManager
+
+        mm_oms = MMOrderManager(
+            exchange=exchange,  # shared with directional
+            risk_gate=risk_gate,  # shared
+            mode=mmcfg.MM_TRADE_MODE,
+            books=ws_client._books,
+        )
+        quote_engine = QuoteEngine(model_server=model_server)
+        mm_loop_instance = MMLoop(
+            quote_engine=quote_engine,
+            mm_oms=mm_oms,
+            redis=redis,
+            bus=bus,
+            model_server=model_server,
+        )
+        log.info(
+            "MM engine: ENABLED (mode=%s, bankroll=$%.0f)",
+            mmcfg.MM_TRADE_MODE,
+            mmcfg.MM_BANKROLL_START,
+        )
+    else:
+        log.info("MM engine: DISABLED (MM_ENABLED=false)")
+
     tasks = [
         asyncio.create_task(signal_engine.run(bus), name="signal_engine"),
         asyncio.create_task(_model_reload_loop(bus, model_server, redis), name="model_reload"),
         asyncio.create_task(_heartbeat_loop(redis), name="heartbeat"),
         asyncio.create_task(_position_lifecycle_loop(redis, pos_mgr), name="position_lifecycle"),
     ]
+
+    # Add MM loop as peer task
+    if mm_loop_instance:
+        tasks.append(asyncio.create_task(mm_loop_instance.run(), name="mm_loop"))
 
     # Collectors + sync bridge both run — collectors fetch from APIs,
     # sync bridge re-hydrates Redis from SQLite as a safety net when
@@ -378,6 +413,8 @@ async def main(
         log.info("Received signal %s, shutting down...", sig)
         bus.stop()
         ws_client.stop()
+        if mm_loop_instance:
+            mm_loop_instance.stop()
         shutdown_event.set()
 
     loop = asyncio.get_running_loop()
@@ -406,6 +443,8 @@ async def main(
         task_factories["ws_refresh"] = lambda: ws_refresh_loop(ws_client)
         task_factories["exit_monitor"] = lambda: exit_monitor.run()
         task_factories["bbo_logger"] = lambda: bbo_logger.run()
+    if mm_loop_instance:
+        task_factories["mm_loop"] = lambda: mm_loop_instance.run()
 
     try:
         # Supervise tasks: restart crashed ones, exit on shutdown signal
