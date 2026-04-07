@@ -3500,7 +3500,7 @@ Walk-forward backtest and dry-run P&L analysis showed that neither model dominat
 The MM engine is a **peer** of `signal_engine`, not a child. Both run as independent async tasks in `v2/main.py`. They share the `Exchange` adapter and `RiskGate` for order submission, but maintain entirely separate state:
 
 - **Separate tables**: `mm_orders`, `mm_positions`, `mm_fill_log`, `mm_quote_log`, `mm_pnl_daily` (vs directional's `orders`, `positions`, `fill_log`, etc.)
-- **Separate order manager**: `MMOrderManager` (`v2/mm_oms.py`) with its own state machine (`quoting -> sent -> filled -> resolved`, plus `cancelled`/`pulled`), independent from directional OMS
+- **Separate order manager**: `MMOrderManager` (`v2/mm_oms.py`) with its own state machine (`quoting -> sent -> filled -> resolved`, plus `cancelled`), independent from directional OMS. Pulls are logged to `mm_quote_log` with reason but use the `cancelled` state.
 - **Separate bankroll**: `v2/mm_bankroll.py` — `effective_mm_bankroll()` with compounding and $200 floor, isolated from directional capital
 
 ### Fair Value & Quoting

@@ -15,14 +15,14 @@ As the MM engine, I want dedicated tables, config, and dynamic bankroll so that 
 operates independently from directional with its own state and capital tracking.
 
 Acceptance criteria:
-- [ ] `mm_orders` table — state machine (quoting/sent/filled/cancelled/resolved)
-- [ ] `mm_positions` table — inventory per (city, bucket, side), links to mm_orders
-- [ ] `mm_quote_log` — audit trail: every post/amend/cancel/pull with reason + context
-- [ ] `mm_fill_log` — every fill with snapshot (fair_value, model_edge, bbo, metar_age, quote_mode)
-- [ ] `mm_pnl_daily` — daily rollup (spread_pnl, inventory_pnl, rebates, adverse_cost, fills, RT count)
-- [ ] `v2/mm_config.py` — all MM constants, inventory limits, spread params, risk thresholds
-- [ ] `v2/mm_bankroll.py` — effective_mm_bankroll(), compounding, separate from directional, $200 floor
-- [ ] Error: DB creation failures → ERROR log. Bankroll below floor → WARNING.
+- [x] `mm_orders` table — state machine (quoting/sent/filled/cancelled/resolved)
+- [x] `mm_positions` table — inventory per (city, bucket, side), links to mm_orders
+- [x] `mm_quote_log` — audit trail: every post/amend/cancel/pull with reason + context
+- [x] `mm_fill_log` — every fill with snapshot (fair_value, model_edge, bbo, metar_age, quote_mode)
+- [x] `mm_pnl_daily` — daily rollup (spread_pnl, inventory_pnl, rebates, adverse_cost, fills, RT count)
+- [x] `v2/mm_config.py` — all MM constants, inventory limits, spread params, risk thresholds
+- [x] `v2/mm_bankroll.py` — effective_mm_bankroll(), compounding, separate from directional, $200 floor
+- [x] Error: DB creation failures → ERROR log. Bankroll below floor → WARNING.
 
 ### Chunks:
 - [x] 1a: Schema — 5 tables (mm_orders, mm_positions, mm_fill_log, mm_quote_log, mm_pnl_daily) + 11 indexes — verified
@@ -45,15 +45,15 @@ As any trading strategy (MM or directional), I want a reusable analytics engine 
 P&L decomposition, adverse selection, and fill quality are computed consistently.
 
 Acceptance criteria:
-- [ ] `v2/analytics.py` — strategy-agnostic functions, operate on any fills/positions table
-- [ ] P&L decomposition: spread_pnl (RT), inventory_pnl (binary res), rebates, adverse_selection_cost
-- [ ] Adverse selection detector: flag fills within N min of info event (METAR, NWP revision)
-- [ ] Fill quality: fill_rate, rt_completion_rate, toxicity_score, avg_spread_captured
-- [ ] Model quality: calibration_curve(), lean_vs_symmetric(), edge_vs_outcome()
-- [ ] Timing: all metrics sliceable by hour (ET + local), city, tier (lotto/core/expensive), quote_mode
-- [ ] Daily rollup: compute_daily_rollup(strategy, date) → writes to strategy's pnl_daily table
-- [ ] Reusable: same functions work for MM, directional, or any future strategy
-- [ ] Error: missing data → partial result + WARNING (never crash analytics on gaps)
+- [x] `v2/analytics.py` — strategy-agnostic functions, operate on any fills/positions table
+- [x] P&L decomposition: spread_pnl (RT), inventory_pnl (binary res), rebates, adverse_selection_cost
+- [x] Adverse selection detector: flag fills within N min of info event (METAR, NWP revision)
+- [x] Fill quality: fill_rate, rt_completion_rate, toxicity_score, avg_spread_captured
+- [x] Model quality: calibration_curve(), lean_vs_symmetric(), edge_vs_outcome()
+- [x] Timing: all metrics sliceable by hour (ET + local), city, tier (lotto/core/expensive), quote_mode
+- [x] Daily rollup: compute_daily_rollup(strategy, date) → writes to strategy's pnl_daily table
+- [x] Reusable: same functions work for MM, directional, or any future strategy
+- [x] Error: missing data → partial result + WARNING (never crash analytics on gaps)
 
 ### Chunks:
 - [x] 2a: `v2/analytics.py` — compute_pnl_decomposition(), detect_adverse_selection(), compute_fill_metrics() — 12 tests pass
@@ -79,14 +79,14 @@ As the MM engine, I want a separate order manager with inventory tracking so tha
 MM orders don't interfere with directional.
 
 Acceptance criteria:
-- [ ] `v2/mm_oms.py` — MMOrderManager class, shares Exchange + RiskGate
-- [ ] State machine: quoting → sent → filled → resolved (+ cancelled, pulled)
-- [ ] Inventory: per-bucket $25 net, per-city $100 gross, portfolio = bankroll
-- [ ] Dedup: one active quote per (city, bucket, side)
-- [ ] `post_only=true` on all orders
-- [ ] On fill → write mm_fill_log with full context snapshot (for analytics)
-- [ ] Position resolver: reuse `v2/dry_resolver.py` with table param for mm_positions
-- [ ] Error: inventory breach → pull overweight side + WARNING. Exchange error → ERROR + retry once.
+- [x] `v2/mm_oms.py` — MMOrderManager class, shares Exchange + RiskGate
+- [x] State machine: quoting → sent → filled → resolved (+ cancelled, pulled)
+- [x] Inventory: per-bucket $25 net, per-city $100 gross, portfolio = bankroll
+- [x] Dedup: one active quote per (city, bucket, side)
+- [x] `post_only=true` on all orders
+- [x] On fill → write mm_fill_log with full context snapshot (for analytics)
+- [x] Position resolver: reuse `v2/dry_resolver.py` with table param for mm_positions
+- [x] Error: inventory breach → pull overweight side + WARNING. Exchange error → ERROR + retry once.
 
 ### Chunks:
 - [x] 3a: `v2/mm_oms.py` — MMOrderManager, state machine, post_quote(), cancel_quote(), pull_all() — verified
@@ -112,15 +112,15 @@ As the MM engine, I want model-informed fair values and quote prices so that quo
 lean toward our prediction (the hybrid edge).
 
 Acceptance criteria:
-- [ ] `v2/mm_engine.py` — QuoteEngine class
-- [ ] Reads isotonic-calibrated bucket_probs from ModelServer.predict()
-- [ ] Fair value = calibrated prob. Fallback: 70% cal + 30% market when isotonic <50 samples
-- [ ] Quote width: MAX(3c, spread * 0.65)
-- [ ] Size: quarter-Kelly, capped by inventory limits
-- [ ] Dir signal on same bucket → lean quotes in signal direction (no duplicate positions)
-- [ ] Time-of-day: 1x (00-10 local), 1.5x (10-14), 2x (14-17), 1x (17-24 for next day)
-- [ ] Each quote tagged with mode (symmetric/lean_mild/lean_strong) for analytics
-- [ ] Error: ModelServer down → market mid + WARNING. No bucket_probs → skip city + WARNING.
+- [x] `v2/mm_engine.py` — QuoteEngine class
+- [x] Reads isotonic-calibrated bucket_probs from ModelServer.predict()
+- [x] Fair value = calibrated prob. Fallback: 70% cal + 30% market when isotonic <50 samples
+- [x] Quote width: MAX(3c, spread * 0.65)
+- [x] Size: quarter-Kelly, capped by inventory limits
+- [x] Dir signal on same bucket → lean quotes in signal direction (no duplicate positions)
+- [x] Time-of-day: 1x (00-10 local), 1.5x (10-14), 2x (14-17), 1x (17-24 for next day)
+- [x] Each quote tagged with mode (symmetric/lean_mild/lean_strong) for analytics
+- [x] Error: ModelServer down → market mid + WARNING. No bucket_probs → skip city + WARNING.
 
 ### Chunks:
 - [x] 4a: `v2/mm_engine.py` — QuoteEngine + compute_fair_value/spread/size — 12 unit tests pass
@@ -145,21 +145,21 @@ As the MM engine, I want an async requote loop with event-driven triggers so tha
 quotes stay fresh and pull on adverse selection events.
 
 Acceptance criteria:
-- [ ] 30s base requote cycle across all 44 cities x quotable buckets
-- [ ] Event triggers: BBO >1c → requote, model reprice → requote, METAR alert → pull
-- [ ] METAR surprise >2F → pull city quotes 10 min
-- [ ] Price spike >5c/5min → widen 2x for 10 min cooldown
-- [ ] Daily loss -10% MM bankroll → circuit breaker, pull ALL, log ERROR
-- [ ] Wire into v2/main.py as peer task alongside signal_engine
-- [ ] Every pull logged to mm_quote_log with reason (feeds adverse selection analytics)
-- [ ] Error: WS disconnect → pull ALL + ERROR. Task crash → auto-restart (V2 supervision).
+- [x] 30s base requote cycle across all 44 cities x quotable buckets
+- [x] Event triggers: BBO >1c → requote, model reprice → requote, METAR alert → pull
+- [x] METAR surprise >2F → pull city quotes 10 min
+- [x] Price spike >5c/5min → widen 2x for 10 min cooldown
+- [x] Daily loss -10% MM bankroll → circuit breaker, pull ALL, log ERROR
+- [x] Wire into v2/main.py as peer task alongside signal_engine
+- [x] Every pull logged to mm_quote_log with reason (feeds adverse selection analytics)
+- [x] Error: WS disconnect → pull ALL + ERROR. Task crash → auto-restart (V2 supervision).
 
 ### Chunks:
 - [x] 5a: `v2/mm_loop.py` — async MMLoop.run(), 30s cycle, all 44 cities — verified
 - [x] 5b: Event listener — subscribes to station/forecast streams via EventBus — verified
 - [x] 5c: METAR surprise pull (>2°F), price spike widening (>5c/5min), cooldown timers — 4 tests pass
 - [x] 5d: Circuit breaker — daily loss -10% → pull_all — 2 tests pass
-- [ ] 5e: Wire into v2/main.py — deferred to Story 6 integration
+- [x] 5e: Wire into v2/main.py — completed as part of Story 6/7 integration
 
 ### Test evaluation:
 | Function | Discovery | Cost | Decision | Reason |
@@ -177,14 +177,14 @@ As the MM engine in dry-run, I want to simulate fills from live BBO data so we c
 validate fill rates and P&L before going live.
 
 Acceptance criteria:
-- [ ] BBO crosses our quote level → simulate fill → create mm_positions entry
-- [ ] Fill written to mm_fill_log with full context (feeds analytics engine)
-- [ ] RT matching (FIFO) — both sides fill → book spread P&L
-- [ ] Single-side fills hold to binary resolution (reuse dry_resolver with mm_positions)
-- [ ] Rebate estimate per fill
-- [ ] All 44 cities active from day 1
-- [ ] EOD: analytics.compute_daily_rollup("mm") → mm_pnl_daily
-- [ ] Error: no BBO for city → skip + WARNING. Fill sim crash → catch + ERROR + continue.
+- [x] BBO crosses our quote level → simulate fill → create mm_positions entry
+- [x] Fill written to mm_fill_log with full context (feeds analytics engine)
+- [x] RT matching (FIFO) — both sides fill → book spread P&L
+- [x] Single-side fills hold to binary resolution (reuse dry_resolver with mm_positions)
+- [x] Rebate estimate per fill
+- [x] All 44 cities active from day 1
+- [x] EOD: analytics.compute_daily_rollup("mm") → mm_pnl_daily
+- [x] Error: no BBO for city → skip + WARNING. Fill sim crash → catch + ERROR + continue.
 
 ### Chunks:
 - [x] 6a: `v2/mm_dry_sim.py` — on_bbo_update() detects bid/ask crossing — 4 tests pass (bid, ask, no-cross, both)
@@ -209,13 +209,13 @@ As the operator, I want a separate MM dashboard so I can monitor kill/continue m
 and make data-driven decisions after 7 days.
 
 Acceptance criteria:
-- [ ] Separate FastAPI app (port 8071, dark theme)
-- [ ] Summary: Tier 1 kill metrics table (fill rate, RT%, adverse selection, daily P&L, lean vs symmetric)
-- [ ] P&L: decomposition chart (spread + inventory + rebates - adverse selection), daily + cumulative
-- [ ] Fills: by city, tier, hour, quote mode — all via analytics.py (reusable, not inline queries)
-- [ ] Inventory: current net per city/bucket, limit utilization
-- [ ] Model quality: calibration curve on MM fills, edge vs outcome
-- [ ] Error: DB read failure → "data unavailable" in UI + WARNING log.
+- [x] Separate FastAPI app (port 8071, dark theme)
+- [x] Summary: Tier 1 kill metrics table (fill rate, RT%, adverse selection, daily P&L, lean vs symmetric)
+- [x] P&L: decomposition chart (spread + inventory + rebates - adverse selection), daily + cumulative
+- [x] Fills: by city, tier, hour, quote mode — all via analytics.py (reusable, not inline queries)
+- [x] Inventory: current net per city/bucket, limit utilization
+- [x] Model quality: calibration curve on MM fills, edge vs outcome
+- [x] Error: DB read failure → "data unavailable" in UI + WARNING log.
 
 ### Chunks:
 - [x] 7a: `mm_dashboard_api.py` — FastAPI + 9 endpoints, all 200 OK — verified

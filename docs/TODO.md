@@ -46,7 +46,7 @@
 | # | Task | Blocker? | ETA |
 |---|------|----------|-----|
 | V-1 | Apr 7 positions resolve → first batch P&L | Time (WU publishes) | Apr 8 |
-| V-2 | XGB backtest analysis (batch 1: 38 cities) | XGB running (8/38) | ~Apr 9 |
+| V-2 | XGB backtest analysis (batch 1: 38 cities) | XGB running (11/38) | ~Apr 9 |
 | V-2b | XGB backtest batch 2: 6 new cities | After V-2 | `python -m scripts.xgb_backtest_batch --cities Amsterdam Busan Helsinki Jakarta "Kuala Lumpur" "Panama City"` |
 | V-3 | Daily P&L review + signal quality check | None | Daily |
 | V-4 | Accumulate 6+ resolved dates for go-live | Time | Apr 13 |

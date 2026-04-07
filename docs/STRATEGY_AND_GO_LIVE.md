@@ -1,6 +1,6 @@
 # Strategy & Go-Live Playbook
 
-> Last updated: 2026-04-06
+> Last updated: 2026-04-07
 
 ---
 
@@ -189,13 +189,17 @@ Hybrid informed MM -- quote idle buckets for spread capture, lean quotes on edge
 
 | Component | Status |
 |-----------|--------|
-| Signal quality | PROVEN (2x random, 37 cities, OLS+XGB) |
+| Signal quality | PROVEN (2x random, 44 cities, OLS+XGB) |
 | Trailing TP | PROVEN (191 activations, 100% WR) |
 | Execution routing | DEPLOYED (#75-77: limit-first, trail bid) |
-| BBO history | COLLECTING (#74: need 7 days for spread analysis) |
-| Realistic P&L | $289 (vs $913 dry fiction) -- 11.6% return |
+| BBO history | ANALYZED (3M rows, avg spread 5.1c) |
+| Directional dry-run | 1,439 closed, $1,050 P&L, 8.8% ROI, PF 1.21 |
 | Audit | 13 rounds, 30 bugs fixed, 0 open |
-| Cities | 37 (35 original + Istanbul + Mexico City) |
+| Cities | 44 (38 established + 6 new) |
+| Resolved dates | 15+ (target was 6) |
+| MM dry-run | Active since Apr 7 ($2K, 44 cities) |
+
+**Risk flag**: Expensive NO segment: 78% WR but only 3.2% ROI, PF 1.14. High win rate masks thin edge -- fees and slippage could flip this negative live.
 
 ### Gate 1: Data Validation -- PASSED (2026-04-01)
 
@@ -254,7 +258,7 @@ Also on April 6: CQR promotion decision, BBO backtest (AdaptiveLimit fill simula
 | Leads | D-1 only for US (Dallas). D-0+D-1 for INTL. |
 | Edge | 10%+ for no_expensive, 3% for others |
 | Auto-tier | Active (Sunday evaluation) |
-| Dry-run | Continues on all 38 cities in parallel |
+| Dry-run | Continues on all 44 cities in parallel |
 
 **Success Criteria (10 days):**
 
@@ -366,7 +370,7 @@ D-0 shadow data gives us the expansion answer without contaminating the primary 
 |------|----------|--------|
 | Scale 1 | $2,000 | 10 cities |
 | Scale 2 | $5,000 | 20 cities |
-| Scale 3 | $10,000 | 37 cities |
+| Scale 3 | $10,000 | 44 cities |
 | Kalshi | Split across 2 exchanges | Same-station cities only |
 
 ### Phase 4: Market Making (Dry-Run Active, Live TBD)

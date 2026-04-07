@@ -116,22 +116,28 @@ MM turns the two losing segments into revenue generators by earning the spread i
 
 ### 3.1 Fair Value Estimation
 
-The model's `bucket_probs` from OLS (or XGB for INTL) provide a fair-value probability for each bucket. This is the anchor for quote placement.
+Isotonic-calibrated `bucket_probs` from `ModelServer.predict()` are the **primary** fair value source. The blend with market mid is a fallback only when calibration has insufficient data.
 
-```
-fair_value = bucket_probs[bucket]   # e.g., 0.35 for "60-61°F"
-```
-
-For symmetric MM (no model edge), use the market mid as fair value:
-```
-fair_value = (best_bid + best_ask) / 2
+**Primary (calibration has >= 50 samples)**:
+```python
+fair_value = calibrated_prob   # clamped to [0.01, 0.99]
+method = "calibrated"
 ```
 
-For leaned MM (model has edge), use the model price:
+**Fallback (calibration has < 50 samples)**:
+```python
+# 70% calibrated + 30% market (ISOTONIC_BLEND_WEIGHT = 0.70 in mm_config.py)
+fair_value = 0.70 * calibrated_prob + 0.30 * market_mid
+method = "blended"
 ```
-lean_factor = 0.5  # blend 50% model, 50% market (configurable)
-fair_value = lean_factor * model_prob + (1 - lean_factor) * market_mid
+
+**No model available**:
+```python
+fair_value = market_mid
+method = "market"
 ```
+
+See `mm_engine.py:compute_fair_value()` for implementation. Constants: `ISOTONIC_MIN_SAMPLES=50`, `ISOTONIC_BLEND_WEIGHT=0.70` in `mm_config.py`.
 
 ### 3.2 Spread Calculation
 
@@ -140,56 +146,66 @@ The minimum profitable spread must cover:
 2. **Binary resolution risk** -- one side resolves to $0, the other to $1
 3. **Fees** -- Polymarket: ~0% (maker rewards offset), Kalshi: 1.6% maker at 10 cents
 
-**Minimum spread formula**:
-```
-min_spread = max(
-    2 * adverse_selection_estimate,   # from BBO analysis (April 6)
-    0.04,                              # 4 cents absolute floor
-    0.10 * fair_value                  # 10% of fair value (relative floor)
-)
+**Actual spread formula** (from `mm_engine.py:compute_spread()`):
+```python
+# Base: fraction of market spread, floored at 3c
+base = max(QUOTE_WIDTH_FLOOR, market_spread * QUOTE_WIDTH_RATIO)  # max(0.03, spread * 0.65)
+# Cap at market spread (before TOD — want to improve best bid/ask)
+base = min(base, market_spread)
+# TOD multiplier: applied AFTER market cap
+spread = base * get_tod_multiplier(local_hour)
+# Final floor enforcement
+spread = max(spread, QUOTE_WIDTH_FLOOR)
 ```
 
-The 4-cent absolute floor ensures profitability after any fee. The 10% relative floor scales with price -- wider on cheap buckets, tighter on expensive ones.
+Constants: `QUOTE_WIDTH_FLOOR=0.03` (3c), `QUOTE_WIDTH_RATIO=0.65`, `MIN_SPREAD_TO_QUOTE=0.03` (skip if market spread < 3c).
 
 **Quote prices**:
-```
-bid = round_to_tick(fair_value - spread / 2)
-ask = round_to_tick(fair_value + spread / 2)
-```
-
-For leaned quotes, shift the midpoint:
-```
-lean_shift = (model_prob - market_mid) * lean_factor
-bid = round_to_tick(fair_value + lean_shift - spread / 2)
-ask = round_to_tick(fair_value + lean_shift + spread / 2)
+```python
+bid = round(max(fair_value - spread / 2, 0.01), 2)
+ask = round(min(fair_value + spread / 2, 0.99), 2)
 ```
 
-This biases the bid toward the model's predicted bucket (more eager to accumulate inventory on the side the model favors).
+**Directional signal lean**: When a directional signal fires on the same bucket, the fair value is shifted toward the signal direction. The lean factor is 30% of the directional edge (`DIR_LEAN_FACTOR = 0.3`). Signals expire after 6 hours.
+
+```python
+fair_value = fair_value + dir_edge * 0.3   # 30% of directional edge shifts FV
+fair_value = clamp(fair_value, 0.01, 0.99)
+```
+
+**Three quote modes** (tagged for analytics, classified by `classify_quote_mode()` in `mm_engine.py`):
+
+| Mode | Condition | Behavior |
+|------|-----------|----------|
+| `symmetric` | \|edge\| < 3% | Balanced bid/ask around fair value |
+| `lean_mild` | \|edge\| >= 3% and < 5% | Slight quote lean toward model signal |
+| `lean_strong` | \|edge\| >= 5% | Strong lean toward model signal |
+
+Constants: `LEAN_MILD_EDGE=0.03`, `LEAN_STRONG_EDGE=0.05` in `mm_config.py`.
 
 ### 3.3 Quote Size
 
-Base size is Kelly-scaled, then adjusted by model confidence (conformal width):
+Base size is quarter-Kelly (from `mm_engine.py:compute_size()`):
 
-```
-# Kelly fraction for MM (lower than directional -- smaller edge, higher frequency)
-kelly = spread / (2 * fair_value * (1 - fair_value))   # simplified binary Kelly
-mm_size = min(kelly * mm_bankroll * 0.25, MAX_QUOTE_USD)  # quarter-Kelly
-
-# Conformal scaling: narrower prediction interval → bigger quotes (more confident)
-from v2.conformal import ConformalOLSWrapper
-conformal_width = wrapper.predict_conformal(base_pred).width  # degrees
-width_scalar = 1.0 / max(conformal_width / BASELINE_WIDTH, 0.5)
-mm_size *= clamp(width_scalar, 0.5, 2.0)
+```python
+# Kelly for binary MM: spread / (2 * p * (1-p))
+kelly = spread / (2 * fair_value * (1 - fair_value))
+size = kelly * mm_bankroll * MM_KELLY_FRACTION       # 0.25 = quarter-Kelly
+size = clamp(size, MIN_QUOTE_USD, MAX_QUOTE_USD)     # [$5, $15]
 ```
 
-**Size limits**:
+Note: Conformal width integration for dynamic sizing is deferred (not yet implemented).
+
+**Size limits** (from `mm_config.py`):
 
 | Parameter | Value | Rationale |
 |-----------|-------|-----------|
-| `MAX_QUOTE_USD` | $15 | 3% of $500 bankroll per quote |
+| `MAX_QUOTE_USD` | $15 | Per-quote cap |
 | `MIN_QUOTE_USD` | $5 | Polymarket minimum (5 shares) |
-| `MAX_CITY_EXPOSURE` | $50 | 10% of bankroll per city |
-| `MAX_BUCKET_EXPOSURE` | $30 | 6% of bankroll per bucket (both sides combined) |
+| `MM_KELLY_FRACTION` | 0.25 | Quarter-Kelly for MM sizing |
+| `MAX_NET_PER_BUCKET_USD` | $25 | Per-bucket net exposure |
+| `MAX_GROSS_PER_CITY_USD` | $100 | Per-city gross exposure |
+| `MAX_QUOTABLE_BUCKETS` | 6 | Max buckets to quote per city |
 
 ---
 
@@ -203,12 +219,13 @@ This means inventory management is survival-critical. Unchecked inventory = unhe
 
 ### 4.2 Inventory Limits
 
+Enforced by `InventoryTracker` in `v2/mm_oms.py`. Constants from `mm_config.py`:
+
 | Parameter | Value | Action When Breached |
 |-----------|-------|---------------------|
-| `MAX_NET_SHARES_PER_BUCKET` | 50 shares | Pull quote on overweight side |
-| `MAX_NET_USD_PER_BUCKET` | $25 | Pull quote on overweight side |
-| `MAX_INVENTORY_CITY` | $50 (net) | Pull all quotes for this city |
-| `MAX_INVENTORY_TOTAL` | $200 (net) | Pull all MM quotes globally |
+| `MAX_NET_PER_BUCKET_USD` | $25 | Pull quote on overweight side |
+| `MAX_GROSS_PER_CITY_USD` | $100 | Pull all quotes for this city |
+| Portfolio cap | MM bankroll (dynamic) | Pull all MM quotes globally |
 
 **When inventory exceeds limit on one side**:
 1. Pull the quote on that side (stop accumulating)
@@ -227,15 +244,14 @@ This is a massive advantage over equity/crypto MM where inventory can persist in
 
 ### 4.4 Interaction with Directional Book
 
-MM fills feed into the same V2 `position_manager.py` with trailing TP:
+**Actual implementation (Apr 7)**: MM positions are tracked in `mm_positions` (separate table, NOT shared with directional `v2_positions`). No `origin` column needed. P&L is naturally separated by table.
 
 | MM Fill Scenario | Treatment |
 |-----------------|-----------|
-| MM fill aligns with directional signal | Tag as `mm_aligned`. Use directional trailing TP rules (3x for YES, 1.5x for NO). Let it ride. |
-| MM fill opposes directional signal | Tag as `mm_opposing`. Tighter TP (1.3x activation). Close on any profit. |
-| MM fill, no directional signal exists | Tag as `mm_neutral`. Hold to binary resolution. Spread was the edge. |
-
-Position table adds `origin` column: `"directional"` or `"mm"` for P&L separation.
+| MM fill aligns with directional signal | Position in `mm_positions`. Directional signal leans the MM quotes (via `on_directional_signal()`). |
+| MM fill, no directional signal | Position held to binary resolution. Spread was the edge. |
+| Both sides fill (round-trip) | FIFO matched in `mm_dry_sim.py:match_round_trips()`. Spread P&L booked immediately. |
+| Single-side fill | Resolves via `dry_resolver.py` with `positions_table="mm_positions"`. |
 
 ---
 
@@ -256,42 +272,32 @@ Weather markets have real information flow. METAR station reports update every 1
 
 Information asymmetry is not constant. Resolution happens when the daily high temperature is recorded, typically between 12:00-17:00 local time for each city.
 
-| Time Window (city-local) | Quote Width | Rationale |
-|--------------------------|------------|-----------|
-| 00:00-06:00 | Standard spread | Low info flow, low volume |
-| 06:00-10:00 | Standard spread | Morning forecasts updating, moderate info |
-| 10:00-14:00 | 1.5x spread | Peak temperature hours -- METAR updates are most informative |
-| 14:00-17:00 | 2x spread | Near-resolution, highest adverse selection risk |
-| 17:00-23:59 | Standard spread (D+1 markets) | Tomorrow's markets, low immediate info risk |
+TOD multiplier is applied AFTER the market spread cap (so widening works during peak hours). From `mm_config.py:TOD_SCHEDULE`:
+
+| Time Window (city-local) | Multiplier | Rationale |
+|--------------------------|-----------|-----------|
+| 00:00-10:00 | 1.0x | Overnight/morning: standard |
+| 10:00-14:00 | 1.5x | Peak temperature hours: widen 50% |
+| 14:00-17:00 | 2.0x | Near-resolution: widen 100% |
+| 17:00-24:00 | 1.0x | Next-day markets: standard |
 
 Cross-reference with V1 timing analysis: avoid hours 11, 15, 17, 23 ET (PF < 1.0 for directional). MM may still be profitable at these hours because spread > adverse selection cost.
 
-### 5.3 Conformal Width as Defense
+### 5.3 Conformal Width as Defense (DEFERRED)
 
-Widen spread when the model is uncertain:
-
-```python
-base_spread = compute_min_spread(fair_value)
-conformal_width = conformal_result.width  # degrees of uncertainty
-
-# Wider conformal = wider quotes (uncertain → charge more for liquidity)
-uncertainty_mult = max(1.0, conformal_width / BASELINE_WIDTH)
-posted_spread = base_spread * uncertainty_mult
-```
-
-BASELINE_WIDTH is calibrated per city from BBO analysis (e.g., 3 degrees F for US, 1.5 degrees C for INTL).
+**Not yet implemented.** Design intent: widen spread when the model is uncertain. Deferred to post-validation along with conformal sizing. Current spread is determined solely by market spread x ratio + TOD multiplier.
 
 ---
 
 ## 6. Bucket Selection
 
-Not every bucket is worth quoting. The QuoteManager selects buckets based on:
+Not every bucket is worth quoting. The QuoteEngine selects buckets based on:
 
 ### 6.1 Include Criteria
 
 | Criterion | Threshold | Why |
 |-----------|-----------|-----|
-| Spread > min profitable | spread > 4 cents | Must exceed fee + adverse selection |
+| Spread > min profitable | spread > 3 cents (`MIN_SPREAD_TO_QUOTE`) | Must exceed fee + adverse selection |
 | Fair value opinion exists | bucket_probs available | Need anchor for quotes |
 | Market is active | Volume > 0 in last 4h (from BBO data) | Dead markets = no fills |
 | Price in range | 5 cents < price < 95 cents | Extremes have no liquidity |
@@ -321,15 +327,23 @@ Higher spread, higher volume, and higher model confidence all increase attractiv
 
 ## 7. Fee Structure
 
-### 7.1 Polymarket
+### 7.1 Polymarket (Weather Markets, April 2026)
 
-| Item | Cost |
-|------|------|
-| Trading fee | 0% (no maker or taker fee) |
-| Maker rewards | Positive rebate (amount varies by market, paid in USDC) |
+| Item | Value |
+|------|-------|
+| Maker fee | 0% (`MAKER_FEE = 0.0`) |
+| Taker fee | 5% (`TAKER_FEE = 0.05`) |
+| Taker rebate to maker | 25% of taker fee (`TAKER_REBATE_PCT = 0.25`) |
+| `POST_ONLY` | Always true (never cross the spread) |
 | Gas / CTF | Handled by proxy wallet (negligible for limit orders) |
 
-Polymarket's maker rewards program pays liquidity providers for resting orders that get filled. The exact formula is not published, but it is proportional to fill volume and time-on-book. This is *additional* revenue on top of spread capture.
+**Rebate formula** (per fill, in `analytics.py:compute_pnl_decomposition()`):
+```python
+taker_fee = shares * TAKER_FEE * min(price, 1 - price)
+rebate = taker_fee * TAKER_REBATE_PCT
+```
+
+Note: the rebate uses `min(price, 1-price)`, NOT `p*(1-p)`.
 
 **Net cost to MM on Polymarket: negative (we get paid to provide liquidity).**
 
@@ -368,47 +382,50 @@ Polymarket is strictly better for MM fees. Kalshi MM only makes sense on buckets
 
 ### 8.1 Separate MM Book
 
-MM has its own risk budget, independent from directional:
+MM has its own risk budget, independent from directional. All values from `mm_config.py`:
 
 | Parameter | MM Book | Directional Book |
 |-----------|---------|-----------------|
-| Bankroll | $2,000 (dynamic, compounding) | $2,500 |
-| Daily loss cap | -$200 (10%) | -$500 |
-| Max positions | 264 (44 cities × 6 buckets) | 350 |
-| Max exposure | 80% ($1,600) | 80% ($2,000) |
-| Per-bucket net | $25 | — |
+| Bankroll | $2,000 (dynamic, compounding) | $5,000 |
+| Daily loss cap | -10% of bankroll ($200) | -$500 |
+| Max open quotes | 528 (44 cities x 6 buckets x 2 sides) | 350 positions |
+| Per-bucket net | $25 | -- |
 | Per-city gross | $100 | Per-city allocation |
-| Quote width | MAX(3c, spread × 0.65) | — |
+| Portfolio cap | MM bankroll (dynamic) | 80% of directional bankroll |
+| Quote width | MAX(3c, spread x 0.65) | -- |
+| Circuit breaker | Fail-closed (blocks on check failure) | -- |
 
 ### 8.2 Daily P&L Circuit Breaker
 
-```python
-MM_DAILY_LOSS_CAP = -50  # USD, per rolling 24h
+Implemented in `mm_loop.py:_check_daily_loss()`. Circuit breaker is **fail-closed**: if the check itself fails (DB error, etc.), quoting is blocked.
 
-def check_mm_daily_pnl() -> bool:
-    """Returns True if MM is allowed to continue quoting."""
-    realized = sum_mm_realized_pnl_last_24h()
-    unrealized = sum_mm_unrealized_pnl()  # mark-to-market at best_bid
-    total = realized + unrealized
-    if total < MM_DAILY_LOSS_CAP:
-        pull_all_mm_quotes()
-        log.warning("MM circuit breaker: daily P&L $%.0f < $%.0f cap", total, MM_DAILY_LOSS_CAP)
-        return False
+```python
+DAILY_LOSS_CAP_PCT = 0.10  # -10% of MM bankroll (mm_config.py)
+
+def _check_daily_loss(self) -> bool:
+    """Returns True if MM can continue. False if loss cap breached."""
+    realized = sum_mm_realized_pnl_today()     # closed mm_positions today
+    bankroll = effective_mm_bankroll()
+    cap = -bankroll * DAILY_LOSS_CAP_PCT       # e.g., -$200 on $2K
+    if realized < cap:
+        return False  # triggers pull_all + circuit_broken flag
     return True
 ```
+
+When triggered, all quotes are pulled via `oms.pull_all(reason="circuit_breaker")`. The loop checks every 5 minutes if the circuit can resume (via `_check_circuit_resume()`).
 
 ### 8.3 Correlation Risk
 
 A cold front hitting the US East Coast affects NYC, Atlanta, Miami, and others simultaneously. If we are long YES on high-temperature buckets across 5 cities, a cold front creates correlated losses.
 
 **Mitigations**:
-- `MAX_INVENTORY_TOTAL` = $200 caps total net exposure across all cities
+- Portfolio cap = MM bankroll (dynamic, from `mm_bankroll.py`) caps total gross exposure
 - Regional inventory caps: max $100 net exposure per climate region (US East, US West, Asia, Europe, etc.)
 - Weather event detection: if NWP models for 3+ cities in the same region revise by >2 degrees in the same direction, pull all MM quotes for that region
 
 ### 8.4 Stale Quote Risk
 
-If the model re-prices but quotes are not updated, we get adversely selected. The QuoteManager must:
+If the model re-prices but quotes are not updated, we get adversely selected. The MMLoop must:
 - Cancel and replace quotes within 500ms of model re-pricing
 - Cancel all quotes on WebSocket disconnect (already handled by clob_ws reconnection logic)
 - Heartbeat check: if no quote update for 5 minutes, pull all quotes and re-evaluate
@@ -417,161 +434,94 @@ If the model re-prices but quotes are not updated, we get adversely selected. Th
 
 ## 9. Infrastructure Requirements
 
-### 9.1 Reuse from V2
+### 9.1 Reuse from V2 (Updated Apr 7 — reflects actual implementation)
 
-| Component | File | Reuse |
-|-----------|------|-------|
-| OMS | `v2/oms.py` | Add `order_type` field: `"directional"`, `"mm_bid"`, `"mm_ask"`. Same state machine, same dedup (scoped to order_type). |
-| Execution | `v2/execution.py` | MM always uses `PassiveLimit` (we are the resting order). No AggressiveTaker or IcebergOrder for MM. |
-| Position Manager | `v2/position_manager.py` | Add `origin` column to v2_positions. MM positions use same trailing TP with segment overrides. |
-| Exchange | `v2/exchange.py` | Same `place_order()`, `cancel_order()`, `amend_order()` API. |
-| Risk Gate | `v2/risk_gate.py` | Add MM-specific checks (inventory limits, daily P&L cap). Reuse spread check, stale data check. |
+| Component | File | How Used |
+|-----------|------|----------|
+| Exchange | `v2/exchange.py` | Shared — MM uses `place_order()`, `cancel_order()` for live mode |
+| Risk Gate | `v2/risk_gate.py` | Shared — `MMOrderManager.post_quote()` calls `risk_gate.check()` if available |
 | BBO Logger | `v2/bbo_logger.py` | Already collecting. Feeds spread analysis and real-time quote decisions. |
-| Conformal | `v2/conformal.py` | Conformal width drives quote sizing and spread width. |
-| Bankroll | `v2/bankroll.py` | New `effective_bankroll(mode="mm")` that reads MM-specific equity. |
+| Dry Resolver | `v2/dry_resolver.py` | Extended with `positions_table`/`orders_table` params for `mm_positions`/`mm_orders` |
 
-### 9.2 New Components
+**NOT shared** (separate MM implementations):
 
-#### QuoteManager (`v2/quote_manager.py`)
+| Component | File | Why Separate |
+|-----------|------|-------------|
+| Order Manager | `v2/mm_oms.py` (`MMOrderManager`) | Own state machine, own tables, own dedup — avoids cross-contamination with directional |
+| Bankroll | `v2/mm_bankroll.py` | `effective_mm_bankroll()` — separate capital, separate compounding |
+| Inventory | `v2/mm_oms.py` (`InventoryTracker`) | Per-bucket/city/portfolio limits specific to MM |
 
-Core MM service. Runs as an async loop alongside the directional signal engine.
+### 9.2 Actual Components (Built Apr 7)
+
+#### QuoteEngine (`v2/mm_engine.py`)
+
+Computes informed quotes. Does NOT post quotes directly -- hands parameters to `MMOrderManager`.
 
 ```python
-class QuoteManager:
-    """Posts, cancels, and amends two-sided quotes on selected buckets."""
+class QuoteEngine:
+    def __init__(self, model_server=None):
+        self.model_server = model_server
+        self._dir_signals = {}   # {(city, bucket): (edge, timestamp)}
 
-    def __init__(self, oms: OMS, model_server, bbo_feed, conformal):
-        self.oms = oms
-        self.model = model_server       # provides bucket_probs
-        self.bbo = bbo_feed             # real-time BBO from clob_ws
-        self.conformal = conformal      # ConformalOLSWrapper
-        self.inventory = InventoryTracker()
-        self.active_quotes = {}         # {(city, bucket, side): order_id}
-
-    async def run(self, interval_s=30):
-        """Main loop: re-evaluate quotes every interval."""
-        while True:
-            for city in MM_CITIES:
-                buckets = self.select_buckets(city)
-                for bucket in buckets:
-                    fair_value = self.compute_fair_value(city, bucket)
-                    spread = self.compute_spread(city, bucket, fair_value)
-                    size = self.compute_size(city, bucket, fair_value, spread)
-
-                    bid_price = round_to_tick(fair_value - spread / 2)
-                    ask_price = round_to_tick(fair_value + spread / 2)
-
-                    await self.update_quote(city, bucket, "bid", bid_price, size)
-                    await self.update_quote(city, bucket, "ask", ask_price, size)
-
-            await asyncio.sleep(interval_s)
-
-    async def update_quote(self, city, bucket, side, price, size):
-        """Amend existing quote or place new one. Cancel if inventory exceeded."""
-        key = (city, bucket, side)
-
-        # Inventory check
-        if not self.inventory.can_quote(city, bucket, side):
-            if key in self.active_quotes:
-                await self.cancel_quote(key)
-            return
-
-        if key in self.active_quotes:
-            # Amend if price changed by >= 1 tick
-            await self.amend_or_keep(key, price, size)
-        else:
-            await self.place_quote(key, price, size)
+    def compute_quotes(self, city, market_date, buckets, bbo, mm_bankroll, forecasts=None, lead_hours=24):
+        # For each bucket: compute fair_value -> spread -> size -> bid/ask prices
+        # Returns list of quote dicts ready for MMOrderManager.post_quote()
 ```
 
-#### InventoryTracker (`v2/inventory_tracker.py`)
+Key module-level functions: `compute_fair_value()`, `compute_spread()`, `compute_size()`, `classify_quote_mode()`, `get_tod_multiplier()`.
 
-Tracks net position per bucket and per city for MM orders only.
+#### MMOrderManager (`v2/mm_oms.py`)
+
+Separate OMS for MM with its own state machine and tables.
+
+```python
+class MMOrderManager:
+    def __init__(self, exchange=None, risk_gate=None, mode="dry", books=None):
+        self.inventory = InventoryTracker(mode=mode)
+        self._active = {}   # {(city, bucket, quote_side): order_id}
+
+    async def post_quote(self, quote) -> dict | None   # post new quote (dedup + inventory check)
+    async def cancel_quote(city, bucket, quote_side)    # cancel active quote
+    async def on_fill(order_id, fill_price, fill_shares, context)  # handle fill -> position + fill_log
+    async def pull_all(reason)                           # circuit breaker: cancel all quotes
+```
+
+#### InventoryTracker (`v2/mm_oms.py`)
+
+Embedded in mm_oms.py. Reads from `mm_positions` table.
 
 ```python
 class InventoryTracker:
-    """Net inventory per (city, bucket) and per city, scoped to MM orders."""
-
-    def __init__(self, db_path: str = config.DB_PATH):
-        self.db_path = db_path
-
-    def net_shares(self, city: str, bucket: str) -> float:
-        """Net shares: positive = long YES, negative = long NO."""
-        # Query v2_positions WHERE origin='mm' AND city=? AND bucket=? AND status='open'
-        ...
-
-    def net_usd(self, city: str) -> float:
-        """Net USD exposure for a city across all MM buckets."""
-        ...
-
-    def can_quote(self, city: str, bucket: str, side: str) -> bool:
-        """Check if we can post a new quote on this side without exceeding limits."""
-        net = self.net_shares(city, bucket)
-        if side == "bid" and net > MAX_NET_SHARES_PER_BUCKET:
-            return False  # Already too long, don't buy more
-        if side == "ask" and net < -MAX_NET_SHARES_PER_BUCKET:
-            return False  # Already too short, don't sell more
-        if abs(self.net_usd(city)) > MAX_INVENTORY_CITY:
-            return False
-        return True
+    def net_per_bucket(city, bucket) -> float   # net USD, positive = long YES
+    def gross_per_city(city) -> float           # gross USD across all buckets
+    def gross_total() -> float                  # total gross across all cities
+    def can_quote(city, bucket, quote_side) -> (bool, reason)  # 3-level check
 ```
 
-### 9.3 Schema Changes
+### 9.3 Schema (Actual — `v2/mm_schema.py`)
 
-```sql
--- v2_orders: add order_type column
-ALTER TABLE v2_orders ADD COLUMN order_type TEXT DEFAULT 'directional';
--- Values: 'directional', 'mm_bid', 'mm_ask'
+**Separate mm_* tables** (NOT shared with directional via order_type/origin columns):
 
--- v2_positions: add origin column
-ALTER TABLE v2_positions ADD COLUMN origin TEXT DEFAULT 'directional';
--- Values: 'directional', 'mm'
+| Table | Purpose | Key Columns |
+|-------|---------|-------------|
+| `mm_orders` | Quote lifecycle | city, bucket, quote_side, price, fair_value, model_edge, quote_mode, status |
+| `mm_positions` | Inventory tracking | order_id, entry_price, shares, cost_basis, exit_type (rt_match/binary_resolution) |
+| `mm_fill_log` | Full context snapshot per fill | 27 columns: BBO, fair_value, model_edge, metar_age, inventory state |
+| `mm_quote_log` | Audit trail | action (post/cancel/pull/fill), reason, price, inventory_net |
+| `mm_pnl_daily` | Daily rollup | spread_pnl, inventory_pnl, rebate_income, adverse_selection_cost, fill metrics |
 
--- New table: mm_quote_log (audit trail for quote lifecycle)
-CREATE TABLE IF NOT EXISTS mm_quote_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts TEXT NOT NULL,
-    city TEXT NOT NULL,
-    market_date TEXT NOT NULL,
-    bucket TEXT NOT NULL,
-    side TEXT NOT NULL,           -- 'bid' or 'ask'
-    fair_value REAL NOT NULL,
-    posted_price REAL NOT NULL,
-    spread REAL NOT NULL,
-    size_usd REAL NOT NULL,
-    conformal_width REAL,
-    inventory_net REAL,          -- net shares at post time
-    action TEXT NOT NULL,        -- 'post', 'amend', 'cancel', 'fill', 'pulled'
-    reason TEXT,                 -- 'inventory_limit', 'metar_update', 'circuit_breaker', etc.
-    clob_order_id TEXT,
-    mode TEXT NOT NULL DEFAULT 'dry'
-);
-CREATE INDEX IF NOT EXISTS idx_mm_quote_city_ts ON mm_quote_log(city, ts);
-
--- New table: mm_pnl_daily (daily MM P&L rollup)
-CREATE TABLE IF NOT EXISTS mm_pnl_daily (
-    date TEXT PRIMARY KEY,
-    realized_pnl REAL,
-    unrealized_pnl REAL,
-    spread_captured REAL,        -- sum of (ask_fill - bid_fill) on matched pairs
-    fills_bid INTEGER,
-    fills_ask INTEGER,
-    fills_matched INTEGER,       -- pairs where both bid and ask filled
-    adverse_selection_cost REAL,  -- P&L on fills during info events
-    maker_rewards REAL,
-    net_pnl REAL
-);
-```
+11 indexes total. All tables in `trading.db` alongside directional tables.
 
 ### 9.4 Latency Requirements
 
 | Operation | Target | Current | Gap |
 |-----------|--------|---------|-----|
-| Quote update after model re-price | <500ms | N/A (new) | Build QuoteManager |
-| Quote pull after METAR event | <1s | N/A (new) | Wire METAR feed to QuoteManager |
+| Quote update after model re-price | <500ms | N/A (new) | QuoteEngine + MMLoop built |
+| Quote pull after METAR event | <1s | N/A (new) | MMLoop event listener built |
 | Quote pull on WS disconnect | <100ms | Handled by clob_ws | Reuse |
-| BBO feed to QuoteManager | <100ms | ~30s (BBO logger sampling) | Add real-time callback path |
+| BBO feed to MMLoop | <100ms | 30s (requote cycle) | MMLoop reads from Redis via `_get_city_bbo()` |
 
-The BBO logger currently samples every 30s. For MM, we need the raw tick feed in memory (which clob_ws already maintains in `self.books`). The QuoteManager reads from `books` directly, not from SQLite.
+The MMLoop reads BBO from Redis (populated by WebSocket). The 30s requote cycle handles quote refresh; event-driven requotes via Redis streams handle urgent updates.
 
 ---
 
@@ -596,48 +546,40 @@ The BBO logger currently samples every 30s. For MM, we need the raw tick feed in
 
 **Decision gate**: If median spread < 4 cents on >50% of target buckets, MM is not viable. Pivot to Kalshi where spreads may be wider.
 
-### Wave MM2: QuoteManager Dry-Run (Target: April 13) — COMPLETE
+### Wave MM2: MM Engine Build (Target: April 7) — COMPLETE
 
-**Build**:
-1. `v2/quote_manager.py` -- core quoting logic
-2. `v2/inventory_tracker.py` -- inventory tracking
-3. Schema migrations (order_type, origin columns)
-4. Wire into `v2/main.py` alongside directional engine
+Built as 7 stories (71 tests, 10 new files, ~5,000 lines). 4-agent audit with 18 fixes.
 
-**Dry-run mode**:
-- QuoteManager computes quotes but does NOT post to CLOB
-- Simulates fills when BBO crosses our theoretical quote price
-- Logs all theoretical quotes to `mm_quote_log`
-- Tracks theoretical P&L in `mm_pnl_daily`
+**Actual file list**:
+- `v2/mm_schema.py` — 5 tables + 11 indexes
+- `v2/mm_config.py` — all constants, inventory limits, fee structure, TOD schedule
+- `v2/mm_bankroll.py` — `effective_mm_bankroll()`, compounding, $200 floor
+- `v2/mm_engine.py` — `QuoteEngine`, `compute_fair_value()`, `compute_spread()`, `classify_quote_mode()`
+- `v2/mm_oms.py` — `MMOrderManager`, `InventoryTracker`, state machine
+- `v2/mm_loop.py` — `MMLoop`, 30s requote cycle, adverse selection defense, circuit breaker
+- `v2/mm_dry_sim.py` — `MMDrySimulator`, BBO fill simulation, FIFO RT matching
+- `v2/analytics.py` — reusable P&L decomposition, fill metrics, model quality, slicer
+- `mm_dashboard_api.py` — FastAPI on port 8071, 9 endpoints, kill metrics
+- Wired into `v2/main.py` as 16th async task
 
-**Validation** (run for 7 days):
-- Are theoretical fills occurring? (need >10/day to be meaningful)
-- Theoretical spread capture per fill
-- Theoretical daily P&L (target >$5/day)
-- Inventory patterns: does inventory stay within limits?
-
-**Implementation deviations from original design (MM1+MM2)**:
+**Design deviations from original plan**:
 - Separate `MMOrderManager` instead of shared OMS with `order_type` column
 - Separate `mm_positions` table instead of `origin` column on `v2_positions`
 - Reusable analytics engine (`v2/analytics.py`) instead of inline dashboard queries
 - 44 cities from day 1 (not phased 5-city rollout)
 - $2,000 bankroll (not $500)
 
-### Wave MM3: Adverse Selection + Inventory Logic (Target: April 20)
+### Wave MM3: Adverse Selection + Inventory Logic — MERGED INTO MM2
 
-**Build**:
-1. METAR event detection -> QuoteManager pull trigger
-2. Forecast revision detection -> QuoteManager pull trigger
-3. Time-of-day spread scheduling
-4. Conformal width integration for dynamic spread
-5. Inventory limit enforcement with quote pulling
-6. Regional correlation caps
-7. Daily P&L circuit breaker
+All originally planned MM3 items were built as part of the MM2 build:
+- METAR surprise pull (>2F), price spike widening (>5c/5min) — `mm_loop.py`
+- TOD spread scheduling — `mm_engine.py:get_tod_multiplier()` + `mm_config.py:TOD_SCHEDULE`
+- Inventory limit enforcement with quote pulling — `mm_oms.py:InventoryTracker.can_quote()`
+- Daily P&L circuit breaker (fail-closed) — `mm_loop.py:_check_daily_loss()`
 
-**Validation** (run for 7 days alongside Wave MM2):
-- Compare P&L with and without adverse selection defense
-- Measure: how often do we pull quotes? For how long?
-- Measure: does pulling during METAR events save money?
+**Not yet built** (deferred to post-validation):
+- Conformal width integration for dynamic spread
+- Regional correlation caps
 
 ### Wave MM4: Live MM on 5 Cities ($500 Bankroll) (Target: April 27)
 
@@ -696,12 +638,12 @@ The key value proposition is the slippage elimination. Even if MM P&L is zero, t
 
 ### 11.3 Dashboard
 
-Add "Market Making" tab to `dashboard_v2.py`:
-- Real-time quotes: active quotes per city/bucket with fill status
-- Inventory heatmap: net exposure per city (color-coded by limit proximity)
-- P&L chart: daily MM P&L (realized + unrealized)
-- Spread analysis: posted spread vs realized spread vs market spread
-- Adverse selection: P&L on fills near info events (flagged)
+Implemented as separate `mm_dashboard_api.py` (FastAPI, port 8071, dark theme):
+- Summary page: Tier 1 kill metrics (fill rate, RT%, adverse selection, daily P&L, lean vs symmetric)
+- P&L decomposition chart: spread + inventory + rebates - adverse selection
+- Fills by dimension: city, tier, hour, quote mode (all via `analytics.py`)
+- Inventory grid: current net per city/bucket, limit utilization
+- Model quality: calibration curve on MM fills, edge vs outcome
 
 ---
 
@@ -709,7 +651,7 @@ Add "Market Making" tab to `dashboard_v2.py`:
 
 ### 12.1 Shared Infrastructure
 
-Both strategies share the same V2 pipeline: OMS -> execution -> position_manager -> resolution. They are distinguished by `order_type` and `origin` columns.
+Both strategies share Exchange and RiskGate. They use **separate** order managers (`OMS` for directional, `MMOrderManager` for MM) and **separate** tables (`v2_orders`/`v2_positions` vs `mm_orders`/`mm_positions`). No `order_type` or `origin` columns needed — complete table isolation.
 
 ### 12.2 Position Coordination (Revised Apr 7)
 
@@ -725,15 +667,9 @@ Both strategies share the same V2 pipeline: OMS -> execution -> position_manager
 
 ### 12.3 Budget Isolation
 
-```python
-# In OMS.on_signal():
-if signal["order_type"] in ("mm_bid", "mm_ask"):
-    bankroll = effective_bankroll(mode="mm")
-    risk_gate = mm_risk_gate
-else:
-    bankroll = effective_bankroll(mode=self.mode)  # dry or live
-    risk_gate = directional_risk_gate
-```
+MM and directional have separate order managers and bankroll functions:
+- **Directional**: `v2/bankroll.py:effective_bankroll()` reads from directional equity
+- **MM**: `v2/mm_bankroll.py:effective_mm_bankroll()` reads from MM equity
 
 Daily loss caps, position limits, and bankroll are fully independent. A bad day for MM does not affect directional capacity, and vice versa.
 
