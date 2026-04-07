@@ -251,7 +251,7 @@ async def summary(mode: str = "dry"):
                         )
                         unrealized_worst += (cp - raw) * worst_shares
                         break
-                # Add partial trailing TP pnl from open positions
+                # Shadow TP pnl (TP sells disabled, tracked for analysis only)
                 partial = orow["pnl"] or 0
                 unrealized_pnl += partial
                 unrealized_best += partial
@@ -911,7 +911,7 @@ async def trades(mode: str = "dry"):
             cost = pos["cost_basis"]
             lead = f"D-{(pos['lead_hours'] or 0) // 24}"
             # Only count pnl as "realized" for closed positions
-            # Open positions may have partial trailing TP pnl — show separately
+            # Shadow TP pnl (TP sells disabled — hold-to-binary mode)
             partial_tp_pnl = (pos["pnl"] or 0) if pos["status"] == "open" else 0
             realized_pnl = (pos["pnl"] or 0) if pos["status"] == "closed" else 0
 

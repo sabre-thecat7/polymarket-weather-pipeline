@@ -32,6 +32,7 @@
         .pill-xgb { background: #3b1f4e; color: #c084fc; }
         .pill-hold { background: #1a3329; color: #4ade80; }
         .pill-trail { background: #3b2f1a; color: #fbbf24; }
+        .pill-shadow { background: #2a2a3a; color: #94a3b8; }
         .bar-positive { background: #4ade80; }
         .bar-negative { background: #f87171; }
         ::-webkit-scrollbar { width: 6px; }
@@ -83,8 +84,8 @@
         <span id="kpi-exit-expensive" class="neutral">NO Exp: —</span>
         <span id="kpi-exit-safety" class="neutral">Safety: —</span>
         <span class="text-slate-600">│</span>
-        <span id="kpi-tp-active" class="neutral">TP Active: —</span>
-        <span id="kpi-tp-armed" class="neutral">TP Armed: —</span>
+        <span id="kpi-hold-mode" class="text-green-400 font-bold">Mode: HOLD</span>
+        <span id="kpi-tp-shadow" class="text-slate-400">Shadow TP: —</span>
     </div>
 
     <!-- Equity Curve + Risk Gate -->
@@ -166,7 +167,7 @@
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('current_value')">Value ⇅</th>
                             <th class="text-center p-2">Source</th>
                             <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('exit_strategy')">Exit ⇅</th>
-                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('tp_activated')">TP Status</th>
+                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('tp_activated')">TP Shadow</th>
                         </tr>
                     </thead>
                     <tbody id="positions-body"></tbody>
@@ -503,11 +504,9 @@
 
     function updatePositions(data) {
         document.getElementById('pos-count').textContent = `(${data.count})`;
-        const inclTp = data.total_unrealized_incl_tp ?? data.total_unrealized;
-        const totalClass = pnlClass(inclTp);
+        const totalClass = pnlClass(data.total_unrealized);
         document.getElementById('unrealized-total').innerHTML =
-            `Unrealized: <span class="${totalClass}">${fmt(inclTp)}</span>`
-            + (data.total_partial_tp ? ` <span class="text-yellow-400 text-xs">(MTM ${fmt(data.total_unrealized)} + TP ${fmt(data.total_partial_tp)})</span>` : '');
+            `Unrealized: <span class="${totalClass}">${fmt(data.total_unrealized)}</span>`;
 
         // Portfolio value already set by summary KPIs (best case) — do not overwrite
 
@@ -537,15 +536,9 @@
         document.getElementById('pos-total-value').textContent = fmtUsd(totalValue);
         document.getElementById('pos-total-cost').textContent = fmtUsd(totalCost);
 
-        // TP summary counts (on filtered set)
-        const trailing = filteredPositions.filter(p => p.tp_activated).length;
-        const armed = filteredPositions.filter(p => !p.tp_activated && p.exit_strategy !== 'hold' && p.tp_activation).length;
-        const holds = filteredPositions.filter(p => p.exit_strategy === 'hold').length;
-        const tpPnl = filteredPositions.reduce((s, p) => s + (p.partial_pnl || 0), 0);
-        let tpSummary = `<span class="text-yellow-400">${trailing} trailing</span> · ${armed} armed · ${holds} hold`;
-        if (tpPnl !== 0) tpSummary += ` · TP locked: <span class="${pnlClass(tpPnl)}">${fmt(tpPnl)}</span>`;
+        // Position count (simplified — hold-to-binary mode, TP sells disabled)
         const filterNote = posDateFilter !== 'all' ? ` <span class="text-slate-500">showing ${filteredPositions.length}/${data.count}</span>` : '';
-        document.getElementById('pos-count').innerHTML = `(${data.count}) — ${tpSummary}${filterNote}`;
+        document.getElementById('pos-count').innerHTML = `(${data.count} open)${filterNote}`;
 
         const tbody = document.getElementById('positions-body');
         tbody.innerHTML = filteredPositions.map(p => {
@@ -555,23 +548,18 @@
                 : `<span class="pill pill-trail">${p.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}</span>`;
             const leadColor = p.lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
             const srcPill = p.signal_source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
-            // TP Status: TRAILING (activated), ARMED (has TP but not activated), or blank
+            // TP Status: SHADOW (would have triggered — TP sells disabled), or blank
             let tpStatus = '';
             if (p.tp_activated) {
                 const dist = p.current_price && p.tp_trigger
                     ? ((p.current_price - p.tp_trigger) / p.current_price * 100).toFixed(0)
                     : '?';
-                tpStatus = `<span class="text-yellow-400 font-bold">TRAILING</span>`
+                tpStatus = `<span class="text-slate-400 font-bold">SHADOW</span>`
                     + `<br><span class="text-xs text-slate-500">peak ${p.trail_peak} → ${p.tp_trigger}</span>`
-                    + `<br><span class="text-xs ${Number(dist) < 5 ? 'text-red-400' : 'text-slate-500'}">${dist}% to trigger</span>`;
+                    + `<br><span class="text-xs text-slate-500">${dist}% to trigger</span>`;
             } else if (p.exit_strategy !== 'hold' && p.tp_activation) {
-                const actPrice = (p.entry_price * p.tp_activation).toFixed(3);
-                tpStatus = `<span class="text-slate-500">ARMED</span>`
-                    + `<br><span class="text-xs text-slate-600">${p.tp_activation}x → ${actPrice}</span>`;
+                tpStatus = '';
             }
-            // Partial TP P&L
-            const partialPnl = p.partial_pnl && p.partial_pnl !== 0
-                ? ` <span class="text-yellow-400 text-xs">TP: ${fmt(p.partial_pnl)}</span>` : '';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-2 text-white">${p.city}</td>
                 <td class="p-2">${p.market_date.slice(5)}</td>
@@ -580,7 +568,7 @@
                 <td class="p-2 text-center ${leadColor}">${p.lead}</td>
                 <td class="p-2 text-right font-mono">${p.entry_price.toFixed(3)}</td>
                 <td class="p-2 text-right font-mono">${p.current_price ? p.current_price.toFixed(3) : '—'}</td>
-                <td class="p-2 text-right font-mono ${plClass}">${fmt(p.unrealized_pnl)}${partialPnl}</td>
+                <td class="p-2 text-right font-mono ${plClass}">${fmt(p.unrealized_pnl)}</td>
                 <td class="p-2 text-right font-mono ${plClass}">${fmtPct(p.pct_change)}</td>
                 <td class="p-2 text-right">${p.shares}</td>
                 <td class="p-2 text-right">${fmtUsd(p.cost_basis)}</td>
@@ -660,10 +648,10 @@
         set('kpi-exit-expensive', 'NO Exp', 'no_expensive');
         set('kpi-exit-safety', 'Safety', 'safety');
 
-        const tpA = document.getElementById('kpi-tp-active');
-        if (tpA) { tpA.textContent = `TP Active: ${data.activated || 0}`; tpA.className = data.activated > 0 ? 'text-green-400' : 'text-slate-300'; }
-        const tpR = document.getElementById('kpi-tp-armed');
-        if (tpR) { tpR.textContent = `TP Armed: ${(data.strategies || []).reduce((s, x) => s + (x.n - (x.activated || 0)), 0)}`; }
+        // Hold-to-binary mode — show shadow TP count (would have triggered, sells disabled)
+        const shadowCount = data.activated || 0;
+        const tpS = document.getElementById('kpi-tp-shadow');
+        if (tpS) { tpS.textContent = `Shadow TP: ${shadowCount}`; tpS.className = shadowCount > 0 ? 'text-slate-300' : 'text-slate-500'; }
     }
 
     function updateOrders(data) {
