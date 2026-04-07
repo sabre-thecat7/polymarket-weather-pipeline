@@ -50,12 +50,12 @@ def _cleanup_stale_orders():
     order — the exchange state was lost when the process died. Mark them cancelled
     so the dedup index doesn't block new orders for the same position.
     """
-    import sqlite3
     from datetime import datetime, timezone
 
-    conn = sqlite3.connect(config.DB_PATH)
+    from db_router import get_conn
+
+    conn = get_conn("trading")
     try:
-        conn.execute("PRAGMA busy_timeout=5000")
         now = datetime.now(timezone.utc).isoformat()
 
         stale_statuses = ("new", "sent", "acked")
@@ -206,14 +206,16 @@ async def _position_lifecycle_loop(redis, pos_mgr):
         # V2's persistent connections prevent passive checkpoint from outside.
         # Running it HERE, between cycles, briefly allows the checkpoint.
         try:
-            import sqlite3 as _sql
+            from db_router import get_conn as _get_conn
 
-            _wconn = _sql.connect(config.DB_PATH)
-            _wconn.execute("PRAGMA journal_size_limit=1073741824")
-            _wr = _wconn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-            _wconn.close()
-            if _wr and _wr[1] > 0:
-                log.debug("WAL checkpoint: moved %d/%d pages", _wr[2], _wr[1])
+            # Checkpoint all three tier DBs
+            for _tier in ("trading", "weather", "market"):
+                _wconn = _get_conn(_tier)
+                _wconn.execute("PRAGMA journal_size_limit=1073741824")
+                _wr = _wconn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                _wconn.close()
+                if _wr and _wr[1] > 0:
+                    log.debug("WAL checkpoint [%s]: moved %d/%d pages", _tier, _wr[2], _wr[1])
         except Exception:
             log.debug("WAL checkpoint failed", exc_info=True)
 
