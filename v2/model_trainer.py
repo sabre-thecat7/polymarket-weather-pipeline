@@ -20,6 +20,7 @@ import config
 from models.bayesian_temp import BayesianTempModel
 from models.xgboost_temp import XGBoostTempModel
 from v2 import config as v2cfg
+from v2.bucket_calibrator import BucketCalibrator
 from v2.conformal import ConformalOLSWrapper, ConformalXGBWrapper
 
 log = logging.getLogger(__name__)
@@ -517,34 +518,77 @@ async def trainer_loop(redis, bus, model_server=None):
                 log.debug("Daily XGB warm-start skipped — no new WU data")
 
         # ── Per-bucket isotonic calibration: after every OLS/XGB refit ──
-        # Replaces conformal OLS (which used fixed width per lead).
+        # ── Layer 1: Brier-optimal sigma calibration ──
+        # Finds per-(city, lead) multiplier on posterior_std that minimizes Brier.
+        # Must run BEFORE isotonic (Layer 2), since isotonic trains on sigma-adjusted probs.
+        if model_server is not None:
+            for src, sc_attr in [("ols", "_sigma_calibrator"), ("xgb", "_xgb_sigma_calibrator")]:
+                try:
+                    sc = getattr(model_server, sc_attr)
+                    sigma_summary = await asyncio.to_thread(sc.calibrate_from_db, src)
+                    if sigma_summary:
+                        saved = await asyncio.to_thread(sc.save_to_db, src)
+                        log.info(
+                            "%s sigma calibration: %d cities, %d saved to DB",
+                            src.upper(),
+                            len(sigma_summary),
+                            saved,
+                        )
+                except Exception:
+                    log.exception("%s sigma calibration failed (non-fatal)", src.upper())
+
+        # ── Layer 2: Per-bucket isotonic calibration ──
         # Isotonic regression maps raw bucket_probs → calibrated probs per (city, lead).
         # OLS and XGB are calibrated SEPARATELY (different probability distributions).
+        # Per-side calibrations (NO, YES) trained alongside pooled for fallback.
         if model_server is not None:
-            # OLS calibration
-            try:
-                cal = model_server._bucket_calibrator
-                summary = await asyncio.to_thread(cal.calibrate_from_db, None, "ols")
-                if summary:
-                    saved = await asyncio.to_thread(cal.save_to_db, "ols")
-                    log.info(
-                        "OLS bucket calibration: %d cities, %d saved to DB", len(summary), saved
+            for src, cal_attr in [("ols", "_bucket_calibrator"), ("xgb", "_xgb_bucket_calibrator")]:
+                cal = getattr(model_server, cal_attr)
+                # Pooled calibration (backward-compat, used as fallback)
+                try:
+                    summary = await asyncio.to_thread(cal.calibrate_from_db, None, src, None)
+                    if summary:
+                        saved = await asyncio.to_thread(cal.save_to_db, src, None)
+                        log.info(
+                            "%s bucket calibration (pooled): %d cities, %d saved",
+                            src.upper(),
+                            len(summary),
+                            saved,
+                        )
+                except Exception:
+                    log.exception("%s bucket calibration (pooled) failed (non-fatal)", src.upper())
+                # Per-side NO calibration (monotone — isotonic fits well)
+                try:
+                    no_cal = BucketCalibrator()
+                    no_summary = await asyncio.to_thread(no_cal.calibrate_from_db, None, src, "NO")
+                    if no_summary:
+                        no_saved = await asyncio.to_thread(no_cal.save_to_db, src, "NO")
+                        log.info(
+                            "%s bucket calibration (NO-side): %d cities, %d saved",
+                            src.upper(),
+                            len(no_summary),
+                            no_saved,
+                        )
+                except Exception:
+                    log.exception("%s bucket calibration (NO-side) failed (non-fatal)", src.upper())
+                # Per-side YES calibration (non-monotone below 10% — may underperform pooled)
+                try:
+                    yes_cal = BucketCalibrator()
+                    yes_summary = await asyncio.to_thread(
+                        yes_cal.calibrate_from_db, None, src, "YES"
                     )
-            except Exception:
-                log.exception("OLS bucket calibration failed (non-fatal)")
-            # XGB calibration (separate calibrator, separate DB rows)
-            try:
-                xgb_cal = model_server._xgb_bucket_calibrator
-                xgb_summary = await asyncio.to_thread(xgb_cal.calibrate_from_db, None, "xgb")
-                if xgb_summary:
-                    xgb_saved = await asyncio.to_thread(xgb_cal.save_to_db, "xgb")
-                    log.info(
-                        "XGB bucket calibration: %d cities, %d saved to DB",
-                        len(xgb_summary),
-                        xgb_saved,
+                    if yes_summary:
+                        yes_saved = await asyncio.to_thread(yes_cal.save_to_db, src, "YES")
+                        log.info(
+                            "%s bucket calibration (YES-side): %d cities, %d saved",
+                            src.upper(),
+                            len(yes_summary),
+                            yes_saved,
+                        )
+                except Exception:
+                    log.exception(
+                        "%s bucket calibration (YES-side) failed (non-fatal)", src.upper()
                     )
-            except Exception:
-                log.exception("XGB bucket calibration failed (non-fatal)")
 
         # ── Legacy conformal (CQR XGB only — OLS conformal removed) ──
         try:

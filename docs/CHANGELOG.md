@@ -4,6 +4,68 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-08b] — Brier-Optimal Sigma Calibration (BC-1 through BC-4)
+
+### Root Cause Fix: Bucket Probability Calibration
+- **Problem**: Both OLS and XGB calibrate sigma to temperature RMSE, not bucket outcomes. `norm.cdf` conversion produces 15% systematic NO overconfidence (p<0.0001, n=2,234 V1+V2).
+- **Fix**: `SigmaCalibrator` — scans multipliers [0.7–2.0] per (city, lead, source), picks the one minimizing Brier score on actual bucket hits. Per-city, not a flat haircut.
+- **Results**: OLS 24/25 city-leads need correction, avg 10.9% Brier improvement. XGB 17/18 need correction, avg 17.0% Brier improvement. Some cities need narrower sigma (0.7x), others wider (2.0x).
+
+### New: SigmaCalibrator (`v2/bucket_calibrator.py`)
+- `SigmaCalibrator` class: `calibrate_from_db()`, `save_to_db()`, `load_from_db()`, `backtest_report()`
+- `sigma_calibration_state` table: PK (city, lead_hours, signal_source)
+- Wired into 6h trainer loop (runs before isotonic calibration)
+- `ModelServer` loads multipliers at startup, passes to `predict()` automatically
+
+### Modified: OLS + XGB predict()
+- New `sigma_multiplier` param on `BayesianTempModel.predict()` and `XGBoostTempModel.predict()`
+- Applied after Bayesian update, before `norm.cdf` — scales `post_std` to match bucket hit rates
+- Returns `raw_posterior_std` and `sigma_multiplier` in prediction dict for A/B tracking
+- Clamped to [0.5, 3.0] safety range
+
+### New: Per-Side Isotonic Calibration
+- `BucketCalibrator.calibrate_from_db()` now accepts `side` param ("NO", "YES", or None for pooled)
+- `bucket_calibration_state` table: added `side` column to PK (migration: backward-compatible)
+- Trainer loop runs 3 calibrations per source: pooled (fallback), NO-only, YES-only
+- NO side is monotone (isotonic fits well). YES side non-monotone below 10% (use pooled fallback).
+
+### Signal Logging
+- `v2_signals.sigma_multiplier` column added (DEFAULT 1.0). Marks transition point for live PF tracking.
+
+### Tests
+- 7 new tests in `tests/test_sigma_calibrator.py`: Brier scan accuracy (narrow + wide), multiplier clamping, fallback, predict integration
+
+---
+
+## [2026-04-08] — Edge Filters, Dashboard Fixes, Signal Quality
+
+### Edge Rejection Filters (data-driven)
+- **MAX_EDGE raised 0.10 → 0.15**: PF-optimal cap (1.47 PF, 3x P&L vs 0.10). 10-15% bucket is most profitable segment (PF 1.48).
+- **HARD_REJECT_EDGE = 0.50**: Hard rejection for both sides. 50%+ edge = model malfunction (V1: 17% WR, PF 0.11). Catches errors like NYC ≤45°F 93.7% edge from OLS regression artifact.
+- **MAX_EDGE_YES = 0.20**: YES-specific cap. YES >20% edge is -EV (82 trades, 17% WR, -$225). Model overconfident on tail buckets priced 3-9c.
+- New cycle metrics: `hard_reject`, `yes_edge_cap` counters in signal engine.
+- Applied to both OLS and XGB signal paths (main + intraday).
+
+### Dashboard Fixes
+- **DRY_EPOCH_DATE dynamic**: Was cached at module import — config changes required restart. Now reads via `_epoch()` function at request time.
+- **KPIs populated**: WR, PF, Sharpe, MDD now show correctly (143 closed, 71.3% WR, PF 3.1).
+- **City drill-down API**: `/api/city_date/{city}/{date}` — all positions with realized + mark-to-market P&L, rejected orders. `/api/city_dates?lookback=7` — index of available combos.
+- **City drill-down UI**: Dropdown selectors, summary card, color-coded position table, rejected orders section. Dark theme matching existing dashboard.
+
+### Quick Fixes (from 5-agent audit)
+- **QF1**: WAL mode in `db_router.get_conn()` — concurrent reads + single writer for 16 async tasks.
+- **QF2**: MM dashboard bound to 127.0.0.1 (was 0.0.0.0).
+- **QF3**: Forecast age check in signal engine — rejects forecasts >4h old.
+- **QF4**: XGB feature count assertion — pads/truncates on mismatch instead of crashing.
+
+### Findings
+- NYC ≤45°F signal: OLS posterior dropped 5.2°F (51.1→45.9) when HRRR came online at lead=24h. Raw NWP mean was 48.8°F — OLS regression overweighted cold models. Spread gate caught it (2.5c lotto = wide spread), but would have traded on liquid buckets without HARD_REJECT.
+- MM dry-run: 140 fills in 6h, 2 round trips but $0 spread captured (both legs at same tick). $3.85 rebate income. 136 open positions await binary resolution.
+- TP is shadow-only (`TP_EXECUTE_SELLS=False`). All positions hold to resolution. Exit prices of 0.97-1.0 are dry resolver price resolution, not TP sells.
+- XGB backtest: 19/38 cities (50%), ~38h remaining.
+
+---
+
 ## [2026-04-07d] — MM Post-Build: Audit Fixes, Risk Gate, Doc Sync
 
 ### 4-Agent Audit (18 fixes)

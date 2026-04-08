@@ -30,7 +30,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from db_router import get_conn
 from models.signals import (
+    HARD_REJECT_EDGE,
     MAX_EDGE,
+    MAX_EDGE_YES,
     MAX_PORTFOLIO_EXPOSURE,
     TIER_SIDE_POLICY,
     _get_city_tier,
@@ -120,6 +122,7 @@ _MIGRATE_V2_SIGNALS = [
     "ALTER TABLE v2_signals ADD COLUMN xgb_q10 REAL",
     "ALTER TABLE v2_signals ADD COLUMN xgb_q50 REAL",
     "ALTER TABLE v2_signals ADD COLUMN xgb_q90 REAL",
+    "ALTER TABLE v2_signals ADD COLUMN sigma_multiplier REAL DEFAULT 1.0",
 ]
 
 # Peak hour for hours_to_peak computation (match V1: config.DEFAULT_PEAK_HOUR_LOCAL)
@@ -157,6 +160,8 @@ class SignalEngine:
             "model_miss": 0,
             "budget_cap": 0,
             "no_edge": 0,
+            "hard_reject": 0,
+            "yes_edge_cap": 0,
         }
 
     def _ensure_table(self):
@@ -414,13 +419,37 @@ class SignalEngine:
         edge_table = INTL_MIN_EDGE if is_intl else MIN_EDGE
         min_edge = edge_table.get(lead_hours, 0.05)
 
-        # Load forecasts from Redis
+        # Load forecasts from Redis — with age check
         forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
         forecasts = await self.redis.hgetall(forecast_key)
         if not forecasts:
             self._cycle_metrics["forecast_miss"] += 1
             log.warning("No forecast data in Redis for %s %s — skipping", city, target_date)
             return
+
+        # Reject stale forecasts (>4h old = collector likely down)
+        _MAX_FORECAST_AGE_S = 14400  # 4 hours
+        _fc_ts = forecasts.get(b"ts") or forecasts.get("ts")
+        if _fc_ts:
+            try:
+                _fc_ts_str = _fc_ts.decode() if isinstance(_fc_ts, bytes) else _fc_ts
+                from datetime import datetime as _dt
+                from datetime import timezone as _tz
+
+                _fc_age = (
+                    _dt.now(_tz.utc) - _dt.fromisoformat(_fc_ts_str.replace("Z", "+00:00"))
+                ).total_seconds()
+                if _fc_age > _MAX_FORECAST_AGE_S:
+                    self._cycle_metrics["forecast_miss"] += 1
+                    log.warning(
+                        "Stale forecast for %s %s (%.0fh old) — skipping",
+                        city,
+                        target_date,
+                        _fc_age / 3600,
+                    )
+                    return
+            except Exception:
+                pass  # parse error — allow through, better than blocking
 
         # Convert string values to float
         forecasts_f = {}
@@ -687,6 +716,11 @@ class SignalEngine:
             if mkt_prob <= _RESOLVED_MKT_FLOOR or mkt_prob >= _RESOLVED_MKT_CEIL:
                 continue
 
+            # P8: Hard reject — absurd edge = model malfunction (50%+ is 17% WR, PF 0.11)
+            if abs(edge) >= HARD_REJECT_EDGE:
+                self._cycle_metrics["hard_reject"] += 1
+                continue
+
             # P7: Skip phantom edge from collapsed posterior
             # Model says 0% → NO "edge" is just the model agreeing with resolution
             # Model says 100% → YES "edge" is just the model agreeing with resolution
@@ -695,7 +729,7 @@ class SignalEngine:
             if our_prob >= _MODEL_PROB_CEIL and mkt_prob > 0.50:
                 continue  # Model sure it will hit, market also leaning YES — no edge
 
-            # Cap absolute edge for Kelly sizing (match V1 behavior)
+            # Cap absolute edge for Kelly sizing (15% optimal — PF 1.47, 3x P&L vs 10%)
             clamped_prob = our_prob
             if edge > max_edge:
                 clamped_prob = mkt_prob + max_edge
@@ -707,6 +741,11 @@ class SignalEngine:
             side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 
             if side == "PASS" or abs(edge) < min_edge:
+                continue
+
+            # P9: YES edge cap — YES >20% is -EV (17% WR, -$225 on 82 trades)
+            if side == "YES" and edge > MAX_EDGE_YES:
+                self._cycle_metrics["yes_edge_cap"] += 1
                 continue
 
             # P3: Consensus filter — don't bet NO when market strongly prices YES
@@ -1263,13 +1302,17 @@ class SignalEngine:
             if mkt_prob <= _RESOLVED_MKT_FLOOR or mkt_prob >= _RESOLVED_MKT_CEIL:
                 continue
 
+            # P8: Hard reject — absurd edge = model malfunction
+            if abs(edge) >= HARD_REJECT_EDGE:
+                continue
+
             # P7: Skip phantom edge from collapsed posterior
             if our_prob <= _MODEL_PROB_FLOOR and mkt_prob < 0.50:
                 continue
             if our_prob >= _MODEL_PROB_CEIL and mkt_prob > 0.50:
                 continue
 
-            # Cap absolute edge for Kelly sizing (match V1 behavior)
+            # Cap absolute edge for Kelly sizing
             clamped_prob = our_prob
             if edge > max_edge:
                 clamped_prob = mkt_prob + max_edge
@@ -1281,6 +1324,10 @@ class SignalEngine:
             side = "YES" if kelly > 0.001 else "NO" if kelly < -0.001 else "PASS"
 
             if side == "PASS" or abs(edge) < _INTRADAY_MIN_EDGE:
+                continue
+
+            # P9: YES edge cap
+            if side == "YES" and edge > MAX_EDGE_YES:
                 continue
 
             # P3: Consensus filter
@@ -1424,6 +1471,7 @@ class SignalEngine:
         xgb_q10 = xgb_q.get("q10")
         xgb_q50 = xgb_q.get("q50")
         xgb_q90 = xgb_q.get("q90")
+        sigma_mult = prediction.get("sigma_multiplier", 1.0)
 
         rows = [
             (
@@ -1452,6 +1500,7 @@ class SignalEngine:
                 xgb_q10,
                 xgb_q50,
                 xgb_q90,
+                sigma_mult,
             )
             for s in signals
         ]
@@ -1468,8 +1517,8 @@ class SignalEngine:
                         "edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event, "
                         "local_hour, hours_to_peak, local_lead, signal_source, variant, "
                         "conformal_width, cqr_adjustment, base_posterior_std, "
-                        "xgb_q10, xgb_q50, xgb_q90) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "xgb_q10, xgb_q50, xgb_q90, sigma_multiplier) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         row,
                     )
                     ids.append(cur.lastrowid)

@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from models.bayesian_temp import BayesianTempModel
 from models.xgboost_temp import XGBoostTempModel
-from v2.bucket_calibrator import BucketCalibrator
+from v2.bucket_calibrator import BucketCalibrator, SigmaCalibrator
 from v2.conformal import ConformalOLSWrapper, ConformalXGBWrapper
 from v2.model_registry import ModelConfig, ModelRegistry, is_us
 
@@ -37,6 +37,9 @@ class ModelServer:
         # Per-bucket isotonic calibration (replaces conformal OLS)
         self._bucket_calibrator = BucketCalibrator()  # OLS calibrations
         self._xgb_bucket_calibrator = BucketCalibrator()  # XGB calibrations (separate)
+        # Brier-optimal sigma multipliers (Layer 1: pre-norm.cdf)
+        self._sigma_calibrator = SigmaCalibrator()  # OLS sigma
+        self._xgb_sigma_calibrator = SigmaCalibrator()  # XGB sigma
         # Register shadow variants (CQR only — conformal OLS replaced by calibrator)
         self._register_conformal_shadows()
 
@@ -217,7 +220,18 @@ class ModelServer:
         # Load XGB global model (SQLite only — not stored in Redis)
         self.load_xgb()
 
-        # Load per-bucket calibration state (SQLite) — OLS + XGB separate
+        # Load Brier-optimal sigma multipliers (Layer 1) — OLS + XGB separate
+        try:
+            sig_ols = self._sigma_calibrator.load_from_db(signal_source="ols")
+            sig_xgb = self._xgb_sigma_calibrator.load_from_db(signal_source="xgb")
+            if sig_ols == 0 and sig_xgb == 0:
+                log.info("No sigma calibrations in DB — using mult=1.0 (uncalibrated)")
+            else:
+                log.info("Loaded sigma calibrations: OLS=%d, XGB=%d", sig_ols, sig_xgb)
+        except Exception:
+            log.warning("Failed to load sigma calibrations", exc_info=True)
+
+        # Load per-bucket isotonic calibration (Layer 2) — OLS + XGB separate
         try:
             loaded_ols = self._bucket_calibrator.load_from_db(signal_source="ols")
             loaded_xgb = self._xgb_bucket_calibrator.load_from_db(signal_source="xgb")
@@ -260,15 +274,19 @@ class ModelServer:
         if ensemble_spread is not None:
             ensemble_spread = float(ensemble_spread)
 
+        # Layer 1: Brier-optimal sigma multiplier
+        sigma_mult = self._sigma_calibrator.get_multiplier(city, lead_hours, "ols")
+
         result = model.predict(
             forecasts,
             target_date,
             lead_hours,
             ensemble_spread=ensemble_spread,
             buckets=buckets,
+            sigma_multiplier=sigma_mult,
         )
 
-        # Apply per-bucket isotonic calibration if available
+        # Layer 2: per-bucket isotonic calibration
         if self._bucket_calibrator.is_calibrated(city, lead_hours):
             raw_probs = result["bucket_probs"]
             result["raw_bucket_probs"] = dict(raw_probs)
@@ -301,15 +319,19 @@ class ModelServer:
         if ensemble_spread is not None:
             ensemble_spread = float(ensemble_spread)
 
+        # Layer 1: Brier-optimal sigma multiplier for XGB
+        sigma_mult = self._xgb_sigma_calibrator.get_multiplier(city, lead_hours, "xgb")
+
         result = xgb_local.predict(
             forecasts,
             target_date,
             lead_hours,
             ensemble_spread=ensemble_spread,
             buckets=buckets,
+            sigma_multiplier=sigma_mult,
         )
 
-        # Apply per-bucket isotonic calibration for XGB if available
+        # Layer 2: per-bucket isotonic calibration for XGB
         if self._xgb_bucket_calibrator.is_calibrated(city, lead_hours):
             raw_probs = result["bucket_probs"]
             result["raw_bucket_probs"] = dict(raw_probs)
