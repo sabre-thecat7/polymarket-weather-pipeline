@@ -36,13 +36,14 @@ log = logging.getLogger(__name__)
 
 # ── Contract addresses (Polygon mainnet) ─────────────────────────────
 CTF_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
+NEG_RISK_ADAPTER = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"  # NegRiskCtfExchange
 USDC_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 PARENT_COLLECTION_ID = b"\x00" * 32  # Root positions
 
 # Redemption burns all tokens for both outcomes; only winning ones pay out.
 INDEX_SETS = [1, 2]
 
-# ABI fragment for redeemPositions
+# ABI fragment for CTF redeemPositions (non-neg-risk markets)
 CTF_REDEEM_ABI = [
     {
         "name": "redeemPositions",
@@ -50,6 +51,21 @@ CTF_REDEEM_ABI = [
         "inputs": [
             {"name": "collateralToken", "type": "address"},
             {"name": "parentCollectionId", "type": "bytes32"},
+            {"name": "conditionId", "type": "bytes32"},
+            {"name": "indexSets", "type": "uint256[]"},
+        ],
+        "outputs": [],
+    }
+]
+
+# ABI fragment for NegRiskAdapter redeemPositions (weather/neg-risk markets)
+# Per docs.polymarket.com/market-makers/inventory#redeeming-after-resolution
+# Uses indexSets [1, 2] (binary outcomes) — NOT token amounts.
+NEG_RISK_REDEEM_ABI = [
+    {
+        "name": "redeemPositions",
+        "type": "function",
+        "inputs": [
             {"name": "conditionId", "type": "bytes32"},
             {"name": "indexSets", "type": "uint256[]"},
         ],
@@ -167,38 +183,52 @@ def find_redeemable_positions(db_path: Optional[str] = None) -> list[dict]:
         conn.close()
 
 
-def build_redeem_calldata(condition_id: str) -> str:
+def _condition_id_bytes(condition_id: str) -> bytes:
+    """Convert condition_id string to bytes32."""
+    if isinstance(condition_id, str):
+        if condition_id.startswith("0x"):
+            return bytes.fromhex(condition_id[2:]).ljust(32, b"\x00")
+        return bytes.fromhex(condition_id).ljust(32, b"\x00")
+    return condition_id
+
+
+def build_redeem_calldata(condition_id: str, neg_risk: bool = True) -> tuple[str, str]:
     """
     Encode the redeemPositions() calldata for a given condition_id.
 
     Args:
         condition_id: The market's condition ID (hex string, 0x-prefixed bytes32)
+        neg_risk: If True, use NegRiskAdapter (weather markets). If False, use CTF directly.
 
     Returns:
-        Hex-encoded calldata string.
+        (target_address, calldata_hex) — target contract + encoded calldata.
     """
     w3 = Web3()
-    ctf = w3.eth.contract(address=CTF_ADDRESS, abi=CTF_REDEEM_ABI)
+    cid_bytes = _condition_id_bytes(condition_id)
 
-    # Ensure condition_id is proper bytes32
-    if isinstance(condition_id, str):
-        if condition_id.startswith("0x"):
-            cid_bytes = bytes.fromhex(condition_id[2:]).ljust(32, b"\x00")
-        else:
-            cid_bytes = bytes.fromhex(condition_id).ljust(32, b"\x00")
+    if neg_risk:
+        # Weather markets use NegRiskAdapter.redeemPositions(conditionId, indexSets)
+        # indexSets = [1, 2] for binary outcomes (YES=1, NO=2)
+        # This burns ALL tokens the caller holds for both outcomes and pays out winners.
+        adapter = w3.eth.contract(address=NEG_RISK_ADAPTER, abi=NEG_RISK_REDEEM_ABI)
+        calldata = adapter.encode_abi(
+            abi_element_identifier="redeemPositions",
+            args=[cid_bytes, INDEX_SETS],  # [1, 2]
+        )
+        return NEG_RISK_ADAPTER, calldata
     else:
-        cid_bytes = condition_id
-
-    calldata = ctf.encode_abi(
-        abi_element_identifier="redeemPositions",
-        args=[
-            Web3.to_checksum_address(USDC_ADDRESS),
-            PARENT_COLLECTION_ID,
-            cid_bytes,
-            INDEX_SETS,
-        ],
-    )
-    return calldata
+        # Standard CTF redeemPositions for non-neg-risk markets
+        ctf = w3.eth.contract(address=CTF_ADDRESS, abi=CTF_REDEEM_ABI)
+        calldata = ctf.encode_abi(
+            abi_element_identifier="redeemPositions",
+            args=[
+                Web3.to_checksum_address(USDC_ADDRESS),
+                PARENT_COLLECTION_ID,
+                cid_bytes,
+                INDEX_SETS,
+            ],
+        )
+        return CTF_ADDRESS, calldata
 
 
 def _get_builder_creds() -> Optional[dict]:
@@ -294,6 +324,10 @@ def redeem_positions(
     """
     Redeem winning conditional tokens for a list of condition IDs.
 
+    For neg-risk markets (weather), calls NegRiskAdapter.redeemPositions
+    with indexSets [1, 2]. This burns all held tokens for both outcomes
+    and pays out USDC for winners. Losers burn for $0 (safe to include).
+
     Args:
         condition_ids: List of condition IDs to redeem.
         dry_run: If True, just log what would be redeemed.
@@ -314,15 +348,9 @@ def redeem_positions(
 
     if dry_run:
         for cid in condition_ids:
-            calldata = build_redeem_calldata(cid)
-            print(f"  [DRY] Would redeem condition={cid[:16]}... calldata={calldata[:20]}...")
-            results.append(
-                {
-                    "condition_id": cid,
-                    "status": "dry_run",
-                    "calldata": calldata,
-                }
-            )
+            target, calldata = build_redeem_calldata(cid)
+            print(f"  [DRY] Would redeem condition={cid[:16]}... target={target[:10]}...")
+            results.append({"condition_id": cid, "status": "dry_run", "target": target})
         return results
 
     # Live redemption via relayer
@@ -339,11 +367,12 @@ def redeem_positions(
     from py_builder_relayer_client.models import OperationType, SafeTransaction
 
     # Batch all redemptions into a single relayer tx
+    # Weather markets use NegRiskAdapter with indexSets [1, 2]
     transactions = []
     for cid in condition_ids:
-        calldata = build_redeem_calldata(cid)
+        target, calldata = build_redeem_calldata(cid, neg_risk=True)
         tx = SafeTransaction(
-            to=Web3.to_checksum_address(CTF_ADDRESS),
+            to=Web3.to_checksum_address(target),
             operation=OperationType.Call,
             data=calldata,
             value="0",
