@@ -132,9 +132,10 @@ _DEFAULT_PEAK_HOUR = 15
 class SignalEngine:
     """Event-driven signal generator using ModelServer + Redis state."""
 
-    def __init__(self, model_server, redis, bus=None, oms=None):
+    def __init__(self, model_server, redis, bus=None, oms=None, dry_oms=None):
         self.model_server = model_server
         self.oms = oms  # OMS for signal-to-order pipeline (None = signal logging only)
+        self.dry_oms = dry_oms  # Parallel dry OMS for shadow simulation alongside live
         self.redis = redis
         self.bus = bus
         self._last_run: dict[str, float] = {}  # "city:date" → timestamp
@@ -984,6 +985,58 @@ class SignalEngine:
                         )
                     except Exception:
                         log.exception("OMS dispatch failed: %s %s %s", city, s["bucket"], s["side"])
+
+            # ── Parallel dry OMS: shadow simulation alongside live ──
+            # Same signals, same filters, same strategy — but simulated fills.
+            # Runs for ALL cities (not just live whitelist) so we can compare.
+            if self.dry_oms is not None and not is_killed and not _d2_shadow:
+                if not token_map:
+                    token_map = await self._lookup_token_ids_redis(city, target_date)
+                for i, s in enumerate(signals):
+                    mkt_yes = s["mkt_prob"]
+                    entry_price = mkt_yes if s["side"] == "YES" else (1.0 - mkt_yes)
+                    token_info = token_map.get(s["label"], {}) if token_map else {}
+                    signal_id = signal_ids[i] if i < len(signal_ids) else None
+                    bid, ask = 0.0, 0.0
+                    tok_id = token_info.get(
+                        "clob_token_yes" if s["side"] == "YES" else "clob_token_no"
+                    )
+                    if tok_id:
+                        price_key = v2cfg.KEY_PRICES.format(token_id=tok_id)
+                        price_data = await self.redis.hgetall(price_key)
+                        if price_data:
+                            try:
+                                bid = float(price_data.get("best_bid", 0))
+                                ask = float(price_data.get("best_ask", 0))
+                            except (ValueError, TypeError):
+                                pass
+                    forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
+                    data_ts = await self.redis.hget(forecast_key, "ts") or ""
+                    try:
+                        await self.dry_oms.on_signal(
+                            {
+                                "signal_id": signal_id,
+                                "city": city,
+                                "market_date": target_date,
+                                "bucket": s["bucket"],
+                                "side": s["side"],
+                                "price": entry_price,
+                                "size_usd": s["size_usd"],
+                                "edge": s["edge"],
+                                "signal_source": signal_source,
+                                "lead_hours": lead_hours,
+                                "local_hour": local_hour,
+                                "hours_to_peak": hours_to_peak,
+                                "ensemble_spread": ensemble_spread,
+                                "bid": bid,
+                                "ask": ask,
+                                "data_ts": data_ts,
+                                "condition_id": token_info.get("condition_id"),
+                                "clob_token_id": tok_id,
+                            }
+                        )
+                    except Exception:
+                        log.debug("Dry OMS dispatch failed: %s %s", city, s["bucket"])
 
             # Log shadow signals (registry-driven, for comparison monitoring)
             # Shadow skips budget/dedup gates — logs best signals for offline analysis

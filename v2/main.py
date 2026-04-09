@@ -501,7 +501,25 @@ async def main(
         redis=redis,
         books=ws_client._books,
     )
-    signal_engine = SignalEngine(model_server, redis, bus, oms=oms)
+
+    # Parallel dry OMS: shadow simulation alongside live.
+    # Same risk gate logic, same filters — but simulated fills for all 44 cities.
+    # Gives a proper dry-vs-live comparison when V2_TRADE_MODE=live.
+    dry_oms = None
+    if trade_mode == "live":
+        dry_risk_gate = RiskGate(mode="dry")
+        dry_pos_mgr = PositionManager(mode="dry", redis=redis, exchange=None)
+        dry_oms = OMS(
+            exchange=None,  # No CLOB calls
+            mode="dry",
+            risk_gate=dry_risk_gate,
+            position_manager=dry_pos_mgr,
+            redis=redis,
+            books=ws_client._books,
+        )
+        log.info("V2 parallel dry OMS active (shadow simulation for all 44 cities)")
+
+    signal_engine = SignalEngine(model_server, redis, bus, oms=oms, dry_oms=dry_oms)
     poller = SmartPoller()
 
     # ── MM Engine (peer of signal_engine) ──────────────────────────
