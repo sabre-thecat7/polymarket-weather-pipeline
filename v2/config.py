@@ -63,8 +63,23 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # ── Live mode constraints ────────────────────────────────────────────
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
+# T1 cities (PF>=1.5, n>=20, P&L>0 on V1+V2 combined data)
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
-V2_LIVE_CITIES: set[str] = set(_live_cities_env.split(",")) if _live_cities_env else set()
+_DEFAULT_LIVE_CITIES = {
+    "NYC",
+    "Dallas",
+    "Chicago",
+    "Miami",
+    "Wellington",
+    "Munich",
+    "Tel Aviv",
+    "Warsaw",
+    "Taipei",
+    "San Francisco",
+}
+V2_LIVE_CITIES: set[str] = (
+    set(_live_cities_env.split(",")) if _live_cities_env else _DEFAULT_LIVE_CITIES
+)
 # Max lead hours for live (D-1 only = 24h, D-0+D-1 = 48h)
 V2_LIVE_MAX_LEAD_HOURS = int(os.environ.get("V2_LIVE_MAX_LEAD_HOURS", "36"))
 

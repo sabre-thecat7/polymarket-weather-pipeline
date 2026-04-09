@@ -22,7 +22,7 @@ BANKROLL = 5_000.0  # Strategy J clean slate (was $2,500, raised Apr 6)
 
 # ── V1 Live trading config (DEPRECATED — V2 uses v2/config.py) ────
 # Kept for V1 autoexec.py / equity.py backward compat. Do not use for V2.
-LIVE_BANKROLL_START = 100.0  # $100 London pilot (was $4K)
+LIVE_BANKROLL_START = 500.0  # $500 T1 cities (10 cities, compounding)
 LIVE_COMPOUNDING = True
 LIVE_MAX_EXPOSURE = 0.80
 LIVE_DAILY_LOSS_PCT = 0.08

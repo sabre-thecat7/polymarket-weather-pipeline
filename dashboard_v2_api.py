@@ -48,6 +48,28 @@ def _get_db():
     return conn
 
 
+def _get_wallet_usdc():
+    """Get live wallet USDC balance (cached 60s to avoid API spam)."""
+    import time
+
+    now = time.monotonic()
+    if hasattr(_get_wallet_usdc, "_cache") and now - _get_wallet_usdc._ts < 60:
+        return _get_wallet_usdc._cache
+    try:
+        from trading.redeem import _get_wallet_usdc as _raw
+
+        val = _raw()
+        _get_wallet_usdc._cache = val
+        _get_wallet_usdc._ts = now
+        return val
+    except Exception:
+        return None
+
+
+_get_wallet_usdc._cache = None
+_get_wallet_usdc._ts = 0
+
+
 def _get_redis():
     import redis
 
@@ -301,7 +323,9 @@ async def summary(mode: str = "dry"):
             "unrealized_worst": round(unrealized_worst, 2),
             "total_pnl_incl_unrealized": round(total_pnl + unrealized_pnl, 2),
             "bankroll": round(bankroll, 2),
-            "base_bankroll": config.BANKROLL,
+            "base_bankroll": config.LIVE_BANKROLL_START if mode == "live" else config.BANKROLL,
+            "wallet_usdc": round(_get_wallet_usdc() or 0, 2) if mode == "live" else None,
+            "portfolio_value": round(bankroll + unrealized_pnl, 2),
             "deployed": round(
                 conn.execute(
                     """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
