@@ -1369,6 +1369,8 @@ class BayesianTempModel:
         L = lead_hours / 24.0
         result = self.intercept
         for m in self.models_used:
+            if m not in db_forecasts:
+                continue
             f = db_forecasts[m]
             result += self.beta[m] * f + self.gamma[m] * f * L
         # Seasonal correction: δ·sin(2π·doy/365) + ε·cos(2π·doy/365)
@@ -1384,7 +1386,8 @@ class BayesianTempModel:
 
         If ensemble_spread is None, returns σ_base (Stage 1.5 behavior).
         """
-        sigma_base = self.residual_std_by_lead.get(lead_hours, self.residual_std)
+        lh = self._snap_lead(lead_hours)
+        sigma_base = self.residual_std_by_lead.get(lh, self.residual_std)
         if ensemble_spread is None or self.mean_spread <= 0:
             return sigma_base
         scale = 1.0 + self.delta * (ensemble_spread / self.mean_spread)

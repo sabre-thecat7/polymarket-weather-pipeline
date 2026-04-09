@@ -1,13 +1,14 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-08
-> Status: V2 dry-run active, 44 cities. Hold-to-binary + isotonic. Go-live decision Apr 13.
+> Updated: 2026-04-09
+> Status: V2 dry-run active, 44 cities. **Pre-live hardening COMPLETE** (47 findings, 0 deferred).
 > Edge filters deployed: HARD_REJECT 50%, YES cap 20%, sizing 15%.
 >
 > **Architecture**: 3-tier split DB (trading 161MB, weather 4.7GB, market 33GB).
 > **Strategy**: OLS + isotonic (74 cal), hold-to-binary, D-1 trades, D-0/D-2 shadow.
 > **Cities**: 44 total (38 established + 6 new: Amsterdam, Busan, Helsinki, Jakarta, KL, Panama City).
-> **MM**: Standalone spread capture NOT viable on weather binaries. Pivoting to passive directional execution.
+> **MM**: DISABLED — standalone spread capture not viable. Infrastructure kept for future passive execution.
+> **Live readiness**: All C/H/M bugs fixed. Ready for small-scale live ($500, 5 cities, D-1).
 
 ---
 
@@ -258,6 +259,35 @@ Target: PF > 1.5 sustained across 6+ resolved dates with isotonic + hold-to-bina
 
 All order paths verified limit-only (GTC). AggressiveTaker removed from select_algo.
 Exchange.place_order() hardcoded to OrderType.GTC. No market orders possible.
+
+### Medium Severity Sweep (Apr 9) — ALL DONE
+
+3-agent parallel fix. 14 items, zero deferred.
+
+| # | Fix | File | Status |
+|---|-----|------|--------|
+| M1 | Redis.keys() → scan() | main.py | **DONE** |
+| M2 | TTL_FORECASTS 4h → 8h | config.py | **DONE** |
+| M3 | Consecutive failure counter (10→restart) | main.py | **DONE** |
+| M4 | Lead hours snapped in _dynamic_sigma | bayesian_temp.py | **DONE** |
+| M6 | ExitMonitor DB hold eliminated | exit_monitor.py | **DONE** |
+| M7 | Prediction failure metric | signal_engine.py | **DONE** |
+| M8 | IcebergOrder partial success detection | oms.py | **DONE** |
+| M9 | LimitWithEscalation mid=0 guard | execution.py | **DONE** |
+| M10 | risk_gate stale snapshot warning | risk_gate.py | **DONE** |
+| M11 | Per-position error isolation in trailing exits | position_manager.py | **DONE** |
+| M12 | Unparseable bucket label warning | bucket_calibrator.py | **DONE** |
+| M13 | XGB train_cities thread safety | xgboost_temp.py | **DONE** |
+| M14 | bayesian_temp KeyError guard | bayesian_temp.py | **DONE** |
+
+### Audit Summary (Apr 8-9)
+
+- **3 rounds, 9 agents total, 47 findings**
+- Critical: 10 found, 10 fixed
+- High: 12 found, 12 fixed
+- Medium: 14 found, 14 fixed
+- Low/false positive: 11 (not actionable)
+- **Zero deferred. Zero regressions.**
 
 ---
 

@@ -352,113 +352,114 @@ class PositionManager:
             now = datetime.now(timezone.utc).isoformat()
 
             for pos in positions:
-                key = (pos["city"], pos["market_date"], pos["bucket"])
-                current_yes = price_map.get(key)
-                if current_yes is None:
-                    continue
+                try:
+                    key = (pos["city"], pos["market_date"], pos["bucket"])
+                    current_yes = price_map.get(key)
+                    if current_yes is None:
+                        continue
 
-                # Token price depends on side
-                if pos["side"] == "YES":
-                    current_price = current_yes
-                else:
-                    current_price = 1.0 - current_yes
+                    # Token price depends on side
+                    if pos["side"] == "YES":
+                        current_price = current_yes
+                    else:
+                        current_price = 1.0 - current_yes
 
-                entry = pos["entry_price"]
-                activation = pos["tp_activation"]
-                pullback = pos["tp_pullback"]
-                take_pct = pos["tp_take_pct"]
-                trail_peak = pos["trail_peak"]
-                tp_activated = pos["tp_activated"]
+                    entry = pos["entry_price"]
+                    activation = pos["tp_activation"]
+                    pullback = pos["tp_pullback"]
+                    take_pct = pos["tp_take_pct"]
+                    trail_peak = pos["trail_peak"]
+                    tp_activated = pos["tp_activated"]
 
-                # Check activation
-                if not tp_activated and current_price >= entry * activation:
-                    # ACTIVATE trailing
-                    conn.execute(
-                        "UPDATE v2_positions SET tp_activated = 1, trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
-                        [current_price, now, pos["id"]],
-                    )
-                    tp_activated = 1
-                    trail_peak = current_price
-                    log.info(
-                        "TRAILING TP ACTIVATED: %s %s %s %s @ %.3f (entry=%.3f, act=%.1fx)",
-                        pos["city"],
-                        pos["market_date"],
-                        pos["bucket"],
-                        pos["side"],
-                        current_price,
-                        entry,
-                        activation,
-                    )
-
-                if tp_activated:
-                    # Update peak
-                    if current_price > trail_peak:
-                        trail_peak = current_price
+                    # Check activation
+                    if not tp_activated and current_price >= entry * activation:
+                        # ACTIVATE trailing
                         conn.execute(
-                            "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
-                            [trail_peak, now, pos["id"]],
+                            "UPDATE v2_positions SET tp_activated = 1, trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
+                            [current_price, now, pos["id"]],
+                        )
+                        tp_activated = 1
+                        trail_peak = current_price
+                        log.info(
+                            "TRAILING TP ACTIVATED: %s %s %s %s @ %.3f (entry=%.3f, act=%.1fx)",
+                            pos["city"],
+                            pos["market_date"],
+                            pos["bucket"],
+                            pos["side"],
+                            current_price,
+                            entry,
+                            activation,
                         )
 
-                    # Check pullback
-                    pullback_threshold = trail_peak * (1 - pullback)
-                    if current_price <= pullback_threshold:
-                        # TRIGGER: sell take_pct of shares
-                        # ExitMonitor path (#76): current_price = best_bid (realistic sell price)
-                        # Batch lifecycle path: current_price = snapshot mid (less accurate fallback)
-                        # Live mode: route through OMS → LimitWithEscalation SELL (#77)
-                        from v2 import config as v2cfg
-
-                        if not v2cfg.TP_EXECUTE_SELLS:
-                            # Shadow mode: log what WOULD happen, don't execute
-                            log.info(
-                                "TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
-                                "(peak=%.3f, pullback=%.0f%%)",
-                                pos["city"],
-                                pos["market_date"],
-                                pos["bucket"],
-                                pos["side"],
-                                take_pct * 100,
-                                current_price,
-                                trail_peak,
-                                pullback * 100,
-                            )
-                        else:
-                            shares_to_sell = pos["shares"] * take_pct
-                            remaining = pos["shares"] - shares_to_sell
-                            sell_revenue = shares_to_sell * current_price
-                            partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
-
-                            # H10: Route TP sell through Exchange (GTC limit at bid)
-                            if self.exchange is not None and self.mode == "live":
-                                token_id = pos.get("clob_token_id", "")
-                                if token_id:
-                                    import asyncio
-
-                                    asyncio.ensure_future(
-                                        self.exchange.place_order(
-                                            token_id=token_id,
-                                            side="SELL",
-                                            price=current_price,
-                                            size=sell_revenue,
-                                        )
-                                    )
-                                    log.info(
-                                        "TP SELL ORDER: %s %s %s — %.0f shares @ %.3f via Exchange",
-                                        pos["city"],
-                                        pos["bucket"],
-                                        pos["side"],
-                                        shares_to_sell,
-                                        current_price,
-                                    )
-                                else:
-                                    log.warning(
-                                        "TP sell skipped — no clob_token_id for position %d",
-                                        pos["id"],
-                                    )
-
-                            # Update position: reduce shares, record partial exit
+                    if tp_activated:
+                        # Update peak
+                        if current_price > trail_peak:
+                            trail_peak = current_price
                             conn.execute(
-                                """UPDATE v2_positions
+                                "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
+                                [trail_peak, now, pos["id"]],
+                            )
+
+                        # Check pullback
+                        pullback_threshold = trail_peak * (1 - pullback)
+                        if current_price <= pullback_threshold:
+                            # TRIGGER: sell take_pct of shares
+                            # ExitMonitor path (#76): current_price = best_bid (realistic sell price)
+                            # Batch lifecycle path: current_price = snapshot mid (less accurate fallback)
+                            # Live mode: route through OMS → LimitWithEscalation SELL (#77)
+                            from v2 import config as v2cfg
+
+                            if not v2cfg.TP_EXECUTE_SELLS:
+                                # Shadow mode: log what WOULD happen, don't execute
+                                log.info(
+                                    "TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
+                                    "(peak=%.3f, pullback=%.0f%%)",
+                                    pos["city"],
+                                    pos["market_date"],
+                                    pos["bucket"],
+                                    pos["side"],
+                                    take_pct * 100,
+                                    current_price,
+                                    trail_peak,
+                                    pullback * 100,
+                                )
+                            else:
+                                shares_to_sell = pos["shares"] * take_pct
+                                remaining = pos["shares"] - shares_to_sell
+                                sell_revenue = shares_to_sell * current_price
+                                partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
+
+                                # H10: Route TP sell through Exchange (GTC limit at bid)
+                                if self.exchange is not None and self.mode == "live":
+                                    token_id = pos.get("clob_token_id", "")
+                                    if token_id:
+                                        import asyncio
+
+                                        asyncio.ensure_future(
+                                            self.exchange.place_order(
+                                                token_id=token_id,
+                                                side="SELL",
+                                                price=current_price,
+                                                size=sell_revenue,
+                                            )
+                                        )
+                                        log.info(
+                                            "TP SELL ORDER: %s %s %s — %.0f shares @ %.3f via Exchange",
+                                            pos["city"],
+                                            pos["bucket"],
+                                            pos["side"],
+                                            shares_to_sell,
+                                            current_price,
+                                        )
+                                    else:
+                                        log.warning(
+                                            "TP sell skipped — no clob_token_id for position %d",
+                                            pos["id"],
+                                        )
+
+                                # Update position: reduce shares, record partial exit
+                                conn.execute(
+                                    """UPDATE v2_positions
                                 SET shares = ?, cost_basis = ?,
                                     exit_strategy = 'safety', tp_activation = 2.0,
                                     tp_pullback = 0.20, tp_take_pct = 0.75,
@@ -466,44 +467,53 @@ class PositionManager:
                                     pnl = COALESCE(pnl, 0) + ?,
                                     updated_at = ?
                                 WHERE id = ? AND status = 'open'""",
-                                [
+                                    [
+                                        remaining,
+                                        pos["cost_basis"] * (1 - take_pct),
+                                        round(partial_pnl, 2),
+                                        now,
+                                        pos["id"],
+                                    ],
+                                )
+
+                                exits.append(
+                                    {
+                                        "position_id": pos["id"],
+                                        "city": pos["city"],
+                                        "market_date": pos["market_date"],
+                                        "bucket": pos["bucket"],
+                                        "side": pos["side"],
+                                        "exit_price": current_price,
+                                        "shares_sold": shares_to_sell,
+                                        "shares_remaining": remaining,
+                                        "partial_pnl": round(partial_pnl, 2),
+                                        "peak": trail_peak,
+                                    }
+                                )
+
+                                log.warning(
+                                    "TRAILING TP EXIT: %s %s %s %s — sold %.0f shares @ %.3f "
+                                    "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain (hold)",
+                                    pos["city"],
+                                    pos["market_date"],
+                                    pos["bucket"],
+                                    pos["side"],
+                                    shares_to_sell,
+                                    current_price,
+                                    trail_peak,
+                                    pullback * 100,
+                                    partial_pnl,
                                     remaining,
-                                    pos["cost_basis"] * (1 - take_pct),
-                                    round(partial_pnl, 2),
-                                    now,
-                                    pos["id"],
-                                ],
-                            )
+                                )
 
-                            exits.append(
-                                {
-                                    "position_id": pos["id"],
-                                    "city": pos["city"],
-                                    "market_date": pos["market_date"],
-                                    "bucket": pos["bucket"],
-                                    "side": pos["side"],
-                                    "exit_price": current_price,
-                                    "shares_sold": shares_to_sell,
-                                    "shares_remaining": remaining,
-                                    "partial_pnl": round(partial_pnl, 2),
-                                    "peak": trail_peak,
-                                }
-                            )
-
-                            log.warning(
-                                "TRAILING TP EXIT: %s %s %s %s — sold %.0f shares @ %.3f "
-                                "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain (hold)",
-                                pos["city"],
-                                pos["market_date"],
-                                pos["bucket"],
-                                pos["side"],
-                                shares_to_sell,
-                                current_price,
-                                trail_peak,
-                                pullback * 100,
-                                partial_pnl,
-                                remaining,
-                            )
+                except Exception:
+                    # M11: Per-position safety — one failure must not block remaining positions
+                    log.exception(
+                        "Failed trailing exit check for position %d (%s %s)",
+                        pos["id"],
+                        pos.get("city", "?"),
+                        pos.get("bucket", "?"),
+                    )
 
             conn.commit()
 

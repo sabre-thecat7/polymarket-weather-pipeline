@@ -167,13 +167,20 @@ class XGBoostTempModel:
     # Data loading
     # ------------------------------------------------------------------
 
-    def _load_all_training_data(self, as_of_date: Optional[str] = None) -> list[dict]:
+    def _load_all_training_data(
+        self, as_of_date: Optional[str] = None, cities_override: list[str] | None = None
+    ) -> list[dict]:
         """
         Load training data for all 21 cities by reusing BayesianTempModel's
         data loading logic. Each row: {city, date, lead_hours, model->forecast, actual}.
+
+        Args:
+            cities_override: If provided, use this city list instead of self.train_cities.
+                             Avoids thread-unsafe mutation of instance state.
         """
         all_data = []
-        cities = sorted(self.train_cities) if self.train_cities else sorted(config.CITIES.keys())
+        effective_cities = cities_override if cities_override is not None else self.train_cities
+        cities = sorted(effective_cities) if effective_cities else sorted(config.CITIES.keys())
         for city_name in cities:
             if city_name not in config.CITIES:
                 continue
@@ -718,13 +725,9 @@ class XGBoostTempModel:
             "%Y-%m-%d"
         )
 
-        # Temporarily override train_cities to the requested cities
-        orig_cities = self.train_cities
-        if cities:
-            self.train_cities = cities
-
+        # Use cities_override to avoid thread-unsafe mutation of self.train_cities
         try:
-            raw_data = self._load_all_training_data()
+            raw_data = self._load_all_training_data(cities_override=cities)
             if not raw_data:
                 return None, None, None
 
@@ -755,8 +758,6 @@ class XGBoostTempModel:
         except Exception:
             log.exception("Failed to build calibration set")
             return None, None, None
-        finally:
-            self.train_cities = orig_cities
 
     # ------------------------------------------------------------------
     # Climatological prior (delegates to BayesianTempModel)

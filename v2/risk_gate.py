@@ -84,6 +84,23 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
               AND DATE(p.created_at) = ?""",
             [mode, today],
         ).fetchall()
+        # M10: Warn if latest snapshot is stale (>15 min) — MtM prices may be outdated
+        _stale_check = conn.execute("SELECT MAX(fetch_ts) FROM market_snapshots").fetchone()
+        if _stale_check and _stale_check[0]:
+            try:
+                _latest_ts = _stale_check[0].replace("Z", "+00:00")
+                _latest_dt = datetime.fromisoformat(_latest_ts)
+                _age_s = (datetime.now(timezone.utc) - _latest_dt).total_seconds()
+                if _age_s > 900:  # 15 minutes
+                    log.warning(
+                        "risk_gate: snapshot price stale (>15min) for loss cap check "
+                        "(age=%.0fs, latest=%s)",
+                        _age_s,
+                        _stale_check[0],
+                    )
+            except (ValueError, TypeError):
+                pass  # Malformed timestamp — skip staleness check
+
         unrealized_pnl = 0.0
         _price_cache: dict[str, float | None] = {}  # token_id → yes_price
         for pos_row in open_positions:
