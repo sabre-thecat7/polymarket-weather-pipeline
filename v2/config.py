@@ -42,7 +42,7 @@ STREAM_HRRR = "pm:stream:hrrr:{city}"
 
 TTL_PRICES = 900  # Price data: 15min (WS reconnects every 10min; 120s was too short for thin markets — BBO expired between reconnects, leaving MM blind)
 TTL_OBS = 3600  # Station obs: 1 hour (was 900s — expired between 16-min collector cycles, causing running_max to oscillate)
-TTL_FORECASTS = 14400  # Forecast cache: 4 hours (was 2h — HRRR expired overnight causing US D-1 signal failures 02:00-07:00 ET)
+TTL_FORECASTS = 28800  # Forecast cache: 8 hours (was 4h — trainer runs every 6h, 4h TTL created race window where forecasts expire before next update)
 TTL_ENSEMBLE = 7200
 TTL_MARKET = 300  # REST-polled market prices: 5 min
 TTL_DEPTH = 120  # L2 depth stale after 2min (websocket refreshes sub-second)

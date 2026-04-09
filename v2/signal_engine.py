@@ -162,6 +162,7 @@ class SignalEngine:
             "no_edge": 0,
             "hard_reject": 0,
             "yes_edge_cap": 0,
+            "prediction_failures": 0,
         }
 
     def _ensure_table(self):
@@ -563,6 +564,9 @@ class SignalEngine:
                 )
         except Exception:
             log.exception("Prediction failed (%s): %s %s", signal_source, city, target_date)
+            self._cycle_metrics["prediction_failures"] = (
+                self._cycle_metrics.get("prediction_failures", 0) + 1
+            )
             return
 
         # Unit sanity check: catch °F/°C mismatches before they contaminate signals

@@ -113,23 +113,61 @@ class ExitMonitor:
 
     def _refresh_position_index(self):
         """Rebuild reverse lookup from SQLite + Redis. Runs in thread."""
-        conn = None
+        # M6: Fetch all data into memory first, close conn immediately,
+        # THEN build the index. Prevents holding DB connection open during
+        # the entire index-building loop.
+
+        # Phase 1: Fetch all needed data from DB into memory
+        rows = []
+        snapshot_tokens: dict[tuple, str] = {}  # (city, date, bucket) → yes_token from snapshots
         try:
             # TODO(phase3): market_snapshots reads for token lookup should use get_conn("market")
             conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
-            rows = conn.execute(
-                """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
-                          p.entry_price, p.exit_strategy, p.tp_activation,
-                          o.clob_token_id, o.condition_id
-                FROM v2_positions p
-                JOIN v2_orders o ON o.id = p.order_id
-                WHERE p.status = 'open' AND p.mode = ?
-                  AND o.clob_token_id IS NOT NULL""",
-                [self.mode],
-            ).fetchall()
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
+                              p.entry_price, p.exit_strategy, p.tp_activation,
+                              o.clob_token_id, o.condition_id
+                    FROM v2_positions p
+                    JOIN v2_orders o ON o.id = p.order_id
+                    WHERE p.status = 'open' AND p.mode = ?
+                      AND o.clob_token_id IS NOT NULL""",
+                    [self.mode],
+                ).fetchall()
+            ]
 
+            # Pre-fetch snapshot tokens for NO-only buckets (need YES token from market_snapshots)
+            bucket_yes_tokens_tmp: dict[tuple, str] = {}
+            bucket_no_tokens_tmp: dict[tuple, str] = {}
+            for r in rows:
+                key = (r["city"], r["market_date"], r["bucket"])
+                if r["side"] == "YES":
+                    bucket_yes_tokens_tmp[key] = r["clob_token_id"]
+                else:
+                    bucket_no_tokens_tmp[key] = r["clob_token_id"]
+
+            missing_buckets = set(bucket_no_tokens_tmp.keys()) - set(bucket_yes_tokens_tmp.keys())
+            for city, mdate, bucket in missing_buckets:
+                snap_rows = conn.execute(
+                    """SELECT bucket_label, clob_token_yes FROM market_snapshots
+                    WHERE city = ? AND market_date = ? AND clob_token_yes IS NOT NULL
+                    ORDER BY fetch_ts DESC""",
+                    [city, mdate],
+                ).fetchall()
+                snapshot_tokens[(city, mdate, bucket)] = [
+                    (sr["bucket_label"], sr["clob_token_yes"]) for sr in snap_rows
+                ]
+
+            conn.close()
+        except Exception:
+            log.exception("ExitMonitor: index refresh — DB fetch failed")
+            return
+
+        # Phase 2: Build index from in-memory data (no DB connection held)
+        try:
             # Build index keyed by token_id
             # The WebSocket subscribes to YES tokens. For YES positions,
             # clob_token_id IS the YES token. For NO positions, we need
@@ -151,32 +189,16 @@ class ExitMonitor:
                 else:
                     bucket_no_tokens[key] = r["clob_token_id"]
 
-            # Also check market_snapshots for YES tokens we might be missing
-            # (when we only have NO positions on a bucket)
+            # Resolve missing YES tokens from pre-fetched snapshot data
             missing_buckets = set(bucket_no_tokens.keys()) - set(bucket_yes_tokens.keys())
             for city, mdate, bucket in missing_buckets:
                 from models.signals import _short_label
 
-                snap = conn.execute(
-                    """SELECT clob_token_yes FROM market_snapshots
-                    WHERE city = ? AND market_date = ?
-                    ORDER BY fetch_ts DESC LIMIT 50""",
-                    [city, mdate],
-                ).fetchall()
-                for s in snap:
-                    if s[0]:
-                        # We need to match the specific bucket — check label
-                        label_row = conn.execute(
-                            """SELECT bucket_label, clob_token_yes FROM market_snapshots
-                            WHERE city = ? AND market_date = ? AND clob_token_yes IS NOT NULL
-                            ORDER BY fetch_ts DESC""",
-                            [city, mdate],
-                        ).fetchall()
-                        for lr in label_row:
-                            if _short_label(lr[0]) == bucket and lr[1]:
-                                bucket_yes_tokens[(city, mdate, bucket)] = lr[1]
-                                break
-                    break
+                snap_data = snapshot_tokens.get((city, mdate, bucket), [])
+                for label, token_yes in snap_data:
+                    if token_yes and _short_label(label) == bucket:
+                        bucket_yes_tokens[(city, mdate, bucket)] = token_yes
+                        break
 
             # Build the reverse index
             new_index: dict[str, list[PositionSnapshot]] = {}
@@ -210,10 +232,7 @@ class ExitMonitor:
             )
 
         except Exception:
-            log.exception("ExitMonitor: index refresh failed")
-        finally:
-            if conn:
-                conn.close()
+            log.exception("ExitMonitor: index refresh — index build failed")
 
     # ── Worker: drains queue, dispatches exit checks ───────────────
 

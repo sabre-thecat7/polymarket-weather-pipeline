@@ -771,10 +771,13 @@ class OMS:
 
             # Handle both single (clob_response) and multi-chunk (clob_responses) algos
             clob_response = exec_result.get("clob_response")
-            if not clob_response:
-                # IcebergOrder returns clob_responses (list) — use first successful
-                responses = exec_result.get("clob_responses", [])
-                clob_response = next((r for r in responses if r and r.get("orderID")), None)
+            # M8: IcebergOrder partial success — if clob_response is None (last chunk
+            # failed) but earlier chunks succeeded, we must still ACK the order.
+            # Check clob_responses for ANY successful entry regardless of clob_response.
+            responses = exec_result.get("clob_responses", [])
+            first_success = next((r for r in responses if r and r.get("orderID")), None)
+            if not clob_response and first_success:
+                clob_response = first_success
             if clob_response and clob_response.get("orderID"):
                 # SENT → ACKED
                 transition(OrderState.SENT, OrderState.ACKED)

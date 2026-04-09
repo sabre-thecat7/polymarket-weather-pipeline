@@ -298,6 +298,7 @@ class BucketCalibrator:
 
             # Group by (city, lead_hours)
             pairs_by_key: dict[tuple[str, int], tuple[list[float], list[float]]] = {}
+            _warned_labels: set[str] = set()
 
             for row_city, mdate, lead_h, bucket_label, our_prob, actual_temp, units in rows:
                 if actual_temp is None or our_prob is None:
@@ -310,6 +311,9 @@ class BucketCalibrator:
                 # Parse short bucket label (v2_signals stores short labels)
                 lo, hi = _parse_short_bucket(bucket_label)
                 if lo == 0 and hi == 0:
+                    if bucket_label not in _warned_labels:
+                        log.warning("Skipping unparseable bucket label: %s", bucket_label)
+                        _warned_labels.add(bucket_label)
                     continue  # Failed to parse
 
                 # Determine if actual temp hit this bucket
@@ -582,6 +586,7 @@ class BucketCalibrator:
                 try:
                     lo, hi = _parse_short_bucket(bucket)
                     if lo == 0 and hi == 0:
+                        log.warning("Skipping unparseable bucket label: %s", bucket)
                         continue
                     hit = 1.0 if _actual_in_bucket(actual, lo, hi) else 0.0
                     probs.append(our_prob)
@@ -745,6 +750,7 @@ class SigmaCalibrator:
 
                 lo, hi = _parse_short_bucket(bucket_label)
                 if lo == 0.0 and hi == 0.0:
+                    log.warning("Skipping unparseable bucket label: %s", bucket_label)
                     continue
 
                 hit = 1.0 if _actual_in_bucket(actual_temp, lo, hi) else 0.0

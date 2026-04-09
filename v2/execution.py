@@ -174,6 +174,16 @@ class LimitWithEscalation(ExecutionAlgo):
             "clob_responses": [],  # H2: track ALL order IDs (initial + escalated)
         }
 
+        # M9: If mid is zero or negative, we cannot place a meaningful order.
+        # Return early to avoid division-by-zero and spurious escalation.
+        if mid <= 0:
+            log.warning(
+                "ALGO %s: mid=%.3f <= 0, cannot place — returning early",
+                self.name,
+                mid,
+            )
+            return result
+
         if exchange is not None:
             # Place at mid
             resp = await exchange.place_order(

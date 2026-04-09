@@ -137,11 +137,20 @@ async def _fetch_polymarket_resolutions(redis) -> dict[str, dict]:
 
 async def _position_lifecycle_loop(redis, pos_mgr):
     """Check trailing exits + resolve expired positions every 5 min."""
+    _consecutive_failures = 0
+    _MAX_CONSECUTIVE_FAILURES = 10
     while True:
         try:
             # Build price map from Redis for trailing TP checks
             price_map = {}
-            market_keys = [k for k in await redis.keys("pm:market:*")]
+            # M1: Use cursor-based scan instead of keys() to avoid memory spikes with 10K+ keys
+            market_keys = []
+            scan_cursor = b"0"
+            while True:
+                scan_cursor, batch = await redis.scan(scan_cursor, match="pm:market:*", count=200)
+                market_keys.extend(batch)
+                if scan_cursor == b"0" or scan_cursor == 0:
+                    break
             for key in market_keys:
                 parts = key.split(":")
                 if len(parts) >= 4:
@@ -199,8 +208,22 @@ async def _position_lifecycle_loop(redis, pos_mgr):
             except Exception:
                 log.exception("Position resolver failed")
 
+            # M3: Cycle completed without fatal error — reset consecutive failure counter
+            _consecutive_failures = 0
+
         except Exception:
-            log.exception("Position lifecycle loop error")
+            _consecutive_failures += 1
+            log.exception(
+                "Position lifecycle loop error (consecutive failures: %d/%d)",
+                _consecutive_failures,
+                _MAX_CONSECUTIVE_FAILURES,
+            )
+            if _consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                log.critical(
+                    "Position lifecycle loop: %d consecutive failures — raising to trigger task restart",
+                    _consecutive_failures,
+                )
+                raise
 
         # WAL checkpoint every cycle — prevents unbounded WAL growth.
         # V2's persistent connections prevent passive checkpoint from outside.
