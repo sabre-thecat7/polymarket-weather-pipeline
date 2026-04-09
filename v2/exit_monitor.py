@@ -27,7 +27,7 @@ from db_router import get_conn
 log = logging.getLogger(__name__)
 
 # Config
-QUEUE_MAX_SIZE = 1000  # Bounded queue; drops oldest on overflow
+QUEUE_MAX_SIZE = 5000  # Bounded queue; drops oldest on overflow (raised from 1000 — audit fix)
 INDEX_REFRESH_INTERVAL = 60  # Seconds between position index rebuilds
 DEBOUNCE_INTERVAL = 5.0  # Min seconds between checks for same position
 SPREAD_GUARD = 0.20  # Skip prices with bid-ask spread > 20¢
@@ -99,8 +99,15 @@ class ExitMonitor:
                 self._price_queue.get_nowait()
                 self._price_queue.put_nowait((token_id, best_bid, mid))
             except asyncio.QueueEmpty:
-                pass
+                log.warning("ExitMonitor: queue overflow AND empty — potential data loss")
             self._stats["queue_drops"] += 1
+            if self._stats["queue_drops"] % 100 == 1:
+                log.warning(
+                    "ExitMonitor: queue overflow (drops=%d, size=%d/%d)",
+                    self._stats["queue_drops"],
+                    self._price_queue.qsize(),
+                    QUEUE_MAX_SIZE,
+                )
 
     # ── Index: token_id → positions ────────────────────────────────
 
@@ -375,8 +382,13 @@ class ExitMonitor:
         await asyncio.to_thread(self._refresh_position_index)
 
         # Run worker + refresh + stats concurrently
-        await asyncio.gather(
+        # return_exceptions=True prevents one subtask crash from killing all three
+        results = await asyncio.gather(
             self._exit_worker(),
             self._refresh_loop(),
             self._stats_loop(),
+            return_exceptions=True,
         )
+        for i, r in enumerate(results):
+            if isinstance(r, Exception):
+                log.error("ExitMonitor subtask %d crashed: %s", i, r)

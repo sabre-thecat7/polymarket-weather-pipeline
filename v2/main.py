@@ -444,15 +444,26 @@ async def main(
         except Exception:
             log.exception("Shutdown: failed to cancel live CLOB orders")
 
+    _shutdown_in_progress = False
+
     def _shutdown(sig):
+        nonlocal _shutdown_in_progress
+        if _shutdown_in_progress:
+            log.warning("Shutdown already in progress, forcing exit")
+            return
+        _shutdown_in_progress = True
         log.info("Received signal %s, shutting down...", sig)
-        # C6: Cancel live CLOB orders before stopping tasks
-        asyncio.ensure_future(_cancel_live_orders_on_shutdown())
-        bus.stop()
-        ws_client.stop()
-        if mm_loop_instance:
-            mm_loop_instance.stop()
-        shutdown_event.set()
+
+        async def _graceful_shutdown():
+            # Audit fix: await cancel completion before stopping tasks
+            await _cancel_live_orders_on_shutdown()
+            bus.stop()
+            ws_client.stop()
+            if mm_loop_instance:
+                mm_loop_instance.stop()
+            shutdown_event.set()
+
+        asyncio.ensure_future(_graceful_shutdown())
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -480,6 +491,9 @@ async def main(
         task_factories["ws_refresh"] = lambda: ws_refresh_loop(ws_client)
         task_factories["exit_monitor"] = lambda: exit_monitor.run()
         task_factories["bbo_logger"] = lambda: bbo_logger.run()
+    # C1 audit fix: fill_monitor must auto-restart if it crashes in live mode
+    if trade_mode == "live":
+        task_factories["fill_monitor"] = lambda: oms.fill_monitor_loop()
     if mm_loop_instance:
         task_factories["mm_loop"] = lambda: mm_loop_instance.run()
 
