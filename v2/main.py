@@ -93,6 +93,149 @@ def _cleanup_stale_orders():
     log.info("Startup cleanup: %d stale DB orders cancelled", len(stale))
 
 
+async def _reconcile_clob_on_startup(exchange):
+    """U1/U2: Reconcile DB with CLOB state on startup.
+
+    On restart, fire-and-forget orders may have been placed on CLOB but
+    the DB wasn't updated (process died before _update_order_acked ran).
+    Also catches fills that happened during downtime.
+
+    Flow:
+    1. Query CLOB for all open orders → match to DB by clob_order_id
+    2. Check DB orders in sent/acked/partial → poll CLOB for fill status
+    3. Create positions for any fills found
+    4. Cancel remaining unfilled CLOB orders (stale)
+    """
+    from datetime import datetime, timezone
+
+    from db_router import get_conn
+    from v2.position_manager import PositionManager
+
+    conn = get_conn("trading")
+    try:
+        # Step 1: Find DB orders that may have CLOB orders we lost track of
+        orphans = conn.execute(
+            """SELECT id, clob_order_id, city, market_date, bucket, side, price,
+                      size_usd, shares, edge, signal_source, condition_id,
+                      clob_token_id, lead_hours, status
+            FROM v2_orders
+            WHERE mode = 'live' AND status IN ('sent', 'acked', 'partial')"""
+        ).fetchall()
+
+        if not orphans:
+            log.info("Startup reconcile: no in-flight live orders to check")
+        else:
+            log.info("Startup reconcile: checking %d in-flight orders", len(orphans))
+
+        pm = PositionManager(mode="live", exchange=exchange)
+        fills_found = 0
+        cancelled_stale = 0
+
+        for row in orphans:
+            order_id = row[0]
+            clob_oid = row[1]
+
+            if not clob_oid:
+                # No CLOB order ID — fire-and-forget never completed. Mark cancelled.
+                conn.execute(
+                    "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                    [datetime.now(timezone.utc).isoformat(), order_id],
+                )
+                cancelled_stale += 1
+                continue
+
+            # Poll CLOB for this order's status
+            try:
+                status = await exchange.get_order(clob_oid)
+                if not status:
+                    continue
+
+                size_matched = float(status.get("size_matched", 0))
+                order_price = row[6] or 0.01
+                order_shares = row[8] or (row[7] / order_price if order_price > 0 else 0)
+                fill_ratio = size_matched / order_shares if order_shares > 0 else 0
+
+                if fill_ratio >= 0.9:
+                    # FILLED — update DB + create position
+                    fill_price = float(status.get("price", order_price))
+                    now = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        "UPDATE v2_orders SET status = 'filled', updated_at = ? WHERE id = ?",
+                        [now, order_id],
+                    )
+                    # Check if position already exists
+                    existing = conn.execute(
+                        "SELECT id FROM v2_positions WHERE order_id = ? AND mode = 'live'",
+                        [order_id],
+                    ).fetchone()
+                    if not existing:
+                        order_dict = {
+                            "id": order_id,
+                            "city": row[2],
+                            "market_date": row[3],
+                            "bucket": row[4],
+                            "side": row[5],
+                            "price": fill_price,
+                            "shares": size_matched,
+                            "edge": row[9],
+                            "signal_source": row[10],
+                            "condition_id": row[11],
+                            "clob_token_id": row[12],
+                            "lead_hours": row[13],
+                            "mode": "live",
+                        }
+                        pos_id = pm.create_position(order_dict)
+                        log.warning(
+                            "Startup reconcile: FOUND FILL — order %d %s %s → position %s",
+                            order_id,
+                            row[2],
+                            row[4],
+                            pos_id,
+                        )
+                    fills_found += 1
+                else:
+                    # Not filled — cancel the stale CLOB order
+                    await exchange.cancel_order(clob_oid)
+                    conn.execute(
+                        "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                        [datetime.now(timezone.utc).isoformat(), order_id],
+                    )
+                    cancelled_stale += 1
+
+            except Exception:
+                log.exception("Startup reconcile: error checking order %d", order_id)
+
+        conn.commit()
+
+        # Step 2: Cancel any CLOB orders we don't know about (ghost prevention)
+        try:
+            open_orders = await exchange.get_open_orders()
+            known_clob_ids = {
+                r[1]
+                for r in conn.execute(
+                    "SELECT id, clob_order_id FROM v2_orders WHERE mode = 'live' AND status IN ('acked', 'partial') AND clob_order_id IS NOT NULL"
+                ).fetchall()
+            }
+            ghost_ids = []
+            for o in open_orders or []:
+                oid = o.get("id", o.get("orderID", ""))
+                if oid and oid not in known_clob_ids:
+                    ghost_ids.append(oid)
+            if ghost_ids:
+                ghost_cancelled = await exchange.cancel_all(ghost_ids)
+                log.warning("Startup reconcile: cancelled %d ghost CLOB orders", ghost_cancelled)
+        except Exception:
+            log.exception("Startup reconcile: ghost order check failed")
+
+        log.info(
+            "Startup reconcile: %d fills recovered, %d stale cancelled",
+            fills_found,
+            cancelled_stale,
+        )
+    finally:
+        conn.close()
+
+
 async def _heartbeat_loop(redis):
     """Write a heartbeat timestamp to Redis every 30s."""
     from datetime import datetime, timezone
@@ -316,22 +459,12 @@ async def main(
 
         exchange = Exchange()
         log.info("V2 OMS: LIVE mode — real CLOB orders will be placed")
-        # H1: Cancel any live CLOB orders that survived a crash/restart
+        # U1/U2: Startup CLOB reconciliation — sync DB with actual CLOB state
+        # before cancelling anything. Catches fills that happened during downtime.
         try:
-            open_orders = await exchange.get_open_orders()
-            if open_orders:
-                ids = [o.get("id", o.get("orderID", "")) for o in open_orders if o]
-                ids = [i for i in ids if i]
-                if ids:
-                    cancelled = await exchange.cancel_all(ids)
-                    log.warning(
-                        "Startup: cancelled %d stale CLOB orders (ghost prevention)",
-                        cancelled,
-                    )
-            else:
-                log.info("Startup: no stale CLOB orders found")
+            await _reconcile_clob_on_startup(exchange)
         except Exception:
-            log.exception("Startup: failed to cancel stale CLOB orders (non-fatal)")
+            log.exception("Startup: CLOB reconciliation failed (non-fatal)")
     else:
         log.info("V2 OMS: DRY mode — orders simulated, no CLOB calls")
 

@@ -925,7 +925,7 @@ class OMS:
                           market_date, bucket, side, edge, signal_source,
                           condition_id, clob_token_id, lead_hours, status
                 FROM v2_orders
-                WHERE status IN ('acked', 'partial')
+                WHERE status IN ('sent', 'acked', 'partial')
                 AND mode = 'live' AND clob_order_id IS NOT NULL"""
             ).fetchall()
         finally:
