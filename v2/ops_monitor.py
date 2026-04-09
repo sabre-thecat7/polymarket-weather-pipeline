@@ -97,6 +97,11 @@ _CREATE_OPS_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_ops_alerts_status ON ops_alerts(status)",
     "CREATE INDEX IF NOT EXISTS idx_ops_alerts_key ON ops_alerts(alert_key)",
     "CREATE INDEX IF NOT EXISTS idx_pnl_daily_date ON pnl_daily(date, mode)",
+    # Performance indexes for queries in collect_metrics + dashboard (audit Finding 9,10)
+    "CREATE INDEX IF NOT EXISTS idx_v2_signals_ts ON v2_signals(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_v2_orders_created ON v2_orders(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_v2_orders_mode_created ON v2_orders(mode, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_v2_positions_mode_status ON v2_positions(mode, status)",
 ]
 
 METRICS_INTERVAL_S = 900  # 15 minutes
@@ -123,6 +128,109 @@ def ensure_ops_tables():
 
 
 # ── Metrics Collection ────────────────────────────────────────────
+
+
+def _collect_db_metrics(now: datetime) -> dict:
+    """Sync helper: collect all DB-sourced metrics. Runs in thread pool."""
+    m: dict = {}
+    conn = None
+    try:
+        conn = get_conn("trading")
+        conn.execute("PRAGMA busy_timeout=5000")
+        cutoff = (now - timedelta(seconds=METRICS_INTERVAL_S)).isoformat()
+        today = now.strftime("%Y-%m-%d")
+        tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+
+        # Signals count (uses idx_v2_signals_ts)
+        m["signals_15m"] = conn.execute(
+            "SELECT COUNT(*) FROM v2_signals WHERE ts > ?", [cutoff]
+        ).fetchone()[0]
+
+        # Orders by status — single query instead of N+1 (audit Finding 1)
+        m["orders_15m"] = 0
+        m["fills_15m"] = 0
+        m["cancels_15m"] = 0
+        m["rejects_15m"] = 0
+        for status, count in conn.execute(
+            "SELECT status, COUNT(*) FROM v2_orders WHERE created_at > ? GROUP BY status",
+            [cutoff],
+        ).fetchall():
+            m["orders_15m"] += count
+            if status == "filled":
+                m["fills_15m"] = count
+            elif status == "cancelled":
+                m["cancels_15m"] = count
+            elif status == "rejected":
+                m["rejects_15m"] = count
+
+        # Positions by mode — single query (audit Finding 2)
+        m["open_positions_dry"] = 0
+        m["open_positions_live"] = 0
+        for mode, count in conn.execute(
+            "SELECT mode, COUNT(*) FROM v2_positions WHERE status='open' GROUP BY mode"
+        ).fetchall():
+            m[f"open_positions_{mode}"] = count
+
+        # Daily P&L — range comparison instead of DATE() (audit Finding 11)
+        for mode in ("dry", "live"):
+            row = conn.execute(
+                """SELECT COALESCE(SUM(pnl), 0) FROM v2_positions
+                   WHERE status='closed' AND mode=? AND exit_ts >= ? AND exit_ts < ?""",
+                [mode, today, tomorrow],
+            ).fetchone()
+            m[f"daily_pnl_{mode}"] = row[0] if row else 0.0
+
+        # Cumulative live P&L
+        row = conn.execute(
+            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status='closed' AND mode='live'"
+        ).fetchone()
+        m["cumulative_pnl_live"] = row[0] if row else 0.0
+
+        # Execution quality (7-day window)
+        week_ago = (now - timedelta(days=7)).isoformat()
+        total_7d = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE created_at > ? AND mode='live'",
+            [week_ago],
+        ).fetchone()[0]
+        filled_7d = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE status='filled' AND created_at > ? AND mode='live'",
+            [week_ago],
+        ).fetchone()[0]
+        m["fill_rate_7d"] = (filled_7d / total_7d * 100) if total_7d > 0 else None
+
+        row = conn.execute(
+            """SELECT AVG(ABS(simulated_fill_price - price) / NULLIF(price, 0) * 100)
+               FROM v2_orders WHERE status='filled' AND simulated_fill_price IS NOT NULL
+               AND created_at > ? AND mode='live'""",
+            [week_ago],
+        ).fetchone()
+        m["avg_slippage_7d"] = row[0] if row and row[0] else 0.0
+
+        # CLOB errors — range instead of DATE()
+        m["clob_errors_today"] = conn.execute(
+            """SELECT COUNT(*) FROM v2_orders
+               WHERE mode='live' AND status='rejected' AND clob_order_id IS NULL
+               AND created_at >= ? AND created_at < ?""",
+            [today, tomorrow],
+        ).fetchone()[0]
+
+        # Money
+        from v2.bankroll import effective_bankroll
+
+        m["bankroll_live"] = effective_bankroll(mode="live")
+
+        from v2 import config as v2cfg
+
+        daily_cap = getattr(v2cfg, "DAILY_LOSS_CAP_LIVE", 100.0)
+        daily_loss = abs(min(m.get("daily_pnl_live", 0), 0))
+        m["loss_cap_pct"] = (daily_loss / daily_cap * 100) if daily_cap > 0 else 0.0
+
+    except Exception:
+        log.exception("OPS: DB metrics collection error")
+    finally:
+        if conn:
+            conn.close()
+    return m
 
 
 async def collect_metrics(redis=None) -> dict:
@@ -160,101 +268,12 @@ async def collect_metrics(redis=None) -> dict:
         m["heartbeat_age_s"] = None
         m["redis_ok"] = 0
 
-    # ── Signal pipeline (last 15min window) ──
-    conn = None
+    # ── DB metrics (run in thread to avoid blocking event loop) ──
     try:
-        conn = get_conn("trading")
-        conn.execute("PRAGMA busy_timeout=5000")
-        cutoff = (now - timedelta(seconds=METRICS_INTERVAL_S)).isoformat()
-
-        m["signals_15m"] = conn.execute(
-            "SELECT COUNT(*) FROM v2_signals WHERE ts > ?", [cutoff]
-        ).fetchone()[0]
-
-        for status, key in [
-            ("filled", "fills_15m"),
-            ("cancelled", "cancels_15m"),
-            ("rejected", "rejects_15m"),
-        ]:
-            m[key] = conn.execute(
-                "SELECT COUNT(*) FROM v2_orders WHERE status = ? AND created_at > ?",
-                [status, cutoff],
-            ).fetchone()[0]
-
-        m["orders_15m"] = conn.execute(
-            "SELECT COUNT(*) FROM v2_orders WHERE created_at > ?", [cutoff]
-        ).fetchone()[0]
-
-        # ── Positions ──
-        m["open_positions_dry"] = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE status='open' AND mode='dry'"
-        ).fetchone()[0]
-        m["open_positions_live"] = conn.execute(
-            "SELECT COUNT(*) FROM v2_positions WHERE status='open' AND mode='live'"
-        ).fetchone()[0]
-
-        # ── Daily P&L ──
-        today = now.strftime("%Y-%m-%d")
-        for mode in ("dry", "live"):
-            row = conn.execute(
-                """SELECT COALESCE(SUM(pnl), 0) FROM v2_positions
-                   WHERE status='closed' AND mode=? AND DATE(exit_ts)=?""",
-                [mode, today],
-            ).fetchone()
-            m[f"daily_pnl_{mode}"] = row[0] if row else 0.0
-
-        # Cumulative live P&L
-        row = conn.execute(
-            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status='closed' AND mode='live'"
-        ).fetchone()
-        m["cumulative_pnl_live"] = row[0] if row else 0.0
-
-        # ── Execution quality (7-day window) ──
-        week_ago = (now - timedelta(days=7)).isoformat()
-        total_7d = conn.execute(
-            "SELECT COUNT(*) FROM v2_orders WHERE created_at > ? AND mode='live'",
-            [week_ago],
-        ).fetchone()[0]
-        filled_7d = conn.execute(
-            "SELECT COUNT(*) FROM v2_orders WHERE status='filled' AND created_at > ? AND mode='live'",
-            [week_ago],
-        ).fetchone()[0]
-        m["fill_rate_7d"] = (filled_7d / total_7d * 100) if total_7d > 0 else None
-
-        # Avg slippage (simulated_fill_price vs price)
-        row = conn.execute(
-            """SELECT AVG(ABS(simulated_fill_price - price) / NULLIF(price, 0) * 100)
-               FROM v2_orders WHERE status='filled' AND simulated_fill_price IS NOT NULL
-               AND created_at > ? AND mode='live'""",
-            [week_ago],
-        ).fetchone()
-        m["avg_slippage_7d"] = row[0] if row and row[0] else 0.0
-
-        # CLOB errors today
-        m["clob_errors_today"] = conn.execute(
-            """SELECT COUNT(*) FROM v2_orders
-               WHERE mode='live' AND status='rejected' AND clob_order_id IS NULL
-               AND DATE(created_at)=?""",
-            [today],
-        ).fetchone()[0]
-
-        # ── Money ──
-        from v2.bankroll import effective_bankroll
-
-        m["bankroll_live"] = effective_bankroll(mode="live")
-
-        # Loss cap proximity
-        from v2 import config as v2cfg
-
-        daily_cap = getattr(v2cfg, "DAILY_LOSS_CAP_LIVE", 100.0)
-        daily_loss = abs(min(m.get("daily_pnl_live", 0), 0))
-        m["loss_cap_pct"] = (daily_loss / daily_cap * 100) if daily_cap > 0 else 0.0
-
+        db_metrics = await asyncio.to_thread(_collect_db_metrics, now)
+        m.update(db_metrics)
     except Exception:
         log.exception("OPS: failed to collect DB metrics")
-    finally:
-        if conn:
-            conn.close()
 
     # ── Data freshness (Redis) ──
     try:
