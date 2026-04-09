@@ -1962,6 +1962,7 @@ async def live_health(mode: str = "live"):
 @app.get("/api/ops-metrics")
 async def ops_metrics(hours: int = 24):
     """Time series of operational metrics for sparklines."""
+    hours = min(max(hours, 1), 168)  # Clamp 1h-7d
     conn = None
     try:
         conn = _get_db()
@@ -2046,6 +2047,7 @@ async def ops_alerts():
 @app.get("/api/pnl-daily")
 async def pnl_daily(mode: str = "live", days: int = 30):
     """Daily P&L snapshots for equity curve."""
+    days = min(max(days, 1), 365)  # Clamp 1d-1yr
     conn = None
     try:
         conn = _get_db()

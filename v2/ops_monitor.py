@@ -144,6 +144,8 @@ async def collect_metrics(redis=None) -> dict:
             if hb_raw:
                 hb_str = hb_raw.decode() if isinstance(hb_raw, bytes) else hb_raw
                 hb_ts = datetime.fromisoformat(hb_str)
+                if hb_ts.tzinfo is None:
+                    hb_ts = hb_ts.replace(tzinfo=timezone.utc)
                 m["heartbeat_age_s"] = (now - hb_ts).total_seconds()
             else:
                 m["heartbeat_age_s"] = 9999.0
@@ -399,12 +401,6 @@ _THRESHOLDS = {
         "field": "loss_cap_pct",
         "check": lambda v: (v is not None and v > 80, f"Daily loss at {v:.0f}% of cap", ""),
     },
-    "no_fills_4h": {
-        "severity": "WARNING",
-        "field": "fills_15m",
-        # This checks last 4h = 16 intervals. We check cumulative later.
-        "check": lambda v: (False, "", ""),  # Placeholder — checked in _check_no_fills
-    },
     "fill_rate_low": {
         "severity": "WARNING",
         "field": "fill_rate_7d",
@@ -528,6 +524,9 @@ def _notify_new_alerts(breaches: list[dict]):
 def _send_notification(severity: str, message: str):
     """Send alert via macOS notification + Telegram (if configured)."""
     title = f"Polymarket {severity}"
+    # Escape for AppleScript string interpolation
+    safe_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+    safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
 
     # macOS notification (always)
     try:
@@ -535,7 +534,7 @@ def _send_notification(severity: str, message: str):
             [
                 "osascript",
                 "-e",
-                f'display notification "{message}" with title "{title}" sound name "Basso"',
+                f'display notification "{safe_msg}" with title "{safe_title}" sound name "Basso"',
             ],
             timeout=5,
             capture_output=True,
@@ -553,7 +552,7 @@ def _send_notification(severity: str, message: str):
             url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
             httpx.post(
                 url,
-                json={"chat_id": chat_id, "text": f"[{severity}] {message}", "parse_mode": "HTML"},
+                json={"chat_id": chat_id, "text": f"[{severity}] {message}"},
                 timeout=10,
             )
         except Exception:
@@ -632,7 +631,7 @@ def daily_pnl_snapshot(target_date: str | None = None):
                        (date, mode, city, side, lead_bucket,
                         orders_count, fills_count, cancels_count, rejects_count,
                         pnl_realized, win_count, loss_count)
-                       VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, '_ALL_', '_ALL_', '_ALL_', ?, ?, ?, ?, ?, ?, ?)""",
                     [target_date, mode] + list(agg),
                 )
 

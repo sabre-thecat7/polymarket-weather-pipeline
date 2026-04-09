@@ -203,7 +203,8 @@ class OMS:
                 return False
             return True
         except Exception:
-            return True  # fail-open
+            log.warning("OMS: trade_enabled check failed for %s — blocking (fail-closed)", city)
+            return False  # fail-closed: block orders when DB unreachable
         finally:
             if conn:
                 conn.close()

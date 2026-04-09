@@ -487,6 +487,7 @@ async def trainer_loop(redis, bus, model_server=None):
         from v2 import config as v2cfg
 
         now = datetime.now(timezone.utc)
+        is_post_wu = now.hour >= 8  # WU collector runs at 08:00 UTC
 
         is_retrain_day = now.weekday() == _XGB_RETRAIN_DAY
 
@@ -503,7 +504,6 @@ async def trainer_loop(redis, bus, model_server=None):
                     last_xgb_retrain = now
 
             # ── XGB: daily warm-start (Mon-Sat, after WU ~08:00 UTC) ──
-            is_post_wu = now.hour >= 8  # WU collector runs at 08:00 UTC
             is_warmstart_day = not is_retrain_day  # Mon-Sat only
             already_warmstarted_today = (
                 last_xgb_retrain is not None and last_xgb_retrain.date() == now.date()
