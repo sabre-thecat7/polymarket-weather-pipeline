@@ -68,6 +68,64 @@
         </div>
     </div>
 
+    <!-- OPS Metrics Panel -->
+    <div id="ops-panel" class="mb-3 p-3 rounded-lg border text-sm font-mono" style="border-color:#252547; background:#1a1a2e;">
+        <div class="flex justify-between items-center cursor-pointer" onclick="document.getElementById('ops-body').classList.toggle('hidden')">
+            <span class="font-bold text-slate-300">System Health</span>
+            <div class="flex items-center gap-3">
+                <span id="ops-alerts-badge" class="text-xs hidden px-2 py-0.5 rounded" style="background:#dc2626;">0 alerts</span>
+                <span class="text-xs text-slate-500">click to expand</span>
+            </div>
+        </div>
+        <div id="ops-body" class="hidden mt-3">
+            <!-- Active Alerts -->
+            <div id="ops-alerts-list" class="mb-3"></div>
+            <!-- Sparkline Grid -->
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <div class="p-2 rounded" style="background:#0d1117;">
+                    <div class="text-slate-500 mb-1">Signals / 15m</div>
+                    <canvas id="spark-signals" height="30"></canvas>
+                    <div id="spark-signals-val" class="text-white mt-1"></div>
+                </div>
+                <div class="p-2 rounded" style="background:#0d1117;">
+                    <div class="text-slate-500 mb-1">Live Positions</div>
+                    <canvas id="spark-positions" height="30"></canvas>
+                    <div id="spark-positions-val" class="text-white mt-1"></div>
+                </div>
+                <div class="p-2 rounded" style="background:#0d1117;">
+                    <div class="text-slate-500 mb-1">Daily P&L (live)</div>
+                    <canvas id="spark-pnl" height="30"></canvas>
+                    <div id="spark-pnl-val" class="text-white mt-1"></div>
+                </div>
+                <div class="p-2 rounded" style="background:#0d1117;">
+                    <div class="text-slate-500 mb-1">Fill Rate (7d)</div>
+                    <canvas id="spark-fillrate" height="30"></canvas>
+                    <div id="spark-fillrate-val" class="text-white mt-1"></div>
+                </div>
+                <div class="p-2 rounded" style="background:#0d1117;">
+                    <div class="text-slate-500 mb-1">Heartbeat (s)</div>
+                    <canvas id="spark-heartbeat" height="30"></canvas>
+                    <div id="spark-heartbeat-val" class="text-white mt-1"></div>
+                </div>
+                <div class="p-2 rounded" style="background:#0d1117;">
+                    <div class="text-slate-500 mb-1">Forecast Age (s)</div>
+                    <canvas id="spark-forecast" height="30"></canvas>
+                    <div id="spark-forecast-val" class="text-white mt-1"></div>
+                </div>
+                <div class="p-2 rounded" style="background:#0d1117;">
+                    <div class="text-slate-500 mb-1">CLOB Errors</div>
+                    <canvas id="spark-clob" height="30"></canvas>
+                    <div id="spark-clob-val" class="text-white mt-1"></div>
+                </div>
+                <div class="p-2 rounded" style="background:#0d1117;">
+                    <div class="text-slate-500 mb-1">Loss Cap %</div>
+                    <canvas id="spark-losscap" height="30"></canvas>
+                    <div id="spark-losscap-val" class="text-white mt-1"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Header -->
     <div class="flex justify-between items-center mb-6">
         <div>
@@ -1649,11 +1707,93 @@
         }
     }
 
+    // ── OPS Metrics Sparklines ──────────────────────────────────
+    function drawSparkline(canvasId, data, color = '#58a6ff') {
+        const canvas = document.getElementById(canvasId);
+        if (!canvas || !data.length) return;
+        const ctx = canvas.getContext('2d');
+        const w = canvas.parentElement.clientWidth - 16;
+        canvas.width = w;
+        ctx.clearRect(0, 0, w, 30);
+        const min = Math.min(...data);
+        const max = Math.max(...data);
+        const range = max - min || 1;
+        ctx.beginPath();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.5;
+        data.forEach((v, i) => {
+            const x = (i / (data.length - 1)) * w;
+            const y = 28 - ((v - min) / range) * 26;
+            i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+    }
+
+    async function loadOpsMetrics() {
+        try {
+            const r = await fetch('/api/ops-metrics?hours=24');
+            const data = await r.json();
+            if (!data.length) return;
+
+            const last = data[data.length - 1];
+
+            // Sparklines
+            drawSparkline('spark-signals', data.map(d => d.signals_15m || 0), '#58a6ff');
+            drawSparkline('spark-positions', data.map(d => d.open_positions_live || 0), '#a78bfa');
+            drawSparkline('spark-pnl', data.map(d => d.daily_pnl_live || 0), last.daily_pnl_live >= 0 ? '#34d399' : '#f87171');
+            drawSparkline('spark-fillrate', data.map(d => d.fill_rate_7d || 0), '#fbbf24');
+            drawSparkline('spark-heartbeat', data.map(d => d.heartbeat_age_s || 0), last.heartbeat_age_s > 120 ? '#f87171' : '#34d399');
+            drawSparkline('spark-forecast', data.map(d => d.forecast_age_max_s || 0), '#38bdf8');
+            drawSparkline('spark-clob', data.map(d => d.clob_errors_today || 0), '#fb923c');
+            drawSparkline('spark-losscap', data.map(d => d.loss_cap_pct || 0), last.loss_cap_pct > 80 ? '#f87171' : '#34d399');
+
+            // Current values
+            document.getElementById('spark-signals-val').textContent = last.signals_15m || 0;
+            document.getElementById('spark-positions-val').textContent = last.open_positions_live || 0;
+            document.getElementById('spark-pnl-val').textContent = '$' + (last.daily_pnl_live || 0).toFixed(2);
+            document.getElementById('spark-fillrate-val').textContent = (last.fill_rate_7d || 0).toFixed(0) + '%';
+            document.getElementById('spark-heartbeat-val').textContent = (last.heartbeat_age_s || 0).toFixed(0) + 's';
+            document.getElementById('spark-forecast-val').textContent = (last.forecast_age_max_s / 60 || 0).toFixed(0) + 'min';
+            document.getElementById('spark-clob-val').textContent = last.clob_errors_today || 0;
+            document.getElementById('spark-losscap-val').textContent = (last.loss_cap_pct || 0).toFixed(0) + '%';
+        } catch(e) { /* ops metrics not yet populated */ }
+    }
+
+    async function loadOpsAlerts() {
+        try {
+            const r = await fetch('/api/ops-alerts');
+            const alerts = await r.json();
+            const active = alerts.filter(a => a.status === 'active');
+            const badge = document.getElementById('ops-alerts-badge');
+            const list = document.getElementById('ops-alerts-list');
+
+            if (active.length > 0) {
+                badge.classList.remove('hidden');
+                badge.textContent = active.length + ' alert' + (active.length > 1 ? 's' : '');
+                badge.style.background = active.some(a => a.severity === 'CRITICAL') ? '#dc2626' : '#f59e0b';
+                list.innerHTML = active.map(a =>
+                    `<div class="p-2 mb-1 rounded text-xs" style="background:${a.severity === 'CRITICAL' ? '#450a0a' : '#451a03'}; border:1px solid ${a.severity === 'CRITICAL' ? '#dc2626' : '#f59e0b'};">
+                        <span class="font-bold" style="color:${a.severity === 'CRITICAL' ? '#f87171' : '#fbbf24'}">${a.severity}</span>
+                        <span class="text-slate-300 ml-2">${a.message}</span>
+                        <span class="text-slate-500 ml-2">${a.created_at?.substring(11, 16) || ''} UTC</span>
+                    </div>`
+                ).join('');
+            } else {
+                badge.classList.add('hidden');
+                list.innerHTML = '<div class="text-xs text-slate-500">No active alerts</div>';
+            }
+        } catch(e) { /* ops alerts not yet populated */ }
+    }
+
     // Initial load + auto-refresh every 30s
     refresh();
     loadHealth();
+    loadOpsMetrics();
+    loadOpsAlerts();
     setInterval(refresh, 30000);
     setInterval(loadHealth, 30000);
+    setInterval(loadOpsMetrics, 60000);  // OPS metrics refresh every 60s
+    setInterval(loadOpsAlerts, 30000);
     </script>
 </body>
 </html>

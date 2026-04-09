@@ -639,6 +639,20 @@ async def trainer_loop(redis, bus, model_server=None):
         except Exception:
             log.warning("NWS CLI collection failed (non-fatal)", exc_info=True)
 
+        # ── Daily P&L snapshot (once per day, after WU data) ──
+        if is_post_wu:
+            try:
+                if (
+                    not hasattr(trainer_loop, "_last_pnl_snapshot")
+                    or trainer_loop._last_pnl_snapshot.date() != now.date()
+                ):
+                    from v2.ops_monitor import daily_pnl_snapshot
+
+                    await asyncio.to_thread(daily_pnl_snapshot)
+                    trainer_loop._last_pnl_snapshot = now
+            except Exception:
+                log.warning("Daily P&L snapshot failed (non-fatal)", exc_info=True)
+
         # ── WAL checkpoint: prevent WAL bloat (was 104GB from duplicate processes) ──
         try:
             from db_router import get_conn as _get_conn

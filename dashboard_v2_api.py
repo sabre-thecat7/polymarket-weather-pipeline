@@ -1954,3 +1954,130 @@ async def live_health(mode: str = "live"):
         },
         "checks": checks,
     }
+
+
+# ── OPS Observability Endpoints ───────────────────────────────────
+
+
+@app.get("/api/ops-metrics")
+async def ops_metrics(hours: int = 24):
+    """Time series of operational metrics for sparklines."""
+    conn = None
+    try:
+        conn = _get_db()
+        cutoff = (
+            datetime.now(timezone.utc) - __import__("datetime").timedelta(hours=hours)
+        ).isoformat()
+        rows = conn.execute(
+            """SELECT ts, heartbeat_age_s, redis_ok, signals_15m, orders_15m,
+                      fills_15m, cancels_15m, rejects_15m,
+                      open_positions_dry, open_positions_live,
+                      daily_pnl_dry, daily_pnl_live, cumulative_pnl_live,
+                      forecast_age_max_s, station_age_max_s, market_snapshot_age_s,
+                      fill_rate_7d, avg_slippage_7d, clob_errors_today,
+                      wallet_usdc, bankroll_live, loss_cap_pct
+               FROM ops_metrics WHERE ts > ? ORDER BY ts""",
+            [cutoff],
+        ).fetchall()
+        cols = [
+            "ts",
+            "heartbeat_age_s",
+            "redis_ok",
+            "signals_15m",
+            "orders_15m",
+            "fills_15m",
+            "cancels_15m",
+            "rejects_15m",
+            "open_positions_dry",
+            "open_positions_live",
+            "daily_pnl_dry",
+            "daily_pnl_live",
+            "cumulative_pnl_live",
+            "forecast_age_max_s",
+            "station_age_max_s",
+            "market_snapshot_age_s",
+            "fill_rate_7d",
+            "avg_slippage_7d",
+            "clob_errors_today",
+            "wallet_usdc",
+            "bankroll_live",
+            "loss_cap_pct",
+        ]
+        return [dict(zip(cols, r)) for r in rows]
+    except Exception:
+        return []
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.get("/api/ops-alerts")
+async def ops_alerts():
+    """Active and recent alerts."""
+    conn = None
+    try:
+        conn = _get_db()
+        rows = conn.execute(
+            """SELECT id, alert_key, severity, message, detail, created_at, resolved_at, status
+               FROM ops_alerts
+               WHERE status = 'active'
+                  OR resolved_at > datetime('now', '-24 hours')
+               ORDER BY created_at DESC
+               LIMIT 50""",
+        ).fetchall()
+        cols = [
+            "id",
+            "alert_key",
+            "severity",
+            "message",
+            "detail",
+            "created_at",
+            "resolved_at",
+            "status",
+        ]
+        return [dict(zip(cols, r)) for r in rows]
+    except Exception:
+        return []
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.get("/api/pnl-daily")
+async def pnl_daily(mode: str = "live", days: int = 30):
+    """Daily P&L snapshots for equity curve."""
+    conn = None
+    try:
+        conn = _get_db()
+        cutoff = (
+            datetime.now(timezone.utc) - __import__("datetime").timedelta(days=days)
+        ).strftime("%Y-%m-%d")
+        rows = conn.execute(
+            """SELECT date, mode, city, side, lead_bucket,
+                      orders_count, fills_count, cancels_count, rejects_count,
+                      pnl_realized, win_count, loss_count
+               FROM pnl_daily
+               WHERE mode = ? AND date >= ?
+               ORDER BY date, city""",
+            [mode, cutoff],
+        ).fetchall()
+        cols = [
+            "date",
+            "mode",
+            "city",
+            "side",
+            "lead_bucket",
+            "orders_count",
+            "fills_count",
+            "cancels_count",
+            "rejects_count",
+            "pnl_realized",
+            "win_count",
+            "loss_count",
+        ]
+        return [dict(zip(cols, r)) for r in rows]
+    except Exception:
+        return []
+    finally:
+        if conn:
+            conn.close()
