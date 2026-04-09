@@ -1019,6 +1019,14 @@ class OMS:
                 # Any fill creates a position (was 0.9 — missed partial fills)
                 fill_ratio = size_matched / order_shares if order_shares > 0 else 0
 
+                if size_matched > order_shares * 1.05 and order_shares > 0:
+                    log.warning(
+                        "Fill monitor: order %d OVERFILL (%.1f matched vs %.1f ordered)",
+                        order_id,
+                        size_matched,
+                        order_shares,
+                    )
+
                 if size_matched > 0:
                     # FILLED — record fill and create position
                     if current_status != OrderState.FILLED:

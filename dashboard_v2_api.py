@@ -266,10 +266,9 @@ async def summary(mode: str = "dry"):
                     bbo = r.hgetall(f"pm:prices:{tok_id}")
                     if bbo:
                         bid = float(bbo.get("best_bid", bbo.get(b"best_bid", 0)) or 0)
-                        if bid > 0:
-                            cp = bid  # Mark at bid (realizable value)
+                        cp = bid  # Mark at bid (realizable value, 0 if no buyers)
 
-                # Fallback: market snapshot YES probability
+                # Fallback: market snapshot YES probability (only if no BBO at all)
                 if cp is None:
                     market_key = v2cfg.KEY_MARKET.format(
                         city=orow["city"], date=orow["market_date"]

@@ -190,6 +190,10 @@ class PositionManager:
         Deduplicates: if a position already exists for this order_id + mode, returns
         the existing position ID instead of creating a duplicate.
         """
+        if order.get("id") is None:
+            log.error("create_position called with order_id=None — aborting")
+            return None
+
         segment = classify_exit_segment(
             side=order.get("side", ""),
             edge=order.get("edge", 0),

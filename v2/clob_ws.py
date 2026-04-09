@@ -383,6 +383,15 @@ class ClobWebsocket:
         except Exception:
             log.warning("Failed to write market resolution for %s", condition_id)
 
+        # Clear stale BBO price keys for resolved tokens — prevents dashboard
+        # from showing misleading unrealized P&L after resolution
+        for tok in data.get("assets_ids", []):
+            if tok:
+                try:
+                    await self.redis.delete(f"pm:prices:{tok}")
+                except Exception:
+                    pass
+
     def _apply_book_delta(self, asset_id: str, price: str, size: str, side: str):
         """Apply a price_change delta to the in-memory book.
 
