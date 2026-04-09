@@ -228,7 +228,11 @@ class AsyncForecastCollector(AsyncCollector):
                     by_date[valid_date] = {}
                 by_date[valid_date][model] = str(temp)
 
+        from datetime import datetime, timezone
+
+        now_ts = datetime.now(timezone.utc).isoformat()
         for valid_date, models in by_date.items():
+            models["ts"] = now_ts  # H1: staleness check needs this field
             key = v2cfg.KEY_FORECASTS.format(city=city, date=valid_date)
             await redis.hset(key, mapping=models)
             await redis.expire(key, v2cfg.TTL_FORECASTS)

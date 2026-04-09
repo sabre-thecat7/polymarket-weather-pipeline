@@ -59,9 +59,10 @@ def _cleanup_stale_orders():
         now = datetime.now(timezone.utc).isoformat()
 
         stale_statuses = ("new", "sent", "acked")
+        # M8: Skip live orders — reconcile_clob_on_startup handles those AFTER this
         cursor = conn.execute(
             f"SELECT id, city, market_date, bucket, side, status, mode FROM v2_orders "
-            f"WHERE status IN ({','.join('?' for _ in stale_statuses)})",
+            f"WHERE status IN ({','.join('?' for _ in stale_statuses)}) AND mode != 'live'",
             stale_statuses,
         )
         stale = cursor.fetchall()

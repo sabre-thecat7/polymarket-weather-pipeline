@@ -1039,7 +1039,7 @@ class SignalEngine:
                             }
                         )
                     except Exception:
-                        log.debug("Dry OMS dispatch failed: %s %s", city, s["bucket"])
+                        log.warning("Dry OMS dispatch failed: %s %s", city, s["bucket"])
 
             # Log shadow signals (registry-driven, for comparison monitoring)
             # Shadow skips budget/dedup gates — logs best signals for offline analysis

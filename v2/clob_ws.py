@@ -516,16 +516,19 @@ async def position_price_poller(redis, interval: int = 60):
 
     log.info("Position price poller started (interval=%ds)", interval)
 
+    def _get_open_tokens():
+        conn = get_conn("trading")
+        try:
+            return conn.execute(
+                """SELECT DISTINCT clob_token_id FROM v2_positions
+                   WHERE status='open' AND clob_token_id IS NOT NULL"""
+            ).fetchall()
+        finally:
+            conn.close()
+
     while True:
         try:
-            conn = get_conn("trading")
-            try:
-                tokens = conn.execute(
-                    """SELECT DISTINCT clob_token_id FROM v2_positions
-                       WHERE status='open' AND clob_token_id IS NOT NULL"""
-                ).fetchall()
-            finally:
-                conn.close()
+            tokens = await asyncio.to_thread(_get_open_tokens)
 
             if not tokens:
                 await asyncio.sleep(interval)
