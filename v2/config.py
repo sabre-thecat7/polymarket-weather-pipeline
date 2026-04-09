@@ -63,15 +63,21 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # ── Live mode constraints ────────────────────────────────────────────
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
-# Top 5 grind cities: 2 US (NO grind) + 3 INTL (NO grind + lotto upside).
-# $500/5 = $100/city = $12.50/signal. Scale to 10 when bankroll > $2K.
+# Top 10 by dry-run P&L: 3 US + 7 INTL. $1K/10 = $100/city = $12.50/signal.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
 _DEFAULT_LIVE_CITIES = {
-    "NYC",  # US — NO PF 3.50, 73% WR (n=59)
-    "Dallas",  # US — NO PF 7.07, 76% WR (n=66)
-    "Warsaw",  # EU — NO PF 1.97, 78% WR (n=54)
-    "Taipei",  # Asia — NO PF 1.46, 82% WR (n=73), YES PF 2.31
-    "Istanbul",  # ME — NO PF 13.84, 93% WR (n=29), YES PF 6.45
+    # US (3)
+    "NYC",  # +$31 dry PnL, 49% WR — NO grind
+    "Dallas",  # -$4 dry PnL, 48% WR — NO grind
+    "Toronto",  # +$70 dry PnL, 61% WR — steady
+    # INTL (7)
+    "Istanbul",  # +$678 dry PnL, 62% WR — top performer
+    "Taipei",  # +$313 dry PnL, 70% WR — strong
+    "Wuhan",  # +$288 dry PnL, 69% WR — strong
+    "Shanghai",  # +$280 dry PnL, 69% WR — strong
+    "Hong Kong",  # +$251 dry PnL, 61% WR — strong
+    "Mexico City",  # +$96 dry PnL, 76% WR — highest WR
+    "Warsaw",  # -$13 dry PnL, 72% WR — high WR, small neg
 }
 V2_LIVE_CITIES: set[str] = (
     {c.strip() for c in _live_cities_env.split(",") if c.strip()}

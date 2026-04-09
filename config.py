@@ -22,12 +22,12 @@ BANKROLL = 5_000.0  # Strategy J clean slate (was $2,500, raised Apr 6)
 
 # ── V1 Live trading config (DEPRECATED — V2 uses v2/config.py) ────
 # Kept for V1 autoexec.py / equity.py backward compat. Do not use for V2.
-LIVE_BANKROLL_START = 500.0  # $500 T1 cities (10 cities, compounding)
+LIVE_BANKROLL_START = 1_000.0  # $1K, 10 cities, compounding (was $500/5 cities)
 LIVE_COMPOUNDING = True
 LIVE_MAX_EXPOSURE = 0.80
 LIVE_DAILY_LOSS_PCT = 0.08
 LIVE_MAX_LEAD_HOURS = 24
-LIVE_EXCLUDED_CITIES = {"Hong Kong"}
+LIVE_EXCLUDED_CITIES = set()  # All 10 live cities enabled (was {"Hong Kong"})
 LIVE_AVOID_HOURS_ET = [11, 15, 17, 23]  # Skip live signal gen at these ET hours (PF < 1.0)
 
 # Hours-to-peak gate: block orders placed too close to peak temperature.

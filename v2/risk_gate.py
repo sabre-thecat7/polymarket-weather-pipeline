@@ -33,8 +33,11 @@ MAX_OPEN_POSITIONS = (
 MAX_DATA_AGE_S = 300  # Stale data threshold (5 min — sync bridge runs every 60s)
 
 # Bid/ask spread thresholds
-SPREAD_HARD_BLOCK = 0.10  # >10% of price → hard block
-SPREAD_HALF_SIZE = 0.05  # 5-10% → 50% size
+# We use GTC limit orders (passive), so wide spreads are less dangerous —
+# we post at our price and wait. Only block truly broken markets (>90%).
+SPREAD_HARD_BLOCK = 0.90  # >90% → hard block (broken market / no liquidity)
+SPREAD_HALF_SIZE = 0.15  # 15-90% → 50% size (thin but tradeable)
+SPREAD_QUARTER_SIZE = 0.30  # >30% → 25% size (very thin, small probe only)
 
 # Ensemble spread sizing (continuous scale, native units °F)
 # °C cities: thresholds scaled by 5/9
@@ -201,9 +204,12 @@ def check_max_positions(db_path: str = None, mode: str = "dry") -> tuple[bool, s
 def check_bid_ask_spread(bid: float, ask: float, entry_price: float) -> tuple[bool, str, float]:
     """Check bid/ask spread. Returns (passed, reason, size_multiplier).
 
-    - Spread > 10% of price → hard block
-    - Spread 5-10% → 50% size (returns multiplier 0.5)
-    - Spread < 5% → full size (returns multiplier 1.0)
+    GTC limit orders post passively — wide spreads mean we wait longer, not worse fills.
+    Only block truly broken markets (>90%). Scale size down for thin markets.
+    - Spread > 90% → hard block (no real market)
+    - Spread 30-90% → 25% size (very thin, small probe)
+    - Spread 15-30% → 50% size (thin but tradeable)
+    - Spread < 15% → full size
     """
     if entry_price <= 0 or bid <= 0 or ask <= 0:
         return True, "", 1.0  # No spread data available — allow
@@ -213,7 +219,7 @@ def check_bid_ask_spread(bid: float, ask: float, entry_price: float) -> tuple[bo
 
     if spread_pct > SPREAD_HARD_BLOCK:
         log.warning(
-            "RISK GATE: bid/ask spread too wide (%.1f%% > %.0f%%) bid=%.3f ask=%.3f — blocking",
+            "RISK GATE: bid/ask spread broken (%.1f%% > %.0f%%) bid=%.3f ask=%.3f — blocking",
             spread_pct * 100,
             SPREAD_HARD_BLOCK * 100,
             bid,
@@ -221,9 +227,16 @@ def check_bid_ask_spread(bid: float, ask: float, entry_price: float) -> tuple[bo
         )
         return False, f"spread_wide: {spread_pct:.1%} > {SPREAD_HARD_BLOCK:.0%}", 0.0
 
+    if spread_pct > SPREAD_QUARTER_SIZE:
+        log.info(
+            "RISK GATE: bid/ask spread very thin (%.1f%%) — quarter size",
+            spread_pct * 100,
+        )
+        return True, "", 0.25
+
     if spread_pct > SPREAD_HALF_SIZE:
         log.info(
-            "RISK GATE: bid/ask spread moderate (%.1f%%) — half size",
+            "RISK GATE: bid/ask spread thin (%.1f%%) — half size",
             spread_pct * 100,
         )
         return True, "", 0.5
