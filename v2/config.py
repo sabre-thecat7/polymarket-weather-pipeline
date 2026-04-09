@@ -60,6 +60,14 @@ DRY_EPOCH_DATE = "2026-04-07"
 V2_TRADE_MODE = os.environ.get("V2_TRADE_MODE", "dry")  # "dry" or "live"
 V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # True/False
 
+# ── Live mode constraints ────────────────────────────────────────────
+# City whitelist for live orders. Empty = all cities (dry mode ignores this).
+# Comma-separated env var or hardcoded list. Only these cities generate live orders.
+_live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
+V2_LIVE_CITIES: set[str] = set(_live_cities_env.split(",")) if _live_cities_env else set()
+# Max lead hours for live (D-1 only = 24h, D-0+D-1 = 48h)
+V2_LIVE_MAX_LEAD_HOURS = int(os.environ.get("V2_LIVE_MAX_LEAD_HOURS", "36"))
+
 # ── TP execution toggle ───────────────────────────────────────────
 # When False: ExitMonitor still tracks activations + trail_peak (shadow data)
 # but does NOT execute partial sells. Positions hold to binary resolution.

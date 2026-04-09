@@ -350,6 +350,14 @@ class OMS:
         entry_price = signal.get("price", 0)
         size = signal.get("size_usd", 0)
         city = signal.get("city", "")
+        lead_hours = signal.get("lead_hours", 0)
+
+        # Live mode city + lead whitelist
+        if self.mode == "live":
+            if v2cfg.V2_LIVE_CITIES and city not in v2cfg.V2_LIVE_CITIES:
+                return None  # Not in live whitelist — skip silently (dry mode still processes)
+            if lead_hours > v2cfg.V2_LIVE_MAX_LEAD_HOURS:
+                return None  # Beyond live lead limit
 
         # trade_enabled check — respect dashboard toggle (calibration_state.trade_enabled)
         if not self._is_trade_enabled(city):
