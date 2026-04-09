@@ -63,15 +63,15 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # ── Live mode constraints ────────────────────────────────────────────
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
-# Top 5 T1 cities by P&L (PF>=1.5, n>=20). $500/5 = $100/city = $12.50/signal.
-# Scale to 10 cities when bankroll compounds past $2K.
+# Top 5 grind cities: 2 US (NO grind) + 3 INTL (NO grind + lotto upside).
+# $500/5 = $100/city = $12.50/signal. Scale to 10 when bankroll > $2K.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
 _DEFAULT_LIVE_CITIES = {
-    "NYC",
-    "Dallas",
-    "Chicago",
-    "Miami",
-    "Wellington",
+    "NYC",  # US — NO PF 3.50, 73% WR (n=59)
+    "Dallas",  # US — NO PF 7.07, 76% WR (n=66)
+    "Warsaw",  # EU — NO PF 1.97, 78% WR (n=54)
+    "Taipei",  # Asia — NO PF 1.46, 82% WR (n=73), YES PF 2.31
+    "Istanbul",  # ME — NO PF 13.84, 93% WR (n=29), YES PF 6.45
 }
 V2_LIVE_CITIES: set[str] = (
     set(_live_cities_env.split(",")) if _live_cities_env else _DEFAULT_LIVE_CITIES
