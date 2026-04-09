@@ -1,0 +1,225 @@
+"""Tests for v2/ops_monitor.py — metrics collection, thresholds, alerting."""
+
+import sqlite3
+from unittest.mock import patch
+
+import pytest
+
+from v2.ops_monitor import (
+    _persist_metrics,
+    _upsert_alerts,
+    check_thresholds,
+    collect_metrics,
+    ensure_ops_tables,
+)
+
+
+@pytest.fixture
+def ops_db(tmp_path):
+    """Create a temporary trading DB with ops + v2 tables.
+
+    Returns (db_path, patcher) — patcher is a context manager that patches get_conn
+    to return connections to the temp DB.
+    """
+    db_path = str(tmp_path / "trading.db")
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    # Minimal v2 tables for metric queries
+    conn.execute("""
+        CREATE TABLE v2_signals (
+            id INTEGER PRIMARY KEY, ts TEXT, city TEXT, signal_source TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY, created_at TEXT, status TEXT, mode TEXT,
+            city TEXT, market_date TEXT, bucket TEXT, side TEXT, price REAL,
+            size_usd REAL, lead_hours INTEGER, signal_source TEXT,
+            clob_order_id TEXT, simulated_fill_price REAL, latency_ms REAL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY, order_id INTEGER, city TEXT, market_date TEXT,
+            bucket TEXT, side TEXT, entry_price REAL, shares REAL, cost_basis REAL,
+            status TEXT, mode TEXT, pnl REAL, exit_ts TEXT, created_at TEXT, updated_at TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+    def _make_conn(*args, **kwargs):
+        c = sqlite3.connect(db_path)
+        c.execute("PRAGMA busy_timeout=5000")
+        return c
+
+    # Patch get_conn globally for the module and create tables
+    with patch("v2.ops_monitor.get_conn", side_effect=_make_conn):
+        ensure_ops_tables()
+
+    return db_path, _make_conn
+
+
+class TestSchema:
+    def test_ensure_ops_tables_creates_all(self, ops_db):
+        db_path, make_conn = ops_db
+        conn = make_conn()
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "ops_metrics" in tables
+        assert "ops_alerts" in tables
+        assert "pnl_daily" in tables
+        conn.close()
+
+    def test_ensure_ops_tables_idempotent(self, ops_db):
+        """Calling ensure_ops_tables twice doesn't crash."""
+        _, make_conn = ops_db
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            ensure_ops_tables()
+        conn = make_conn()
+        count = conn.execute("SELECT COUNT(*) FROM ops_metrics").fetchone()[0]
+        assert count == 0
+        conn.close()
+
+
+class TestPersistMetrics:
+    def test_persist_and_read(self, ops_db):
+        _, make_conn = ops_db
+        metrics = {
+            "ts": "2026-04-09T12:00:00+00:00",
+            "heartbeat_age_s": 15.0,
+            "redis_ok": 1,
+            "signals_15m": 500,
+            "orders_15m": 20,
+            "fills_15m": 3,
+            "cancels_15m": 10,
+            "rejects_15m": 7,
+            "open_positions_dry": 120,
+            "open_positions_live": 7,
+            "daily_pnl_dry": 50.0,
+            "daily_pnl_live": -10.0,
+            "cumulative_pnl_live": 25.0,
+            "fill_rate_7d": 18.0,
+            "avg_slippage_7d": 2.5,
+            "clob_errors_today": 3,
+            "bankroll_live": 500.0,
+            "loss_cap_pct": 10.0,
+        }
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            _persist_metrics(metrics)
+
+        conn = make_conn()
+        row = conn.execute(
+            "SELECT ts, signals_15m, open_positions_live FROM ops_metrics"
+        ).fetchone()
+        assert row[0] == "2026-04-09T12:00:00+00:00"
+        assert row[1] == 500
+        assert row[2] == 7
+        conn.close()
+
+
+class TestThresholds:
+    def test_heartbeat_stale_triggers(self):
+        metrics = {"heartbeat_age_s": 600.0, "redis_ok": 1}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "heartbeat_stale" in keys
+        assert breaches[0]["severity"] == "CRITICAL"
+
+    def test_heartbeat_fresh_no_trigger(self):
+        metrics = {"heartbeat_age_s": 15.0, "redis_ok": 1}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "heartbeat_stale" not in keys
+
+    def test_redis_down_triggers(self):
+        metrics = {"redis_ok": 0}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "redis_down" in keys
+
+    def test_loss_cap_triggers_at_80pct(self):
+        metrics = {"loss_cap_pct": 85.0}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "daily_loss_cap" in keys
+
+    def test_loss_cap_ok_at_50pct(self):
+        metrics = {"loss_cap_pct": 50.0}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "daily_loss_cap" not in keys
+
+    def test_none_values_skip_gracefully(self):
+        metrics = {"heartbeat_age_s": None, "redis_ok": None, "fill_rate_7d": None}
+        breaches = check_thresholds(metrics)
+        assert len(breaches) == 0
+
+    def test_multiple_breaches(self):
+        metrics = {
+            "heartbeat_age_s": 999.0,
+            "redis_ok": 0,
+            "loss_cap_pct": 90.0,
+            "forecast_age_max_s": 20000.0,
+        }
+        breaches = check_thresholds(metrics)
+        assert len(breaches) == 4
+
+
+class TestAlertUpsert:
+    def test_create_and_resolve(self, ops_db):
+        _, make_conn = ops_db
+
+        # Create alert
+        breaches = [
+            {"alert_key": "test_alert", "severity": "WARNING", "message": "test", "detail": ""}
+        ]
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            _upsert_alerts(breaches)
+
+        conn = make_conn()
+        active = conn.execute("SELECT COUNT(*) FROM ops_alerts WHERE status='active'").fetchone()[0]
+        assert active == 1
+        conn.close()
+
+        # Resolve (no breaches)
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            _upsert_alerts([])
+
+        conn2 = make_conn()
+        resolved = conn2.execute(
+            "SELECT COUNT(*) FROM ops_alerts WHERE status='resolved'"
+        ).fetchone()[0]
+        assert resolved == 1
+        conn2.close()
+
+    def test_no_duplicate_alerts(self, ops_db):
+        _, make_conn = ops_db
+        breaches = [{"alert_key": "dup_test", "severity": "CRITICAL", "message": "x", "detail": ""}]
+
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            _upsert_alerts(breaches)
+            _upsert_alerts(breaches)  # Same breach again
+
+        conn = make_conn()
+        total = conn.execute(
+            "SELECT COUNT(*) FROM ops_alerts WHERE alert_key='dup_test' AND status='active'"
+        ).fetchone()[0]
+        assert total == 1  # Not duplicated
+        conn.close()
+
+
+class TestCollectMetrics:
+    @pytest.mark.asyncio
+    async def test_collect_with_no_redis(self, ops_db):
+        """collect_metrics handles redis=None gracefully."""
+        _, make_conn = ops_db
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            with patch("v2.bankroll.effective_bankroll", return_value=500.0):
+                metrics = await collect_metrics(redis=None)
+
+        assert "ts" in metrics
+        assert metrics["redis_ok"] == 0
+        assert metrics.get("signals_15m", 0) == 0

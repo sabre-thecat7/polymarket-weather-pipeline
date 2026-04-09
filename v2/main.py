@@ -582,6 +582,11 @@ async def main(
         tasks.append(asyncio.create_task(exit_monitor.run(), name="exit_monitor"))
         tasks.append(asyncio.create_task(bbo_logger.run(), name="bbo_logger"))
 
+    # OPS observability — metrics collection + alerting (15min cycle)
+    from v2.ops_monitor import ops_metrics_loop
+
+    tasks.append(asyncio.create_task(ops_metrics_loop(redis=redis), name="ops_monitor"))
+
     log.info(
         "V2 running: %d tasks (%s)",
         len(tasks),
@@ -658,6 +663,7 @@ async def main(
         task_factories["fill_monitor"] = lambda: oms.fill_monitor_loop()
     if mm_loop_instance:
         task_factories["mm_loop"] = lambda: mm_loop_instance.run()
+    task_factories["ops_monitor"] = lambda: ops_metrics_loop(redis=redis)
 
     try:
         # Supervise tasks: restart crashed ones, exit on shutdown signal

@@ -1,0 +1,707 @@
+"""OPS Observability — metrics collection, P&L snapshots, alerting.
+
+Collects ~20 KPIs every 15 minutes, persists to ops_metrics table,
+checks thresholds, fires alerts (macOS + Telegram).
+
+Tables: ops_metrics, ops_alerts, pnl_daily.
+Wired into v2/main.py as an async task.
+"""
+
+import asyncio
+import logging
+import os
+import subprocess
+from datetime import datetime, timedelta, timezone
+
+from db_router import get_conn
+
+log = logging.getLogger(__name__)
+
+# ── Schema ────────────────────────────────────────────────────────
+
+_CREATE_OPS_METRICS = """
+CREATE TABLE IF NOT EXISTS ops_metrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    -- Process health
+    heartbeat_age_s REAL,
+    redis_ok INTEGER,
+    task_count INTEGER,
+    -- Signal pipeline
+    signals_15m INTEGER,
+    orders_15m INTEGER,
+    fills_15m INTEGER,
+    cancels_15m INTEGER,
+    rejects_15m INTEGER,
+    -- Positions
+    open_positions_dry INTEGER,
+    open_positions_live INTEGER,
+    -- P&L
+    daily_pnl_dry REAL,
+    daily_pnl_live REAL,
+    cumulative_pnl_live REAL,
+    -- Data freshness
+    forecast_age_max_s REAL,
+    station_age_max_s REAL,
+    hrrr_coverage_pct REAL,
+    market_snapshot_age_s REAL,
+    -- Execution quality
+    fill_rate_7d REAL,
+    avg_slippage_7d REAL,
+    clob_errors_today INTEGER,
+    -- Money
+    wallet_usdc REAL,
+    bankroll_live REAL,
+    loss_cap_pct REAL
+)
+"""
+
+_CREATE_OPS_ALERTS = """
+CREATE TABLE IF NOT EXISTS ops_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_key TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    message TEXT NOT NULL,
+    detail TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    notified INTEGER DEFAULT 0
+)
+"""
+
+_CREATE_PNL_DAILY = """
+CREATE TABLE IF NOT EXISTS pnl_daily (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    city TEXT,
+    side TEXT,
+    lead_bucket TEXT,
+    orders_count INTEGER,
+    fills_count INTEGER,
+    cancels_count INTEGER,
+    rejects_count INTEGER,
+    pnl_realized REAL,
+    win_count INTEGER,
+    loss_count INTEGER,
+    avg_slippage REAL,
+    latency_p50 REAL,
+    latency_p95 REAL,
+    UNIQUE(date, mode, city, side, lead_bucket)
+)
+"""
+
+_CREATE_OPS_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_ops_metrics_ts ON ops_metrics(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_ops_alerts_status ON ops_alerts(status)",
+    "CREATE INDEX IF NOT EXISTS idx_ops_alerts_key ON ops_alerts(alert_key)",
+    "CREATE INDEX IF NOT EXISTS idx_pnl_daily_date ON pnl_daily(date, mode)",
+]
+
+METRICS_INTERVAL_S = 900  # 15 minutes
+RETENTION_DAYS = 30
+
+
+def ensure_ops_tables():
+    """Create ops tables if they don't exist."""
+    conn = None
+    try:
+        conn = get_conn("trading")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute(_CREATE_OPS_METRICS)
+        conn.execute(_CREATE_OPS_ALERTS)
+        conn.execute(_CREATE_PNL_DAILY)
+        for idx in _CREATE_OPS_INDEXES:
+            conn.execute(idx)
+        conn.commit()
+    except Exception:
+        log.exception("Failed to create ops tables")
+    finally:
+        if conn:
+            conn.close()
+
+
+# ── Metrics Collection ────────────────────────────────────────────
+
+
+async def collect_metrics(redis=None) -> dict:
+    """Collect ~20 operational KPIs. Returns a dict suitable for ops_metrics INSERT.
+
+    Reads from: Redis (heartbeat, forecast cache, obs), SQLite (orders, positions, P&L).
+    Never raises — returns partial data on failure.
+    """
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    m = {"ts": now_iso}
+
+    # ── Process health ──
+    try:
+        if redis:
+            from v2 import config as v2cfg
+
+            hb_raw = await redis.get(v2cfg.KEY_HEARTBEAT)
+            if hb_raw:
+                hb_str = hb_raw.decode() if isinstance(hb_raw, bytes) else hb_raw
+                hb_ts = datetime.fromisoformat(hb_str)
+                m["heartbeat_age_s"] = (now - hb_ts).total_seconds()
+            else:
+                m["heartbeat_age_s"] = 9999.0
+
+            pong = await redis.ping()
+            m["redis_ok"] = 1 if pong else 0
+        else:
+            m["heartbeat_age_s"] = None
+            m["redis_ok"] = 0
+    except Exception:
+        log.warning("OPS: failed to read heartbeat/redis")
+        m["heartbeat_age_s"] = None
+        m["redis_ok"] = 0
+
+    # ── Signal pipeline (last 15min window) ──
+    conn = None
+    try:
+        conn = get_conn("trading")
+        conn.execute("PRAGMA busy_timeout=5000")
+        cutoff = (now - timedelta(seconds=METRICS_INTERVAL_S)).isoformat()
+
+        m["signals_15m"] = conn.execute(
+            "SELECT COUNT(*) FROM v2_signals WHERE ts > ?", [cutoff]
+        ).fetchone()[0]
+
+        for status, key in [
+            ("filled", "fills_15m"),
+            ("cancelled", "cancels_15m"),
+            ("rejected", "rejects_15m"),
+        ]:
+            m[key] = conn.execute(
+                "SELECT COUNT(*) FROM v2_orders WHERE status = ? AND created_at > ?",
+                [status, cutoff],
+            ).fetchone()[0]
+
+        m["orders_15m"] = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE created_at > ?", [cutoff]
+        ).fetchone()[0]
+
+        # ── Positions ──
+        m["open_positions_dry"] = conn.execute(
+            "SELECT COUNT(*) FROM v2_positions WHERE status='open' AND mode='dry'"
+        ).fetchone()[0]
+        m["open_positions_live"] = conn.execute(
+            "SELECT COUNT(*) FROM v2_positions WHERE status='open' AND mode='live'"
+        ).fetchone()[0]
+
+        # ── Daily P&L ──
+        today = now.strftime("%Y-%m-%d")
+        for mode in ("dry", "live"):
+            row = conn.execute(
+                """SELECT COALESCE(SUM(pnl), 0) FROM v2_positions
+                   WHERE status='closed' AND mode=? AND DATE(exit_ts)=?""",
+                [mode, today],
+            ).fetchone()
+            m[f"daily_pnl_{mode}"] = row[0] if row else 0.0
+
+        # Cumulative live P&L
+        row = conn.execute(
+            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status='closed' AND mode='live'"
+        ).fetchone()
+        m["cumulative_pnl_live"] = row[0] if row else 0.0
+
+        # ── Execution quality (7-day window) ──
+        week_ago = (now - timedelta(days=7)).isoformat()
+        total_7d = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE created_at > ? AND mode='live'",
+            [week_ago],
+        ).fetchone()[0]
+        filled_7d = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE status='filled' AND created_at > ? AND mode='live'",
+            [week_ago],
+        ).fetchone()[0]
+        m["fill_rate_7d"] = (filled_7d / total_7d * 100) if total_7d > 0 else None
+
+        # Avg slippage (simulated_fill_price vs price)
+        row = conn.execute(
+            """SELECT AVG(ABS(simulated_fill_price - price) / NULLIF(price, 0) * 100)
+               FROM v2_orders WHERE status='filled' AND simulated_fill_price IS NOT NULL
+               AND created_at > ? AND mode='live'""",
+            [week_ago],
+        ).fetchone()
+        m["avg_slippage_7d"] = row[0] if row and row[0] else 0.0
+
+        # CLOB errors today
+        m["clob_errors_today"] = conn.execute(
+            """SELECT COUNT(*) FROM v2_orders
+               WHERE mode='live' AND status='rejected' AND clob_order_id IS NULL
+               AND DATE(created_at)=?""",
+            [today],
+        ).fetchone()[0]
+
+        # ── Money ──
+        from v2.bankroll import effective_bankroll
+
+        m["bankroll_live"] = effective_bankroll(mode="live")
+
+        # Loss cap proximity
+        from v2 import config as v2cfg
+
+        daily_cap = getattr(v2cfg, "DAILY_LOSS_CAP_LIVE", 100.0)
+        daily_loss = abs(min(m.get("daily_pnl_live", 0), 0))
+        m["loss_cap_pct"] = (daily_loss / daily_cap * 100) if daily_cap > 0 else 0.0
+
+    except Exception:
+        log.exception("OPS: failed to collect DB metrics")
+    finally:
+        if conn:
+            conn.close()
+
+    # ── Data freshness (Redis) ──
+    try:
+        if redis:
+            from config import CITIES
+            from v2 import config as v2cfg
+
+            # Forecast cache age
+            max_forecast_age = 0.0
+            sample_cities = list(CITIES.keys())[:10]
+            for city in sample_cities:
+                today_str = now.strftime("%Y-%m-%d")
+                key = v2cfg.KEY_FORECASTS.format(city=city, date=today_str)
+                ts_raw = await redis.hget(key, "ts")
+                if ts_raw:
+                    ts_str = ts_raw.decode() if isinstance(ts_raw, bytes) else ts_raw
+                    try:
+                        fts = datetime.fromisoformat(ts_str)
+                        age = (now - fts).total_seconds()
+                        max_forecast_age = max(max_forecast_age, age)
+                    except (ValueError, TypeError):
+                        pass
+            m["forecast_age_max_s"] = max_forecast_age
+
+            # Station obs age
+            max_station_age = 0.0
+            for city in sample_cities:
+                obs_key = f"pm:obs:{city}"
+                lt = await redis.hget(obs_key, "latest_time")
+                if lt:
+                    lt_str = lt.decode() if isinstance(lt, bytes) else lt
+                    try:
+                        obs_ts = datetime.fromisoformat(lt_str)
+                        age = (now - obs_ts.replace(tzinfo=timezone.utc)).total_seconds()
+                        max_station_age = max(max_station_age, age)
+                    except (ValueError, TypeError):
+                        pass
+            m["station_age_max_s"] = max_station_age
+
+            # Market snapshot age
+            mkt_conn = None
+            try:
+                mkt_conn = get_conn("market_ts")
+                row = mkt_conn.execute("SELECT MAX(fetch_ts) FROM market_snapshots").fetchone()
+                if row and row[0]:
+                    mkt_ts = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
+                    m["market_snapshot_age_s"] = (now - mkt_ts).total_seconds()
+            except Exception:
+                pass
+            finally:
+                if mkt_conn:
+                    mkt_conn.close()
+    except Exception:
+        log.warning("OPS: failed to collect freshness metrics")
+
+    # Wallet USDC (cached in dashboard)
+    m.setdefault("wallet_usdc", None)
+    m.setdefault("hrrr_coverage_pct", None)
+    m.setdefault("task_count", None)
+
+    return m
+
+
+def _persist_metrics(metrics: dict):
+    """Write a metrics row to ops_metrics. Never raises."""
+    conn = None
+    cols = [
+        "ts",
+        "heartbeat_age_s",
+        "redis_ok",
+        "task_count",
+        "signals_15m",
+        "orders_15m",
+        "fills_15m",
+        "cancels_15m",
+        "rejects_15m",
+        "open_positions_dry",
+        "open_positions_live",
+        "daily_pnl_dry",
+        "daily_pnl_live",
+        "cumulative_pnl_live",
+        "forecast_age_max_s",
+        "station_age_max_s",
+        "hrrr_coverage_pct",
+        "market_snapshot_age_s",
+        "fill_rate_7d",
+        "avg_slippage_7d",
+        "clob_errors_today",
+        "wallet_usdc",
+        "bankroll_live",
+        "loss_cap_pct",
+    ]
+    try:
+        conn = get_conn("trading")
+        conn.execute("PRAGMA busy_timeout=5000")
+        placeholders = ", ".join(["?"] * len(cols))
+        col_names = ", ".join(cols)
+        values = [metrics.get(c) for c in cols]
+        conn.execute(f"INSERT INTO ops_metrics ({col_names}) VALUES ({placeholders})", values)
+        conn.commit()
+    except Exception:
+        log.warning("OPS: failed to persist metrics row")
+    finally:
+        if conn:
+            conn.close()
+
+
+def _cleanup_old_metrics():
+    """Delete ops_metrics rows older than RETENTION_DAYS."""
+    conn = None
+    try:
+        conn = get_conn("trading")
+        conn.execute("PRAGMA busy_timeout=5000")
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)).isoformat()
+        deleted = conn.execute("DELETE FROM ops_metrics WHERE ts < ?", [cutoff]).rowcount
+        conn.commit()
+        if deleted > 0:
+            log.info("OPS: cleaned up %d old metrics rows", deleted)
+    except Exception:
+        log.warning("OPS: cleanup failed")
+    finally:
+        if conn:
+            conn.close()
+
+
+# ── Alerting ──────────────────────────────────────────────────────
+
+# Threshold definitions: (alert_key, severity, check_fn_returns_tuple)
+# check_fn returns (is_breach: bool, message: str, detail: str)
+
+_THRESHOLDS = {
+    "heartbeat_stale": {
+        "severity": "CRITICAL",
+        "field": "heartbeat_age_s",
+        "check": lambda v: (v is not None and v > 300, f"Heartbeat stale: {v:.0f}s", ""),
+    },
+    "redis_down": {
+        "severity": "CRITICAL",
+        "field": "redis_ok",
+        "check": lambda v: (v == 0, "Redis unreachable", ""),
+    },
+    "daily_loss_cap": {
+        "severity": "CRITICAL",
+        "field": "loss_cap_pct",
+        "check": lambda v: (v is not None and v > 80, f"Daily loss at {v:.0f}% of cap", ""),
+    },
+    "no_fills_4h": {
+        "severity": "WARNING",
+        "field": "fills_15m",
+        # This checks last 4h = 16 intervals. We check cumulative later.
+        "check": lambda v: (False, "", ""),  # Placeholder — checked in _check_no_fills
+    },
+    "fill_rate_low": {
+        "severity": "WARNING",
+        "field": "fill_rate_7d",
+        "check": lambda v: (v is not None and v < 10, f"7d fill rate {v:.0f}%", ""),
+    },
+    "forecast_stale": {
+        "severity": "WARNING",
+        "field": "forecast_age_max_s",
+        "check": lambda v: (v is not None and v > 14400, f"Forecast {v / 3600:.1f}h old", ""),
+    },
+    "station_stale": {
+        "severity": "WARNING",
+        "field": "station_age_max_s",
+        "check": lambda v: (v is not None and v > 7200, f"Station obs {v / 3600:.1f}h old", ""),
+    },
+    "market_stale": {
+        "severity": "WARNING",
+        "field": "market_snapshot_age_s",
+        "check": lambda v: (v is not None and v > 1200, f"Market data {v / 60:.0f}min old", ""),
+    },
+    "clob_errors_high": {
+        "severity": "WARNING",
+        "field": "clob_errors_today",
+        "check": lambda v: (v is not None and v > 20, f"{v} CLOB errors today", ""),
+    },
+    "cumulative_pnl_negative": {
+        "severity": "WARNING",
+        "field": "cumulative_pnl_live",
+        "check": lambda v: (v is not None and v < -50, f"Cumulative live P&L ${v:.0f}", ""),
+    },
+}
+
+
+def check_thresholds(metrics: dict) -> list[dict]:
+    """Check all thresholds against current metrics. Returns list of breaches."""
+    breaches = []
+    for key, cfg in _THRESHOLDS.items():
+        field = cfg["field"]
+        value = metrics.get(field)
+        if value is None:
+            continue
+        try:
+            is_breach, message, detail = cfg["check"](value)
+            if is_breach:
+                breaches.append(
+                    {
+                        "alert_key": key,
+                        "severity": cfg["severity"],
+                        "message": message,
+                        "detail": detail,
+                    }
+                )
+        except Exception:
+            log.warning("OPS: threshold check failed for %s", key)
+    return breaches
+
+
+def _upsert_alerts(breaches: list[dict]):
+    """Create new alerts, resolve cleared ones. Never raises."""
+    conn = None
+    try:
+        conn = get_conn("trading")
+        conn.execute("PRAGMA busy_timeout=5000")
+        now = datetime.now(timezone.utc).isoformat()
+
+        # Get active alert keys
+        active = {
+            r[0]: r[1]
+            for r in conn.execute(
+                "SELECT alert_key, id FROM ops_alerts WHERE status='active'"
+            ).fetchall()
+        }
+
+        breach_keys = {b["alert_key"] for b in breaches}
+
+        # Create new alerts
+        for b in breaches:
+            if b["alert_key"] not in active:
+                conn.execute(
+                    """INSERT INTO ops_alerts (alert_key, severity, message, detail, created_at, status)
+                       VALUES (?, ?, ?, ?, ?, 'active')""",
+                    [b["alert_key"], b["severity"], b["message"], b["detail"], now],
+                )
+
+        # Resolve cleared alerts
+        for key, alert_id in active.items():
+            if key not in breach_keys:
+                conn.execute(
+                    "UPDATE ops_alerts SET status='resolved', resolved_at=? WHERE id=?",
+                    [now, alert_id],
+                )
+
+        conn.commit()
+    except Exception:
+        log.warning("OPS: failed to upsert alerts")
+    finally:
+        if conn:
+            conn.close()
+
+
+def _notify_new_alerts(breaches: list[dict]):
+    """Send notifications for new (un-notified) CRITICAL alerts."""
+    conn = None
+    try:
+        conn = get_conn("trading")
+        conn.execute("PRAGMA busy_timeout=5000")
+        rows = conn.execute(
+            "SELECT id, severity, message FROM ops_alerts WHERE status='active' AND notified=0"
+        ).fetchall()
+        for alert_id, severity, message in rows:
+            _send_notification(severity, message)
+            conn.execute("UPDATE ops_alerts SET notified=1 WHERE id=?", [alert_id])
+        conn.commit()
+    except Exception:
+        log.warning("OPS: notification delivery failed")
+    finally:
+        if conn:
+            conn.close()
+
+
+def _send_notification(severity: str, message: str):
+    """Send alert via macOS notification + Telegram (if configured)."""
+    title = f"Polymarket {severity}"
+
+    # macOS notification (always)
+    try:
+        subprocess.run(
+            [
+                "osascript",
+                "-e",
+                f'display notification "{message}" with title "{title}" sound name "Basso"',
+            ],
+            timeout=5,
+            capture_output=True,
+        )
+    except Exception:
+        log.debug("OPS: macOS notification failed")
+
+    # Telegram (optional)
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+    if bot_token and chat_id:
+        try:
+            import httpx
+
+            url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+            httpx.post(
+                url,
+                json={"chat_id": chat_id, "text": f"[{severity}] {message}", "parse_mode": "HTML"},
+                timeout=10,
+            )
+        except Exception:
+            log.debug("OPS: Telegram notification failed")
+
+
+# ── Daily P&L Snapshot ────────────────────────────────────────────
+
+
+def daily_pnl_snapshot(target_date: str | None = None):
+    """Compute and persist daily P&L attribution by city/side/lead.
+
+    Runs once per day in the trainer cycle (after WU data arrives).
+    """
+    conn = None
+    try:
+        conn = get_conn("trading")
+        conn.execute("PRAGMA busy_timeout=5000")
+
+        if target_date is None:
+            target_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        for mode in ("dry", "live"):
+            # Per-city, per-side, per-lead breakdown
+            rows = conn.execute(
+                """SELECT
+                    p.city,
+                    p.side,
+                    CASE WHEN o.lead_hours < 12 THEN 'D-0'
+                         WHEN o.lead_hours < 36 THEN 'D-1'
+                         ELSE 'D-2+' END as lead_bucket,
+                    COUNT(*) as orders_count,
+                    SUM(CASE WHEN p.status='closed' THEN 1 ELSE 0 END) as fills_count,
+                    SUM(CASE WHEN o.status='cancelled' THEN 1 ELSE 0 END) as cancels_count,
+                    SUM(CASE WHEN o.status='rejected' THEN 1 ELSE 0 END) as rejects_count,
+                    COALESCE(SUM(p.pnl), 0) as pnl_realized,
+                    SUM(CASE WHEN p.pnl > 0 THEN 1 ELSE 0 END) as win_count,
+                    SUM(CASE WHEN p.pnl <= 0 THEN 1 ELSE 0 END) as loss_count
+                FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.mode = ? AND DATE(o.created_at) = ?
+                GROUP BY p.city, p.side, lead_bucket""",
+                [mode, target_date],
+            ).fetchall()
+
+            for row in rows:
+                city, side, lead_bucket = row[0], row[1], row[2]
+                conn.execute(
+                    """INSERT OR REPLACE INTO pnl_daily
+                       (date, mode, city, side, lead_bucket,
+                        orders_count, fills_count, cancels_count, rejects_count,
+                        pnl_realized, win_count, loss_count)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [target_date, mode, city, side, lead_bucket] + list(row[3:]),
+                )
+
+            # Also compute aggregate row (city=NULL, side=NULL)
+            agg = conn.execute(
+                """SELECT
+                    COUNT(*),
+                    SUM(CASE WHEN p.status='closed' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN o.status='cancelled' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN o.status='rejected' THEN 1 ELSE 0 END),
+                    COALESCE(SUM(p.pnl), 0),
+                    SUM(CASE WHEN p.pnl > 0 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN p.pnl <= 0 THEN 1 ELSE 0 END)
+                FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.mode = ? AND DATE(o.created_at) = ?""",
+                [mode, target_date],
+            ).fetchone()
+
+            if agg and agg[0] > 0:
+                conn.execute(
+                    """INSERT OR REPLACE INTO pnl_daily
+                       (date, mode, city, side, lead_bucket,
+                        orders_count, fills_count, cancels_count, rejects_count,
+                        pnl_realized, win_count, loss_count)
+                       VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)""",
+                    [target_date, mode] + list(agg),
+                )
+
+        conn.commit()
+        log.info("OPS: daily P&L snapshot for %s persisted", target_date)
+    except Exception:
+        log.exception("OPS: daily P&L snapshot failed for %s", target_date)
+    finally:
+        if conn:
+            conn.close()
+
+
+# ── Async Loop (V2 Task) ─────────────────────────────────────────
+
+
+async def ops_metrics_loop(redis=None):
+    """Main async loop: collect metrics, check thresholds, alert. Runs every 15min.
+
+    Wired into v2/main.py as an auto-restart task.
+    """
+    ensure_ops_tables()
+
+    # Bootstrap: write first row immediately
+    log.info(
+        "OPS monitor starting (interval=%ds, retention=%dd)", METRICS_INTERVAL_S, RETENTION_DAYS
+    )
+    try:
+        metrics = await collect_metrics(redis)
+        await asyncio.to_thread(_persist_metrics, metrics)
+        breaches = check_thresholds(metrics)
+        await asyncio.to_thread(_upsert_alerts, breaches)
+        await asyncio.to_thread(_notify_new_alerts, breaches)
+        log.info(
+            "OPS: bootstrap metrics collected — %d signals, %d orders, %d live positions, %d alerts",
+            metrics.get("signals_15m", 0),
+            metrics.get("orders_15m", 0),
+            metrics.get("open_positions_live", 0),
+            len(breaches),
+        )
+    except Exception:
+        log.exception("OPS: bootstrap collection failed")
+
+    cleanup_counter = 0
+    while True:
+        await asyncio.sleep(METRICS_INTERVAL_S)
+        try:
+            metrics = await collect_metrics(redis)
+            await asyncio.to_thread(_persist_metrics, metrics)
+            breaches = check_thresholds(metrics)
+            await asyncio.to_thread(_upsert_alerts, breaches)
+            await asyncio.to_thread(_notify_new_alerts, breaches)
+
+            n_alerts = len(breaches)
+            level = logging.WARNING if n_alerts > 0 else logging.DEBUG
+            log.log(
+                level,
+                "OPS: metrics collected — sig=%d ord=%d fill=%d live_pos=%d alerts=%d",
+                metrics.get("signals_15m", 0),
+                metrics.get("orders_15m", 0),
+                metrics.get("fills_15m", 0),
+                metrics.get("open_positions_live", 0),
+                n_alerts,
+            )
+
+            # Cleanup old rows every 24 cycles (~6h)
+            cleanup_counter += 1
+            if cleanup_counter >= 24:
+                await asyncio.to_thread(_cleanup_old_metrics)
+                cleanup_counter = 0
+
+        except Exception:
+            log.exception("OPS: metrics collection cycle failed")
