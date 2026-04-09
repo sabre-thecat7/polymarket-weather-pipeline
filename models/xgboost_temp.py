@@ -499,6 +499,20 @@ class XGBoostTempModel:
         else:
             features.extend([nan] * 3)
 
+        # Guard: feature count must match expected (US=36, INTL=34)
+        expected = len(self.feature_names)
+        if len(features) != expected:
+            log.warning(
+                "XGB feature mismatch: got %d, expected %d (%s) — padding/truncating",
+                len(features),
+                expected,
+                self.region,
+            )
+            if len(features) < expected:
+                features.extend([float("nan")] * (expected - len(features)))
+            else:
+                features = features[:expected]
+
         return features
 
     def _build_feature_matrix(
@@ -767,6 +781,7 @@ class XGBoostTempModel:
         ensemble_spread: Optional[float] = None,
         buckets: Optional[list[tuple[str, float, float]]] = None,
         aux_features: Optional[dict] = None,
+        sigma_multiplier: float = 1.0,
     ) -> dict:
         """
         XGBoost prediction with Bayesian conjugate update.
@@ -776,6 +791,8 @@ class XGBoostTempModel:
         aux_features: optional dict with keys like 'yesterday_actual',
             'forecast_drift', 'avg_rolling_bias', 'max_abs_rolling_bias',
             'shortwave', etc.
+        sigma_multiplier: Brier-optimal multiplier on posterior_std.
+            Calibrates norm.cdf to bucket outcomes. 1.0 = no change.
         """
         if not self.is_fitted:
             raise RuntimeError("Model must be fit() before predict().")
@@ -861,6 +878,11 @@ class XGBoostTempModel:
         post_mean = (prior_prec * clim_mean + like_prec * reg_mean) / post_prec
         post_std = float(np.sqrt(1.0 / post_prec))
 
+        # Brier-optimal sigma scaling (same as OLS — shared norm.cdf bottleneck)
+        raw_post_std = post_std
+        if sigma_multiplier != 1.0:
+            post_std = post_std * max(0.5, min(3.0, sigma_multiplier))
+
         # Bucket probabilities
         from models.bayesian_temp import DEFAULT_BUCKETS
 
@@ -882,6 +904,8 @@ class XGBoostTempModel:
         return {
             "posterior_mean": round(float(post_mean), 2),
             "posterior_std": round(post_std, 2),
+            "raw_posterior_std": round(raw_post_std, 2),
+            "sigma_multiplier": round(sigma_multiplier, 2),
             "bucket_probs": bucket_probs,
             "prior": {"mean": round(clim_mean, 2), "std": round(clim_std, 2)},
             "likelihood": {"mean": round(reg_mean, 2), "std": round(reg_std, 2)},

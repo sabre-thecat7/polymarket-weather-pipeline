@@ -1,13 +1,13 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-07
+> Updated: 2026-04-08
 > Status: V2 dry-run active, 44 cities. Hold-to-binary + isotonic. Go-live decision Apr 13.
-> MM hybrid prioritized — modular build this week (informed quotes, model as core edge).
+> Edge filters deployed: HARD_REJECT 50%, YES cap 20%, sizing 15%.
 >
-> **Architecture**: 3-tier split DB (trading 94MB, weather 4.2GB, market 30GB).
+> **Architecture**: 3-tier split DB (trading 161MB, weather 4.7GB, market 33GB).
 > **Strategy**: OLS + isotonic (74 cal), hold-to-binary, D-1 trades, D-0/D-2 shadow.
 > **Cities**: 44 total (38 established + 6 new: Amsterdam, Busan, Helsinki, Jakarta, KL, Panama City).
-> **BBO**: 3M rows analyzed — avg spread 5.1c, 66% of buckets idle (MM opportunity).
+> **MM**: Standalone spread capture NOT viable on weather binaries. Pivoting to passive directional execution.
 
 ---
 
@@ -67,7 +67,7 @@
 | # | Task | Notes |
 |---|------|-------|
 | L-1 | Go live D-1 ($5K, all cities) | Flip trade_enabled |
-| L-2 | MM hybrid live (symmetric quotes on idle buckets) | mm_engine ready from this week |
+| L-2 | **MM pivot → passive directional execution** | See MM-P below |
 | L-3 | D-0 shadow analysis → enable INTL D-0 if PF > 1.3 | Week 2 expansion |
 | L-4 | Scale bankroll to $10-25K in tight-spread cities | Based on depth analysis |
 
@@ -78,6 +78,48 @@
 | F-1 | Diagnose: which cities/leads are losing? | Per-city P&L breakdown |
 | F-2 | Tighten edge filters (raise MIN_EDGE?) | If PF 1.0-1.5 |
 | F-3 | Extend dry run 1 more week | If inconclusive (<6 resolved dates) |
+
+---
+
+## MM Pivot: Passive Directional Execution (from Apr 8 analysis)
+
+**Context**: Standalone spread-capture MM is NOT viable on weather binaries. 140 fills, $0 spread captured, $3.85 rebate income, 269x less capital-efficient than directional. Root causes: no mean reversion (prices converge to 0/1), one-sided flow (17min+ between opposite fills), no hedging, 67.8% bid adverse selection.
+
+**Decision**: Kill standalone MM. Repurpose infrastructure for better directional execution + rebate harvesting.
+
+### Phase 1: Passive Directional Execution (replaces AggressiveTaker)
+
+| # | Task | Value | Est |
+|---|------|-------|-----|
+| MM-P1 | **One-sided passive posting**: Model says NO → post bid at model price, wait for fill. Never quote both sides. Saves 2-5c spread per fill ($669 slippage on 140 fills). | $30-50/day saved slippage | Medium |
+| MM-P2 | **Rebate harvesting**: Passive limit orders automatically earn 25% maker rebate. At $3K/day directional volume → $5-10/day free. | $5-10/day | Free (comes with MM-P1) |
+| MM-P3 | **Redirect MM bankroll to directional**: $2K MM bankroll → directional at 49% ROI = ~$50-80/day opportunity cost recovered. | $50-80/day | Config change |
+
+### Phase 2: Cross-Bucket Spread (genuine MM opportunity)
+
+| # | Task | Value | Est |
+|---|------|-------|-----|
+| MM-P4 | **Cross-bucket hedging**: Buy underpriced YES on bucket A, sell overpriced YES on bucket B (same city, same date). Partially hedged — buckets sum to 100%. | New revenue stream | High |
+| MM-P5 | **Low-information window quoting**: Quote during 4-6h quiet periods between NWP updates (GFS 00/06/12/18Z + 4h). Widen/pull before forecast publishes. | Reduced adverse selection | Medium |
+| MM-P6 | **D-2/D-3 quoting only**: Fresh markets have wider spreads, less informed flow. D-0 is maximum adverse selection. | Better fill quality | Low |
+
+### Phase 3: Liquidity Rewards (if available)
+
+| # | Task | Value | Est |
+|---|------|-------|-----|
+| MM-P7 | **Monitor Polymarket Liquidity Rewards program**: If Q-Score rewards launch for weather markets, the existing MM infrastructure + 80% uptime = revenue from rewards pool ($5M+). Keep infrastructure warm. | $50-500/day potential | Watch |
+
+### What to keep vs kill
+
+| Component | Keep/Kill | Reason |
+|---|---|---|
+| BBO WebSocket + REST fallback | **Keep** | Needed for TP exit pricing + passive execution |
+| mm_fill_log / mm_quote_log | **Keep** | Execution analytics |
+| mm_positions / mm_orders | **Keep** | Inventory tracking for cross-bucket |
+| MMOrderManager (dual-sided quoting) | **Kill** | Dual-sided = adverse selection trap |
+| mm_dry_sim (RT matching) | **Kill** | No round trips on weather binaries |
+| mm_bankroll ($2K separate) | **Redirect** | Merge into directional bankroll |
+| MM dashboard (port 8071) | **Pause** | Restart if cross-bucket or rewards launched |
 
 ---
 
@@ -95,6 +137,71 @@
 
 ---
 
+## Bucket Calibration & Tier Optimization (from Apr 8 analysis)
+
+**Problem**: OLS (and XGB) models calibrate sigma to temperature RMSE, not bucket outcomes.
+`norm.cdf` converts point estimate → bucket probs using a sigma that's too narrow.
+Result: 15% systematic NO overconfidence (p<0.0001, n=2,234 V1+V2 combined).
+Both OLS and XGB share the same `norm.cdf` bottleneck. Bucket probs are wrong for BOTH models.
+
+### Phase 1: Brier-Optimal Sigma (P0 — non-blocking, do NOW)
+
+| # | Task | Blocker? | Status |
+|---|------|----------|--------|
+| BC-1 | **Brier-optimal sigma for OLS**: scan multipliers [0.7-2.0] per city per lead, pick min Brier. `sigma_calibration_state` table. | None | **DONE** |
+| BC-2 | **Brier-optimal sigma for XGB**: same approach. OLS avg 10.9%, XGB avg 17.0% Brier improvement. | None | **DONE** |
+| BC-3 | **Wire into predict()**: `sigma_multiplier` param on OLS+XGB, ModelServer loads+passes, `v2_signals.sigma_multiplier` column. | BC-1 | **DONE** |
+| BC-4 | **Per-side isotonic**: `side` column in PK, trainer runs NO/YES/pooled per source. | BC-1 | **DONE** |
+
+### Phase 1b: Backtest Validation (before deploying sigma fix)
+
+| # | Task | Blocker? | Status |
+|---|------|----------|--------|
+| BC-5 | **Historical Brier backtest**: OLS -6.8%, XGB -10.6% Brier improvement. All sides, regions, models improve. Gate passed. | BC-1, BC-2 | **DONE** |
+| BC-6 | **`sigma_multiplier` column in v2_signals**: added in BC-3 (DEFAULT 1.0). Existing rows = 1.0 (uncalibrated). New rows log active multiplier. | BC-3 | **DONE** |
+
+### Phase 2: Deploy + Monitor (post-backtest validation)
+
+Sigma fix **DEPLOYED** 2026-04-08 19:28 UTC. 551 signals generated, 62 with non-1.0 multiplier (D-1 leads).
+Coverage: 25 cities calibrated (of 44). ~25 cities need 2-3 more resolved dates (~3-5 days). D-0/D-2 calibrations auto-populate as dates resolve via 6h trainer loop.
+
+| # | Task | Blocker? | Status |
+|---|------|----------|--------|
+| BC-7 | **Calibration monitoring dashboard**: `/api/calibration` (sigma multipliers, Brier by side), `/api/calibration/tiers` (PF per tier, Wilson CI, edge flag). Added to dashboard_v2. | BC-6 | **DONE** |
+| BC-8a | **Tier PF tracker**: 10 tiers, Wilson 95% CI vs breakeven, EDGE/NO_EDGE/UNCERTAIN flags. Live on dashboard, refreshes 30s. | BC-6 | **DONE** |
+
+### Phase 3: Tier Decisions (after 7 days of calibrated data)
+
+| # | Task | Blocker? | Status |
+|---|------|----------|--------|
+| BC-9 | **Re-evaluate NO 60-75c**: currently PF 0.84-0.95 but sizing is overconfident. With calibrated sigma, re-check. Kill if PF < 1.0 persists. | BC-8a (14 days) | WAIT |
+| BC-10 | **Scale proven grinds**: 2x NO 50-60c (PF 4.11, sig edge). Scale YES 15-20c (PF 1.27, sig edge). | BC-8a (14 days) | WAIT |
+| BC-11 | **XGB signal policy**: OLS PF=1.30 vs XGB PF=1.16. If decorrelation adds value, use ensemble. If not, demote XGB to confirmation-only. | BC-8a + XGB backtest | WAIT |
+| BC-12 | **Kill YES 30c+ if still -EV**: V2 PF 0.94 but V1+V2 combined shows edge (CI [37-56%] vs 35% BE). Re-evaluate with calibrated data. | BC-8a (14 days) | WAIT |
+| BC-13 | **YES 20-30c US vs INTL split**: US PF 0.63 (n=19), INTL PF 1.97 (n=30). Both too small to act. Re-evaluate at n=50+ per region. | BC-8a (14 days) | WAIT |
+
+### Analytics & Decision Rules (ongoing)
+
+| Metric | Source | Frequency | Decision threshold |
+|---|---|---|---|
+| Brier score per side per model | v2_signals + v2_positions | Daily | If raw Brier > calibrated Brier by <5%, sigma is drifting — recalibrate |
+| Tier PF with Wilson CI | v2_positions | Daily | If CI fully below BE for 14+ days → kill tier |
+| Tier PF with Wilson CI | v2_positions | Daily | If CI fully above BE for 14+ days → scale tier |
+| Model prob vs actual WR by bin | v2_signals + v2_positions | Weekly | Gap should shrink from 15% to <5% post-sigma-fix |
+| NO overconfidence gap | v2_signals + v2_positions | Weekly | Target: <5% gap in 80-100% model prob bins |
+| XGB vs OLS PF ratio | v2_positions (by signal_source) | Weekly | If XGB PF < 1.0 for 3 weeks → demote to filter |
+| Daily Sharpe (annualized) | v2_positions daily P&L | Weekly | Target: >8.0. If <5.0, review tier allocation. |
+
+### Key Statistical Ground Rules
+
+- **Don't cut tiers until CI fully below breakeven** (Wilson 95% CI on WR vs avg entry price)
+- **Don't scale tiers until CI fully above breakeven** for 14+ days post-calibration
+- **Fix sigma BEFORE making tier decisions** — current PFs are distorted by overconfident sizing
+- **V1+V2 combined data for contested decisions** — V2-only sample too small for many tiers
+- **XGB backtest not blocking** — calibrate on existing data, refine when backtest completes
+
+---
+
 ## Go-Live Decision (Apr 13)
 
 Target: PF > 1.5 sustained across 6+ resolved dates with isotonic + hold-to-binary.
@@ -102,6 +209,50 @@ Target: PF > 1.5 sustained across 6+ resolved dates with isotonic + hold-to-bina
 - D-0/D-2 shadow simulation informs expansion
 - MM dry-run data supplements the decision (spread capture validation)
 - See `docs/STRATEGY_AND_GO_LIVE.md` for full gates and checklist
+
+---
+
+## Pre-Live Checklist (from 5-agent audit, 2026-04-07)
+
+### CRITICAL — blocks ALL live trading
+
+| # | Bug | File | Fix | Status |
+|---|-----|------|-----|--------|
+| C1 | No fill tracking in live — ACKED orders never become FILLED, no positions created | `v2/oms.py:712` | Build async fill monitor (poll ACKED, detect fills, create positions) | TODO |
+| C2 | Signal pipeline blocked 60-300s per live order (sequential algo await) | `v2/execution.py:188` | Decouple: fire-and-forget after SENT, fill monitor handles rest | TODO |
+| C3 | MM `post_only` NOT passed to CLOB — would send taker orders, pay 5% fee | `v2/exchange.py:82` | Pass `post_only=True` to SDK `create_order()` | TODO |
+| C4 | MM ask-side sends BUY instead of SELL — doubles long exposure | `v2/mm_engine.py:331` | Fix ask quotes to use `side="SELL"` or `token_no` at complement price | TODO |
+| C5 | No MM live fill detection — `_check_dry_fills` gated by `mode=="dry"` | `v2/mm_loop.py:140` | Wire WS trade callback or REST poller to `mm_oms.on_fill()` | TODO |
+| C6 | Shutdown doesn't cancel live CLOB orders — orphans fill untracked | `v2/main.py:412` | Add `OMS.cancel_all_live()` + wire into `_shutdown()` | TODO |
+| C7 | Stale forecasts used without age check — could trade on hours-old data | `v2/signal_engine.py:418` | Add `fetch_ts` age check before `predict()` | TODO |
+
+### HIGH — fix before first dollar
+
+| # | Bug | File | Status |
+|---|-----|------|--------|
+| H1 | Startup cleanup cancels DB but not CLOB orders — ghost fills | `v2/main.py:46` | TODO |
+| H2 | LimitWithEscalation overwrites first order ID — partial fills lost | `v2/execution.py:207` | TODO |
+| H3 | Iceberg tracks only first chunk — rest orphaned | `v2/oms.py:756` | TODO |
+| H4 | No fee accounting in live P&L | `v2/position_manager.py:288` | TODO |
+| H5 | No retry on CLOB API failures — network hiccup kills order | `v2/exchange.py:96` | TODO |
+| H6 | `pull_all` marks DB cancelled but CLOB order stays live on failure | `v2/mm_oms.py:540` | TODO |
+| H7 | No bulk `cancel_all()` — serial cancels take minutes for 200+ quotes | `v2/exchange.py` | TODO |
+| H8 | `db_router` doesn't set WAL mode — write contention with 16 tasks | `db_router.py:78` | TODO |
+| H9 | MM dashboard bound to `0.0.0.0` — exposed to network | `mm-dashboard.plist` | TODO |
+| H10 | TP sell path is DB-only — no CLOB sell order placed | `v2/position_manager.py:415` | TODO |
+| H11 | OLS `predict()` hits SQLite every call via `check_staleness()` | `bayesian_temp.py:1421` | TODO |
+| H12 | `V2_TRADE_MODE` not in launchd plist (defaults dry — safe, update when ready) | `v2.plist` | TODO |
+| H13 | XGB feature count mismatch US/INTL — no assertion guard | `xgboost_temp.py:151` | TODO |
+| H14 | HRRR watcher doesn't update main forecast Redis cache | `v2/hrrr_watcher.py:224` | TODO |
+
+### Quick fixes (no code risk, do now)
+
+| # | Fix | Est | Status |
+|---|-----|-----|--------|
+| QF1 | Set WAL mode in `db_router.get_conn()` (H8) | 2 min | DONE |
+| QF2 | Change MM dashboard to `--host 127.0.0.1` (H9) | 1 min | DONE |
+| QF3 | Add forecast age check in signal engine (C7) | 10 min | DONE |
+| QF4 | Add XGB feature count assertion (H13) | 5 min | DONE |
 
 ---
 

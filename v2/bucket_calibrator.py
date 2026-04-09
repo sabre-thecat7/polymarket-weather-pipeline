@@ -1,19 +1,18 @@
-"""Per-bucket probability calibration via isotonic regression.
+"""Per-bucket probability calibration via isotonic regression + Brier-optimal sigma.
 
-Calibrates OLS bucket probabilities against actual resolution data.
-Instead of conformal width (one fixed number per lead), this produces
-per-prediction, per-city calibrated probabilities.
+Two calibration layers, both targeting bucket probability accuracy:
 
-Flow:
-  1. OLS predicts bucket_probs via N(mean, std) CDF
-  2. BucketCalibrator maps each raw prob → calibrated prob via IsotonicRegression
-  3. Calibrated probs used for edge computation: edge = calibrated_prob - mkt_prob
+Layer 1 — SigmaCalibrator (pre-norm.cdf):
+  Finds a per-(city, lead, source) multiplier on sigma so that
+  norm.cdf(hi, mean, sigma*mult) - norm.cdf(lo, mean, sigma*mult)
+  produces bucket probs with minimal Brier score against actual outcomes.
+  Fixes the root cause: sigma calibrated to temperature RMSE, not bucket hits.
 
-Calibration data comes from v2_signals + wu_daily:
-  - For each resolved (city, date), OLS assigned our_prob to each bucket
-  - wu_daily tells us which bucket actually hit
-  - (our_prob, hit) pairs → IsotonicRegression per (city, lead)
+Layer 2 — BucketCalibrator (post-norm.cdf):
+  IsotonicRegression maps raw bucket probs → calibrated probs.
+  Captures residual miscalibration that a single multiplier can't fix.
 
+Both layers calibrate from v2_signals + wu_daily.
 Recalibrated every 6h in the trainer loop.
 """
 
@@ -26,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import numpy as np
+from scipy.stats import norm
 from sklearn.isotonic import IsotonicRegression
 
 from db_router import get_conn
@@ -224,7 +224,7 @@ class BucketCalibrator:
         return calibrated
 
     def calibrate_from_db(
-        self, city: str | None = None, signal_source: str = "ols"
+        self, city: str | None = None, signal_source: str = "ols", side: str | None = None
     ) -> dict[str, int]:
         """Load calibration data from v2_signals + wu_daily and fit all cities.
 
@@ -240,6 +240,10 @@ class BucketCalibrator:
             signal_source: "ols" or "xgb" — which model's signals to calibrate.
                            OLS and XGB produce structurally different bucket probs
                            and MUST be calibrated separately.
+            side: Optional "NO" or "YES" — train isotonic on one side only.
+                  NO side is monotone (isotonic fits well).
+                  YES side is non-monotone below 10% (use pooled fallback).
+                  None = pooled (both sides, backward-compatible default).
 
         Returns:
             {city: n_pairs_calibrated} summary.
@@ -250,10 +254,14 @@ class BucketCalibrator:
             conn = get_conn("trading")
 
             city_filter = ""
+            side_filter = ""
             params: list = []
             if city:
                 city_filter = "AND s.city = ?"
-                params = [city]
+                params.append(city)
+            if side:
+                side_filter = "AND s.side = ?"
+                params.append(side)
 
             # Source-specific variant filter
             if signal_source == "xgb":
@@ -278,6 +286,7 @@ class BucketCalibrator:
                 AND s.market_date <= date('now', '-1 day')
                 AND s.posterior_mean BETWEEN -30 AND 130
                 {city_filter}
+                {side_filter}
                 ORDER BY s.city, s.lead_hours, s.market_date
                 """,
                 params,
@@ -352,23 +361,25 @@ class BucketCalibrator:
             if conn:
                 conn.close()
 
-    def save_to_db(self, signal_source: str = "ols") -> int:
+    def save_to_db(self, signal_source: str = "ols", side: str | None = None) -> int:
         """Persist calibration state to SQLite.
 
         Args:
             signal_source: "ols" or "xgb" — stored in DB to separate calibrations.
+            side: "NO", "YES", or None (pooled). Stored in DB for per-side calibrations.
 
         Returns number of calibrations saved.
         """
         conn = None
         try:
             conn = get_conn("trading")
-            # New schema with signal_source in PK for OLS/XGB separation
+            # Schema with signal_source + side in PK
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS bucket_calibration_state (
                     city TEXT NOT NULL,
                     lead_hours INTEGER NOT NULL,
                     signal_source TEXT NOT NULL DEFAULT 'ols',
+                    side TEXT NOT NULL DEFAULT 'all',
                     n_pairs INTEGER,
                     prob_min REAL,
                     prob_max REAL,
@@ -376,9 +387,17 @@ class BucketCalibrator:
                     brier_calibrated REAL,
                     calibrated_at TEXT,
                     isotonic_json TEXT,
-                    PRIMARY KEY (city, lead_hours, signal_source)
+                    PRIMARY KEY (city, lead_hours, signal_source, side)
                 )
             """)
+            # Migrate: add side column if missing
+            try:
+                conn.execute(
+                    "ALTER TABLE bucket_calibration_state ADD COLUMN side TEXT NOT NULL DEFAULT 'all'"
+                )
+                log.info("BucketCalibrator: migrated DB schema — added side column")
+            except Exception:
+                pass  # Column already exists
             # Migrate old rows without signal_source column
             try:
                 conn.execute(
@@ -404,15 +423,17 @@ class BucketCalibrator:
                     "increasing": bool(cal.isotonic.increasing_),
                 }
 
+                side_val = side or "all"
                 conn.execute(
                     """INSERT OR REPLACE INTO bucket_calibration_state
-                       (city, lead_hours, signal_source, n_pairs, prob_min, prob_max,
+                       (city, lead_hours, signal_source, side, n_pairs, prob_min, prob_max,
                         brier_raw, brier_calibrated, calibrated_at, isotonic_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         city,
                         lead_h,
                         signal_source,
+                        side_val,
                         cal.n_pairs,
                         cal.prob_min,
                         cal.prob_max,
@@ -598,3 +619,365 @@ class BucketCalibrator:
         finally:
             if conn:
                 conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Brier-Optimal Sigma Calibration
+# ---------------------------------------------------------------------------
+
+# Multiplier candidates to scan.  1.0 = current (uncalibrated).
+SIGMA_MULTIPLIERS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.5, 1.8, 2.0]
+
+# Minimum resolved (city, date) pairs to calibrate sigma for a (city, lead).
+MIN_SIGMA_PAIRS = 30
+
+
+@dataclass
+class SigmaCal:
+    """Optimal sigma multiplier for one (city, lead_hours, signal_source)."""
+
+    city: str
+    lead_hours: int
+    signal_source: str
+    multiplier: float = 1.0
+    brier_at_1x: float | None = None
+    brier_optimal: float | None = None
+    n_pairs: int = 0
+    calibrated_at: str | None = None
+
+
+class SigmaCalibrator:
+    """Find Brier-optimal sigma multipliers per (city, lead, source).
+
+    For each candidate multiplier, recomputes bucket probs from stored
+    posterior_mean and posterior_std via norm.cdf, scores against actual
+    bucket outcomes (Brier), and picks the multiplier with lowest Brier.
+
+    The multiplier is applied in _dynamic_sigma() at predict time:
+        sigma = sigma_base * ensemble_scale * brier_multiplier
+    """
+
+    def __init__(self) -> None:
+        self._calibrations: dict[tuple[str, int, str], SigmaCal] = {}
+
+    def get_multiplier(self, city: str, lead_hours: int, signal_source: str = "ols") -> float:
+        """Return stored multiplier, or 1.0 if not calibrated."""
+        cal = self._calibrations.get((city, lead_hours, signal_source))
+        if cal is None:
+            return 1.0
+        # Clamp to safe range
+        return max(0.5, min(3.0, cal.multiplier))
+
+    def calibrate_from_db(self, signal_source: str = "ols") -> dict[str, float]:
+        """Scan multipliers on historical data, find Brier-optimal per (city, lead).
+
+        Reads v2_signals (posterior_mean, posterior_std, bucket, market_date)
+        joined with wu_daily (actual temp) for resolved dates.
+
+        For each (city, lead), tries every candidate multiplier:
+          1. Recompute post_std = posterior_std * mult / current_mult
+             (posterior_std in DB already includes Bayesian update, so we
+              scale proportionally — doubling sigma_base doubles post_std
+              approximately, exact when prior_prec << like_prec)
+          2. Recompute bucket_prob = norm.cdf(hi, posterior_mean, new_post_std)
+                                   - norm.cdf(lo, posterior_mean, new_post_std)
+          3. Brier = mean((bucket_prob - hit)^2)
+          4. Pick mult with lowest Brier.
+
+        Returns {city: optimal_multiplier} summary.
+        """
+        conn = None
+        try:
+            conn = get_conn("trading")
+
+            if signal_source == "xgb":
+                source_filter = (
+                    "s.signal_source = 'xgb' AND (s.variant = 'xgb_base' OR s.variant IS NULL)"
+                )
+            else:
+                source_filter = (
+                    "s.signal_source = 'ols' AND (s.variant IS NULL OR s.variant = 'ols_base')"
+                )
+
+            rows = conn.execute(
+                f"""
+                SELECT s.city, s.market_date, s.lead_hours, s.bucket,
+                       s.posterior_mean, s.posterior_std, s.our_prob,
+                       w.max_temp, w.units
+                FROM v2_signals s
+                JOIN wu_daily w ON w.city = s.city AND w.date = s.market_date
+                WHERE {source_filter}
+                AND s.posterior_mean IS NOT NULL
+                AND s.posterior_std IS NOT NULL
+                AND s.posterior_std > 0
+                AND s.our_prob IS NOT NULL
+                AND s.market_date <= date('now', '-1 day')
+                AND s.posterior_mean BETWEEN -30 AND 130
+                ORDER BY s.city, s.lead_hours, s.market_date
+                """,
+            ).fetchall()
+
+            if not rows:
+                log.warning("SigmaCalibrator[%s]: no data found", signal_source)
+                return {}
+
+            # Group by (city, lead_hours)
+            groups: dict[
+                tuple[str, int],
+                list[tuple[float, float, str, float]],
+            ] = {}
+            for (
+                city,
+                mdate,
+                lead_h,
+                bucket_label,
+                post_mean,
+                post_std,
+                our_prob,
+                actual_temp,
+                units,
+            ) in rows:
+                if actual_temp is None:
+                    continue
+                key = (city, lead_h)
+                if key not in groups:
+                    groups[key] = []
+
+                lo, hi = _parse_short_bucket(bucket_label)
+                if lo == 0.0 and hi == 0.0:
+                    continue
+
+                hit = 1.0 if _actual_in_bucket(actual_temp, lo, hi) else 0.0
+                groups[key].append((post_mean, post_std, lo, hi, hit))
+
+            summary: dict[str, float] = {}
+            total_calibrated = 0
+
+            for (city, lead_h), data in groups.items():
+                if len(data) < MIN_SIGMA_PAIRS:
+                    log.debug(
+                        "SigmaCalibrator %s D-%d: %d pairs (need %d), skipping",
+                        city,
+                        lead_h // 24,
+                        len(data),
+                        MIN_SIGMA_PAIRS,
+                    )
+                    continue
+
+                means = np.array([d[0] for d in data])
+                stds = np.array([d[1] for d in data])
+                los = np.array([d[2] for d in data])
+                his = np.array([d[3] for d in data])
+                hits = np.array([d[4] for d in data])
+
+                best_mult = 1.0
+                best_brier = float("inf")
+                brier_1x = None
+
+                for mult in SIGMA_MULTIPLIERS:
+                    # Scale posterior_std proportionally
+                    scaled_stds = stds * mult
+                    # Guard against zero/negative std
+                    scaled_stds = np.maximum(scaled_stds, 0.1)
+
+                    # Recompute bucket probs at this sigma
+                    probs = norm.cdf(his, means, scaled_stds) - norm.cdf(los, means, scaled_stds)
+                    probs = np.clip(probs, 0.001, 0.999)
+
+                    brier = float(np.mean((probs - hits) ** 2))
+
+                    if mult == 1.0:
+                        brier_1x = brier
+                    if brier < best_brier:
+                        best_brier = brier
+                        best_mult = mult
+
+                cal = SigmaCal(
+                    city=city,
+                    lead_hours=lead_h,
+                    signal_source=signal_source,
+                    multiplier=best_mult,
+                    brier_at_1x=brier_1x,
+                    brier_optimal=best_brier,
+                    n_pairs=len(data),
+                    calibrated_at=datetime.now(timezone.utc).isoformat(),
+                )
+                self._calibrations[(city, lead_h, signal_source)] = cal
+                total_calibrated += 1
+
+                improvement = (
+                    (brier_1x - best_brier) / brier_1x * 100 if brier_1x and brier_1x > 0 else 0
+                )
+                if best_mult != 1.0:
+                    log.info(
+                        "SigmaCalibrator %s D-%d [%s]: mult=%.1f, "
+                        "Brier %.4f→%.4f (%.1f%% improvement), n=%d",
+                        city,
+                        lead_h // 24,
+                        signal_source,
+                        best_mult,
+                        brier_1x,
+                        best_brier,
+                        improvement,
+                        len(data),
+                    )
+
+                summary[city] = best_mult
+
+            log.info(
+                "SigmaCalibrator[%s]: calibrated %d (city, lead) pairs",
+                signal_source,
+                total_calibrated,
+            )
+            return summary
+
+        except Exception:
+            log.exception("SigmaCalibrator: calibrate_from_db failed")
+            return {}
+        finally:
+            if conn:
+                conn.close()
+
+    def save_to_db(self, signal_source: str = "ols") -> int:
+        """Persist sigma calibration state to SQLite."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sigma_calibration_state (
+                    city TEXT NOT NULL,
+                    lead_hours INTEGER NOT NULL,
+                    signal_source TEXT NOT NULL DEFAULT 'ols',
+                    multiplier REAL NOT NULL DEFAULT 1.0,
+                    brier_at_1x REAL,
+                    brier_optimal REAL,
+                    n_pairs INTEGER,
+                    calibrated_at TEXT,
+                    PRIMARY KEY (city, lead_hours, signal_source)
+                )
+            """)
+
+            saved = 0
+            for (city, lead_h, src), cal in self._calibrations.items():
+                if src != signal_source:
+                    continue
+                conn.execute(
+                    """INSERT OR REPLACE INTO sigma_calibration_state
+                       (city, lead_hours, signal_source, multiplier,
+                        brier_at_1x, brier_optimal, n_pairs, calibrated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        city,
+                        lead_h,
+                        signal_source,
+                        cal.multiplier,
+                        cal.brier_at_1x,
+                        cal.brier_optimal,
+                        cal.n_pairs,
+                        cal.calibrated_at,
+                    ),
+                )
+                saved += 1
+
+            conn.commit()
+            log.info(
+                "SigmaCalibrator[%s]: saved %d calibrations to DB",
+                signal_source,
+                saved,
+            )
+            return saved
+        except Exception:
+            log.exception("SigmaCalibrator: save_to_db failed")
+            return 0
+        finally:
+            if conn:
+                conn.close()
+
+    def load_from_db(self, signal_source: str = "ols") -> int:
+        """Restore sigma calibration state from SQLite."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+
+            exists = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type='table' AND name='sigma_calibration_state'"
+            ).fetchone()[0]
+            if not exists:
+                log.debug("SigmaCalibrator: no sigma calibration table yet")
+                return 0
+
+            rows = conn.execute(
+                """SELECT city, lead_hours, multiplier, brier_at_1x,
+                          brier_optimal, n_pairs, calibrated_at
+                   FROM sigma_calibration_state
+                   WHERE signal_source = ?""",
+                (signal_source,),
+            ).fetchall()
+
+            loaded = 0
+            for city, lead_h, mult, b1x, bopt, n_pairs, cal_at in rows:
+                # Clamp to safe range
+                safe_mult = max(0.5, min(3.0, mult))
+                if safe_mult != mult:
+                    log.warning(
+                        "SigmaCalibrator: clamped %s D-%d mult %.2f → %.2f",
+                        city,
+                        lead_h // 24,
+                        mult,
+                        safe_mult,
+                    )
+
+                self._calibrations[(city, lead_h, signal_source)] = SigmaCal(
+                    city=city,
+                    lead_hours=lead_h,
+                    signal_source=signal_source,
+                    multiplier=safe_mult,
+                    brier_at_1x=b1x,
+                    brier_optimal=bopt,
+                    n_pairs=n_pairs,
+                    calibrated_at=cal_at,
+                )
+                loaded += 1
+
+            log.info(
+                "SigmaCalibrator[%s]: loaded %d calibrations from DB",
+                signal_source,
+                loaded,
+            )
+            return loaded
+        except Exception:
+            log.exception("SigmaCalibrator: load_from_db failed")
+            return 0
+        finally:
+            if conn:
+                conn.close()
+
+    def backtest_report(self, signal_source: str = "ols") -> list[dict]:
+        """Generate a comparison report: Brier at 1.0x vs optimal per (city, lead).
+
+        Returns list of dicts for each calibrated (city, lead) with:
+          city, lead_hours, multiplier, brier_1x, brier_optimal,
+          improvement_pct, n_pairs
+        """
+        results = []
+        for (city, lead_h, src), cal in sorted(self._calibrations.items()):
+            if src != signal_source:
+                continue
+            improvement = (
+                (cal.brier_at_1x - cal.brier_optimal) / cal.brier_at_1x * 100
+                if cal.brier_at_1x and cal.brier_at_1x > 0
+                else 0.0
+            )
+            results.append(
+                {
+                    "city": city,
+                    "lead_hours": lead_h,
+                    "multiplier": cal.multiplier,
+                    "brier_1x": cal.brier_at_1x,
+                    "brier_optimal": cal.brier_optimal,
+                    "improvement_pct": round(improvement, 1),
+                    "n_pairs": cal.n_pairs,
+                }
+            )
+        return results

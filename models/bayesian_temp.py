@@ -1379,6 +1379,7 @@ class BayesianTempModel:
         lead_hours: int = 0,
         ensemble_spread: Optional[float] = None,
         buckets: Optional[list[tuple[str, float, float]]] = None,
+        sigma_multiplier: float = 1.0,
     ) -> dict:
         """
         Bayesian prediction at a specific lead time.
@@ -1391,6 +1392,9 @@ class BayesianTempModel:
                 σ is scaled dynamically (Stage 2). When None, uses fixed
                 per-lead σ (Stage 1.5 fallback).
             buckets: Optional custom bucket list.
+            sigma_multiplier: Brier-optimal multiplier on posterior_std.
+                Calibrates norm.cdf to bucket outcomes instead of temperature
+                RMSE. 1.0 = no change (default). Set by SigmaCalibrator.
 
         Returns dict with posterior_mean, posterior_std, bucket_probs,
         effective_weights, and diagnostics.
@@ -1445,6 +1449,14 @@ class BayesianTempModel:
         post_mean = (prior_prec * clim_mean + like_prec * reg_mean) / post_prec
         post_std = float(np.sqrt(1.0 / post_prec))
 
+        # --- Brier-optimal sigma scaling ---
+        # Multiplier calibrated to minimize Brier score on bucket outcomes.
+        # Applied after Bayesian update, before norm.cdf, so that the
+        # probability spread across buckets matches actual hit rates.
+        raw_post_std = post_std
+        if sigma_multiplier != 1.0:
+            post_std = post_std * max(0.5, min(3.0, sigma_multiplier))
+
         # --- Bucket probabilities ---
         if buckets is None:
             buckets = DEFAULT_BUCKETS
@@ -1459,6 +1471,8 @@ class BayesianTempModel:
         return {
             "posterior_mean": round(float(post_mean), 2),
             "posterior_std": round(post_std, 2),
+            "raw_posterior_std": round(raw_post_std, 2),
+            "sigma_multiplier": round(sigma_multiplier, 2),
             "bucket_probs": bucket_probs,
             "prior": {"mean": round(clim_mean, 2), "std": round(clim_std, 2)},
             "likelihood": {"mean": round(reg_mean, 2), "std": round(reg_std, 2)},

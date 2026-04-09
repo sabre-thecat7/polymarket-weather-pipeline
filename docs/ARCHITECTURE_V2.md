@@ -1,6 +1,6 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 dry-run ACTIVE. 44 cities. Seasonal features + isotonic calibration + CQR binary sizing deployed. MM engine wired as 16th task. Hold-to-binary + isotonic. Go-live decision Apr 13.
+> **Status**: V2 dry-run ACTIVE. 44 cities. Brier-optimal sigma calibration (Layer 1) + per-side isotonic (Layer 2) deployed 2026-04-08. MM engine wired as 16th task. Hold-to-binary. Go-live decision Apr 13.
 > **Last updated**: 2026-04-07
 
 ---
@@ -1240,6 +1240,42 @@ P(bucket_i) = Φ((hi_i - μ_post) / σ_post) - Φ((lo_i - μ_post) / σ_post)
 ```
 
 Where Φ is the standard normal CDF, and `[lo_i, hi_i]` are the bucket boundaries in the market's native unit (°F for US, °C for international in V2).
+
+#### Bucket Probability Calibration (2-layer, deployed 2026-04-08)
+
+**Problem**: `σ_post` above is calibrated to temperature RMSE, not bucket outcomes. This produces 15% systematic NO overconfidence — model says 95% NO, actual win rate is 82%. Root cause: RMSE-optimal sigma doesn't account for bucket boundary placement.
+
+**Layer 1 — Brier-Optimal Sigma** (`v2/bucket_calibrator.py:SigmaCalibrator`):
+
+```
+σ_calibrated = σ_post × brier_multiplier(city, lead, source)
+
+P(bucket_i) = Φ((hi - μ_post) / σ_calibrated) - Φ((lo - μ_post) / σ_calibrated)
+```
+
+Per-(city, lead, source) multiplier found by scanning [0.7–2.0] and picking the value that minimizes Brier score on historical bucket outcomes. Stored in `sigma_calibration_state` table. Loaded at `ModelServer` startup, passed to `predict()` via `sigma_multiplier` param. Recalibrated every 6h in trainer loop. Requires 30+ signal-bucket pairs per (city, lead).
+
+**Layer 2 — Isotonic Regression** (`v2/bucket_calibrator.py:BucketCalibrator`):
+
+```
+P_calibrated(bucket_i) = isotonic(P_raw(bucket_i))   # per (city, lead, source, side)
+```
+
+Maps raw bucket probs → calibrated probs monotonically. Captures per-city residual patterns the global multiplier misses. Supports per-side calibration (NO is monotone → isotonic fits well; YES non-monotone below 10% → use pooled fallback). Stored in `bucket_calibration_state` with PK `(city, lead_hours, signal_source, side)`.
+
+**Full prediction pipeline**:
+```
+NWP forecasts → OLS/XGB point estimate (μ_reg, σ_reg)
+    → δ scaling (ensemble spread) → σ_scaled
+    → Bayesian update (ERA5 prior) → μ_post, σ_post
+    → Layer 1: σ_post × brier_multiplier → σ_calibrated
+    → norm.cdf(boundaries, μ_post, σ_calibrated) → raw bucket_probs
+    → Layer 2: isotonic(raw_probs, city, lead, side) → calibrated bucket_probs
+    → edge = calibrated_prob - market_prob
+    → Kelly(edge, price) → size_usd
+```
+
+**Tracking**: `v2_signals.sigma_multiplier` column logs the multiplier used per signal. Pre-calibration signals have DEFAULT 1.0.
 
 ### Model Serving Architecture (V2)
 

@@ -1,6 +1,6 @@
 # Strategy & Go-Live Playbook
 
-> Last updated: 2026-04-07
+> Last updated: 2026-04-08
 
 ---
 
@@ -8,8 +8,10 @@
 
 | Component | Setting | Status |
 |---|---|---|
-| Model | OLS primary, all segments. XGB shadow. | Live |
-| Isotonic calibration | OLS=73, XGB=53 (PK fix 2026-04-06) | Live |
+| Model | OLS primary (US+INTL). XGB for INTL cities. | Live |
+| Sigma calibration | Brier-optimal per (city, lead, source). OLS 25, XGB 18 calibrated. | **Live (Apr 8)** |
+| Isotonic calibration | OLS=74, XGB=55. Per-side (NO/YES/pooled) enabled. | Live |
+| Edge filters | MAX_EDGE=0.15 (sizing), HARD_REJECT=0.50, YES_CAP=0.20 | **Live (Apr 8)** |
 | Exit strategy | **Hold-to-binary** (`TP_EXECUTE_SELLS=False`) | Live |
 | TP shadow | ExitMonitor tracks activations/peaks, logs shadow events | Collecting |
 | Price resolution | Close winners at >=97% market price | Live |
@@ -46,14 +48,14 @@
 
 ### D-0 / D-1 Budget Split
 
-| Control | Value |
-|---|---|
-| D-0 budget | 40% of max_portfolio (`signal_engine.py:D0_BUDGET_PCT`) |
-| D-1 budget | 60% of max_portfolio (`signal_engine.py:D1_BUDGET_PCT`) |
-| D-0 position cap | 150 |
-| D-1 position cap | 120 |
+| Control | US | INTL |
+|---|---|---|
+| D-0 budget | 10% (killed) | 20% |
+| D-1 budget | 90% | 80% |
+| D-0 position cap | 150 | 150 |
+| D-1 position cap | 200 | 200 |
 
-D-1 has 2x ROI vs D-0 in both V1 (56.5% vs 25.9%) and V2 (8.9% vs 3.5%). D-0 mostly fills scraps that D-1 left behind (14% utilization vs 94% for D-1).
+D-1 generates 97% of P&L. US D-0 killed (PF 0.48). INTL D-0 noon-gated only.
 
 ### Trailing TP Coverage Gaps — CONFIRMED, IMPLEMENT 3x
 
@@ -114,6 +116,71 @@ Weekly evaluation (Sunday). 30-day rolling window. Demotions auto-applied; promo
 
 ---
 
+## Road to PF 1.50 (updated 2026-04-08)
+
+Current: PF 1.31 (1,556 resolved V2 dry-run positions). Target: PF ≥1.50.
+
+The sigma fix (deployed Apr 8) makes bucket probabilities accurate but doesn't directly move PF.
+PF improvement comes from **tier reallocation** using the calibrated data — killing -EV tiers
+and scaling proven grinds. This requires 7-14 days of calibrated positions to resolve.
+
+### Step 1: Collect Calibrated Data (now → ~Apr 22)
+
+| What | Status | ETA |
+|------|--------|-----|
+| Sigma fix generating calibrated signals | LIVE | Now |
+| 25/44 cities calibrated, rest auto-populating | Collecting | ~Apr 13 |
+| Dashboard tracking tier PF with Wilson CI | LIVE | Now |
+| Wait for UNCERTAIN tiers to resolve to EDGE or NO_EDGE | Collecting | ~Apr 22 |
+
+### Step 2: Kill Dead Tiers (~Apr 22, est. PF 1.31 → 1.37)
+
+Only act when Wilson CI is **fully below breakeven** for 14+ days.
+
+| Tier | Current PF | Current CI vs BE | Action |
+|------|-----------|------------------|--------|
+| NO 60-65c | 0.84 | UNCERTAIN [52-69%] vs 63% | Kill if CI confirms NO_EDGE |
+| NO 65-75c | 1.04 | UNCERTAIN [68-77%] vs 70% | Kill if CI confirms NO_EDGE |
+| YES 30c+ | 0.94 | UNCERTAIN [22-59%] vs 37% | Kill if CI confirms NO_EDGE |
+
+### Step 3: Scale Proven Grinds (~Apr 22, est. PF 1.37 → 1.45)
+
+Only scale when Wilson CI is **fully above breakeven** for 14+ days.
+
+| Tier | Current PF | CI vs BE | Action |
+|------|-----------|----------|--------|
+| NO 50-60c | 3.55 | EDGE [68-84%] vs 53% | 2x allocation |
+| NO 85c+ | 1.96 | EDGE [89-97%] vs 89% | 2x allocation |
+| YES 15-20c | 1.27 | EDGE [22-49%] vs 17% | Scale up |
+
+### Step 4: XGB Policy (~Apr 10+, est. PF 1.45 → 1.50)
+
+| What | Blocker | Action |
+|------|---------|--------|
+| XGB walk-forward backtest | Running (23/38, ETA Thu Apr 10) | Wait |
+| XGB PF currently 1.16 vs OLS 1.30 | Calibrated data needed | If XGB stays <1.0 PF for 3 weeks → demote to filter-only |
+| OLS+XGB ensemble | XGB backtest results | If decorrelated → weighted average. If not → OLS only. |
+
+### Decision Rules
+
+- **Kill tier**: Wilson 95% CI fully below breakeven for 14+ days post-sigma-fix
+- **Scale tier**: Wilson 95% CI fully above breakeven for 14+ days post-sigma-fix
+- **UNCERTAIN**: Don't touch. Wait for more data.
+- **XGB demote**: PF < 1.0 for 3 consecutive weeks on calibrated data
+- **Go-live**: PF ≥ 1.50 sustained across 6+ resolved dates with calibrated data
+
+### Timeline
+
+| Date | Milestone |
+|------|-----------|
+| Apr 8 | Sigma fix deployed, dashboard live |
+| Apr 10 | XGB backtest completes → analyze per-city results |
+| Apr 13 | Original go-live decision date → may extend to Apr 22 if PF < 1.50 |
+| Apr 15 | Most cities calibrated (30+ pairs) |
+| Apr 22 | 14 days calibrated data → tier kill/scale decisions → target PF 1.50 |
+
+---
+
 ## Pending Strategy Items
 
 ### Slippage-Aware Algo Routing
@@ -136,9 +203,46 @@ US regional clearly better (+2-11% HR improvement). INTL flat. `train_cities` pa
 
 When models disagree (all OLS=YES vs XGB=NO), boost primary model 1.5x. OLS wins 54% of US disagreements (PF 14.61), XGB wins 52% of INTL (PF 7.69). Waiting on regional XGB split.
 
-### Kelly Cap for Overconfident Edge (20%+)
+### Edge Filter Calibration (DEPLOYED 2026-04-08)
 
-20%+ edge signals deploy 54% of capital at PF 2.92. The 10-20% bucket is 2x more capital-efficient (PF 6.47). If pattern holds at 300+ resolved orders, implement `KELLY_EDGE_CAP = 0.15`.
+Data-driven edge filters based on 1,539 V2 + 1,764 V1 resolved trades:
+
+| Filter | Value | Evidence |
+|--------|-------|----------|
+| MAX_EDGE (sizing) | 0.15 | PF 1.47 (vs 1.43 at 0.10), 3x P&L. 10-15% is highest-PF bucket. |
+| HARD_REJECT_EDGE | 0.50 | 50%+ edge: V1 17% WR, PF 0.11. Model malfunction, not real edge. |
+| MAX_EDGE_YES | 0.20 | YES >20%: 82 trades, 17% WR, -$225. Model overconfident on tail buckets. |
+
+NO side has no cap below 50% — high-edge NO signals are noisy but genuinely profitable (correctly identifies overpriced tail events). The 40-50% NO bucket earned +$9.9K in V1 (PF 14.51), though not reproducible at V2 sizing.
+
+### Bucket Probability Calibration (DEPLOYED 2026-04-08)
+
+**What**: Two-layer calibration that fixes bucket probabilities so they match actual bucket hit rates.
+
+**Why**: The OLS and XGB models optimize sigma for temperature RMSE (point estimate accuracy), then convert to bucket probabilities via `norm.cdf`. But we don't get paid for accurate temperature predictions — we get paid for correct bucket bets. The RMSE-calibrated sigma produces 15% systematic NO overconfidence (p<0.0001, n=2,234 V1+V2): model says 95% NO → actual 82% NO. This inflates Kelly sizing 3x on overconfident positions.
+
+**How we arrived here**: Statistical analysis of 2,234 NO + 977 YES combined V1+V2 positions showed every NO confidence bin (60-100%) had actual win rate 11-16% below model prediction. Root cause traced to `norm.cdf(hi, mean, post_std) - norm.cdf(lo, mean, post_std)` in both `bayesian_temp.py:1454` and `xgboost_temp.py:886` — same code path, both models affected.
+
+**Layer 1 — Brier-Optimal Sigma** (`SigmaCalibrator`):
+Per-(city, lead, source) multiplier on `post_std` that minimizes Brier score on bucket outcomes.
+Applied after Bayesian conjugate update, before `norm.cdf`.
+
+| Finding | Detail |
+|---------|--------|
+| OLS improvement | 10.9% avg Brier reduction, 24/25 city-leads need correction |
+| XGB improvement | 17.0% avg Brier reduction, 17/18 city-leads need correction |
+| Not a flat haircut | Some cities need narrower (0.7x: Toronto, Chicago), others wider (2.0x: Taipei, Warsaw) |
+| Coverage | 25/44 cities calibrated (need 30 signal-bucket pairs per city-lead; rest auto-populate via 6h trainer) |
+
+**Layer 2 — Per-Bucket Isotonic Regression** (`BucketCalibrator`):
+Maps raw bucket probs → calibrated probs via monotonic isotonic regression. Captures residual miscalibration a single multiplier can't fix. Now supports per-side calibration (NO/YES/pooled).
+
+**P&L impact** (historical simulation):
+- Overall PF: 1.30 → 1.31 (+0.02). NO PF: 1.20 → 1.26 (+0.06). YES PF: 1.37 → 1.36 (-0.02).
+- 74 signals filtered (fake edge from overconfident sigma). Net P&L flat — same money, less risk.
+- Real P&L improvement comes from Phase 3 tier decisions (scale grinds, kill dead zones) using calibrated data.
+
+**Monitoring**: Dashboard section "Calibration — Sigma & Tier PF" shows multiplier distribution and tier PF with Wilson 95% CI vs breakeven.
 
 ### Conformal / CQR
 
@@ -190,14 +294,17 @@ Hybrid informed MM -- quote idle buckets for spread capture, lean quotes on edge
 | Component | Status |
 |-----------|--------|
 | Signal quality | PROVEN (2x random, 44 cities, OLS+XGB) |
-| Trailing TP | PROVEN (191 activations, 100% WR) |
+| Edge filters | DEPLOYED (HARD_REJECT 50%, YES cap 20%, sizing 15%) |
+| Trailing TP | Shadow (29 activations, 0 exits — collecting data) |
 | Execution routing | DEPLOYED (#75-77: limit-first, trail bid) |
-| BBO history | ANALYZED (3M rows, avg spread 5.1c) |
-| Directional dry-run | 1,439 closed, $1,050 P&L, 8.8% ROI, PF 1.21 |
-| Audit | 13 rounds, 30 bugs fixed, 0 open |
+| BBO history | ANALYZED (3M+ rows, avg spread 5.1c) |
+| Directional dry-run | 1,538 closed, +$1,596 P&L, 50% ROI, PF 1.29 |
+| Post-epoch (Apr 7+) | 143 closed, +$1,160 P&L, 71.3% WR, PF 3.1 |
+| Audit | 14 rounds, 34 bugs fixed, 7 critical pre-live (C1-C7) |
 | Cities | 44 (38 established + 6 new) |
-| Resolved dates | 15+ (target was 6) |
-| MM dry-run | Active since Apr 7 ($2K, 44 cities) |
+| Resolved dates | 16+ (target was 6) |
+| MM dry-run | Active since Apr 7 ($2K, 44 cities, 140 fills) |
+| XGB backtest | 19/38 cities complete (~Apr 10 finish) |
 
 **Risk flag**: Expensive NO segment: 78% WR but only 3.2% ROI, PF 1.14. High win rate masks thin edge -- fees and slippage could flip this negative live.
 

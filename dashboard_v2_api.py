@@ -28,8 +28,12 @@ log = logging.getLogger(__name__)
 
 app = FastAPI(title="V2 Trading Dashboard")
 
-# Strategy J clean slate — single source of truth in v2/config.py
-DRY_EPOCH_DATE = v2cfg.DRY_EPOCH_DATE
+
+# Strategy J clean slate — read dynamically so dashboard picks up config
+# changes without restart
+def _epoch(mode: str = "dry") -> str:
+    return v2cfg.DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
+
 
 # Serve static files
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -74,13 +78,13 @@ def _execution_quality(conn, mode: str) -> dict:
             JOIN v2_orders o ON o.id = p.order_id
             WHERE p.mode = ? AND o.simulated_fill_price IS NOT NULL
             AND p.market_date >= ?""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchone()
 
         total = fill_types["total"] or 1
 
         # Entry slippage cost (informational): sum of (raw_ask - signal_price) * shares
-        epoch = DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
+        epoch = _epoch(mode)
         entry_slip = (
             conn.execute(
                 """SELECT ROUND(COALESCE(SUM(
@@ -162,7 +166,7 @@ async def summary(mode: str = "dry"):
                       MIN(pnl) as max_loss
             FROM v2_positions WHERE status = 'closed' AND mode = ?
             AND market_date >= ?""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchone()
 
         n = closed["n"] or 0
@@ -183,7 +187,7 @@ async def summary(mode: str = "dry"):
             FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
             AND market_date >= ?
             GROUP BY DATE(exit_ts) ORDER BY d""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         daily_returns = [r["daily_pnl"] for r in daily]
@@ -209,7 +213,7 @@ async def summary(mode: str = "dry"):
         # Open positions count (scoped to mode)
         open_count = conn.execute(
             "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ? AND market_date >= ?",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchone()[0]
 
         # Mark-to-market for open positions (unrealized P&L from Redis prices)
@@ -229,7 +233,7 @@ async def summary(mode: str = "dry"):
                 LEFT JOIN v2_orders o ON o.id = p.order_id
                 WHERE p.status = 'open' AND p.mode = ?
                 AND p.market_date >= ?""",
-                [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+                [mode, _epoch(mode)],
             ).fetchall()
             for orow in open_rows:
                 market_key = v2cfg.KEY_MARKET.format(city=orow["city"], date=orow["market_date"])
@@ -343,7 +347,7 @@ async def summary(mode: str = "dry"):
                     FROM v2_orders o
                     WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
                     AND o.market_date >= ?""",
-                    [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+                    [mode, _epoch(mode)],
                 ).fetchone()[0]
                 or 0,
                 4,
@@ -352,7 +356,7 @@ async def summary(mode: str = "dry"):
                 """SELECT COUNT(*) FROM v2_orders o
                 WHERE o.simulated_fill_price IS NOT NULL AND o.status = 'filled' AND o.mode = ?
                 AND o.market_date >= ?""",
-                [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+                [mode, _epoch(mode)],
             ).fetchone()[0],
             # ── Execution quality (#75-77) ──────────────────────────
             **_execution_quality(conn, mode),
@@ -377,7 +381,7 @@ async def positions(mode: str = "dry"):
             WHERE p.status = 'open' AND p.mode = ?
             AND p.market_date >= ?
             ORDER BY p.market_date, p.city""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         positions = []
@@ -466,7 +470,7 @@ async def equity(mode: str = "dry"):
             FROM v2_positions WHERE status = 'closed' AND mode = ? AND exit_ts IS NOT NULL
             AND market_date >= ?
             GROUP BY DATE(exit_ts) ORDER BY d""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         curve = [{"date": "start", "equity": bankroll_start, "pnl": 0, "trades": 0}]
@@ -500,7 +504,7 @@ async def orders(mode: str = "dry"):
             WHERE o.status IN ('filled', 'rejected') AND o.mode = ?
             AND o.market_date >= ?
             ORDER BY o.ts DESC LIMIT 100""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         orders = [dict(r) for r in rows]
@@ -517,7 +521,7 @@ async def orders(mode: str = "dry"):
                 COUNT(*) as n
             FROM v2_orders WHERE status = 'filled' AND mode = ? AND market_date >= ?
             GROUP BY algo""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         # Lead day distribution
@@ -530,13 +534,13 @@ async def orders(mode: str = "dry"):
                 ROUND(SUM(size_usd), 0) as wagered
             FROM v2_orders WHERE status = 'filled' AND mode = ? AND market_date >= ?
             GROUP BY lead""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         # Tier distribution (from actual city allocation in config)
         tier_rows = conn.execute(
             "SELECT o.city, o.signal_source, COUNT(*) as n, ROUND(SUM(o.size_usd), 0) as wagered FROM v2_orders o WHERE o.status = 'filled' AND o.mode = ? AND o.market_date >= ? GROUP BY o.city, o.signal_source",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
         tier_map = {}
         for r in tier_rows:
@@ -667,7 +671,7 @@ async def risk(mode: str = "dry"):
 
         open_count = conn.execute(
             "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ? AND market_date >= ?",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchone()[0]
 
         rejected = conn.execute(
@@ -750,7 +754,7 @@ async def trailing(mode: str = "dry"):
     try:
         activated = conn.execute(
             "SELECT COUNT(*) FROM v2_positions WHERE tp_activated = 1 AND mode = ? AND status IN ('open', 'closed') AND market_date >= ?",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchone()[0]
 
         exits = conn.execute(
@@ -793,7 +797,7 @@ async def cities(mode: str = "dry"):
             AND o.market_date >= ?
             GROUP BY o.city, o.signal_source
             ORDER BY o.city""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         # From positions (closed with P&L, scoped to mode)
@@ -804,7 +808,7 @@ async def cities(mode: str = "dry"):
             FROM v2_positions WHERE status = 'closed' AND mode = ?
             AND market_date >= ?
             GROUP BY city ORDER BY pnl DESC""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         # Open positions by city + lead
@@ -818,7 +822,7 @@ async def cities(mode: str = "dry"):
             WHERE p.status = 'open' AND p.mode = ?
             AND p.market_date >= ?
             GROUP BY p.city""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         # Closed positions by city + lead
@@ -831,7 +835,7 @@ async def cities(mode: str = "dry"):
             WHERE p.status = 'closed' AND p.mode = ?
             AND p.market_date >= ?
             GROUP BY p.city""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         city_data = {}
@@ -896,7 +900,7 @@ async def trades(mode: str = "dry"):
             WHERE p.status IN ('open', 'closed') AND p.mode = ?
             AND p.market_date >= ?
             ORDER BY p.status ASC, p.market_date DESC, p.city""",
-            [mode, DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"],
+            [mode, _epoch(mode)],
         ).fetchall()
 
         all_trades = []
@@ -1224,3 +1228,244 @@ async def city_buckets(city: str, market_date: str, mode: str = "dry"):
     finally:
         conn.close()
         r.close()
+
+
+@app.get("/api/city_date/{city}/{market_date}")
+async def city_date_detail(city: str, market_date: str, mode: str = "dry"):
+    """All orders + positions for a city on a specific date, with P&L."""
+    conn = _get_db()
+    try:
+        # All positions (open + closed) for this city+date
+        positions = conn.execute(
+            """SELECT p.id, p.bucket, p.side, p.entry_price, p.shares, p.cost_basis,
+                      p.status, p.pnl, p.exit_strategy, p.tp_activated, p.exit_price,
+                      p.exit_ts, o.edge, o.signal_source, o.lead_hours, o.local_hour,
+                      o.price as signal_price, o.simulated_fill_price
+            FROM v2_positions p
+            JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.city = ? AND p.market_date = ? AND p.mode = ?
+            ORDER BY p.bucket, p.side""",
+            [city, market_date, mode],
+        ).fetchall()
+
+        # Mark-to-market open positions via Redis
+        r = _get_redis()
+        try:
+            from models.signals import _short_label
+
+            market_key = v2cfg.KEY_MARKET.format(city=city, date=market_date)
+            market_data = r.hgetall(market_key)
+            price_map = {}
+            for label, price_str in market_data.items():
+                price_map[_short_label(label)] = float(price_str)
+        finally:
+            r.close()
+
+        result = []
+        total_realized = 0.0
+        total_unrealized = 0.0
+        total_deployed = 0.0
+        for p in positions:
+            row = dict(p)
+            if p["status"] == "closed":
+                row["final_pnl"] = round(p["pnl"] or 0, 2)
+                total_realized += p["pnl"] or 0
+            else:
+                # Mark-to-market
+                yp = price_map.get(p["bucket"])
+                if yp is not None:
+                    cp = yp if p["side"] == "YES" else (1.0 - yp)
+                    unrealized = (cp - p["entry_price"]) * p["shares"]
+                    row["current_price"] = round(cp, 4)
+                    row["unrealized_pnl"] = round(unrealized, 2)
+                    total_unrealized += unrealized
+                else:
+                    row["current_price"] = None
+                    row["unrealized_pnl"] = None
+                total_deployed += p["cost_basis"] or 0
+            result.append(row)
+
+        # Rejected orders for context
+        rejected = conn.execute(
+            """SELECT bucket, side, ROUND(edge, 4) as edge, ROUND(price, 3) as price,
+                      signal_source, lead_hours, created_at as ts
+            FROM v2_orders WHERE city = ? AND market_date = ? AND mode = ? AND status = 'rejected'
+            ORDER BY created_at""",
+            [city, market_date, mode],
+        ).fetchall()
+
+        return {
+            "city": city,
+            "market_date": market_date,
+            "positions": result,
+            "rejected": [dict(r) for r in rejected],
+            "summary": {
+                "total_positions": len(result),
+                "open": sum(1 for p in result if p["status"] == "open"),
+                "closed": sum(1 for p in result if p["status"] == "closed"),
+                "realized_pnl": round(total_realized, 2),
+                "unrealized_pnl": round(total_unrealized, 2),
+                "deployed": round(total_deployed, 2),
+                "total_pnl": round(total_realized + total_unrealized, 2),
+            },
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/city_dates")
+async def city_dates(mode: str = "dry", lookback: int = 7):
+    """Available city+date combos for drill-down (last N days)."""
+    conn = _get_db()
+    try:
+        rows = conn.execute(
+            """SELECT city, market_date,
+                      SUM(CASE WHEN status='open' THEN 1 ELSE 0 END) as open_n,
+                      SUM(CASE WHEN status='closed' THEN 1 ELSE 0 END) as closed_n,
+                      ROUND(SUM(CASE WHEN status='closed' THEN pnl ELSE 0 END), 2) as realized
+            FROM v2_positions
+            WHERE mode = ? AND market_date >= date('now', ? || ' days')
+            GROUP BY city, market_date
+            ORDER BY market_date DESC, city""",
+            [mode, f"-{lookback}"],
+        ).fetchall()
+        return {"dates": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+@app.get("/api/calibration")
+async def calibration():
+    """Sigma calibration state + Brier by side/model."""
+
+    conn = _get_db()
+    try:
+        # Sigma multipliers
+        sigma_rows = conn.execute(
+            """SELECT city, lead_hours, signal_source, multiplier,
+                      brier_at_1x, brier_optimal, n_pairs
+               FROM sigma_calibration_state ORDER BY city, lead_hours"""
+        ).fetchall()
+        sigmas = [dict(r) for r in sigma_rows]
+
+        # Brier by side from resolved positions (entry-time signal)
+        brier_by_side = {}
+        for side in ["NO", "YES"]:
+            r = conn.execute(
+                """WITH first_sig AS (
+                    SELECT p.id as pid, s.our_prob, s.signal_source,
+                           ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY s.ts ASC) as rn
+                    FROM v2_positions p
+                    JOIN v2_signals s ON s.city = p.city AND s.market_date = p.market_date
+                        AND s.bucket = p.bucket AND s.side = p.side
+                    WHERE p.side = ? AND p.status = 'closed' AND p.mode = 'dry'
+                )
+                SELECT COUNT(*) as n,
+                       ROUND(AVG((fs.our_prob - (CASE WHEN p.pnl > 0 THEN 1 ELSE 0 END))
+                             * (fs.our_prob - (CASE WHEN p.pnl > 0 THEN 1 ELSE 0 END))), 6) as brier
+                FROM v2_positions p
+                JOIN first_sig fs ON fs.pid = p.id AND fs.rn = 1""",
+                (side,),
+            ).fetchone()
+            brier_by_side[side] = {"n": r["n"], "brier": r["brier"]}
+
+        # Multiplier distribution
+        dist = {}
+        for s in sigmas:
+            m = s["multiplier"]
+            dist[m] = dist.get(m, 0) + 1
+
+        return {
+            "sigmas": sigmas,
+            "brier_by_side": brier_by_side,
+            "multiplier_distribution": dist,
+            "total_calibrations": len(sigmas),
+        }
+    except Exception as e:
+        log.exception("calibration endpoint failed")
+        return {"error": str(e)}
+    finally:
+        conn.close()
+
+
+@app.get("/api/calibration/tiers")
+async def calibration_tiers(mode: str = "dry"):
+    """Tier PF with Wilson CI — for tier kill/scale decisions."""
+    import math
+
+    conn = _get_db()
+    try:
+        tiers_config = [
+            ("NO <50c", "NO", 0, 0.50),
+            ("NO 50-60c", "NO", 0.50, 0.60),
+            ("NO 60-65c", "NO", 0.60, 0.65),
+            ("NO 65-75c", "NO", 0.65, 0.75),
+            ("NO 75-85c", "NO", 0.75, 0.85),
+            ("NO 85c+", "NO", 0.85, 1.01),
+            ("YES <5c", "YES", 0, 0.05),
+            ("YES 5-10c", "YES", 0.05, 0.10),
+            ("YES 10-20c", "YES", 0.10, 0.20),
+            ("YES 20c+", "YES", 0.20, 1.01),
+        ]
+
+        results = []
+        for label, side, lo, hi in tiers_config:
+            r = conn.execute(
+                """SELECT COUNT(*) as n,
+                          SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+                          SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END) as gross_win,
+                          SUM(CASE WHEN pnl < 0 THEN ABS(pnl) ELSE 0 END) as gross_loss,
+                          SUM(pnl) as net_pnl,
+                          AVG(entry_price) as avg_price
+                   FROM v2_positions
+                   WHERE side = ? AND status = 'closed' AND mode = ?
+                       AND entry_price >= ? AND entry_price < ?""",
+                (side, mode, lo, hi),
+            ).fetchone()
+
+            n = r["n"]
+            if n < 5:
+                continue
+
+            wins = r["wins"]
+            wr = wins / n
+            be = r["avg_price"]
+            pf = r["gross_win"] / r["gross_loss"] if r["gross_loss"] > 0 else 999
+
+            # Wilson CI
+            z = 1.96
+            denom = 1 + z**2 / n
+            center = (wr + z**2 / (2 * n)) / denom
+            spread = z * math.sqrt((wr * (1 - wr) + z**2 / (4 * n)) / n) / denom
+            ci_lo = max(0, center - spread)
+            ci_hi = min(1, center + spread)
+
+            if ci_lo > be:
+                edge_flag = "EDGE"
+            elif ci_hi < be:
+                edge_flag = "NO_EDGE"
+            else:
+                edge_flag = "UNCERTAIN"
+
+            results.append(
+                {
+                    "tier": label,
+                    "side": side,
+                    "n": n,
+                    "wins": wins,
+                    "wr": round(wr, 4),
+                    "pf": round(pf, 2),
+                    "net_pnl": round(r["net_pnl"], 2),
+                    "breakeven": round(be, 4),
+                    "ci_lo": round(ci_lo, 4),
+                    "ci_hi": round(ci_hi, 4),
+                    "edge_flag": edge_flag,
+                }
+            )
+
+        return {"tiers": results}
+    except Exception as e:
+        log.exception("calibration/tiers endpoint failed")
+        return {"error": str(e)}
+    finally:
+        conn.close()

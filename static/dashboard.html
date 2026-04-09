@@ -38,6 +38,20 @@
         ::-webkit-scrollbar { width: 6px; }
         ::-webkit-scrollbar-track { background: #0f0f23; }
         ::-webkit-scrollbar-thumb { background: #252547; border-radius: 3px; }
+        /* City Drill-Down */
+        .dd-summary-card { background: #1a1a2e; border: 1px solid #252547; border-radius: 8px; padding: 12px 16px; text-align: center; }
+        .dd-summary-label { color: #94a3b8; font-size: 0.65rem; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 2px; }
+        .dd-summary-value { font-size: 1.1rem; font-weight: 700; }
+        .dd-row-open { border-left: 3px solid #fbbf24; }
+        .dd-row-winner { border-left: 3px solid #4ade80; }
+        .dd-row-loser { border-left: 3px solid #f87171; }
+        .pill-yes { background: #1a3329; color: #4ade80; }
+        .pill-no { background: #1e3a5f; color: #60a5fa; }
+        .pill-open { background: #3b2f1a; color: #fbbf24; }
+        .pill-closed { background: #1a3329; color: #4ade80; }
+        .pill-rejected { background: #3b1a1a; color: #f87171; }
+        .dd-select { background: #252547; color: #e2e8f0; border: 1px solid #374151; border-radius: 6px; padding: 6px 12px; font-size: 0.8rem; font-family: inherit; min-width: 160px; }
+        .dd-select:focus { outline: none; border-color: #6366f1; }
     </style>
 </head>
 <body class="min-h-screen p-2 sm:p-4">
@@ -250,6 +264,83 @@
         </div>
     </div>
 
+    <!-- City Drill-Down -->
+    <div class="mb-6">
+        <div class="card p-4">
+            <div class="flex flex-wrap justify-between items-center mb-4 gap-3">
+                <div class="card-header">City Drill-Down</div>
+                <div class="flex gap-3 items-center flex-wrap">
+                    <select id="dd-city" class="dd-select" onchange="ddCityChanged()">
+                        <option value="">Select city...</option>
+                    </select>
+                    <select id="dd-date" class="dd-select" onchange="ddDateChanged()">
+                        <option value="">Select date...</option>
+                    </select>
+                    <span class="text-xs text-slate-500" id="dd-status"></span>
+                </div>
+            </div>
+            <!-- Summary cards -->
+            <div class="grid grid-cols-3 sm:grid-cols-6 gap-2 mb-4" id="dd-summary" style="display:none">
+                <div class="dd-summary-card"><div class="dd-summary-label">Open</div><div class="dd-summary-value neutral" id="dd-open">—</div></div>
+                <div class="dd-summary-card"><div class="dd-summary-label">Closed</div><div class="dd-summary-value neutral" id="dd-closed">—</div></div>
+                <div class="dd-summary-card"><div class="dd-summary-label">Realized P&L</div><div class="dd-summary-value neutral" id="dd-realized">—</div></div>
+                <div class="dd-summary-card"><div class="dd-summary-label">Unrealized P&L</div><div class="dd-summary-value neutral" id="dd-unrealized">—</div></div>
+                <div class="dd-summary-card"><div class="dd-summary-label">Total P&L</div><div class="dd-summary-value neutral" id="dd-total-pnl">—</div></div>
+                <div class="dd-summary-card"><div class="dd-summary-label">Deployed</div><div class="dd-summary-value neutral" id="dd-deployed">—</div></div>
+            </div>
+            <!-- Positions table -->
+            <div id="dd-positions-wrap" style="display:none">
+                <div class="text-xs text-slate-500 mb-2" id="dd-pos-header">Positions</div>
+                <div class="overflow-x-auto max-h-96 overflow-y-auto">
+                    <table class="w-full text-xs min-w-[900px]">
+                        <thead class="text-slate-500 sticky top-0 bg-dark-800">
+                            <tr>
+                                <th class="text-left p-2">Bucket</th>
+                                <th class="text-center p-2">Side</th>
+                                <th class="text-right p-2">Entry</th>
+                                <th class="text-right p-2">Current</th>
+                                <th class="text-right p-2">Shares</th>
+                                <th class="text-right p-2">Cost</th>
+                                <th class="text-right p-2">P&L</th>
+                                <th class="text-center p-2">Status</th>
+                                <th class="text-center p-2">Exit</th>
+                                <th class="text-center p-2">TP</th>
+                                <th class="text-center p-2">Source</th>
+                                <th class="text-center p-2">Lead</th>
+                                <th class="text-right p-2">Edge</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dd-positions-body"></tbody>
+                    </table>
+                </div>
+            </div>
+            <!-- Rejected orders -->
+            <div id="dd-rejected-wrap" style="display:none" class="mt-4">
+                <div class="text-xs text-slate-500 mb-2" id="dd-rej-header">Rejected Orders</div>
+                <div class="overflow-x-auto max-h-48 overflow-y-auto">
+                    <table class="w-full text-xs min-w-[600px]">
+                        <thead class="text-slate-500 sticky top-0 bg-dark-800">
+                            <tr>
+                                <th class="text-left p-2">Bucket</th>
+                                <th class="text-center p-2">Side</th>
+                                <th class="text-right p-2">Edge</th>
+                                <th class="text-left p-2">Reason</th>
+                                <th class="text-center p-2">Source</th>
+                                <th class="text-center p-2">Lead</th>
+                                <th class="text-left p-2">Time</th>
+                            </tr>
+                        </thead>
+                        <tbody id="dd-rejected-body"></tbody>
+                    </table>
+                </div>
+            </div>
+            <!-- Empty state -->
+            <div id="dd-empty" class="text-center text-slate-500 text-sm py-8">
+                Select a city and date above to view position details.
+            </div>
+        </div>
+    </div>
+
     <!-- Trades Table (full position book) -->
     <div class="card p-4 mb-6">
         <div class="flex justify-between items-center mb-3">
@@ -292,6 +383,56 @@
                 </thead>
                 <tbody id="trades-body"></tbody>
             </table>
+        </div>
+    </div>
+
+    <!-- Calibration Monitoring -->
+    <div class="mb-6">
+        <div class="card p-4">
+            <div class="card-header mb-3">Calibration — Sigma & Tier PF</div>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <!-- Sigma Multipliers -->
+                <div>
+                    <div class="text-xs text-slate-400 mb-2 font-medium">Sigma Multipliers (Brier-optimal)</div>
+                    <div class="overflow-x-auto max-h-64 overflow-y-auto">
+                        <table class="w-full text-xs">
+                            <thead class="text-slate-500 sticky top-0 bg-dark-800">
+                                <tr>
+                                    <th class="text-left p-1">City</th>
+                                    <th class="text-center p-1">Lead</th>
+                                    <th class="text-center p-1">Source</th>
+                                    <th class="text-right p-1">Mult</th>
+                                    <th class="text-right p-1">Brier 1x</th>
+                                    <th class="text-right p-1">Brier Opt</th>
+                                    <th class="text-right p-1">Improv</th>
+                                </tr>
+                            </thead>
+                            <tbody id="sigma-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+                <!-- Tier PF -->
+                <div>
+                    <div class="text-xs text-slate-400 mb-2 font-medium">Tier PF (Wilson 95% CI vs Breakeven)</div>
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-xs">
+                            <thead class="text-slate-500 sticky top-0 bg-dark-800">
+                                <tr>
+                                    <th class="text-left p-1">Tier</th>
+                                    <th class="text-right p-1">n</th>
+                                    <th class="text-right p-1">WR</th>
+                                    <th class="text-right p-1">PF</th>
+                                    <th class="text-right p-1">P&L</th>
+                                    <th class="text-right p-1">BE</th>
+                                    <th class="text-center p-1">CI</th>
+                                    <th class="text-center p-1">Edge</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tier-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -1154,6 +1295,222 @@
         }
     }
 
+    // ── City Drill-Down ──────────────────────────────────────
+    let ddCityDates = [];   // raw data from /api/city_dates
+    let ddLoaded = false;
+
+    async function loadDrillDownIndex() {
+        try {
+            const prevCity = document.getElementById('dd-city').value;
+            const prevDate = document.getElementById('dd-date').value;
+            const data = await fetch(mq('/api/city_dates?lookback=7')).then(r => r.json());
+            ddCityDates = data.dates || [];
+            const citySelect = document.getElementById('dd-city');
+            const cities = [...new Set(ddCityDates.map(d => d.city))].sort();
+            // Build grouped options like bucket probs
+            const regions = {
+                'US': ['NYC','Chicago','Dallas','Miami','Atlanta','Seattle','Austin','Denver','Houston','Los Angeles','San Francisco'],
+                'APAC': ['Tokyo','Seoul','Hong Kong','Shanghai','Singapore','Taipei','Beijing','Chengdu','Chongqing','Shenzhen','Wuhan','Lucknow'],
+                'Europe': ['London','Paris','Munich','Milan','Warsaw','Ankara','Tel Aviv','Istanbul','Moscow','Madrid'],
+                'Americas': ['Toronto','Buenos Aires','Sao Paulo','Wellington','Mexico City'],
+            };
+            let html = '<option value="">Select city...</option>';
+            for (const [region, regionCities] of Object.entries(regions)) {
+                const avail = regionCities.filter(c => cities.includes(c));
+                if (avail.length > 0) {
+                    html += `<optgroup label="${region}">`;
+                    html += avail.map(c => {
+                        const cityRows = ddCityDates.filter(d => d.city === c);
+                        const totalPnl = cityRows.reduce((s, r) => s + (r.realized || 0), 0);
+                        const suffix = totalPnl !== 0 ? ` (${totalPnl >= 0 ? '+' : ''}$${totalPnl.toFixed(0)})` : '';
+                        return `<option value="${c}">${c}${suffix}</option>`;
+                    }).join('');
+                    html += '</optgroup>';
+                }
+            }
+            const grouped = Object.values(regions).flat();
+            const ungrouped = cities.filter(c => !grouped.includes(c));
+            if (ungrouped.length > 0) {
+                html += '<optgroup label="Other">';
+                html += ungrouped.map(c => `<option value="${c}">${c}</option>`).join('');
+                html += '</optgroup>';
+            }
+            citySelect.innerHTML = html;
+            // Restore previous selection if it still exists
+            if (prevCity && cities.includes(prevCity)) {
+                citySelect.value = prevCity;
+                ddCityChanged();
+                if (prevDate) {
+                    const dateSelect = document.getElementById('dd-date');
+                    const opts = [...dateSelect.options].map(o => o.value);
+                    if (opts.includes(prevDate)) dateSelect.value = prevDate;
+                }
+            }
+            ddLoaded = true;
+        } catch (e) {
+            document.getElementById('dd-status').textContent = 'Failed to load city dates';
+        }
+    }
+
+    function ddCityChanged() {
+        const city = document.getElementById('dd-city').value;
+        const dateSelect = document.getElementById('dd-date');
+        if (!city) {
+            dateSelect.innerHTML = '<option value="">Select date...</option>';
+            ddResetDetail();
+            return;
+        }
+        const dates = ddCityDates
+            .filter(d => d.city === city)
+            .sort((a, b) => b.market_date.localeCompare(a.market_date));
+        let html = '<option value="">Select date...</option>';
+        html += dates.map(d => {
+            const openLabel = d.open_n > 0 ? `${d.open_n} open` : '';
+            const closedLabel = d.closed_n > 0 ? `${d.closed_n} closed` : '';
+            const pnlLabel = d.realized ? ` P&L ${d.realized >= 0 ? '+' : ''}$${d.realized.toFixed(0)}` : '';
+            const parts = [openLabel, closedLabel].filter(Boolean).join(', ');
+            return `<option value="${d.market_date}">${d.market_date} (${parts}${pnlLabel})</option>`;
+        }).join('');
+        dateSelect.innerHTML = html;
+        // Auto-select most recent date
+        if (dates.length > 0) {
+            dateSelect.value = dates[0].market_date;
+            ddDateChanged();
+        } else {
+            ddResetDetail();
+        }
+    }
+
+    async function ddDateChanged() {
+        const city = document.getElementById('dd-city').value;
+        const date = document.getElementById('dd-date').value;
+        if (!city || !date) { ddResetDetail(); return; }
+        document.getElementById('dd-status').textContent = 'Loading...';
+        try {
+            const data = await fetch(mq(`/api/city_date/${encodeURIComponent(city)}/${date}`)).then(r => r.json());
+            ddRenderDetail(data);
+            document.getElementById('dd-status').textContent = '';
+        } catch (e) {
+            document.getElementById('dd-status').textContent = `Error: ${e.message}`;
+            ddResetDetail();
+        }
+    }
+
+    function ddResetDetail() {
+        document.getElementById('dd-summary').style.display = 'none';
+        document.getElementById('dd-positions-wrap').style.display = 'none';
+        document.getElementById('dd-rejected-wrap').style.display = 'none';
+        document.getElementById('dd-empty').style.display = 'block';
+    }
+
+    function ddRenderDetail(data) {
+        document.getElementById('dd-empty').style.display = 'none';
+        const s = data.summary || {};
+
+        // Summary cards
+        const sumEl = document.getElementById('dd-summary');
+        sumEl.style.display = 'grid';
+        const setCard = (id, val, cls) => {
+            const el = document.getElementById(id);
+            el.textContent = val;
+            el.className = `dd-summary-value ${cls}`;
+        };
+        setCard('dd-open', s.open || 0, 'neutral');
+        setCard('dd-closed', s.closed || 0, 'neutral');
+        setCard('dd-realized', fmt(s.realized_pnl || 0), pnlClass(s.realized_pnl || 0));
+        setCard('dd-unrealized', fmt(s.unrealized_pnl || 0), pnlClass(s.unrealized_pnl || 0));
+        setCard('dd-total-pnl', fmt(s.total_pnl || 0), pnlClass(s.total_pnl || 0));
+        setCard('dd-deployed', fmtUsd(s.deployed || 0), 'neutral');
+
+        // Positions table
+        const positions = data.positions || [];
+        const posWrap = document.getElementById('dd-positions-wrap');
+        if (positions.length > 0) {
+            posWrap.style.display = 'block';
+            document.getElementById('dd-pos-header').textContent = `Positions (${positions.length})`;
+            const tbody = document.getElementById('dd-positions-body');
+            tbody.innerHTML = positions.map(p => {
+                const isOpen = (p.status || '').toLowerCase().includes('open') || !(p.final_pnl !== null && p.final_pnl !== undefined);
+                const pnlVal = isOpen ? (p.unrealized_pnl || 0) : (p.final_pnl !== null && p.final_pnl !== undefined ? p.final_pnl : (p.pnl || 0));
+                const plClass = pnlClass(pnlVal);
+                const rowBorder = isOpen ? 'dd-row-open' : (pnlVal >= 0 ? 'dd-row-winner' : 'dd-row-loser');
+                const sidePill = p.side === 'YES'
+                    ? '<span class="pill pill-yes">YES</span>'
+                    : '<span class="pill pill-no">NO</span>';
+                const statusPill = isOpen
+                    ? '<span class="pill pill-open">OPEN</span>'
+                    : `<span class="pill ${pnlVal >= 0 ? 'pill-closed' : 'pill-rejected'}">${(p.status || 'closed').toUpperCase()}</span>`;
+                const exitStrat = p.exit_strategy
+                    ? (p.exit_strategy === 'hold'
+                        ? '<span class="pill pill-hold">HOLD</span>'
+                        : `<span class="pill pill-trail">${(p.exit_strategy || '').replace('yes_','').replace('no_','').toUpperCase()}</span>`)
+                    : '—';
+                const tpStatus = p.tp_activated
+                    ? '<span class="text-yellow-400 font-bold">SHADOW</span>'
+                    : '<span class="text-slate-600">—</span>';
+                const srcPill = (p.signal_source || '') === 'xgb'
+                    ? '<span class="pill pill-xgb">XGB</span>'
+                    : '<span class="pill pill-ols">OLS</span>';
+                const leadStr = p.lead_hours !== null && p.lead_hours !== undefined
+                    ? (p.lead_hours < 12 ? 'D-0' : p.lead_hours <= 24 ? 'D-1' : 'D-2+')
+                    : (p.lead || '—');
+                const leadColor = leadStr === 'D-0' ? 'text-green-400' : leadStr === 'D-1' ? 'text-blue-400' : 'text-slate-400';
+                const edgeStr = p.edge !== null && p.edge !== undefined ? `${(p.edge * 100).toFixed(1)}%` : '—';
+                const curPrice = p.current_price !== null && p.current_price !== undefined ? p.current_price.toFixed(3) : '—';
+                return `<tr class="table-row border-b border-dark-700 ${rowBorder}">
+                    <td class="p-2 font-mono text-white">${p.bucket || '—'}</td>
+                    <td class="p-2 text-center">${sidePill}</td>
+                    <td class="p-2 text-right font-mono">${(p.entry_price || 0).toFixed(3)}</td>
+                    <td class="p-2 text-right font-mono">${curPrice}</td>
+                    <td class="p-2 text-right">${p.shares || 0}</td>
+                    <td class="p-2 text-right">${fmtUsd(p.cost_basis || 0)}</td>
+                    <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(pnlVal)}</td>
+                    <td class="p-2 text-center">${statusPill}</td>
+                    <td class="p-2 text-center">${exitStrat}</td>
+                    <td class="p-2 text-center text-xs">${tpStatus}</td>
+                    <td class="p-2 text-center">${srcPill}</td>
+                    <td class="p-2 text-center ${leadColor}">${leadStr}</td>
+                    <td class="p-2 text-right font-mono">${edgeStr}</td>
+                </tr>`;
+            }).join('');
+        } else {
+            posWrap.style.display = 'none';
+        }
+
+        // Rejected orders
+        const rejected = data.rejected || [];
+        const rejWrap = document.getElementById('dd-rejected-wrap');
+        if (rejected.length > 0) {
+            rejWrap.style.display = 'block';
+            document.getElementById('dd-rej-header').textContent = `Rejected Orders (${rejected.length})`;
+            const rejBody = document.getElementById('dd-rejected-body');
+            rejBody.innerHTML = rejected.map(r => {
+                const sidePill = r.side === 'YES'
+                    ? '<span class="pill pill-yes">YES</span>'
+                    : '<span class="pill pill-no">NO</span>';
+                const srcPill = (r.signal_source || '') === 'xgb'
+                    ? '<span class="pill pill-xgb">XGB</span>'
+                    : '<span class="pill pill-ols">OLS</span>';
+                const leadStr = r.lead_hours !== null && r.lead_hours !== undefined
+                    ? (r.lead_hours < 12 ? 'D-0' : r.lead_hours <= 24 ? 'D-1' : 'D-2+')
+                    : (r.lead || '—');
+                const edgeStr = r.edge !== null && r.edge !== undefined ? `${(r.edge * 100).toFixed(1)}%` : '—';
+                const ts = r.ts || r.order_time || '—';
+                return `<tr class="table-row border-b border-dark-700" style="opacity:0.7">
+                    <td class="p-2 font-mono">${r.bucket || '—'}</td>
+                    <td class="p-2 text-center">${sidePill}</td>
+                    <td class="p-2 text-right font-mono">${edgeStr}</td>
+                    <td class="p-2 text-red-400">${r.reason || r.rejection_reason || '—'}</td>
+                    <td class="p-2 text-center">${srcPill}</td>
+                    <td class="p-2 text-center">${leadStr}</td>
+                    <td class="p-2 text-slate-500">${ts}</td>
+                </tr>`;
+            }).join('');
+        } else {
+            rejWrap.style.display = 'none';
+        }
+    }
+
     async function refresh() {
         try {
             const [summary, equity, positions, risk, trailing, orders, cities, trades] = await Promise.all([
@@ -1185,8 +1542,62 @@
                 const today = new Date().toISOString().slice(0, 10);
                 loadBucketProbs('NYC', today);
             }
+            // Load drill-down city/date index (refresh on each load to pick up new dates)
+            loadDrillDownIndex();
+            // Load calibration monitoring data
+            loadCalibration();
         } catch (e) {
             document.getElementById('last-update').textContent = `Error: ${e.message}`;
+        }
+    }
+
+    async function loadCalibration() {
+        try {
+            const [cal, tiers] = await Promise.all([
+                fetch('/api/calibration').then(r => r.json()),
+                fetch(`/api/calibration/tiers?mode=${currentMode}`).then(r => r.json()),
+            ]);
+
+            // Sigma table
+            const sb = document.getElementById('sigma-body');
+            if (sb && cal.sigmas) {
+                sb.innerHTML = cal.sigmas.map(s => {
+                    const imp = s.brier_at_1x && s.brier_at_1x > 0
+                        ? ((s.brier_at_1x - s.brier_optimal) / s.brier_at_1x * 100).toFixed(1) : '—';
+                    const mc = s.multiplier < 1 ? 'text-cyan-400' : s.multiplier > 1 ? 'text-amber-400' : 'text-slate-300';
+                    return `<tr class="table-row">
+                        <td class="p-1">${s.city}</td>
+                        <td class="text-center p-1">D-${s.lead_hours/24|0}</td>
+                        <td class="text-center p-1">${s.signal_source}</td>
+                        <td class="text-right p-1 ${mc} font-mono">${s.multiplier.toFixed(1)}x</td>
+                        <td class="text-right p-1 font-mono">${s.brier_at_1x?.toFixed(4) || '—'}</td>
+                        <td class="text-right p-1 font-mono">${s.brier_optimal?.toFixed(4) || '—'}</td>
+                        <td class="text-right p-1 text-green-400">${imp}%</td>
+                    </tr>`;
+                }).join('');
+            }
+
+            // Tier table
+            const tb = document.getElementById('tier-body');
+            if (tb && tiers.tiers) {
+                tb.innerHTML = tiers.tiers.map(t => {
+                    const ec = t.edge_flag === 'EDGE' ? 'text-green-400' :
+                               t.edge_flag === 'NO_EDGE' ? 'text-red-400' : 'text-yellow-400';
+                    const pc = t.net_pnl >= 0 ? 'text-green-400' : 'text-red-400';
+                    return `<tr class="table-row">
+                        <td class="p-1 font-medium">${t.tier}</td>
+                        <td class="text-right p-1">${t.n}</td>
+                        <td class="text-right p-1">${(t.wr*100).toFixed(0)}%</td>
+                        <td class="text-right p-1 font-mono font-bold">${t.pf.toFixed(2)}</td>
+                        <td class="text-right p-1 ${pc}">$${t.net_pnl.toFixed(0)}</td>
+                        <td class="text-right p-1 text-slate-400">${(t.breakeven*100).toFixed(0)}%</td>
+                        <td class="text-center p-1 font-mono text-slate-300">[${(t.ci_lo*100).toFixed(0)}-${(t.ci_hi*100).toFixed(0)}%]</td>
+                        <td class="text-center p-1 ${ec} font-bold">${t.edge_flag}</td>
+                    </tr>`;
+                }).join('');
+            }
+        } catch (e) {
+            console.error('Calibration load failed:', e);
         }
     }
 
