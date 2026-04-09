@@ -475,6 +475,106 @@ async def ws_refresh_loop(ws_client: ClobWebsocket, interval: int = 300):
             log.exception("Error refreshing websocket subscriptions")
 
 
+async def position_price_poller(redis, interval: int = 60):
+    """Poll REST /book for open position tokens that WebSocket misses.
+
+    Weather markets are thin — WebSocket only sends L2 updates when there's
+    book activity. Many position tokens get zero WS updates. This poller
+    ensures all open positions have fresh BBO in Redis for unrealized P&L,
+    ExitMonitor, and dashboard.
+
+    Runs every 60s. Only fetches tokens without recent WS data.
+    """
+    import httpx
+
+    from db_router import get_conn
+
+    log.info("Position price poller started (interval=%ds)", interval)
+
+    while True:
+        try:
+            conn = get_conn("trading")
+            try:
+                tokens = conn.execute(
+                    """SELECT DISTINCT clob_token_id FROM v2_positions
+                       WHERE status='open' AND clob_token_id IS NOT NULL"""
+                ).fetchall()
+            finally:
+                conn.close()
+
+            if not tokens:
+                await asyncio.sleep(interval)
+                continue
+
+            now = datetime.now(timezone.utc)
+            fetched = 0
+
+            async with httpx.AsyncClient(timeout=10) as client:
+                for (token_id,) in tokens:
+                    # Skip if WS already wrote recent data (< 2 min old)
+                    existing = await redis.hget(f"pm:prices:{token_id}", "ts")
+                    if existing:
+                        ts_str = existing.decode() if isinstance(existing, bytes) else existing
+                        try:
+                            age = (now - datetime.fromisoformat(ts_str)).total_seconds()
+                            if age < 120:
+                                continue  # Fresh from WS, skip
+                        except (ValueError, TypeError):
+                            pass
+
+                    # Fetch book from REST
+                    try:
+                        resp = await client.get(
+                            "https://clob.polymarket.com/book",
+                            params={"token_id": token_id},
+                        )
+                        if resp.status_code != 200:
+                            continue
+
+                        data = resp.json()
+                        bids = data.get("bids", [])
+                        asks = data.get("asks", [])
+
+                        best_bid = max(
+                            (float(b["price"]) for b in bids if b.get("price")),
+                            default=0,
+                        )
+                        best_ask = min(
+                            (float(a["price"]) for a in asks if a.get("price")),
+                            default=1,
+                        )
+
+                        if best_bid > 0 or best_ask < 1:
+                            price_data = {
+                                "best_bid": str(best_bid),
+                                "best_ask": str(best_ask),
+                                "spread": str(round(best_ask - best_bid, 4)),
+                                "ts": now.isoformat(),
+                            }
+                            mid = (best_bid + best_ask) / 2
+                            if best_bid > 0 and best_ask < 1:
+                                price_data["mid"] = str(round(mid, 4))
+
+                            await redis.hset(f"pm:prices:{token_id}", mapping=price_data)
+                            await redis.expire(f"pm:prices:{token_id}", v2cfg.TTL_PRICES)
+                            fetched += 1
+                    except Exception:
+                        pass  # Non-fatal, try next token
+
+                    # Rate limit: 100ms between REST calls
+                    await asyncio.sleep(0.1)
+
+            if fetched > 0:
+                log.info(
+                    "Position price poller: %d/%d tokens updated via REST", fetched, len(tokens)
+                )
+
+        except Exception:
+            log.exception("Position price poller cycle failed")
+
+        await asyncio.sleep(interval)
+
+
 # ── CLI ──────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":

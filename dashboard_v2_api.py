@@ -249,8 +249,8 @@ async def summary(mode: str = "dry"):
 
             open_rows = conn.execute(
                 """SELECT p.city, p.market_date, p.bucket, p.side, p.entry_price,
-                          p.shares, p.pnl, p.cost_basis, o.price as signal_price,
-                          o.simulated_fill_price as raw_ask
+                          p.shares, p.pnl, p.cost_basis, p.clob_token_id,
+                          o.price as signal_price, o.simulated_fill_price as raw_ask
                 FROM v2_positions p
                 LEFT JOIN v2_orders o ON o.id = p.order_id
                 WHERE p.status = 'open' AND p.mode = ?
@@ -258,29 +258,39 @@ async def summary(mode: str = "dry"):
                 [mode, _epoch(mode)],
             ).fetchall()
             for orow in open_rows:
-                market_key = v2cfg.KEY_MARKET.format(city=orow["city"], date=orow["market_date"])
-                market_data = r.hgetall(market_key)
-                for label, price_str in market_data.items():
-                    short = _short_label(label)
-                    # Match edge buckets: position "29°C" matches market "≤29°C",
-                    # position "39°C" matches "≥39°C", position "55" matches "≤55"
-                    bucket = orow["bucket"]
-                    if short == bucket or short == f"≤{bucket}" or short == f"≥{bucket}":
-                        yp = float(price_str)
-                        cp = yp if orow["side"] == "YES" else (1.0 - yp)
-                        # Realistic: actual entry price
-                        unrealized_pnl += (cp - orow["entry_price"]) * orow["shares"]
-                        # Best case: if entered at signal price (lower cost, more shares)
-                        sig = orow["signal_price"] or orow["entry_price"]
-                        best_shares = (orow["cost_basis"] or 0) / sig if sig > 0 else orow["shares"]
-                        unrealized_best += (cp - sig) * best_shares
-                        # Worst case: if entered at raw book ask (higher cost, fewer shares)
-                        raw = orow["raw_ask"] or orow["entry_price"]
-                        worst_shares = (
-                            (orow["cost_basis"] or 0) / raw if raw > 0 else orow["shares"]
-                        )
-                        unrealized_worst += (cp - raw) * worst_shares
-                        break
+                cp = None
+
+                # Primary: use WebSocket/poller BBO (best_bid = what we can sell at)
+                tok_id = orow["clob_token_id"]
+                if tok_id:
+                    bbo = r.hgetall(f"pm:prices:{tok_id}")
+                    if bbo:
+                        bid = float(bbo.get("best_bid", bbo.get(b"best_bid", 0)) or 0)
+                        if bid > 0:
+                            cp = bid  # Mark at bid (realizable value)
+
+                # Fallback: market snapshot YES probability
+                if cp is None:
+                    market_key = v2cfg.KEY_MARKET.format(
+                        city=orow["city"], date=orow["market_date"]
+                    )
+                    market_data = r.hgetall(market_key)
+                    for label, price_str in market_data.items():
+                        short = _short_label(label)
+                        bucket = orow["bucket"]
+                        if short == bucket or short == f"≤{bucket}" or short == f"≥{bucket}":
+                            yp = float(price_str)
+                            cp = yp if orow["side"] == "YES" else (1.0 - yp)
+                            break
+
+                if cp is not None:
+                    unrealized_pnl += (cp - orow["entry_price"]) * orow["shares"]
+                    sig = orow["signal_price"] or orow["entry_price"]
+                    best_shares = (orow["cost_basis"] or 0) / sig if sig > 0 else orow["shares"]
+                    unrealized_best += (cp - sig) * best_shares
+                    raw = orow["raw_ask"] or orow["entry_price"]
+                    worst_shares = (orow["cost_basis"] or 0) / raw if raw > 0 else orow["shares"]
+                    unrealized_worst += (cp - raw) * worst_shares
                 # Shadow TP pnl (TP sells disabled, tracked for analysis only)
                 partial = orow["pnl"] or 0
                 unrealized_pnl += partial

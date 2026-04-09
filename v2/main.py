@@ -600,6 +600,11 @@ async def main(
         tasks.append(asyncio.create_task(exit_monitor.run(), name="exit_monitor"))
         tasks.append(asyncio.create_task(bbo_logger.run(), name="bbo_logger"))
 
+    # Position price poller: REST fallback for tokens WebSocket misses
+    from v2.clob_ws import position_price_poller
+
+    tasks.append(asyncio.create_task(position_price_poller(redis=redis), name="price_poller"))
+
     # OPS observability — metrics collection + alerting (15min cycle)
     from v2.ops_monitor import ops_metrics_loop
 
@@ -676,6 +681,7 @@ async def main(
         task_factories["ws_refresh"] = lambda: ws_refresh_loop(ws_client)
         task_factories["exit_monitor"] = lambda: exit_monitor.run()
         task_factories["bbo_logger"] = lambda: bbo_logger.run()
+    task_factories["price_poller"] = lambda: position_price_poller(redis=redis)
     # C1 audit fix: fill_monitor must auto-restart if it crashes in live mode
     if trade_mode == "live":
         task_factories["fill_monitor"] = lambda: oms.fill_monitor_loop()
