@@ -692,12 +692,16 @@ class SignalEngine:
             return
 
         # City budget — also split by lead (30/70 D-0/D-1)
-        try:
-            from scripts.auto_tier import get_allocation
+        # Live mode uses equal-weight allocations (V2_LIVE_ALLOCATIONS)
+        if self.oms and self.oms.mode == "live" and hasattr(v2cfg, "V2_LIVE_ALLOCATIONS"):
+            city_alloc = v2cfg.V2_LIVE_ALLOCATIONS.get(city, 0.20)
+        else:
+            try:
+                from scripts.auto_tier import get_allocation
 
-            city_alloc = get_allocation(city)
-        except Exception:
-            city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
+                city_alloc = get_allocation(city)
+            except Exception:
+                city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         city_budget_total = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
         if is_d0:
             city_lead_budget = city_budget_total * D0_BUDGET_PCT

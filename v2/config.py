@@ -76,6 +76,11 @@ _DEFAULT_LIVE_CITIES = {
 V2_LIVE_CITIES: set[str] = (
     set(_live_cities_env.split(",")) if _live_cities_env else _DEFAULT_LIVE_CITIES
 )
+# Equal-weight allocations for live cities (overrides config.CITY_ALLOCATIONS for live mode)
+# 5 cities at 20% each = $100/city on $500 bankroll = $12.50/signal
+V2_LIVE_ALLOCATIONS: dict[str, float] = {
+    c: 1.0 / len(_DEFAULT_LIVE_CITIES) for c in _DEFAULT_LIVE_CITIES
+}
 # Max lead hours for live (D-1 only = 24h, D-0+D-1 = 48h)
 V2_LIVE_MAX_LEAD_HOURS = int(os.environ.get("V2_LIVE_MAX_LEAD_HOURS", "36"))
 
