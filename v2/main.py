@@ -290,7 +290,7 @@ async def main(
         r_sync.close()
     except Exception:
         log.exception("Redis hydration failed — is Redis running?")
-        sys.exit(1)
+        raise RuntimeError("Redis hydration failed — cannot start without Redis") from None
 
     # 2. Connect async Redis
     redis = get_async_redis()
@@ -592,7 +592,7 @@ async def main(
         log.info("V2 process stopped.")
 
 
-_LOCK_FILE = "/tmp/polymarket_v2.lock"
+_LOCK_FILE = os.path.expanduser("~/.polymarket_v2.lock")  # Persistent — /tmp can be cleared by OS
 
 
 def _acquire_lock() -> int:

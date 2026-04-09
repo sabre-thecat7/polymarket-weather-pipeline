@@ -280,14 +280,26 @@ Exchange.place_order() hardcoded to OrderType.GTC. No market orders possible.
 | M13 | XGB train_cities thread safety | xgboost_temp.py | **DONE** |
 | M14 | bayesian_temp KeyError guard | bayesian_temp.py | **DONE** |
 
+### Low/Cosmetic Sweep (Apr 9)
+
+| # | Fix | Status |
+|---|-----|--------|
+| L1 | `if conn:` checks — confirmed correct (not redundant) | **N/A** |
+| L2 | walk_book tolerance → relative 1e-6 | **DONE** |
+| L3 | DAILY_LOSS_CAP_PCT comment clarified | **DONE** |
+| L4 | Lockfile /tmp → ~/.polymarket_v2.lock | **DONE** |
+| L5 | sys.exit(1) → raise RuntimeError | **DONE** |
+| L6 | Risk gate circuit breaker (5 fail-opens → CRITICAL) | **DONE** |
+
 ### Audit Summary (Apr 8-9)
 
-- **3 rounds, 9 agents total, 47 findings**
+- **4 rounds, 12 agents total, 47 findings + 6 low/cosmetic**
 - Critical: 10 found, 10 fixed
 - High: 12 found, 12 fixed
 - Medium: 14 found, 14 fixed
-- Low/false positive: 11 (not actionable)
-- **Zero deferred. Zero regressions.**
+- Low: 6 found, 5 fixed, 1 confirmed correct
+- False positive: 5 (verified not bugs)
+- **Everything fixed. Zero deferred. Zero regressions.**
 
 ---
 

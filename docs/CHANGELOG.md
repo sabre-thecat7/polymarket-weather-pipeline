@@ -4,6 +4,17 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-09b] — Low/Cosmetic Sweep (final 6 items)
+
+- walk_book tolerance: absolute 0.001 → relative 1e-6 (correct for sub-$1 orders)
+- DAILY_LOSS_CAP_PCT: clarified comment (fraction of bankroll, not percentage)
+- Lockfile: /tmp → ~/.polymarket_v2.lock (persistent across OS /tmp cleanup)
+- Redis hydration: sys.exit(1) → raise RuntimeError (cleaner for launchd)
+- Risk gate circuit breaker: tracks consecutive fail-opens, CRITICAL log after 5
+- `if conn:` checks in OMS: confirmed correct (needed when get_conn() can fail)
+
+---
+
 ## [2026-04-09] — Pre-Live Hardening (3 rounds, 47 findings, 0 deferred)
 
 ### Critical Execution Bugs (C1-C7) — ALL RESOLVED
