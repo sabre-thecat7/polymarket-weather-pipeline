@@ -1190,6 +1190,12 @@ class BayesianTempModel:
         """Snap arbitrary lead hours to nearest canonical lead."""
         return min(LEAD_HOURS, key=lambda lh: abs(lh - lead_hours))
 
+    # H11: Cache staleness results to avoid hitting SQLite per predict() call.
+    # Cache is per-(city, frozenset(models)) with 5-minute TTL.
+    _staleness_cache: dict = {}
+    _staleness_cache_ts: float = 0
+    _STALENESS_CACHE_TTL_S = 300  # 5 minutes
+
     def check_staleness(self, forecasts: dict[str, float]) -> dict[str, float]:
         """
         Check NWP forecast freshness. Returns deweight factors per model.
@@ -1197,6 +1203,16 @@ class BayesianTempModel:
         Models with no forecast in the last STALE_THRESHOLD_HOURS are deweighted.
         Returns {model_name: weight_factor} where 1.0 = fresh, <1.0 = stale.
         """
+        import time
+
+        cache_key = (self.city, frozenset(forecasts.keys()))
+        now = time.monotonic()
+        if (
+            now - self._staleness_cache_ts < self._STALENESS_CACHE_TTL_S
+            and cache_key in self._staleness_cache
+        ):
+            return self._staleness_cache[cache_key]
+
         STALE_THRESHOLD_HOURS = 12
         DEWEIGHT_FACTOR = 0.3  # Stale models contribute 30% of normal weight
 
@@ -1246,6 +1262,8 @@ class BayesianTempModel:
                 except (ValueError, TypeError, OSError):
                     # Can't parse timestamp — assume fresh to avoid false positives
                     factors[model] = 1.0
+            self._staleness_cache[cache_key] = factors
+            self._staleness_cache_ts = now
             return factors
         finally:
             conn.close()

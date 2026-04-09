@@ -247,6 +247,14 @@ class HrrrWatcher:
             self._stats["skipped_no_change"] += 1
             return
 
+        # H14: Update main forecast Redis cache so signal engine sees the new HRRR value
+        try:
+            forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=today_local)
+            await self._redis.hset(forecast_key, "ncep_hrrr_conus", str(new_high))
+            log.debug("HrrrWatcher: updated forecast cache %s hrrr=%.1f", city, new_high)
+        except Exception:
+            log.warning("HrrrWatcher: failed to update forecast cache for %s", city)
+
         # Threshold crossed — determine if bucket boundary crossed
         old_bucket = int(cached_high // 2) * 2
         new_bucket = int(new_high // 2) * 2

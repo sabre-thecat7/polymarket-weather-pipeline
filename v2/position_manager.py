@@ -285,8 +285,16 @@ class PositionManager:
 
             shares = pos["shares"]
             cost_basis = pos["cost_basis"]
+            entry_price = pos["entry_price"]
             resolution_price = 1.0 if won else 0.0
-            pnl = (resolution_price * shares) - cost_basis
+            raw_pnl = (resolution_price * shares) - cost_basis
+
+            # H4: Fee accounting — Polymarket fee = shares * feeRate * p * (1-p)
+            # Taker fee 5% on weather markets, makers pay 0%.
+            # Conservative: assume taker on entry (passive limit may get maker).
+            fee_rate = 0.05
+            entry_fee = shares * fee_rate * entry_price * (1 - entry_price)
+            pnl = raw_pnl - entry_fee
 
             now = datetime.now(timezone.utc).isoformat()
             conn.execute(
