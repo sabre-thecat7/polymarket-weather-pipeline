@@ -860,6 +860,18 @@ class XGBoostTempModel:
         q10 = float(self.model_q10.predict(X)[0])
         q90 = float(self.model_q90.predict(X)[0])
 
+        # Audit fix: guard against NaN from XGB (common with sparse international features)
+        if np.isnan(q50) or np.isnan(q10) or np.isnan(q90):
+            log.warning(
+                "XGB NaN prediction: %s %s (q10=%.2f q50=%.2f q90=%.2f)",
+                city,
+                target_date,
+                q10,
+                q50,
+                q90,
+            )
+            return None
+
         # Ensure ordering: q10 <= q50 <= q90
         q10 = min(q10, q50)
         q90 = max(q90, q50)

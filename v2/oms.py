@@ -912,8 +912,11 @@ class OMS:
         for row in rows:
             order_id = row[0]
             clob_oid = row[1]
-            order_price = row[2]
-            order_shares = row[4] or (row[3] / order_price if order_price > 0 else 0)
+            order_price = row[2] or 0
+            if order_price <= 0:
+                log.warning("Fill monitor: order %d has price=0, skipping", order_id)
+                continue
+            order_shares = row[4] or (row[3] / order_price)
 
             try:
                 status = await self.exchange.get_order(clob_oid)
@@ -968,13 +971,19 @@ class OMS:
                             pos_id = await asyncio.to_thread(
                                 self.position_manager.create_position, order_dict
                             )
-                            log.info(
-                                "Fill monitor: order %d FILLED (%.0f shares @ %.3f) → position %s",
-                                order_id,
-                                size_matched,
-                                fill_price,
-                                pos_id,
-                            )
+                            if pos_id is None:
+                                log.error(
+                                    "Fill monitor: order %d FILLED but position creation FAILED",
+                                    order_id,
+                                )
+                            else:
+                                log.info(
+                                    "Fill monitor: order %d FILLED (%.0f shares @ %.3f) → position %d",
+                                    order_id,
+                                    size_matched,
+                                    fill_price,
+                                    pos_id,
+                                )
 
                 elif fill_ratio > 0 and current_status == OrderState.ACKED:
                     # PARTIAL — update status
