@@ -45,8 +45,8 @@ SLIPPAGE_LIMIT = 0.04  # 2-4% → LimitWithEscalation
 SLIPPAGE_PASSIVE = 0.10  # 4-10% → PassiveLimit
 # >10% → SKIP (no liquidity, edge is illusory)
 
-LIMIT_ESCALATION_TIMEOUT_S = 60  # Escalate from mid to ask after 60s
-PASSIVE_LIMIT_TIMEOUT_S = 300  # Cancel passive limit after 5 min
+LIMIT_ESCALATION_TIMEOUT_S = 300  # Escalate from mid to bid+1tick after 5min
+PASSIVE_LIMIT_TIMEOUT_S = 1800  # Cancel passive limit after 30 min (weather markets are thin)
 PASSIVE_MAX_QUEUE_USD = 500  # Skip if bid-side queue deeper than this (low fill probability)
 
 DEFAULT_TICK = 0.01
