@@ -39,11 +39,15 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 |---|------|-----|--------|
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. Need winner (Taipei resolves Apr 10). | WAIT |
 | H2 | **TP sell order tracking** | When TP_EXECUTE_SELLS enabled, sells are untracked (no v2_orders row). Currently safe: TP disabled (shadow only). | TODO (before enabling TP) |
-| H3 | **XGB backtest analysis** (31/38 done) | Analyze results, decide ensemble vs filter policy. New US cities poor (LA 23%, SF 27%, Denver 42%). China cities strong (Beijing 96%). | Running |
-| H4 | **Ops observability system (Option B)** | Full metrics + alerting. See OPS section below. Blocks scaling — can't run $2K+ without automated monitoring. | TODO |
-| H5 | **City filter leak** | Non-live cities reach OMS in live mode (6 leaked, all rejected). Defense-in-depth filter added in signal_engine.py. Needs V2 restart. | FIX APPLIED |
-| H6 | **HRRR "Missing forecasts" errors** | OLS prediction fails when HRRR data unavailable — should degrade gracefully, not raise ValueError. 4 occurrences today. | TODO |
-| H7 | **XGB warm-start stale** | Last ran Apr 4 (5 days ago). Should fire daily Mon-Sat post-WU. Check trigger condition. | TODO |
+| H3 | **XGB backtest analysis** (33/38 done) | Analyze results, decide ensemble vs filter policy. New US: LA 23%, SF 27%, Denver 42%. China: Beijing 96%, Chengdu 95%, Chongqing 95%. | Running |
+| H4 | **Ops observability system (Option B)** | ops_metrics + ops_alerts + pnl_daily + dashboard sparklines + macOS/Telegram alerts. | **DONE** |
+| H5 | **City filter leak** | Defense-in-depth filter in signal_engine.py + OMS. V2 restarted. | **DONE** |
+| H6 | **HRRR "Missing forecasts" errors** | HRRR/GraphCast now optional — graceful degradation. | **DONE** |
+| H7 | **XGB warm-start stale** | Was checking weather.db instead of trading.db (3-tier split bug). Fixed. | **DONE** |
+| H8 | **Parallel dry OMS** | Shadow dry run for all 44 cities alongside live. Same filters/strategy. | **DONE** |
+| H9 | **Position dedup** | create_position checks existing order_id+mode before INSERT. Istanbul 8C merged. | **DONE** |
+| H10 | **Data retention policy** | market_ts.db at 35GB growing 1GB/day. Need prune job for market_snapshots, raw_responses, bbo_history. | TODO |
+| H11 | **Reprice race condition** | DB marks cancelled before CLOB cancel succeeds — can produce dual live orders. | TODO |
 
 ## OPS — Full Observability System (Option B)
 
@@ -120,12 +124,11 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 
 ## Live Status — $500 / 5 Grind Cities
 
-**First live trades confirmed Apr 9.** 7 positions open:
+**First live trades confirmed Apr 9.** 6 positions open:
+- Istanbul 8°C NO — 37.1 shares @ $0.76 (no_expensive, merged partial fills)
+- Istanbul 10°C NO — 9.9 shares @ $0.82 (no_expensive)
 - Taipei 31°C NO — 6.8 shares @ $0.74 (no_expensive)
 - Taipei 32°C NO — 7.3 shares @ $0.74 (no_expensive)
-- Istanbul 8°C NO — 26.9 shares @ $0.75 (no_expensive)
-- Istanbul 8°C NO — 10.2 shares @ $0.78 (no_expensive)
-- Istanbul 10°C NO — 9.9 shares @ $0.82 (no_expensive)
 - NYC 56-57 YES — 5.0 shares @ $0.06 (yes_lotto)
 - NYC 58-59 YES — 5.0 shares @ $0.15 (yes_edge_5_plus)
 

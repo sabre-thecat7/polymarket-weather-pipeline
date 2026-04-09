@@ -4,6 +4,60 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-09f] — Parallel Dry OMS + Position Dedup
+
+### Parallel Dry OMS
+- When V2_TRADE_MODE=live, a second OMS (mode=dry) now runs alongside live
+- Same signal filters, same risk gate, same strategy — but simulated fills for all 44 cities
+- Previously dry run stopped when live mode was enabled, making dry positions stale
+- Fixes dry-vs-live comparison: dashboard now shows real-time dry alongside live
+
+### Position Dedup Fix
+- `create_position()` now checks for existing position with same order_id + mode before INSERT
+- Root cause: fill_monitor and placement path both detected same CLOB fill → duplicate positions
+- Istanbul 8°C had 2 positions (26.9sh + 10.2sh) from order 2733 — merged into 1 (37.1sh)
+- Live positions: 7 → 6 (correct)
+
+---
+
+## [2026-04-09e] — OPS Observability System + Audit Fixes
+
+### OPS Observability (Option B — full metrics + alerting)
+- New `v2/ops_monitor.py` (~700 lines): metrics collection, alerting, P&L snapshots
+- `ops_metrics` table: ~20 KPIs collected every 15min (process, signals, orders, positions, P&L, data freshness, execution quality, money)
+- `ops_alerts` table: threshold-based alerting with auto-resolve lifecycle (10 checks: heartbeat, redis, loss cap, fill rate, forecast/station/market staleness, CLOB errors, cumulative P&L)
+- `pnl_daily` table: daily P&L attribution by city/side/lead for equity curve
+- Notifications: macOS osascript + Telegram bot (optional, env-configured via TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)
+- 30-day retention with auto-cleanup
+- Wired as 17th V2 task (ops_monitor) with auto-restart
+- Daily P&L snapshot in trainer cycle (post-WU)
+- Dashboard: System Health panel with 8 sparklines + alert banner
+- 3 new API endpoints: /api/ops-metrics, /api/ops-alerts, /api/pnl-daily
+- 13 tests, 95 total V2 tests pass
+
+### 4-Agent Audit (code quality + security + efficiency + test coverage)
+- **F1 HIGH**: `is_post_wu` NameError crashes trainer when XGB disabled — fixed
+- **F3 MEDIUM**: `_is_trade_enabled` fail-open → fail-closed on DB error
+- **F4 MEDIUM**: pnl_daily NULL UNIQUE duplicates → sentinel '_ALL_'
+- **F5 MEDIUM**: heartbeat tz-naive subtraction → .replace(tzinfo=utc) guard
+- **F6 MEDIUM**: unbounded hours/days API params → clamped (1h-7d, 1d-1yr)
+- **F7 MEDIUM**: osascript injection → escaped quotes
+- **F8 LOW**: dead no_fills_4h placeholder → removed
+- **F9 LOW**: Telegram HTML parse_mode → plain text
+
+### Performance Fixes (from efficiency audit)
+- Added 4 missing indexes: v2_signals(ts), v2_orders(created_at), v2_orders(mode, created_at), v2_positions(mode, status)
+- Moved DB metrics collection to asyncio.to_thread (was blocking event loop)
+- Collapsed N+1 order status queries into single GROUP BY
+- Replaced DATE(col)=? with range comparisons (enables index use)
+
+### Bug Fixes
+- **H5**: Non-live cities leaking to OMS — defense-in-depth filter in signal_engine.py
+- **H6**: HRRR "Missing forecasts" ValueError → graceful degradation (HRRR/GraphCast optional)
+- **H7**: XGB warm-start stale since Apr 5 — `_has_new_wu_data()` was checking weather.db but wu_daily lives in trading.db (since 3-tier split)
+
+---
+
 ## [2026-04-09d] — Live Audit Round 3 + Position Sync
 
 ### Critical Fixes (from 2-agent live audit)
