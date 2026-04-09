@@ -261,7 +261,11 @@ async def summary(mode: str = "dry"):
                 market_key = v2cfg.KEY_MARKET.format(city=orow["city"], date=orow["market_date"])
                 market_data = r.hgetall(market_key)
                 for label, price_str in market_data.items():
-                    if _short_label(label) == orow["bucket"]:
+                    short = _short_label(label)
+                    # Match edge buckets: position "29°C" matches market "≤29°C",
+                    # position "39°C" matches "≥39°C", position "55" matches "≤55"
+                    bucket = orow["bucket"]
+                    if short == bucket or short == f"≤{bucket}" or short == f"≥{bucket}":
                         yp = float(price_str)
                         cp = yp if orow["side"] == "YES" else (1.0 - yp)
                         # Realistic: actual entry price
