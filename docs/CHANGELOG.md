@@ -4,6 +4,25 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-08c] — Calibration Monitoring Dashboard (BC-7, BC-8a)
+
+### Dashboard Endpoints
+- `/api/calibration` — sigma multipliers per (city, lead, source), Brier by side, multiplier distribution
+- `/api/calibration/tiers` — PF per price tier with Wilson 95% CI, breakeven, EDGE/NO_EDGE/UNCERTAIN flags
+
+### Dashboard UI
+- New "Calibration — Sigma & Tier PF" section with two side-by-side tables
+- Sigma table: city, lead, source, multiplier (color-coded narrow/wide), Brier 1x vs optimal, improvement %
+- Tier PF table: 10 tiers, n, WR, PF, P&L, breakeven, CI range, edge flag (green/red/yellow)
+- Auto-refreshes with main 30s cycle
+
+### Deployment Status
+- Sigma fix deployed 2026-04-08 19:28 UTC. 551 signals generated, 62 with calibrated sigma (D-1 leads)
+- 25/44 cities calibrated. Remaining need 2-3 more resolved dates (~3-5 days, auto via 6h trainer loop)
+- Brier backtest gate passed: OLS -6.8%, XGB -10.6% improvement across all sides and regions
+
+---
+
 ## [2026-04-08b] — Brier-Optimal Sigma Calibration (BC-1 through BC-4)
 
 ### Root Cause Fix: Bucket Probability Calibration

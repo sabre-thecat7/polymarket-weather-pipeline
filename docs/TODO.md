@@ -157,15 +157,18 @@ Both OLS and XGB share the same `norm.cdf` bottleneck. Bucket probs are wrong fo
 
 | # | Task | Blocker? | Status |
 |---|------|----------|--------|
-| BC-5 | **Historical Brier backtest**: replay all resolved v2_signals with optimal multiplier, compare Brier old vs new per (city, lead, side, source). Prove improvement before deploying. | BC-1, BC-2 | TODO |
+| BC-5 | **Historical Brier backtest**: OLS -6.8%, XGB -10.6% Brier improvement. All sides, regions, models improve. Gate passed. | BC-1, BC-2 | **DONE** |
 | BC-6 | **`sigma_multiplier` column in v2_signals**: added in BC-3 (DEFAULT 1.0). Existing rows = 1.0 (uncalibrated). New rows log active multiplier. | BC-3 | **DONE** |
 
 ### Phase 2: Deploy + Monitor (post-backtest validation)
 
+Sigma fix **DEPLOYED** 2026-04-08 19:28 UTC. 551 signals generated, 62 with non-1.0 multiplier (D-1 leads).
+Coverage: 25 cities calibrated (of 44). ~25 cities need 2-3 more resolved dates (~3-5 days). D-0/D-2 calibrations auto-populate as dates resolve via 6h trainer loop.
+
 | # | Task | Blocker? | Status |
 |---|------|----------|--------|
-| BC-7 | **Calibration monitoring dashboard**: Brier score per side per model per day, sigma multiplier drift, bucket hit rate by confidence bin. Add to dashboard_v2. | BC-6 | TODO |
-| BC-8a | **Tier PF tracker**: daily PF per price tier (NO 50-60c, 60-75c, 75-85c, 85c+; YES <10c, 10-20c, 20-30c, 30c+). Auto-flag tiers with CI spanning breakeven. | BC-6 | TODO |
+| BC-7 | **Calibration monitoring dashboard**: `/api/calibration` (sigma multipliers, Brier by side), `/api/calibration/tiers` (PF per tier, Wilson CI, edge flag). Added to dashboard_v2. | BC-6 | **DONE** |
+| BC-8a | **Tier PF tracker**: 10 tiers, Wilson 95% CI vs breakeven, EDGE/NO_EDGE/UNCERTAIN flags. Live on dashboard, refreshes 30s. | BC-6 | **DONE** |
 
 ### Phase 3: Tier Decisions (after 7 days of calibrated data)
 
