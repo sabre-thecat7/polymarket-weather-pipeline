@@ -923,6 +923,9 @@ class SignalEngine:
             if is_killed:
                 log.debug("Skipping OMS dispatch for killed city %s (auto-tier)", city)
 
+            # Token map lookup — shared by live and dry OMS dispatch
+            token_map = None
+
             # Dispatch to OMS (signal → order pipeline)
             # Defense-in-depth: skip OMS dispatch for non-live cities in live mode
             _skip_live = (
