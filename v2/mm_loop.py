@@ -58,6 +58,9 @@ class MMLoop:
         self._last_mid: dict[tuple, float] = {}
         self._mid_history: dict[tuple, list] = {}  # (city, bucket) → [(ts, mid), ...]
 
+        # Dry-run fill simulator — checks BBO crossing on each cycle
+        self._dry_sim = None  # lazy init
+
     async def run(self):
         """Main loop. Runs forever."""
         log.info(
@@ -73,9 +76,10 @@ class MMLoop:
                 await asyncio.sleep(60)
             return
 
-        # Start event listener + EOD jobs in background
+        # Start event listener + EOD jobs + REST BBO poller in background
         event_task = asyncio.create_task(self._event_listener(), name="mm_events")
         eod_task = asyncio.create_task(self._eod_loop(), name="mm_eod")
+        bbo_task = asyncio.create_task(self._rest_bbo_poller(), name="mm_bbo_poller")
 
         cycle = 0
         while self._running:
@@ -87,6 +91,7 @@ class MMLoop:
 
             await asyncio.sleep(mmcfg.REQUOTE_INTERVAL_S)
 
+        bbo_task.cancel()
         event_task.cancel()
         eod_task.cancel()
 
@@ -113,6 +118,7 @@ class MMLoop:
         now = time.time()
         total_quotes = 0
         cities_quoted = 0
+        bbo_sources = {"ws": 0, "rest_mid": 0, "rest": 0, "no_bbo": 0}
 
         for city, cfg in config.CITIES.items():
             # Skip if in METAR cooldown
@@ -122,7 +128,17 @@ class MMLoop:
             # Get BBO for this city's buckets from Redis
             bbo = await self._get_city_bbo(city)
             if not bbo:
+                bbo_sources["no_bbo"] += 1
                 continue
+
+            # Track BBO source for observability
+            for b_data in bbo.values():
+                src = b_data.get("source", "ws")
+                bbo_sources[src] = bbo_sources.get(src, 0) + 1
+
+            # Dry-run fill detection: check if BBO crosses active quotes
+            if self.oms.mode == "dry":
+                await self._check_dry_fills(city, bbo)
 
             # Get buckets (from Redis market data)
             buckets = await self._get_city_buckets(city)
@@ -157,13 +173,184 @@ class MMLoop:
 
         if cycle % 6 == 0:  # Log stats every 3 min
             log.info(
-                "MM cycle %d: %d quotes across %d cities, bankroll=$%.0f, active=%d",
+                "MM cycle %d: %d quotes across %d cities, bankroll=$%.0f, active=%d, bbo=[ws=%d rest=%d mid=%d none=%d]",
                 cycle,
                 total_quotes,
                 cities_quoted,
                 bankroll,
                 self.oms.active_quote_count(),
+                bbo_sources.get("ws", 0),
+                bbo_sources.get("rest", 0),
+                bbo_sources.get("rest_mid", 0),
+                bbo_sources.get("no_bbo", 0),
             )
+
+    async def _check_dry_fills(self, city: str, bbo: dict):
+        """Check if BBO crosses any active MM quotes → simulate fill.
+
+        Called every requote cycle for each city with BBO data.
+        """
+        if self._dry_sim is None:
+            from v2.mm_dry_sim import MMDrySimulator
+
+            self._dry_sim = MMDrySimulator(self.oms)
+
+        for bucket_label, book in bbo.items():
+            best_bid = book.get("best_bid", 0)
+            best_ask = book.get("best_ask", 0)
+            if best_bid <= 0 and best_ask <= 0:
+                continue
+
+            # Pull actual quote metadata from active orders for fill context
+            order_fv, order_edge, order_mode = 0.0, 0.0, "symmetric"
+            for qside in ("bid", "ask"):
+                oid = self.oms._active.get((city, bucket_label, qside))
+                if oid:
+                    order_fv, order_edge, order_mode = self._get_order_context(oid)
+                    break
+
+            context = {
+                "fair_value": order_fv or book.get("mid", 0),
+                "model_edge": order_edge,
+                "quote_mode": order_mode,
+                "seconds_since_metar": None,
+                "metar_temp": None,
+                "seconds_since_nwp": None,
+                "signal_source": "mm",
+                "calibrated_prob": order_fv or book.get("mid", 0),
+                "bbo_source": book.get("source", "unknown"),
+            }
+            try:
+                fills = await self._dry_sim.on_bbo_update(
+                    city, bucket_label, best_bid, best_ask, context
+                )
+                if fills:
+                    log.info(
+                        "MM DRY FILL: %s %s — %d fills, bbo=[%.2f, %.2f]",
+                        city,
+                        bucket_label[:40],
+                        len(fills),
+                        best_bid,
+                        best_ask,
+                    )
+            except Exception:
+                log.debug("_check_dry_fills error: %s/%s", city, bucket_label[:30])
+
+    def _get_order_context(self, order_id: int) -> tuple[float, float, str]:
+        """Read fair_value, model_edge, quote_mode from an mm_order."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            row = conn.execute(
+                "SELECT fair_value, model_edge, quote_mode FROM mm_orders WHERE id=?",
+                [order_id],
+            ).fetchone()
+            if row:
+                return (row[0] or 0.0, row[1] or 0.0, row[2] or "symmetric")
+        except Exception:
+            pass
+        finally:
+            if conn:
+                conn.close()
+        return (0.0, 0.0, "symmetric")
+
+    async def _rest_bbo_poller(self):
+        """Periodically fetch order books via REST for tokens missing WS BBO.
+
+        Runs every 5 min. For each city/bucket without pm:prices data,
+        fetches the order book from CLOB REST API and writes BBO to Redis.
+        Rate-limited to avoid API throttling (~10 req/s).
+        """
+        await asyncio.sleep(10)  # Let WS connect first
+        interval = mmcfg.REST_BBO_POLL_INTERVAL_S
+
+        while self._running:
+            try:
+                if not self.redis:
+                    await asyncio.sleep(interval)
+                    continue
+
+                refreshed = 0
+                skipped = 0
+
+                for city in config.CITIES:
+                    if not self._running:
+                        break
+                    market_date = self._get_market_date(city)
+                    token_key = v2cfg.KEY_TOKENS.format(city=city, date=market_date)
+                    tokens = await self.redis.hgetall(token_key)
+                    if not tokens:
+                        continue
+
+                    for label_bytes, val_bytes in tokens.items():
+                        val = val_bytes.decode() if isinstance(val_bytes, bytes) else val_bytes
+                        parts = val.split("|")
+                        if len(parts) < 2:
+                            continue
+                        token_yes = parts[1]
+
+                        # Skip if WS already has fresh data
+                        price_key = v2cfg.KEY_PRICES.format(token_id=token_yes)
+                        existing = await self.redis.hgetall(price_key)
+                        if existing:
+                            skipped += 1
+                            continue
+
+                        # Fetch via REST
+                        try:
+                            book = await self._fetch_rest_book(token_yes)
+                            if book:
+                                await self.redis.hset(price_key, mapping=book)
+                                await self.redis.expire(price_key, v2cfg.TTL_PRICES)
+                                refreshed += 1
+                        except Exception:
+                            pass  # Non-critical, log at debug
+
+                        # Rate limit: ~10 req/s
+                        await asyncio.sleep(0.1)
+
+                if refreshed > 0:
+                    log.info(
+                        "MM REST BBO poller: refreshed %d tokens, %d already fresh",
+                        refreshed,
+                        skipped,
+                    )
+
+            except Exception:
+                log.exception("MM REST BBO poller cycle failed")
+
+            await asyncio.sleep(interval)
+
+    async def _fetch_rest_book(self, token_id: str) -> dict | None:
+        """Fetch order book for a single token via CLOB REST API."""
+        try:
+            if not hasattr(self, "_clob_client") or self._clob_client is None:
+                from trading.executor import _get_clob_client
+
+                self._clob_client = _get_clob_client()
+
+            loop = asyncio.get_event_loop()
+            book = await loop.run_in_executor(None, self._clob_client.get_order_book, token_id)
+
+            bids = getattr(book, "bids", []) or []
+            asks = getattr(book, "asks", []) or []
+
+            best_bid = max((float(b.price) for b in bids), default=0)
+            best_ask = min((float(a.price) for a in asks), default=1)
+
+            now = datetime.now(timezone.utc).isoformat()
+            result = {
+                "best_bid": str(best_bid),
+                "best_ask": str(best_ask),
+                "spread": str(round(best_ask - best_bid, 4)),
+                "ts": now,
+                "source": "rest",
+            }
+            if best_bid > 0 and best_ask < 1:
+                result["mid"] = str(round((best_bid + best_ask) / 2, 4))
+            return result
+        except Exception:
+            return None
 
     async def _event_listener(self):
         """Listen to Redis streams for event-driven requotes."""
@@ -325,7 +512,12 @@ class MMLoop:
             log.info("Pulled %d quotes for %s (%s)", count, city, reason)
 
     async def _get_city_bbo(self, city: str) -> dict:
-        """Get BBO data for all buckets in a city from Redis."""
+        """Get BBO data for all buckets in a city.
+
+        Priority: pm:prices (WS) → pm:market (REST mid) with synthetic spread.
+        One-sided books (bid=0 or ask=0) are included so MM can provide the
+        missing side.
+        """
         if not self.redis:
             return {}
         try:
@@ -338,7 +530,11 @@ class MMLoop:
             bbo = {}
             for label_bytes, price_bytes in market_data.items():
                 label = label_bytes.decode() if isinstance(label_bytes, bytes) else label_bytes
-                # Get BBO from per-token price key
+                rest_mid = float(
+                    price_bytes.decode() if isinstance(price_bytes, bytes) else price_bytes
+                )
+
+                # Get token mapping
                 token_key = v2cfg.KEY_TOKENS.format(city=city, date=market_date)
                 token_data = await self.redis.hget(token_key, label)
                 if not token_data:
@@ -349,18 +545,36 @@ class MMLoop:
                     continue
                 token_yes = parts[1]
 
+                # Try WS BBO first
                 price_key = v2cfg.KEY_PRICES.format(token_id=token_yes)
                 prices = await self.redis.hgetall(price_key)
                 if prices:
                     bb = float(prices.get(b"best_bid", prices.get("best_bid", 0)) or 0)
                     ba = float(prices.get(b"best_ask", prices.get("best_ask", 0)) or 0)
-                    if bb > 0 and ba > 0 and ba > bb:
+                    if bb > 0 or ba > 0:
+                        # Accept one-sided books — MM provides the missing side
+                        if ba <= bb and ba > 0:
+                            ba = bb + 0.01  # Crossed book — use 1-tick spread
                         bbo[label] = {
                             "best_bid": bb,
-                            "best_ask": ba,
-                            "mid": (bb + ba) / 2,
-                            "spread": ba - bb,
+                            "best_ask": ba if ba > 0 else min(bb + 0.05, 0.99),
+                            "mid": (bb + ba) / 2 if bb > 0 and ba > 0 else rest_mid,
+                            "spread": (ba - bb) if bb > 0 and ba > 0 else 0.05,
+                            "source": "ws",
                         }
+                        continue
+
+                # Fallback: use REST mid price with synthetic spread
+                if 0.01 < rest_mid < 0.99:
+                    synthetic_spread = max(0.03, rest_mid * 0.10)  # 10% of mid, floor 3c
+                    bbo[label] = {
+                        "best_bid": round(max(rest_mid - synthetic_spread / 2, 0.01), 2),
+                        "best_ask": round(min(rest_mid + synthetic_spread / 2, 0.99), 2),
+                        "mid": rest_mid,
+                        "spread": round(synthetic_spread, 2),
+                        "source": "rest_mid",
+                    }
+
             return bbo
         except Exception:
             log.debug("_get_city_bbo failed for %s", city)

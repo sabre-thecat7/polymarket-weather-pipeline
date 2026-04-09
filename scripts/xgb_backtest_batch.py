@@ -41,8 +41,39 @@ def _update_progress(city, status, elapsed_s, results_count, hit_rate, progress)
         json.dump(progress, f, indent=2)
 
 
+def _get_completed_cities():
+    """Check which cities already have XGB backtest results in DB (for resume)."""
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(config.DB_PATH)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS xgb_backtest_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_ts TEXT, city TEXT, date TEXT, lead_hours INTEGER,
+                actual REAL, actual_bucket TEXT,
+                posterior_mean REAL, posterior_std REAL,
+                error REAL, abs_error REAL,
+                top_bucket TEXT, top_prob REAL, hit INTEGER,
+                model_prob_actual REAL, clim_prob_actual REAL, prob_lift REAL,
+                bucket_probs TEXT, clim_probs TEXT, edges TEXT,
+                market_edges TEXT, market_prices TEXT, mkt_price_actual REAL,
+                ensemble_spread REAL, sigma_scaling REAL, bias_correction REAL,
+                used_real_buckets INTEGER
+            )
+        """)
+        rows = conn.execute("SELECT DISTINCT city FROM xgb_backtest_results").fetchall()
+        conn.close()
+        return {r[0] for r in rows}
+    except Exception:
+        return set()
+
+
 def _save_xgb_results(results):
-    """Save XGB backtest results to xgb_backtest_results (separate from OLS)."""
+    """Save XGB backtest results to xgb_backtest_results (separate from OLS).
+
+    Called per-city for crash safety. Only clears results for cities in this batch.
+    """
     import sqlite3
 
     run_ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -64,7 +95,7 @@ def _save_xgb_results(results):
             )
         """)
 
-        # Clear previous XGB results for these cities
+        # Clear previous XGB results for these cities only
         cities = list({r["city"] for r in results})
         ph = ",".join("?" for _ in cities)
         conn.execute(f"DELETE FROM xgb_backtest_results WHERE city IN ({ph})", cities)
@@ -129,8 +160,8 @@ def main():
 
     os.makedirs("logs", exist_ok=True)
 
-    # Remove stale markers
-    for f in [COMPLETE_MARKER, PROGRESS_FILE]:
+    # Remove completion marker (but keep progress for resume tracking)
+    for f in [COMPLETE_MARKER]:
         if os.path.exists(f):
             os.remove(f)
 
@@ -147,10 +178,21 @@ def main():
     print(f"Progress: {PROGRESS_FILE}")
     print()
 
+    # Check which cities already have results (resume support)
+    completed_cities = _get_completed_cities()
+    if completed_cities:
+        print(f"Resuming: {len(completed_cities)} cities already in DB, skipping")
+
     all_results = []
     total_start = time.time()
 
     for i, city in enumerate(city_list, 1):
+        # Skip cities already saved to DB (crash recovery)
+        if city in completed_cities:
+            print(f"[{i}/{len(city_list)}] {city}... SKIP (already in DB)")
+            _update_progress(city, "done", 0, 0, None, progress)
+            continue
+
         print(f"[{i}/{len(city_list)}] {city}...", flush=True)
         city_start = time.time()
 
@@ -165,6 +207,11 @@ def main():
                 f"  {n} pred, {hits}/{n} hits ({hr:.0%}), {elapsed:.0f}s",
                 flush=True,
             )
+
+            # Save per-city immediately (crash-safe)
+            if results:
+                _save_xgb_results(results)
+
             all_results.extend(results)
             _update_progress(city, "done", elapsed, n, hr, progress)
 
@@ -173,15 +220,15 @@ def main():
             print(f"  ERROR: {e} ({elapsed:.0f}s)", flush=True)
             _update_progress(city, "error", elapsed, 0, None, progress)
 
-    # Save all results — to SEPARATE table (save_results would wipe OLS data)
     total_elapsed = time.time() - total_start
     print("\n=== Complete ===")
-    print(f"Total: {len(all_results)} results in {total_elapsed:.0f}s ({total_elapsed / 60:.1f}m)")
+    print(
+        f"Total: {len(all_results)} new + {len(completed_cities)} resumed in {total_elapsed:.0f}s"
+    )
 
     if all_results:
-        _save_xgb_results(all_results)
         hits = sum(1 for r in all_results if r["hit"])
-        print(f"Hit rate: {hits}/{len(all_results)} ({hits / len(all_results):.1%})")
+        print(f"Hit rate (new): {hits}/{len(all_results)} ({hits / len(all_results):.1%})")
 
     # Write completion marker
     with open(COMPLETE_MARKER, "w") as f:

@@ -94,6 +94,7 @@ def get_conn(tier: str = "trading", **kwargs) -> sqlite3.Connection:
     path = DB_PATHS[tier]
     conn = sqlite3.connect(path, **kwargs)
     conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA journal_mode=WAL")  # concurrent reads + single writer (16 async tasks)
 
     # Disable FK enforcement for split DBs — cross-tier FKs (e.g.,
     # nwp_forecasts.raw_response_id REFERENCES raw_responses) can't resolve

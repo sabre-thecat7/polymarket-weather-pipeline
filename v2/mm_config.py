@@ -61,6 +61,7 @@ TOD_SCHEDULE = {
 # ── Requote loop ────────────────────────────────────────────────────
 
 REQUOTE_INTERVAL_S = 30  # Base requote cycle
+REST_BBO_POLL_INTERVAL_S = 300  # REST book fetch for tokens missing WS BBO (5 min)
 BBO_CHANGE_THRESHOLD = 0.01  # 1c BBO change → immediate requote
 PRICE_SPIKE_THRESHOLD = 0.05  # 5c in 5 min → widen 2x
 PRICE_SPIKE_COOLDOWN_S = 600  # 10 min cooldown after spike

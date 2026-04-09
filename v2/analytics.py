@@ -84,9 +84,10 @@ def compute_pnl_decomposition(
         shares = shares or 0.0
 
         # Rebate: 25% of taker fee on each fill
-        # Polymarket fee formula: shares * FEE_RATE * min(price, 1-price)
+        # Official Polymarket formula: fee = C * feeRate * p * (1-p)
+        # Source: docs.polymarket.com/trading/fees
         if price > 0 and price < 1 and shares > 0:
-            taker_fee = shares * mmcfg.TAKER_FEE * min(price, 1 - price)
+            taker_fee = shares * mmcfg.TAKER_FEE * price * (1 - price)
             rebate_income += taker_fee * mmcfg.TAKER_REBATE_PCT
 
         # RT vs inventory

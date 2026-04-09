@@ -40,7 +40,7 @@ STREAM_HRRR = "pm:stream:hrrr:{city}"
 
 # ── TTLs (seconds) ───────────────────────────────────────────────────
 
-TTL_PRICES = 120  # Price data stale after 2min (websocket refreshes sub-second)
+TTL_PRICES = 900  # Price data: 15min (WS reconnects every 10min; 120s was too short for thin markets — BBO expired between reconnects, leaving MM blind)
 TTL_OBS = 3600  # Station obs: 1 hour (was 900s — expired between 16-min collector cycles, causing running_max to oscillate)
 TTL_FORECASTS = 14400  # Forecast cache: 4 hours (was 2h — HRRR expired overnight causing US D-1 signal failures 02:00-07:00 ET)
 TTL_ENSEMBLE = 7200

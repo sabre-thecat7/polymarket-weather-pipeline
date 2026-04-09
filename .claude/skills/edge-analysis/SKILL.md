@@ -13,9 +13,29 @@ whether the system has real edge, where it comes from, and how to optimize it.
 Only analyze positions with `market_date >= '2026-04-07'` for current performance.
 Positions before epoch are `mode='legacy'` — reference only.
 
-**Strategy J** is the active strategy (deployed Apr 6, updated Apr 6):
-- OLS primary for ALL segments (MAE 2.17 vs XGB 4.74)
-- XGB shadow provides confirmation data (not primary)
+**Data reliability gate**: ALWAYS check resolved date count before drawing conclusions.
+```
+MINIMUM DATA REQUIREMENTS:
+  - Per-segment conclusions (tier, lead, side): 6+ resolved dates, 30+ closed positions
+  - Per-city conclusions: 10+ resolved dates, 20+ closed positions
+  - Kill/disable decisions: 10+ resolved dates AND p < 0.05 stat test
+  - Go-live gate: 6+ resolved dates, PF > 1.5 sustained
+```
+If data is insufficient, report "INSUFFICIENT DATA — N resolved dates, need M" and DO NOT
+make recommendations. Premature conclusions on 2-3 days of data are worse than no conclusion.
+
+When running analysis, ALWAYS split and report:
+1. **Post-epoch only** (`market_date >= '2026-04-07'`): This is the ONLY reliable data for Strategy J.
+2. **Pre-epoch reference** (`market_date < '2026-04-07'`): Different config (mixed OLS+XGB, different
+   edge thresholds). Label clearly as "LEGACY — different strategy config, reference only."
+3. **Report resolved date count** prominently at the top of every analysis section.
+
+As of Apr 7, Strategy J has only 2 resolved dates (Apr 7-8). The Apr 13 go-live decision
+requires 6+ dates. Do NOT extrapolate from <6 dates.
+
+**Strategy J** is the active strategy (deployed Apr 7):
+- OLS primary for ALL 44 cities, D-0 + D-1 (no XGB in production yet)
+- XGB backtesting in progress (12/38 cities complete as of Apr 7)
 - **Hold-to-binary** for all tiers (TP disabled, `TP_EXECUTE_SELLS=False`)
   - Backtest: hold $30.6K vs TP $3.9K — TP destroys 87% of P&L on binary markets
   - ExitMonitor still tracks activations + trail_peak (shadow data)
@@ -24,6 +44,7 @@ Positions before epoch are `mode='legacy'` — reference only.
 - CQR dropped (zero effect in backtest)
 - US D-0 killed (PF 0.48). INTL D-0 noon-gated only.
 - D-2 shadow only (signals not yet dispatched to OMS)
+- MM engine dry-run active (separate $2K bankroll, 44 cities)
 
 **Bankroll**: $5,000 (config.BANKROLL), V2_COMPOUNDING=True
 

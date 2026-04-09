@@ -306,8 +306,17 @@ def _load_city_deployed_capital(
 # Maximum fraction of bankroll deployed across all active positions.
 MAX_PORTFOLIO_EXPOSURE = 0.80
 
-# Cap edge at 10% — model overconfident above this (edge analysis: 5-10% is sweet spot)
-MAX_EDGE = 0.10
+# Cap edge for Kelly sizing — 15% is the PF-optimal cap (1.47 PF, 3x P&L vs 10%).
+# 10-15% bucket is the single most profitable segment (PF 1.48).
+MAX_EDGE = 0.15
+
+# Hard rejection — signals above this are model malfunctions, not real edge.
+# V1: 50%+ has 17% WR, PF 0.11. V2: 50%+ is noise. Both sides.
+HARD_REJECT_EDGE = 0.50
+
+# YES-specific cap — YES >20% is -EV (17% WR, -$225 on 82 trades).
+# YES P&L peaks at 20% cap (+$1,473) then declines.
+MAX_EDGE_YES = 0.20
 
 # Minimum edge for any signal. Model can't reliably distinguish
 # probabilities at sub-3% precision — signals below this are noise.

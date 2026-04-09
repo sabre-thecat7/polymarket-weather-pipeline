@@ -339,11 +339,12 @@ Higher spread, higher volume, and higher model confidence all increase attractiv
 
 **Rebate formula** (per fill, in `analytics.py:compute_pnl_decomposition()`):
 ```python
-taker_fee = shares * TAKER_FEE * min(price, 1 - price)
+taker_fee = shares * TAKER_FEE * price * (1 - price)
 rebate = taker_fee * TAKER_REBATE_PCT
 ```
 
-Note: the rebate uses `min(price, 1-price)`, NOT `p*(1-p)`.
+Official Polymarket formula: `fee = C * feeRate * p * (1-p)`.
+Source: docs.polymarket.com/trading/fees
 
 **Net cost to MM on Polymarket: negative (we get paid to provide liquidity).**
 
