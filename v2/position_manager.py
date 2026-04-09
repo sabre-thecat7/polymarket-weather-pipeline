@@ -208,8 +208,8 @@ class PositionManager:
                 """INSERT INTO v2_positions
                 (order_id, city, market_date, bucket, side, entry_price, shares,
                  cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
-                 trail_peak, tp_activated, status, mode, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'open', ?, ?, ?)""",
+                 trail_peak, tp_activated, status, mode, clob_token_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'open', ?, ?, ?, ?)""",
                 [
                     order.get("id"),
                     order.get("city", ""),
@@ -225,6 +225,7 @@ class PositionManager:
                     exit_cfg["tp_take_pct"],
                     entry_price,  # trail_peak starts at entry
                     order.get("mode", "dry"),
+                    order.get("clob_token_id", ""),
                     now,
                     now,
                 ],
