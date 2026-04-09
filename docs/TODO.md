@@ -17,10 +17,10 @@
 
 | # | Item | Why | Status |
 |---|------|-----|--------|
-| U1 | **Restart loses ACKED order IDs** — orders placed by previous process orphaned as `sent` | Fill monitor can't track orders it doesn't know about. Taipei fill was missed. | TODO |
-| U2 | **Startup CLOB reconciliation** — on restart, query CLOB for all open orders, sync DB | Without this, any restart drops tracking of in-flight orders | TODO |
-| U3 | **Fill monitor should check `sent` orders too** — not just `acked` | Fire-and-forget may place order but crash before DB update to `acked` | TODO |
-| U4 | **Manual reconciliation script** — `python -m scripts.reconcile_live` | Compare Polymarket Data API positions vs DB, fix mismatches | TODO |
+| U1 | **Restart loses ACKED order IDs** — startup reconciliation syncs DB with CLOB | Polls all in-flight orders, detects fills, creates positions, cancels stale | **DONE** |
+| U2 | **Startup CLOB reconciliation** — `_reconcile_clob_on_startup()` | Runs before trading starts, cancels ghost orders | **DONE** |
+| U3 | **Fill monitor checks `sent` orders too** | Catches fire-and-forget that placed but didn't update DB | **DONE** |
+| U4 | **`python -m scripts.reconcile_live [--fix]`** | Compares Polymarket Data API vs DB, creates missing positions | **DONE** |
 | U5 | **PassiveLimit timeout 30min** — orders may sit too long on stale signals | If model updates during the 30min window, order price may be wrong | WATCH |
 
 ## HIGH — Fix Before Scaling
