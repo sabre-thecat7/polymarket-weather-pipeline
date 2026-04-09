@@ -1045,6 +1045,7 @@ class OMS:
                                 "condition_id": row[11],
                                 "clob_token_id": row[12],
                                 "lead_hours": row[13],
+                                "mode": "live",  # Critical: without this, defaults to 'dry'
                             }
                             pos_id = await asyncio.to_thread(
                                 self.position_manager.create_position, order_dict
