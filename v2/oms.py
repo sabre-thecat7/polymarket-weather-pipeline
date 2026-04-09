@@ -655,11 +655,13 @@ class OMS:
 
         # Fallback: fetch book via REST if WS has no data for this token
         # (most weather tokens have empty books — WS only sends data for active ones)
+        # M3: Use asyncio.to_thread to avoid blocking event loop
         if not book and token_id and self.mode == "dry":
             try:
                 import httpx
 
-                resp = httpx.get(
+                resp = await asyncio.to_thread(
+                    httpx.get,
                     "https://clob.polymarket.com/book",
                     params={"token_id": token_id},
                     timeout=5,
