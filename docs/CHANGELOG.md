@@ -4,6 +4,25 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-09d] — Live Audit Round 3 + Position Sync
+
+### Critical Fixes (from 2-agent live audit)
+- **Cancel-and-replace race**: was ensure_future(cancel) racing with new order → both on CLOB. Fixed: await cancel in on_signal before placing new order.
+- **Fill_monitor mode='live'**: positions created by fill_monitor defaulted to mode='dry' → invisible to lifecycle loop. Fixed: explicit mode='live' in order_dict.
+- **Partial fill threshold**: was 0.9 (missed 50-89% fills). Fixed: any fill (size_matched > 0) creates position.
+- **V2_LIVE_CITIES**: empty env var produced {""} blocking all orders. Fixed: filter empty strings.
+- **V2_LIVE_ALLOCATIONS**: was hardcoded to default set. Fixed: computed from actual V2_LIVE_CITIES.
+- **reconcile_live**: added duplicate position check, moved commit after position creation.
+- **Startup reconcile**: per-order commit instead of batch (prevents partial failure corruption).
+
+### Live Positions (3 confirmed fills)
+- Taipei 31°C NO — 6.8 shares @ $0.74
+- Taipei 32°C NO — 7.3 shares @ $0.74
+- Istanbul 8°C NO — 26.9 shares @ $0.75
+- 2 of 3 recovered via `reconcile_live --fix` (fills lost during restart)
+
+---
+
 ## [2026-04-09c] — LIVE LAUNCH ($500, 5 grind cities)
 
 ### Live Configuration

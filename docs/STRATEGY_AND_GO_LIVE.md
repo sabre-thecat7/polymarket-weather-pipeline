@@ -289,24 +289,63 @@ Hybrid informed MM -- quote idle buckets for spread capture, lean quotes on edge
 
 ## Go-Live Gates
 
-### Current State
+### Current State (updated 2026-04-09)
 
 | Component | Status |
 |-----------|--------|
+| **LIVE TRADING** | **ACTIVE** — $500, 5 grind cities, 3 open positions |
 | Signal quality | PROVEN (2x random, 44 cities, OLS+XGB) |
 | Edge filters | DEPLOYED (HARD_REJECT 50%, YES cap 20%, sizing 15%) |
-| Trailing TP | Shadow (29 activations, 0 exits — collecting data) |
-| Execution routing | DEPLOYED (#75-77: limit-first, trail bid) |
+| Sigma calibration | LIVE (29/44 cities, Brier -10.9% OLS, -17.0% XGB) |
+| Execution | GTC limit only (AggressiveTaker removed), PassiveLimit 30min timeout |
+| Trailing TP | Shadow (TP_EXECUTE_SELLS=False, hold-to-binary) |
 | BBO history | ANALYZED (3M+ rows, avg spread 5.1c) |
-| Directional dry-run | 1,538 closed, +$1,596 P&L, 50% ROI, PF 1.29 |
-| Post-epoch (Apr 7+) | 143 closed, +$1,160 P&L, 71.3% WR, PF 3.1 |
-| Audit | 14 rounds, 34 bugs fixed, 7 critical pre-live (C1-C7) |
-| Cities | 44 (38 established + 6 new) |
-| Resolved dates | 16+ (target was 6) |
-| MM dry-run | Active since Apr 7 ($2K, 44 cities, 140 fills) |
-| XGB backtest | 19/38 cities complete (~Apr 10 finish) |
+| Dry-run P&L | 194 closed, +$863, PF 1.85 (post-epoch Apr 7+) |
+| Live fills | 3 positions (Taipei 31°C, Taipei 32°C, Istanbul 8°C) |
+| Audit | 5 rounds, 64 findings, ALL fixed, zero deferred |
+| Health check | /api/live-health — 21 checks, 6 layers, GO status |
+| Redemption | NegRiskAdapter fixed, $736 claimed, auto-redeem tested |
+| Reconciliation | Startup CLOB sync + `reconcile_live --fix` script |
+| MM | DISABLED (not viable) |
+| XGB backtest | 26/38 cities (~Apr 10 finish) |
 
-**Risk flag**: Expensive NO segment: 78% WR but only 3.2% ROI, PF 1.14. High win rate masks thin edge -- fees and slippage could flip this negative live.
+### Live Grind Cities (selected by NO-side PF ≥ 1.5, n ≥ 20)
+
+| City | Region | NO PF | NO WR | NO n |
+|------|--------|-------|-------|------|
+| NYC | US | 3.50 | 73% | 59 |
+| Dallas | US | 7.07 | 76% | 66 |
+| Warsaw | EU | 1.97 | 78% | 54 |
+| Taipei | Asia | 1.46 | 82% | 73 |
+| Istanbul | ME | 13.84 | 93% | 29 |
+
+Equal-weight 20% allocation. $100/city, $12.50/signal.
+
+### Scaling Roadmap
+
+| Date | Milestone | Bankroll | Cities |
+|------|-----------|----------|--------|
+| Apr 9 (now) | Live launch, 3 fills confirmed | $500 | 5 grind |
+| Apr 13 | 6+ resolved dates, PF check | $500 | 5 |
+| Apr 22 | Tier decisions (14d calibrated data) | $2,000 | 10 T1 |
+| May | Full scale | $5,000+ | 20+ (exclude losers) |
+
+### Operational Checklist (daily)
+
+1. `curl localhost:8070/api/live-health?mode=live` — all checks GO
+2. `python -m scripts.reconcile_live` — positions in sync (run --fix if mismatches)
+3. Check dashboard LIVE tab — open positions, P&L, fills
+4. After restart: reconcile_live --fix (fills may be lost mid-flight)
+5. Monitor logs: `grep "Live order\|ACKED\|FILLED\|fill_monitor" logs/v2_error.log | tail -20`
+
+### Known Limitations
+
+- Fills can be lost during restart if fire-and-forget didn't persist clob_order_id
+- Workaround: `reconcile_live --fix` after every restart
+- TP sell orders untracked when TP_EXECUTE_SELLS enabled (currently disabled)
+- Weather markets are thin — passive limits may not fill (30min timeout then cancel)
+
+**Risk flag**: Expensive NO segment: 78% WR but only 3.2% ROI, PF 1.14. High win rate masks thin edge — fees and slippage could flip this negative live.
 
 ### Gate 1: Data Validation -- PASSED (2026-04-01)
 

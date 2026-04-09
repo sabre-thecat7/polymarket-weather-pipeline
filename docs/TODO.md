@@ -17,20 +17,46 @@
 
 | # | Item | Why | Status |
 |---|------|-----|--------|
-| U1 | **Restart loses ACKED order IDs** — startup reconciliation syncs DB with CLOB | Polls all in-flight orders, detects fills, creates positions, cancels stale | **DONE** |
-| U2 | **Startup CLOB reconciliation** — `_reconcile_clob_on_startup()` | Runs before trading starts, cancels ghost orders | **DONE** |
-| U3 | **Fill monitor checks `sent` orders too** | Catches fire-and-forget that placed but didn't update DB | **DONE** |
-| U4 | **`python -m scripts.reconcile_live [--fix]`** | Compares Polymarket Data API vs DB, creates missing positions | **DONE** |
-| U5 | **PassiveLimit timeout 30min** — orders may sit too long on stale signals | If model updates during the 30min window, order price may be wrong | WATCH |
+| U1 | **Startup CLOB reconciliation** | Syncs DB with CLOB on restart, detects fills, cancels stale | **DONE** |
+| U2 | **Fill monitor checks sent+acked+partial** | Catches fire-and-forget orders that didn't update DB | **DONE** |
+| U3 | **`python -m scripts.reconcile_live [--fix]`** | Polymarket Data API vs DB — creates missing positions | **DONE** |
+| U4 | **Cancel-and-replace stale orders (U5)** | Await CLOB cancel before placing new order — no race | **DONE** |
+| U5 | **Fill_monitor mode='live'** | Was defaulting to 'dry' — live fills invisible to lifecycle | **DONE** |
+| U6 | **Partial fill tracking** | Any fill creates position (was 0.9 threshold, missed 50-89%) | **DONE** |
+| U7 | **Config safety** | V2_LIVE_CITIES filter empty strings, allocations use actual set | **DONE** |
+| U8 | **Reconcile dedup + commit order** | Check for existing position before create, commit after success | **DONE** |
+
+### Still Happening: Fills Lost on Restart
+
+Startup reconciliation works for orders WITH `clob_order_id` in DB. But fire-and-forget
+orders that placed on CLOB before DB updated (process killed mid-flight) have no
+`clob_order_id` → reconciliation can't find them. Workaround: `python -m scripts.reconcile_live --fix`
+after every restart. Long-term fix: persist `clob_order_id` synchronously before placing order.
 
 ## HIGH — Fix Before Scaling
 
 | # | Item | Why | Status |
 |---|------|-----|--------|
-| H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. Need winner test (Taipei resolves Apr 10). | WAIT |
-| H2 | **MIN_ORDER_USD floor** ($5) | Some signals still produce $3-4 orders that get rejected | TODO |
-| H3 | **Live dashboard position sync** | Fill not tracked = 0 positions shown when Polymarket shows 1 | Blocked by U1-U3 |
-| H4 | **XGB backtest analysis** (26/38 done) | Analyze results, decide ensemble vs filter policy | Running |
+| H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. Need winner (Taipei resolves Apr 10). | WAIT |
+| H2 | **TP sell order tracking** | When TP_EXECUTE_SELLS enabled, sells are untracked (no v2_orders row). Currently safe: TP disabled (shadow only). | TODO (before enabling TP) |
+| H3 | **XGB backtest analysis** (26/38 done) | Analyze results, decide ensemble vs filter policy | Running |
+
+## Live Status — $500 / 5 Grind Cities
+
+**First live trades confirmed Apr 9.** 3 positions open:
+- Taipei 31°C NO — 6.8 shares @ $0.74
+- Taipei 32°C NO — 7.3 shares @ $0.74
+- Istanbul 8°C NO — 26.9 shares @ $0.75
+
+Wallet: $2,809.95 USDC. Live bankroll: $500 (compounding).
+Cities: NYC, Dallas, Warsaw, Taipei, Istanbul.
+All GTC limit orders. Hold-to-binary exit.
+
+### Scaling Plan
+1. **This week (Apr 9-13)**: $500 / 5 cities. Confirm fills track across restarts. Run `reconcile_live` daily.
+2. **Apr 13**: 6+ resolved dates → check PF holds > 1.50
+3. **Apr 22**: Tier decisions with 14d calibrated data → scale to $2K / 10 cities
+4. **May**: $5K / 20+ cities (excluding proven losers)
 
 ---
 
