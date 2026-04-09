@@ -380,6 +380,10 @@ async def main(
         asyncio.create_task(_position_lifecycle_loop(redis, pos_mgr), name="position_lifecycle"),
     ]
 
+    # C1: Fill monitor — polls ACKED live orders for fills, creates positions
+    if trade_mode == "live":
+        tasks.append(asyncio.create_task(oms.fill_monitor_loop(), name="fill_monitor"))
+
     # Add MM loop as peer task
     if mm_loop_instance:
         tasks.append(asyncio.create_task(mm_loop_instance.run(), name="mm_loop"))
