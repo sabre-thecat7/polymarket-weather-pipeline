@@ -1004,10 +1004,10 @@ class OMS:
                     )
                     continue
 
-                # Detect fill threshold (90% = effectively filled)
+                # Any fill creates a position (was 0.9 — missed partial fills)
                 fill_ratio = size_matched / order_shares if order_shares > 0 else 0
 
-                if fill_ratio >= 0.9:
+                if size_matched > 0:
                     # FILLED — record fill and create position
                     if current_status != OrderState.FILLED:
                         transition(current_status, OrderState.FILLED)
