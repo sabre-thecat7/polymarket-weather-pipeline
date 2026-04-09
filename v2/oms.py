@@ -234,6 +234,10 @@ class OMS:
         """Check if we already have an active order on this city+date+bucket+side.
         Also blocks opposing positions (YES+NO on same bucket = guaranteed loss).
         Scoped to self.mode so dry and live dedup independently.
+
+        U5: In live mode, if an active unfilled order exists at a DIFFERENT price,
+        cancel-and-replace instead of blocking. Prevents stale limit orders from
+        sitting 30min on an outdated price.
         """
         conn = None
         try:
@@ -244,11 +248,12 @@ class OMS:
             mdate = signal.get("market_date", "")
             bucket = signal.get("bucket", "")
             side = signal.get("side", "")
+            new_price = signal.get("price", 0)
 
             # Same side dedup (scoped to mode — dry and live are independent)
             # Exclude filled orders whose positions are already closed (allow re-entry)
             row = conn.execute(
-                """SELECT o.id FROM v2_orders o
+                """SELECT o.id, o.price, o.clob_order_id, o.status FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
                 WHERE o.city = ? AND o.market_date = ? AND o.bucket = ? AND o.side = ?
                   AND o.mode = ?
@@ -257,6 +262,35 @@ class OMS:
                 LIMIT 1""",
                 [city, mdate, bucket, side, self.mode],
             ).fetchone()
+
+            # U5: Cancel-and-replace if price changed (live mode, unfilled orders only)
+            if row and self.mode == "live" and row[3] in ("sent", "acked"):
+                old_price = row[1] or 0
+                price_diff = abs(new_price - old_price) / old_price if old_price > 0 else 1
+                if price_diff > 0.01:  # >1% price change → reprice
+                    clob_oid = row[2]
+                    if clob_oid and self.exchange:
+                        import asyncio
+
+                        asyncio.ensure_future(self.exchange.cancel_order(clob_oid))
+                    from datetime import datetime, timezone
+
+                    conn.execute(
+                        "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                        [datetime.now(timezone.utc).isoformat(), row[0]],
+                    )
+                    conn.commit()
+                    log.info(
+                        "OMS reprice: cancelled order %d (%s %s %s @ %.3f) → new @ %.3f (%.1f%% change)",
+                        row[0],
+                        city,
+                        bucket,
+                        side,
+                        old_price,
+                        new_price,
+                        price_diff * 100,
+                    )
+                    return False  # Allow new order through
 
             if not row:
                 # Opposing position check — block YES if NO exists on same bucket (and vice versa)
