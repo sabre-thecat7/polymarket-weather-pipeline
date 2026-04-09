@@ -435,6 +435,10 @@ class PositionManager:
                                     if token_id:
                                         import asyncio
 
+                                        # WARNING: TP sell is NOT tracked in v2_orders.
+                                        # When TP_EXECUTE_SELLS is enabled, this needs
+                                        # a v2_orders record + clob_order_id tracking.
+                                        # Currently safe: TP_EXECUTE_SELLS=False (shadow only).
                                         asyncio.ensure_future(
                                             self.exchange.place_order(
                                                 token_id=token_id,

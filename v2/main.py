@@ -152,11 +152,9 @@ async def _reconcile_clob_on_startup(exchange):
 
                 size_matched = float(status.get("size_matched", 0))
                 order_price = row[6] or 0.01
-                order_shares = row[8] or (row[7] / order_price if order_price > 0 else 0)
-                fill_ratio = size_matched / order_shares if order_shares > 0 else 0
 
-                if fill_ratio >= 0.9:
-                    # FILLED — update DB + create position
+                if size_matched > 0:
+                    # Any fill → create position (was 0.9 threshold — missed partial fills)
                     fill_price = float(status.get("price", order_price))
                     now = datetime.now(timezone.utc).isoformat()
                     conn.execute(
@@ -185,14 +183,23 @@ async def _reconcile_clob_on_startup(exchange):
                             "mode": "live",
                         }
                         pos_id = pm.create_position(order_dict)
-                        log.warning(
-                            "Startup reconcile: FOUND FILL — order %d %s %s → position %s",
-                            order_id,
-                            row[2],
-                            row[4],
-                            pos_id,
-                        )
-                    fills_found += 1
+                        if pos_id:
+                            fills_found += 1
+                            log.warning(
+                                "Startup reconcile: FOUND FILL — order %d %s %s → position %d",
+                                order_id,
+                                row[2],
+                                row[4],
+                                pos_id,
+                            )
+                        else:
+                            log.error(
+                                "Startup reconcile: order %d filled but position creation FAILED",
+                                order_id,
+                            )
+                    else:
+                        fills_found += 1  # Already has position
+                    conn.commit()  # Per-order commit
                 else:
                     # Not filled — cancel the stale CLOB order
                     await exchange.cancel_order(clob_oid)
@@ -201,11 +208,10 @@ async def _reconcile_clob_on_startup(exchange):
                         [datetime.now(timezone.utc).isoformat(), order_id],
                     )
                     cancelled_stale += 1
+                    conn.commit()  # Per-order commit
 
             except Exception:
                 log.exception("Startup reconcile: error checking order %d", order_id)
-
-        conn.commit()
 
         # Step 2: Cancel any CLOB orders we don't know about (ghost prevention)
         try:

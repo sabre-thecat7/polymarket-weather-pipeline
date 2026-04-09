@@ -111,16 +111,25 @@ def reconcile(fix: bool = False):
             "mode": "live",
         }
 
-        # Update order status to filled if not already
-        if order["id"]:
+        # Check for duplicate position before creating
+        existing_pos = conn.execute(
+            "SELECT id FROM v2_positions WHERE order_id = ? AND mode = 'live'",
+            [order["id"]],
+        ).fetchone()
+        if existing_pos:
+            print(
+                f"  Position already exists (#{existing_pos[0]}) for {order['city']} {order['bucket']}, skipping"
+            )
+            continue
+
+        pos_id = pm.create_position(order_dict)
+        if pos_id:
+            # Only mark filled AFTER position created successfully
             conn.execute(
                 "UPDATE v2_orders SET status = 'filled' WHERE id = ? AND status != 'filled'",
                 [order["id"]],
             )
             conn.commit()
-
-        pos_id = pm.create_position(order_dict)
-        if pos_id:
             print(f"  Created position #{pos_id} for {order['city']} {order['bucket']}")
             created += 1
         else:

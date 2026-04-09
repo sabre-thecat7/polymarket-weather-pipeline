@@ -263,16 +263,14 @@ class OMS:
                 [city, mdate, bucket, side, self.mode],
             ).fetchone()
 
-            # U5: Cancel-and-replace if price changed (live mode, unfilled orders only)
+            # U5: Flag for cancel-and-replace if price changed (live mode, unfilled only).
+            # Actual CLOB cancel happens in on_signal (async) before placing new order.
             if row and self.mode == "live" and row[3] in ("sent", "acked"):
                 old_price = row[1] or 0
                 price_diff = abs(new_price - old_price) / old_price if old_price > 0 else 1
-                if price_diff > 0.01:  # >1% price change → reprice
-                    clob_oid = row[2]
-                    if clob_oid and self.exchange:
-                        import asyncio
-
-                        asyncio.ensure_future(self.exchange.cancel_order(clob_oid))
+                if price_diff > 0.01:  # >1% price change → flag for reprice
+                    signal["_reprice_cancel_clob_id"] = row[2]  # CLOB order to cancel
+                    signal["_reprice_cancel_db_id"] = row[0]  # DB order to mark cancelled
                     from datetime import datetime, timezone
 
                     conn.execute(
@@ -281,7 +279,7 @@ class OMS:
                     )
                     conn.commit()
                     log.info(
-                        "OMS reprice: cancelled order %d (%s %s %s @ %.3f) → new @ %.3f (%.1f%% change)",
+                        "OMS reprice: flagged order %d for cancel (%s %s %s @ %.3f) → new @ %.3f (%.1f%% change)",
                         row[0],
                         city,
                         bucket,
@@ -493,6 +491,19 @@ class OMS:
             # Dry mode: simulate full lifecycle → SENT → ACKED → FILLED
             await self._simulate_dry_fill(order)
         else:
+            # U5: If this is a reprice, AWAIT cancel of old order before placing new one.
+            # Prevents race where both old and new orders sit on CLOB simultaneously.
+            reprice_clob_id = signal.get("_reprice_cancel_clob_id")
+            if reprice_clob_id and self.exchange:
+                cancelled = await self.exchange.cancel_order(reprice_clob_id)
+                if cancelled:
+                    log.info("OMS reprice: CLOB cancel confirmed for %s", reprice_clob_id[:20])
+                else:
+                    log.warning(
+                        "OMS reprice: CLOB cancel FAILED for %s — placing new order anyway",
+                        reprice_clob_id[:20],
+                    )
+
             # C2: Fire-and-forget — don't block signal pipeline waiting for
             # algo execution (60-300s for PassiveLimit/LimitWithEscalation).
             # Fill monitor loop (C1) handles ACKED → FILLED → position creation.
@@ -1004,10 +1015,10 @@ class OMS:
                     )
                     continue
 
-                # Detect fill threshold (90% = effectively filled)
+                # Any fill creates a position (was 0.9 — missed partial fills)
                 fill_ratio = size_matched / order_shares if order_shares > 0 else 0
 
-                if fill_ratio >= 0.9:
+                if size_matched > 0:
                     # FILLED — record fill and create position
                     if current_status != OrderState.FILLED:
                         transition(current_status, OrderState.FILLED)
