@@ -348,18 +348,27 @@ def _hydrate_market_prices(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
 
 
 def _hydrate_active_tokens(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
-    """Load active token IDs for websocket subscription."""
+    """Load active token IDs (YES + NO) for websocket subscription.
+
+    Both sides needed: NO positions hold NO tokens which need price feeds
+    for unrealized P&L, ExitMonitor, and TP tracking.
+    """
     today = date.today().isoformat()
     rows = conn.execute(
         """
-        SELECT DISTINCT clob_token_yes
+        SELECT DISTINCT clob_token_yes, clob_token_no
         FROM market_snapshots
-        WHERE market_date >= ? AND clob_token_yes IS NOT NULL
+        WHERE market_date >= ? AND (clob_token_yes IS NOT NULL OR clob_token_no IS NOT NULL)
         """,
         [today],
     ).fetchall()
 
-    tokens = [r_["clob_token_yes"] for r_ in rows if r_["clob_token_yes"]]
+    tokens = set()
+    for r_ in rows:
+        if r_["clob_token_yes"]:
+            tokens.add(r_["clob_token_yes"])
+        if r_["clob_token_no"]:
+            tokens.add(r_["clob_token_no"])
     if tokens:
         r.sadd(v2cfg.KEY_TOKENS_ACTIVE, *tokens)
     return len(tokens)

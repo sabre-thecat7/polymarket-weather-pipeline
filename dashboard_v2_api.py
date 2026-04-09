@@ -328,10 +328,9 @@ async def summary(mode: str = "dry"):
             "portfolio_value": round(bankroll + unrealized_pnl, 2),
             "deployed": round(
                 conn.execute(
-                    """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
-                    LEFT JOIN v2_positions p ON p.order_id = o.id
-                    WHERE o.status = 'filled' AND o.mode = ?
-                    AND (p.status IS NULL OR p.status = 'open')""",
+                    """SELECT COALESCE(SUM(p.cost_basis), 0)
+                    FROM v2_positions p
+                    WHERE p.status = 'open' AND p.mode = ?""",
                     [mode],
                 ).fetchone()[0],
                 2,
@@ -718,10 +717,9 @@ async def risk(mode: str = "dry"):
             "bankroll": round(bankroll, 2),
             "deployed": round(
                 conn.execute(
-                    """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
-                    LEFT JOIN v2_positions p ON p.order_id = o.id
-                    WHERE o.status = 'filled' AND o.mode = ?
-                    AND (p.status IS NULL OR p.status = 'open')""",
+                    """SELECT COALESCE(SUM(p.cost_basis), 0)
+                    FROM v2_positions p
+                    WHERE p.status = 'open' AND p.mode = ?""",
                     [mode],
                 ).fetchone()[0],
                 2,
