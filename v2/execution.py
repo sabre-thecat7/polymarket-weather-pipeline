@@ -373,8 +373,12 @@ class IcebergOrder(ExecutionAlgo):
                     price=target_price,
                     size=this_chunk,
                 )
-                result["clob_responses"].append(resp)
-                result["chunks_placed"] += 1
+                # Audit fix: only track successful chunks
+                if resp and resp.get("orderID"):
+                    result["clob_responses"].append(resp)
+                    result["chunks_placed"] += 1
+                else:
+                    log.warning("ALGO %s: chunk %d/%d failed", self.name, i + 1, n_chunks)
                 remaining -= this_chunk
 
                 if remaining > ICEBERG_MIN_CHUNK_USD and i < n_chunks - 1:

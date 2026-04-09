@@ -317,6 +317,11 @@ class OMS:
                 conn.execute("ALTER TABLE v2_orders ADD COLUMN latency_ms REAL")
             except sqlite3.OperationalError:
                 pass  # already exists
+            # Audit fix: add clob_token_id to positions (needed for TP SELL orders)
+            try:
+                conn.execute("ALTER TABLE v2_positions ADD COLUMN clob_token_id TEXT")
+            except sqlite3.OperationalError:
+                pass  # already exists
             conn.commit()
         except Exception:
             log.exception("Failed to create OMS tables")
@@ -449,7 +454,16 @@ class OMS:
             # C2: Fire-and-forget — don't block signal pipeline waiting for
             # algo execution (60-300s for PassiveLimit/LimitWithEscalation).
             # Fill monitor loop (C1) handles ACKED → FILLED → position creation.
-            asyncio.ensure_future(self._place_live_order(order))
+            task = asyncio.ensure_future(self._place_live_order(order))
+            task.add_done_callback(
+                lambda t: (
+                    t.result()
+                    if not t.cancelled() and t.exception() is None
+                    else log.error("Live order task failed: %s", t.exception())
+                    if t.exception()
+                    else None
+                )
+            )
 
         return order
 
@@ -935,7 +949,15 @@ class OMS:
                         log.info("Fill monitor: order %d cancelled by CLOB", order_id)
                     continue
 
-                current_status = OrderState(row[14])
+                try:
+                    current_status = OrderState(row[14])
+                except ValueError:
+                    log.warning(
+                        "Fill monitor: order %d has invalid status '%s', skipping",
+                        order_id,
+                        row[14],
+                    )
+                    continue
 
                 # Detect fill threshold (90% = effectively filled)
                 fill_ratio = size_matched / order_shares if order_shares > 0 else 0
