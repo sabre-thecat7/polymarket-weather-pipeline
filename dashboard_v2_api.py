@@ -1469,3 +1469,464 @@ async def calibration_tiers(mode: str = "dry"):
         return {"error": str(e)}
     finally:
         conn.close()
+
+
+# ── Live Health Check ─────────────────────────────────────────────
+
+
+@app.get("/api/live-health")
+async def live_health(mode: str = "live"):
+    """Comprehensive operational health check across all 6 layers.
+
+    Returns per-check pass/warn/fail + overall GO/WARN/STOP status.
+    Designed for live monitoring — checks everything a quant needs to
+    confirm the system is operating correctly with real money.
+    """
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    import config
+
+    checks = []
+    now_utc = datetime.now(timezone.utc)
+    now_et = datetime.now(ZoneInfo("America/New_York"))
+
+    def _add(layer: str, name: str, status: str, value, detail: str = ""):
+        checks.append(
+            {"layer": layer, "name": name, "status": status, "value": value, "detail": detail}
+        )
+
+    # ── Layer 1: Process Health ──────────────────────────────────
+
+    # 1a. Heartbeat freshness
+    try:
+        r = _get_redis()
+        hb_raw = r.get(v2cfg.KEY_HEARTBEAT)
+        if hb_raw:
+            hb_dt = datetime.fromisoformat(hb_raw)
+            hb_age_s = (now_utc - hb_dt).total_seconds()
+            if hb_age_s > 120:
+                _add(
+                    "process",
+                    "heartbeat",
+                    "FAIL",
+                    f"{hb_age_s:.0f}s",
+                    "Heartbeat stale >2min — V2 may be down",
+                )
+            elif hb_age_s > 60:
+                _add(
+                    "process",
+                    "heartbeat",
+                    "WARN",
+                    f"{hb_age_s:.0f}s",
+                    "Heartbeat >1min — check if training",
+                )
+            else:
+                _add("process", "heartbeat", "PASS", f"{hb_age_s:.0f}s")
+        else:
+            _add("process", "heartbeat", "FAIL", "missing", "No heartbeat key in Redis")
+    except Exception as e:
+        _add("process", "heartbeat", "FAIL", str(e), "Redis connection failed")
+
+    # 1b. Redis alive
+    try:
+        r = _get_redis()
+        r.ping()
+        _add("process", "redis", "PASS", "PONG")
+    except Exception as e:
+        _add("process", "redis", "FAIL", str(e), "Redis unreachable — all systems down")
+
+    # ── Layer 2: Signal Pipeline ─────────────────────────────────
+
+    conn = _get_db()
+    try:
+        # 2a. Signals generated today
+        sig_today = conn.execute(
+            "SELECT COUNT(*) FROM v2_signals WHERE DATE(ts) = DATE('now')"
+        ).fetchone()[0]
+        hr = now_et.hour
+        if sig_today == 0 and 6 <= hr <= 22:
+            _add("signals", "signals_today", "WARN", sig_today, "Zero signals during market hours")
+        else:
+            _add("signals", "signals_today", "PASS", sig_today)
+
+        # 2b. Orders generated today (for target mode)
+        ord_today = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE DATE(created_at) = DATE('now') AND mode = ?",
+            [mode],
+        ).fetchone()[0]
+        _add("signals", "orders_today", "PASS" if ord_today > 0 or hr < 6 else "WARN", ord_today)
+
+        # 2c. Rejection rate
+        rej_today = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders WHERE DATE(created_at) = DATE('now') AND mode = ? AND status = 'rejected'",
+            [mode],
+        ).fetchone()[0]
+        rej_rate = rej_today / max(ord_today + rej_today, 1)
+        if rej_rate > 0.7:
+            _add(
+                "signals",
+                "rejection_rate",
+                "WARN",
+                f"{rej_rate:.0%}",
+                "High rejection rate — risk gate may be too tight",
+            )
+        else:
+            _add("signals", "rejection_rate", "PASS", f"{rej_rate:.0%}")
+
+        # 2d. Sigma calibration coverage
+        sig_cal = conn.execute(
+            "SELECT COUNT(DISTINCT city) FROM sigma_calibration_state"
+        ).fetchone()[0]
+        total_cities = len(config.CITIES)
+        if sig_cal < total_cities * 0.5:
+            _add(
+                "signals",
+                "sigma_calibration",
+                "WARN",
+                f"{sig_cal}/{total_cities}",
+                "Less than 50% of cities calibrated",
+            )
+        else:
+            _add("signals", "sigma_calibration", "PASS", f"{sig_cal}/{total_cities}")
+
+        # ── Layer 3: Order Execution ─────────────────────────────────
+
+        # 3a. Stuck ACKED orders (should transition within 5min)
+        stuck = conn.execute(
+            """SELECT COUNT(*) FROM v2_orders
+            WHERE status = 'acked' AND mode = ?
+            AND created_at < datetime('now', '-5 minutes')""",
+            [mode],
+        ).fetchone()[0]
+        if stuck > 0:
+            _add(
+                "execution",
+                "stuck_acked",
+                "FAIL",
+                stuck,
+                f"{stuck} orders ACKED >5min — fill monitor may be dead",
+            )
+        else:
+            _add("execution", "stuck_acked", "PASS", 0)
+
+        # 3b. Recent CLOB errors (check if any orders failed placement)
+        clob_fails = conn.execute(
+            """SELECT COUNT(*) FROM v2_orders
+            WHERE status = 'rejected' AND mode = ? AND DATE(created_at) = DATE('now')
+            AND clob_order_id IS NULL""",
+            [mode],
+        ).fetchone()[0]
+        if clob_fails > 5:
+            _add(
+                "execution",
+                "clob_errors",
+                "WARN",
+                clob_fails,
+                "Multiple CLOB placement failures today",
+            )
+        else:
+            _add("execution", "clob_errors", "PASS", clob_fails)
+
+        # 3c. Fill rate (last 7 days)
+        fill_stats = conn.execute(
+            """SELECT
+                COUNT(CASE WHEN status = 'filled' THEN 1 END) as filled,
+                COUNT(CASE WHEN status IN ('filled', 'cancelled') THEN 1 END) as total
+            FROM v2_orders WHERE mode = ? AND created_at > datetime('now', '-7 days')""",
+            [mode],
+        ).fetchone()
+        fill_rate = fill_stats[0] / max(fill_stats[1], 1)
+        if fill_rate < 0.3 and fill_stats[1] > 10:
+            _add(
+                "execution",
+                "fill_rate_7d",
+                "WARN",
+                f"{fill_rate:.0%}",
+                "Low fill rate — passive limits may need adjustment",
+            )
+        else:
+            _add("execution", "fill_rate_7d", "PASS", f"{fill_rate:.0%}")
+
+        # 3d. Slippage
+        slip = conn.execute(
+            """SELECT AVG(ABS(simulated_fill_price - price) / NULLIF(price, 0))
+            FROM v2_orders WHERE mode = ? AND simulated_fill_price IS NOT NULL
+            AND DATE(created_at) > DATE('now', '-7 days')""",
+            [mode],
+        ).fetchone()[0]
+        slip_pct = (slip or 0) * 100
+        if slip_pct > 10:
+            _add(
+                "execution",
+                "avg_slippage",
+                "WARN",
+                f"{slip_pct:.1f}%",
+                "Slippage >10% — fills may be unprofitable",
+            )
+        else:
+            _add("execution", "avg_slippage", "PASS", f"{slip_pct:.1f}%")
+
+        # ── Layer 4: Position Management ─────────────────────────────
+
+        # 4a. Unresolved past positions
+        unresolved = conn.execute(
+            """SELECT COUNT(*) FROM v2_positions
+            WHERE status = 'open' AND mode = ?
+            AND market_date < ?""",
+            [mode, (now_et - timedelta(days=1)).date().isoformat()],
+        ).fetchone()[0]
+        if unresolved > 0:
+            _add(
+                "positions",
+                "unresolved_past",
+                "WARN",
+                unresolved,
+                f"{unresolved} positions from >1 day ago still open",
+            )
+        else:
+            _add("positions", "unresolved_past", "PASS", 0)
+
+        # 4b. Open positions vs limit
+        open_pos = conn.execute(
+            "SELECT COUNT(*) FROM v2_positions WHERE status = 'open' AND mode = ?",
+            [mode],
+        ).fetchone()[0]
+        if open_pos > 300:
+            _add("positions", "open_count", "WARN", open_pos, "Approaching max positions (350)")
+        else:
+            _add("positions", "open_count", "PASS", open_pos)
+
+        # 4c. Daily P&L
+        daily_pnl = conn.execute(
+            """SELECT COALESCE(SUM(pnl), 0) FROM v2_positions
+            WHERE status = 'closed' AND mode = ? AND DATE(exit_ts) = DATE('now')""",
+            [mode],
+        ).fetchone()[0]
+        from v2.bankroll import effective_bankroll
+
+        bankroll = effective_bankroll(mode=mode)
+        loss_pct = abs(daily_pnl) / max(bankroll, 1) if daily_pnl < 0 else 0
+        if loss_pct > 0.15:
+            _add(
+                "positions",
+                "daily_pnl",
+                "FAIL",
+                f"${daily_pnl:.0f}",
+                f"Daily loss {loss_pct:.0%} of bankroll — approaching cap",
+            )
+        elif loss_pct > 0.10:
+            _add(
+                "positions",
+                "daily_pnl",
+                "WARN",
+                f"${daily_pnl:.0f}",
+                f"Daily loss {loss_pct:.0%} of bankroll",
+            )
+        else:
+            _add("positions", "daily_pnl", "PASS", f"${daily_pnl:.0f}")
+
+        # 4d. WU data freshness
+        wu_latest = conn.execute("SELECT MAX(date) FROM wu_daily").fetchone()[0]
+        if wu_latest:
+            from datetime import date as date_type
+
+            wu_date = date_type.fromisoformat(wu_latest)
+            wu_age = (now_et.date() - wu_date).days
+            if wu_age > 2:
+                _add(
+                    "positions",
+                    "wu_freshness",
+                    "FAIL",
+                    f"{wu_age}d old",
+                    "WU collector broken — positions can't resolve",
+                )
+            elif wu_age > 1:
+                _add(
+                    "positions",
+                    "wu_freshness",
+                    "WARN",
+                    f"{wu_age}d old",
+                    "WU may be 1 day behind (normal if before 08:00 UTC)",
+                )
+            else:
+                _add("positions", "wu_freshness", "PASS", wu_latest)
+        else:
+            _add("positions", "wu_freshness", "FAIL", "none", "No WU data at all")
+
+        # ── Layer 5: Data Collection ─────────────────────────────────
+
+        # 5a. Forecast freshness (check Redis TTLs)
+        try:
+            r = _get_redis()
+            stale_cities = 0
+            for city in list(config.CITIES.keys())[:10]:  # Sample 10
+                today_str = now_et.date().isoformat()
+                fkey = v2cfg.KEY_FORECASTS.format(city=city, date=today_str)
+                ttl = r.ttl(fkey)
+                if ttl <= 0:
+                    stale_cities += 1
+            if stale_cities > 5:
+                _add(
+                    "data",
+                    "forecast_cache",
+                    "WARN",
+                    f"{stale_cities}/10 stale",
+                    "Forecast Redis keys expired — collector may be down",
+                )
+            else:
+                _add("data", "forecast_cache", "PASS", f"{10 - stale_cities}/10 fresh")
+        except Exception:
+            _add(
+                "data",
+                "forecast_cache",
+                "WARN",
+                "check failed",
+                "Could not check Redis forecast TTLs",
+            )
+
+        # 5b. Market snapshot freshness
+        snap_latest = conn.execute("SELECT MAX(fetch_ts) FROM market_snapshots").fetchone()[0]
+        if snap_latest:
+            try:
+                snap_dt = datetime.fromisoformat(snap_latest.replace("Z", "+00:00"))
+                snap_age_m = (now_utc - snap_dt).total_seconds() / 60
+                if snap_age_m > 20:
+                    _add(
+                        "data",
+                        "market_snapshots",
+                        "WARN",
+                        f"{snap_age_m:.0f}min old",
+                        "Market collector may be stalled",
+                    )
+                else:
+                    _add("data", "market_snapshots", "PASS", f"{snap_age_m:.0f}min old")
+            except (ValueError, TypeError):
+                _add("data", "market_snapshots", "WARN", snap_latest, "Unparseable timestamp")
+        else:
+            _add("data", "market_snapshots", "FAIL", "none", "No market snapshots")
+
+        # 5c. Station obs freshness (METAR) — separate weather DB
+        try:
+            w_conn = get_conn("weather")
+            stale_metar = 0
+            metar_check = w_conn.execute(
+                """SELECT station, MAX(obs_time) as latest FROM station_obs_hourly
+                WHERE source = 'metar' GROUP BY station"""
+            ).fetchall()
+            w_conn.close()
+            for row in metar_check:
+                try:
+                    ts_str = str(row[1]).replace("Z", "+00:00").replace(" ", "T")
+                    latest = datetime.fromisoformat(ts_str)
+                    if latest.tzinfo is None:
+                        latest = latest.replace(tzinfo=timezone.utc)
+                    if (now_utc - latest).total_seconds() > 7200:
+                        stale_metar += 1
+                except (ValueError, TypeError):
+                    stale_metar += 1
+            if stale_metar > 10:
+                _add(
+                    "data",
+                    "metar_obs",
+                    "WARN",
+                    f"{stale_metar} stale",
+                    "METAR data stale for multiple cities",
+                )
+            else:
+                _add(
+                    "data",
+                    "metar_obs",
+                    "PASS",
+                    f"{len(metar_check) - stale_metar}/{len(metar_check)} fresh",
+                )
+        except Exception:
+            _add("data", "metar_obs", "WARN", "check failed", "Could not read weather DB")
+
+        # ── Layer 6: Money Safety ────────────────────────────────────
+
+        # 6a. Bankroll floor
+        floor = bankroll * 0.10  # 10% floor
+        if bankroll <= floor:
+            _add(
+                "money",
+                "bankroll_floor",
+                "FAIL",
+                f"${bankroll:.0f}",
+                "Bankroll at or below 10% floor — trading should stop",
+            )
+        elif bankroll < floor * 2:
+            _add(
+                "money", "bankroll_floor", "WARN", f"${bankroll:.0f}", "Bankroll approaching floor"
+            )
+        else:
+            _add("money", "bankroll_floor", "PASS", f"${bankroll:.0f}")
+
+        # 6b. Loss cap proximity
+        from v2.risk_gate import DAILY_LOSS_CAP_PCT
+
+        loss_cap = bankroll * DAILY_LOSS_CAP_PCT
+        if daily_pnl < 0 and abs(daily_pnl) > loss_cap * 0.8:
+            _add(
+                "money",
+                "loss_cap_proximity",
+                "WARN",
+                f"${daily_pnl:.0f} / -${loss_cap:.0f}",
+                "Within 20% of daily loss cap",
+            )
+        else:
+            _add("money", "loss_cap_proximity", "PASS", f"${daily_pnl:.0f} / -${loss_cap:.0f}")
+
+        # 6c. Cumulative P&L (mode-specific)
+        cum_pnl = conn.execute(
+            """SELECT COALESCE(SUM(pnl), 0) FROM v2_positions
+            WHERE status = 'closed' AND mode = ? AND market_date >= ?""",
+            [mode, _epoch(mode)],
+        ).fetchone()[0]
+        _add("money", "cumulative_pnl", "PASS" if cum_pnl >= 0 else "WARN", f"${cum_pnl:.0f}")
+
+        # 6d. Ghost order check (orders on DB but not terminal — should match CLOB)
+        ghost_candidates = conn.execute(
+            """SELECT COUNT(*) FROM v2_orders
+            WHERE mode = 'live' AND status IN ('acked', 'partial', 'sent')
+            AND created_at < datetime('now', '-10 minutes')""",
+        ).fetchone()[0]
+        if ghost_candidates > 0:
+            _add(
+                "money",
+                "ghost_orders",
+                "FAIL",
+                ghost_candidates,
+                "Orders stuck in non-terminal state >10min — possible orphans",
+            )
+        else:
+            _add("money", "ghost_orders", "PASS", 0)
+
+    except Exception as e:
+        log.exception("live-health endpoint failed")
+        _add("system", "health_check_error", "FAIL", str(e), "Health check itself errored")
+    finally:
+        conn.close()
+
+    # ── Overall Status ───────────────────────────────────────────
+    fail_count = sum(1 for c in checks if c["status"] == "FAIL")
+    warn_count = sum(1 for c in checks if c["status"] == "WARN")
+
+    if fail_count > 0:
+        overall = "STOP"
+    elif warn_count > 2:
+        overall = "WARN"
+    else:
+        overall = "GO"
+
+    return {
+        "overall": overall,
+        "timestamp": now_utc.isoformat(),
+        "mode": mode,
+        "summary": {
+            "pass": len(checks) - fail_count - warn_count,
+            "warn": warn_count,
+            "fail": fail_count,
+        },
+        "checks": checks,
+    }

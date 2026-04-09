@@ -55,6 +55,19 @@
     </style>
 </head>
 <body class="min-h-screen p-2 sm:p-4">
+    <!-- Live Health Banner -->
+    <div id="health-banner" class="mb-3 p-3 rounded-lg border text-sm font-mono hidden" style="border-color:#252547; background:#1a1a2e;">
+        <div class="flex justify-between items-center">
+            <div>
+                <span id="health-status" class="font-bold text-lg"></span>
+                <span id="health-summary" class="text-slate-400 ml-3"></span>
+            </div>
+            <button onclick="document.getElementById('health-details').classList.toggle('hidden')" class="text-xs text-slate-500 hover:text-slate-300">details</button>
+        </div>
+        <div id="health-details" class="hidden mt-2 grid grid-cols-2 md:grid-cols-3 gap-1 text-xs">
+        </div>
+    </div>
+
     <!-- Header -->
     <div class="flex justify-between items-center mb-6">
         <div>
@@ -1603,9 +1616,44 @@
 
     function refreshAll() { refresh(); }
 
+    // ── Live Health Check ─────────────────────────────────────
+    async function loadHealth() {
+        try {
+            const r = await fetch(`/api/live-health?mode=${currentMode}`);
+            const d = await r.json();
+            const banner = document.getElementById('health-banner');
+            const statusEl = document.getElementById('health-status');
+            const summaryEl = document.getElementById('health-summary');
+            const detailsEl = document.getElementById('health-details');
+            banner.classList.remove('hidden');
+
+            const colors = { GO: '#4ade80', WARN: '#fbbf24', STOP: '#f87171' };
+            const borders = { GO: '#166534', WARN: '#713f12', STOP: '#7f1d1d' };
+            banner.style.borderColor = borders[d.overall] || '#252547';
+            statusEl.textContent = d.overall;
+            statusEl.style.color = colors[d.overall];
+            summaryEl.textContent = `${d.summary.pass} pass / ${d.summary.warn} warn / ${d.summary.fail} fail`;
+
+            detailsEl.innerHTML = '';
+            for (const c of d.checks) {
+                const icon = c.status === 'PASS' ? '&#x2713;' : c.status === 'WARN' ? '&#x26A0;' : '&#x2717;';
+                const color = c.status === 'PASS' ? '#4ade80' : c.status === 'WARN' ? '#fbbf24' : '#f87171';
+                detailsEl.innerHTML += `<div style="color:${color}" title="${c.detail || ''}">${icon} ${c.layer}/${c.name}: ${c.value}</div>`;
+            }
+        } catch(e) {
+            const banner = document.getElementById('health-banner');
+            banner.classList.remove('hidden');
+            document.getElementById('health-status').textContent = 'OFFLINE';
+            document.getElementById('health-status').style.color = '#f87171';
+            document.getElementById('health-summary').textContent = 'Health check failed';
+        }
+    }
+
     // Initial load + auto-refresh every 30s
     refresh();
+    loadHealth();
     setInterval(refresh, 30000);
+    setInterval(loadHealth, 30000);
     </script>
 </body>
 </html>
