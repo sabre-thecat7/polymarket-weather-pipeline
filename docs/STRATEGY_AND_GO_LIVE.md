@@ -116,6 +116,71 @@ Weekly evaluation (Sunday). 30-day rolling window. Demotions auto-applied; promo
 
 ---
 
+## Road to PF 1.50 (updated 2026-04-08)
+
+Current: PF 1.31 (1,556 resolved V2 dry-run positions). Target: PF ≥1.50.
+
+The sigma fix (deployed Apr 8) makes bucket probabilities accurate but doesn't directly move PF.
+PF improvement comes from **tier reallocation** using the calibrated data — killing -EV tiers
+and scaling proven grinds. This requires 7-14 days of calibrated positions to resolve.
+
+### Step 1: Collect Calibrated Data (now → ~Apr 22)
+
+| What | Status | ETA |
+|------|--------|-----|
+| Sigma fix generating calibrated signals | LIVE | Now |
+| 25/44 cities calibrated, rest auto-populating | Collecting | ~Apr 13 |
+| Dashboard tracking tier PF with Wilson CI | LIVE | Now |
+| Wait for UNCERTAIN tiers to resolve to EDGE or NO_EDGE | Collecting | ~Apr 22 |
+
+### Step 2: Kill Dead Tiers (~Apr 22, est. PF 1.31 → 1.37)
+
+Only act when Wilson CI is **fully below breakeven** for 14+ days.
+
+| Tier | Current PF | Current CI vs BE | Action |
+|------|-----------|------------------|--------|
+| NO 60-65c | 0.84 | UNCERTAIN [52-69%] vs 63% | Kill if CI confirms NO_EDGE |
+| NO 65-75c | 1.04 | UNCERTAIN [68-77%] vs 70% | Kill if CI confirms NO_EDGE |
+| YES 30c+ | 0.94 | UNCERTAIN [22-59%] vs 37% | Kill if CI confirms NO_EDGE |
+
+### Step 3: Scale Proven Grinds (~Apr 22, est. PF 1.37 → 1.45)
+
+Only scale when Wilson CI is **fully above breakeven** for 14+ days.
+
+| Tier | Current PF | CI vs BE | Action |
+|------|-----------|----------|--------|
+| NO 50-60c | 3.55 | EDGE [68-84%] vs 53% | 2x allocation |
+| NO 85c+ | 1.96 | EDGE [89-97%] vs 89% | 2x allocation |
+| YES 15-20c | 1.27 | EDGE [22-49%] vs 17% | Scale up |
+
+### Step 4: XGB Policy (~Apr 10+, est. PF 1.45 → 1.50)
+
+| What | Blocker | Action |
+|------|---------|--------|
+| XGB walk-forward backtest | Running (23/38, ETA Thu Apr 10) | Wait |
+| XGB PF currently 1.16 vs OLS 1.30 | Calibrated data needed | If XGB stays <1.0 PF for 3 weeks → demote to filter-only |
+| OLS+XGB ensemble | XGB backtest results | If decorrelated → weighted average. If not → OLS only. |
+
+### Decision Rules
+
+- **Kill tier**: Wilson 95% CI fully below breakeven for 14+ days post-sigma-fix
+- **Scale tier**: Wilson 95% CI fully above breakeven for 14+ days post-sigma-fix
+- **UNCERTAIN**: Don't touch. Wait for more data.
+- **XGB demote**: PF < 1.0 for 3 consecutive weeks on calibrated data
+- **Go-live**: PF ≥ 1.50 sustained across 6+ resolved dates with calibrated data
+
+### Timeline
+
+| Date | Milestone |
+|------|-----------|
+| Apr 8 | Sigma fix deployed, dashboard live |
+| Apr 10 | XGB backtest completes → analyze per-city results |
+| Apr 13 | Original go-live decision date → may extend to Apr 22 if PF < 1.50 |
+| Apr 15 | Most cities calibrated (30+ pairs) |
+| Apr 22 | 14 days calibrated data → tier kill/scale decisions → target PF 1.50 |
+
+---
+
 ## Pending Strategy Items
 
 ### Slippage-Aware Algo Routing
