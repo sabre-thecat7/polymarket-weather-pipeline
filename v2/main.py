@@ -90,7 +90,7 @@ def _cleanup_stale_orders():
             row[3],
             row[4],
         )
-    log.info("Startup cleanup: %d stale orders cancelled", len(stale))
+    log.info("Startup cleanup: %d stale DB orders cancelled", len(stale))
 
 
 async def _heartbeat_loop(redis):
@@ -293,6 +293,22 @@ async def main(
 
         exchange = Exchange()
         log.info("V2 OMS: LIVE mode — real CLOB orders will be placed")
+        # H1: Cancel any live CLOB orders that survived a crash/restart
+        try:
+            open_orders = await exchange.get_open_orders()
+            if open_orders:
+                ids = [o.get("id", o.get("orderID", "")) for o in open_orders if o]
+                ids = [i for i in ids if i]
+                if ids:
+                    cancelled = await exchange.cancel_all(ids)
+                    log.warning(
+                        "Startup: cancelled %d stale CLOB orders (ghost prevention)",
+                        cancelled,
+                    )
+            else:
+                log.info("Startup: no stale CLOB orders found")
+        except Exception:
+            log.exception("Startup: failed to cancel stale CLOB orders (non-fatal)")
     else:
         log.info("V2 OMS: DRY mode — orders simulated, no CLOB calls")
 
@@ -301,7 +317,7 @@ async def main(
     from v2.risk_gate import RiskGate
 
     risk_gate = RiskGate(mode=trade_mode)
-    pos_mgr = PositionManager(mode=trade_mode, redis=redis)
+    pos_mgr = PositionManager(mode=trade_mode, redis=redis, exchange=exchange)
 
     # ExitMonitor: real-time TP/resolution checks driven by WebSocket prices
     from v2.exit_monitor import ExitMonitor
@@ -409,8 +425,25 @@ async def main(
     # 5. Wait for shutdown
     shutdown_event = asyncio.Event()
 
+    async def _cancel_live_orders_on_shutdown():
+        """C6: Cancel all live CLOB orders on shutdown to prevent orphan fills."""
+        if trade_mode != "live":
+            return
+        try:
+            open_orders = await exchange.get_open_orders()
+            if open_orders:
+                ids = [o.get("id", o.get("orderID", "")) for o in open_orders if o]
+                ids = [i for i in ids if i]
+                if ids:
+                    cancelled = await exchange.cancel_all(ids)
+                    log.info("Shutdown: cancelled %d/%d live CLOB orders", cancelled, len(ids))
+        except Exception:
+            log.exception("Shutdown: failed to cancel live CLOB orders")
+
     def _shutdown(sig):
         log.info("Received signal %s, shutting down...", sig)
+        # C6: Cancel live CLOB orders before stopping tasks
+        asyncio.ensure_future(_cancel_live_orders_on_shutdown())
         bus.stop()
         ws_client.stop()
         if mm_loop_instance:

@@ -485,12 +485,10 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
         # Post at mid instead of crossing. Maker = 0% fee + 25% rebate.
         return LimitWithEscalation()
 
-    # No book data — default to passive (maker-first policy post fee update)
+    # No book data — default to passive (maker-first policy).
+    # AggressiveTaker PERMANENTLY DISABLED: 5% taker fee on weather markets
+    # destroys edge. All orders are limit-only (GTC). Never cross the spread.
     edge = abs(order.get("edge", 0))
-    if edge > EDGE_AGGRESSIVE:
-        # Was AggressiveTaker — disabled post fee update. Use limit instead.
-        return LimitWithEscalation()
-
     if edge > EDGE_LIMIT_ESCALATION:
         return LimitWithEscalation()
 

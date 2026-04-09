@@ -177,9 +177,10 @@ def get_exit_config(segment: str) -> dict:
 class PositionManager:
     """Creates and manages positions from filled orders."""
 
-    def __init__(self, mode: str = "dry", redis=None):
+    def __init__(self, mode: str = "dry", redis=None, exchange=None):
         self.mode = mode
         self.redis = redis
+        self.exchange = exchange  # Exchange adapter for live TP sells (H10)
 
     def create_position(self, order: dict) -> int | None:
         """Create a position from a filled order.
@@ -417,6 +418,34 @@ class PositionManager:
                             remaining = pos["shares"] - shares_to_sell
                             sell_revenue = shares_to_sell * current_price
                             partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
+
+                            # H10: Route TP sell through Exchange (GTC limit at bid)
+                            if self.exchange is not None and self.mode == "live":
+                                token_id = pos.get("clob_token_id", "")
+                                if token_id:
+                                    import asyncio
+
+                                    asyncio.ensure_future(
+                                        self.exchange.place_order(
+                                            token_id=token_id,
+                                            side="SELL",
+                                            price=current_price,
+                                            size=sell_revenue,
+                                        )
+                                    )
+                                    log.info(
+                                        "TP SELL ORDER: %s %s %s — %.0f shares @ %.3f via Exchange",
+                                        pos["city"],
+                                        pos["bucket"],
+                                        pos["side"],
+                                        shares_to_sell,
+                                        current_price,
+                                    )
+                                else:
+                                    log.warning(
+                                        "TP sell skipped — no clob_token_id for position %d",
+                                        pos["id"],
+                                    )
 
                             # Update position: reduce shares, record partial exit
                             conn.execute(

@@ -15,7 +15,7 @@ MM_BANKROLL_FLOOR_PCT = 0.10  # Never below 10% of start ($200 on $2K)
 # ── Trade mode ──────────────────────────────────────────────────────
 
 MM_TRADE_MODE = os.environ.get("MM_TRADE_MODE", "dry")  # "dry" or "live"
-MM_ENABLED = os.environ.get("MM_ENABLED", "true").lower() == "true"
+MM_ENABLED = os.environ.get("MM_ENABLED", "false").lower() == "true"
 
 # ── Inventory limits ────────────────────────────────────────────────
 
