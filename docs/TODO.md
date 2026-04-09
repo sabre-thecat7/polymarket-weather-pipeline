@@ -1,14 +1,36 @@
 # Polymarket Weather Trading — TODO
 
 > Updated: 2026-04-09
-> Status: V2 dry-run active, 44 cities. **Pre-live hardening COMPLETE** (47 findings, 0 deferred).
+> Status: **LIVE** — $500, 5 grind cities, D-1 only. First fill: Taipei 31°C NO.
 > Edge filters deployed: HARD_REJECT 50%, YES cap 20%, sizing 15%.
 >
 > **Architecture**: 3-tier split DB (trading 161MB, weather 4.7GB, market 33GB).
-> **Strategy**: OLS + isotonic (74 cal), hold-to-binary, D-1 trades, D-0/D-2 shadow.
-> **Cities**: 44 total (38 established + 6 new: Amsterdam, Busan, Helsinki, Jakarta, KL, Panama City).
-> **MM**: DISABLED — standalone spread capture not viable. Infrastructure kept for future passive execution.
-> **Live readiness**: All C/H/M bugs fixed. Ready for small-scale live ($500, 5 cities, D-1).
+> **Strategy**: OLS + isotonic + sigma calibration, hold-to-binary, D-1 trades, D-0/D-2 shadow.
+> **Live cities**: NYC, Dallas, Warsaw, Taipei, Istanbul (NO-side grind edge).
+> **Dry-run**: 44 cities in parallel ($5K bankroll).
+> **MM**: DISABLED.
+> **Wallet**: $2,809.95 USDC. Live bankroll: $500 (compounding).
+
+---
+
+## URGENT — Live Operations (affects running system)
+
+| # | Item | Why | Status |
+|---|------|-----|--------|
+| U1 | **Restart loses ACKED order IDs** — orders placed by previous process orphaned as `sent` | Fill monitor can't track orders it doesn't know about. Taipei fill was missed. | TODO |
+| U2 | **Startup CLOB reconciliation** — on restart, query CLOB for all open orders, sync DB | Without this, any restart drops tracking of in-flight orders | TODO |
+| U3 | **Fill monitor should check `sent` orders too** — not just `acked` | Fire-and-forget may place order but crash before DB update to `acked` | TODO |
+| U4 | **Manual reconciliation script** — `python -m scripts.reconcile_live` | Compare Polymarket Data API positions vs DB, fix mismatches | TODO |
+| U5 | **PassiveLimit timeout 30min** — orders may sit too long on stale signals | If model updates during the 30min window, order price may be wrong | WATCH |
+
+## HIGH — Fix Before Scaling
+
+| # | Item | Why | Status |
+|---|------|-----|--------|
+| H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. Need winner test (Taipei resolves Apr 10). | WAIT |
+| H2 | **MIN_ORDER_USD floor** ($5) | Some signals still produce $3-4 orders that get rejected | TODO |
+| H3 | **Live dashboard position sync** | Fill not tracked = 0 positions shown when Polymarket shows 1 | Blocked by U1-U3 |
+| H4 | **XGB backtest analysis** (26/38 done) | Analyze results, decide ensemble vs filter policy | Running |
 
 ---
 

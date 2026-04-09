@@ -4,6 +4,37 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-09c] — LIVE LAUNCH ($500, 5 grind cities)
+
+### Live Configuration
+- V2_TRADE_MODE=live in launchd plist
+- $500 bankroll, compounding enabled
+- 5 cities: NYC (PF 3.50), Dallas (PF 7.07), Warsaw (PF 1.97), Taipei (PF 1.46), Istanbul (PF 13.84)
+- Selected by NO-side grind edge (V1+V2 combined, n>=20, PF>=1.5)
+- Equal-weight allocation: 20% per city ($100/city, $12.50/signal)
+- D-1 only (max 36h to peak), GTC limit orders only
+- Dry-run continues in parallel (44 cities, $5K)
+
+### First Live Fill
+- Taipei 31°C NO, 6.84 shares at $0.74 avg — D-1 order
+- Position reconciled manually (fill_monitor missed due to restart)
+
+### Fixes During Launch
+- PassiveLimit timeout: 5min → 30min (weather markets are thin)
+- LimitWithEscalation timeout: 60s → 300s
+- Equal-weight live allocations (was using 2-5% from 44-city config → orders too small)
+- Redemption fixed: NegRiskAdapter.redeemPositions(conditionId, [1,2]) instead of CTF direct
+- $736.22 V1 winners claimed via UI
+- Live health check endpoint: /api/live-health (6 layers, 21 checks)
+- Dashboard: wallet_usdc, portfolio_value, correct base_bankroll for live mode
+
+### Known Issues (in TODO as URGENT)
+- Restart loses ACKED order tracking (U1-U3)
+- Need startup CLOB reconciliation
+- Need manual reconciliation script
+
+---
+
 ## [2026-04-09b] — Low/Cosmetic Sweep (final 6 items)
 
 - walk_book tolerance: absolute 0.001 → relative 1e-6 (correct for sub-$1 orders)
