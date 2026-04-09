@@ -1,6 +1,6 @@
 # Strategy & Go-Live Playbook
 
-> Last updated: 2026-04-08
+> Last updated: 2026-04-09
 
 ---
 
@@ -9,8 +9,8 @@
 | Component | Setting | Status |
 |---|---|---|
 | Model | OLS primary (US+INTL). XGB for INTL cities. | Live |
-| Sigma calibration | Brier-optimal per (city, lead, source). OLS 25, XGB 18 calibrated. | **Live (Apr 8)** |
-| Isotonic calibration | OLS=74, XGB=55. Per-side (NO/YES/pooled) enabled. | Live |
+| Sigma calibration | Brier-optimal per (city, lead, source). OLS 57, XGB 28 calibrated (53% of signals use non-default multiplier). | **Live (Apr 8)** |
+| Isotonic calibration | OLS=74, XGB=59. Per-side (NO/YES/pooled) enabled. | Live |
 | Edge filters | MAX_EDGE=0.15 (sizing), HARD_REJECT=0.50, YES_CAP=0.20 | **Live (Apr 8)** |
 | Exit strategy | **Hold-to-binary** (`TP_EXECUTE_SELLS=False`) | Live |
 | TP shadow | ExitMonitor tracks activations/peaks, logs shadow events | Collecting |
@@ -22,8 +22,11 @@
 | D-1 | Primary trading lead | Live |
 | D-2 | **Shadow only** (enabled 2026-04-06, PF 1.71 backtest) | Shadow |
 | H2P cap | 36h trading, 60h D-2 shadow | Live |
-| Budget | 80% portfolio cap, $5K bankroll, compounding | Live |
+| Budget | 80% portfolio cap, $5K dry / $500 live bankroll, compounding | Live |
 | DB | 3-tier split: trading.db / weather.db / market_ts.db | Live |
+| Parallel dry OMS | Shadow simulation for all 44 cities alongside live 5. Same signal filters, same risk gate. | **Live (Apr 9)** |
+| OPS observability | ops_metrics (15min), ops_alerts (threshold alerting), pnl_daily snapshots. macOS + Telegram notifications. | **Live (Apr 9)** |
+| Live cities | NYC, Dallas, Warsaw, Taipei, Istanbul ($500, equal weight 20% each) | Live |
 
 ### Live Execution Rules
 
