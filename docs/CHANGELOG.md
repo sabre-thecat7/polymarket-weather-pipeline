@@ -4,6 +4,66 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-09] — Pre-Live Hardening (3 rounds, 47 findings, 0 deferred)
+
+### Critical Execution Bugs (C1-C7) — ALL RESOLVED
+- **C1** Fill monitor: async loop polls ACKED orders, creates positions on fill
+- **C2** Pipeline unblocking: fire-and-forget with done_callback error logging
+- **C3-C5** MM disabled entirely (standalone spread capture not viable)
+- **C6** Shutdown cancels all live CLOB orders (awaits completion)
+- **C7** Forecast age check before predict() (was QF3)
+
+### High Severity (H1-H14) — ALL RESOLVED
+- **H1** Startup cancels stale CLOB orders (ghost prevention)
+- **H2** LimitWithEscalation tracks all order IDs (clob_responses list)
+- **H4** Fee accounting: Polymarket taker fee deducted from P&L
+- **H5** CLOB API retry (1 retry, 2s backoff) on place + cancel
+- **H7** Bulk cancel_all() via asyncio.gather
+- **H10** TP sell routes through Exchange SELL in live mode
+- **H11** check_staleness() cached with 5-min TTL per city
+- **H14** HRRR watcher updates main forecast Redis cache
+
+### 3-Agent Audit — Round 1 (7 critical fixed)
+- fill_monitor added to task_factories (auto-restart on crash)
+- Shutdown awaits cancel, double-fire prevention
+- ExitMonitor queue 1000→5000 with overflow logging
+- ExitMonitor gather with return_exceptions=True
+- XGB NaN guard on quantile predictions
+- Fill monitor price=0 guard + create_position None check
+
+### 3-Agent Audit — Round 2 (5 high fixed)
+- clob_token_id column in v2_positions (blocks live TP sells)
+- IcebergOrder only tracks successful chunks
+- Fire-and-forget done_callback logs errors
+- OrderState safe parse in fill monitor
+
+### Medium Severity Sweep (14 items, zero deferrals)
+- **M1** Redis.keys() → scan() in position lifecycle
+- **M2** TTL_FORECASTS 4h → 8h (race with 6h trainer)
+- **M3** Consecutive failure counter (10 → restart)
+- **M4** Lead hours snapped in _dynamic_sigma
+- **M6** ExitMonitor DB hold eliminated (fetch-close-build)
+- **M7** Prediction failure metric added
+- **M8** IcebergOrder partial success detection
+- **M9** LimitWithEscalation mid=0 early return
+- **M10** risk_gate stale snapshot warning (>15min)
+- **M11** Per-position try/except in trailing exits
+- **M12** Unparseable bucket labels logged
+- **M13** XGB train_cities thread safety (cities_override)
+- **M14** bayesian_temp KeyError guard on missing model
+
+### Limit-Only Enforcement
+- AggressiveTaker removed from select_algo
+- All orders GTC limit (hardcoded OrderType.GTC)
+- MM disabled (MM_ENABLED=false default)
+
+### Pre-Live Status
+- 47 findings across 3 audit rounds. All fixed. Zero deferred.
+- 5 pre-existing test failures (unchanged). Zero regressions introduced.
+- Ready for small-scale live ($500, 5 cities, D-1 only)
+
+---
+
 ## [2026-04-08c] — Calibration Monitoring Dashboard (BC-7, BC-8a)
 
 ### Dashboard Endpoints
