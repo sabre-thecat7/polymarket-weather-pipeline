@@ -1428,6 +1428,10 @@ class BayesianTempModel:
         # We accept if EITHER path has all models present.
         lh = self._snap_lead(lead_hours)
 
+        # Models that can be absent without blocking prediction — HRRR often
+        # unavailable (fetched on separate cycle), GraphCast US D-0 only.
+        _OPTIONAL_MODELS = {"ncep_hrrr_conus", "gfs_graphcast025"}
+
         if self.use_per_lead and lh in self.per_lead_models:
             per_lead_missing = [m for m in self.per_lead_models[lh] if m not in forecasts]
         else:
@@ -1438,9 +1442,20 @@ class BayesianTempModel:
         has_per_lead = per_lead_missing is not None and len(per_lead_missing) == 0
         has_global = len(global_missing) == 0
 
+        # If only optional models are missing, proceed with available models
         if not has_per_lead and not has_global:
-            missing = per_lead_missing if per_lead_missing is not None else global_missing
-            raise ValueError(f"Missing forecasts for: {missing}")
+            required_missing_pl = [m for m in (per_lead_missing or []) if m not in _OPTIONAL_MODELS]
+            required_missing_gl = [m for m in global_missing if m not in _OPTIONAL_MODELS]
+            if required_missing_pl and required_missing_gl:
+                missing = (
+                    required_missing_pl if per_lead_missing is not None else required_missing_gl
+                )
+                raise ValueError(f"Missing forecasts for: {missing}")
+            # Optional models missing — proceed with wider sigma (handled by staleness below)
+            log.debug(
+                "Optional models missing: %s — proceeding with available forecasts",
+                [m for m in (per_lead_missing or global_missing) if m in _OPTIONAL_MODELS],
+            )
 
         # --- Staleness check: inflate uncertainty for stale models ---
         staleness = self.check_staleness(forecasts)

@@ -151,14 +151,17 @@ def _fit_xgb() -> bool:
 
 
 def _has_new_wu_data() -> bool:
-    """Check if WU daily data arrived for yesterday."""
+    """Check if WU daily data arrived for yesterday.
+
+    wu_daily lives in trading.db (written by WU collector via collectors.db.open_db).
+    """
     from zoneinfo import ZoneInfo
 
     from db_router import get_conn
 
     conn = None
     try:
-        conn = get_conn("weather")
+        conn = get_conn("trading")  # wu_daily is in trading tier
         yesterday = (
             datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)
         ).isoformat()

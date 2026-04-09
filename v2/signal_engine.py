@@ -923,7 +923,14 @@ class SignalEngine:
                 log.debug("Skipping OMS dispatch for killed city %s (auto-tier)", city)
 
             # Dispatch to OMS (signal → order pipeline)
-            if self.oms is not None and not is_killed and not _d2_shadow:
+            # Defense-in-depth: skip OMS dispatch for non-live cities in live mode
+            _skip_live = (
+                self.oms is not None
+                and self.oms.mode == "live"
+                and v2cfg.V2_LIVE_CITIES
+                and city not in v2cfg.V2_LIVE_CITIES
+            )
+            if self.oms is not None and not is_killed and not _d2_shadow and not _skip_live:
                 # Look up token IDs from Redis (fast) with SQLite fallback
                 token_map = await self._lookup_token_ids_redis(city, target_date)
 

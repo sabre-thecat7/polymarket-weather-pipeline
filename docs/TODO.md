@@ -1,10 +1,10 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-09
-> Status: **LIVE** — $500, 5 grind cities, D-1 only. First fill: Taipei 31°C NO.
+> Updated: 2026-04-09 (10:50 ET)
+> Status: **LIVE** — $500, 5 grind cities, D-1 only. 7 open positions, 6 fills today.
 > Edge filters deployed: HARD_REJECT 50%, YES cap 20%, sizing 15%.
 >
-> **Architecture**: 3-tier split DB (trading 161MB, weather 4.7GB, market 33GB).
+> **Architecture**: 3-tier split DB (trading 187MB, weather 4.9GB, market 35GB).
 > **Strategy**: OLS + isotonic + sigma calibration, hold-to-binary, D-1 trades, D-0/D-2 shadow.
 > **Live cities**: NYC, Dallas, Warsaw, Taipei, Istanbul (NO-side grind edge).
 > **Dry-run**: 44 cities in parallel ($5K bankroll).
@@ -39,14 +39,95 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 |---|------|-----|--------|
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. Need winner (Taipei resolves Apr 10). | WAIT |
 | H2 | **TP sell order tracking** | When TP_EXECUTE_SELLS enabled, sells are untracked (no v2_orders row). Currently safe: TP disabled (shadow only). | TODO (before enabling TP) |
-| H3 | **XGB backtest analysis** (26/38 done) | Analyze results, decide ensemble vs filter policy | Running |
+| H3 | **XGB backtest analysis** (31/38 done) | Analyze results, decide ensemble vs filter policy. New US cities poor (LA 23%, SF 27%, Denver 42%). China cities strong (Beijing 96%). | Running |
+| H4 | **Ops observability system (Option B)** | Full metrics + alerting. See OPS section below. Blocks scaling — can't run $2K+ without automated monitoring. | TODO |
+| H5 | **City filter leak** | Non-live cities reach OMS in live mode (6 leaked, all rejected). Defense-in-depth filter added in signal_engine.py. Needs V2 restart. | FIX APPLIED |
+| H6 | **HRRR "Missing forecasts" errors** | OLS prediction fails when HRRR data unavailable — should degrade gracefully, not raise ValueError. 4 occurrences today. | TODO |
+| H7 | **XGB warm-start stale** | Last ran Apr 4 (5 days ago). Should fire daily Mon-Sat post-WU. Check trigger condition. | TODO |
+
+## OPS — Full Observability System (Option B)
+
+**Goal**: Automated metrics collection + threshold alerting + trend dashboard. Blocks scaling past $500.
+
+### OPS-1: Metrics Persistence (ops_metrics table + V2 task)
+
+| # | Component | Frequency | What it captures |
+|---|-----------|-----------|-----------------|
+| OPS-1a | `ops_metrics` table | 15min | heartbeat_age, signal_count, order_count, fill_count, cancel_count, reject_count, open_positions, daily_pnl, wallet_usdc, forecast_age_max, station_age_max, hrrr_coverage_pct, redis_cache_hits, exit_monitor_checks, tp_activations |
+| OPS-1b | V2 async task `_ops_metrics_loop()` | 15min | Writes row to ops_metrics. Checks thresholds. Logs WARNING/CRITICAL for breaches. |
+| OPS-1c | Startup bootstrap | On restart | First row immediately so dashboard has data. |
+
+### OPS-2: Execution Quality Tracking
+
+| # | Metric | Frequency | Decision threshold |
+|---|--------|-----------|-------------------|
+| OPS-2a | Fill rate by city, by algo, by hour | Per-cycle aggregated daily | If <10% for any city → investigate book depth |
+| OPS-2b | Slippage: target vs fill price trend | Per-fill | If avg >5% → switch algo routing |
+| OPS-2c | Cancel classification (timeout/empty book/repriced) | Per-cancel | If >80% timeout → extend PassiveLimit or switch to LimitWithEscalation |
+| OPS-2d | CLOB error classification (rejection type) | Per-error | If nonce/balance errors → halt + alert |
+| OPS-2e | Latency: signal→order→fill (P50/P95) | Per-fill | If P95 >60s → investigate |
+
+### OPS-3: Model Accuracy Drift (daily)
+
+| # | Metric | Source | Threshold |
+|---|--------|--------|-----------|
+| OPS-3a | Yesterday predictions vs WU actual — per city, per model | v2_signals + wu_daily | MAE rising 3 consecutive days → retrain |
+| OPS-3b | Brier score trend (7d rolling) | v2_signals + v2_positions | If raw > calibrated by <5% → recalibrate sigma |
+| OPS-3c | Sigma calibration coverage | sigma_calibration_state | If <50% live cities calibrated → WARNING |
+| OPS-3d | XGB feature coverage (atmospheric cols not null %) | nwp_forecasts | If <60% for any city → backfill |
+
+### OPS-4: P&L Attribution (daily snapshot)
+
+| # | Metric | Persisted to | Use |
+|---|--------|-------------|-----|
+| OPS-4a | Daily realized P&L by city, side, lead | `pnl_daily` table | Equity curve, drawdown calc |
+| OPS-4b | Cumulative equity (not computed on-the-fly) | `pnl_daily` | Dashboard sparkline |
+| OPS-4c | Win rate rolling 7d/30d | `pnl_daily` | Drift detection |
+| OPS-4d | Profit factor rolling 7d/30d | `pnl_daily` | If PF <1.0 for 7d → CRITICAL |
+| OPS-4e | Max drawdown from peak | `pnl_daily` | If >25% → halt |
+
+### OPS-5: Data Pipeline Health (15min)
+
+| # | Check | Source | Threshold |
+|---|-------|--------|-----------|
+| OPS-5a | Forecast freshness per city | Redis pm:forecasts:* | Any city >4h stale → WARNING |
+| OPS-5b | Station obs freshness | Redis pm:obs:* | Any city >2h stale → WARNING |
+| OPS-5c | HRRR availability (US only) | Redis + logs | <50% US cities with fresh HRRR → WARNING |
+| OPS-5d | Market snapshot lag | market_snapshots.fetch_ts | If >10min → WARNING |
+| OPS-5e | METAR batch health | Collector logs | 3 consecutive batch failures → WARNING |
+
+### OPS-6: Alerting (threshold → action)
+
+| Trigger | Severity | Action |
+|---------|----------|--------|
+| Heartbeat stale >5min | CRITICAL | macOS notification + log |
+| Daily loss >80% of cap | CRITICAL | macOS notification |
+| No fills in 4h during market hours | WARNING | Log + dashboard banner |
+| Model training failed | WARNING | Log + dashboard banner |
+| Wallet USDC < 50% bankroll | CRITICAL | Halt new orders |
+| PF <1.0 rolling 7d (live) | WARNING | Review tiers |
+| 5+ consecutive risk gate fail-opens | CRITICAL | Already wired (risk_gate.py) |
+| Drawdown from peak >25% | CRITICAL | Halt + review |
+
+### OPS-7: Dashboard Integration
+
+| # | Component | Endpoint |
+|---|-----------|----------|
+| OPS-7a | `/api/ops-metrics` | Time series of ops_metrics (sparklines) |
+| OPS-7b | `/api/ops-alerts` | Active alerts with severity + age |
+| OPS-7c | "System Health" tab in dashboard.html | Sparklines for 15 KPIs, alert banner, trend arrows |
+| OPS-7d | `/api/pnl-daily` | Daily P&L snapshots for equity curve |
 
 ## Live Status — $500 / 5 Grind Cities
 
-**First live trades confirmed Apr 9.** 3 positions open:
-- Taipei 31°C NO — 6.8 shares @ $0.74
-- Taipei 32°C NO — 7.3 shares @ $0.74
-- Istanbul 8°C NO — 26.9 shares @ $0.75
+**First live trades confirmed Apr 9.** 7 positions open:
+- Taipei 31°C NO — 6.8 shares @ $0.74 (no_expensive)
+- Taipei 32°C NO — 7.3 shares @ $0.74 (no_expensive)
+- Istanbul 8°C NO — 26.9 shares @ $0.75 (no_expensive)
+- Istanbul 8°C NO — 10.2 shares @ $0.78 (no_expensive)
+- Istanbul 10°C NO — 9.9 shares @ $0.82 (no_expensive)
+- NYC 56-57 YES — 5.0 shares @ $0.06 (yes_lotto)
+- NYC 58-59 YES — 5.0 shares @ $0.15 (yes_edge_5_plus)
 
 Wallet: $2,809.95 USDC. Live bankroll: $500 (compounding).
 Cities: NYC, Dallas, Warsaw, Taipei, Istanbul.
