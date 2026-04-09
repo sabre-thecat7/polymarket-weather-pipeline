@@ -24,8 +24,9 @@ log = logging.getLogger(__name__)
 
 # ── Config ────────────────────────────────────────────────────
 
-DAILY_LOSS_CAP_PCT = 0.20  # 20% of effective bankroll
-# Computed dynamically: effective_bankroll() × -0.20 (e.g., $1K → -$200, $5K → -$1000)
+DAILY_LOSS_CAP_PCT = 0.20  # Max daily loss as fraction of bankroll (20%)
+# Usage: loss_cap = -(effective_bankroll() × DAILY_LOSS_CAP_PCT)
+# e.g., $1K bankroll → -$200 cap, $5K → -$1,000 cap
 MAX_OPEN_POSITIONS = (
     350  # Absolute max open positions (across all cities) — blocks new orders if hit
 )
@@ -42,6 +43,31 @@ SPREAD_SWEET_LOW = 6.0  # Sweet spot start
 SPREAD_SWEET_HIGH = 10.0  # Sweet spot end
 SPREAD_RAMP_HIGH = 15.0  # Above this → 50% size
 SPREAD_FLOOR = 0.50  # Minimum sizing multiplier
+
+
+# ── Fail-open circuit breaker ─────────────────────────────────
+# Risk gate is fail-open (allow on error) because reject-on-unknown
+# blocks valid trades. But consecutive failures indicate a real problem.
+_fail_open_count = 0
+_FAIL_OPEN_ESCALATE = 5  # Log CRITICAL after this many consecutive fail-opens
+
+
+def _track_fail_open(check_name: str):
+    """Track consecutive fail-open events. Escalate if persistent."""
+    global _fail_open_count
+    _fail_open_count += 1
+    if _fail_open_count >= _FAIL_OPEN_ESCALATE:
+        log.critical(
+            "RISK GATE: %d consecutive fail-opens (%s) — DB may be down",
+            _fail_open_count,
+            check_name,
+        )
+
+
+def _reset_fail_open():
+    """Reset counter on any successful check."""
+    global _fail_open_count
+    _fail_open_count = 0
 
 
 # ── Check Functions ───────────────────────────────────────────
@@ -126,6 +152,7 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
                     unrealized_pnl += ((1.0 - yes_price) * shares) - cost
 
         daily_pnl = realized_pnl + unrealized_pnl
+        _reset_fail_open()
         if daily_pnl <= loss_cap:
             log.warning(
                 "RISK GATE: daily loss cap hit ($%.0f <= $%.0f) — blocking all orders",
@@ -136,6 +163,7 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
         return True, ""
     except Exception:
         log.exception("RISK GATE: daily loss check failed — allowing (fail-open)")
+        _track_fail_open("daily_loss")
         return True, ""
     finally:
         if conn:
@@ -163,6 +191,7 @@ def check_max_positions(db_path: str = None, mode: str = "dry") -> tuple[bool, s
         return True, ""
     except Exception:
         log.exception("RISK GATE: position count check failed — allowing (fail-open)")
+        _track_fail_open("max_positions")
         return True, ""
     finally:
         if conn:

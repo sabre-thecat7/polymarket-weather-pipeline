@@ -435,7 +435,7 @@ def walk_book(ask_levels: dict[float, float], size_usd: float, side: str = "BUY"
         filled_usd += take_usd
         filled_shares += take_shares
 
-        if filled_usd >= size_usd - 0.001:  # floating point tolerance
+        if filled_usd >= size_usd * (1 - 1e-6):  # relative floating point tolerance
             break
 
     if filled_shares <= 0:
