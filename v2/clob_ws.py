@@ -88,12 +88,28 @@ class ClobWebsocket:
             # Load and subscribe to active tokens
             await self._subscribe_active_tokens()
 
-            # Read loop
+            # Read loop with application-level keepalive
+            # Polymarket WS drops idle connections ~10min. Protocol-level pings
+            # from websockets library aren't enough — need explicit JSON pings.
+            import time
+
+            last_ping = time.monotonic()
+            _PING_INTERVAL = 30  # seconds
+
             async for raw_msg in ws:
                 try:
                     await self._handle_message(raw_msg)
                 except Exception:
                     log.exception("Error handling websocket message")
+
+                # Send application-level ping periodically
+                now_mono = time.monotonic()
+                if now_mono - last_ping > _PING_INTERVAL:
+                    try:
+                        await ws.send(json.dumps({"type": "ping"}))
+                        last_ping = now_mono
+                    except Exception:
+                        break  # Connection dead, reconnect
 
         self._ws = None
         log.debug("CLOB websocket disconnected")
