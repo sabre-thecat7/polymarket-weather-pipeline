@@ -187,6 +187,8 @@ class PositionManager:
 
         Assigns exit strategy based on segment classification.
         Returns position ID or None on failure.
+        Deduplicates: if a position already exists for this order_id + mode, returns
+        the existing position ID instead of creating a duplicate.
         """
         segment = classify_exit_segment(
             side=order.get("side", ""),
@@ -204,6 +206,20 @@ class PositionManager:
         conn = None
         try:
             conn = get_conn("trading")
+
+            # Dedup: check if position already exists for this order
+            existing = conn.execute(
+                "SELECT id FROM v2_positions WHERE order_id = ? AND mode = ?",
+                [order.get("id"), order.get("mode", "dry")],
+            ).fetchone()
+            if existing:
+                log.debug(
+                    "Position already exists for order %d (pos=%d), skipping duplicate",
+                    order.get("id", 0),
+                    existing[0],
+                )
+                return existing[0]
+
             cur = conn.execute(
                 """INSERT INTO v2_positions
                 (order_id, city, market_date, bucket, side, entry_price, shares,
