@@ -90,25 +90,43 @@ class Exchange:
                 neg_risk=True,
             )
             order = client.create_order(order_args, options=options)
+            # HARD GUARD: ALL orders are GTC limit. Never use FOK/IOC/market.
+            # Weather markets have 5% taker fee — only limit orders are safe.
             resp = client.post_order(order, OrderType.GTC)
             return resp
 
-        try:
-            resp = await asyncio.to_thread(_place)
-            order_id = resp.get("orderID", resp.get("id"))
-            log.info(
-                "Order placed: %s %s @ %.3f, $%.0f (%.0f shares) → %s",
-                side,
-                token_id[:8],
-                rounded_price,
-                size,
-                shares,
-                order_id,
-            )
-            return resp
-        except Exception:
-            log.exception("Failed to place order: %s %s @ %.3f", side, token_id[:8], rounded_price)
-            return None
+        # Retry once on transient CLOB failures (H5)
+        for attempt in range(2):
+            try:
+                resp = await asyncio.to_thread(_place)
+                order_id = resp.get("orderID", resp.get("id"))
+                log.info(
+                    "Order placed: %s %s @ %.3f, $%.0f (%.0f shares) → %s",
+                    side,
+                    token_id[:8],
+                    rounded_price,
+                    size,
+                    shares,
+                    order_id,
+                )
+                return resp
+            except Exception:
+                if attempt == 0:
+                    log.warning(
+                        "CLOB place_order failed (attempt 1/2), retrying in 2s: %s %s @ %.3f",
+                        side,
+                        token_id[:8],
+                        rounded_price,
+                    )
+                    await asyncio.sleep(2)
+                else:
+                    log.exception(
+                        "CLOB place_order failed (attempt 2/2): %s %s @ %.3f",
+                        side,
+                        token_id[:8],
+                        rounded_price,
+                    )
+        return None
 
     async def cancel_order(self, order_id: str) -> bool:
         """Cancel an order on the CLOB.
@@ -124,13 +142,18 @@ class Exchange:
             client = self._get_client()
             return client.cancel(order_id)
 
-        try:
-            await asyncio.to_thread(_cancel)
-            log.info("Order cancelled: %s", order_id)
-            return True
-        except Exception:
-            log.exception("Failed to cancel order: %s", order_id)
-            return False
+        for attempt in range(2):
+            try:
+                await asyncio.to_thread(_cancel)
+                log.info("Order cancelled: %s", order_id)
+                return True
+            except Exception:
+                if attempt == 0:
+                    log.warning("CLOB cancel failed (attempt 1/2), retrying: %s", order_id)
+                    await asyncio.sleep(1)
+                else:
+                    log.exception("CLOB cancel failed (attempt 2/2): %s", order_id)
+        return False
 
     async def get_order(self, order_id: str) -> dict | None:
         """Get order status from CLOB (for fill checking).
@@ -148,3 +171,40 @@ class Exchange:
         except Exception:
             log.exception("Failed to get order: %s", order_id)
             return None
+
+    async def cancel_all(self, order_ids: list[str]) -> int:
+        """Cancel multiple orders concurrently (H7 — bulk shutdown).
+
+        Returns:
+            Number of successfully cancelled orders.
+        """
+        if not order_ids:
+            return 0
+
+        log.info("Bulk cancel: %d orders", len(order_ids))
+        results = await asyncio.gather(
+            *(self.cancel_order(oid) for oid in order_ids),
+            return_exceptions=True,
+        )
+        cancelled = sum(1 for r in results if r is True)
+        failed = len(order_ids) - cancelled
+        if failed:
+            log.warning("Bulk cancel: %d/%d failed", failed, len(order_ids))
+        return cancelled
+
+    async def get_open_orders(self) -> list[dict]:
+        """Get all open orders from CLOB (for startup cleanup / shutdown)."""
+
+        def _get_open():
+            client = self._get_client()
+            return client.get_orders()
+
+        try:
+            resp = await asyncio.to_thread(_get_open)
+            # SDK returns list or dict with 'orders' key
+            if isinstance(resp, list):
+                return resp
+            return resp.get("orders", resp.get("data", []))
+        except Exception:
+            log.exception("Failed to get open orders from CLOB")
+            return []

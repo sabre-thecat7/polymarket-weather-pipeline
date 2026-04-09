@@ -171,6 +171,7 @@ class LimitWithEscalation(ExecutionAlgo):
             "escalated_to": None,
             "chunks": 1,
             "clob_response": None,
+            "clob_responses": [],  # H2: track ALL order IDs (initial + escalated)
         }
 
         if exchange is not None:
@@ -182,6 +183,8 @@ class LimitWithEscalation(ExecutionAlgo):
                 size=size,
             )
             result["clob_response"] = resp
+            if resp:
+                result["clob_responses"].append(resp)
 
             if resp and resp.get("orderID"):
                 # Wait, then check if filled
@@ -205,6 +208,8 @@ class LimitWithEscalation(ExecutionAlgo):
                         )
                         result["escalated_to"] = escalated_price
                         result["clob_response"] = resp2
+                        if resp2:
+                            result["clob_responses"].append(resp2)  # H2: track escalated ID
                         log.info(
                             "ALGO %s: escalated %s %s → %.3f ($%.0f remaining)",
                             self.name,
@@ -485,12 +490,10 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
         # Post at mid instead of crossing. Maker = 0% fee + 25% rebate.
         return LimitWithEscalation()
 
-    # No book data — default to passive (maker-first policy post fee update)
+    # No book data — default to passive (maker-first policy).
+    # AggressiveTaker PERMANENTLY DISABLED: 5% taker fee on weather markets
+    # destroys edge. All orders are limit-only (GTC). Never cross the spread.
     edge = abs(order.get("edge", 0))
-    if edge > EDGE_AGGRESSIVE:
-        # Was AggressiveTaker — disabled post fee update. Use limit instead.
-        return LimitWithEscalation()
-
     if edge > EDGE_LIMIT_ESCALATION:
         return LimitWithEscalation()
 

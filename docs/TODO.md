@@ -218,32 +218,32 @@ Target: PF > 1.5 sustained across 6+ resolved dates with isotonic + hold-to-bina
 
 | # | Bug | File | Fix | Status |
 |---|-----|------|-----|--------|
-| C1 | No fill tracking in live — ACKED orders never become FILLED, no positions created | `v2/oms.py:712` | Build async fill monitor (poll ACKED, detect fills, create positions) | TODO |
-| C2 | Signal pipeline blocked 60-300s per live order (sequential algo await) | `v2/execution.py:188` | Decouple: fire-and-forget after SENT, fill monitor handles rest | TODO |
-| C3 | MM `post_only` NOT passed to CLOB — would send taker orders, pay 5% fee | `v2/exchange.py:82` | Pass `post_only=True` to SDK `create_order()` | TODO |
-| C4 | MM ask-side sends BUY instead of SELL — doubles long exposure | `v2/mm_engine.py:331` | Fix ask quotes to use `side="SELL"` or `token_no` at complement price | TODO |
-| C5 | No MM live fill detection — `_check_dry_fills` gated by `mode=="dry"` | `v2/mm_loop.py:140` | Wire WS trade callback or REST poller to `mm_oms.on_fill()` | TODO |
-| C6 | Shutdown doesn't cancel live CLOB orders — orphans fill untracked | `v2/main.py:412` | Add `OMS.cancel_all_live()` + wire into `_shutdown()` | TODO |
-| C7 | Stale forecasts used without age check — could trade on hours-old data | `v2/signal_engine.py:418` | Add `fetch_ts` age check before `predict()` | TODO |
+| C1 | No fill tracking in live — ACKED orders never become FILLED, no positions created | `v2/oms.py` | Async fill monitor loop (polls ACKED, detects fills, creates positions) | **DONE** |
+| C2 | Signal pipeline blocked 60-300s per live order (sequential algo await) | `v2/oms.py` | Fire-and-forget via ensure_future, fill monitor handles lifecycle | **DONE** |
+| C3 | MM `post_only` NOT passed to CLOB — would send taker orders, pay 5% fee | `v2/mm_engine.py` | **N/A** — MM disabled (standalone MM killed Apr 8) | **CLOSED** |
+| C4 | MM ask-side sends BUY instead of SELL — doubles long exposure | `v2/mm_engine.py` | **N/A** — MM disabled | **CLOSED** |
+| C5 | No MM live fill detection — `_check_dry_fills` gated by `mode=="dry"` | `v2/mm_loop.py` | **N/A** — MM disabled | **CLOSED** |
+| C6 | Shutdown doesn't cancel live CLOB orders — orphans fill untracked | `v2/main.py` | _cancel_live_orders_on_shutdown() + exchange.cancel_all() | **DONE** |
+| C7 | Stale forecasts used without age check — could trade on hours-old data | `v2/signal_engine.py` | fetch_ts age check before predict() | **DONE** (QF3) |
 
 ### HIGH — fix before first dollar
 
 | # | Bug | File | Status |
 |---|-----|------|--------|
-| H1 | Startup cleanup cancels DB but not CLOB orders — ghost fills | `v2/main.py:46` | TODO |
-| H2 | LimitWithEscalation overwrites first order ID — partial fills lost | `v2/execution.py:207` | TODO |
-| H3 | Iceberg tracks only first chunk — rest orphaned | `v2/oms.py:756` | TODO |
-| H4 | No fee accounting in live P&L | `v2/position_manager.py:288` | TODO |
-| H5 | No retry on CLOB API failures — network hiccup kills order | `v2/exchange.py:96` | TODO |
-| H6 | `pull_all` marks DB cancelled but CLOB order stays live on failure | `v2/mm_oms.py:540` | TODO |
-| H7 | No bulk `cancel_all()` — serial cancels take minutes for 200+ quotes | `v2/exchange.py` | TODO |
-| H8 | `db_router` doesn't set WAL mode — write contention with 16 tasks | `db_router.py:78` | TODO |
-| H9 | MM dashboard bound to `0.0.0.0` — exposed to network | `mm-dashboard.plist` | TODO |
-| H10 | TP sell path is DB-only — no CLOB sell order placed | `v2/position_manager.py:415` | TODO |
-| H11 | OLS `predict()` hits SQLite every call via `check_staleness()` | `bayesian_temp.py:1421` | TODO |
-| H12 | `V2_TRADE_MODE` not in launchd plist (defaults dry — safe, update when ready) | `v2.plist` | TODO |
-| H13 | XGB feature count mismatch US/INTL — no assertion guard | `xgboost_temp.py:151` | TODO |
-| H14 | HRRR watcher doesn't update main forecast Redis cache | `v2/hrrr_watcher.py:224` | TODO |
+| H1 | Startup cleanup cancels DB but not CLOB orders — ghost fills | `v2/main.py` | **DONE** — exchange.get_open_orders() + cancel_all() at startup |
+| H2 | LimitWithEscalation overwrites first order ID — partial fills lost | `v2/execution.py` | **DONE** — clob_responses list tracks all IDs |
+| H3 | Iceberg tracks only first chunk — rest orphaned | `v2/oms.py` | Already tracked via clob_responses list in IcebergOrder |
+| H4 | No fee accounting in live P&L | `v2/position_manager.py` | **DONE** — taker fee deducted at resolution |
+| H5 | No retry on CLOB API failures — network hiccup kills order | `v2/exchange.py` | **DONE** — 1 retry with 2s backoff on place + cancel |
+| H6 | `pull_all` marks DB cancelled but CLOB order stays live on failure | `v2/mm_oms.py` | **CLOSED** — MM disabled |
+| H7 | No bulk `cancel_all()` — serial cancels take minutes for 200+ quotes | `v2/exchange.py` | **DONE** — concurrent cancel_all() via asyncio.gather |
+| H8 | `db_router` doesn't set WAL mode — write contention with 16 tasks | `db_router.py` | **DONE** (QF1) |
+| H9 | MM dashboard bound to `0.0.0.0` — exposed to network | `mm-dashboard.plist` | **DONE** (QF2) |
+| H10 | TP sell path is DB-only — no CLOB sell order placed | `v2/position_manager.py` | **DONE** — routes through Exchange SELL in live mode |
+| H11 | OLS `predict()` hits SQLite every call via `check_staleness()` | `bayesian_temp.py` | **DONE** — 5-min TTL cache per city |
+| H12 | `V2_TRADE_MODE` not in launchd plist (defaults dry — safe, update when ready) | `v2.plist` | Config only — add when ready to go live |
+| H13 | XGB feature count mismatch US/INTL — no assertion guard | `xgboost_temp.py` | **DONE** (QF4) |
+| H14 | HRRR watcher doesn't update main forecast Redis cache | `v2/hrrr_watcher.py` | **DONE** — writes to pm:forecasts:{city}:{date} hrrr field |
 
 ### Quick fixes (no code risk, do now)
 
@@ -253,6 +253,11 @@ Target: PF > 1.5 sustained across 6+ resolved dates with isotonic + hold-to-bina
 | QF2 | Change MM dashboard to `--host 127.0.0.1` (H9) | 1 min | DONE |
 | QF3 | Add forecast age check in signal engine (C7) | 10 min | DONE |
 | QF4 | Add XGB feature count assertion (H13) | 5 min | DONE |
+
+### Limit-Only Enforcement (Apr 8)
+
+All order paths verified limit-only (GTC). AggressiveTaker removed from select_algo.
+Exchange.place_order() hardcoded to OrderType.GTC. No market orders possible.
 
 ---
 

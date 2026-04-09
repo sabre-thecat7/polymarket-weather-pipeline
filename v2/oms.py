@@ -446,8 +446,10 @@ class OMS:
             # Dry mode: simulate full lifecycle → SENT → ACKED → FILLED
             await self._simulate_dry_fill(order)
         else:
-            # Live mode: place real order via Exchange adapter
-            await self._place_live_order(order)
+            # C2: Fire-and-forget — don't block signal pipeline waiting for
+            # algo execution (60-300s for PassiveLimit/LimitWithEscalation).
+            # Fill monitor loop (C1) handles ACKED → FILLED → position creation.
+            asyncio.ensure_future(self._place_live_order(order))
 
         return order
 
@@ -867,3 +869,136 @@ class OMS:
         finally:
             if conn:
                 conn.close()
+
+    # ── C1: Async Fill Monitor ────────────────────────────────────
+
+    async def fill_monitor_loop(self, poll_interval_s: int = 15):
+        """Poll ACKED/PARTIAL orders on CLOB, detect fills, create positions.
+
+        C1 fix: Without this, live orders stay ACKED forever — no positions
+        created, no P&L tracked. This loop runs as a background task in main.py.
+        """
+        if self.mode != "live" or self.exchange is None:
+            log.info("Fill monitor: skipped (mode=%s)", self.mode)
+            return
+
+        log.info("Fill monitor: started (poll every %ds)", poll_interval_s)
+
+        while True:
+            try:
+                await self._poll_live_fills()
+            except Exception:
+                log.exception("Fill monitor: poll failed (retrying next cycle)")
+            await asyncio.sleep(poll_interval_s)
+
+    async def _poll_live_fills(self):
+        """Check all ACKED/PARTIAL orders for fills via CLOB API."""
+        conn = get_conn("trading")
+        try:
+            rows = conn.execute(
+                """SELECT id, clob_order_id, price, size_usd, shares, city,
+                          market_date, bucket, side, edge, signal_source,
+                          condition_id, clob_token_id, lead_hours, status
+                FROM v2_orders
+                WHERE status IN ('acked', 'partial')
+                AND mode = 'live' AND clob_order_id IS NOT NULL"""
+            ).fetchall()
+        finally:
+            conn.close()
+
+        if not rows:
+            return
+
+        for row in rows:
+            order_id = row[0]
+            clob_oid = row[1]
+            order_price = row[2]
+            order_shares = row[4] or (row[3] / order_price if order_price > 0 else 0)
+
+            try:
+                status = await self.exchange.get_order(clob_oid)
+                if not status:
+                    continue
+
+                size_matched = float(status.get("size_matched", 0))
+                clob_status = status.get("status", "").upper()
+
+                if size_matched <= 0:
+                    # Check if CLOB cancelled the order (expired, etc.)
+                    if clob_status in ("CANCELED", "CANCELLED"):
+                        await asyncio.to_thread(
+                            self._update_order_status, order_id, OrderState.CANCELLED
+                        )
+                        log.info("Fill monitor: order %d cancelled by CLOB", order_id)
+                    continue
+
+                current_status = OrderState(row[14])
+
+                # Detect fill threshold (90% = effectively filled)
+                fill_ratio = size_matched / order_shares if order_shares > 0 else 0
+
+                if fill_ratio >= 0.9:
+                    # FILLED — record fill and create position
+                    if current_status != OrderState.FILLED:
+                        transition(current_status, OrderState.FILLED)
+                        fill_price = float(status.get("price", order_price))
+                        await asyncio.to_thread(
+                            self._update_order_status, order_id, OrderState.FILLED
+                        )
+                        await asyncio.to_thread(
+                            self._insert_fill, order_id, size_matched, fill_price
+                        )
+
+                        # Create position
+                        if self.position_manager:
+                            order_dict = {
+                                "id": order_id,
+                                "city": row[5],
+                                "market_date": row[6],
+                                "bucket": row[7],
+                                "side": row[8],
+                                "price": fill_price,
+                                "shares": size_matched,
+                                "edge": row[9],
+                                "signal_source": row[10],
+                                "condition_id": row[11],
+                                "clob_token_id": row[12],
+                                "lead_hours": row[13],
+                            }
+                            pos_id = await asyncio.to_thread(
+                                self.position_manager.create_position, order_dict
+                            )
+                            log.info(
+                                "Fill monitor: order %d FILLED (%.0f shares @ %.3f) → position %s",
+                                order_id,
+                                size_matched,
+                                fill_price,
+                                pos_id,
+                            )
+
+                elif fill_ratio > 0 and current_status == OrderState.ACKED:
+                    # PARTIAL — update status
+                    transition(OrderState.ACKED, OrderState.PARTIAL)
+                    await asyncio.to_thread(self._update_order_status, order_id, OrderState.PARTIAL)
+                    log.info(
+                        "Fill monitor: order %d PARTIAL (%.0f/%.0f shares)",
+                        order_id,
+                        size_matched,
+                        order_shares,
+                    )
+
+            except Exception:
+                log.exception("Fill monitor: error checking order %d", order_id)
+
+    def get_live_order_ids(self) -> list[str]:
+        """Get all live CLOB order IDs (for shutdown cancel)."""
+        conn = get_conn("trading")
+        try:
+            rows = conn.execute(
+                """SELECT clob_order_id FROM v2_orders
+                WHERE status IN ('acked', 'partial') AND mode = 'live'
+                AND clob_order_id IS NOT NULL"""
+            ).fetchall()
+            return [r[0] for r in rows]
+        finally:
+            conn.close()

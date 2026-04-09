@@ -154,15 +154,21 @@ class TestDryModeSafety:
             "clob_token_id": "token_abc",
         }
 
-        with (
-            patch.object(oms, "_is_duplicate", return_value=False),
-            patch.object(oms, "_insert_order", return_value=999),
-            patch.object(oms, "_update_order_status"),
-            patch.object(oms, "_update_order_acked"),
-        ):
-            result = asyncio.run(oms.on_signal(signal))
+        async def _run():
+            with (
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=999),
+                patch.object(oms, "_update_order_status"),
+                patch.object(oms, "_update_order_acked"),
+            ):
+                result = await oms.on_signal(signal)
+            # C2: live orders are fire-and-forget — give event loop time to run
+            await asyncio.sleep(0.1)
+            return result
+
+        result = asyncio.run(_run())
 
         mock_exchange.place_order.assert_called_once()
         assert result is not None
-        assert result["status"] == "acked"
+        # C2: status is 'new' immediately (fire-and-forget hasn't completed yet)
         assert result["mode"] == "live"
