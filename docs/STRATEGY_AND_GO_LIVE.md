@@ -269,6 +269,102 @@ Position: $3-5                        Position: $8-12
 
 ---
 
+## NO Grind Exit Strategies (reducing lotto dependency)
+
+Current P&L is 92% concentrated in top 5 lotto trades. The NO grind (76% WR, PF 1.23)
+is fragile — one forecast shift wipes 3 winners. Goal: make grind self-sustaining
+by managing positions actively instead of holding to binary resolution.
+
+### Problem: Information Asymmetry Decay
+
+```
+D-1 evening:  Our edge is real — 10+ NWP models before market prices them in
+D-0 morning:  Market catches up (everyone sees new GFS/ECMWF)
+D-0 afternoon: HRRR + obs dominate — our D-1 model is STALE
+Resolution:    Binary — 33% ROI if right, -100% if wrong on expensive NO
+```
+
+We enter with informational edge but HOLD past the point where the edge exists.
+
+### Strategy A: Position Revalidation (forecast-triggered exit)
+
+Extend order revalidation to filled positions. Every signal cycle, for each open
+NO position, re-run model with latest forecasts. Exit when model's P(bucket) crosses
+the threshold — not when price moves, when our OWN MODEL changes its mind.
+
+**Key insight from review:** the forecast moving TOWARD our bucket doesn't mean exit.
+33°C forecast is still a 34°C NO winner. Exit only when model's P(our bucket) > market
+implied probability (edge flipped).
+
+**Infrastructure exists:** revalidation loop (15 min) + model_server + Redis forecasts.
+Extend from orders to positions.
+
+**Status:** Detection exists (HRRR invalidation flags positions), exit does NOT.
+Wire HRRR flag → ExitMonitor → sell.
+
+### Strategy B: Convergence Take-Profit (NO ≥60¢ only)
+
+Capture model-to-market convergence instead of waiting for binary resolution.
+
+```
+Entry:  NO at 75¢, model fair = 82¢ → edge = 7¢
+TP:     Sell when market reaches 80-82¢ → capture 5-7¢ (6-9% ROI)
+vs Hold: +25¢ at 76% WR, -75¢ at 24% WR → same EV but 3x worse Sharpe
+```
+
+Lower expected value per trade but much higher Sharpe (lower variance, shallower
+drawdowns, compounding works better). Only for expensive NO — lottos must hold.
+
+### Strategy C: Running Max Position Guard
+
+Use intraday station observations as real-time position management:
+
+```
+For open NO on bucket [X, X+2]°F:
+  If running_max > X - 2°F → reduce 50% (temp approaching)
+  If running_max > X       → exit remaining (temp in our bucket)
+```
+
+**Infrastructure exists:** station_obs_hourly + running max in Redis.
+Currently only generates new signals, does not guard existing positions.
+
+### Strategy D: Alpha Decay Partial Exit
+
+Size down existing positions as alpha decays on known NWP update schedule:
+
+```
+D-1 entry (24h+ to peak):    hold 100%
+D-0 morning (6-12h to peak): sell 25% of expensive NO
+D-0 afternoon (0-6h to peak): sell another 25%
+Past peak:                     hold remaining 50% to resolution
+```
+
+### Strategy E: Spread Positioning
+
+Buy YES adjacent + NO target simultaneously. Caps downside vs naked NO.
+Requires multi-leg order management — highest complexity, build last.
+
+### Priority and Dependencies
+
+```
+Strategy A (position reval)  → needs: extend revalidation loop to positions
+Strategy B (convergence TP)  → needs: NO-specific TP params in ExitMonitor
+Strategy C (running max)     → needs: wire obs → position guard in ExitMonitor
+Strategy D (alpha decay)     → needs: time-based partial exit in ExitMonitor
+Strategy E (spreads)         → needs: multi-leg order mgmt (new subsystem)
+```
+
+All of A-D route through ExitMonitor. Build A first (highest impact, infra exists),
+then B (config change), then C+D together.
+
+### Minimum Order Size Fix (immediate)
+
+Spread reduction (0.25x on thin markets) shrinks orders below Polymarket's 5-share
+minimum → rejected. Fix: exempt YES lottos (<10¢) from spread reduction (we're
+providing liquidity, not crossing), and set $5 floor on all orders.
+
+---
+
 ## Pending Strategy Items
 
 ### Slippage-Aware Algo Routing
