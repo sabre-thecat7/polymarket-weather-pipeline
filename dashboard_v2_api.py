@@ -352,7 +352,7 @@ async def summary(mode: str = "dry"):
                 conn.execute(
                     """SELECT COALESCE(SUM(o.size_usd), 0)
                     FROM v2_orders o
-                    WHERE o.status IN ('sent', 'acked') AND o.mode = ?""",
+                    WHERE o.status IN ('new', 'sent', 'acked', 'partial') AND o.mode = ?""",
                     [mode],
                 ).fetchone()[0],
                 2,

@@ -219,9 +219,9 @@ def _collect_db_metrics(now: datetime) -> dict:
 
         m["bankroll_live"] = effective_bankroll(mode="live")
 
-        from v2 import config as v2cfg
+        from v2.risk_gate import DAILY_LOSS_CAP_PCT
 
-        daily_cap = getattr(v2cfg, "DAILY_LOSS_CAP_LIVE", 100.0)
+        daily_cap = effective_bankroll(mode="live") * DAILY_LOSS_CAP_PCT
         daily_loss = abs(min(m.get("daily_pnl_live", 0), 0))
         m["loss_cap_pct"] = (daily_loss / daily_cap * 100) if daily_cap > 0 else 0.0
 

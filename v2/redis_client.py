@@ -145,7 +145,7 @@ def _hydrate_forecasts(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
             """
             SELECT city, model, high_f, high_c, MAX(fetch_ts) as latest
             FROM nwp_forecasts
-            WHERE valid_date = ? AND high_f IS NOT NULL
+            WHERE valid_date = ? AND (high_f IS NOT NULL OR high_c IS NOT NULL)
             GROUP BY city, model
             """,
             [target],
