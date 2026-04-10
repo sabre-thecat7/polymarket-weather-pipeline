@@ -2772,6 +2772,66 @@ This adds a two-level budget: **per-city cap** nested inside the **portfolio cap
 | +60 days, >10% ROI | $15,000-25,000 | Full city coverage, raise exposure |
 | V2 live + 90 days | $50,000+ | Event-driven architecture, dedicated infra |
 
+### Calibration Architecture & Refit Rules
+
+The prediction pipeline has 3 layers. Each refits independently and incrementally.
+**No walk-forward backtest is needed when calibration parameters change** — calibration
+adjusts model *output*, not model *weights*.
+
+```
+Layer 0: Core Model (OLS or XGB)
+  │  Refits: OLS every 6h (trainer_loop), XGB weekly (Sunday)
+  │  Produces: point estimate (OLS: posterior mean+std, XGB: q10/q50/q90)
+  │
+  ▼
+Layer 1: Sigma Calibration (OLS only)
+  │  Refits: online, each time a market resolves (new prediction/actual pair)
+  │  Produces: Brier-optimal σ multiplier per (city, lead, source)
+  │  Effect: scales posterior width → changes bucket probability distribution
+  │  XGB: N/A — uses quantile regression, no Gaussian posterior
+  │
+  ▼
+Layer 2: Isotonic Calibration (OLS + XGB)
+  │  Refits: online, each time a market resolves
+  │  Produces: monotonic mapping from raw P(bucket) → calibrated P(bucket)
+  │  Effect: corrects systematic probability biases (e.g., model says 30%, actual 40%)
+  │
+  ▼
+Sizing: Kelly Fraction
+  │  Input: calibrated P(bucket), market price
+  │  Currently: half-Kelly (conservative — not all cities calibrated)
+  │  Target: 2/3 Kelly for calibrated cities (see STRATEGY_AND_GO_LIVE.md)
+  │  Dynamic: scale by σ_mult (OLS) or quantile spread (XGB)
+```
+
+**When you MUST re-backtest:**
+- Change model features (new NWP models, new derived features)
+- Change regression architecture (OLS coefficients, XGB hyperparams)
+- Change bucket boundary logic
+- Change signal filtering (MIN_EDGE, tier policy, side policy)
+
+**When you do NOT need to re-backtest:**
+- Sigma multiplier changes (post-hoc posterior scaling, fitted on resolved data)
+- Isotonic mapping updates (monotonic correction curve, fitted on resolved data)
+- Kelly fraction changes (risk preference, not model change)
+- Sizing multiplier changes (confidence weighting, not edge estimation)
+
+**Refit cadence:**
+
+| Component | Trigger | Frequency | Blocking? |
+|-----------|---------|-----------|-----------|
+| OLS model | trainer_loop | Every 6h | No (async) |
+| XGB model | trainer_loop (Sunday) | Weekly | No (async) |
+| Sigma calibration | Market resolution (WU data) | Daily (~08:15 UTC) | No |
+| Isotonic calibration | Market resolution (WU data) | Daily (~08:15 UTC) | No |
+| Tier/allocation | Auto-tier script | Weekly (Sunday) | Manual review |
+
+**Key invariant:** Calibration layers are strictly monotonic transformations of model
+output. They cannot introduce edge where none exists — they can only correct the
+*magnitude* of existing edge estimates. This is why they don't require re-backtesting:
+the backtest measures whether the model finds real patterns, not whether the probability
+scale is perfectly calibrated.
+
 ---
 
 ## 19. Multi-Lead Trade Lifecycle & Position Scaling
