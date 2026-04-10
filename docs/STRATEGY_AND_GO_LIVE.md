@@ -120,65 +120,109 @@ Weekly evaluation (Sunday). 30-day rolling window. Demotions auto-applied; promo
 
 ---
 
-## Road to PF 1.50 (updated 2026-04-08)
+## Road to PF 1.50+ (updated 2026-04-10)
 
-Current: PF 1.31 (1,556 resolved V2 dry-run positions). Target: PF ≥1.50.
+**Current reality (1,687 resolved positions):**
+- Overall: PF 1.13, +$896
+- NO expensive (60-80¢): **PF 0.92, -$218** — below breakeven (need 77.8% WR, have 76.3%)
+- NO mid (30-60¢): **PF 1.78, +$314** — real edge, 13pp above breakeven
+- YES lotto (<10¢): **PF 1.33, +$697** — real edge, 2.5pp above breakeven
+- Top 10 trades = 242% of total P&L. Without top 10: **-$1,276**
 
-The sigma fix (deployed Apr 8) makes bucket probabilities accurate but doesn't directly move PF.
-PF improvement comes from **tier reallocation** using the calibrated data — killing -EV tiers
-and scaling proven grinds. This requires 7-14 days of calibrated positions to resolve.
+**Root cause:** US MAE = 3.2°F (hit correct 2°F bucket 36%). INTL MAE = 1.2°C (hit 1°C bucket 53%).
+The model misses the right bucket majority of the time. NO expensive bets on wrong buckets lose big.
 
-### Step 1: Collect Calibrated Data (now → ~Apr 22)
+**Exit strategy simulation (2,712 positions):** Running max guard is the only strategy
+that beats hold (+$1,184 vs +$498). Convergence TP destroys value at every threshold.
+Alpha decay is -EV. YES lottos: hold is correct.
 
-| What | Status | ETA |
-|------|--------|-----|
-| Sigma fix generating calibrated signals | LIVE | Now |
-| 25/44 cities calibrated, rest auto-populating | Collecting | ~Apr 13 |
-| Dashboard tracking tier PF with Wilson CI | LIVE | Now |
-| Wait for UNCERTAIN tiers to resolve to EDGE or NO_EDGE | Collecting | ~Apr 22 |
+### Step 1: Kill -EV Segments (immediate, biggest impact)
 
-### Step 2: Kill Dead Tiers (~Apr 22, est. PF 1.31 → 1.37)
+Data shows NO 60-80¢ is PF 0.92 (-$226 on 760 trades). Below breakeven WR by 1.4pp.
+NO very expensive (>80¢) is PF 1.01 — razor thin. US cities with MAE >3°F are -EV.
 
-Only act when Wilson CI is **fully below breakeven** for 14+ days.
+| Segment | PF | Action | Expected Impact |
+|---------|-----|--------|-----------------|
+| NO 60-80¢ | 0.92 | **KILL** — below breakeven | Remove -$226 drag |
+| NO >80¢ where city MAE > 1 bucket | 1.01 | **KILL** — no edge | Remove breakeven churn |
+| US: Atlanta (4.8°F), LA (7.2°F), Miami (3.7°F) | <1.0 | **KILL** — model can't predict | Remove -EV cities |
+| US: Chicago (3.4°F) | ~1.0 | **REDUCE** to NO mid only | Keep where edge exists |
 
-| Tier | Current PF | Current CI vs BE | Action |
-|------|-----------|------------------|--------|
-| NO 60-65c | 0.84 | UNCERTAIN [52-69%] vs 63% | Kill if CI confirms NO_EDGE |
-| NO 65-75c | 1.04 | UNCERTAIN [68-77%] vs 70% | Kill if CI confirms NO_EDGE |
-| YES 30c+ | 0.94 | UNCERTAIN [22-59%] vs 37% | Kill if CI confirms NO_EDGE |
+**Keep:** NO mid 30-60¢ (PF 1.78), YES lotto (PF 1.33), YES core 10-50¢ (PF 1.14).
 
-### Step 3: Scale Proven Grinds (~Apr 22, est. PF 1.37 → 1.45)
+### Step 2: MAE-Gated Entry (per-city quality filter)
 
-Only scale when Wilson CI is **fully above breakeven** for 14+ days.
+Only trade in cities where model accuracy supports the bet:
 
-| Tier | Current PF | CI vs BE | Action |
-|------|-----------|----------|--------|
-| NO 50-60c | 3.55 | EDGE [68-84%] vs 53% | 2x allocation |
-| NO 85c+ | 1.96 | EDGE [89-97%] vs 89% | 2x allocation |
-| YES 15-20c | 1.27 | EDGE [22-49%] vs 17% | Scale up |
+| Gate | Threshold | Effect |
+|------|-----------|--------|
+| NO entry | City MAE < 1 bucket width | US: only Dallas (0.5°F). INTL: ~20 cities |
+| YES entry | No MAE gate (lotto economics don't require bucket accuracy) | All cities |
+| Per-city rolling MAE | Track 7-day rolling, auto-disable if MAE > 1.5 buckets | Dynamic quality filter |
 
-### Step 4: XGB Policy (~Apr 10+, est. PF 1.45 → 1.50)
+### Step 3: Running Max Position Guard (validated by simulation)
 
-| What | Blocker | Action |
-|------|---------|--------|
-| XGB walk-forward backtest | Running (23/38, ETA Thu Apr 10) | Wait |
-| XGB PF currently 1.16 vs OLS 1.30 | Calibrated data needed | If XGB stays <1.0 PF for 3 weeks → demote to filter-only |
-| OLS+XGB ensemble | XGB backtest results | If decorrelated → weighted average. If not → OLS only. |
+Backtest: +$1,184 vs hold +$498 (2.4x). PF 1.14 vs 1.04. Specifically saves expensive NO:
+PF 1.01 → 1.59. Exit when observed temperature approaches bucket boundary.
+
+| Component | Status |
+|-----------|--------|
+| Detection (HRRR invalidation) | Built — flags positions, doesn't exit |
+| Running max from station obs | Built — generates signals, doesn't guard positions |
+| Wire detection → ExitMonitor → sell | **TODO** |
+
+### Step 4: XGB Backtest Analysis (COMPLETE — 38/38 cities, 20,783 predictions)
+
+| Analysis | What it tells us | Status |
+|----------|-----------------|--------|
+| Brier score (raw/sigma/isotonic) | Is XGB calibration working? | TODO |
+| XGB vs OLS Brier by city | Which model is better where? | TODO |
+| Reliability diagram | Where is probability miscalibrated? | TODO |
+| US vs INTL split | XGB US 47% HR = kill. INTL 97% = bucket width? | TODO |
+| Per-city MAE from XGB | Does XGB improve accuracy over NWP ensemble? | TODO |
+| XGB as NO-expensive filter | Block NO trades where XGB disagrees with OLS? | TODO |
+
+### Step 5: Improve Model Accuracy (medium-term, path to PF 2.0)
+
+US MAE 3.2°F is the core problem. Target: <2°F.
+
+| Improvement | Expected Impact | Effort |
+|-------------|----------------|--------|
+| Add yesterday's actual temp as feature (persistence) | 0.3-0.5°F MAE reduction | Low |
+| Per-city bias correction (7-day rolling residual) | 0.2-0.4°F | Low |
+| Diurnal range predictor (marine cities) | LA/SF/Seattle specific | Medium |
+| Fat-tailed distribution (t-dist instead of Gaussian) | Better tail bucket probs | Medium |
+| Conditional sizing (bet more when recent MAE is low) | Concentrates capital in predictable regimes | Medium |
+
+### Step 6: Scale Proven Segments
+
+Only after Steps 1-3 establish PF >1.3 sustained:
+
+| Segment | Current PF | Action |
+|---------|-----------|--------|
+| NO mid 30-60¢ | 1.78 | 2x allocation (best risk/reward) |
+| YES lotto <10¢ | 1.33 | Keep current (lotto variance acceptable) |
+| YES core 10-50¢ | 1.14 | Monitor — scale if PF >1.3 after calibration |
 
 ### Decision Rules
 
-- **Kill tier**: Wilson 95% CI fully below breakeven for 14+ days post-sigma-fix
-- **Scale tier**: Wilson 95% CI fully above breakeven for 14+ days post-sigma-fix
-- **UNCERTAIN**: Don't touch. Wait for more data.
-- **XGB demote**: PF < 1.0 for 3 consecutive weeks on calibrated data
-- **Go-live**: PF ≥ 1.50 sustained across 6+ resolved dates with calibrated data
+- **Kill segment**: PF < 1.0 AND WR below breakeven on 100+ trades
+- **Kill city**: MAE > 1.5 bucket widths on 10+ resolved dates
+- **Scale segment**: PF > 1.3 AND WR above breakeven by 5+pp on 50+ trades
+- **XGB policy**: per Brier analysis — use where XGB Brier < OLS Brier
+- **Running max**: build after Steps 1-2 remove -EV drag
 
 ### Timeline
 
 | Date | Milestone |
 |------|-----------|
-| Apr 8 | Sigma fix deployed, dashboard live |
-| Apr 10 | XGB backtest completes → analyze per-city results |
+| Apr 8 | Sigma + isotonic calibration deployed |
+| Apr 9 | Live expanded to 10 cities ($1K), order revalidation, spread gate relaxed |
+| **Apr 10** | **XGB backtest COMPLETE (38/38, 81.2% HR). Exit strategy sim done.** |
+| Apr 11 | XGB Brier analysis + kill -EV segments (Step 1) |
+| Apr 13 | Running max guard build (Step 3) |
+| Apr 15 | MAE-gated entry live (Step 2) |
+| Apr 22 | 14 days calibrated data → scale proven segments (Step 6) |
 | Apr 13 | Original go-live decision date → may extend to Apr 22 if PF < 1.50 |
 | Apr 15 | Most cities calibrated (30+ pairs) |
 | Apr 22 | 14 days calibrated data → tier kill/scale decisions → target PF 1.50 |

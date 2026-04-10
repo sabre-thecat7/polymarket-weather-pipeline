@@ -1,15 +1,15 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-09 (10:50 ET)
-> Status: **LIVE** — $500, 5 grind cities, D-1 only. 7 open positions, 6 fills today.
-> Edge filters deployed: HARD_REJECT 50%, YES cap 20%, sizing 15%.
+> Updated: 2026-04-10
+> Status: **LIVE** — $1K, 10 cities, D-1 + D-0. 16 open live positions.
+> XGB backtest COMPLETE (38/38 cities, 81.2% HR). Exit strategy sim done.
 >
-> **Architecture**: 3-tier split DB (trading 187MB, weather 4.9GB, market 35GB).
-> **Strategy**: OLS + isotonic + sigma calibration, hold-to-binary, D-1 trades, D-0/D-2 shadow.
-> **Live cities**: NYC, Dallas, Warsaw, Taipei, Istanbul (NO-side grind edge).
+> **Architecture**: 3-tier split DB. 20 V2 async tasks (incl. order revalidation).
+> **Strategy**: OLS + isotonic + sigma, hold-to-binary, D-1 primary, D-0/D-2 shadow.
+> **Live cities**: NYC, Dallas, Toronto, Istanbul, Taipei, Warsaw, Shanghai, Wuhan, Hong Kong, Mexico City.
 > **Dry-run**: 44 cities in parallel ($5K bankroll).
-> **MM**: DISABLED.
-> **Wallet**: $2,809.95 USDC. Live bankroll: $500 (compounding).
+> **Key finding**: NO 60-80¢ is PF 0.92 (-EV). NO mid 30-60¢ is PF 1.78. YES lotto PF 1.33.
+> **Next**: Kill -EV segments, XGB Brier analysis, running max guard, MAE-gated entry.
 
 ---
 
@@ -39,7 +39,12 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 |---|------|-----|--------|
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. Need winner (Taipei resolves Apr 10). | WAIT |
 | H2 | **TP sell order tracking** | When TP_EXECUTE_SELLS enabled, sells are untracked (no v2_orders row). Currently safe: TP disabled (shadow only). | TODO (before enabling TP) |
-| H3 | **XGB backtest analysis** (33/38 done) | Analyze results, decide ensemble vs filter policy. New US: LA 23%, SF 27%, Denver 42%. China: Beijing 96%, Chengdu 95%, Chongqing 95%. | Running |
+| H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. US 47% (kill), INTL 97% (bucket width effect). Brier analysis needed. | **ANALYSIS** |
+| H12 | **Kill -EV segments** | NO 60-80¢ is PF 0.92 (-$226). Remove from live trading. | TODO |
+| H13 | **MAE-gated entry** | Only trade NO where city MAE < 1 bucket. US: only Dallas qualifies. | TODO |
+| H14 | **Running max position guard** | Wire HRRR invalidation → ExitMonitor → sell. Backtest: PF 1.01→1.59 on expensive NO. | TODO |
+| H15 | **XGB Brier score analysis** | Compare raw/sigma/isotonic Brier. XGB vs OLS per city. Reliability diagram. | TODO |
+| H16 | **Minimum order size fix** | Spread reduction (0.25x) shrinks orders below 5-share minimum → rejected. | TODO |
 | H4 | **Ops observability system (Option B)** | ops_metrics + ops_alerts + pnl_daily + dashboard sparklines + macOS/Telegram alerts. | **DONE** |
 | H5 | **City filter leak** | Defense-in-depth filter in signal_engine.py + OMS. V2 restarted. | **DONE** |
 | H6 | **HRRR "Missing forecasts" errors** | HRRR/GraphCast now optional — graceful degradation. | **DONE** |
