@@ -190,11 +190,13 @@ Only scale when Wilson CI is **fully above breakeven** for 14+ days.
 Once calibration reaches full coverage (~44 cities × 2 leads), edge estimates become
 trustworthy and sizing can be made proportional to confidence.
 
-**Calibration architecture (two models, two paths):**
-- **OLS**: σ multiplier (posterior width) + isotonic (bucket probs). Both affect sizing.
-- **XGB**: Isotonic only (point estimate calibration). No σ multiplier — XGB uses quantile
-  regression (q10/q50/q90), not a Gaussian posterior. Bucket probs come from isotonic
-  mapping of the point estimate, not from a posterior distribution.
+**Calibration architecture (two models, same pipeline):**
+Both OLS and XGB produce a Gaussian posterior (μ, σ) → Bayesian conjugate with ERA5 →
+sigma-scaled → bucket probs via norm.cdf → isotonic calibration. The only difference is
+how the initial (μ, σ) is derived:
+- **OLS**: regression coefficients → posterior mean + std directly
+- **XGB**: quantile regression → q50 as mean, (q90-q10)/2.56 as std → same Bayesian update
+Both use sigma multiplier (Layer 1) + isotonic (Layer 2). Same code path after conversion.
 
 ### Phase 1: Full Calibration Coverage (~Apr 22)
 
@@ -225,34 +227,23 @@ def calibration_size_mult(city, lead_hours):
 This replaces CITY_ALLOCATIONS tier weighting for sizing. Cities earn their allocation
 through calibration quality, not manual tier assignment.
 
-### Phase 3: Dynamic Kelly (OLS Posterior-Width Scaling)
+### Phase 3: Dynamic Kelly (Posterior-Width Scaling)
 
-**OLS only.** Sigma multiplier directly measures posterior uncertainty per city×lead:
+Both OLS and XGB produce a Gaussian posterior (μ, σ) after Bayesian conjugate update
+with ERA5. Sigma multiplier directly measures posterior uncertainty per city×lead:
 - σ_mult < 0.8 → model is confident → narrow posterior → size up
 - σ_mult = 1.0 → default uncertainty
 - σ_mult > 1.2 → model is uncertain → wide posterior → size down
 
 ```python
-def dynamic_kelly_ols(our_prob, mkt_prob, sigma_mult):
+def dynamic_kelly(our_prob, mkt_prob, sigma_mult):
     base_kelly = kelly_fraction(our_prob, mkt_prob)
     confidence = min(1.0, 1.0 / max(sigma_mult, 0.5))
     return base_kelly * 0.67 * confidence
 ```
 
-**XGB has no posterior width** — it uses quantile regression, not Gaussian posterior.
-XGB sizing stays at Phase 2 (calibration-sample-weighted) with an additional signal:
-- Quantile spread (q90 - q10) as a proxy for model uncertainty
-- Narrow quantile spread → more confident → size up
-- Wide quantile spread → less confident → size down
-
-```python
-def dynamic_kelly_xgb(our_prob, mkt_prob, q10, q90):
-    base_kelly = kelly_fraction(our_prob, mkt_prob)
-    spread = q90 - q10
-    # Normalize: typical spread is 3-8°F (US) / 2-5°C (INTL)
-    confidence = min(1.0, 5.0 / max(spread, 1.0))
-    return base_kelly * 0.67 * confidence
-```
+Same formula for both models — the sigma multiplier is already fitted separately
+per (city, lead, source=ols/xgb). OLS has 57 calibrations, XGB has 28.
 
 If isotonic correction moves probability >5% from raw (either model), the correction
 itself adds uncertainty — apply a small discount (0.9x).

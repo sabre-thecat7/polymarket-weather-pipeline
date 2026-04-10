@@ -2784,11 +2784,12 @@ Layer 0: Core Model (OLS or XGB)
   │  Produces: point estimate (OLS: posterior mean+std, XGB: q10/q50/q90)
   │
   ▼
-Layer 1: Sigma Calibration (OLS only)
+Layer 1: Sigma Calibration (OLS + XGB)
   │  Refits: online, each time a market resolves (new prediction/actual pair)
   │  Produces: Brier-optimal σ multiplier per (city, lead, source)
   │  Effect: scales posterior width → changes bucket probability distribution
-  │  XGB: N/A — uses quantile regression, no Gaussian posterior
+  │  XGB: quantiles converted to Gaussian (q50→μ, (q90-q10)/2.56→σ), then same
+  │        Bayesian conjugate + sigma scaling as OLS. OLS=57, XGB=28 calibrations.
   │
   ▼
 Layer 2: Isotonic Calibration (OLS + XGB)
