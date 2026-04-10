@@ -22,11 +22,12 @@
 | D-1 | Primary trading lead | Live |
 | D-2 | **Shadow only** (enabled 2026-04-06, PF 1.71 backtest) | Shadow |
 | H2P cap | 36h trading, 60h D-2 shadow | Live |
-| Budget | 80% portfolio cap, $5K dry / $500 live bankroll, compounding | Live |
+| Budget | 80% portfolio cap, $5K dry / $1K live bankroll, compounding | Live |
 | DB | 3-tier split: trading.db / weather.db / market_ts.db | Live |
-| Parallel dry OMS | Shadow simulation for all 44 cities alongside live 5. Same signal filters, same risk gate. | **Live (Apr 9)** |
+| Parallel dry OMS | Shadow simulation for all 44 cities alongside live 10. Same signal filters, same risk gate. | **Live (Apr 9)** |
 | OPS observability | ops_metrics (15min), ops_alerts (threshold alerting), pnl_daily snapshots. macOS + Telegram notifications. | **Live (Apr 9)** |
-| Live cities | NYC, Dallas, Warsaw, Taipei, Istanbul ($500, equal weight 20% each) | Live |
+| Order revalidation | TTL (6h live/12h dry), D-0 3pm cutoff, edge <3% cancel. 15-min cycle. | **Live (Apr 9)** |
+| Live cities | NYC, Dallas, Toronto, Istanbul, Taipei, Warsaw, Shanghai, Wuhan, Hong Kong, Mexico City ($1K, equal weight 10%) | **Live (Apr 9)** |
 
 ### Live Execution Rules
 
@@ -181,6 +182,99 @@ Only scale when Wilson CI is **fully above breakeven** for 14+ days.
 | Apr 13 | Original go-live decision date → may extend to Apr 22 if PF < 1.50 |
 | Apr 15 | Most cities calibrated (30+ pairs) |
 | Apr 22 | 14 days calibrated data → tier kill/scale decisions → target PF 1.50 |
+
+---
+
+## Calibrated Sizing Plan (post-Apr 22)
+
+Once calibration reaches full coverage (~44 cities × 2 leads), edge estimates become
+trustworthy and sizing can be made proportional to confidence.
+
+**Calibration architecture (two models, two paths):**
+- **OLS**: σ multiplier (posterior width) + isotonic (bucket probs). Both affect sizing.
+- **XGB**: Isotonic only (point estimate calibration). No σ multiplier — XGB uses quantile
+  regression (q10/q50/q90), not a Gaussian posterior. Bucket probs come from isotonic
+  mapping of the point estimate, not from a posterior distribution.
+
+### Phase 1: Full Calibration Coverage (~Apr 22)
+
+**Prerequisite:** Every city×lead pair has sigma multiplier + isotonic mapping (N≥30 samples).
+
+| Change | From | To | Rationale |
+|--------|------|----|-----------|
+| Kelly fraction | 0.50 (half) | **0.67 (two-thirds)** | Calibrated edge ≈ true edge, less shrinkage needed |
+| MIN_EDGE | 3% | **2%** | Calibrated 2% is real signal; uncalibrated 3% might be noise |
+| Uncalibrated cities | Same sizing | **Stay at half-Kelly** | Don't upsize what we can't trust |
+
+### Phase 2: Confidence-Weighted Sizing
+
+Replace static tier system with calibration-sample-based sizing multiplier.
+Tiers are a blunt proxy for "how much do we trust this city's model."
+Calibration sample count is the direct measure.
+
+```python
+def calibration_size_mult(city, lead_hours):
+    n_sigma = sigma_calibrator.sample_count(city, lead_hours)
+    n_iso = isotonic_calibrator.sample_count(city, lead_hours)
+    n = min(n_sigma, n_iso)
+    if n >= 50: return 1.0    # Full confidence
+    if n >= 30: return 0.75   # Moderate confidence
+    return 0.50               # Low confidence (half-Kelly)
+```
+
+This replaces CITY_ALLOCATIONS tier weighting for sizing. Cities earn their allocation
+through calibration quality, not manual tier assignment.
+
+### Phase 3: Dynamic Kelly (OLS Posterior-Width Scaling)
+
+**OLS only.** Sigma multiplier directly measures posterior uncertainty per city×lead:
+- σ_mult < 0.8 → model is confident → narrow posterior → size up
+- σ_mult = 1.0 → default uncertainty
+- σ_mult > 1.2 → model is uncertain → wide posterior → size down
+
+```python
+def dynamic_kelly_ols(our_prob, mkt_prob, sigma_mult):
+    base_kelly = kelly_fraction(our_prob, mkt_prob)
+    confidence = min(1.0, 1.0 / max(sigma_mult, 0.5))
+    return base_kelly * 0.67 * confidence
+```
+
+**XGB has no posterior width** — it uses quantile regression, not Gaussian posterior.
+XGB sizing stays at Phase 2 (calibration-sample-weighted) with an additional signal:
+- Quantile spread (q90 - q10) as a proxy for model uncertainty
+- Narrow quantile spread → more confident → size up
+- Wide quantile spread → less confident → size down
+
+```python
+def dynamic_kelly_xgb(our_prob, mkt_prob, q10, q90):
+    base_kelly = kelly_fraction(our_prob, mkt_prob)
+    spread = q90 - q10
+    # Normalize: typical spread is 3-8°F (US) / 2-5°C (INTL)
+    confidence = min(1.0, 5.0 / max(spread, 1.0))
+    return base_kelly * 0.67 * confidence
+```
+
+If isotonic correction moves probability >5% from raw (either model), the correction
+itself adds uncertainty — apply a small discount (0.9x).
+
+### What This Looks Like in Practice
+
+```
+UNCALIBRATED (current)               FULLY CALIBRATED (target)
+Model P(bucket) = 0.35               Model P(bucket) = 0.35
+σ mult = 1.0 (default)               σ mult = 0.82 (fitted, confident)
+Isotonic = passthrough                Isotonic: 0.35 → 0.41
+Edge = 0.35 - 0.30 = 5%              Edge = 0.41 - 0.30 = 11%
+Kelly = half(5%) = small              Kelly = 2/3(11%) × 1.22 = larger
+Position: $3-5                        Position: $8-12
+```
+
+### Decision Gates
+
+- **Move to Phase 1** when ≥80% of city×lead pairs have N≥30 (check Apr 22)
+- **Move to Phase 2** when Phase 1 has 7+ days of live data confirming PF ≥ 1.3
+- **Move to Phase 3** when Phase 2 has 14+ days confirming Sharpe improvement
+- **Abort any phase** if PF drops below 1.0 for 5 consecutive days
 
 ---
 
