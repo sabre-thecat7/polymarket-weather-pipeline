@@ -170,6 +170,7 @@ class OMS:
         position_manager=None,
         redis=None,
         books=None,
+        model_server=None,
     ):
         """
         Args:
@@ -179,6 +180,7 @@ class OMS:
             position_manager: PositionManager for creating positions on fill.
             redis: Async Redis client for reading L2 depth (#31b).
             books: Reference to clob_ws in-memory book dict for dry fill simulation (#31b).
+            model_server: ModelServer for order revalidation edge checks.
         """
         self.exchange = exchange
         self.mode = mode
@@ -186,6 +188,7 @@ class OMS:
         self.position_manager = position_manager
         self.redis = redis
         self.books = books or {}
+        self.model_server = model_server
         self._ensure_tables()
 
     def _is_trade_enabled(self, city: str) -> bool:
@@ -1101,3 +1104,311 @@ class OMS:
             return [r[0] for r in rows]
         finally:
             conn.close()
+
+    # ── Order Revalidation ──────────────────────────────────────────
+
+    def _get_open_unfilled_orders(self) -> list[dict]:
+        """Get all open unfilled orders for this OMS mode.
+
+        Returns list of dicts with order details needed for revalidation.
+        """
+        conn = get_conn("trading")
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            rows = conn.execute(
+                """SELECT id, city, market_date, bucket, side, price, edge,
+                       clob_order_id, status, created_at, lead_hours, size_usd
+                FROM v2_orders
+                WHERE status IN ('sent', 'acked') AND mode = ?
+                ORDER BY created_at""",
+                [self.mode],
+            ).fetchall()
+            return [
+                {
+                    "id": r[0],
+                    "city": r[1],
+                    "market_date": r[2],
+                    "bucket": r[3],
+                    "side": r[4],
+                    "price": r[5],
+                    "edge": r[6],
+                    "clob_order_id": r[7],
+                    "status": r[8],
+                    "created_at": r[9],
+                    "lead_hours": r[10],
+                    "size_usd": r[11],
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    async def _get_current_edge(
+        self, city: str, market_date: str, bucket: str, side: str
+    ) -> float | None:
+        """Compute current edge for a bucket using latest model + market price.
+
+        Returns edge (positive = in our favor) or None if data unavailable.
+        Uses Redis for both forecasts and market prices (same data signal engine uses).
+        """
+        if not self.redis or not self.model_server:
+            return None
+
+        try:
+            # 1. Get current market price for this bucket
+            market_key = v2cfg.KEY_MARKET.format(city=city, date=market_date)
+            market_prices = await self.redis.hgetall(market_key)
+            if not market_prices:
+                return None
+
+            # Find the YES price for this bucket (try exact match and common variants)
+            yes_price = None
+            for label, price_str in market_prices.items():
+                label_str = label.decode() if isinstance(label, bytes) else label
+                price_val = price_str.decode() if isinstance(price_str, bytes) else price_str
+                if label_str == bucket:
+                    try:
+                        yes_price = float(price_val)
+                    except (ValueError, TypeError):
+                        continue
+                    break
+
+            if yes_price is None:
+                log.debug("Reval: no market price for %s %s %s", city, market_date, bucket)
+                return None
+
+            # 2. Get forecasts from Redis
+            forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=market_date)
+            forecasts_raw = await self.redis.hgetall(forecast_key)
+            if not forecasts_raw:
+                return None
+
+            forecasts_f = {}
+            for model_name, temp_str in forecasts_raw.items():
+                try:
+                    key = model_name.decode() if isinstance(model_name, bytes) else model_name
+                    val = temp_str.decode() if isinstance(temp_str, bytes) else temp_str
+                    forecasts_f[key] = float(val)
+                except (ValueError, TypeError):
+                    continue
+            forecasts_f.pop("ts", None)  # Remove timestamp field
+
+            if not forecasts_f:
+                return None
+
+            # 3. Get model prediction
+            from models.signals import _short_label, parse_bucket_boundaries
+
+            lo, hi = parse_bucket_boundaries(bucket, None)
+            short = _short_label(bucket)
+            buckets_list = [(short, lo, hi)]
+
+            # Determine lead hours from market_date
+            today = datetime.now(timezone.utc).date()
+            try:
+                mdate = datetime.strptime(market_date, "%Y-%m-%d").date()
+                lead_hours = max(0, (mdate - today).days * 24)
+            except ValueError:
+                lead_hours = 0
+
+            prediction = await asyncio.to_thread(
+                self.model_server.predict,
+                city,
+                forecasts_f,
+                market_date,
+                lead_hours,
+                buckets=buckets_list,
+            )
+
+            our_prob = prediction.get("bucket_probs", {}).get(short, 0.0)
+
+            # 4. Compute edge (same logic as signal_engine)
+            if side == "YES":
+                edge = our_prob - yes_price
+            else:
+                edge = yes_price - our_prob  # NO edge: market overpricing YES
+
+            return edge
+
+        except Exception:
+            log.warning("Reval: edge lookup failed for %s %s %s", city, market_date, bucket)
+            return None
+
+    async def _cancel_order(self, order: dict, reason: str) -> bool:
+        """Cancel an open order. Live: cancel on CLOB + DB. Dry: DB only.
+
+        Returns True if cancelled successfully.
+        """
+        order_id = order["id"]
+        clob_oid = order.get("clob_order_id")
+        now = datetime.now(timezone.utc).isoformat()
+
+        # Cancel on CLOB first (live only)
+        if self.mode == "live" and clob_oid and self.exchange:
+            try:
+                cancelled = await self.exchange.cancel_order(clob_oid)
+                if not cancelled:
+                    log.warning(
+                        "Reval: CLOB cancel failed for order %d (%s) — updating DB anyway",
+                        order_id,
+                        reason,
+                    )
+            except Exception:
+                log.warning("Reval: CLOB cancel error for order %d (%s)", order_id, reason)
+
+        # Update DB
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                [now, order_id],
+            )
+            conn.commit()
+            conn.close()
+        except Exception:
+            log.warning("Reval: DB cancel failed for order %d", order_id)
+            return False
+
+        log.info(
+            "Reval: cancelled order %d (%s %s %s %s, edge=%.1f%%, age=%s) reason=%s",
+            order_id,
+            order["city"],
+            order["bucket"],
+            order["side"],
+            self.mode,
+            (order.get("edge") or 0) * 100,
+            order.get("created_at", "?")[:16],
+            reason,
+        )
+        return True
+
+    async def revalidate_open_orders(self) -> dict:
+        """Revalidate all open unfilled orders. Cancel stale or edge-gone orders.
+
+        Called every signal cycle (~15 min). Returns stats dict.
+
+        Checks (in order):
+        1. TTL — order older than ORDER_TTL_{LIVE,DRY}_S
+        2. D-0 peak cutoff — D-0 order past 3pm local time
+        3. Edge check — current edge < ORDER_MIN_EDGE or flipped direction
+        """
+        stats = {"checked": 0, "cancelled": 0, "kept": 0, "errors": 0}
+
+        try:
+            orders = await asyncio.to_thread(self._get_open_unfilled_orders)
+        except Exception:
+            log.warning("Reval: failed to load open orders")
+            stats["errors"] += 1
+            return stats
+
+        if not orders:
+            return stats
+
+        now = datetime.now(timezone.utc)
+        ttl = v2cfg.ORDER_TTL_LIVE_S if self.mode == "live" else v2cfg.ORDER_TTL_DRY_S
+        min_edge = v2cfg.ORDER_MIN_EDGE
+
+        for order in orders:
+            stats["checked"] += 1
+
+            try:
+                # 1. TTL check
+                created_str = order.get("created_at", "")
+                if created_str:
+                    try:
+                        created = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
+                        if created.tzinfo is None:
+                            created = created.replace(tzinfo=timezone.utc)
+                        age_s = (now - created).total_seconds()
+                        if age_s > ttl:
+                            await self._cancel_order(order, f"ttl_expired ({age_s / 3600:.1f}h)")
+                            stats["cancelled"] += 1
+                            continue
+                    except (ValueError, TypeError):
+                        pass  # Unparseable timestamp — skip TTL check
+
+                # 2. D-0 peak cutoff (cancel D-0 orders past 3pm local)
+                lead = order.get("lead_hours")
+                if lead is not None and lead <= 12:
+                    city = order["city"]
+                    import config as app_cfg
+
+                    city_cfg = app_cfg.CITIES.get(city, {})
+                    tz_str = city_cfg.get("tz", "UTC")
+                    try:
+                        from zoneinfo import ZoneInfo
+
+                        local_now = now.astimezone(ZoneInfo(tz_str))
+                        if local_now.hour >= v2cfg.ORDER_D0_CUTOFF_H:
+                            await self._cancel_order(
+                                order, f"past_d0_peak (local {local_now.hour}:00)"
+                            )
+                            stats["cancelled"] += 1
+                            continue
+                    except Exception:
+                        pass  # Timezone error — skip this check
+
+                # 3. Edge check — recompute current edge
+                current_edge = await self._get_current_edge(
+                    order["city"], order["market_date"], order["bucket"], order["side"]
+                )
+
+                if current_edge is not None:
+                    # Edge flipped direction (was positive, now negative)
+                    original_edge = order.get("edge") or 0
+                    if original_edge > 0 and current_edge < 0:
+                        await self._cancel_order(
+                            order, f"edge_flipped ({original_edge:.1%} → {current_edge:.1%})"
+                        )
+                        stats["cancelled"] += 1
+                        continue
+
+                    # Edge below minimum threshold
+                    if abs(current_edge) < min_edge:
+                        await self._cancel_order(
+                            order, f"edge_gone ({current_edge:.1%} < {min_edge:.0%})"
+                        )
+                        stats["cancelled"] += 1
+                        continue
+
+                # If we get here, order is still valid
+                stats["kept"] += 1
+
+            except Exception:
+                log.warning("Reval: error checking order %d", order["id"])
+                stats["errors"] += 1
+
+        if stats["checked"] > 0:
+            log.info(
+                "REVALIDATION: checked=%d cancelled=%d kept=%d errors=%d (mode=%s)",
+                stats["checked"],
+                stats["cancelled"],
+                stats["kept"],
+                stats["errors"],
+                self.mode,
+            )
+
+        return stats
+
+    async def order_revalidation_loop(self, interval_s: int | None = None):
+        """Async task: revalidate open orders every signal cycle.
+
+        Runs indefinitely. Catches all exceptions to prevent task death.
+        """
+        if interval_s is None:
+            interval_s = v2cfg.ORDER_REVAL_INTERVAL_S
+
+        log.info("Order revalidation starting (mode=%s, interval=%ds)", self.mode, interval_s)
+
+        while True:
+            try:
+                await asyncio.sleep(interval_s)
+                await self.revalidate_open_orders()
+            except asyncio.CancelledError:
+                log.info("Order revalidation cancelled (mode=%s)", self.mode)
+                break
+            except Exception:
+                log.exception(
+                    "Order revalidation error (mode=%s) — will retry next cycle", self.mode
+                )

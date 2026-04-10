@@ -108,7 +108,13 @@ XGB_TRAINING_ENABLED = os.environ.get("V2_XGB_TRAINING", "false").lower() == "tr
 # NO has tight tolerance (thin margins, every cent matters).
 YES_SLIP_TOLERANCE = 0.15  # Accept YES fills up to 15% above signal price
 NO_SLIP_TOLERANCE = 0.05  # Accept NO fills up to 5% above signal price
-LIMIT_TIMEOUT_S = 7200  # Cancel unfilled limit orders after 2 hours
+
+# ── Order lifecycle / revalidation ──────────────────────────────────
+ORDER_TTL_LIVE_S = 21600  # 6h — aligned to GFS forecast cycle
+ORDER_TTL_DRY_S = 43200  # 12h — dry can be more patient
+ORDER_D0_CUTOFF_H = 15  # Cancel D-0 orders past 3pm local (peak temp hour)
+ORDER_REVAL_INTERVAL_S = 900  # 15 min — piggyback on signal cycle
+ORDER_MIN_EDGE = 0.03  # Cancel if edge drops below 3%
 
 # ── Timing ───────────────────────────────────────────────────────────
 

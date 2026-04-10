@@ -501,6 +501,7 @@ async def main(
         position_manager=pos_mgr,
         redis=redis,
         books=ws_client._books,
+        model_server=model_server,
     )
 
     # Parallel dry OMS: shadow simulation alongside live.
@@ -517,6 +518,7 @@ async def main(
             position_manager=dry_pos_mgr,
             redis=redis,
             books=ws_client._books,
+            model_server=model_server,
         )
         log.info("V2 parallel dry OMS active (shadow simulation for all 44 cities)")
 
@@ -611,6 +613,11 @@ async def main(
 
     tasks.append(asyncio.create_task(ops_metrics_loop(redis=redis), name="ops_monitor"))
 
+    # Order revalidation — cancel stale/edge-gone orders every 15 min
+    tasks.append(asyncio.create_task(oms.order_revalidation_loop(), name="order_reval"))
+    if dry_oms:
+        tasks.append(asyncio.create_task(dry_oms.order_revalidation_loop(), name="order_reval_dry"))
+
     log.info(
         "V2 running: %d tasks (%s)",
         len(tasks),
@@ -689,6 +696,9 @@ async def main(
     if mm_loop_instance:
         task_factories["mm_loop"] = lambda: mm_loop_instance.run()
     task_factories["ops_monitor"] = lambda: ops_metrics_loop(redis=redis)
+    task_factories["order_reval"] = lambda: oms.order_revalidation_loop()
+    if dry_oms:
+        task_factories["order_reval_dry"] = lambda: dry_oms.order_revalidation_loop()
 
     try:
         # Supervise tasks: restart crashed ones, exit on shutdown signal

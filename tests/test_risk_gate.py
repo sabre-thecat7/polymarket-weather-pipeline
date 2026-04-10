@@ -14,7 +14,7 @@ from v2.risk_gate import check_bid_ask_spread, ensemble_spread_sizing
 
 
 class TestBidAskSpread:
-    """Spread > 10% blocks, 5-10% halves, <5% full size."""
+    """GTC limit orders: >90% blocks, 30-90% quarter, 15-30% half, <15% full."""
 
     def test_narrow_spread_full_size(self):
         """2% spread → full size."""
@@ -23,14 +23,20 @@ class TestBidAskSpread:
         assert mult == 1.0
 
     def test_moderate_spread_half_size(self):
-        """7% spread → half size. spread=0.035, entry=0.50, pct=7%."""
-        ok, reason, mult = check_bid_ask_spread(bid=0.4825, ask=0.5175, entry_price=0.50)
+        """20% spread → half size (15-30% tier)."""
+        ok, reason, mult = check_bid_ask_spread(bid=0.45, ask=0.55, entry_price=0.50)
         assert ok is True
         assert mult == 0.5
 
-    def test_wide_spread_blocks(self):
-        """12% spread → hard block. spread=0.06, entry=0.50, pct=12%."""
-        ok, reason, mult = check_bid_ask_spread(bid=0.47, ask=0.53, entry_price=0.50)
+    def test_thin_spread_quarter_size(self):
+        """50% spread → quarter size (30-90% tier)."""
+        ok, reason, mult = check_bid_ask_spread(bid=0.375, ask=0.625, entry_price=0.50)
+        assert ok is True
+        assert mult == 0.25
+
+    def test_broken_spread_blocks(self):
+        """95% spread → hard block (>90% = broken market)."""
+        ok, reason, mult = check_bid_ask_spread(bid=0.01, ask=0.485, entry_price=0.50)
         assert ok is False
         assert "spread_wide" in reason
 
@@ -39,15 +45,15 @@ class TestBidAskSpread:
         ok, _, mult = check_bid_ask_spread(bid=0, ask=0, entry_price=0)
         assert ok is True
 
-    def test_just_under_5pct(self):
-        """4.8% spread → full size. spread=0.024, entry=0.50."""
-        ok, _, mult = check_bid_ask_spread(bid=0.488, ask=0.512, entry_price=0.50)
+    def test_under_15pct_full_size(self):
+        """12% spread → full size."""
+        ok, _, mult = check_bid_ask_spread(bid=0.47, ask=0.53, entry_price=0.50)
         assert ok is True
         assert mult == 1.0
 
-    def test_just_over_5pct(self):
-        """6% spread → half size. spread=0.03, entry=0.50."""
-        ok, _, mult = check_bid_ask_spread(bid=0.485, ask=0.515, entry_price=0.50)
+    def test_just_over_15pct_half_size(self):
+        """16% spread → half size."""
+        ok, _, mult = check_bid_ask_spread(bid=0.46, ask=0.54, entry_price=0.50)
         assert ok is True
         assert mult == 0.5
 

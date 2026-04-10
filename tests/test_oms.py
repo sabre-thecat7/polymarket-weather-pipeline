@@ -172,3 +172,205 @@ class TestDryModeSafety:
         assert result is not None
         # C2: status is 'new' immediately (fire-and-forget hasn't completed yet)
         assert result["mode"] == "live"
+
+
+# ── Order Revalidation ─────────────────────────────────────
+
+
+class TestOrderRevalidation:
+    """Revalidation: cancel orders where edge evaporated."""
+
+    def test_ttl_expired_cancels(self):
+        """Order older than TTL gets cancelled."""
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=None, mode="dry")
+
+        old_time = (datetime.now(timezone.utc) - timedelta(hours=15)).isoformat()
+        orders = [
+            {
+                "id": 1,
+                "city": "NYC",
+                "market_date": "2026-04-10",
+                "bucket": "56-57",
+                "side": "YES",
+                "price": 0.05,
+                "edge": 0.08,
+                "clob_order_id": None,
+                "status": "sent",
+                "created_at": old_time,
+                "lead_hours": 24,
+                "size_usd": 5.0,
+            }
+        ]
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_open_unfilled_orders", return_value=orders),
+                patch.object(
+                    oms, "_cancel_order", new_callable=AsyncMock, return_value=True
+                ) as mock_cancel,
+            ):
+                stats = await oms.revalidate_open_orders()
+            return stats, mock_cancel
+
+        stats, mock_cancel = asyncio.run(_run())
+        assert stats["cancelled"] == 1
+        assert stats["kept"] == 0
+        mock_cancel.assert_called_once()
+        assert "ttl_expired" in mock_cancel.call_args[0][1]
+
+    def test_edge_gone_cancels(self):
+        """Order with edge < MIN_EDGE gets cancelled."""
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=None, mode="dry")
+
+        now = datetime.now(timezone.utc).isoformat()
+        orders = [
+            {
+                "id": 2,
+                "city": "Tokyo",
+                "market_date": "2026-04-10",
+                "bucket": "20°C",
+                "side": "NO",
+                "price": 0.75,
+                "edge": 0.08,
+                "clob_order_id": None,
+                "status": "acked",
+                "created_at": now,
+                "lead_hours": 24,
+                "size_usd": 10.0,
+            }
+        ]
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_open_unfilled_orders", return_value=orders),
+                patch.object(
+                    oms, "_cancel_order", new_callable=AsyncMock, return_value=True
+                ) as mock_cancel,
+                patch.object(oms, "_get_current_edge", new_callable=AsyncMock, return_value=0.01),
+            ):
+                stats = await oms.revalidate_open_orders()
+            return stats, mock_cancel
+
+        stats, mock_cancel = asyncio.run(_run())
+        assert stats["cancelled"] == 1
+        mock_cancel.assert_called_once()
+        assert "edge_gone" in mock_cancel.call_args[0][1]
+
+    def test_edge_flipped_cancels(self):
+        """Order where edge flipped sign gets cancelled."""
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=None, mode="dry")
+
+        now = datetime.now(timezone.utc).isoformat()
+        orders = [
+            {
+                "id": 3,
+                "city": "Shanghai",
+                "market_date": "2026-04-10",
+                "bucket": "20°C",
+                "side": "YES",
+                "price": 0.15,
+                "edge": 0.06,
+                "clob_order_id": None,
+                "status": "acked",
+                "created_at": now,
+                "lead_hours": 24,
+                "size_usd": 8.0,
+            }
+        ]
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_open_unfilled_orders", return_value=orders),
+                patch.object(
+                    oms, "_cancel_order", new_callable=AsyncMock, return_value=True
+                ) as mock_cancel,
+                # Edge was +6%, now -3% (flipped)
+                patch.object(oms, "_get_current_edge", new_callable=AsyncMock, return_value=-0.03),
+            ):
+                stats = await oms.revalidate_open_orders()
+            return stats, mock_cancel
+
+        stats, mock_cancel = asyncio.run(_run())
+        assert stats["cancelled"] == 1
+        assert "edge_flipped" in mock_cancel.call_args[0][1]
+
+    def test_valid_order_kept(self):
+        """Order with good edge is kept."""
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=None, mode="dry")
+
+        now = datetime.now(timezone.utc).isoformat()
+        orders = [
+            {
+                "id": 4,
+                "city": "Istanbul",
+                "market_date": "2026-04-10",
+                "bucket": "10°C",
+                "side": "NO",
+                "price": 0.80,
+                "edge": 0.10,
+                "clob_order_id": None,
+                "status": "acked",
+                "created_at": now,
+                "lead_hours": 24,
+                "size_usd": 12.0,
+            }
+        ]
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_open_unfilled_orders", return_value=orders),
+                # Edge still 8% — above MIN_EDGE, same direction
+                patch.object(oms, "_get_current_edge", new_callable=AsyncMock, return_value=0.08),
+            ):
+                stats = await oms.revalidate_open_orders()
+            return stats
+
+        stats = asyncio.run(_run())
+        assert stats["kept"] == 1
+        assert stats["cancelled"] == 0
+
+    def test_no_orders_noop(self):
+        """No open orders → zero stats."""
+        from unittest.mock import patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=None, mode="dry")
+
+        import asyncio
+
+        async def _run():
+            with patch.object(oms, "_get_open_unfilled_orders", return_value=[]):
+                return await oms.revalidate_open_orders()
+
+        stats = asyncio.run(_run())
+        assert stats["checked"] == 0
+        assert stats["cancelled"] == 0
