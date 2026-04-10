@@ -619,7 +619,7 @@ class SignalEngine:
         # Compute signals — use effective bankroll (fixed or compounding)
         from v2.bankroll import effective_bankroll
 
-        bankroll = effective_bankroll()
+        bankroll = effective_bankroll(mode=self.oms.mode if self.oms else None)
         city_tier = _get_city_tier(city)
         policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
 
@@ -651,7 +651,12 @@ class SignalEngine:
             deployed_city_d1,
             d0_pos_count,
             d1_pos_count,
-        ) = await asyncio.to_thread(self._load_deployed_capital, city, target_date)
+        ) = await asyncio.to_thread(
+            self._load_deployed_capital,
+            city,
+            target_date,
+            mode=self.oms.mode if self.oms else None,
+        )
 
         # Lead-specific budget check
         is_d0 = lead_hours < 12
@@ -1356,7 +1361,7 @@ class SignalEngine:
         # Compute signals from narrowed posterior vs market
         from v2.bankroll import effective_bankroll
 
-        bankroll = effective_bankroll()
+        bankroll = effective_bankroll(mode=self.oms.mode if self.oms else None)
         max_edge = MAX_EDGE
         is_intl = _is_international(city)
         city_tier = _get_city_tier(city)
@@ -1606,20 +1611,21 @@ class SignalEngine:
 
     @staticmethod
     def _load_deployed_capital(
-        city: str, target_date: str
+        city: str, target_date: str, mode: str | None = None
     ) -> tuple[float, float, float, float, float, float, int, int]:
         """Load deployed capital from v2_orders (DB-backed, survives restarts).
 
         Returns (total, city_date, d0_total, d1_total, city_d0, city_d1,
                  d0_pos_count, d1_pos_count).
         D-0 = lead_hours < 12, D-1 = lead_hours >= 12.
-        Uses current trade mode (dry/live) to count only relevant orders.
+        Mode parameter ensures dry OMS uses dry budget, live uses live.
         """
         conn = None
         try:
             from v2 import config as v2cfg
 
-            mode = v2cfg.V2_TRADE_MODE
+            if mode is None:
+                mode = v2cfg.V2_TRADE_MODE
             conn = get_conn("trading")
 
             _open_filter = """

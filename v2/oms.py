@@ -1196,19 +1196,23 @@ class OMS:
             if not forecasts_f:
                 return None
 
-            # 3. Get model prediction
-            from models.signals import _short_label, parse_bucket_boundaries
+            # 3. Get model prediction (all buckets — no boundary parsing needed)
+            from models.signals import _short_label
 
-            lo, hi = parse_bucket_boundaries(bucket, None)
             short = _short_label(bucket)
-            buckets_list = [(short, lo, hi)]
 
-            # Determine lead hours from market_date
-            today = datetime.now(timezone.utc).date()
+            # Determine lead hours using city local time (matches signal_engine)
+            import config as app_cfg
+
+            city_cfg = app_cfg.CITIES.get(city, {})
+            tz_str = city_cfg.get("tz", "UTC")
             try:
+                from zoneinfo import ZoneInfo
+
+                local_now = datetime.now(timezone.utc).astimezone(ZoneInfo(tz_str))
                 mdate = datetime.strptime(market_date, "%Y-%m-%d").date()
-                lead_hours = max(0, (mdate - today).days * 24)
-            except ValueError:
+                lead_hours = max(0, (mdate - local_now.date()).days * 24)
+            except (ValueError, Exception):
                 lead_hours = 0
 
             prediction = await asyncio.to_thread(
@@ -1217,10 +1221,18 @@ class OMS:
                 forecasts_f,
                 market_date,
                 lead_hours,
-                buckets=buckets_list,
             )
 
+            # Look up bucket prob by short label (matches signal_engine keying)
             our_prob = prediction.get("bucket_probs", {}).get(short, 0.0)
+            if our_prob == 0.0:
+                # Fallback: try original bucket label
+                our_prob = prediction.get("bucket_probs", {}).get(bucket, 0.0)
+            if our_prob == 0.0:
+                log.debug(
+                    "Reval: no prob for %s %s %s (short=%s)", city, market_date, bucket, short
+                )
+                return None
 
             # 4. Compute edge (same logic as signal_engine)
             if side == "YES":
@@ -1243,20 +1255,27 @@ class OMS:
         clob_oid = order.get("clob_order_id")
         now = datetime.now(timezone.utc).isoformat()
 
-        # Cancel on CLOB first (live only)
+        # Cancel on CLOB first (live only) — must succeed before DB update
+        # CRITICAL: never mark DB cancelled if CLOB cancel fails (prevents ghost orders)
         if self.mode == "live" and clob_oid and self.exchange:
             try:
                 cancelled = await self.exchange.cancel_order(clob_oid)
                 if not cancelled:
                     log.warning(
-                        "Reval: CLOB cancel failed for order %d (%s) — updating DB anyway",
+                        "Reval: CLOB cancel failed for order %d (%s) — retry next cycle",
                         order_id,
                         reason,
                     )
+                    return False
             except Exception:
-                log.warning("Reval: CLOB cancel error for order %d (%s)", order_id, reason)
+                log.warning(
+                    "Reval: CLOB cancel error for order %d (%s) — retry next cycle",
+                    order_id,
+                    reason,
+                )
+                return False
 
-        # Update DB
+        # Update DB (only reached if CLOB cancel succeeded or dry/no-clob-id mode)
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")

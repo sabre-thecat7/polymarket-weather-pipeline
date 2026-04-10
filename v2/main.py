@@ -120,7 +120,7 @@ async def _reconcile_clob_on_startup(exchange):
                       size_usd, shares, edge, signal_source, condition_id,
                       clob_token_id, lead_hours, status
             FROM v2_orders
-            WHERE mode = 'live' AND status IN ('sent', 'acked', 'partial')"""
+            WHERE mode = 'live' AND status IN ('new', 'sent', 'acked', 'partial')"""
         ).fetchall()
 
         if not orphans:
