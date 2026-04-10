@@ -348,6 +348,15 @@ async def summary(mode: str = "dry"):
                 ).fetchone()[0],
                 2,
             ),
+            "committed": round(
+                conn.execute(
+                    """SELECT COALESCE(SUM(o.size_usd), 0)
+                    FROM v2_orders o
+                    WHERE o.status IN ('sent', 'acked') AND o.mode = ?""",
+                    [mode],
+                ).fetchone()[0],
+                2,
+            ),
             "orders_today": orders_today,
             "rejected_today": rejected_today,
             "compounding": v2cfg.V2_COMPOUNDING,
