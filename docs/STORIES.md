@@ -6,7 +6,7 @@ Last updated: 2026-04-09
 ---
 
 ## Story 1: Order Revalidation Sweep
-Status: in-progress
+Status: done
 
 As the V2 trading system, I want to periodically revalidate open unfilled limit orders
 against current model predictions so that orders with evaporated edge are cancelled
@@ -23,14 +23,14 @@ Acceptance criteria:
 - [ ] Errors logged as WARNING, never crash the loop
 
 ### Chunks:
-- [ ] Chunk 1: `_get_current_edge()` helper — model lookup for (city, date, bucket, side)
-- [ ] Chunk 2: Core `_revalidate_open_orders()` — scan, apply cancel/keep rules, CLOB cancel
-- [ ] Chunk 3: `order_revalidation_loop` async task wired into main.py (19th task)
+- [x] Chunk 1: `_get_current_edge()` helper — model lookup for (city, date, bucket, side) — verified
+- [x] Chunk 2: Core `_revalidate_open_orders()` — scan, apply cancel/keep rules, CLOB cancel — verified
+- [x] Chunk 3: `order_revalidation_loop` async task wired into main.py (20 tasks total) — verified
 
 ---
 
 ## Story 2: Order TTL Enforcement
-Status: pending
+Status: done
 
 As the V2 trading system, I want to enforce max age on unfilled orders so stale orders
 from previous forecast cycles don't get filled at outdated prices.
@@ -42,12 +42,13 @@ Acceptance criteria:
 - [ ] Cancelled orders logged with reason: ttl_expired or past_d0_peak
 
 ### Chunks:
-- [ ] Chunk 1: Config constants + TTL/D-0 peak logic in revalidation sweep
+- [x] Chunk 1: Config constants + TTL/D-0 peak logic in revalidation sweep — verified
+Note: TTL and D-0 peak checks integrated into Story 1's revalidate_open_orders()
 
 ---
 
 ## Story 3: Committed Capital Tracking
-Status: pending
+Status: done
 
 As the V2 trading system, I want budget checks to include committed capital (open
 unfilled live orders) so we don't over-allocate when orders sit on the book.
@@ -60,5 +61,7 @@ Acceptance criteria:
 - [ ] Cancelled orders free committed capital immediately
 
 ### Chunks:
-- [ ] Chunk 1: `_load_committed_capital()` + integrate into budget
-- [ ] Chunk 2: Dashboard API committed field
+- [x] Chunk 1: Budget already counts committed capital (sent/acked/new/partial in _load_deployed_capital) — verified
+- [x] Chunk 2: Dashboard API `committed` field added to /api/summary — verified
+Note: _load_deployed_capital already includes unfilled orders in budget calculation.
+Only needed dashboard separation of committed vs deployed.
