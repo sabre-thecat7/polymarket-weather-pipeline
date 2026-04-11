@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from db_router import get_conn
 from models.bayesian_temp import BayesianTempModel
 from models.xgboost_temp import XGBoostTempModel
 from v2.bucket_calibrator import BucketCalibrator, SigmaCalibrator
@@ -428,6 +429,56 @@ class ModelServer:
         base["cqr_adjustment"] = 0.0
         base["cqr_fallback"] = True
         return base
+
+    # ── Pillar 3 helpers: calibration quality + XGB bucket prob ──────────
+
+    def isotonic_sample_count(self, city: str, lead_hours: int, source: str = "ols") -> int:
+        """Number of isotonic calibration samples for (city, lead, source)."""
+        try:
+            conn = get_conn("trading")
+            lead_bucket = "d0" if lead_hours <= 12 else "d1"
+            row = conn.execute(
+                """SELECT n_pairs FROM bucket_calibration_state
+                   WHERE city=? AND lead=? AND signal_source=? AND side='all'
+                   LIMIT 1""",
+                (city, lead_bucket, source),
+            ).fetchone()
+            conn.close()
+            return row[0] if row else 0
+        except Exception:
+            return 0
+
+    def sigma_multiplier_for(self, city: str, lead_hours: int, source: str = "ols") -> float:
+        """Sigma multiplier for (city, lead, source). 1.0 if uncalibrated."""
+        try:
+            conn = get_conn("trading")
+            lead_bucket = "d0" if lead_hours <= 12 else "d1"
+            row = conn.execute(
+                """SELECT sigma_multiplier FROM sigma_calibration_state
+                   WHERE city=? AND lead=? AND signal_source=?
+                   LIMIT 1""",
+                (city, lead_bucket, source),
+            ).fetchone()
+            conn.close()
+            return row[0] if row and row[0] else 1.0
+        except Exception:
+            return 1.0
+
+    def xgb_bucket_prob(self, city: str, target_date: str, bucket_short: str) -> float | None:
+        """XGB probability for a specific bucket from most recent signal."""
+        try:
+            conn = get_conn("trading")
+            row = conn.execute(
+                """SELECT our_prob FROM v2_signals
+                   WHERE city=? AND market_date=? AND bucket=?
+                   AND signal_source='xgb'
+                   ORDER BY ts DESC LIMIT 1""",
+                (city, target_date, bucket_short),
+            ).fetchone()
+            conn.close()
+            return row[0] if row else None
+        except Exception:
+            return None
 
     async def on_model_refit(self, redis, city: str):
         """Called when trainer publishes new coefficients. Hot-reload."""

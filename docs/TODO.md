@@ -1,15 +1,16 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-10
-> Status: **LIVE** — $1K, 10 cities, D-1 + D-0. 16 open live positions.
-> XGB backtest COMPLETE (38/38 cities, 81.2% HR). Exit strategy sim done.
+> Updated: 2026-04-12
+> Status: **LIVE** — $1K, 10 cities, D-1 + D-0. Running max guard in SHADOW.
 >
-> **Architecture**: 3-tier split DB. 20 V2 async tasks (incl. order revalidation).
+> **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
 > **Strategy**: OLS + isotonic + sigma, hold-to-binary, D-1 primary, D-0/D-2 shadow.
-> **Live cities**: NYC, Dallas, Toronto, Istanbul, Taipei, Warsaw, Shanghai, Wuhan, Hong Kong, Mexico City.
-> **Dry-run**: 44 cities in parallel ($5K bankroll).
-> **Key finding**: NO 60-80¢ is PF 0.92 (-EV). NO mid 30-60¢ is PF 1.78. YES lotto PF 1.33.
-> **Next**: Kill -EV segments, XGB Brier analysis, running max guard, MAE-gated entry.
+> **PF 1.5 Plan**: 7-pillar quant-approved strategy. See `~/.claude/plans/gleaming-hugging-ripple.md`.
+> **Pillar 1 (guard)**: Shadow deployed. +$330 delta, b/c 3.91, 67% active-date stability.
+>   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
+> **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
+>   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
+> **Next**: NO sizing overlay (P3), drawdown throttle (P4), shadow governance (P6), joint replay (P7).
 
 ---
 
@@ -42,7 +43,7 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 | H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. US 47% (kill), INTL 97% (bucket width effect). Brier analysis needed. | **ANALYSIS** |
 | H12 | **Kill -EV segments** | NO 60-80¢ is PF 0.92 (-$226). Remove from live trading. | TODO |
 | H13 | **MAE-gated entry** | Only trade NO where city MAE < 1 bucket. US: only Dallas qualifies. | TODO |
-| H14 | **Running max position guard** | Wire HRRR invalidation → ExitMonitor → sell. Backtest: PF 1.01→1.59 on expensive NO. | TODO |
+| H14 | **Running max position guard** | Exceedance model + shadow guard deployed. +$330 delta, b/c 3.91. Awaiting OOS validation. | **SHADOW** |
 | H15 | **XGB Brier score analysis** | Compare raw/sigma/isotonic Brier. XGB vs OLS per city. Reliability diagram. | TODO |
 | H16 | **Minimum order size fix** | Spread reduction (0.25x) shrinks orders below 5-share minimum → rejected. | TODO |
 | H4 | **Ops observability system (Option B)** | ops_metrics + ops_alerts + pnl_daily + dashboard sparklines + macOS/Telegram alerts. | **DONE** |

@@ -1,7 +1,9 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 dry-run ACTIVE. 44 cities. Brier-optimal sigma calibration (Layer 1) + per-side isotonic (Layer 2) deployed 2026-04-08. MM engine wired as 16th task. Hold-to-binary. Go-live decision Apr 13.
-> **Last updated**: 2026-04-07
+> **Status**: V2 dry-run ACTIVE. 44 cities. Running max guard in SHADOW (Pillar 1).
+> Brier-optimal sigma (Layer 1) + per-side isotonic (Layer 2) deployed 2026-04-08.
+> Hold-to-binary. PF 1.5 plan: 7 pillars, guard first, XGB as execution feature.
+> **Last updated**: 2026-04-12
 
 ---
 
@@ -1600,6 +1602,38 @@ pm:prices:{token_id}         _exit_worker()              check_trailing_exits(pr
 **ExitMonitor** (`v2/exit_monitor.py`) is the primary real-time exit path. The lifecycle loop
 (now 60s, was 300s) serves as the fallback when WebSocket disconnects. Both paths are
 independently safe — the `AND status = 'open'` guard prevents double-processing.
+
+### Running Max Guard — Pillar 1 (2026-04-12, SHADOW)
+
+Probabilistic guard for NO positions. Uses empirical exceedance model to decide
+whether to exit before binary resolution.
+
+```
+ExceedanceModel (v2/running_max_model.py)
+  │ Precomputed: delta = WU_max - running_max_at_hour per (city, 3h bucket)
+  │ 44 cities, 796 city-dates, 0.5s load
+  │
+  ├── p_bucket_hit(rm, lo, hi, city, hour)
+  │     Returns P(WU_max ∈ [lo, hi]) from empirical delta distribution
+  │
+  └── guard_start_hour(city)
+        Per-city earliest hour guard should run (delta std < 1 bucket width)
+        °F cities: typically 15h. °C: 12-18h. Hard floor: 12h.
+
+ExitMonitor._exit_worker
+  │ On each price update for NO positions:
+  ├── Read pm:obs:{city} from Redis (sync, worker thread)
+  ├── Compute p_bucket_hit from ExceedanceModel
+  ├── exit_ev = (1 - yes_best_ask) - slippage - entry_price
+  ├── hold_ev = (1-p_hit)×(1-entry) - p_hit×entry
+  └── Fire when: exit_ev > hold_ev + 0.030 margin
+        GUARD_SHADOW=True → log only, no sells
+        GUARD_SHADOW=False → execute_guard_exit (not yet built)
+```
+
+**Frozen spec**: entry >= 60c, floor hour >= 12h, EV margin 0.030, full exits only.
+**Backtest**: +$330 delta, b/c 3.91, 67% active-date stability (need 70% OOS for live).
+**Cities below 20 dates**: forced to °F/°C regime fallback (23 cities currently).
 
 ### HRRR Watcher (#68, 2026-03-27)
 

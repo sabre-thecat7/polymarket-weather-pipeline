@@ -77,6 +77,71 @@ _MAX_SIGNALS_PER_CITY_DATE = 8
 _MODEL_PROB_FLOOR = 0.01  # Skip NO signals when our_prob < 1%
 _MODEL_PROB_CEIL = 0.99  # Skip YES signals when our_prob > 99%
 
+# ── Pillar 3: Sizing overlay (calibration confidence + XGB + drawdown) ──
+
+
+def _sizing_multiplier(
+    city: str,
+    lead_hours: int,
+    signal_source: str,
+    side: str,
+    xgb_bucket_prob: float | None,
+    model_server=None,
+) -> float:
+    """Compute composite sizing multiplier from calibration quality, XGB overlay,
+    and drawdown throttle. Returns a multiplier in (0, 1.1].
+
+    Components:
+      - Calibration confidence: isotonic sample count → 1.0/0.75/0.50
+      - Sigma confidence: tight σ → size up, wide → size down
+      - XGB overlay (NO only): <5% → 1.1x, 5-10% → 0.85x, else 1.0x
+      - Drawdown throttle: 5%→0.8x, 10%→0.5x, 15%→0.25x
+    """
+    mult = 1.0
+
+    # Calibration confidence from isotonic sample count
+    if model_server is not None:
+        try:
+            n_iso = model_server.isotonic_sample_count(city, lead_hours, signal_source)
+            if n_iso >= 50:
+                mult *= 1.0
+            elif n_iso >= 30:
+                mult *= 0.75
+            else:
+                mult *= 0.50
+        except Exception:
+            mult *= 0.75  # Unknown calibration → conservative
+
+        # Sigma confidence
+        try:
+            sigma = model_server.sigma_multiplier_for(city, lead_hours, signal_source)
+            if sigma != 1.0 and sigma > 0:
+                sigma_wt = min(1.0, 1.0 / max(sigma, 0.5))
+                mult *= sigma_wt
+            else:
+                mult *= 0.75  # Uncalibrated → conservative
+        except Exception:
+            pass
+
+    # XGB overlay — NO only, narrow and data-driven
+    if side == "NO" and xgb_bucket_prob is not None:
+        if xgb_bucket_prob < 0.05:
+            mult *= 1.1  # Strong agreement — mild size-up
+        elif xgb_bucket_prob < 0.10:
+            mult *= 0.85  # Amber zone — modest haircut
+        # >10%: baseline (non-monotonic, don't over-engineer)
+
+    # Drawdown throttle
+    try:
+        from v2.bankroll import drawdown_multiplier
+
+        mult *= drawdown_multiplier()
+    except Exception:
+        pass
+
+    return max(0.1, min(1.1, mult))
+
+
 # Schema for v2_signals table
 _CREATE_V2_SIGNALS = """
 CREATE TABLE IF NOT EXISTS v2_signals (
@@ -819,7 +884,7 @@ class SignalEngine:
                     ",".join(_shadow_tags),
                 )
 
-            # Size
+            # Size — capped half-Kelly with calibration + XGB + drawdown overlay (Pillar 3)
             raw_size = abs(kelly) * bankroll
             size = tier_cap(side, entry_cost, raw_size, bankroll)
 
@@ -829,6 +894,18 @@ class SignalEngine:
             # CQR sizing: reduce size when XGB is overconfident (adj < 0.5)
             if cqr_sizing_mult < 1.0 and side == "NO":
                 size *= cqr_sizing_mult
+
+            # Pillar 3: composite sizing multiplier (calibration + XGB + drawdown)
+            _xgb_bp = None
+            if side == "NO":
+                try:
+                    _xgb_bp = self.model_server.xgb_bucket_prob(city, target_date, b["short"])
+                except Exception:
+                    pass
+            sizing_mult = _sizing_multiplier(
+                city, lead_hours, signal_source, side, _xgb_bp, self.model_server
+            )
+            size *= sizing_mult
 
             # P5: Per-signal budget cap (tier-aware, match V1)
             per_signal_pct = _PER_SIGNAL_PCT.get(city_tier, 0.30)
