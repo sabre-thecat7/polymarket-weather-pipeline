@@ -1115,3 +1115,178 @@ class PositionManager:
             )
 
         return resolutions
+
+    # ── Running Max Guard (Pillar 1) ──────────────────────────────────
+
+    def check_running_max_guard(
+        self,
+        position_id: int,
+        yes_best_bid: float,
+        yes_best_ask: float,
+        exceedance_model=None,
+    ) -> dict | None:
+        """Check if a NO position should be exited based on running max obs.
+
+        Uses the exceedance model to compute P(WU_max in bucket), then
+        compares exit_ev vs hold_ev. Only fires for NO positions with
+        entry >= GUARD_MIN_ENTRY_PRICE, after city-specific guard_start_hour.
+
+        Args:
+            position_id: v2_positions.id
+            yes_best_bid: Current YES best bid from WebSocket
+            yes_best_ask: Current YES best ask from WebSocket
+            exceedance_model: ExceedanceModel instance (passed from ExitMonitor)
+
+        Returns:
+            Dict with guard decision details, or None if guard doesn't apply/fire.
+        """
+        from v2 import config as v2cfg
+
+        if exceedance_model is None:
+            return None
+
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.row_factory = sqlite3.Row
+
+            pos = conn.execute(
+                "SELECT * FROM v2_positions WHERE id = ? AND status = 'open' AND mode = ?",
+                [position_id, self.mode],
+            ).fetchone()
+
+            if not pos:
+                return None
+
+            # Guard only applies to NO positions
+            if pos["side"] != "NO":
+                return None
+
+            # Guard only applies to entry >= GUARD_MIN_ENTRY_PRICE
+            entry_price = pos["entry_price"]
+            if entry_price < v2cfg.GUARD_MIN_ENTRY_PRICE:
+                return None
+
+            city = pos["city"]
+            bucket = pos["bucket"]
+            market_date = pos["market_date"]
+
+            city_cfg = config.CITIES.get(city, {})
+            tz_name = city_cfg.get("tz", "UTC")
+
+            try:
+                tz = ZoneInfo(tz_name)
+            except Exception:
+                return None
+
+            # Check local hour vs guard start
+            now_local = datetime.now(timezone.utc).astimezone(tz)
+            local_hour = now_local.hour
+            guard_start = max(
+                exceedance_model.guard_start_hour(city),
+                v2cfg.GUARD_FLOOR_HOUR,
+            )
+
+            if local_hour < guard_start:
+                return None
+
+            # Get running max from Redis (sync — this runs in a worker thread
+            # via asyncio.to_thread, so there is no running event loop here)
+            import redis as sync_redis
+
+            try:
+                r = sync_redis.from_url(v2cfg.REDIS_URL, decode_responses=True)
+                obs_data = r.hgetall(v2cfg.KEY_OBS.format(city=city))
+                r.close()
+            except Exception:
+                log.debug("Guard: Redis connection failed for %s", city)
+                return None
+
+            if not obs_data:
+                log.debug("Guard: no Redis obs for %s", city)
+                return None
+
+            # Check obs freshness
+            latest_time_str = obs_data.get("latest_time", "")
+            if latest_time_str:
+                try:
+                    latest_dt = datetime.fromisoformat(latest_time_str.replace("Z", "+00:00"))
+                    age_s = (datetime.now(timezone.utc) - latest_dt).total_seconds()
+                    if age_s > v2cfg.GUARD_OBS_MAX_AGE_S:
+                        log.debug("Guard: stale obs for %s (%.0fs old)", city, age_s)
+                        return None
+                except Exception:
+                    pass
+
+            running_max_str = obs_data.get("max_so_far")
+            if not running_max_str:
+                return None
+
+            try:
+                running_max = float(running_max_str)
+            except (ValueError, TypeError):
+                return None
+
+            # Parse bucket bounds
+            from scripts.backtest_running_max import parse_bucket_bounds
+
+            bounds = parse_bucket_bounds(bucket, city)
+            if bounds is None:
+                log.warning("Guard: unparseable bucket '%s' for %s", bucket, city)
+                return None
+
+            bucket_lo, bucket_hi = bounds
+
+            # Compute P(bucket hit)
+            p_hit = exceedance_model.p_bucket_hit(
+                running_max, bucket_lo, bucket_hi, city, local_hour
+            )
+
+            # Side-aware liquidation: NO position, sell at ~(1 - yes_best_ask)
+            no_liquidation = max(0.0, (1.0 - yes_best_ask) - v2cfg.GUARD_EXIT_SLIPPAGE)
+            exit_ev = no_liquidation - entry_price
+
+            # Hold EV: binary resolution expected value
+            hold_ev = (1.0 - p_hit) * (1.0 - entry_price) - p_hit * entry_price
+
+            # Guard fires when exit_ev > hold_ev + margin
+            should_fire = exit_ev > hold_ev + v2cfg.GUARD_EV_MARGIN
+
+            result = {
+                "position_id": position_id,
+                "city": city,
+                "market_date": market_date,
+                "bucket": bucket,
+                "entry_price": entry_price,
+                "running_max": running_max,
+                "local_hour": local_hour,
+                "p_hit": round(p_hit, 4),
+                "exit_ev": round(exit_ev, 4),
+                "hold_ev": round(hold_ev, 4),
+                "margin": v2cfg.GUARD_EV_MARGIN,
+                "should_fire": should_fire,
+                "shadow": v2cfg.GUARD_SHADOW,
+            }
+
+            if should_fire:
+                log.warning(
+                    "GUARD %s: %s %s %s rm=%.1f p_hit=%.1f%% exit_ev=%.3f hold_ev=%.3f [%s]",
+                    "SHADOW" if v2cfg.GUARD_SHADOW else "FIRE",
+                    city,
+                    bucket,
+                    market_date,
+                    running_max,
+                    p_hit * 100,
+                    exit_ev,
+                    hold_ev,
+                    "would exit" if v2cfg.GUARD_SHADOW else "exiting",
+                )
+
+            return result
+
+        except Exception:
+            log.exception("Guard check failed for position %d", position_id)
+            return None
+        finally:
+            if conn:
+                conn.close()

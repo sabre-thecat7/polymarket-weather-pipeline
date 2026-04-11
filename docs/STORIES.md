@@ -1,67 +1,161 @@
-# Phase: Limit Order Lifecycle Management
-Mode: batch
-Started: 2026-04-09
-Last updated: 2026-04-09
+# Phase: Running Max Guard (Pillar 1)
+Mode: batch (Stories 1-2), tight (Story 3)
+Started: 2026-04-11
+Last updated: 2026-04-12
+
+Plan: ~/.claude/plans/gleaming-hugging-ripple.md
+Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
 
 ---
 
-## Story 1: Order Revalidation Sweep
+## Story 1: Exceedance Model
 Status: done
 
-As the V2 trading system, I want to periodically revalidate open unfilled limit orders
-against current model predictions so that orders with evaporated edge are cancelled
-before adverse fills.
+As the trading system, I want a per-city empirical model of
+`delta = WU_daily_max - running_max_at_hour` so that the running max guard
+can compute `P(WU_max ∈ [bucket_lo, bucket_hi])` for any open NO position.
 
 Acceptance criteria:
-- [ ] New async task `order_revalidation_loop` runs every signal cycle (~15 min)
-- [ ] For each open unfilled order (sent/acked), re-query model for current edge
-- [ ] Cancel if: edge flipped direction, edge < MIN_EDGE (3%)
-- [ ] Reprice if: edge valid but price changed >2 ticks (delegate to U5)
-- [ ] Keep if: edge valid, price unchanged
-- [ ] Live: cancel on CLOB + DB. Dry: DB only
-- [ ] Per-cycle log: `REVALIDATION: checked=N, cancelled=N, repriced=N, kept=N`
-- [ ] Errors logged as WARNING, never crash the loop
+- [ ] Per-city, per-hour-bucket (3h intervals) delta distribution as sorted arrays
+- [ ] `p_bucket_hit(rm, lo, hi, city, hour)` returns calibrated probability
+- [ ] Per-city `guard_start_hour` derived from when delta std < 1 bucket width
+- [ ] °F/°C regime fallback for cities with <20 city-dates
+- [ ] Precompute on import, daily refresh mechanism
+- [ ] Data: `station_obs_hourly` (temp_f/temp_c) + `wu_daily` from weather.db
+- [ ] Unit tests: p_bucket_hit math, edge cases, °F/°C handling
+
+Error handling:
+- Missing station data → WARNING + skip city
+- City not in CITIES config → skip with log
+- <5 samples in cell → regime-level pooled distribution + WARNING
 
 ### Chunks:
-- [x] Chunk 1: `_get_current_edge()` helper — model lookup for (city, date, bucket, side) — verified
-- [x] Chunk 2: Core `_revalidate_open_orders()` — scan, apply cancel/keep rules, CLOB cancel — verified
-- [x] Chunk 3: `order_revalidation_loop` async task wired into main.py (20 tasks total) — verified
+- [x] Chunk 1: Data extraction — verified (0.5s build, 44 cities)
+- [x] Chunk 2: `ExceedanceModel` class — v2/running_max_model.py — verified
+- [x] Chunk 3: 20 unit tests — tests/test_running_max_model.py — all pass
+
+E2e tests: not applicable (research/model component)
+Docs updated: no (update after Story 3)
 
 ---
 
-## Story 2: Order TTL Enforcement
+## Story 2: False Positive Backtest
 Status: done
+Note: Gate 3 at 67% (8/12 active dates) — below 70% threshold for live.
+Deploying to SHADOW. Promotion bar unchanged: next OOS sample must clear 70%.
+Frozen spec: entry>=60c, floor>=12h, EV margin=0.030, full exits only.
 
-As the V2 trading system, I want to enforce max age on unfilled orders so stale orders
-from previous forecast cycles don't get filled at outdated prices.
+As a quant, I want to validate the running max guard on ALL resolved V2 NO
+positions so that I know the guard's net dollar delta is positive before deploying.
 
 Acceptance criteria:
-- [ ] Config: ORDER_TTL_LIVE_S = 21600 (6h), ORDER_TTL_DRY_S = 43200 (12h)
-- [ ] Config: ORDER_TTL_D0_CUTOFF_H = 15 (cancel D-0 past 3pm local)
-- [ ] TTL check integrated into revalidation sweep (Story 1 chunk 2)
-- [ ] Cancelled orders logged with reason: ttl_expired or past_d0_peak
+- [ ] Replay running_max at each hour for every resolved NO position
+- [ ] At each hour >= guard_start_hour: compute exit_ev vs hold_ev
+- [ ] Liquidation value: bbo_history (YES best_bid for YES, 1-best_ask for NO) — primary
+- [ ] Fallback: market_snapshots.yes_price with 2% slippage haircut, labeled approximate
+- [ ] Report: net $ delta, benefit/cost, per-date stability (% dates positive)
+- [ ] Breakdown: city, hour, entry price tier, region
+- [ ] Gate check printed: PASS/FAIL with reasons
+- [ ] If gate fails: print diagnostic, do NOT proceed to Story 3
+
+Gate (ordered):
+1. Net dollar delta positive
+2. Benefit/cost > 2.0
+3. Positive delta on >= 70% of resolved dates
+4. FPR < 30% (secondary)
+
+EV comparison (side-aware):
+```
+# NO position (holding NO token, YES book visible):
+exit_ev = (1 - yes_best_ask) - exit_slippage    # sell NO at ~(1-ask)
+hold_ev = (1 - p_hit) × (1 - entry_price) - p_hit × entry_price
+```
+Fire when: exit_ev > hold_ev
+
+Error handling:
+- Position with no station obs → skip + WARNING, report count
+- Position with unparseable bucket → skip + WARNING
+- No bbo_history → fallback market_snapshots + slippage + label as approximate
 
 ### Chunks:
-- [x] Chunk 1: Config constants + TTL/D-0 peak logic in revalidation sweep — verified
-Note: TTL and D-0 peak checks integrated into Story 1's revalidate_open_orders()
+- [x] Chunk 1: Replay engine — verified (1,401 positions, bbo_history primary)
+- [x] Chunk 2: EV trigger + report — scripts/backtest_running_max.py — verified
+      Results: +$330 delta, b/c 3.91, 67% active-date stability, 6.1% book FPR
+
+E2e tests: not applicable (one-time validation script)
+Docs updated: no
 
 ---
 
-## Story 3: Committed Capital Tracking
-Status: done
+## Story 3: Wire Guard into ExitMonitor (shadow mode)
+Status: done (shadow deployed, Chunk 3 deferred until OOS validation)
+Note: S2 gate at 67% active-date — deploying to shadow per quant decision.
 
-As the V2 trading system, I want budget checks to include committed capital (open
-unfilled live orders) so we don't over-allocate when orders sit on the book.
+As the V2 execution system, I want ExitMonitor to check open NO positions
+against the running max guard so that positions heading toward loss are
+identified and logged (shadow) or exited (live).
 
 Acceptance criteria:
-- [ ] `_load_committed_capital()` — SUM(size_usd) of live orders in (sent, acked)
-- [ ] Budget = bankroll * 0.80 - deployed - committed
-- [ ] Per-city budget also accounts for committed
-- [ ] Dashboard: committed field in summary endpoint
-- [ ] Cancelled orders free committed capital immediately
+- [ ] ExitMonitor reads `pm:obs:{city}` from Redis for max_so_far + latest_time
+- [ ] For each open NO position: p_bucket_hit → exit_ev vs hold_ev
+- [ ] Live EV: WebSocket best_bid/best_ask from ExitMonitor (primary). Side-aware:
+      YES → yes_best_bid, NO → 1 - yes_best_ask. Redis fallback only if WS missing
+      AND Redis ts < 5min.
+- [ ] Guard fires → logs full context (city, bucket, rm, p_hit, exit_ev, hold_ev, hour)
+- [ ] GUARD_SHADOW=True default — log only, no sells
+- [ ] GUARD_SHADOW=False → dedicated guard exit path (NOT ad-hoc TP sell path)
+- [ ] Guard only after city-specific guard_start_hour
+- [ ] Does NOT affect YES positions or hold-strategy positions
+
+Dedicated guard exit path (first-class order/fill accounting):
+- New: `execute_guard_exit(position_id, reason_context)` in position_manager.py
+- Creates v2_orders row: side='SELL', algo=LimitWithEscalation
+- Records: exit_reason='guard_exit', guard context (p_hit, exit_ev, hold_ev)
+- Full fill tracking via existing fill_monitor (not fire-and-forget)
+- Does NOT reuse TP sell path (pos_mgr:427 has known tracking gap)
+
+Config: GUARD_SHADOW, GUARD_START_HOURS (dict), GUARD_EXIT_SLIPPAGE
+
+Error handling:
+- Redis obs missing/stale (>2h) → WARNING + skip
+- Bucket parse failure → WARNING + skip position
+- Guard check crash → catch ERROR + continue other positions
+- Exchange/sell failure → log ERROR + retry next cycle (don't mark DB closed on fail)
 
 ### Chunks:
-- [x] Chunk 1: Budget already counts committed capital (sent/acked/new/partial in _load_deployed_capital) — verified
-- [x] Chunk 2: Dashboard API `committed` field added to /api/summary — verified
-Note: _load_deployed_capital already includes unfilled orders in budget calculation.
-Only needed dashboard separation of committed vs deployed.
+- [x] Chunk 1: Config — v2/config.py: GUARD_SHADOW, GUARD_MIN_ENTRY_PRICE,
+      GUARD_FLOOR_HOUR, GUARD_EV_MARGIN, GUARD_EXIT_SLIPPAGE, GUARD_OBS_MAX_AGE_S — verified
+- [x] Chunk 2: Guard logic — check_running_max_guard() in position_manager.py.
+      Reads Redis obs, calls exceedance model, computes exit_ev vs hold_ev,
+      side-aware liquidation (1-yes_ask for NO). — verified
+- [x] Chunk 2b: Guard slot in exit_monitor.py _exit_worker. Runs after price
+      resolution for NO positions. ExceedanceModel loaded in main.py on startup. — verified
+- [x] Chunk 2c: Stats logging — guard_checks/guard_fires/guard_exits in _stats_loop. — verified
+- [ ] Chunk 3: Dedicated guard exit — execute_guard_exit() (DEFERRED: shadow mode first,
+      build when OOS data clears 70% active-date gate)
+- [x] Chunk 4: Tests — 3 guard tests + 111 V2 tests passing — verified
+
+E2e tests: manual verify (logs after V2 restart with shadow mode)
+Docs updated: yes (ARCHITECTURE_V2.md, TODO.md, STRATEGY_AND_GO_LIVE.md)
+
+---
+
+## Story 4: XGB as Fitted Guard Feature
+Status: blocked (Story 2 gate PASS + Story 3 shadow validated for 5+ days)
+
+Deferred — build only if exceedance-only guard passes gate and produces
+positive $ delta in shadow mode for 5+ resolved dates.
+
+---
+
+## Test Evaluation
+
+| Function/Path | Discovery | Cost | Decision | Reason |
+|---|---|---|---|---|
+| p_bucket_hit() | Days | Money | UNIT TEST | Core math, wrong = bad exits |
+| exit_ev vs hold_ev | Days | Money | UNIT TEST | Wrong EV = exits winners |
+| guard_start_hour | Hours | Medium | UNIT TEST | Wrong hour = high FP rate |
+| execute_guard_exit() | Hours | Money | UNIT TEST | Wrong sell = lost money |
+| ExitMonitor guard slot | Immediate | Low | Log + manual | Crashes visibly, shadow safe |
+| Backtest replay | Immediate | Low | No test | One-time script, output verified |
+| Redis obs read | Immediate | Low | No test (log) | Missing obs logged, skips |

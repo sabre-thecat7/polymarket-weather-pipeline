@@ -485,7 +485,23 @@ async def main(
     # ExitMonitor: real-time TP/resolution checks driven by WebSocket prices
     from v2.exit_monitor import ExitMonitor
 
-    exit_monitor = ExitMonitor(position_manager=pos_mgr, mode=trade_mode)
+    # Running Max Guard (Pillar 1): exceedance model for NO position protection
+    _exceedance_model = None
+    try:
+        from v2.running_max_model import ExceedanceModel
+
+        _exceedance_model = ExceedanceModel.from_db()
+        log.info(
+            "Running max guard: exceedance model loaded (%d cities)", len(_exceedance_model._deltas)
+        )
+    except Exception:
+        log.warning("Running max guard: failed to load exceedance model — guard disabled")
+
+    exit_monitor = ExitMonitor(
+        position_manager=pos_mgr,
+        mode=trade_mode,
+        exceedance_model=_exceedance_model,
+    )
     ws_client._exit_monitor = exit_monitor  # Wire WebSocket → ExitMonitor callback
 
     # BBO Logger: persist WebSocket bid/ask to SQLite for spread analysis (#74)
