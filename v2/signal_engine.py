@@ -718,6 +718,10 @@ class SignalEngine:
         D0_MAX_POSITIONS = 150
         D1_MAX_POSITIONS = 200  # raised to 200 — D-1 generates 97% of P&L
 
+        # Pillar 4: concentration caps (live tighter than dry)
+        is_live = (self.oms.mode if self.oms else "dry") == "live"
+        MAX_CITY_CONCENTRATION = 0.25 if is_live else 0.35  # % of deployed capital
+
         (
             deployed_total,
             deployed_city,
@@ -771,6 +775,17 @@ class SignalEngine:
         # Overall portfolio cap still applies
         if deployed_total >= max_portfolio:
             self._cycle_metrics["budget_cap"] += 1
+            return
+
+        # Pillar 4: city concentration cap
+        if deployed_total > 0 and deployed_city / deployed_total > MAX_CITY_CONCENTRATION:
+            self._cycle_metrics["budget_cap"] += 1
+            log.debug(
+                "City concentration cap: %s at %.0f%% > %.0f%% limit",
+                city,
+                deployed_city / deployed_total * 100,
+                MAX_CITY_CONCENTRATION * 100,
+            )
             return
 
         # City budget — also split by lead (30/70 D-0/D-1)
