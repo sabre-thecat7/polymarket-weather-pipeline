@@ -1,10 +1,12 @@
-# Phase: Running Max Guard (Pillar 1)
+# Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: batch (Stories 1-2), tight (Story 3)
 Started: 2026-04-11
 Last updated: 2026-04-12
+Status: Stories 1-3 done, Story 4 blocked on shadow data
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
+Branch: feat/running-max-guard (5 commits, 3 audit rounds)
 
 ---
 

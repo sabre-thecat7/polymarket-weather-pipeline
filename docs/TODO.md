@@ -34,18 +34,54 @@ orders that placed on CLOB before DB updated (process killed mid-flight) have no
 `clob_order_id` → reconciliation can't find them. Workaround: `python -m scripts.reconcile_live --fix`
 after every restart. Long-term fix: persist `clob_order_id` synchronously before placing order.
 
-## HIGH — Fix Before Scaling
+## HIGH — PF 1.5 Pillars (quant-approved plan, 2026-04-12)
+
+| # | Pillar | Item | Status | Date |
+|---|--------|------|--------|------|
+| P1a | P1 | **Exceedance model** — p_bucket_hit per city/hour | **DONE** | Apr 12 |
+| P1b | P1 | **FP backtest** — +$330 delta, b/c 3.91, 67% active-date | **DONE** | Apr 12 |
+| P1c | P1 | **Guard in ExitMonitor (shadow)** — frozen spec, 3 audit rounds | **SHADOW** | Apr 12 |
+| P1d | P1 | **XGB fitted guard feature** — logistic model on bucket-hit | BLOCKED | ~Apr 19 (needs 7d shadow) |
+| P1e | P1 | **Dedicated guard exit (execute_guard_exit)** — first-class sell | BLOCKED | OOS 70% active-date gate |
+| P3a | P3 | **NO sizing overlay** — XGB <5% up, 5-10% haircut, calibration | **DONE** | Apr 12 |
+| P4a | P4 | **Drawdown throttle** — 5%→0.8x, 10%→0.5x, 15%→0.25x | **DONE** | Apr 12 |
+| P4b | P4 | **City concentration cap** — 25% live, 35% dry | **DONE** | Apr 12 |
+| P5 | P5 | **Alpha decay analysis** — model D-1 edge lifecycle | TODO | ~Apr 22 (research) |
+| P6a | P6 | **Region scorecard** — rolling 14d PF per region×side | TODO | ~Apr 22 |
+| P6b | P6 | **Shadow segment governance** — all kills need 10+ dates + stat test | COLLECTING | ~Apr 22 (need 10+ dates) |
+| P7 | P7 | **Joint replay** — bankroll-aware validation, all layers | **DONE** | Apr 12 |
+
+### Guard Shadow → Live Promotion Timeline
+
+| Date | Milestone | Action |
+|------|-----------|--------|
+| Apr 12 | Guard shadow deployed | Monitor `GUARD SHADOW` log lines |
+| Apr 15 | 3 resolved dates with guard data | Check: guard firing? Reasonable cities/hours? |
+| Apr 19 | 7 resolved dates | Run backtest on OOS data. Active-date hit rate? |
+| Apr 19 | If OOS ≥ 70% | Build P1d (XGB fitted feature) + P1e (execute_guard_exit) |
+| Apr 19 | If OOS < 70% | Inspect Apr 8/11 winner-exit cases. Adjust or keep shadow. |
+| Apr 22 | 10+ post-epoch dates | Segment kill/scale decisions (P6b). Alpha decay (P5). Region scorecard (P6a). |
+| Apr 22 | Joint replay re-run | Final PF check with guard + sizing + drawdown |
+
+### Key Evidence Gates (unchanged)
+
+| Decision | Gate |
+|---|---|
+| Guard → live | Net $ delta positive, b/c > 2.0, OOS active-date ≥ 70% |
+| Kill a segment | 10+ post-epoch dates, 100+ trades, Wilson 95% CI below breakeven |
+| Kill a region×side | 3 consecutive weeks PF < 0.90 |
+| Enable partial exits | Full exits validated first, then shadow partials +$ delta 14+ days |
+
+## HIGH — Other Items
 
 | # | Item | Why | Status |
 |---|------|-----|--------|
-| H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. Need winner (Taipei resolves Apr 10). | WAIT |
-| H2 | **TP sell order tracking** | When TP_EXECUTE_SELLS enabled, sells are untracked (no v2_orders row). Currently safe: TP disabled (shadow only). | TODO (before enabling TP) |
-| H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. US 47% (kill), INTL 97% (bucket width effect). Brier analysis needed. | **ANALYSIS** |
-| H12 | **Kill -EV segments** | NO 60-80¢ is PF 0.92 (-$226). Remove from live trading. | TODO |
-| H13 | **MAE-gated entry** | Only trade NO where city MAE < 1 bucket. US: only Dallas qualifies. | TODO |
-| H14 | **Running max position guard** | Exceedance model + shadow guard deployed. +$330 delta, b/c 3.91. Awaiting OOS validation. | **SHADOW** |
-| H15 | **XGB Brier score analysis** | Compare raw/sigma/isotonic Brier. XGB vs OLS per city. Reliability diagram. | TODO |
-| H16 | **Minimum order size fix** | Spread reduction (0.25x) shrinks orders below 5-share minimum → rejected. | TODO |
+| H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |
+| H2 | **TP sell order tracking** | Sells untracked when TP_EXECUTE_SELLS enabled. Safe: TP disabled. | TODO (before enabling TP) |
+| H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. Brier analysis pending. | ANALYSIS |
+| H10 | **Data retention policy** | market_ts.db at 35GB growing 1GB/day. | TODO |
+| H11 | **Reprice race condition** | DB marks cancelled before CLOB cancel succeeds. | TODO |
+| H16 | **Minimum order size fix** | Spread reduction shrinks orders below 5-share minimum. | TODO |
 | H4 | **Ops observability system (Option B)** | ops_metrics + ops_alerts + pnl_daily + dashboard sparklines + macOS/Telegram alerts. | **DONE** |
 | H5 | **City filter leak** | Defense-in-depth filter in signal_engine.py + OMS. V2 restarted. | **DONE** |
 | H6 | **HRRR "Missing forecasts" errors** | HRRR/GraphCast now optional — graceful degradation. | **DONE** |
