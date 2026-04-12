@@ -124,6 +124,16 @@ WS_RECONNECT_BASE = 5  # Initial reconnect delay (seconds)
 WS_RECONNECT_MAX = 60  # Max reconnect delay
 WS_HEARTBEAT = 30  # Ping interval
 
+# ── Running Max Guard (Pillar 1) ───────────────────────────────────────
+# Frozen spec from backtest: +$330 delta, b/c 3.91, 67% active-date stability.
+# Shadow mode until OOS sample clears 70% active-date gate.
+GUARD_SHADOW = os.environ.get("V2_GUARD_SHADOW", "true").lower() == "true"
+GUARD_MIN_ENTRY_PRICE = 0.60  # Only guard NO positions >= 60c entry
+GUARD_FLOOR_HOUR = 12  # Hard floor: never fire before 12h local
+GUARD_EV_MARGIN = 0.030  # Fitted from replay — exit_ev must exceed hold_ev by this
+GUARD_EXIT_SLIPPAGE = 0.02  # 2% assumed slippage on guard exit sells
+GUARD_OBS_MAX_AGE_S = 7200  # Skip guard if Redis obs > 2h stale
+
 # ── Polymarket CLOB websocket ────────────────────────────────────────
 
 CLOB_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"

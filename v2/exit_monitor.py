@@ -52,9 +52,10 @@ class PositionSnapshot:
 class ExitMonitor:
     """Real-time exit checking driven by WebSocket price updates."""
 
-    def __init__(self, position_manager, mode: str = "dry"):
+    def __init__(self, position_manager, mode: str = "dry", exceedance_model=None):
         self.pos_mgr = position_manager
         self.mode = mode
+        self._exceedance_model = exceedance_model
         self._price_queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX_SIZE)
         self._token_index: dict[str, list[PositionSnapshot]] = {}
         self._last_check: dict[int, float] = {}  # position_id → last check timestamp
@@ -64,6 +65,9 @@ class ExitMonitor:
             "tp_activations": 0,
             "tp_exits": 0,
             "price_resolutions": 0,
+            "guard_checks": 0,
+            "guard_fires": 0,
+            "guard_exits": 0,
             "queue_drops": 0,
             "debounced": 0,
             "spread_skips": 0,
@@ -91,13 +95,14 @@ class ExitMonitor:
         mid = (best_bid + best_ask) / 2.0
 
         try:
-            # Queue (token_id, best_bid, mid) — bid for TP trailing (#76), mid for price resolution
-            self._price_queue.put_nowait((token_id, best_bid, mid))
+            # Queue (token_id, best_bid, best_ask, mid)
+            # bid for TP trailing (#76), ask for guard NO liquidation, mid for price resolution
+            self._price_queue.put_nowait((token_id, best_bid, best_ask, mid))
         except asyncio.QueueFull:
             # Drop oldest by getting and discarding, then putting new
             try:
                 self._price_queue.get_nowait()
-                self._price_queue.put_nowait((token_id, best_bid, mid))
+                self._price_queue.put_nowait((token_id, best_bid, best_ask, mid))
             except asyncio.QueueEmpty:
                 log.warning("ExitMonitor: queue overflow AND empty — potential data loss")
             self._stats["queue_drops"] += 1
@@ -242,19 +247,19 @@ class ExitMonitor:
             try:
                 # Wait for first item (blocks until available)
                 first = await self._price_queue.get()
-                # Queue items are (token_id, best_bid, mid) — bid for TP, mid for resolution (#76)
-                batch = {first[0]: (first[1], first[2])}  # token_id → (best_bid, mid)
+                # Queue items are (token_id, best_bid, best_ask, mid)
+                batch = {first[0]: (first[1], first[2], first[3])}  # token_id → (bid, ask, mid)
 
                 # Drain remaining items (non-blocking, coalesce same token)
                 while not self._price_queue.empty():
                     try:
-                        token_id, bid, mid = self._price_queue.get_nowait()
-                        batch[token_id] = (bid, mid)  # Keep latest
+                        token_id, bid, ask, mid = self._price_queue.get_nowait()
+                        batch[token_id] = (bid, ask, mid)  # Keep latest
                     except asyncio.QueueEmpty:
                         break
 
                 # Process each token's positions
-                for token_id, (best_bid, yes_price) in batch.items():
+                for token_id, (best_bid, best_ask, yes_price) in batch.items():
                     positions = self._token_index.get(token_id, [])
                     for pos in positions:
                         # Debounce: skip if checked recently
@@ -346,6 +351,28 @@ class ExitMonitor:
                                 pos.position_id,
                             )
 
+                        # Running max guard — NO positions only
+                        if pos.side == "NO" and self._exceedance_model is not None:
+                            try:
+                                guard = await asyncio.to_thread(
+                                    self.pos_mgr.check_running_max_guard,
+                                    pos.position_id,
+                                    best_bid,  # yes_best_bid
+                                    best_ask,  # yes_best_ask (executable, not mid)
+                                    self._exceedance_model,
+                                )
+                                if guard:
+                                    self._stats["guard_checks"] += 1
+                                    if guard["should_fire"]:
+                                        self._stats["guard_fires"] += 1
+                                        # Shadow mode: log only, no sell
+                                        # Live mode: execute_guard_exit (Story 3 Chunk 3)
+                            except Exception:
+                                log.debug(
+                                    "RT guard check failed for pos %d",
+                                    pos.position_id,
+                                )
+
                         self._stats["checks"] += 1
 
             except asyncio.CancelledError:
@@ -377,12 +404,16 @@ class ExitMonitor:
             qsize = self._price_queue.qsize()
             log.info(
                 "ExitMonitor: %d checks, %d TP activations, %d TP exits, "
-                "%d price resolutions, %d debounced, %d spread skips, "
+                "%d price resolutions, guard=%d/%d/%d (checks/fires/exits), "
+                "%d debounced, %d spread skips, "
                 "%d queue drops, queue=%d, tokens=%d, positions=%d",
                 s["checks"],
                 s["tp_activations"],
                 s["tp_exits"],
                 s["price_resolutions"],
+                s["guard_checks"],
+                s["guard_fires"],
+                s["guard_exits"],
                 s["debounced"],
                 s["spread_skips"],
                 s["queue_drops"],

@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from v2.position_manager import classify_exit_segment, get_exit_config
+from v2.position_manager import PositionManager, classify_exit_segment, get_exit_config
 
 
 class TestExitStrategyAssignment:
@@ -179,3 +179,60 @@ class TestResolutionSourcePriority:
         }
         result = pm.resolve_expired_positions(pm_resolutions=fake_resolutions)
         assert isinstance(result, list)
+
+
+class TestRunningMaxGuard:
+    """Test check_running_max_guard logic without DB/Redis."""
+
+    def test_skips_yes_position(self):
+        """Guard should not fire on YES positions."""
+        from unittest.mock import MagicMock, patch
+
+        pm = PositionManager(mode="dry")
+        mock_conn = MagicMock()
+        mock_pos = {
+            "id": 1,
+            "side": "YES",
+            "entry_price": 0.05,
+            "city": "Istanbul",
+            "bucket": "25°C",
+            "market_date": "2026-04-10",
+            "status": "open",
+        }
+        mock_conn.execute.return_value.fetchone.return_value = mock_pos
+        mock_conn.row_factory = None
+
+        with patch("v2.position_manager.get_conn", return_value=mock_conn):
+            result = pm.check_running_max_guard(1, 0.95, 0.96, MagicMock())
+
+        assert result is None
+
+    def test_skips_cheap_no(self):
+        """Guard should skip NO positions below GUARD_MIN_ENTRY_PRICE."""
+        from unittest.mock import MagicMock, patch
+
+        pm = PositionManager(mode="dry")
+        mock_pos = MagicMock()
+        mock_pos.__getitem__ = lambda self, k: {
+            "id": 1,
+            "side": "NO",
+            "entry_price": 0.45,
+            "city": "Dallas",
+            "bucket": "86-87",
+            "market_date": "2026-04-10",
+            "status": "open",
+        }[k]
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = mock_pos
+        mock_conn.row_factory = None
+
+        with patch("v2.position_manager.get_conn", return_value=mock_conn):
+            result = pm.check_running_max_guard(1, 0.15, 0.16, MagicMock())
+
+        assert result is None  # 45c < 60c threshold
+
+    def test_no_model_returns_none(self):
+        """Guard returns None when no exceedance model provided."""
+        pm = PositionManager(mode="dry")
+        result = pm.check_running_max_guard(1, 0.50, 0.51, exceedance_model=None)
+        assert result is None

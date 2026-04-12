@@ -55,3 +55,71 @@ class TestEffectiveBankroll:
         mock_config.BANKROLL = 10000.0
         result = effective_bankroll(compounding=False)
         assert result == 10000.0
+
+
+class TestDrawdownMultiplier:
+    """Test drawdown_multiplier sizing throttle."""
+
+    @patch("v2.bankroll.v2cfg")
+    def test_no_compounding_returns_1(self, mock_cfg):
+        """Drawdown throttle disabled when compounding off."""
+        mock_cfg.V2_COMPOUNDING = False
+        from v2.bankroll import drawdown_multiplier
+
+        assert drawdown_multiplier() == 1.0
+
+    @patch("v2.bankroll._get_peak_equity", return_value=10000.0)
+    @patch("v2.bankroll._get_realized_pnl", return_value=-600.0)
+    @patch("v2.bankroll.config")
+    @patch("v2.bankroll.v2cfg")
+    def test_5pct_drawdown(self, mock_cfg, mock_config, mock_pnl, mock_peak):
+        """5% drawdown → 0.80x sizing."""
+        mock_cfg.V2_COMPOUNDING = True
+        mock_cfg.V2_TRADE_MODE = "dry"
+        mock_config.BANKROLL = 10000.0
+        from v2.bankroll import drawdown_multiplier
+
+        result = drawdown_multiplier(mode="dry")
+        assert result == 0.80
+
+    @patch("v2.bankroll._get_peak_equity", return_value=10000.0)
+    @patch("v2.bankroll._get_realized_pnl", return_value=-1200.0)
+    @patch("v2.bankroll.config")
+    @patch("v2.bankroll.v2cfg")
+    def test_10pct_drawdown(self, mock_cfg, mock_config, mock_pnl, mock_peak):
+        """10%+ drawdown → 0.50x sizing."""
+        mock_cfg.V2_COMPOUNDING = True
+        mock_cfg.V2_TRADE_MODE = "dry"
+        mock_config.BANKROLL = 10000.0
+        from v2.bankroll import drawdown_multiplier
+
+        result = drawdown_multiplier(mode="dry")
+        assert result == 0.50
+
+    @patch("v2.bankroll._get_peak_equity", return_value=10000.0)
+    @patch("v2.bankroll._get_realized_pnl", return_value=-1800.0)
+    @patch("v2.bankroll.config")
+    @patch("v2.bankroll.v2cfg")
+    def test_15pct_drawdown(self, mock_cfg, mock_config, mock_pnl, mock_peak):
+        """15%+ drawdown → 0.25x sizing."""
+        mock_cfg.V2_COMPOUNDING = True
+        mock_cfg.V2_TRADE_MODE = "dry"
+        mock_config.BANKROLL = 10000.0
+        from v2.bankroll import drawdown_multiplier
+
+        result = drawdown_multiplier(mode="dry")
+        assert result == 0.25
+
+    @patch("v2.bankroll._get_peak_equity", return_value=10000.0)
+    @patch("v2.bankroll._get_realized_pnl", return_value=500.0)
+    @patch("v2.bankroll.config")
+    @patch("v2.bankroll.v2cfg")
+    def test_no_drawdown_returns_1(self, mock_cfg, mock_config, mock_pnl, mock_peak):
+        """Above peak equity → 1.0x (no throttle)."""
+        mock_cfg.V2_COMPOUNDING = True
+        mock_cfg.V2_TRADE_MODE = "dry"
+        mock_config.BANKROLL = 10000.0
+        from v2.bankroll import drawdown_multiplier
+
+        result = drawdown_multiplier(mode="dry")
+        assert result == 1.0

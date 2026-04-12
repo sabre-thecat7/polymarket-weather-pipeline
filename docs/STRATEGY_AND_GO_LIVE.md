@@ -1,6 +1,52 @@
 # Strategy & Go-Live Playbook
 
-> Last updated: 2026-04-09
+> Last updated: 2026-04-12
+
+---
+
+## PF 1.5 Plan — 7 Pillars (quant-approved 2026-04-12)
+
+Full plan: `~/.claude/plans/gleaming-hugging-ripple.md`
+
+| Pillar | What | Status | Date |
+|---|---|---|---|
+| P1 | **Correct NO execution** (running max guard) | SHADOW | Apr 12 |
+| P2 | **Preserve YES convexity** (hold to binary) | Live (no change) | — |
+| P3 | **NO sizing overlay** (XGB + calibration + drawdown) | **DONE** | Apr 12 |
+| P4 | **Portfolio risk control** (drawdown throttle + 25% city cap) | **DONE** | Apr 12 |
+| P5 | **Alpha decay** (model D-1 edge lifecycle) | TODO (~Apr 22) | — |
+| P6 | **Shadow governance** (all kills need 10+ dates) | COLLECTING | ~Apr 22 |
+| P7 | **Joint replay** (bankroll-aware validation) | **DONE** (PF 1.40 boundary) | Apr 12 |
+
+### Running Max Guard (P1 — frozen spec)
+
+- Exceedance model: P(WU_max in bucket | running_max, hour, city)
+- Trigger: exit_ev > hold_ev + 0.030 margin
+- Scope: NO positions >= 60c entry, after city-specific guard_start_hour (floor 12h)
+- Side-aware liquidation: NO = 1 - yes_best_ask (executable, from WebSocket)
+- Backtest: +$330 delta, b/c 3.91, 67% active-date stability
+- Shadow until OOS clears 70% active-date gate
+- Next: Apr 19 (7d shadow data) → OOS validation → if passes, build fitted XGB feature + guard exit
+
+### Sizing Overlay (P3)
+
+- Calibration confidence: isotonic N → 1.0/0.75/0.50
+- Sigma confidence: tight σ → up, wide → down
+- XGB overlay (NO only): <5% → 1.1x, 5-10% → 0.85x (from current-cycle shadow, not DB)
+- Drawdown throttle: 5%→0.8x, 10%→0.5x, 15%→0.25x
+- All composited into single multiplier on every signal
+
+### Key Data-Driven Findings (Apr 11 analysis)
+
+- XGB <5% on NO = PF 1.78 (263 trades) — the one clear XGB signal
+- Agreement/disagreement multiplier REJECTED (both PF 1.18)
+- XGB for YES selection REJECTED (all bins profitable, disagree has higher PF)
+- Strategy G routing adds nothing (XGB-INTL PF 1.17 ≈ OLS-INTL PF 1.18)
+- D-1 is the engine (+$2,762, 97% of P&L). D-0 tactical. D-2 dead.
+- US YES -EV at every lead (PF 0.10 D-0, PF 0.88 D-1)
+- NO 80-85c worst tier (PF 0.84). NO 60-70c also dead (PF 0.97)
+- D-1 NO 8-10% edge is sweet spot (PF 1.42). D-1 NO 10-15% edge LOSING (PF 0.82)
+- Joint replay: PF 1.40, without-top-10 -$553 (lotto-dependent until guard validates)
 
 ---
 

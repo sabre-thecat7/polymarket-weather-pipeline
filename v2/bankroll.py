@@ -62,6 +62,90 @@ def effective_bankroll(compounding: bool = None, mode: str = None) -> float:
     return effective
 
 
+def drawdown_multiplier(mode: str = None) -> float:
+    """Compute sizing multiplier based on drawdown from peak equity.
+
+    Protects compounding bankroll from negative spirals.
+      5% DD → 0.80x sizing
+     10% DD → 0.50x sizing
+     15% DD → 0.25x sizing (near-halt)
+
+    Returns 1.0 when no drawdown or compounding is off.
+    """
+    if mode is None:
+        mode = v2cfg.V2_TRADE_MODE
+
+    if not v2cfg.V2_COMPOUNDING:
+        return 1.0
+
+    base = config.LIVE_BANKROLL_START if mode == "live" else config.BANKROLL
+    realized = _get_realized_pnl(mode=mode)
+    peak = _get_peak_equity(mode=mode, base=base)
+
+    current = base + realized
+    if peak <= 0 or current >= peak:
+        return 1.0
+
+    dd_pct = (peak - current) / peak
+
+    if dd_pct >= 0.15:
+        mult = 0.25
+    elif dd_pct >= 0.10:
+        mult = 0.50
+    elif dd_pct >= 0.05:
+        mult = 0.80
+    else:
+        mult = 1.0
+
+    if mult < 1.0:
+        log.info(
+            "Drawdown throttle: %.1f%% DD from peak $%.0f → %.0fx sizing (mode=%s)",
+            dd_pct * 100,
+            peak,
+            mult,
+            mode,
+        )
+
+    return mult
+
+
+def _get_peak_equity(mode: str = "dry", base: float = 0) -> float:
+    """Get peak cumulative equity from daily P&L snapshots.
+
+    Uses pnl_daily table if available, otherwise tracks from realized P&L.
+    """
+    conn = None
+    try:
+        conn = get_conn("trading")
+        epoch = v2cfg.DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
+
+        # Running max of (base + cumulative P&L) across resolved dates
+        rows = conn.execute(
+            """SELECT market_date, SUM(pnl) as day_pnl
+               FROM v2_positions
+               WHERE status='closed' AND mode=? AND market_date >= ?
+               GROUP BY market_date ORDER BY market_date""",
+            [mode, epoch],
+        ).fetchall()
+
+        if not rows:
+            return base
+
+        cum = base
+        peak = base
+        for _, day_pnl in rows:
+            cum += day_pnl or 0
+            peak = max(peak, cum)
+
+        return peak
+    except Exception:
+        log.debug("Failed to compute peak equity — returning base")
+        return base
+    finally:
+        if conn:
+            conn.close()
+
+
 def _get_realized_pnl(mode: str = "dry") -> float:
     """Sum realized P&L from closed v2_positions, scoped to mode.
 
