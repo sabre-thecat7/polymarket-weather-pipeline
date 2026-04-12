@@ -693,11 +693,14 @@ class SignalEngine:
 
         # Extract XGB bucket probs from current-cycle shadow predictions (not DB)
         # Avoids stale/wrong-lead cross-contamination from xgb_bucket_prob() DB query
+        # bucket_probs keys are full labels; build short-label lookup for sizing overlay
+        _label_to_short = {b["label"]: b["short"] for b in buckets}
         _xgb_bucket_probs: dict[str, float] = {}
         for scfg, spred in shadow_results:
             if scfg.name == "xgb" and spred and "bucket_probs" in spred:
-                for bkt, prob in spred["bucket_probs"].items():
-                    _xgb_bucket_probs[bkt] = prob
+                for label_key, prob in spred["bucket_probs"].items():
+                    short_key = _label_to_short.get(label_key, label_key)
+                    _xgb_bucket_probs[short_key] = prob
 
         # P5: Portfolio + city budget gates (DB-backed, survives restarts)
         # D-0/D-1 budget split — per-region:
