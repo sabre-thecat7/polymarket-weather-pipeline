@@ -53,15 +53,11 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 
 ### Guard Shadow → Live Promotion Timeline
 
-| Date | Milestone | Action |
-|------|-----------|--------|
-| Apr 12 | Guard shadow deployed | Monitor `GUARD SHADOW` log lines |
-| Apr 15 | 3 resolved dates with guard data | Check: guard firing? Reasonable cities/hours? |
-| Apr 19 | 7 resolved dates | Run backtest on OOS data. Active-date hit rate? |
-| Apr 19 | If OOS ≥ 70% | Build P1d (XGB fitted feature) + P1e (execute_guard_exit) |
-| Apr 19 | If OOS < 70% | Inspect Apr 8/11 winner-exit cases. Adjust or keep shadow. |
-| Apr 22 | 10+ post-epoch dates | Segment kill/scale decisions (P6b). Alpha decay (P5). Region scorecard (P6a). |
-| Apr 22 | Joint replay re-run | Final PF check with guard + sizing + drawdown |
+| Date | Question | Action |
+|------|----------|--------|
+| Apr 12 | — | Guard shadow deployed. Sizing overlay + drawdown throttle live. |
+| **Apr 19** | **Is the guard real?** | 7d OOS shadow data. Re-run backtest on new dates only. Active-date hit rate ≥ 70%? If yes → build P1d (XGB fitted feature) + P1e (guard exit). If no → inspect misses, keep shadow. |
+| **Apr 22** | **Less lotto-dependent? PF > 1.5?** | 10+ post-epoch dates. Re-run joint replay. Without-top-10 positive? Segment kill/scale decisions (P6b). Alpha decay (P5). Region scorecard (P6a). |
 
 ### Key Evidence Gates (unchanged)
 
