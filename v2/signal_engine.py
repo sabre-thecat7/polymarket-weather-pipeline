@@ -691,6 +691,14 @@ class SignalEngine:
         max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
         is_intl = _is_international(city)
 
+        # Extract XGB bucket probs from current-cycle shadow predictions (not DB)
+        # Avoids stale/wrong-lead cross-contamination from xgb_bucket_prob() DB query
+        _xgb_bucket_probs: dict[str, float] = {}
+        for scfg, spred in shadow_results:
+            if scfg.name == "xgb" and spred and "bucket_probs" in spred:
+                for bkt, prob in spred["bucket_probs"].items():
+                    _xgb_bucket_probs[bkt] = prob
+
         # P5: Portfolio + city budget gates (DB-backed, survives restarts)
         # D-0/D-1 budget split — per-region:
         #   US: 10/90 (D-0 killed, 10% reserve for validated intraday)
@@ -896,12 +904,8 @@ class SignalEngine:
                 size *= cqr_sizing_mult
 
             # Pillar 3: composite sizing multiplier (calibration + XGB + drawdown)
-            _xgb_bp = None
-            if side == "NO":
-                try:
-                    _xgb_bp = self.model_server.xgb_bucket_prob(city, target_date, b["short"])
-                except Exception:
-                    pass
+            # Use in-memory XGB probs from current cycle (not DB — avoids stale/wrong-lead)
+            _xgb_bp = _xgb_bucket_probs.get(b["short"]) if side == "NO" else None
             sizing_mult = _sizing_multiplier(
                 city, lead_hours, signal_source, side, _xgb_bp, self.model_server
             )

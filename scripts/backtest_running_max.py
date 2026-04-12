@@ -41,28 +41,34 @@ POST_EPOCH_DATE = "2026-04-08"  # Sigma+isotonic deployed
 
 
 def parse_bucket_bounds(bucket_str: str, city: str) -> tuple[float, float] | None:
-    """Parse bucket string to (lo, hi) in native units."""
+    """Parse bucket string to (lo, hi) in native units.
+
+    Handles negative temperatures (Moscow, cold cities):
+      "≤-1°C" → (-999, 0.0)
+      "-3°C" → (-3.0, -2.0)
+      "-5--3" → (-5.0, -2.0)
+    """
     is_c = CITIES.get(city, {}).get("temperature_unit", "fahrenheit") == "celsius"
     b = bucket_str.strip()
 
-    # ≤X or X or below
-    m = re.match(r"[≤<]=?\s*(\d+)", b)
+    # ≤X or X or below (including negative)
+    m = re.match(r"[≤<]=?\s*(-?\d+)", b)
     if not m:
-        m = re.search(r"(\d+).*(?:or below|or less)", b, re.IGNORECASE)
+        m = re.search(r"(-?\d+).*(?:or below|or less)", b, re.IGNORECASE)
     if m:
         hi = float(m.group(1))
         return (-999.0, hi + (1.0 if is_c else 2.0))
 
-    # ≥X or X or higher
-    m = re.match(r"[≥>]=?\s*(\d+)", b)
+    # ≥X or X or higher (including negative)
+    m = re.match(r"[≥>]=?\s*(-?\d+)", b)
     if not m:
-        m = re.search(r"(\d+).*(?:or higher|or more|or above)", b, re.IGNORECASE)
+        m = re.search(r"(-?\d+).*(?:or higher|or more|or above)", b, re.IGNORECASE)
     if m:
         lo = float(m.group(1))
         return (lo, 999.0)
 
-    # Range: X-Y
-    m = re.search(r"(\d+)\s*[-–]\s*(\d+)", b)
+    # Range: X-Y or X–Y (including negative: "-5--3", "-3-0", "0-2")
+    m = re.search(r"(-?\d+)\s*[-–]\s*(-?\d+)", b)
     if m:
         lo = float(m.group(1))
         hi = float(m.group(2))
@@ -70,8 +76,8 @@ def parse_bucket_bounds(bucket_str: str, city: str) -> tuple[float, float] | Non
             return (lo, hi + 1.0)
         return (lo, hi + 2.0)
 
-    # Single number: "be 25°C" or "25°C"
-    m = re.search(r"(?:be\s+)?(\d+)\s*°", b)
+    # Single number: "be -1°C" or "-1°C" or "25°C"
+    m = re.search(r"(?:be\s+)?(-?\d+)\s*°", b)
     if m:
         val = float(m.group(1))
         if is_c:
