@@ -1,6 +1,6 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-12
+> Updated: 2026-04-13
 > Status: **LIVE** — $1K, 10 cities, D-1 + D-0. Running max guard in SHADOW.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
@@ -10,7 +10,8 @@
 >   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
 > **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
 >   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Next**: NO sizing overlay (P3), drawdown throttle (P4), shadow governance (P6), joint replay (P7).
+> **Next**: Apr 19 guard checkpoint, Apr 22 segment decisions, alpha decay (P5), region scorecard (P6a).
+> **Ops (Apr 13)**: H10/H11/H16 done. KMA optional model fix. Sync bridge pool fix. Health checks added.
 
 ---
 

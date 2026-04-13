@@ -4,6 +4,38 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-13] — Data Retention, KMA Fix, Sync Bridge, Health Checks
+
+### H10: Tier-Aware Market Maintenance
+- **Root cause**: `db_maintenance.py` targeted legacy monolith (`config.DB_PATH`), not active
+  `market_ts.db` via `db_router`. Market DB grew to 45GB unchecked.
+- **Fix**: Tier-aware routing via `db_router.get_path("market")`. Retention: raw_responses 3d,
+  market_snapshots hybrid 30d (keep newest per market_date/city/bucket_label forever),
+  bbo_history 30d, collector_log 30d.
+- Backup naming: `market_ts_*` (was `weather_trading_*`). Dedup prefers new naming over legacy.
+- `--dry-run` is now truly non-mutating (skips backup + retention cleanup).
+- Retry with backoff on DB lock during archive/delete. VACUUM failure non-fatal.
+- 4 unit tests for hybrid compaction rule. First prune archived 15.9M raw_responses rows.
+
+### KMA Upstream Null Temps
+- KMA API went from 100% valid data (Apr 8) to 0% (Apr 13) — all `high_f` values NULL.
+- Blocked OLS predictions for 38/44 cities. Signals dropped 5,592 → 1,520/day over 5 days.
+- Fix: Added `kma_seamless` to `_OPTIONAL_MODELS` in `bayesian_temp.py`. Predictions proceed
+  with remaining 10-11 models when KMA is absent.
+
+### Sync Bridge Redis Pool Exhaustion
+- **Bug**: Sync bridge shared the default redis-py connection pool with async Redis clients.
+  Under contention, `pool.get_connection()` hit `pop from empty list`.
+- **Symptom**: Positions not updating, market_snapshots 30min stale, `pm:positions:open` empty.
+- **Fix**: Dedicated `ConnectionPool` per sync cycle with explicit `disconnect()` in finally.
+
+### /health Skill: Signal Rate + Prediction Failure + Zombie Process
+- **6b**: Signal volume vs yesterday — warns if <30 cities or <70% of yesterday's count.
+- **6c**: Prediction failure rate — warns if >20/hour, identifies the failing model.
+- **6d**: Zombie process check — catches duplicate V2 PIDs after `launchctl stop`.
+
+---
+
 ## [2026-04-12b] — Reprice Race Condition Fix (H11) + Min Order Size (H16)
 
 ### H11: Reprice Race Condition
