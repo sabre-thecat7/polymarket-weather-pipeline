@@ -1,8 +1,8 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
-Mode: batch (Stories 1-2), tight (Story 3)
+Mode: tight
 Started: 2026-04-11
-Last updated: 2026-04-12
-Status: Stories 1-3 and 5 done, Story 4 blocked on shadow data
+Last updated: 2026-04-13
+Status: Stories 1-3, 5, 6 done. Story 4 blocked on shadow data.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -176,6 +176,51 @@ Error handling:
 
 E2e tests: not run (unit validation only)
 Docs updated: yes
+
+---
+
+## Story 6: U9 Canonical MtM Helper for Risk Gate
+Status: done
+Note: Scope is intentionally limited to the live MtM / loss-cap path in `v2/risk_gate.py`.
+This story does NOT change `dashboard_v2_api.py`, `v2/position_manager.py`,
+`v2/dry_resolver.py`, or `v2/exit_monitor.py`. Those market-snapshot access cleanups
+move to a follow-up story after U9.
+
+As the V2 system, I want a canonical MtM pricing helper with explicit market-tier access
+so that live daily loss checks do not depend on fragile ATTACH-based cross-tier reads.
+
+Acceptance criteria:
+- [x] Add `v2/mtm.py` with `get_snapshot_price(condition_id, token_id, conn=None) -> float | None`
+      using explicit `get_conn("market")` when no market connection is provided
+- [x] Add `v2/mtm.py` `compute_unrealized(side, shares, cost_basis, yes_price) -> float`
+      as the single YES/NO MtM formula
+- [x] `v2/risk_gate.py` daily-loss path uses `mtm.get_snapshot_price()` and
+      `mtm.compute_unrealized()` with an explicit market-tier connection
+- [x] Existing stale snapshot warning behavior is preserved using explicit market-tier reads
+- [x] No `market_snapshots` query in the daily-loss path relies on `get_conn("trading")`
+      ATTACH behavior
+- [x] New unit tests cover snapshot hit, missing snapshot, connection failure,
+      YES math, and NO math
+- [x] Risk-gate tests cover daily-loss handling when snapshot prices are present and absent
+- [x] No changes in this story to `dashboard_v2_api.py`, `v2/position_manager.py`,
+      `v2/dry_resolver.py`, or `v2/exit_monitor.py`
+
+Error handling:
+- `get_conn("market")` failure -> WARNING + return `None`
+- No snapshot found -> return `None`; caller preserves existing skip / fail-open behavior
+- Stale snapshot (>15 min) -> WARNING in risk gate, same as current behavior
+
+### Chunks:
+- [x] Chunk 1: Add `v2/mtm.py` helper + direct unit tests — verified (10 tests)
+- [x] Chunk 2: Wire `v2/risk_gate.py` daily-loss path to explicit market-tier reads — verified
+- [x] Chunk 3: Extend risk-gate tests for snapshot present/absent and YES/NO math — verified (5 tests)
+- [x] Chunk 4: Verify targeted V2 tests (87 pass) + follow-up: resolver/pos_mgr/exit_monitor cleanup
+
+Follow-up story (not started): Wire `v2/position_manager.py`, `v2/dry_resolver.py`,
+`v2/exit_monitor.py` to use `v2/mtm.py` instead of inline ATTACH-dependent queries.
+
+E2e tests: not required (unit + targeted integration)
+Docs updated: yes (STORIES.md)
 
 ---
 
