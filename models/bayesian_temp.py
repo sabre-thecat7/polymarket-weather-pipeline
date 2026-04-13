@@ -1429,8 +1429,9 @@ class BayesianTempModel:
         lh = self._snap_lead(lead_hours)
 
         # Models that can be absent without blocking prediction — HRRR often
-        # unavailable (fetched on separate cycle), GraphCast US D-0 only.
-        _OPTIONAL_MODELS = {"ncep_hrrr_conus", "gfs_graphcast025"}
+        # unavailable (fetched on separate cycle), GraphCast US D-0 only,
+        # KMA upstream API intermittently returns null temps (went 100%→0% Apr 8-13).
+        _OPTIONAL_MODELS = {"ncep_hrrr_conus", "gfs_graphcast025", "kma_seamless"}
 
         if self.use_per_lead and lh in self.per_lead_models:
             per_lead_missing = [m for m in self.per_lead_models[lh] if m not in forecasts]
