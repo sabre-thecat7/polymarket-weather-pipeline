@@ -1,8 +1,8 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
-Mode: batch (Stories 1-2), tight (Story 3)
+Mode: tight
 Started: 2026-04-11
-Last updated: 2026-04-12
-Status: Stories 1-3 and 5 done, Story 4 blocked on shadow data
+Last updated: 2026-04-13
+Status: Stories 1-3, 5, 6 done. Story 4 blocked on shadow data. Story 7 CRITICAL.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -176,6 +176,198 @@ Error handling:
 
 E2e tests: not run (unit validation only)
 Docs updated: yes
+
+---
+
+## Story 6: U9 Canonical MtM Helper for Risk Gate
+Status: done
+Note: Scope is intentionally limited to the live MtM / loss-cap path in `v2/risk_gate.py`.
+This story does NOT change `dashboard_v2_api.py`, `v2/position_manager.py`,
+`v2/dry_resolver.py`, or `v2/exit_monitor.py`. Those market-snapshot access cleanups
+move to a follow-up story after U9.
+
+As the V2 system, I want a canonical MtM pricing helper with explicit market-tier access
+so that live daily loss checks do not depend on fragile ATTACH-based cross-tier reads.
+
+Acceptance criteria:
+- [x] Add `v2/mtm.py` with `get_snapshot_price(condition_id, token_id, conn=None) -> float | None`
+      using explicit `get_conn("market")` when no market connection is provided
+- [x] Add `v2/mtm.py` `compute_unrealized(side, shares, cost_basis, yes_price) -> float`
+      as the single YES/NO MtM formula
+- [x] `v2/risk_gate.py` daily-loss path uses `mtm.get_snapshot_price()` and
+      `mtm.compute_unrealized()` with an explicit market-tier connection
+- [x] Existing stale snapshot warning behavior is preserved using explicit market-tier reads
+- [x] No `market_snapshots` query in the daily-loss path relies on `get_conn("trading")`
+      ATTACH behavior
+- [x] New unit tests cover snapshot hit, missing snapshot, connection failure,
+      YES math, and NO math
+- [x] Risk-gate tests cover daily-loss handling when snapshot prices are present and absent
+- [x] No changes in this story to `dashboard_v2_api.py`, `v2/position_manager.py`,
+      `v2/dry_resolver.py`, or `v2/exit_monitor.py`
+
+Error handling:
+- `get_conn("market")` failure -> WARNING + return `None`
+- No snapshot found -> return `None`; caller preserves existing skip / fail-open behavior
+- Stale snapshot (>15 min) -> WARNING in risk gate, same as current behavior
+
+### Chunks:
+- [x] Chunk 1: Add `v2/mtm.py` helper + direct unit tests — verified (10 tests)
+- [x] Chunk 2: Wire `v2/risk_gate.py` daily-loss path to explicit market-tier reads — verified
+- [x] Chunk 3: Extend risk-gate tests for snapshot present/absent and YES/NO math — verified (5 tests)
+- [x] Chunk 4: Verify targeted V2 tests (87 pass) + follow-up: resolver/pos_mgr/exit_monitor cleanup
+
+Follow-up story (not started): Wire `v2/position_manager.py`, `v2/dry_resolver.py`,
+`v2/exit_monitor.py` to use `v2/mtm.py` instead of inline ATTACH-dependent queries.
+
+E2e tests: not required (unit + targeted integration)
+Docs updated: yes (STORIES.md)
+
+---
+
+## Story 7: V2 Lock File Race + SQLite Connection Leak (CRITICAL)
+Status: open
+Priority: P0 — live orders reach CLOB but crash-loop cancels before fill
+Found: 2026-04-13 audit
+
+As the V2 system, I want single-instance enforcement and bounded SQLite
+connections so that orders placed on the CLOB are always recorded locally,
+dedup/budget gates function, and position management is never blind.
+
+### Problem
+
+Three bugs cascade: live orders reach Polymarket CLOB successfully but
+the process crash-loops every ~30 min, cancelling orders before they
+fill on thin weather markets. DB writes dead since April 7.
+
+**Bug A — Lock file race (v2/main.py:799)**:
+`_acquire_lock()` opens the lock file with `O_TRUNC`, which erases the
+incumbent PID before `flock()` is attempted. When flock fails, the
+stale-check reads an empty file, `int("")` raises `ValueError`, and the
+code treats it as a stale lock. The new process deletes the file, creates
+a fresh inode, and acquires flock on that — while the original process
+still holds flock on the old (deleted) inode. Result: two V2 processes
+running simultaneously against the same DB.
+
+Observed: PID 9778 (10:52AM) and PID 15175 (12:07PM) both running.
+Both hold `.polymarket_v2.lock` — different inodes.
+
+**Bug B — SQLite connection leak (db_router.py:get_conn())**:
+`get_conn()` opens a new `sqlite3.Connection` with 2 `ATTACH` statements
+every call (no pooling, no reuse). Callers use `try/finally: conn.close()`
+but exception paths before the `finally` can leak. With two processes
+doubling the call rate, leaked connections accumulate. PID 9778 has
+38 leaked connection sets × 3 DBs = ~234 FDs from SQLite alone (500 total).
+
+**Bug C — launchd FD soft limit (256)**:
+`launchctl limit maxfiles` reports soft=256. Once the leaked FDs exceed
+this, every subsequent `get_conn()`, `open()`, and `ZoneInfo()` fails:
+```
+OSError: [Errno 24] Too many open files: '/usr/share/zoneinfo/...'
+sqlite3.OperationalError: unable to open database file
+```
+
+**Cascade**: A→B→C→ FD exhaustion in ~30 min → SQLite dies → process
+crashes → launchd restarts → startup reconciliation cancels all open
+CLOB orders (0 fills recovered) → new process places fresh orders →
+FD leak again in ~30 min → crash → cancel → repeat.
+
+Orders DO reach the CLOB. The exchange adapter uses HTTP (not SQLite),
+so it works even after FD exhaustion. But position/order DB writes fail,
+so the system is blind to what it placed.
+
+### What happened (Apr 7–13)
+
+```
+PERIOD          RESTARTS  LIVE ORDERS  FILLS  $ ON CLOB
+Apr 7  (last DB write)    —            —      —
+Apr 8           2         —            0      —
+Apr 9          24         69           0      $724
+Apr 10          0         20           0      $235
+Apr 11          0         20           0      $258
+Apr 12          0         16           0      $201
+Apr 13          6         24           0      $259
+TOTAL          32        149           0      $1,677
+
+Zero fills across all 32 restart reconciliations.
+Every restart: "0 fills recovered, N stale cancelled"
+```
+
+The live pipeline works end-to-end: signal → OMS → exchange ACK.
+8 cities received live orders today (Dallas, Toronto, Taipei, Istanbul,
+Hong Kong, Wuhan, Warsaw, Mexico City). Orders sit on the book but
+get cancelled by the next crash before filling on thin weather markets.
+
+Meanwhile, the dry OMS simulates fills instantly (same signals, same
+cities). Since April 7: 160 dry fills vs 0 live fills. The dry/live
+gap is NOT a signal routing problem — it's an infrastructure problem
+that kills order lifetime.
+
+**DB impact**: Last v2_orders row: 2026-04-07T01:01:25.
+Last v2_positions row: same. ~1,700 position creates logged but
+never persisted (exist only in process memory, lost on crash).
+
+### Evidence
+
+```
+$ lsof -p 9778 | grep trading.db | wc -l    → 38 (leaked connections)
+$ lsof -p 9778 | wc -l                      → 500 (total FDs)
+$ launchctl limit maxfiles                   → 256 unlimited
+
+Today's timeline:
+  00:11  Restart (fresh FDs)
+  00:16  8 live orders ACKED (Taipei, Warsaw, Istanbul, Mexico City)
+  00:39  FD EXHAUSTION — 28 min after restart
+  08:36  3 more orders (Warsaw, HK, Wuhan) — CLOB works, DB doesn't
+  09:44  Restart — cancels 1 ghost order, 0 fills
+  09:49  13 orders (Dallas, Toronto, Taipei, Istanbul, HK)
+  10:46  Restart — cancels 5 CLOB orders, 0 fills
+  10:48  Restart — cancels 8 stale
+  10:52  PID 9778 starts (becomes zombie, 90% CPU)
+  12:07  PID 15175 starts (lock bug lets it through)
+
+ops_monitor from PID 9778:  sig=175 ord=6 fill=6 live_pos=11
+ops_monitor from PID 15175: sig=0   ord=0 fill=0 live_pos=0
+  (Two instances reporting different state)
+```
+
+### Acceptance criteria
+
+Bug A — Lock file:
+- [ ] Do NOT use `O_TRUNC` on the initial open; read PID first, flock second
+- [ ] On flock failure: read PID from the file the OTHER process wrote
+      (not the one we just truncated)
+- [ ] Verify: launching a second `python -m v2.main` while one is running
+      prints "already running" and exits with code 1
+
+Bug B — Connection leak:
+- [ ] `get_conn()` returns connections from a bounded pool (or is replaced
+      by a pool that reuses connections per-tier)
+- [ ] OR: audit every `get_conn()` call site in v2/ for missing `conn.close()`
+      in exception paths, and add context managers / `with` blocks
+- [ ] FD count for the V2 process stays under 100 after 24h of operation
+
+Bug C — FD limit:
+- [ ] V2 launchd plist sets `SoftResourceLimits` → `NumberOfFiles` ≥ 4096
+- [ ] OR: raise via `resource.setrlimit()` at V2 startup
+
+### Error handling
+- Lock acquisition failure with live process → log ERROR + sys.exit(1)
+- Lock acquisition failure with dead process → remove stale lock + WARNING + retry once
+- Connection pool exhaustion → block with timeout, then ERROR (never silent fail)
+- FD near limit → log WARNING at 80% threshold (defense in depth)
+
+### Chunks
+- [ ] Chunk 1: Fix lock file — remove O_TRUNC, read-then-flock
+- [ ] Chunk 2: Fix connection management — pool or context managers
+- [ ] Chunk 3: Raise FD limit in launchd plist
+- [ ] Chunk 4: Kill stale PID 9778, verify single process, verify DB writes resume
+- [ ] Chunk 5: Reconcile orphaned CLOB orders from Apr 7–13 window
+
+### Immediate triage (before code fix)
+1. Kill PID 9778 (stale, thrashing at 90% CPU, FD-exhausted)
+2. Verify PID 15175 is healthy and writing to DB
+3. If DB writes still failing: restart V2 (single process)
+4. Run `_reconcile_clob_on_startup` manually to recover orphaned fills
 
 ---
 

@@ -10,7 +10,7 @@
 >   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
 > **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
 >   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Next**: Apr 19 guard checkpoint, Apr 22 segment decisions, alpha decay (P5), region scorecard (P6a).
+> **Next**: Apr 19 guard checkpoint prep (P1c-a), MtM integrity after DB split (U9), alpha decay (P5), region scorecard (P6a).
 > **Ops (Apr 13)**: H10/H11/H16 done. KMA optional model fix. Sync bridge pool fix. Health checks added.
 
 ---
@@ -27,6 +27,7 @@
 | U6 | **Partial fill tracking** | Any fill creates position (was 0.9 threshold, missed 50-89%) | **DONE** |
 | U7 | **Config safety** | V2_LIVE_CITIES filter empty strings, allocations use actual set | **DONE** |
 | U8 | **Reconcile dedup + commit order** | Check for existing position before create, commit after success | **DONE** |
+| U9 | **Canonical MtM backend unification** | Live loss-cap path still relies on fragile ATTACH-based market_snapshots reads via trading tier. Build explicit market-tier MtM helper; dashboard redesign out of scope. | TODO (top active) |
 
 ### Still Happening: Fills Lost on Restart
 
@@ -42,6 +43,7 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 | P1a | P1 | **Exceedance model** — p_bucket_hit per city/hour | **DONE** | Apr 12 |
 | P1b | P1 | **FP backtest** — +$330 delta, b/c 3.91, 67% active-date | **DONE** | Apr 12 |
 | P1c | P1 | **Guard in ExitMonitor (shadow)** — frozen spec, 3 audit rounds | **SHADOW** | Apr 12 |
+| P1c-a | P1 | **Guard shadow evidence integrity** — freeze eval window, export replayable shadow data, verify restart-safe counters | TODO | Apr 19 prep |
 | P1d | P1 | **XGB fitted guard feature** — logistic model on bucket-hit | BLOCKED | ~Apr 19 (needs 7d shadow) |
 | P1e | P1 | **Dedicated guard exit (execute_guard_exit)** — first-class sell | BLOCKED | OOS 70% active-date gate |
 | P3a | P3 | **NO sizing overlay** — XGB <5% up, 5-10% haircut, calibration | **DONE** | Apr 12 |
@@ -85,8 +87,6 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 | H7 | **XGB warm-start stale** | Was checking weather.db instead of trading.db (3-tier split bug). Fixed. | **DONE** |
 | H8 | **Parallel dry OMS** | Shadow dry run for all 44 cities alongside live. Same filters/strategy. | **DONE** |
 | H9 | **Position dedup** | create_position checks existing order_id+mode before INSERT. Istanbul 8C merged. | **DONE** |
-| H10 | **Data retention policy** | market_ts.db at 45GB growing 1GB/day. Need prune job for market_snapshots, raw_responses, bbo_history. | TODO |
-| H11 | **Reprice race condition** | CLOB cancel must succeed before DB update + new order. Sent-without-ID blocked. | **DONE** |
 
 ## OPS — Full Observability System (Option B)
 
@@ -299,7 +299,7 @@ All GTC limit orders. Hold-to-binary exit.
 
 | # | Item | Value | Effort | Priority |
 |---|------|-------|--------|----------|
-| Q-1 | **Alpha decay analysis** — how fast does signal lose edge after generation? | Optimizes entry timing | Low (BBO + signals data exists) | This week |
+| Q-1 | **Alpha decay timing optimization** — merged into P5 alpha decay analysis | Keep Apr 22 work on one thread | - | MERGED -> P5 |
 | Q-2 | **Cross-city spatial correlation** — Philly cold → NYC cold 2-6h later. Neighbor alert: if any city in region shows METAR surprise >2°F, widen all quotes in that group 10 min. Also: forecast bust propagation (GFS busts Chicago → likely busts nearby). | MM adverse selection defense, new signal source | Medium | MM Week 2 |
 | Q-2b | **Synoptic regime detection** — polar vortex, heat dome, jet stream position affect entire regions. If 5+ cities bust same direction → regime shift → widen ALL regional quotes. Explicit regime state feature for XGB. | Better risk mgmt + model feature | High | MM Week 2 |
 | Q-3 | **Regime sizing** — size up when ensemble spread is tight (models agree) | Better sizing | Low (ensemble_spread already in data) | Next week |
