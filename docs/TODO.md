@@ -75,8 +75,8 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |
 | H2 | **TP sell order tracking** | Sells untracked when TP_EXECUTE_SELLS enabled. Safe: TP disabled. | TODO (before enabling TP) |
 | H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. Brier analysis pending. | ANALYSIS |
-| H10 | **Data retention policy** | market_ts.db at 35GB growing 1GB/day. | TODO |
-| H11 | **Reprice race condition** | DB marks cancelled before CLOB cancel succeeds. | TODO |
+| H10 | **Data retention policy** | market_ts.db at 45GB growing 1GB/day. | TODO |
+| H11 | **Reprice race condition** | CLOB cancel must succeed before DB update + new order. Sent-without-ID blocked. | **DONE** |
 | H16 | **Minimum order size fix** | OMS re-checks 5-share minimum after risk-gate sizing and rejects locally before exchange placement. | **DONE** |
 | H4 | **Ops observability system (Option B)** | ops_metrics + ops_alerts + pnl_daily + dashboard sparklines + macOS/Telegram alerts. | **DONE** |
 | H5 | **City filter leak** | Defense-in-depth filter in signal_engine.py + OMS. V2 restarted. | **DONE** |
@@ -84,8 +84,8 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 | H7 | **XGB warm-start stale** | Was checking weather.db instead of trading.db (3-tier split bug). Fixed. | **DONE** |
 | H8 | **Parallel dry OMS** | Shadow dry run for all 44 cities alongside live. Same filters/strategy. | **DONE** |
 | H9 | **Position dedup** | create_position checks existing order_id+mode before INSERT. Istanbul 8C merged. | **DONE** |
-| H10 | **Data retention policy** | market_ts.db at 35GB growing 1GB/day. Need prune job for market_snapshots, raw_responses, bbo_history. | TODO |
-| H11 | **Reprice race condition** | DB marks cancelled before CLOB cancel succeeds — can produce dual live orders. | TODO |
+| H10 | **Data retention policy** | market_ts.db at 45GB growing 1GB/day. Need prune job for market_snapshots, raw_responses, bbo_history. | TODO |
+| H11 | **Reprice race condition** | CLOB cancel must succeed before DB update + new order. Sent-without-ID blocked. | **DONE** |
 
 ## OPS — Full Observability System (Option B)
 

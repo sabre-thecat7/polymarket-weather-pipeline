@@ -4,6 +4,25 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-12b] — Reprice Race Condition Fix (H11) + Min Order Size (H16)
+
+### H11: Reprice Race Condition
+- **Bug**: DB marked old order `cancelled` before CLOB cancel succeeded. If cancel failed,
+  new replacement order was placed anyway → dual live orders on CLOB.
+- **Fix**: CLOB cancel must succeed before any DB mutation or new order insertion.
+  Cancel failure/exception aborts reprice; next signal cycle retries implicitly.
+- Sent orders without `clob_order_id` (pre-ack window) blocked by dedup until ack arrives.
+- New `_mark_order_cancelled()` helper reports success/failure (unlike fire-and-forget `_update_order_status`).
+- DB update failure after confirmed CLOB cancel still allows replacement (exposure already gone).
+
+### H16: Minimum Order Size
+- OMS now checks share count against 5-share minimum **after** risk-gate sizing.
+- Previously, orders starting above 5 shares could be downsized below minimum by risk-gate
+  multipliers and silently fail at the exchange.
+- Rejected orders logged with full context and persisted to `v2_orders` for audit trail.
+
+---
+
 ## [2026-04-09f] — Parallel Dry OMS + Position Dedup
 
 ### Parallel Dry OMS
