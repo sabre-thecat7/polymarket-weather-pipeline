@@ -270,20 +270,17 @@ class OMS:
             ).fetchone()
 
             # U5: Flag for cancel-and-replace if price changed (live mode, unfilled only).
-            # Actual CLOB cancel happens in on_signal (async) before placing new order.
-            if row and self.mode == "live" and row[3] in ("sent", "acked"):
+            # Only flags intent here — actual CLOB cancel + DB update happen in on_signal
+            # AFTER cancel is confirmed. No DB writes until CLOB cancel succeeds (H11).
+            # H11: Only reprice if old order has a cancellable CLOB ID.
+            # Orders in 'sent' state may not have clob_order_id yet (persisted on ack).
+            # Without an ID, CLOB cancel is impossible — dedup blocks until ack arrives.
+            if row and self.mode == "live" and row[3] in ("sent", "acked") and row[2]:
                 old_price = row[1] or 0
                 price_diff = abs(new_price - old_price) / old_price if old_price > 0 else 1
                 if price_diff > 0.01:  # >1% price change → flag for reprice
                     signal["_reprice_cancel_clob_id"] = row[2]  # CLOB order to cancel
                     signal["_reprice_cancel_db_id"] = row[0]  # DB order to mark cancelled
-                    from datetime import datetime, timezone
-
-                    conn.execute(
-                        "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                        [datetime.now(timezone.utc).isoformat(), row[0]],
-                    )
-                    conn.commit()
                     log.info(
                         "OMS reprice: flagged order %d for cancel (%s %s %s @ %.3f) → new @ %.3f (%.1f%% change)",
                         row[0],
@@ -602,7 +599,46 @@ class OMS:
             "updated_at": now,
         }
 
-        # Persist to DB
+        # H11: For live reprices, confirm CLOB cancel BEFORE inserting replacement
+        # order. If cancel fails, abort — next signal cycle retries implicitly.
+        reprice_clob_id = signal.get("_reprice_cancel_clob_id")
+        reprice_db_id = signal.get("_reprice_cancel_db_id")
+        if self.mode == "live" and reprice_clob_id:
+            if not self.exchange:
+                log.warning("OMS reprice: no exchange — cannot cancel %s", reprice_clob_id[:20])
+                return None
+
+            try:
+                cancelled = await self.exchange.cancel_order(reprice_clob_id)
+            except Exception:
+                log.warning(
+                    "OMS reprice: CLOB cancel exception for %s — aborting reprice",
+                    reprice_clob_id[:20],
+                    exc_info=True,
+                )
+                return None
+
+            if not cancelled:
+                log.warning(
+                    "OMS reprice: CLOB cancel FAILED for %s — aborting reprice (retry next cycle)",
+                    reprice_clob_id[:20],
+                )
+                return None
+
+            log.info("OMS reprice: CLOB cancel confirmed for %s", reprice_clob_id[:20])
+
+            # CLOB cancel succeeded — mark old row cancelled in DB.
+            # If this DB write fails, allow replacement anyway (CLOB exposure is gone;
+            # fill monitor reconciles stale DB rows).
+            if reprice_db_id:
+                ok = await asyncio.to_thread(self._mark_order_cancelled, reprice_db_id, "reprice")
+                if not ok:
+                    log.error(
+                        "OMS reprice: DB update failed for old order %d — CLOB cancel succeeded, proceeding with replacement",
+                        reprice_db_id,
+                    )
+
+        # Persist new order to DB
         order_id = await asyncio.to_thread(self._insert_order, order)
         if order_id is None:
             return None
@@ -617,19 +653,6 @@ class OMS:
             # Dry mode: simulate full lifecycle → SENT → ACKED → FILLED
             await self._simulate_dry_fill(order)
         else:
-            # U5: If this is a reprice, AWAIT cancel of old order before placing new one.
-            # Prevents race where both old and new orders sit on CLOB simultaneously.
-            reprice_clob_id = signal.get("_reprice_cancel_clob_id")
-            if reprice_clob_id and self.exchange:
-                cancelled = await self.exchange.cancel_order(reprice_clob_id)
-                if cancelled:
-                    log.info("OMS reprice: CLOB cancel confirmed for %s", reprice_clob_id[:20])
-                else:
-                    log.warning(
-                        "OMS reprice: CLOB cancel FAILED for %s — placing new order anyway",
-                        reprice_clob_id[:20],
-                    )
-
             # C2: Fire-and-forget — don't block signal pipeline waiting for
             # algo execution (60-300s for PassiveLimit/LimitWithEscalation).
             # Fill monitor loop (C1) handles ACKED → FILLED → position creation.
@@ -993,7 +1016,7 @@ class OMS:
             await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
 
     def _update_order_status(self, order_id: int, new_status: OrderState):
-        """Update order status in DB."""
+        """Update order status in DB. Fire-and-forget — swallows exceptions."""
         conn = None
         try:
             conn = get_conn("trading")
@@ -1005,6 +1028,30 @@ class OMS:
             conn.commit()
         except Exception:
             log.exception("Failed to update order %d status to %s", order_id, new_status.value)
+        finally:
+            if conn:
+                conn.close()
+
+    def _mark_order_cancelled(self, order_id: int, reason: str) -> bool:
+        """Mark order cancelled in DB. Returns True on success, False on failure.
+
+        Unlike _update_order_status, this reports success/failure so callers
+        can decide whether to proceed (H11: reprice needs to know).
+        """
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                [datetime.now(timezone.utc).isoformat(), order_id],
+            )
+            conn.commit()
+            log.info("Marked order %d cancelled (reason=%s)", order_id, reason)
+            return True
+        except Exception:
+            log.exception("Failed to mark order %d cancelled (reason=%s)", order_id, reason)
+            return False
         finally:
             if conn:
                 conn.close()

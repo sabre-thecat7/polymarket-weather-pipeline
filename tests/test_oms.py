@@ -525,3 +525,182 @@ class TestMinimumOrderHandling:
         rejected = mock_insert.call_args.args[0]
         assert rejected["status"] == OrderState.REJECTED.value
         assert rejected["shares"] == pytest.approx(9.0)
+
+
+class TestRepriceRaceCondition:
+    """H11: CLOB cancel must succeed before replacement order is created."""
+
+    def _make_reprice_signal(self):
+        import uuid
+
+        return {
+            "signal_id": 200,
+            "city": "Istanbul",
+            "market_date": "2099-02-01",
+            "bucket": f"test_reprice_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.75,
+            "size_usd": 12.0,
+            "edge": 0.06,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 14,
+            "hours_to_peak": 1.0,
+            "clob_token_id": "token_reprice_test",
+            # Reprice flags (set by _is_duplicate when price changed >1%)
+            "_reprice_cancel_clob_id": "old_clob_order_abc123",
+            "_reprice_cancel_db_id": 42,
+        }
+
+    def test_cancel_success_places_new_order(self):
+        """CLOB cancel succeeds → old row marked cancelled → new order placed on CLOB."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_exchange = MagicMock()
+        mock_exchange.cancel_order = AsyncMock(return_value=True)
+        mock_exchange.place_order = AsyncMock(return_value={"orderID": "new_123"})
+
+        oms = OMS(exchange=mock_exchange, mode="live")
+        signal = self._make_reprice_signal()
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=999) as mock_insert,
+                patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,
+                patch.object(
+                    oms,
+                    "_read_book_depth",
+                    new_callable=AsyncMock,
+                    return_value={"ask_depth": 100, "bid_depth": 100},
+                ),
+                patch.object(oms, "_place_live_order", new_callable=AsyncMock) as mock_place,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert, mock_cancel_db, mock_place
+
+        result, mock_insert, mock_cancel_db, mock_place = asyncio.run(_run())
+
+        # New order was created
+        assert result is not None
+        assert result["id"] == 999
+        mock_insert.assert_called_once()
+
+        # Replacement order was placed on CLOB
+        mock_place.assert_awaited_once()
+
+        # Old order was marked cancelled in DB
+        mock_cancel_db.assert_called_once_with(42, "reprice")
+
+        # CLOB cancel was called
+        mock_exchange.cancel_order.assert_awaited_once_with("old_clob_order_abc123")
+
+    def test_cancel_failure_aborts_reprice(self):
+        """CLOB cancel returns False → no new order, no DB update, implicit retry."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_exchange = MagicMock()
+        mock_exchange.cancel_order = AsyncMock(return_value=False)
+
+        oms = OMS(exchange=mock_exchange, mode="live")
+        signal = self._make_reprice_signal()
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=999) as mock_insert,
+                patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert, mock_cancel_db
+
+        result, mock_insert, mock_cancel_db = asyncio.run(_run())
+
+        # No new order created
+        assert result is None
+        mock_insert.assert_not_called()
+
+        # Old order NOT marked cancelled (it's still live on CLOB)
+        mock_cancel_db.assert_not_called()
+
+    def test_cancel_exception_aborts_reprice(self):
+        """CLOB cancel raises exception → no new order, no DB update."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_exchange = MagicMock()
+        mock_exchange.cancel_order = AsyncMock(side_effect=ConnectionError("CLOB timeout"))
+
+        oms = OMS(exchange=mock_exchange, mode="live")
+        signal = self._make_reprice_signal()
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=999) as mock_insert,
+                patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert, mock_cancel_db
+
+        result, mock_insert, mock_cancel_db = asyncio.run(_run())
+
+        # No new order created
+        assert result is None
+        mock_insert.assert_not_called()
+
+        # Old order NOT marked cancelled
+        mock_cancel_db.assert_not_called()
+
+    def test_sent_without_clob_id_blocks_reprice(self):
+        """Sent order with no clob_order_id yet → dedup blocks, no reprice attempted."""
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import uuid
+
+        signal = {
+            "city": "Istanbul",
+            "market_date": "2099-02-02",
+            "bucket": f"test_sent_noid_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.80,
+        }
+
+        # Simulate _is_duplicate finding a 'sent' row with NULL clob_order_id
+        # row = (id, price, clob_order_id, status)
+        sent_row_no_id = (50, 0.70, None, "sent")
+
+        def _run():
+            with patch("v2.oms.get_conn") as mock_conn:
+                mock_db = MagicMock()
+                mock_conn.return_value = mock_db
+                # First query (same-side dedup) returns sent row without CLOB ID
+                mock_db.execute.return_value.fetchone.return_value = sent_row_no_id
+                result = oms._is_duplicate(signal)
+            return result, signal
+
+        result, signal = _run()
+
+        # Dedup blocks — sent without ID is not repriceable
+        assert result is True
+        # No reprice flags set
+        assert "_reprice_cancel_clob_id" not in signal
+        assert "_reprice_cancel_db_id" not in signal
