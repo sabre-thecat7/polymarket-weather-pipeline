@@ -72,10 +72,15 @@ class SyncBridge:
 
         Uses a single sync Redis connection and SQLite connection per cycle.
         Publishes events to streams so SignalEngine can trigger.
+
+        IMPORTANT: sync Redis client must be created AND closed per cycle.
+        Keeping a persistent sync client across cycles causes connection pool
+        exhaustion when running inside asyncio.to_thread alongside async Redis.
         """
         import redis as redis_sync
 
-        r = redis_sync.from_url(v2cfg.REDIS_URL, decode_responses=True)
+        pool = redis_sync.ConnectionPool.from_url(v2cfg.REDIS_URL, decode_responses=True)
+        r = redis_sync.Redis(connection_pool=pool)
         weather_conn = get_conn("weather")
         weather_conn.row_factory = sqlite3.Row
         market_conn = get_conn("market")
@@ -103,6 +108,7 @@ class SyncBridge:
             weather_conn.close()
             market_conn.close()
             r.close()
+            pool.disconnect()
 
     def _publish_sync_events(self, r, forecast_count, obs_count):
         """Publish forecast/station events to streams for SignalEngine."""
