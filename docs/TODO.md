@@ -77,7 +77,7 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 | H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. Brier analysis pending. | ANALYSIS |
 | H10 | **Data retention policy** | market_ts.db at 35GB growing 1GB/day. | TODO |
 | H11 | **Reprice race condition** | DB marks cancelled before CLOB cancel succeeds. | TODO |
-| H16 | **Minimum order size fix** | Spread reduction shrinks orders below 5-share minimum. | TODO |
+| H16 | **Minimum order size fix** | OMS re-checks 5-share minimum after risk-gate sizing and rejects locally before exchange placement. | **DONE** |
 | H4 | **Ops observability system (Option B)** | ops_metrics + ops_alerts + pnl_daily + dashboard sparklines + macOS/Telegram alerts. | **DONE** |
 | H5 | **City filter leak** | Defense-in-depth filter in signal_engine.py + OMS. V2 restarted. | **DONE** |
 | H6 | **HRRR "Missing forecasts" errors** | HRRR/GraphCast now optional — graceful degradation. | **DONE** |

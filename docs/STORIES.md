@@ -2,7 +2,7 @@
 Mode: batch (Stories 1-2), tight (Story 3)
 Started: 2026-04-11
 Last updated: 2026-04-12
-Status: Stories 1-3 done, Story 4 blocked on shadow data
+Status: Stories 1-3 and 5 done, Story 4 blocked on shadow data
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -147,6 +147,35 @@ Status: blocked (Story 2 gate PASS + Story 3 shadow validated for 5+ days)
 
 Deferred — build only if exceedance-only guard passes gate and produces
 positive $ delta in shadow mode for 5+ resolved dates.
+
+---
+
+## Story 5: H16 Minimum Order Size Enforcement
+Status: done
+
+As the V2 execution system, I want OMS to enforce Polymarket's limit-order
+minimum size after all sizing adjustments so that undersized orders are
+rejected locally instead of failing at the exchange.
+
+Acceptance criteria:
+- [x] OMS recomputes rounded price + shares after all risk-gate sizing
+- [x] Orders below the market minimum are rejected before exchange placement
+- [x] Fallback minimum is 5 shares, with optional signal-provided override
+- [x] Rejected orders persist actual post-sizing shares in `v2_orders`
+- [x] Unit tests cover below-minimum, exact-boundary, and override cases
+
+Error handling:
+- Invalid `min_order_size` override → WARNING + 5-share fallback
+- Invalid rounded price → ERROR + local reject
+- Below-minimum orders → INFO log with city/bucket/side and required notional
+
+### Chunks:
+- [x] Chunk 1: OMS minimum-size helper — verified
+- [x] Chunk 2: Post-risk-gate local reject path — verified
+- [x] Chunk 3: OMS boundary tests — verified (24 passed in `tests/test_oms.py`)
+
+E2e tests: not run (unit validation only)
+Docs updated: yes
 
 ---
 

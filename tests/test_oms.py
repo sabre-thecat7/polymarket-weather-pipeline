@@ -374,3 +374,154 @@ class TestOrderRevalidation:
         stats = asyncio.run(_run())
         assert stats["checked"] == 0
         assert stats["cancelled"] == 0
+
+
+class TestMinimumOrderHandling:
+    """OMS should reject undersized orders before they hit the exchange."""
+
+    def test_rejects_post_risk_gate_subminimum_before_exchange(self):
+        """Risk-gate downsizing below 5 shares should reject locally."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_exchange = MagicMock()
+        mock_exchange.place_order = AsyncMock()
+
+        mock_risk_gate = MagicMock()
+        mock_risk_gate.check.return_value = (True, "", 0.25)
+
+        oms = OMS(exchange=mock_exchange, mode="live", risk_gate=mock_risk_gate)
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 101,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": f"test_min_reject_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.80,
+            "size_usd": 10.0,
+            "edge": 0.07,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 12,
+            "hours_to_peak": 18.0,
+            "clob_token_id": "token_min_reject",
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=321) as mock_insert,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_exchange.place_order.assert_not_called()
+        mock_insert.assert_called_once()
+
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["shares"] == pytest.approx(3.125)
+        assert rejected["size_usd"] == pytest.approx(2.50)
+
+    def test_allows_exact_min_shares_boundary(self):
+        """Exactly 5 shares after all sizing should still place the order."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_risk_gate = MagicMock()
+        mock_risk_gate.check.return_value = (True, "", 0.50)
+
+        oms = OMS(exchange=None, mode="dry", risk_gate=mock_risk_gate)
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 102,
+            "city": "Tokyo",
+            "market_date": "2099-01-04",
+            "bucket": f"test_min_pass_{uuid.uuid4().hex[:6]}",
+            "side": "YES",
+            "price": 0.80,
+            "size_usd": 8.0,
+            "edge": 0.08,
+            "signal_source": "xgb",
+            "lead_hours": 0,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=999),
+                patch.object(oms, "_simulate_dry_fill", new_callable=AsyncMock) as mock_fill,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_fill
+
+        result, mock_fill = asyncio.run(_run())
+
+        assert result is not None
+        assert result["shares"] == pytest.approx(5.0)
+        mock_fill.assert_awaited_once()
+
+    def test_uses_signal_min_order_size_override(self):
+        """If a market-specific minimum is provided, OMS should honor it."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_exchange = MagicMock()
+        mock_exchange.place_order = AsyncMock()
+
+        oms = OMS(exchange=mock_exchange, mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 103,
+            "city": "Istanbul",
+            "market_date": "2099-01-05",
+            "bucket": f"test_min_override_{uuid.uuid4().hex[:6]}",
+            "side": "YES",
+            "price": 0.80,
+            "size_usd": 7.20,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 11,
+            "hours_to_peak": 17.0,
+            "clob_token_id": "token_min_override",
+            "min_order_size": "10",
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=654) as mock_insert,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_exchange.place_order.assert_not_called()
+
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["shares"] == pytest.approx(9.0)

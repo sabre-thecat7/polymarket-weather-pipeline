@@ -25,6 +25,8 @@ from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
 
+_DEFAULT_MIN_ORDER_SHARES = 5.0
+
 
 # ── Order State Machine ──────────────────────────────────────
 
@@ -365,6 +367,50 @@ class OMS:
             if conn:
                 conn.close()
 
+    def _resolve_min_order_shares(self, signal: dict) -> float:
+        """Get the market minimum order size in shares.
+
+        Weather books currently advertise a 5-share minimum. If a caller later
+        provides a market-specific override from the order book, use it.
+        """
+        raw_min = signal.get("min_order_size")
+        if raw_min is None:
+            return _DEFAULT_MIN_ORDER_SHARES
+
+        try:
+            min_shares = float(raw_min)
+            if min_shares > 0:
+                return min_shares
+        except (TypeError, ValueError):
+            pass
+
+        log.warning(
+            "OMS: invalid min_order_size=%r for %s %s %s — using %.0f-share fallback",
+            raw_min,
+            signal.get("city", ""),
+            signal.get("bucket", ""),
+            signal.get("side", ""),
+            _DEFAULT_MIN_ORDER_SHARES,
+        )
+        return _DEFAULT_MIN_ORDER_SHARES
+
+    def _calculate_order_size_metrics(
+        self,
+        price: float,
+        size_usd: float,
+        min_order_shares: float,
+    ) -> tuple[float, float, float]:
+        """Return rounded price, shares, and required USD to meet the minimum size."""
+        from v2.exchange import round_to_tick
+
+        rounded_price = round_to_tick(price)
+        if rounded_price <= 0:
+            return rounded_price, 0.0, 0.0
+
+        shares = size_usd / rounded_price
+        min_size_usd = round(min_order_shares * rounded_price, 2)
+        return rounded_price, shares, min_size_usd
+
     async def on_signal(self, signal: dict) -> dict | None:
         """Process a signal from the signal engine.
 
@@ -412,7 +458,7 @@ class OMS:
 
         # Pre-trade risk gate
         if self.risk_gate is not None:
-            passed, reason, size_mult = self.risk_gate.check(
+            passed, reject_reason, size_mult = self.risk_gate.check(
                 signal,
                 bid=signal.get("bid", 0),
                 ask=signal.get("ask", 0),
@@ -420,6 +466,13 @@ class OMS:
                 ensemble_spread=signal.get("ensemble_spread"),
             )
             if not passed:
+                log.info(
+                    "OMS reject: risk gate blocked %s %s %s — %s",
+                    signal.get("city", ""),
+                    signal.get("bucket", ""),
+                    signal.get("side", ""),
+                    reject_reason,
+                )
                 # Log rejected order for audit trail
                 reject_order = {
                     "signal_id": signal.get("signal_id"),
@@ -448,11 +501,80 @@ class OMS:
             # Apply size adjustment from risk gate (e.g., spread sizing)
             size = round(size * size_mult, 2)
 
-        # Round price to tick and compute shares (matches Exchange's computation)
-        from v2.exchange import round_to_tick
+        min_order_shares = self._resolve_min_order_shares(signal)
+        rounded_price, shares, min_size_usd = self._calculate_order_size_metrics(
+            entry_price,
+            size,
+            min_order_shares,
+        )
 
-        rounded_price = round_to_tick(entry_price)
-        shares = size / rounded_price if rounded_price > 0 else 0
+        if rounded_price <= 0:
+            log.error(
+                "OMS reject: invalid rounded price %.4f for %s %s %s",
+                rounded_price,
+                signal.get("city", ""),
+                signal.get("bucket", ""),
+                signal.get("side", ""),
+            )
+            reject_order = {
+                "signal_id": signal.get("signal_id"),
+                "city": signal.get("city", ""),
+                "market_date": signal.get("market_date", ""),
+                "bucket": signal.get("bucket", ""),
+                "side": signal.get("side", ""),
+                "price": entry_price,
+                "size_usd": size,
+                "shares": 0,
+                "edge": signal.get("edge"),
+                "signal_source": signal.get("signal_source", "ols"),
+                "status": OrderState.REJECTED.value,
+                "condition_id": signal.get("condition_id"),
+                "clob_token_id": signal.get("clob_token_id"),
+                "lead_hours": signal.get("lead_hours"),
+                "local_hour": signal.get("local_hour"),
+                "hours_to_peak": signal.get("hours_to_peak"),
+                "mode": self.mode,
+                "created_at": now,
+                "updated_at": now,
+            }
+            await asyncio.to_thread(self._insert_order, reject_order)
+            return None
+
+        if shares < min_order_shares:
+            log.info(
+                "OMS reject: %s %s %s %.2f shares below %.0f-share minimum after sizing ($%.2f < $%.2f required @ %.3f)",
+                signal.get("city", ""),
+                signal.get("bucket", ""),
+                signal.get("side", ""),
+                shares,
+                min_order_shares,
+                size,
+                min_size_usd,
+                rounded_price,
+            )
+            reject_order = {
+                "signal_id": signal.get("signal_id"),
+                "city": signal.get("city", ""),
+                "market_date": signal.get("market_date", ""),
+                "bucket": signal.get("bucket", ""),
+                "side": signal.get("side", ""),
+                "price": entry_price,
+                "size_usd": size,
+                "shares": shares,
+                "edge": signal.get("edge"),
+                "signal_source": signal.get("signal_source", "ols"),
+                "status": OrderState.REJECTED.value,
+                "condition_id": signal.get("condition_id"),
+                "clob_token_id": signal.get("clob_token_id"),
+                "lead_hours": signal.get("lead_hours"),
+                "local_hour": signal.get("local_hour"),
+                "hours_to_peak": signal.get("hours_to_peak"),
+                "mode": self.mode,
+                "created_at": now,
+                "updated_at": now,
+            }
+            await asyncio.to_thread(self._insert_order, reject_order)
+            return None
 
         # Create order in NEW state
         order = {
