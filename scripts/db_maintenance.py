@@ -551,17 +551,21 @@ def _cleanup_backups():
             except (ValueError, UnboundLocalError):
                 continue
 
-    # Sort by date descending, prefer compressed
-    all_backups.sort(key=lambda x: (x[1], x[2]), reverse=True)
+    # Sort by date descending, then prefer: market_ts > weather_trading, compressed > raw
+    def _sort_key(item):
+        path, dt, is_gz = item
+        is_new_name = 1 if path.name.startswith("market_ts_") else 0
+        return (dt, is_new_name, is_gz)
 
-    # Deduplicate: same date → keep compressed
+    all_backups.sort(key=_sort_key, reverse=True)
+
+    # Deduplicate: same date → keep the first (best) entry, delete others
     seen_dates = set()
     unique_backups = []
     for path, dt, is_gz in all_backups:
         date_key = dt.date()
         if date_key in seen_dates:
-            if not is_gz:
-                _delete_backup_files(path)
+            _delete_backup_files(path)
             continue
         seen_dates.add(date_key)
         unique_backups.append((path, dt, is_gz))
@@ -683,23 +687,27 @@ def main():
 
     log.info("DB maintenance targeting: %s", MARKET_DB_PATH)
 
+    dry_run = "--dry-run" in args
+
     if "--all" in args or not args:
         print("=== DB Maintenance — Market Tier ===\n")
 
-        # 1. Check
+        # 1. Check (read-only — safe in dry-run)
         print("── Integrity Check ──")
         check = run_check()
         if check["status"] == "critical":
             print("\nCRITICAL: Integrity check failed. Aborting backup/archive.")
             sys.exit(1)
 
-        # 2. Backup
-        print("\n── Backup ──")
-        run_backup()
+        # 2. Backup (skip in dry-run — creates files + runs retention cleanup)
+        if dry_run:
+            print("\n── Backup ── (skipped in dry-run)")
+        else:
+            print("\n── Backup ──")
+            run_backup()
 
         # 3. Archive
         print("\n── Archive ──")
-        dry_run = "--dry-run" in args
         results = run_archive(dry_run=dry_run)
 
         print("\n── Summary ──")
@@ -722,7 +730,6 @@ def main():
             print(f"  Path: {result['path']}")
 
     elif "--archive" in args:
-        dry_run = "--dry-run" in args
         results = run_archive(dry_run=dry_run)
         for r in results:
             preserved = r.get("preserved", "")
