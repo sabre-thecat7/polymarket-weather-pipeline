@@ -281,3 +281,43 @@ class TestDailyLoss:
             ok, _ = check_daily_loss(db_path=db_path, mode="dry")
         assert ok is True
         assert "snapshot price stale" in caplog.text
+
+    @patch("v2.bankroll.effective_bankroll", return_value=1000.0)
+    def test_market_conn_failure_degrades_to_realized_only(self, mock_bankroll, tmp_path, caplog):
+        """Market DB failure → realized-only check, not fail-open bypass.
+
+        With -$250 realized loss and $1K bankroll (cap = -$200), the cap
+        should still trigger even when MtM is unavailable.
+        """
+        import logging
+
+        db_path = str(tmp_path / "test_mkt_fail.db")
+        conn = sqlite3.connect(db_path)
+        today = datetime.now().strftime("%Y-%m-%d")
+
+        conn.execute(
+            """CREATE TABLE v2_positions (
+                id INTEGER PRIMARY KEY, order_id INTEGER, side TEXT,
+                shares REAL, cost_basis REAL, pnl REAL,
+                status TEXT, mode TEXT, exit_ts TEXT, created_at TEXT
+            )"""
+        )
+        conn.execute(
+            "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, condition_id TEXT, clob_token_id TEXT)"
+        )
+        # NO market_snapshots table → market queries will fail
+        # Closed position with -$250 realized loss
+        conn.execute("INSERT INTO v2_orders VALUES (1, 'cond_c', 'tok_c')")
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (1, 1, 'YES', 10, 5.0, -250.0, 'closed', 'dry', ?, ?)",
+            [f"{today} 09:00:00", f"{today} 08:00:00"],
+        )
+        conn.commit()
+        conn.close()
+
+        with caplog.at_level(logging.WARNING, logger="v2.risk_gate"):
+            ok, reason = check_daily_loss(db_path=db_path, mode="dry")
+        # Realized = -$250 < cap -$200 → BLOCKS (not fail-open)
+        assert ok is False
+        assert "daily_loss_cap" in reason
+        assert "market-tier MtM failed" in caplog.text

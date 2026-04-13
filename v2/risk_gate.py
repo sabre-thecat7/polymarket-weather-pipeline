@@ -117,37 +117,47 @@ def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]
             [mode, today],
         ).fetchall()
 
-        # Open explicit market-tier connection for snapshot lookups
-        market_conn = get_conn("market") if not db_path else sqlite3.connect(db_path)
-
-        # M10: Warn if latest snapshot is stale (>15 min)
-        _stale_check = market_conn.execute("SELECT MAX(fetch_ts) FROM market_snapshots").fetchone()
-        if _stale_check and _stale_check[0]:
-            try:
-                _latest_ts = _stale_check[0].replace("Z", "+00:00")
-                _latest_dt = datetime.fromisoformat(_latest_ts)
-                _age_s = (datetime.now(timezone.utc) - _latest_dt).total_seconds()
-                if _age_s > 900:  # 15 minutes
-                    log.warning(
-                        "risk_gate: snapshot price stale (>15min) for loss cap check "
-                        "(age=%.0fs, latest=%s)",
-                        _age_s,
-                        _stale_check[0],
-                    )
-            except (ValueError, TypeError):
-                pass  # Malformed timestamp — skip staleness check
-
+        # MtM via explicit market-tier connection.
+        # If market DB is unavailable, degrade to realized-only (not fail-open).
         unrealized_pnl = 0.0
-        _price_cache: dict[str, float | None] = {}  # token_id → yes_price
-        for pos_row in open_positions:
-            side, shares, cost, cond_id, token_id = pos_row
-            if not cond_id or not token_id:
-                continue
-            if token_id not in _price_cache:
-                _price_cache[token_id] = get_snapshot_price(cond_id, token_id, conn=market_conn)
-            yes_price = _price_cache[token_id]
-            if yes_price is not None:
-                unrealized_pnl += compute_unrealized(side, shares, cost, yes_price)
+        try:
+            market_conn = get_conn("market") if not db_path else sqlite3.connect(db_path)
+
+            # M10: Warn if latest snapshot is stale (>15 min)
+            _stale_check = market_conn.execute(
+                "SELECT MAX(fetch_ts) FROM market_snapshots"
+            ).fetchone()
+            if _stale_check and _stale_check[0]:
+                try:
+                    _latest_ts = _stale_check[0].replace("Z", "+00:00")
+                    _latest_dt = datetime.fromisoformat(_latest_ts)
+                    _age_s = (datetime.now(timezone.utc) - _latest_dt).total_seconds()
+                    if _age_s > 900:  # 15 minutes
+                        log.warning(
+                            "risk_gate: snapshot price stale (>15min) for loss cap check "
+                            "(age=%.0fs, latest=%s)",
+                            _age_s,
+                            _stale_check[0],
+                        )
+                except (ValueError, TypeError):
+                    pass  # Malformed timestamp — skip staleness check
+
+            _price_cache: dict[str, float | None] = {}  # token_id → yes_price
+            for pos_row in open_positions:
+                side, shares, cost, cond_id, token_id = pos_row
+                if not cond_id or not token_id:
+                    continue
+                if token_id not in _price_cache:
+                    _price_cache[token_id] = get_snapshot_price(cond_id, token_id, conn=market_conn)
+                yes_price = _price_cache[token_id]
+                if yes_price is not None:
+                    unrealized_pnl += compute_unrealized(side, shares, cost, yes_price)
+        except Exception:
+            log.warning(
+                "risk_gate: market-tier MtM failed — using realized-only for loss cap",
+                exc_info=True,
+            )
+            unrealized_pnl = 0.0
 
         daily_pnl = realized_pnl + unrealized_pnl
         _reset_fail_open()
