@@ -1,4 +1,7 @@
-"""DB Maintenance — archive, backup, integrity checks.
+"""DB Maintenance — tier-aware archive, backup, integrity checks.
+
+Targets the split-tier databases via db_router (H10 refactor).
+Market tier (market_ts.db) is the primary maintenance target.
 
 Usage:
     python -m scripts.db_maintenance --archive        # Archive old data + VACUUM
@@ -21,134 +24,78 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import config
+from db_router import get_path
 
 log = logging.getLogger(__name__)
 
-DB_PATH = config.DB_PATH
-ARCHIVE_DIR = os.path.join(os.path.dirname(DB_PATH), "archive")
-BACKUP_DIR = os.path.join(os.path.dirname(DB_PATH), "backups")
+# ── Tier-aware paths ─────────────────────────────────────────
+# H10: Route to active split-tier DBs, not legacy monolith.
+MARKET_DB_PATH = get_path("market")
+TRADING_DB_PATH = get_path("trading")
+DATA_DIR = os.path.dirname(MARKET_DB_PATH)
+ARCHIVE_DIR = os.path.join(DATA_DIR, "archive")
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 
-# Archival config: table → (date_column, retention_days)
-# Archives to gzip CSV before deleting. Data is preserved, not lost.
-ARCHIVE_TABLES = {
-    "market_snapshots": ("fetch_ts", 14),  # 14d (was 28) — entry price sim needs ~7d
-    "raw_responses": ("fetch_ts", 7),  # 7d — raw JSON, already parsed into nwp_forecasts
-    "bbo_history": ("ts", 30),  # 30d — BBO spread data for MM analysis
-    "collector_log": ("ts", 90),  # 90d — unchanged
+# ── Market-tier archival config ──────────────────────────────
+# table → (date_column, retention_days, mode)
+#   mode = "full"    → archive + delete all rows older than retention
+#   mode = "compact" → archive old intraday rows, keep newest per key forever
+MARKET_ARCHIVE_TABLES = {
+    "raw_responses": ("fetch_ts", 3, "full"),  # 3d — write-only, never read
+    "market_snapshots": ("fetch_ts", 30, "compact"),  # 30d intraday, keep latest per key
+    "bbo_history": ("ts", 30, "full"),  # 30d — BBO spread analysis
+    "collector_log": ("ts", 30, "full"),  # 30d — health monitoring
 }
 
-# Backup retention — 3 daily + 2 weekly Sundays (was 7+4, saves ~150GB)
+# Hybrid compaction key for market_snapshots:
+# Keep newest row per (market_date, city, bucket_label) forever.
+SNAPSHOT_COMPACT_KEYS = ("market_date", "city", "bucket_label")
+
+# Backup retention — 3 daily + 2 weekly Sundays
 DAILY_BACKUPS_KEEP = 3
 WEEKLY_BACKUPS_KEEP = 2
+
+# Retry config for busy DB (archive/delete contention with V2 writers)
+MAX_RETRIES = 3
+RETRY_BACKOFF_S = 5  # 5s, 10s, 15s
 
 
 # ── Archival ───────────────────────────────────────────────────
 
 
+def _connect_with_retry(db_path: str) -> sqlite3.Connection:
+    """Connect to DB with busy_timeout. Used by archive/delete operations."""
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA busy_timeout=30000")  # 30s timeout
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def archive_table(
+    db_path: str,
     table: str,
     date_col: str,
     retention_days: int,
+    mode: str = "full",
     dry_run: bool = False,
 ) -> dict:
     """Archive rows older than retention_days to gzipped CSV, then delete.
 
-    Returns dict with: table, rows_archived, file, size_before, size_after.
+    Modes:
+        full:    Delete all rows older than cutoff.
+        compact: Delete old intraday rows, but keep newest row per
+                 (market_date, city, bucket_label) forever.
+
+    Returns dict with: table, rows_archived, file, archive_size_mb, duration_s.
     """
     cutoff = (datetime.now(ZoneInfo("UTC")) - timedelta(days=retention_days)).strftime("%Y-%m-%d")
 
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA busy_timeout=10000")
-    conn.row_factory = sqlite3.Row
-
+    conn = _connect_with_retry(db_path)
     try:
-        # Count rows to archive
-        count = conn.execute(
-            f'SELECT COUNT(*) FROM "{table}" WHERE date("{date_col}") < ?',
-            [cutoff],
-        ).fetchone()[0]
-
-        if count == 0:
-            log.info("Archive %s: 0 rows older than %s — nothing to do", table, cutoff)
-            return {"table": table, "rows_archived": 0}
-
-        if dry_run:
-            log.info(
-                "DRY RUN: would archive %d rows from %s (before %s)",
-                count,
-                table,
-                cutoff,
-            )
-            return {"table": table, "rows_archived": count, "dry_run": True}
-
-        # Export to gzipped CSV
-        os.makedirs(ARCHIVE_DIR, exist_ok=True)
-        today = datetime.now().strftime("%Y-%m-%d")
-        archive_file = os.path.join(ARCHIVE_DIR, f"{table}_{today}_before_{cutoff}.csv.gz")
-
-        log.info("Archiving %d rows from %s to %s...", count, table, archive_file)
-        t0 = time.time()
-
-        # Get column names
-        cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
-
-        rows_written = 0
-        with gzip.open(archive_file, "wt", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(cols)  # header
-
-            # Stream in batches to avoid memory issues
-            batch_size = 50_000
-            offset = 0
-            while True:
-                batch = conn.execute(
-                    f'SELECT * FROM "{table}" WHERE date("{date_col}") < ? '
-                    f"ORDER BY rowid LIMIT ? OFFSET ?",
-                    [cutoff, batch_size, offset],
-                ).fetchall()
-                if not batch:
-                    break
-                for row in batch:
-                    writer.writerow(list(row))
-                    rows_written += 1
-                offset += batch_size
-
-        # Verify count matches
-        if rows_written != count:
-            log.error(
-                "ARCHIVE ABORT: wrote %d rows but expected %d for %s — NOT deleting",
-                rows_written,
-                count,
-                table,
-            )
-            os.remove(archive_file)
-            return {"table": table, "rows_archived": 0, "error": "count_mismatch"}
-
-        # Delete archived rows
-        conn.execute(f'DELETE FROM "{table}" WHERE date("{date_col}") < ?', [cutoff])
-        conn.commit()
-
-        duration = time.time() - t0
-        archive_size = os.path.getsize(archive_file) / (1024 * 1024)
-
-        log.info(
-            "Archived %s: %d rows → %s (%.1f MB, %.1fs)",
-            table,
-            rows_written,
-            archive_file,
-            archive_size,
-            duration,
-        )
-
-        return {
-            "table": table,
-            "rows_archived": rows_written,
-            "file": archive_file,
-            "archive_size_mb": round(archive_size, 1),
-            "duration_s": round(duration, 1),
-        }
-
+        if mode == "compact":
+            return _archive_compact(conn, db_path, table, date_col, cutoff, dry_run)
+        else:
+            return _archive_full(conn, db_path, table, date_col, cutoff, dry_run)
     except Exception:
         log.exception("Failed to archive %s", table)
         return {"table": table, "rows_archived": 0, "error": "exception"}
@@ -156,29 +103,317 @@ def archive_table(
         conn.close()
 
 
+def _archive_full(
+    conn: sqlite3.Connection,
+    db_path: str,
+    table: str,
+    date_col: str,
+    cutoff: str,
+    dry_run: bool,
+) -> dict:
+    """Archive + delete ALL rows older than cutoff."""
+    count = conn.execute(
+        f'SELECT COUNT(*) FROM "{table}" WHERE date("{date_col}") < ?',
+        [cutoff],
+    ).fetchone()[0]
+
+    if count == 0:
+        log.info("Archive %s: 0 rows older than %s — nothing to do", table, cutoff)
+        return {"table": table, "rows_archived": 0}
+
+    if dry_run:
+        log.info("DRY RUN: would archive %d rows from %s (before %s)", count, table, cutoff)
+        return {"table": table, "rows_archived": count, "dry_run": True}
+
+    rows_written = _export_to_csv(conn, table, date_col, cutoff, count)
+    if rows_written is None:
+        return {"table": table, "rows_archived": 0, "error": "export_failed"}
+
+    # Delete with retry
+    if not _delete_with_retry(conn, table, date_col, cutoff):
+        return {"table": table, "rows_archived": 0, "error": "delete_failed"}
+
+    return {"table": table, "rows_archived": rows_written}
+
+
+def _archive_compact(
+    conn: sqlite3.Connection,
+    db_path: str,
+    table: str,
+    date_col: str,
+    cutoff: str,
+    dry_run: bool,
+) -> dict:
+    """Hybrid compaction: archive old intraday rows, keep newest per key forever.
+
+    For market_snapshots: keeps the most recent row per (market_date, city, bucket_label)
+    even for dates older than cutoff. Only deletes the intraday duplicates.
+    """
+    keys = ", ".join(SNAPSHOT_COMPACT_KEYS)
+
+    # Count rows that WOULD be deleted: old rows that are NOT the newest per key
+    count = conn.execute(
+        f"""SELECT COUNT(*) FROM "{table}" t
+        WHERE date(t."{date_col}") < ?
+        AND t.rowid NOT IN (
+            SELECT rowid FROM (
+                SELECT rowid, ROW_NUMBER() OVER (
+                    PARTITION BY {keys} ORDER BY "{date_col}" DESC
+                ) as rn
+                FROM "{table}"
+            ) WHERE rn = 1
+        )""",
+        [cutoff],
+    ).fetchone()[0]
+
+    # Count rows that will be preserved (newest per key, older than cutoff)
+    preserved = conn.execute(
+        f"""SELECT COUNT(*) FROM (
+            SELECT rowid, ROW_NUMBER() OVER (
+                PARTITION BY {keys} ORDER BY "{date_col}" DESC
+            ) as rn, date("{date_col}") as d
+            FROM "{table}"
+        ) WHERE rn = 1 AND d < ?""",
+        [cutoff],
+    ).fetchone()[0]
+
+    if count == 0:
+        log.info(
+            "Compact %s: 0 intraday rows older than %s — nothing to do (%d latest-per-key preserved)",
+            table,
+            cutoff,
+            preserved,
+        )
+        return {"table": table, "rows_archived": 0, "preserved": preserved}
+
+    if dry_run:
+        log.info(
+            "DRY RUN: would compact %d intraday rows from %s (before %s), preserving %d latest-per-key rows",
+            count,
+            table,
+            cutoff,
+            preserved,
+        )
+        return {
+            "table": table,
+            "rows_archived": count,
+            "preserved": preserved,
+            "dry_run": True,
+        }
+
+    # Export the rows we're about to delete
+    rows_written = _export_compact_rows(conn, table, date_col, cutoff, keys, count)
+    if rows_written is None:
+        return {"table": table, "rows_archived": 0, "error": "export_failed"}
+
+    # Delete only non-newest rows older than cutoff
+    delete_sql = f"""DELETE FROM "{table}"
+        WHERE date("{date_col}") < ?
+        AND rowid NOT IN (
+            SELECT rowid FROM (
+                SELECT rowid, ROW_NUMBER() OVER (
+                    PARTITION BY {keys} ORDER BY "{date_col}" DESC
+                ) as rn
+                FROM "{table}"
+            ) WHERE rn = 1
+        )"""
+
+    if not _delete_with_retry(conn, table, date_col, cutoff, custom_sql=delete_sql):
+        return {"table": table, "rows_archived": 0, "error": "delete_failed"}
+
+    log.info(
+        "Compacted %s: %d intraday rows archived, %d latest-per-key preserved",
+        table,
+        rows_written,
+        preserved,
+    )
+    return {"table": table, "rows_archived": rows_written, "preserved": preserved}
+
+
+def _export_to_csv(
+    conn: sqlite3.Connection,
+    table: str,
+    date_col: str,
+    cutoff: str,
+    expected_count: int,
+) -> int | None:
+    """Export rows to gzipped CSV. Returns rows written, or None on failure."""
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    today = datetime.now().strftime("%Y-%m-%d")
+    archive_file = os.path.join(ARCHIVE_DIR, f"{table}_{today}_before_{cutoff}.csv.gz")
+
+    log.info("Archiving %d rows from %s to %s...", expected_count, table, archive_file)
+    t0 = time.time()
+
+    cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
+
+    rows_written = 0
+    with gzip.open(archive_file, "wt", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(cols)
+
+        batch_size = 50_000
+        offset = 0
+        while True:
+            batch = conn.execute(
+                f'SELECT * FROM "{table}" WHERE date("{date_col}") < ? '
+                f"ORDER BY rowid LIMIT ? OFFSET ?",
+                [cutoff, batch_size, offset],
+            ).fetchall()
+            if not batch:
+                break
+            for row in batch:
+                writer.writerow(list(row))
+                rows_written += 1
+            offset += batch_size
+
+    if rows_written != expected_count:
+        log.error(
+            "ARCHIVE ABORT: wrote %d rows but expected %d for %s — NOT deleting",
+            rows_written,
+            expected_count,
+            table,
+        )
+        os.remove(archive_file)
+        return None
+
+    duration = time.time() - t0
+    archive_size = os.path.getsize(archive_file) / (1024 * 1024)
+    log.info(
+        "Exported %s: %d rows → %s (%.1f MB, %.1fs)",
+        table,
+        rows_written,
+        archive_file,
+        archive_size,
+        duration,
+    )
+    return rows_written
+
+
+def _export_compact_rows(
+    conn: sqlite3.Connection,
+    table: str,
+    date_col: str,
+    cutoff: str,
+    keys: str,
+    expected_count: int,
+) -> int | None:
+    """Export only the non-newest rows (to be deleted) to gzipped CSV."""
+    os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    today = datetime.now().strftime("%Y-%m-%d")
+    archive_file = os.path.join(ARCHIVE_DIR, f"{table}_compact_{today}_before_{cutoff}.csv.gz")
+
+    log.info("Archiving %d compact rows from %s to %s...", expected_count, table, archive_file)
+    t0 = time.time()
+
+    cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
+
+    # Select rows that will be deleted (old AND not the newest per key)
+    select_sql = f"""SELECT t.* FROM "{table}" t
+        WHERE date(t."{date_col}") < ?
+        AND t.rowid NOT IN (
+            SELECT rowid FROM (
+                SELECT rowid, ROW_NUMBER() OVER (
+                    PARTITION BY {keys} ORDER BY "{date_col}" DESC
+                ) as rn
+                FROM "{table}"
+            ) WHERE rn = 1
+        )
+        ORDER BY t.rowid"""
+
+    rows_written = 0
+    with gzip.open(archive_file, "wt", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(cols)
+        for row in conn.execute(select_sql, [cutoff]):
+            writer.writerow(list(row))
+            rows_written += 1
+
+    if rows_written != expected_count:
+        log.error(
+            "COMPACT ARCHIVE ABORT: wrote %d rows but expected %d for %s — NOT deleting",
+            rows_written,
+            expected_count,
+            table,
+        )
+        os.remove(archive_file)
+        return None
+
+    duration = time.time() - t0
+    archive_size = os.path.getsize(archive_file) / (1024 * 1024)
+    log.info(
+        "Exported compact %s: %d rows → %s (%.1f MB, %.1fs)",
+        table,
+        rows_written,
+        archive_file,
+        archive_size,
+        duration,
+    )
+    return rows_written
+
+
+def _delete_with_retry(
+    conn: sqlite3.Connection,
+    table: str,
+    date_col: str,
+    cutoff: str,
+    custom_sql: str | None = None,
+) -> bool:
+    """Delete archived rows with retry on busy DB."""
+    sql = custom_sql or f'DELETE FROM "{table}" WHERE date("{date_col}") < ?'
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            conn.execute(sql, [cutoff])
+            conn.commit()
+            return True
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e).lower() and attempt < MAX_RETRIES:
+                wait = RETRY_BACKOFF_S * attempt
+                log.warning(
+                    "DB locked during %s delete (attempt %d/%d) — retrying in %ds",
+                    table,
+                    attempt,
+                    MAX_RETRIES,
+                    wait,
+                )
+                time.sleep(wait)
+            else:
+                log.error("Failed to delete from %s after %d attempts: %s", table, attempt, e)
+                return False
+    return False
+
+
 def run_archive(dry_run: bool = False) -> list[dict]:
-    """Archive all configured tables, then VACUUM."""
-    size_before = os.path.getsize(DB_PATH) / (1024 * 1024)
+    """Archive all market-tier tables, then VACUUM."""
+    size_before = os.path.getsize(MARKET_DB_PATH) / (1024 * 1024)
     results = []
 
-    for table, (date_col, retention) in ARCHIVE_TABLES.items():
-        result = archive_table(table, date_col, retention, dry_run=dry_run)
+    for table, (date_col, retention, mode) in MARKET_ARCHIVE_TABLES.items():
+        result = archive_table(
+            MARKET_DB_PATH, table, date_col, retention, mode=mode, dry_run=dry_run
+        )
         results.append(result)
 
     total_archived = sum(r["rows_archived"] for r in results)
 
     if total_archived > 0 and not dry_run:
-        log.info("Running VACUUM to reclaim space...")
-        t0 = time.time()
-        conn = sqlite3.connect(DB_PATH)
-        conn.execute("VACUUM")
-        conn.close()
-        duration = time.time() - t0
-        log.info("VACUUM complete in %.1fs", duration)
+        log.info("Running VACUUM on market_ts.db to reclaim space...")
+        try:
+            t0 = time.time()
+            conn = sqlite3.connect(MARKET_DB_PATH)
+            conn.execute("VACUUM")
+            conn.close()
+            log.info("VACUUM complete in %.1fs", time.time() - t0)
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e).lower():
+                log.warning("VACUUM skipped — DB locked (non-fatal, will retry next run)")
+            else:
+                log.warning("VACUUM failed: %s (non-fatal)", e)
 
-    size_after = os.path.getsize(DB_PATH) / (1024 * 1024)
+    size_after = os.path.getsize(MARKET_DB_PATH) / (1024 * 1024)
     log.info(
-        "Archive complete: %d rows archived, DB %.0f MB → %.0f MB (freed %.0f MB)",
+        "Market archive complete: %d rows archived, DB %.0f MB → %.0f MB (freed %.0f MB)",
         total_archived,
         size_before,
         size_after,
@@ -192,21 +427,20 @@ def run_archive(dry_run: bool = False) -> list[dict]:
 
 
 def run_backup(compress: bool = True) -> dict:
-    """Create verified backup with optional gzip compression and retention management.
+    """Create verified backup of market_ts.db with optional gzip compression.
 
     Args:
         compress: If True, gzip the backup after creation + verification.
-                  Reduces ~40GB → ~8-10GB. Restore: gunzip then open.
     """
     import gzip as gzip_mod
     import shutil
 
     os.makedirs(BACKUP_DIR, exist_ok=True)
     today = datetime.now().strftime("%Y-%m-%d")
-    backup_path = os.path.join(BACKUP_DIR, f"weather_trading_{today}.db")
+    backup_path = os.path.join(BACKUP_DIR, f"market_ts_{today}.db")
     gz_path = backup_path + ".gz"
 
-    # Check if compressed backup already exists
+    # Check if backup already exists
     if os.path.exists(gz_path):
         log.info("Compressed backup already exists for today: %s", gz_path)
         return {"status": "exists", "path": gz_path}
@@ -214,11 +448,10 @@ def run_backup(compress: bool = True) -> dict:
         log.info("Backup already exists for today: %s", backup_path)
         return {"status": "exists", "path": backup_path}
 
-    log.info("Creating backup: %s", backup_path)
+    log.info("Creating backup: %s (source: %s)", backup_path, MARKET_DB_PATH)
     t0 = time.time()
 
-    # Use SQLite backup API (safe for concurrent access)
-    src = sqlite3.connect(DB_PATH)
+    src = sqlite3.connect(MARKET_DB_PATH)
     dst = sqlite3.connect(backup_path)
     try:
         src.backup(dst)
@@ -229,7 +462,7 @@ def run_backup(compress: bool = True) -> dict:
     duration_backup = time.time() - t0
     size_mb = os.path.getsize(backup_path) / (1024 * 1024)
 
-    # Verify integrity on raw backup
+    # Verify integrity
     log.info("Verifying backup integrity...")
     verify_conn = sqlite3.connect(backup_path)
     try:
@@ -245,12 +478,7 @@ def run_backup(compress: bool = True) -> dict:
         os.remove(backup_path)
         return {"status": "integrity_fail", "path": backup_path}
 
-    log.info(
-        "Backup verified: %s (%.0f MB, %.1fs)",
-        backup_path,
-        size_mb,
-        duration_backup,
-    )
+    log.info("Backup verified: %s (%.0f MB, %.1fs)", backup_path, size_mb, duration_backup)
 
     # Gzip compression
     final_path = backup_path
@@ -270,9 +498,7 @@ def run_backup(compress: bool = True) -> dict:
                 ratio,
                 time.time() - t1,
             )
-            # Remove uncompressed backup
             os.remove(backup_path)
-            # Also remove any sidecars from the raw backup
             for ext in [".db-shm", ".db-wal"]:
                 sc = backup_path.replace(".db", ext)
                 if os.path.exists(sc):
@@ -282,10 +508,10 @@ def run_backup(compress: bool = True) -> dict:
         except Exception:
             log.exception("Gzip compression failed — keeping uncompressed backup")
             if os.path.exists(gz_path):
-                os.remove(gz_path)  # Remove partial gz
+                os.remove(gz_path)
             final_path = backup_path
 
-    # Retention cleanup
+    # Retention cleanup (handles both old weather_trading_* and new market_ts_* names)
     _cleanup_backups()
 
     return {
@@ -300,41 +526,40 @@ def run_backup(compress: bool = True) -> dict:
 def _cleanup_backups():
     """Keep DAILY_BACKUPS_KEEP most recent + WEEKLY_BACKUPS_KEEP weekly (Sundays).
 
-    Handles both raw .db and compressed .db.gz backups.
-    Cleans up sidecar files (.db-shm, .db-wal) when deleting a .db backup.
+    Handles both legacy weather_trading_* and new market_ts_* naming.
     """
-    # Find both raw and compressed backups
-    raw_backups = sorted(Path(BACKUP_DIR).glob("weather_trading_*.db"), reverse=True)
-    gz_backups = sorted(Path(BACKUP_DIR).glob("weather_trading_*.db.gz"), reverse=True)
-
-    # Unified list: (path, date, is_compressed)
+    patterns = [
+        "market_ts_*.db",
+        "market_ts_*.db.gz",
+        "weather_trading_*.db",
+        "weather_trading_*.db.gz",
+    ]
     all_backups = []
-    for path in raw_backups:
-        try:
-            date_str = path.stem.replace("weather_trading_", "")
-            dt = datetime.strptime(date_str, "%Y-%m-%d")
-            all_backups.append((path, dt, False))
-        except ValueError:
-            continue
-    for path in gz_backups:
-        try:
-            # stem of .db.gz is "weather_trading_YYYY-MM-DD.db"
-            date_str = path.name.replace("weather_trading_", "").replace(".db.gz", "")
-            dt = datetime.strptime(date_str, "%Y-%m-%d")
-            all_backups.append((path, dt, True))
-        except ValueError:
-            continue
 
-    # Sort by date descending, prefer compressed if same date
+    for pattern in patterns:
+        for path in sorted(Path(BACKUP_DIR).glob(pattern), reverse=True):
+            try:
+                # Extract date from either naming convention
+                name = path.name
+                for prefix in ["market_ts_", "weather_trading_"]:
+                    if name.startswith(prefix):
+                        date_str = name.replace(prefix, "").replace(".db.gz", "").replace(".db", "")
+                        break
+                dt = datetime.strptime(date_str, "%Y-%m-%d")
+                is_gz = name.endswith(".gz")
+                all_backups.append((path, dt, is_gz))
+            except (ValueError, UnboundLocalError):
+                continue
+
+    # Sort by date descending, prefer compressed
     all_backups.sort(key=lambda x: (x[1], x[2]), reverse=True)
 
-    # Deduplicate: if same date has both raw and compressed, keep compressed only
+    # Deduplicate: same date → keep compressed
     seen_dates = set()
     unique_backups = []
     for path, dt, is_gz in all_backups:
         date_key = dt.date()
         if date_key in seen_dates:
-            # Duplicate date — delete the raw one (keep compressed)
             if not is_gz:
                 _delete_backup_files(path)
             continue
@@ -354,7 +579,6 @@ def _cleanup_backups():
             keep.add(path)
             weekly_kept += 1
 
-    # Delete backups not in keep set
     deleted = 0
     for path, _, _ in unique_backups:
         if path not in keep:
@@ -378,10 +602,10 @@ def _delete_backup_files(path: Path):
 
 
 def run_check() -> dict:
-    """Run integrity and sanity checks. Returns dict with results."""
+    """Run integrity and sanity checks on market_ts.db."""
     results = {"status": "ok", "checks": []}
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(MARKET_DB_PATH)
     conn.execute("PRAGMA busy_timeout=5000")
 
     try:
@@ -389,11 +613,7 @@ def run_check() -> dict:
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
         ok = integrity == "ok"
         results["checks"].append(
-            {
-                "name": "integrity_check",
-                "status": "PASS" if ok else "CRITICAL",
-                "detail": integrity,
-            }
+            {"name": "integrity_check", "status": "PASS" if ok else "CRITICAL", "detail": integrity}
         )
         if not ok:
             results["status"] = "critical"
@@ -417,43 +637,27 @@ def run_check() -> dict:
         else:
             log.info("WAL mode: PASS")
 
-        # 3. Orphan orders (filled but no position)
-        orphan_orders = conn.execute(
-            """SELECT COUNT(*) FROM v2_orders o
-            WHERE o.status = 'filled' AND o.mode = 'dry'
-            AND o.id NOT IN (SELECT order_id FROM v2_positions WHERE order_id IS NOT NULL)"""
-        ).fetchone()[0]
-        results["checks"].append(
-            {
-                "name": "orphan_orders",
-                "status": "PASS" if orphan_orders == 0 else "WARN",
-                "detail": f"{orphan_orders} orphan orders",
-            }
-        )
-        if orphan_orders > 0:
-            log.warning("Found %d orphan orders (filled but no position)", orphan_orders)
-        else:
-            log.info("Orphan check: PASS (0 orphans)")
-
-        # 4. DB size
-        size_mb = os.path.getsize(DB_PATH) / (1024 * 1024)
+        # 3. DB size
+        size_mb = os.path.getsize(MARKET_DB_PATH) / (1024 * 1024)
         results["checks"].append(
             {
                 "name": "db_size",
-                "status": "WARN" if size_mb > 5000 else "PASS",
+                "status": "WARN" if size_mb > 20000 else "PASS",
                 "detail": f"{size_mb:.0f} MB",
             }
         )
-        log.info("DB size: %.0f MB", size_mb)
+        log.info("market_ts.db size: %.0f MB", size_mb)
 
-        # 5. Table row counts
-        for table in ["market_snapshots", "nwp_forecasts", "v2_orders", "v2_positions"]:
+        # 4. Table row counts + date ranges
+        for table, (date_col, _, _) in MARKET_ARCHIVE_TABLES.items():
             count = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+            oldest = conn.execute(f'SELECT MIN("{date_col}") FROM "{table}"').fetchone()[0]
+            newest = conn.execute(f'SELECT MAX("{date_col}") FROM "{table}"').fetchone()[0]
             results["checks"].append(
                 {
                     "name": f"rows_{table}",
                     "status": "INFO",
-                    "detail": f"{count:,}",
+                    "detail": f"{count:,} rows ({oldest[:10] if oldest else '?'} → {newest[:10] if newest else '?'})",
                 }
             )
 
@@ -477,8 +681,10 @@ def main():
 
     args = sys.argv[1:]
 
+    log.info("DB maintenance targeting: %s", MARKET_DB_PATH)
+
     if "--all" in args or not args:
-        print("=== DB Maintenance — Full Run ===\n")
+        print("=== DB Maintenance — Market Tier ===\n")
 
         # 1. Check
         print("── Integrity Check ──")
@@ -498,8 +704,10 @@ def main():
 
         print("\n── Summary ──")
         for r in results:
-            print(f"  {r['table']}: {r['rows_archived']:,} rows archived")
-        print(f"  DB: {os.path.getsize(DB_PATH) / (1024 * 1024):.0f} MB")
+            preserved = r.get("preserved", "")
+            extra = f" (preserved {preserved} latest-per-key)" if preserved else ""
+            print(f"  {r['table']}: {r['rows_archived']:,} rows archived{extra}")
+        print(f"  market_ts.db: {os.path.getsize(MARKET_DB_PATH) / (1024 * 1024):.0f} MB")
 
     elif "--check" in args:
         check = run_check()
@@ -517,7 +725,9 @@ def main():
         dry_run = "--dry-run" in args
         results = run_archive(dry_run=dry_run)
         for r in results:
-            print(f"  {r['table']}: {r['rows_archived']:,} rows")
+            preserved = r.get("preserved", "")
+            extra = f" (preserved {preserved})" if preserved else ""
+            print(f"  {r['table']}: {r['rows_archived']:,} rows{extra}")
 
     else:
         print(__doc__)
