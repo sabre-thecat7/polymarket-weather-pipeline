@@ -30,6 +30,64 @@ Run a health check on the V2 weather trading pipeline.
 5. **Orders today**: `curl -s http://localhost:8070/api/summary | python3 -m json.tool` — check orders_today, rejected_today, P&L, WR, PF.
 6. **Rejections**: If rejected_today > 0, check why: `python -c "from db_router import get_conn; conn=get_conn('trading'); [print(r) for r in conn.execute('SELECT city, bucket, side, edge FROM v2_orders WHERE status=\"rejected\" AND DATE(created_at)=date(\"now\") LIMIT 10').fetchall()]"`
 
+## Signal Generation Rate
+
+6b. **Signal volume vs yesterday** — catches silent model failures (e.g., KMA null temps blocked 38 cities for 5 days in Apr 2026):
+    ```python
+    python -c "
+    from db_router import get_conn
+    conn = get_conn('trading')
+    today = conn.execute('SELECT COUNT(*), COUNT(DISTINCT city) FROM v2_signals WHERE DATE(ts) = date(\"now\")').fetchone()
+    yesterday = conn.execute('SELECT COUNT(*), COUNT(DISTINCT city) FROM v2_signals WHERE DATE(ts) = date(\"now\", \"-1 day\")').fetchone()
+    ratio = today[0] / max(yesterday[0], 1)
+    print(f'Today: {today[0]} signals, {today[1]} cities')
+    print(f'Yesterday: {yesterday[0]} signals, {yesterday[1]} cities')
+    print(f'Ratio: {ratio:.0%}')
+    if today[1] < 30:
+        print(f'WARNING: only {today[1]} cities generating signals (expect 40+)')
+    if ratio < 0.7 and yesterday[0] > 100:
+        print(f'WARNING: signal volume dropped to {ratio:.0%} of yesterday')
+    "
+    ```
+    - Expect 40+ cities and 1,500+ signals per cycle (every 15 min).
+    - If <30 cities or <70% of yesterday: a model input went stale/null (check NWP freshness).
+    - Root cause Apr 8-13: `kma_seamless` returned NULL high_f → added to `_OPTIONAL_MODELS`.
+
+6c. **Prediction failure rate** — catches model input issues before they go silent:
+    ```python
+    python -c "
+    import subprocess, re
+    out = subprocess.run(['grep', '-c', 'Prediction failed', 'logs/v2_error.log'], capture_output=True, text=True)
+    total_fails = int(out.stdout.strip()) if out.returncode == 0 else 0
+    # Last hour only
+    from datetime import datetime, timezone, timedelta
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime('%Y-%m-%d %H:')
+    out2 = subprocess.run(['grep', f'{cutoff}', 'logs/v2_error.log'], capture_output=True, text=True)
+    recent_fails = out2.stdout.count('Prediction failed')
+    print(f'Prediction failures: {total_fails} total, {recent_fails} in last hour')
+    if recent_fails > 20:
+        # Which cities?
+        cities = re.findall(r'Prediction failed \(ols\): (\S+)', out2.stdout)
+        from collections import Counter
+        top = Counter(cities).most_common(5)
+        print(f'WARNING: {recent_fails} prediction failures in last hour')
+        for city, ct in top:
+            print(f'  {city}: {ct} failures')
+    else:
+        print('OK')
+    "
+    ```
+    - 0 failures = healthy. <5/hour = acceptable (stale forecast edge cases).
+    - \>20/hour = model input issue. Check `Missing forecasts for:` in logs to find the bad model.
+    - Fix: add failing model to `_OPTIONAL_MODELS` in `models/bayesian_temp.py:1433`.
+
+6d. **Zombie process check** — catches duplicate V2 processes (launchctl stop doesn't always kill old PID):
+    ```
+    ps aux | grep "v2.main" | grep -v grep | awk '{print $2, $9, $10}'
+    ```
+    - Should show exactly ONE Python process + ONE caffeinate. If >1 Python process: kill the older PID.
+    - Symptom: old process runs stale code, new process has fixes but old generates bad signals alongside.
+
 ## Models + Training
 
 7. **XGB daily warm-start**: Check if today's warm-start ran (should trigger ~08:15 UTC Mon-Sat):
