@@ -1138,8 +1138,9 @@ class OMS:
 
     async def _poll_live_fills(self):
         """Check all ACKED/PARTIAL orders for fills via CLOB API."""
-        conn = get_conn("trading")
+        conn = None
         try:
+            conn = get_conn("trading")
             rows = conn.execute(
                 """SELECT id, clob_order_id, price, size_usd, shares, city,
                           market_date, bucket, side, edge, signal_source,
@@ -1149,7 +1150,8 @@ class OMS:
                 AND mode = 'live' AND clob_order_id IS NOT NULL"""
             ).fetchall()
         finally:
-            conn.close()
+            if conn:
+                conn.close()
 
         if not rows:
             return
@@ -1445,6 +1447,7 @@ class OMS:
                 return False
 
         # Update DB (only reached if CLOB cancel succeeded or dry/no-clob-id mode)
+        conn = None
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -1453,10 +1456,12 @@ class OMS:
                 [now, order_id],
             )
             conn.commit()
-            conn.close()
         except Exception:
             log.warning("Reval: DB cancel failed for order %d", order_id)
             return False
+        finally:
+            if conn:
+                conn.close()
 
         log.info(
             "Reval: cancelled order %d (%s %s %s %s, edge=%.1f%%, age=%s) reason=%s",

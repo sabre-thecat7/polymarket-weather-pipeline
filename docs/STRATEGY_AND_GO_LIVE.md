@@ -809,6 +809,26 @@ MM dry-run launched 2026-04-07 (44 cities, $2,000 bankroll). Post bid/ask on buc
 
 ---
 
+## V2 launchd Deployment Note
+
+The V2 process raises its own FD soft limit to 4096 at startup via
+`resource.setrlimit()`. However, if the launchd plist sets an explicit
+`SoftResourceLimits` → `NumberOfFiles` below 4096, the hard limit may
+also be capped. To be safe, add this to `com.polymarket.v2.plist`:
+
+```xml
+<key>SoftResourceLimits</key>
+<dict>
+    <key>NumberOfFiles</key>
+    <integer>4096</integer>
+</dict>
+```
+
+Without this, the default macOS launchd soft limit is 256, which the
+SQLite connection churn can exhaust in ~30 minutes under load.
+
+---
+
 ## Kalshi Integration (Parallel Track)
 
 | Item | Status |

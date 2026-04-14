@@ -383,15 +383,20 @@ async def _position_lifecycle_loop(redis, pos_mgr):
 
             # Checkpoint all three tier DBs
             for _tier in ("trading", "weather", "market"):
-                _wconn = _get_conn(_tier)
-                _wconn.execute("PRAGMA journal_size_limit=1073741824")
-                _wr = _wconn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                _wconn.close()
-                if _wr and _wr[1] > 0:
-                    log.debug("WAL checkpoint [%s]: moved %d/%d pages", _tier, _wr[2], _wr[1])
+                _wconn = None
+                try:
+                    _wconn = _get_conn(_tier)
+                    _wconn.execute("PRAGMA journal_size_limit=1073741824")
+                    _wr = _wconn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                    if _wr and _wr[1] > 0:
+                        log.debug("WAL checkpoint [%s]: moved %d/%d pages", _tier, _wr[2], _wr[1])
+                finally:
+                    if _wconn:
+                        _wconn.close()
         except Exception:
             log.debug("WAL checkpoint failed", exc_info=True)
 
+        _log_fd_count()
         await asyncio.sleep(60)  # every 60s (fallback — ExitMonitor is primary real-time path)
 
 
@@ -791,61 +796,122 @@ async def main(
 _LOCK_FILE = os.path.expanduser("~/.polymarket_v2.lock")  # Persistent — /tmp can be cleared by OS
 
 
+def _write_pid(fd: int):
+    """Truncate lock file and write current PID (caller must hold flock)."""
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, str(os.getpid()).encode())
+    os.fsync(fd)
+
+
 def _acquire_lock() -> int:
-    """Acquire PID lockfile. Returns lock fd or exits if another instance is running."""
+    """Acquire PID lockfile. Returns lock fd or exits if another instance is running.
+
+    Opens WITHOUT O_TRUNC so the incumbent's PID is preserved for the stale check.
+    PID is written only after flock succeeds.
+    """
     import fcntl
 
+    # Open/create without truncating — preserves incumbent PID for stale check
+    fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        os.write(fd, str(os.getpid()).encode())
-        os.fsync(fd)
-        log.info("PID lockfile acquired: %s (pid=%d)", _LOCK_FILE, os.getpid())
-        return fd
     except OSError:
-        # Check if the holding process is still alive
+        # Lock held by another process — read their PID to check liveness
         try:
-            with open(_LOCK_FILE) as f:
-                old_pid = int(f.read().strip())
+            content = os.pread(fd, 32, 0).decode().strip()
+            old_pid = int(content)
             os.kill(old_pid, 0)  # signal 0 = check if alive
             log.error(
                 "V2 already running (pid=%d). Refusing to start. Remove %s to force.",
                 old_pid,
                 _LOCK_FILE,
             )
+            os.close(fd)
             sys.exit(1)
         except (ValueError, ProcessLookupError, PermissionError):
-            # Stale lockfile — previous process died without cleanup
-            log.warning("Stale lockfile found (old process dead). Removing.")
+            # Stale lock — holder is dead. Close our fd and force-acquire.
+            os.close(fd)
+            log.warning("Stale lockfile found (old process dead). Re-acquiring.")
+            fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
             try:
-                os.unlink(_LOCK_FILE)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                log.error("Cannot remove stale lockfile %s. Exiting.", _LOCK_FILE)
+                log.error("Cannot acquire lock after stale cleanup. Exiting.")
+                os.close(fd)
                 sys.exit(1)
-            # Retry once (no recursion)
-            fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.write(fd, str(os.getpid()).encode())
-            os.fsync(fd)
-            log.info(
-                "PID lockfile acquired after stale cleanup: %s (pid=%d)", _LOCK_FILE, os.getpid()
-            )
-            return fd
+
+    _write_pid(fd)
+    log.info("PID lockfile acquired: %s (pid=%d)", _LOCK_FILE, os.getpid())
+    return fd
 
 
 def _release_lock(fd: int):
-    """Release PID lockfile."""
+    """Release PID lockfile.
+
+    Unlocks and closes the fd but does NOT unlink the file.  The next
+    _acquire_lock() will open the same inode, flock it, and overwrite the
+    PID.  Unlinking here would create a window where a new owner locks the
+    file, then this process deletes it, and a third process creates a fresh
+    inode — the same class of race that O_TRUNC caused on the acquire side.
+    """
     import fcntl
 
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
-        os.unlink(_LOCK_FILE)
     except OSError:
         pass
 
 
+def _raise_fd_limit(target: int = 4096) -> tuple[int, int]:
+    """Raise the soft FD limit to at least `target`.
+
+    Returns (old_soft, new_soft).  Logs a WARNING if the hard limit
+    prevents reaching the target.
+    """
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft >= target:
+        log.info("FD limit already sufficient: soft=%d hard=%d", soft, hard)
+        return soft, soft
+    new_soft = min(target, hard)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+    if new_soft < target:
+        log.warning("FD limit raised to %d (wanted %d, hard limit=%d)", new_soft, target, hard)
+    else:
+        log.info("FD limit raised: %d → %d (hard=%d)", soft, new_soft, hard)
+    return soft, new_soft
+
+
+def _log_fd_count():
+    """Log current open FD count. Called periodically for observability."""
+    try:
+        fd_count = len(os.listdir("/dev/fd"))
+    except OSError:
+        try:
+            import subprocess
+
+            result = subprocess.run(
+                ["lsof", "-p", str(os.getpid())],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            fd_count = max(0, result.stdout.count("\n") - 1)
+        except Exception:
+            return
+    import resource
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    pct = (fd_count / soft * 100) if soft > 0 else 0
+    level = logging.WARNING if pct >= 80 else logging.INFO
+    log.log(level, "FD usage: %d / %d (%.0f%%)", fd_count, soft, pct)
+
+
 if __name__ == "__main__":
+    _raise_fd_limit()
     lock_fd = _acquire_lock()
     try:
         skip = "--no-trainer" in sys.argv

@@ -224,150 +224,154 @@ Docs updated: yes (STORIES.md)
 
 ---
 
-## Story 7: V2 Lock File Race + SQLite Connection Leak (CRITICAL)
+## Story 7: V2 Single-Instance + Durable DB Write Hotfix (CRITICAL)
 Status: open
-Priority: P0 — live orders reach CLOB but crash-loop cancels before fill
+Priority: P0 — live orders ACK on CLOB but local persistence is blind
 Found: 2026-04-13 audit
 
-As the V2 system, I want single-instance enforcement and bounded SQLite
-connections so that orders placed on the CLOB are always recorded locally,
-dedup/budget gates function, and position management is never blind.
+As the V2 system, I want single-instance startup and bounded SQLite
+connection ownership on hot paths so that an order acknowledged by the
+CLOB is durably recorded in SQLite and restart reconciliation runs from
+one healthy process only.
 
 ### Problem
 
-Three bugs cascade: live orders reach Polymarket CLOB successfully but
-the process crash-loops every ~30 min, cancelling orders before they
-fill on thin weather markets. DB writes dead since April 7.
+The incident has one production failure: orders reach the Polymarket
+CLOB, but local SQLite writes stop, the process crash-loops, and startup
+reconciliation cancels thin-market orders before they can fill.
 
-**Bug A — Lock file race (v2/main.py:799)**:
+**Bug A — Lock file race (`v2/main.py:_acquire_lock`)**:
 `_acquire_lock()` opens the lock file with `O_TRUNC`, which erases the
-incumbent PID before `flock()` is attempted. When flock fails, the
-stale-check reads an empty file, `int("")` raises `ValueError`, and the
-code treats it as a stale lock. The new process deletes the file, creates
-a fresh inode, and acquires flock on that — while the original process
-still holds flock on the old (deleted) inode. Result: two V2 processes
-running simultaneously against the same DB.
+incumbent PID before `flock()` is attempted. When flock fails, the stale
+check reads an empty file, `int("")` raises `ValueError`, and the code
+mistakes a live lock for a stale one. The new process deletes the file,
+creates a fresh inode, and acquires flock on that while the original
+process still holds flock on the old inode.
 
-Observed: PID 9778 (10:52AM) and PID 15175 (12:07PM) both running.
-Both hold `.polymarket_v2.lock` — different inodes.
+**Bug B — Unbounded SQLite connection churn on hot V2 paths**:
+`db_router.get_conn()` opens a fresh `sqlite3.Connection` and ATTACHes
+other tiers on every call. Under live runtime load, connection ownership
+is not bounded tightly enough: production evidence shows dozens of open
+SQLite handles and eventual `Errno 24` / `unable to open database file`
+failures. Story scope is to audit and harden the hot runtime paths that
+participate in startup reconcile, live order persistence, and periodic
+V2 loops. This is not a repo-wide pooling refactor.
 
-**Bug B — SQLite connection leak (db_router.py:get_conn())**:
-`get_conn()` opens a new `sqlite3.Connection` with 2 `ATTACH` statements
-every call (no pooling, no reuse). Callers use `try/finally: conn.close()`
-but exception paths before the `finally` can leak. With two processes
-doubling the call rate, leaked connections accumulate. PID 9778 has
-38 leaked connection sets × 3 DBs = ~234 FDs from SQLite alone (500 total).
+**Bug C — Low FD ceiling magnifies the incident**:
+The deployed service appears to run with `maxfiles soft=256`. Once the
+process leaks or churns enough FDs, unrelated opens (`ZoneInfo`, SQLite,
+logs) start failing too. Raising the limit is defense in depth, not proof
+that the underlying bug is fixed.
 
-**Bug C — launchd FD soft limit (256)**:
-`launchctl limit maxfiles` reports soft=256. Once the leaked FDs exceed
-this, every subsequent `get_conn()`, `open()`, and `ZoneInfo()` fails:
-```
-OSError: [Errno 24] Too many open files: '/usr/share/zoneinfo/...'
-sqlite3.OperationalError: unable to open database file
-```
+### Evidence snapshot
 
-**Cascade**: A→B→C→ FD exhaustion in ~30 min → SQLite dies → process
-crashes → launchd restarts → startup reconciliation cancels all open
-CLOB orders (0 fills recovered) → new process places fresh orders →
-FD leak again in ~30 min → crash → cancel → repeat.
+- Two V2 processes were observed concurrently (PID 9778 and PID 15175),
+  consistent with the lockfile inode race.
+- `lsof -p 9778 | grep trading.db | wc -l` -> 38 and `lsof -p 9778 | wc -l`
+  -> 500 during the incident.
+- `launchctl limit maxfiles` reported `256 unlimited`.
+- [logs/v2_error.log](logs/v2_error.log) shows repeated `OSError: [Errno 24]
+  Too many open files` failures around the 2026-04-13 00:39 exhaustion window.
+- Last persisted `v2_orders` / `v2_positions` row is 2026-04-07T01:01:25 while
+  live orders continued to ACK on the CLOB afterward.
+- Apr 7-13 summary: 149 live orders reached the CLOB, 0 fills survived restart
+  reconciliation, and every restart reported stale-order cleanup.
 
-Orders DO reach the CLOB. The exchange adapter uses HTTP (not SQLite),
-so it works even after FD exhaustion. But position/order DB writes fail,
-so the system is blind to what it placed.
+### Scope
 
-### What happened (Apr 7–13)
+In scope:
+- Fix `_acquire_lock()` semantics in `v2/main.py`.
+- Audit and harden the hot V2 paths involved in live order persistence and
+  startup/reconcile behavior, starting with `v2/main.py`, `v2/oms.py`, and
+  `v2/ops_monitor.py`, plus any directly implicated helper found during work.
+- Add repo-owned FD-limit hardening (`resource.setrlimit()` at startup) or,
+  if the real V2 launchd job is managed outside this repo, document the exact
+  external launchd setting required for deployment in `docs/STRATEGY_AND_GO_LIVE.md`.
+- Verify DB writes resume and single-instance behavior holds.
 
-```
-PERIOD          RESTARTS  LIVE ORDERS  FILLS  $ ON CLOB
-Apr 7  (last DB write)    —            —      —
-Apr 8           2         —            0      —
-Apr 9          24         69           0      $724
-Apr 10          0         20           0      $235
-Apr 11          0         20           0      $258
-Apr 12          0         16           0      $201
-Apr 13          6         24           0      $259
-TOTAL          32        149           0      $1,677
-
-Zero fills across all 32 restart reconciliations.
-Every restart: "0 fills recovered, N stale cancelled"
-```
-
-The live pipeline works end-to-end: signal → OMS → exchange ACK.
-8 cities received live orders today (Dallas, Toronto, Taipei, Istanbul,
-Hong Kong, Wuhan, Warsaw, Mexico City). Orders sit on the book but
-get cancelled by the next crash before filling on thin weather markets.
-
-Meanwhile, the dry OMS simulates fills instantly (same signals, same
-cities). Since April 7: 160 dry fills vs 0 live fills. The dry/live
-gap is NOT a signal routing problem — it's an infrastructure problem
-that kills order lifetime.
-
-**DB impact**: Last v2_orders row: 2026-04-07T01:01:25.
-Last v2_positions row: same. ~1,700 position creates logged but
-never persisted (exist only in process memory, lost on crash).
-
-### Evidence
-
-```
-$ lsof -p 9778 | grep trading.db | wc -l    → 38 (leaked connections)
-$ lsof -p 9778 | wc -l                      → 500 (total FDs)
-$ launchctl limit maxfiles                   → 256 unlimited
-
-Today's timeline:
-  00:11  Restart (fresh FDs)
-  00:16  8 live orders ACKED (Taipei, Warsaw, Istanbul, Mexico City)
-  00:39  FD EXHAUSTION — 28 min after restart
-  08:36  3 more orders (Warsaw, HK, Wuhan) — CLOB works, DB doesn't
-  09:44  Restart — cancels 1 ghost order, 0 fills
-  09:49  13 orders (Dallas, Toronto, Taipei, Istanbul, HK)
-  10:46  Restart — cancels 5 CLOB orders, 0 fills
-  10:48  Restart — cancels 8 stale
-  10:52  PID 9778 starts (becomes zombie, 90% CPU)
-  12:07  PID 15175 starts (lock bug lets it through)
-
-ops_monitor from PID 9778:  sig=175 ord=6 fill=6 live_pos=11
-ops_monitor from PID 15175: sig=0   ord=0 fill=0 live_pos=0
-  (Two instances reporting different state)
-```
+Out of scope:
+- Repo-wide DB pooling migration.
+- Manual operator actions (kill stale PID, restart choreography).
+- Apr 7-13 orphan-order / fill reconciliation and historical recovery.
 
 ### Acceptance criteria
 
-Bug A — Lock file:
-- [ ] Do NOT use `O_TRUNC` on the initial open; read PID first, flock second
-- [ ] On flock failure: read PID from the file the OTHER process wrote
-      (not the one we just truncated)
-- [ ] Verify: launching a second `python -m v2.main` while one is running
-      prints "already running" and exits with code 1
+Single-instance guard:
+- [ ] `_acquire_lock()` no longer truncates the lock file before contention
+      is resolved.
+- [ ] Starting a second `python -m v2.main` while one instance is running logs
+      the incumbent PID and exits with code 1.
+- [ ] Dead-PID stale lock recovery still works: same inode re-locked and PID
+      overwritten in place (no unlink/recreate) after the new process owns the lock.
 
-Bug B — Connection leak:
-- [ ] `get_conn()` returns connections from a bounded pool (or is replaced
-      by a pool that reuses connections per-tier)
-- [ ] OR: audit every `get_conn()` call site in v2/ for missing `conn.close()`
-      in exception paths, and add context managers / `with` blocks
-- [ ] FD count for the V2 process stays under 100 after 24h of operation
+Durable live-write path:
+- [ ] A targeted integration path proves an order that receives an exchange ACK
+      is persisted to `v2_orders` in the same run.
+- [ ] Persistence failures in this path log ERROR with order / reconcile context;
+      the code does not silently treat the order as safely recorded.
+- [ ] After a controlled restart, exactly one V2 process remains active and
+      startup reconcile no longer spuriously cancels healthy in-flight orders
+      created by the surviving instance.
 
-Bug C — FD limit:
-- [ ] V2 launchd plist sets `SoftResourceLimits` → `NumberOfFiles` ≥ 4096
-- [ ] OR: raise via `resource.setrlimit()` at V2 startup
+Bounded connection ownership:
+- [ ] Touched hot paths (`v2/main.py`, `v2/oms.py`, `v2/ops_monitor.py`, plus
+      directly implicated helpers) have explicit connection ownership via
+      context manager or `try/finally: close()`.
+- [ ] A >=60 minute soak under normal live load shows FD count plateaus and
+      stays below 50% of the active soft limit, with no `Errno 24` and no
+      `sqlite3.OperationalError: unable to open database file`.
+
+FD-limit hardening:
+- [ ] If the deployed V2 launch config is repo-owned, update it to
+      `NumberOfFiles >= 4096`.
+- [ ] Otherwise add `resource.setrlimit(RLIMIT_NOFILE, ...)` at startup and
+      record the required external launchd setting in `docs/STRATEGY_AND_GO_LIVE.md`.
 
 ### Error handling
-- Lock acquisition failure with live process → log ERROR + sys.exit(1)
-- Lock acquisition failure with dead process → remove stale lock + WARNING + retry once
-- Connection pool exhaustion → block with timeout, then ERROR (never silent fail)
-- FD near limit → log WARNING at 80% threshold (defense in depth)
+- Live lock holder detected -> ERROR + `sys.exit(1)`
+- Dead / stale lock holder -> WARNING + re-flock same inode + overwrite PID
+- Order persistence or startup-reconcile DB failure -> ERROR with context;
+  never silent success
+- FD usage near limit (>=80%) -> WARNING if observability is added in this story
 
 ### Chunks
-- [ ] Chunk 1: Fix lock file — remove O_TRUNC, read-then-flock
-- [ ] Chunk 2: Fix connection management — pool or context managers
-- [ ] Chunk 3: Raise FD limit in launchd plist
-- [ ] Chunk 4: Kill stale PID 9778, verify single process, verify DB writes resume
-- [ ] Chunk 5: Reconcile orphaned CLOB orders from Apr 7–13 window
+- [x] Chunk 1: Fix lock acquisition race in `v2/main.py` — verified (10 tests)
+      Removed O_TRUNC, open with O_RDWR, flock before PID write, no unlink on release.
+- [x] Chunk 2: Hot spot audit — 3 offenders fixed out of 33 call sites — verified
+      v2/main.py WAL checkpoint loop, v2/oms.py _poll_live_fills + _cancel_order,
+      v2/ops_monitor.py market probe (wrong tier "market_ts" → "market" + fail-silent → WARNING).
+      position_manager.py (9 sites) already clean.
+- [x] Chunk 3: FD-limit hardening + observability — verified
+      resource.setrlimit(4096) at startup, _log_fd_count() every 60s in lifecycle loop,
+      WARNING at 80% of soft limit. launchd plist is external — documented below.
+- [ ] Chunk 4: Verify targeted tests plus operator validation: second-instance
+      refusal, DB writes resume, one surviving process, 60-minute soak clean
 
-### Immediate triage (before code fix)
-1. Kill PID 9778 (stale, thrashing at 90% CPU, FD-exhausted)
-2. Verify PID 15175 is healthy and writing to DB
-3. If DB writes still failing: restart V2 (single process)
-4. Run `_reconcile_clob_on_startup` manually to recover orphaned fills
+Hot spot audit targets for Chunk 2:
+- `v2/main.py`: `_cleanup_stale_orders()`, `_reconcile_clob_on_startup()`,
+  and the per-cycle WAL checkpoint block in the position lifecycle loop
+- `v2/oms.py`: `_is_trade_enabled()`, `_is_duplicate()`, `_ensure_tables()`,
+  `_insert_order()`, `_update_order_status()`, `_mark_order_cancelled()`,
+  `_update_simulated_fill_price()`, `_update_order_acked()`, `_insert_fill()`,
+  `_poll_live_fills()`, `get_live_order_ids()`, `_get_open_unfilled_orders()`,
+  and `_cancel_order()`
+- `v2/position_manager.py`: `create_position()`, `_update_position()`,
+  `_close_position()`, `check_running_max_guard()` — on the direct
+  order→fill→position persistence path; 1,700 position creates logged
+  in memory but never persisted since Apr 7
+- `v2/ops_monitor.py`: `ensure_ops_tables()`, `_collect_db_metrics()`, the
+  market snapshot freshness probe, `_persist_metrics()`, `_cleanup_old_metrics()`,
+  `_upsert_alerts()`, `_notify_new_alerts()`, and `daily_pnl_snapshot()`
+
+Story boundary for Chunk 2:
+- Stays inside Story 7 if the audit only hardens these hotspots or directly
+  implicated helpers
+- Becomes a follow-up story only if the audit proves Story 7 needs a repo-wide
+  pooling layer, changes outside the hot paths above, or broader DB-router redesign
+
+Follow-up story / runbook (separate from Story 7): stale-PID cleanup, clean
+restart, Apr 7-13 orphan-order / fill reconciliation, and documentation of
+unrecoverable gaps.
 
 ---
 

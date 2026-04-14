@@ -316,13 +316,13 @@ async def collect_metrics(redis=None) -> dict:
             # Market snapshot age
             mkt_conn = None
             try:
-                mkt_conn = get_conn("market_ts")
+                mkt_conn = get_conn("market")
                 row = mkt_conn.execute("SELECT MAX(fetch_ts) FROM market_snapshots").fetchone()
                 if row and row[0]:
                     mkt_ts = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
                     m["market_snapshot_age_s"] = (now - mkt_ts).total_seconds()
             except Exception:
-                pass
+                log.warning("OPS: market snapshot freshness probe failed", exc_info=True)
             finally:
                 if mkt_conn:
                     mkt_conn.close()
