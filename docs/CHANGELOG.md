@@ -4,6 +4,67 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-14] — Obs Timestamp Normalization + Health Gate Hardening
+
+### market_ts.db WAL: retained growth, not blocked checkpoint
+- Investigated `data/market_ts.db-wal` at ~25GB. `PRAGMA wal_checkpoint(PASSIVE)` and
+  `RESTART` both succeeded, so this was retained historical growth, not an active
+  long-lived reader blocking checkpoint.
+- Added `PRAGMA journal_size_limit=1073741824` in `db_router.get_conn()` so new
+  connections cap retained WAL at 1GB after checkpoint.
+- Ran one-time `wal_checkpoint(TRUNCATE)` on `market_ts.db`; WAL dropped to 0 and
+  post-restart gate now reports market WAL back in the low-MB range.
+
+### Redis obs freshness semantics fixed
+- **Root cause**: `v2/collectors/station.py:store_redis()` wrote `latest_time` and
+  `latest_temp` from the record that set `max_so_far`, not from the freshest obs.
+  Cities with fresh METAR could still look stale if the daily max happened hours earlier.
+- **Fix**: `max_so_far` still tracks the daily max, but `latest_time` / `latest_temp`
+  now track the freshest observation independently.
+- Added regression coverage in `tests/test_async_station_collector.py` for mixed
+  max-vs-freshest records.
+
+### Open-Meteo/current timestamps normalized to UTC
+- **Root cause**: `source in ('current', 'open_meteo')` rows were historically stored as
+  city-local naive strings (for example `2026-04-15T03:00`), which broke freshness checks
+  by making some cities appear to have future or stale observations depending on timezone.
+- **Fix**: `v2/collectors/station.py` now normalizes Open-Meteo hourly and current obs to
+  UTC `...Z` strings before writing SQLite/Redis.
+- Added one-time maintenance script `scripts/normalize_station_obs_timestamps.py` and used
+  it to rewrite historical rows in `weather.db`:
+  - 61,002 candidate rows
+  - 60,995 normalized
+  - 7 duplicate collisions deleted on unique-key conflict
+  - 0 naive local-time rows remaining after alias-station second pass (`EGLL`, `RKSS`)
+- Restarted `com.polymarket.v2` to load the live collector fix.
+
+### Health check obs freshness hardened
+- `scripts/health_check.py` now cross-checks Redis `pm:obs:{city}.latest_time` against
+  `weather.db.station_obs_hourly` so Redis lag-only cases do not produce false stale-city
+  warnings.
+- Added `_latest_station_obs_time()` helper to choose the true latest obs across mixed text
+  formats and skip implausible future rows caused by pre-fix local-time history.
+- Post-fix gate result: `Obs freshness: 44 fresh, 0 stale, 0 missing` and top-level
+  `Latest station obs` now reports a sane UTC timestamp instead of `+11h ahead`.
+- Added regressions in `tests/test_health_check.py` for mixed-format ordering, future-row
+  filtering, and Redis-stale / SQLite-fresh fallback behavior.
+
+### City-local trading gate regressions
+- Added signal-engine tests proving order timing still keys off each city's configured
+  timezone, not ET:
+  - `_on_event()` target-date selection is city-local for NYC, London, and Tokyo.
+  - The D-0 noon gate uses the city's local hour, not New York time.
+- This change set does **not** alter `local_hour`, `hours_to_peak`, or ET avoid-hours
+  trading policy; it only fixes obs timestamp interpretation and freshness logic.
+
+### Validation
+- Focused regression bundle passed:
+  - `tests/test_async_station_collector.py`
+  - `tests/test_health_check.py`
+  - `tests/test_v2.py` (timezone gate regressions)
+- `python -m scripts.health_check --post-restart -v` returned `Overall: GO` after the
+  V2 restart.
+
 ## [2026-04-13b] — V2 Lock Race + FD Exhaustion Hotfix (Story 7, U10)
 
 ### Lock File Race (v2/main.py)

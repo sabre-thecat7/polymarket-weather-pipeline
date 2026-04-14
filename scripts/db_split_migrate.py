@@ -23,7 +23,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
-from db_router import TIER_TABLES
+from db_router import get_tier_tables
 
 log = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ def migrate(dry_run: bool = False) -> dict:
 
     results = {}
 
-    for tier, tables in TIER_TABLES.items():
+    for tier, tables in get_tier_tables(include_optional=True).items():
         tier_path = TIER_PATHS[tier]
         tier_results = {"tables": {}, "total_rows": 0, "path": tier_path}
 
@@ -180,7 +180,7 @@ def verify() -> bool:
     src = sqlite3.connect(MONO_DB)
     all_ok = True
 
-    for tier, tables in TIER_TABLES.items():
+    for tier, tables in get_tier_tables(include_optional=True).items():
         tier_path = TIER_PATHS[tier]
         if not os.path.exists(tier_path):
             log.warning("  %s: tier DB not found at %s", tier, tier_path)

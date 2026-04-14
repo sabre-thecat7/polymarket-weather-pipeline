@@ -13,6 +13,7 @@ import json
 import sqlite3
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,6 +27,17 @@ CITY = "NYC"
 def _run(coro):
     """Run an async coroutine in a new event loop (Python 3.14 compatible)."""
     return asyncio.run(coro)
+
+
+def _fixed_datetime_class(fixed_now_utc: datetime):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now_utc.replace(tzinfo=None)
+            return fixed_now_utc.astimezone(tz)
+
+    return FixedDateTime
 
 
 # ------------------------------------------------------------------
@@ -1067,6 +1079,76 @@ class TestSignalEngine:
             _run(go())
 
         engine.model_server.predict.assert_not_called()
+
+    def test_on_event_uses_city_local_dates_across_timezones(self):
+        """Target dates come from each city's local timezone, not a shared ET clock."""
+        fixed_now = datetime(2026, 4, 14, 0, 30, tzinfo=timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
+        city_cfg = {
+            "NYC": {"tz": "America/New_York"},
+            "London": {"tz": "Europe/London"},
+            "Tokyo": {"tz": "Asia/Tokyo"},
+        }
+
+        expected_dates = {
+            "NYC": ["2026-04-13", "2026-04-14", "2026-04-15"],
+            "London": ["2026-04-14", "2026-04-15", "2026-04-16"],
+            "Tokyo": ["2026-04-14", "2026-04-15", "2026-04-16"],
+        }
+
+        for city, dates in expected_dates.items():
+            engine = self._make_engine()
+            engine._generate_signals = AsyncMock()
+
+            async def go():
+                await engine._on_event(
+                    "pm:stream:forecast:test", "msg-1", {"type": "forecast", "city": city}
+                )
+
+            with patch("v2.signal_engine.datetime", fixed_datetime):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = city_cfg
+                    _run(go())
+
+            seen_dates = [call.args[1] for call in engine._generate_signals.await_args_list]
+            assert seen_dates == dates
+
+    def test_generate_signals_d0_noon_gate_uses_city_local_hour(self):
+        """INTL D-0 gating should use the city's local hour, not ET."""
+        fixed_now = datetime(2026, 4, 14, 4, 30, tzinfo=timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
+        city_cfg = {
+            "London": {"tz": "Europe/London", "temperature_unit": "celsius"},
+            "Tokyo": {"tz": "Asia/Tokyo", "temperature_unit": "celsius"},
+        }
+
+        with patch("v2.signal_engine.datetime", fixed_datetime):
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.CITIES = city_cfg
+                mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+
+                london_redis = AsyncMock()
+                london_redis.hgetall = AsyncMock(return_value={})
+                london_engine = self._make_engine(redis_mock=london_redis)
+
+                async def london_go():
+                    await london_engine._generate_signals("London", "2026-04-14", "test")
+
+                _run(london_go())
+                assert london_redis.hgetall.call_count == 0
+                assert london_engine._cycle_metrics["forecast_miss"] == 0
+
+                tokyo_redis = AsyncMock()
+                tokyo_redis.hgetall = AsyncMock(return_value={})
+                tokyo_engine = self._make_engine(redis_mock=tokyo_redis)
+
+                async def tokyo_go():
+                    await tokyo_engine._generate_signals("Tokyo", "2026-04-14", "test")
+
+                _run(tokyo_go())
+                assert tokyo_redis.hgetall.call_count == 1
+                assert tokyo_engine._cycle_metrics["forecast_miss"] == 1
 
     def test_min_edge_thresholds(self):
         """MIN_EDGE should have expected lead-hour thresholds (D-0 + D-1 only, D-2 killed)."""

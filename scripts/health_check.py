@@ -4,17 +4,29 @@ Health check for the weather data pipeline.
 Checks collector freshness, data quality, coverage gaps, and DB integrity.
 Exit code 0 = healthy, 1 = warnings, 2 = critical.
 
-Usage: uv run python -m scripts.health_check [--verbose]
+Usage:
+    uv run python -m scripts.health_check
+    uv run python -m scripts.health_check --post-restart
+
+The default report is broad. `--post-restart` is a faster operational gate that
+focuses on current liveness and skips historical or maintenance-only warnings.
+
+For deep SQLite verification, use scripts.db_maintenance instead of this script.
 """
 
 import os
+import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from collectors.db import get_db
+from db_router import DB_PATHS, TIER_TABLES, get_conn, get_tier_tables, is_split
 
 VERBOSE = "--verbose" in sys.argv or "-v" in sys.argv
+POST_RESTART = "--post-restart" in sys.argv
+FAST_DB_WAL_WARN_MB = 1024
 
 # Max minutes since last successful collection before alerting.
 COLLECTOR_THRESHOLDS = {
@@ -31,6 +43,16 @@ MIN_ROWS_PER_RUN = {
     "station": 1,  # at least 1 station
     "market": 9,  # at least 1 event × 9 buckets
 }
+
+
+def _parse_obs_ts(value: str):
+    try:
+        obs_time = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if obs_time.tzinfo is None:
+            obs_time = obs_time.replace(tzinfo=timezone.utc)
+        return obs_time
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 def _section(title):
@@ -175,8 +197,11 @@ def check_data_freshness(conn, issues):
 
     for key, label, show_age in checks:
         table = key.split(":")[0]
-        row = conn.execute(FRESHNESS_QUERIES[key]).fetchone()
-        latest = row[0] if row else None
+        if key == "station_obs_hourly:obs_time":
+            latest = _latest_station_obs_time(conn)
+        else:
+            row = conn.execute(FRESHNESS_QUERIES[key]).fetchone()
+            latest = row[0] if row else None
         if latest:
             if show_age:
                 minutes_ago = conn.execute(
@@ -195,6 +220,38 @@ def check_data_freshness(conn, issues):
         else:
             print(f"  {label:>25}: NO DATA")
             issues.append(("CRIT", f"{table}: no data at all"))
+
+
+def _latest_station_obs_time(conn, station: str | None = None):
+    """Return the latest station_obs_hourly timestamp across mixed text formats."""
+    where_clauses = ["obs_time IS NOT NULL"]
+    params = []
+    if station is not None:
+        where_clauses.append("station = ?")
+        params.append(station)
+
+    candidate_limit = 24 if station is not None else 256
+
+    rows = conn.execute(
+        "SELECT obs_time FROM station_obs_hourly "
+        f"WHERE {' AND '.join(where_clauses)} "
+        "ORDER BY julianday(REPLACE(obs_time, 'T', ' ')) DESC, "
+        f"REPLACE(obs_time, 'T', ' ') DESC LIMIT {candidate_limit}",
+        params,
+    ).fetchall()
+    if not rows:
+        return None
+
+    future_cutoff = datetime.now(timezone.utc) + timedelta(minutes=60)
+    fallback = rows[0][0]
+    for row in rows:
+        obs_time = row[0]
+        parsed = _parse_obs_ts(obs_time)
+        if parsed is None:
+            continue
+        if parsed <= future_cutoff:
+            return obs_time
+    return fallback
 
 
 def check_coverage_gaps(conn, issues):
@@ -330,32 +387,98 @@ def check_data_quality(conn, issues):
         print("  Market tokens: YES and NO both populated")
 
 
-def check_db_integrity(conn, issues):
-    """Run SQLite integrity checks."""
-    _section("DB INTEGRITY")
+def check_db_integrity(_conn, issues):
+    """Run a fast per-file DB gate suitable for live post-restart checks."""
+    _section("DB FILES")
 
-    result = conn.execute("PRAGMA integrity_check").fetchone()[0]
-    if result == "ok":
-        print("  SQLite integrity: ok")
-    else:
-        print(f"  SQLite integrity: FAILED — {result}")
-        issues.append(("CRIT", f"DB integrity check failed: {result}"))
+    for label, path, required_tables in _db_health_targets():
+        result = _probe_db_file(label, path, required_tables)
+        display = os.path.basename(path)
 
-    # DB file size.
+        if result["error"]:
+            print(f"  {label:>10}: unreadable ✗ ({result['error']})")
+            issues.append(("CRIT", f"{display} unreadable: {result['error']}"))
+            continue
+
+        present_required = result["required_count"] - len(result["missing_tables"])
+        print(
+            f"  {label:>10}: readable ✓  {present_required}/{result['required_count']} required tables, "
+            f"{result['size_mb']:.1f} MB"
+        )
+        if result["probe_table"]:
+            print(f"    Probe table: {result['probe_table']}")
+        if result["wal_mb"]:
+            print(f"    WAL: {result['wal_mb']:.1f} MB")
+
+        if result["missing_tables"]:
+            missing = ", ".join(result["missing_tables"])
+            print(f"    Missing required: {missing}")
+            issues.append(("CRIT", f"{display} missing required tables: {missing}"))
+
+        if result["wal_mb"] > FAST_DB_WAL_WARN_MB:
+            issues.append(
+                (
+                    "WARN",
+                    f"{display} WAL {result['wal_mb']:.0f} MB — checkpoint may be lagging",
+                )
+            )
+
+
+def _db_health_targets() -> list[tuple[str, str, list[str]]]:
+    """Return physical DB files to probe for fast health checks."""
+    if is_split():
+        return [(tier, DB_PATHS[tier], list(TIER_TABLES[tier])) for tier in DB_PATHS]
+
     from config import DB_PATH
 
-    size_mb = os.path.getsize(DB_PATH) / (1024 * 1024)
-    print(f"  DB size: {size_mb:.1f} MB")
-    if size_mb > 500:
-        issues.append(("WARN", f"DB size {size_mb:.0f} MB — consider archiving old data"))
+    all_required = []
+    for tables in get_tier_tables().values():
+        all_required.extend(tables)
+    return [("main", DB_PATH, all_required)]
 
-    # WAL size.
-    wal_path = DB_PATH + "-wal"
+
+def _probe_db_file(label: str, path: str, required_tables: list[str]) -> dict:
+    """Open a physical DB file directly and verify its schema is readable."""
+    result = {
+        "label": label,
+        "path": path,
+        "size_mb": 0.0,
+        "wal_mb": 0.0,
+        "required_count": len(required_tables),
+        "missing_tables": [],
+        "probe_table": None,
+        "error": None,
+    }
+
+    if not os.path.exists(path):
+        result["error"] = "file missing"
+        return result
+
+    result["size_mb"] = os.path.getsize(path) / (1024 * 1024)
+    wal_path = path + "-wal"
     if os.path.exists(wal_path):
-        wal_mb = os.path.getsize(wal_path) / (1024 * 1024)
-        print(f"  WAL size: {wal_mb:.1f} MB")
-        if wal_mb > 50:
-            issues.append(("WARN", f"WAL file {wal_mb:.0f} MB — consider checkpoint"))
+        result["wal_mb"] = os.path.getsize(wal_path) / (1024 * 1024)
+
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        table_names = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        result["missing_tables"] = [table for table in required_tables if table not in table_names]
+
+        probe_table = next((table for table in required_tables if table in table_names), None)
+        result["probe_table"] = probe_table
+        if probe_table is not None:
+            conn.execute(f'SELECT 1 FROM "{probe_table}" LIMIT 1').fetchone()
+        else:
+            conn.execute("SELECT 1").fetchone()
+    except sqlite3.Error as exc:
+        result["error"] = str(exc)
+    finally:
+        conn.close()
+
+    return result
 
 
 def check_scheduler(issues):
@@ -533,8 +656,6 @@ def _check_v2_process(issues):
 
 def _check_obs_freshness(r, issues):
     """Check per-city obs data freshness in Redis."""
-    from datetime import datetime, timezone
-
     import config
 
     obs_keys = r.keys("pm:obs:*")
@@ -546,31 +667,48 @@ def _check_obs_freshness(r, issues):
     now = datetime.now(timezone.utc)
     stale_cities = []
     missing_cities = []
+    redis_lag_only = []
     fresh_count = 0
 
-    for city in config.CITIES:
-        key = f"pm:obs:{city}"
-        data = r.hgetall(key)
-        if not data:
-            missing_cities.append(city)
-            continue
+    weather_conn = None
+    try:
+        weather_conn = get_conn("weather")
 
-        latest_time = data.get("latest_time")
-        if latest_time:
-            try:
-                obs_time = datetime.fromisoformat(latest_time)
-                # Normalize: make both timezone-aware for comparison
-                if obs_time.tzinfo is None:
-                    obs_time = obs_time.replace(tzinfo=timezone.utc)
-                age_min = (now - obs_time).total_seconds() / 60
-                if age_min > 120:  # 2h stale threshold
-                    stale_cities.append((city, int(age_min)))
-                else:
-                    fresh_count += 1
-            except (ValueError, TypeError):
-                stale_cities.append((city, -1))
-        else:
-            missing_cities.append(city)
+        for city in config.CITIES:
+            station = config.CITIES[city].get("primary_station")
+            key = f"pm:obs:{city}"
+            data = r.hgetall(key)
+
+            redis_age_min = None
+            latest_time = data.get("latest_time") if data else None
+            redis_obs_time = _parse_obs_ts(latest_time) if latest_time else None
+            if redis_obs_time is not None:
+                redis_age_min = (now - redis_obs_time).total_seconds() / 60
+
+            db_age_min = None
+            if station:
+                db_latest = _latest_station_obs_time(weather_conn, station=station)
+                if db_latest:
+                    db_obs_time = _parse_obs_ts(db_latest)
+                    if db_obs_time is not None:
+                        db_age_min = (now - db_obs_time).total_seconds() / 60
+
+            best_age_min = db_age_min if db_age_min is not None else redis_age_min
+
+            if best_age_min is None:
+                missing_cities.append(city)
+                continue
+
+            if best_age_min > 120:
+                stale_cities.append((city, int(best_age_min)))
+                continue
+
+            fresh_count += 1
+            if redis_age_min is not None and redis_age_min > 120 and db_age_min is not None:
+                redis_lag_only.append((city, int(redis_age_min), int(db_age_min)))
+    finally:
+        if weather_conn:
+            weather_conn.close()
 
     print(
         f"  Obs freshness: {fresh_count} fresh, {len(stale_cities)} stale, {len(missing_cities)} missing"
@@ -579,6 +717,9 @@ def _check_obs_freshness(r, issues):
         for city, age in stale_cities[:5]:
             age_str = f"{age}m" if age > 0 else "invalid timestamp"
             print(f"    {city}: {age_str} ago")
+    if redis_lag_only and VERBOSE:
+        for city, redis_age, db_age in redis_lag_only[:5]:
+            print(f"    {city}: Redis latest_time {redis_age}m old, SQLite obs {db_age}m old")
     if missing_cities and VERBOSE:
         print(f"    Missing: {', '.join(missing_cities[:5])}")
 
@@ -1098,27 +1239,28 @@ def check_auto_tier(conn, issues):
         issues.append(("WARN", f"Auto-tier check error: {e}"))
 
 
-def check_health():
+def check_health(post_restart: bool = False):
     issues = []
 
     print("=" * 50)
-    print("  PIPELINE HEALTH CHECK")
+    print("  POST-RESTART GATE" if post_restart else "  PIPELINE HEALTH CHECK")
     print("=" * 50)
 
     conn = get_db()
     try:
         check_collector_freshness(conn, issues)
-        check_table_sizes(conn, issues)
         check_data_freshness(conn, issues)
-        check_coverage_gaps(conn, issues)
-        check_data_quality(conn, issues)
         check_db_integrity(conn, issues)
-        check_new_markets(conn, issues)
-        check_order_health(conn, issues)
         check_live_positions(conn, issues)
         check_model_units(conn, issues)
-        check_auto_tier(conn, issues)
-        check_kalshi_nws(conn, issues)
+        if not post_restart:
+            check_table_sizes(conn, issues)
+            check_coverage_gaps(conn, issues)
+            check_data_quality(conn, issues)
+            check_new_markets(conn, issues)
+            check_order_health(conn, issues)
+            check_auto_tier(conn, issues)
+            check_kalshi_nws(conn, issues)
     finally:
         conn.close()
 
@@ -1142,15 +1284,27 @@ def check_health():
         for _, msg in warns:
             print(f"    ⚠ {msg}")
 
+    if post_restart:
+        if crits:
+            overall = "STOP"
+            result_code = 2
+        elif len(warns) > 2:
+            overall = "WARN"
+            result_code = 1
+        else:
+            overall = "GO"
+            result_code = 0
+        print(f"\n  Overall: {overall}")
+        return result_code
+
     if not issues:
         print("\n  All checks passed. Pipeline is healthy.")
         return 0
-    elif crits:
+    if crits:
         return 2
-    else:
-        return 1
+    return 1
 
 
 if __name__ == "__main__":
-    exit_code = check_health()
+    exit_code = check_health(post_restart=POST_RESTART)
     sys.exit(exit_code)

@@ -46,6 +46,13 @@ MOCK_OPEN_METEO_HOURLY = {
     }
 }
 
+MOCK_OPEN_METEO_CURRENT = {
+    "current": {
+        "time": "2026-03-20T14:45",
+        "temperature_2m": 22.0,
+    }
+}
+
 
 # ── Test IEM parsing ───────────────────────────────────────────────────
 
@@ -127,8 +134,35 @@ class TestOpenMeteoFetch:
         assert len(rows) == 3
         assert rows[0]["temp_c"] == 18.0
         assert rows[0]["temp_f"] == pytest.approx(64.4, abs=0.1)
+        assert rows[0]["obs_time"] == "2026-03-20T01:00:00Z"
         assert rows[0]["source"] == "open_meteo"
         assert rows[2]["temp_c"] == 22.0  # max
+
+    @pytest.mark.asyncio
+    async def test_fetch_open_meteo_current_normalizes_to_utc(self):
+        """Open-Meteo current timestamps are converted from local city time to UTC."""
+        collector = AsyncStationCollector()
+        mock_resp = MagicMock(spec=httpx.Response)
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = MOCK_OPEN_METEO_CURRENT
+        mock_resp.raise_for_status = MagicMock()
+
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.get = AsyncMock(return_value=mock_resp)
+
+        city_cfg = {
+            "lat": 35.68,
+            "lon": 139.69,
+            "tz": "Asia/Tokyo",
+            "temperature_unit": "celsius",
+            "primary_station": "RJTT",
+        }
+        rows = await collector._fetch_open_meteo_current(client, "Tokyo", city_cfg)
+
+        assert len(rows) == 1
+        assert rows[0]["obs_time"] == "2026-03-20T05:45:00Z"
+        assert rows[0]["temp_c"] == 22.0
+        assert rows[0]["source"] == "current"
 
 
 # ── Test parse ─────────────────────────────────────────────────────────
@@ -213,6 +247,49 @@ class TestStationStoreRedis:
         redis.hset.assert_called_once()
         mapping = redis.hset.call_args[1]["mapping"]
         assert mapping["max_so_far"] == "72.0"
+        assert mapping["latest_temp"] == "72.0"
+        assert mapping["latest_time"] == "15:00"
+
+    @pytest.mark.asyncio
+    async def test_store_redis_uses_freshest_obs_for_latest_fields(self):
+        """Redis latest_* fields track the freshest obs, not the time of the daily max."""
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "Toronto": {"temperature_unit": "celsius", "primary_station": "CYYZ"}
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hget = AsyncMock(return_value=None)
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "CYYZ",
+                    "obs_time": "2026-04-14T10:30",
+                    "source": "current",
+                    "temp_f": 64.4,
+                },
+                meta={"temp_c": 18.0},
+            ),
+            ParsedRecord(
+                fields={
+                    "station": "CYYZ",
+                    "obs_time": "2026-04-14 14:00:00",
+                    "source": "metar",
+                    "temp_f": 60.8,
+                },
+                meta={"temp_c": 16.0},
+            ),
+        ]
+
+        await collector.store_redis(redis, "Toronto", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "18.0"
+        assert mapping["latest_temp"] == "16.0"
+        assert mapping["latest_time"] == "2026-04-14 14:00:00"
 
     @pytest.mark.asyncio
     async def test_store_redis_preserves_existing_higher_max(self):

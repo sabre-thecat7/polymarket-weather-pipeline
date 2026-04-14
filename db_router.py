@@ -35,7 +35,9 @@ DB_PATHS: dict[str, str] = {
     "market": os.environ.get("DB_MARKET", os.path.join(_DATA_DIR, "market_ts.db")),
 }
 
-# Which tables belong to which tier (for validation / migration)
+# Required operational tables per tier.
+# Optional analysis tables are tracked separately so live validation probes
+# do not flag them as missing when they have never been backfilled.
 TIER_TABLES: dict[str, list[str]] = {
     "trading": [
         "v2_orders",
@@ -50,7 +52,6 @@ TIER_TABLES: dict[str, list[str]] = {
         "xgb_calibration_state",
         "xgb_signal_log",
         "backtest_results",
-        "xgb_backtest_results",
         "spread_log",
         "live_equity_log",
         "redemption_log",
@@ -64,7 +65,6 @@ TIER_TABLES: dict[str, list[str]] = {
         "nws_daily",
         "ensemble_forecasts",
         "model_calibration",
-        "era5_daily",
     ],
     "market": [
         "market_snapshots",
@@ -73,6 +73,27 @@ TIER_TABLES: dict[str, list[str]] = {
         "collector_log",
     ],
 }
+
+OPTIONAL_TIER_TABLES: dict[str, list[str]] = {
+    # Created by scripts.xgb_backtest_batch on demand; not required for live ops.
+    "trading": ["xgb_backtest_results"],
+    # ERA5 climatology is stored in station_daily with source='era5', not a separate table.
+    "weather": [],
+    "market": [],
+}
+
+
+def get_tier_tables(include_optional: bool = False) -> dict[str, list[str]]:
+    """Return tier table expectations.
+
+    By default this returns only required operational tables. Optional tables are
+    included only for migration or archival verification workflows.
+    """
+    tables = {tier: list(required) for tier, required in TIER_TABLES.items()}
+    if include_optional:
+        for tier, optional_tables in OPTIONAL_TIER_TABLES.items():
+            tables[tier].extend(optional_tables)
+    return tables
 
 
 def get_conn(tier: str = "trading", **kwargs) -> sqlite3.Connection:
@@ -95,6 +116,7 @@ def get_conn(tier: str = "trading", **kwargs) -> sqlite3.Connection:
     conn = sqlite3.connect(path, **kwargs)
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA journal_mode=WAL")  # concurrent reads + single writer (16 async tasks)
+    conn.execute("PRAGMA journal_size_limit=1073741824")  # cap retained WAL at 1GB after checkpoint
 
     # Disable FK enforcement for split DBs — cross-tier FKs (e.g.,
     # nwp_forecasts.raw_response_id REFERENCES raw_responses) can't resolve

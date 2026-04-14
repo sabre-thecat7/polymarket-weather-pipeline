@@ -15,6 +15,7 @@ import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import redis.asyncio as aioredis
@@ -28,6 +29,25 @@ log = logging.getLogger(__name__)
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 OPEN_METEO_URL = f"{app_cfg.OPEN_METEO_BASE}/forecast"
+
+
+def _normalize_obs_time_to_utc(obs_time: str, tz_name: str | None) -> str:
+    """Normalize local or offset-aware observation timestamps to UTC ISO strings."""
+    try:
+        parsed = datetime.fromisoformat(obs_time.replace("Z", "+00:00"))
+    except ValueError:
+        return obs_time
+
+    if parsed.tzinfo is None:
+        if tz_name:
+            try:
+                parsed = parsed.replace(tzinfo=ZoneInfo(tz_name))
+            except Exception:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+        else:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+    return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 class AsyncStationCollector(AsyncCollector):
@@ -213,6 +233,7 @@ class AsyncStationCollector(AsyncCollector):
         native_unit = city_cfg.get("temperature_unit", "fahrenheit")
         is_celsius = native_unit == "celsius"
         station = city_cfg["primary_station"]
+        tz_name = city_cfg.get("tz")
         resp = await self.fetch_with_retry(
             client,
             OPEN_METEO_URL,
@@ -240,7 +261,7 @@ class AsyncStationCollector(AsyncCollector):
             rows.append(
                 {
                     "station": station,
-                    "obs_time": obs_time,
+                    "obs_time": _normalize_obs_time_to_utc(obs_time, tz_name),
                     "temp_f": c_to_f(raw_temp) if is_celsius else raw_temp,
                     "temp_c": raw_temp if is_celsius else None,
                     "dewpoint_f": None,
@@ -366,6 +387,7 @@ class AsyncStationCollector(AsyncCollector):
         native_unit = city_cfg.get("temperature_unit", "fahrenheit")
         is_celsius = native_unit == "celsius"
         station = city_cfg["primary_station"]
+        tz_name = city_cfg.get("tz")
 
         resp = await self.fetch_with_retry(
             client,
@@ -391,7 +413,7 @@ class AsyncStationCollector(AsyncCollector):
         return [
             {
                 "station": station,
-                "obs_time": obs_time,
+                "obs_time": _normalize_obs_time_to_utc(obs_time, tz_name),
                 "temp_f": c_to_f(temp) if is_celsius else temp,
                 "temp_c": temp if is_celsius else None,
                 "dewpoint_f": None,
@@ -479,7 +501,9 @@ class AsyncStationCollector(AsyncCollector):
         is_celsius = city_cfg.get("temperature_unit") == "celsius"
 
         max_temp = None
-        latest_time = None
+        latest_obs_time = None
+        latest_obs_temp = None
+        latest_obs_dt = None
         for rec in records:
             temp_f = rec.fields["temp_f"]
             temp_c = rec.meta.get("temp_c")
@@ -487,7 +511,18 @@ class AsyncStationCollector(AsyncCollector):
             if native is not None:
                 if max_temp is None or native > max_temp:
                     max_temp = native
-                    latest_time = rec.fields["obs_time"]
+
+                obs_time = rec.fields["obs_time"]
+                try:
+                    obs_dt = datetime.fromisoformat(obs_time.replace("Z", "+00:00"))
+                    if obs_dt.tzinfo is None:
+                        obs_dt = obs_dt.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    obs_dt = None
+                if latest_obs_dt is None or (obs_dt is not None and obs_dt > latest_obs_dt):
+                    latest_obs_dt = obs_dt
+                    latest_obs_time = obs_time
+                    latest_obs_temp = native
 
         if max_temp is not None:
             key = v2cfg.KEY_OBS.format(city=city)
@@ -505,8 +540,10 @@ class AsyncStationCollector(AsyncCollector):
                 key,
                 mapping={
                     "max_so_far": str(max_temp),
-                    "latest_temp": str(max_temp),
-                    "latest_time": latest_time or "",
+                    "latest_temp": str(
+                        latest_obs_temp if latest_obs_temp is not None else max_temp
+                    ),
+                    "latest_time": latest_obs_time or "",
                 },
             )
             await redis.expire(key, v2cfg.TTL_OBS)
