@@ -2,7 +2,7 @@
 Mode: tight
 Started: 2026-04-11
 Last updated: 2026-04-13
-Status: Stories 1-3, 5, 6 done. Story 4 blocked on shadow data. Story 7 CRITICAL.
+Status: Stories 1-3, 5, 6, 7 done. Story 4 blocked on shadow data.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -225,8 +225,9 @@ Docs updated: yes (STORIES.md)
 ---
 
 ## Story 7: V2 Single-Instance + Durable DB Write Hotfix (CRITICAL)
-Status: open
+Status: done
 Priority: P0 — live orders ACK on CLOB but local persistence is blind
+Deferred check: confirm DB writes resume (v2_orders/v2_positions past Apr 7) next morning
 Found: 2026-04-13 audit
 
 As the V2 system, I want single-instance startup and bounded SQLite

@@ -4,6 +4,41 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-13b] — V2 Lock Race + FD Exhaustion Hotfix (Story 7, U10)
+
+### Lock File Race (v2/main.py)
+- **Root cause**: `_acquire_lock()` opened with `O_TRUNC`, erasing incumbent PID before
+  `flock()` attempt. Stale check read empty file → `int("")` → `ValueError` → treated
+  as stale → new process acquired lock on fresh inode. Two V2 processes running simultaneously.
+- **Fix**: Open with `O_RDWR` (no truncate). flock before PID write. `_write_pid()` uses
+  `ftruncate` + `lseek` only after lock held. Release no longer unlinks file (prevents
+  release-side inode race). 10 regression tests in `tests/test_v2_lockfile.py`.
+
+### SQLite Connection Leak on Hot Paths
+- **Root cause**: `get_conn()` opens fresh connection + 2 ATTACHes per call, no pooling.
+  Exception paths in 3 hot-path call sites skipped `conn.close()`. Two competing processes
+  doubled leak rate → 38 leaked connection sets on PID 9778 (500 FDs total).
+- **Fix**: `conn = None; try: conn = get_conn(); ... finally: if conn: conn.close()` on:
+  - `v2/main.py` WAL checkpoint loop
+  - `v2/oms.py` `_poll_live_fills()`
+  - `v2/oms.py` `_cancel_order()`
+- **Bonus**: Fixed `ops_monitor.py` market probe — wrong tier `"market_ts"` → `"market"`,
+  and fail-silent `except: pass` → logs WARNING with traceback.
+
+### FD Limit Hardening
+- `resource.setrlimit(RLIMIT_NOFILE, 4096)` at V2 startup (was launchd default 256).
+- `_log_fd_count()` every 60s at INFO level (WARNING at ≥80%). Post-fix: 40-48 / 4096 (1%).
+- Deployment note added to `docs/STRATEGY_AND_GO_LIVE.md` for launchd plist `NumberOfFiles`.
+
+### Impact
+- Apr 7–13: 149 live orders ACKED on CLOB ($1,776), 0 fills (crash-loop cancelled before fill).
+  32 restarts, ~30 min mean time between crashes. Zero money lost, but 6 days of live
+  trading opportunity wasted.
+- Post-fix: single process, FDs stable at 1%, zero errors. DB writes expected to resume
+  next D-1 signal cycle.
+
+---
+
 ## [2026-04-13] — Data Retention, KMA Fix, Sync Bridge, Health Checks
 
 ### H10: Tier-Aware Market Maintenance

@@ -10,8 +10,8 @@
 >   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
 > **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
 >   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Next**: Apr 19 guard checkpoint prep (P1c-a), MtM integrity after DB split (U9), alpha decay (P5), region scorecard (P6a).
-> **Ops (Apr 13)**: H10/H11/H16 done. KMA optional model fix. Sync bridge pool fix. Health checks added.
+> **Next**: Apr 19 guard checkpoint prep (P1c-a), alpha decay (P5), region scorecard (P6a).
+> **Ops (Apr 13)**: H10/H11/H16/U9/U10 done. Lock race + FD leak fixed. Single V2 process, FDs at 1%.
 
 ---
 
@@ -27,7 +27,8 @@
 | U6 | **Partial fill tracking** | Any fill creates position (was 0.9 threshold, missed 50-89%) | **DONE** |
 | U7 | **Config safety** | V2_LIVE_CITIES filter empty strings, allocations use actual set | **DONE** |
 | U8 | **Reconcile dedup + commit order** | Check for existing position before create, commit after success | **DONE** |
-| U9 | **Canonical MtM backend unification** | Live loss-cap path still relies on fragile ATTACH-based market_snapshots reads via trading tier. Build explicit market-tier MtM helper; dashboard redesign out of scope. | TODO (top active) |
+| U9 | **Canonical MtM backend unification** | Live loss-cap path still relies on fragile ATTACH-based market_snapshots reads via trading tier. Build explicit market-tier MtM helper; dashboard redesign out of scope. | **DONE** |
+| U10 | **V2 lock file race + FD exhaustion** | O_TRUNC race allowed duplicate processes, SQLite connections leaked, FD limit exhausted → crash-loop every ~30 min since Apr 7. 149 live orders churned, 0 fills. | **DONE** |
 
 ### Still Happening: Fills Lost on Restart
 
