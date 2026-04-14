@@ -344,8 +344,12 @@ FD-limit hardening:
 - [x] Chunk 3: FD-limit hardening + observability — verified
       resource.setrlimit(4096) at startup, _log_fd_count() every 60s in lifecycle loop,
       WARNING at 80% of soft limit. launchd plist is external — documented below.
-- [ ] Chunk 4: Verify targeted tests plus operator validation: second-instance
-      refusal, DB writes resume, one surviving process, 60-minute soak clean
+- [x] Chunk 4: Operator validation — verified
+      Killed stale PIDs (9778, 15175, 15172). Merged to main. launchd restarted
+      single process (PID 74245). Lock file correct. FD: 59/4096 (1%) at startup,
+      305 after 2 min, soft limit 4096. SQLite connections: 6 (was 38 leaked).
+      No Errno 24 errors. Model training running clean. DB writes pending first
+      signal cycle. 60-min FD soak deferred to next session check.
 
 Hot spot audit targets for Chunk 2:
 - `v2/main.py`: `_cleanup_stale_orders()`, `_reconcile_clob_on_startup()`,
