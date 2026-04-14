@@ -19,6 +19,7 @@ import numpy as np
 import config
 from models.bayesian_temp import BayesianTempModel
 from models.xgboost_temp import XGBoostTempModel
+from split_db_reads import load_wu_city_actuals
 from v2 import config as v2cfg
 from v2.bucket_calibrator import BucketCalibrator
 from v2.conformal import ConformalOLSWrapper, ConformalXGBWrapper
@@ -153,7 +154,7 @@ def _fit_xgb() -> bool:
 def _has_new_wu_data() -> bool:
     """Check if WU daily data arrived for yesterday.
 
-    wu_daily lives in trading.db (written by WU collector via collectors.db.open_db).
+    wu_daily lives in weather.db (written by WU collector via get_conn("weather")).
     """
     from zoneinfo import ZoneInfo
 
@@ -161,7 +162,7 @@ def _has_new_wu_data() -> bool:
 
     conn = None
     try:
-        conn = get_conn("trading")  # wu_daily is in trading tier
+        conn = get_conn("weather")  # wu_daily is in weather tier
         yesterday = (
             datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)
         ).isoformat()
@@ -297,30 +298,29 @@ def _calibrate_conformal_ols(city: str) -> ConformalOLSWrapper | None:
     from db_router import get_conn
 
     try:
-        # TODO(phase3): split to separate tier connections — v2_signals is trading, wu_daily is weather
         conn = get_conn("trading")
-
-        # Get recent residuals: OLS predictions vs actuals from v2_signals + wu_daily
-        # NOTE: posterior_mean is in native units (°C for INTL, °F for US) since Mar 19.
-        # Mar 18 was migration day: lead=24 signals were still in °F for INTL cities.
-        # Use >= '2026-03-19' to exclude the mixed-unit boundary date.
-        # TODO(phase3): v2_signals JOIN wu_daily spans trading + weather tiers
-        rows = conn.execute(
+        signal_rows = conn.execute(
             """
-            SELECT s.lead_hours, w.max_temp - s.posterior_mean AS residual
+            SELECT s.market_date, s.lead_hours, s.posterior_mean
             FROM v2_signals s
-            JOIN wu_daily w ON s.city = w.city AND s.market_date = w.date
             WHERE s.city = ? AND s.market_date >= date('now', '-14 days')
               AND s.market_date >= '2026-03-19'
               AND (s.variant IS NULL OR s.variant = 'ols_base')
               AND s.signal_source = 'ols'
-              AND s.posterior_mean IS NOT NULL AND w.max_temp IS NOT NULL
+              AND s.posterior_mean IS NOT NULL
             GROUP BY s.market_date, s.lead_hours
             ORDER BY s.market_date DESC
             """,
             (city,),
         ).fetchall()
         conn.close()
+
+        actuals = load_wu_city_actuals(((city, row[0]) for row in signal_rows))
+        rows = [
+            (row[1], actuals[(city, row[0])]["temp"] - row[2])
+            for row in signal_rows
+            if (city, row[0]) in actuals
+        ]
 
         if len(rows) < 5:
             log.debug("Conformal OLS %s: only %d residuals (need 5+), skipping", city, len(rows))
@@ -371,23 +371,19 @@ def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrap
 
     # --- Fallback: hand-rolled CQR from v2_signals q10/q90 ---
     try:
-        # TODO(phase3): split to separate tier connections — v2_signals is trading, wu_daily is weather
         conn = get_conn("trading")
 
         # XGB q10/q90 and wu_daily.max_temp are both in native units.
         # Exclude pre-Mar-19 data where INTL predictions were in °F (pre-migration).
         # Mar 18 was migration day: lead=24 signals were still in °F for INTL cities.
         placeholders = ",".join("?" for _ in cities)
-        # TODO(phase3): v2_signals JOIN wu_daily spans trading + weather tiers
-        rows = conn.execute(
+        signal_rows = conn.execute(
             f"""
-            SELECT s.lead_hours, s.xgb_q10, s.xgb_q90, w.max_temp
+            SELECT s.market_date, s.city, s.lead_hours, s.xgb_q10, s.xgb_q90
             FROM v2_signals s
-            JOIN wu_daily w ON s.city = w.city AND s.market_date = w.date
             WHERE s.city IN ({placeholders})
               AND s.variant = 'xgb_base'
               AND s.xgb_q10 IS NOT NULL AND s.xgb_q90 IS NOT NULL
-              AND w.max_temp IS NOT NULL
               AND s.market_date >= '2026-03-19'
             GROUP BY s.market_date, s.lead_hours, s.city
             ORDER BY s.market_date DESC
@@ -395,6 +391,13 @@ def _calibrate_conformal_xgb(region: str, cities: list[str]) -> ConformalXGBWrap
             cities,
         ).fetchall()
         conn.close()
+
+        actuals = load_wu_city_actuals(((row[1], row[0]) for row in signal_rows))
+        rows = [
+            (row[2], row[3], row[4], actuals[(row[1], row[0])]["temp"])
+            for row in signal_rows
+            if (row[1], row[0]) in actuals
+        ]
 
         if len(rows) < 10:
             log.debug("CQR XGB %s: only %d points (need 10+), skipping", region, len(rows))

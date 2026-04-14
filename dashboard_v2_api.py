@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
 from db_router import get_conn
+from split_db_reads import get_wu_latest_date
 from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
@@ -42,8 +43,13 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def _get_db():
-    # TODO(phase3): split to separate connections per tier (market for snapshots)
     conn = get_conn("trading")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _get_market_db():
+    conn = get_conn("market")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -1048,6 +1054,7 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
         lead: "d0" (lead_hours < 12), "d1" (lead_hours >= 12), or "all" (latest)
     """
     conn = _get_db()
+    market_conn = _get_market_db()
     try:
         from models.signals import _short_label
 
@@ -1080,16 +1087,16 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
                     "source": s["signal_source"],
                 }
 
-        # Latest market prices from snapshots
-        snap_rows = conn.execute(
-            """SELECT bucket_label, yes_price
-            FROM market_snapshots
-            WHERE city = ? AND market_date = ?
-              AND fetch_ts = (SELECT MAX(fetch_ts) FROM market_snapshots
-                              WHERE city = ? AND market_date = ?)
+                # Latest market prices from snapshots
+                snap_rows = market_conn.execute(
+                    """SELECT bucket_label, yes_price
+                        FROM main.market_snapshots
+                        WHERE city = ? AND market_date = ?
+                            AND fetch_ts = (SELECT MAX(fetch_ts) FROM main.market_snapshots
+                                                            WHERE city = ? AND market_date = ?)
             ORDER BY yes_price DESC""",
-            [city, date, city, date],
-        ).fetchall()
+                    [city, date, city, date],
+                ).fetchall()
 
         market_prices = {}
         for s in snap_rows:
@@ -1180,9 +1187,9 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
             )
 
         # Available city+dates for dropdown
-        city_dates = conn.execute(
+        city_dates = market_conn.execute(
             """SELECT DISTINCT city, market_date
-            FROM market_snapshots
+            FROM main.market_snapshots
             WHERE fetch_ts >= datetime('now', '-2 days')
               AND market_date >= date('now')
             ORDER BY city, market_date""",
@@ -1217,6 +1224,7 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
             "city_dates": [{"city": r["city"], "date": r["market_date"]} for r in city_dates],
         }
     finally:
+        market_conn.close()
         conn.close()
 
 
@@ -1771,7 +1779,7 @@ async def live_health(mode: str = "live"):
             _add("positions", "daily_pnl", "PASS", f"${daily_pnl:.0f}")
 
         # 4d. WU data freshness
-        wu_latest = conn.execute("SELECT MAX(date) FROM wu_daily").fetchone()[0]
+        wu_latest = get_wu_latest_date()
         if wu_latest:
             from datetime import date as date_type
 
@@ -1830,7 +1838,13 @@ async def live_health(mode: str = "live"):
             )
 
         # 5b. Market snapshot freshness
-        snap_latest = conn.execute("SELECT MAX(fetch_ts) FROM market_snapshots").fetchone()[0]
+        market_conn = _get_market_db()
+        try:
+            snap_latest = market_conn.execute(
+                "SELECT MAX(fetch_ts) FROM main.market_snapshots"
+            ).fetchone()[0]
+        finally:
+            market_conn.close()
         if snap_latest:
             try:
                 snap_dt = datetime.fromisoformat(snap_latest.replace("Z", "+00:00"))

@@ -31,6 +31,13 @@ from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
+_ET = ZoneInfo("America/New_York")
+
+
+def _now_et_timestamp() -> str:
+    return datetime.now(_ET).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
 # Exponential decay half-life for sample weights in training.
 # Recent data weighted more — yesterday=1.0, 14 days ago=0.5.
 # Widens to 30 after 12-month backfill (Phase 2).
@@ -939,7 +946,7 @@ class BayesianTempModel:
         if not self.is_fitted:
             return
 
-        cal_ts = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cal_ts = _now_et_timestamp()
         conn = get_conn("trading")
         try:
             # Per-model per-lead raw bias (forecast - actual)
@@ -1076,7 +1083,7 @@ class BayesianTempModel:
                     rolling_bias,
                     rolling_n,
                     config.CITIES[self.city].get("bias_direction", "unknown"),
-                    datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    _now_et_timestamp(),
                     per_lead_state,
                     model_biases_json,
                 ],

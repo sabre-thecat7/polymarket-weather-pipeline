@@ -8,14 +8,16 @@ import io
 import logging
 import os
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from collectors.db import fetch_with_retry, get_db, log_collection, open_db
+from collectors.db import fetch_with_retry, log_collection
 from config import CITIES, IEM_BASE, NWS_BASE, OPEN_METEO_BASE, STATIONS, USER_AGENT, _c_to_f
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -219,7 +221,7 @@ def rollup_daily():
     >= 18 hourly obs to avoid partial days.
     """
     et_offset = _et_offset_hours()
-    with open_db() as conn:
+    with closing(get_conn("weather")) as conn:
         rows = conn.execute(
             """
             WITH obs_local AS (
@@ -353,7 +355,7 @@ def retry_iem_daily(client):
     Polls the IEM daily JSON API for dates that only have obs_rollup
     source. When IEM has the real value, updates station_daily.
     """
-    with open_db() as conn:
+    with closing(get_conn("weather")) as conn:
         rollup_dates = conn.execute("""
             SELECT r.station, r.date, r.id, r.max_temp_f
             FROM station_daily r
@@ -596,7 +598,7 @@ def collect_international_actuals():
                 )
 
             if rows:
-                conn = get_db()
+                conn = get_conn("weather")
                 try:
                     cur = conn.executemany(
                         "INSERT OR IGNORE INTO station_daily "
@@ -829,7 +831,7 @@ def get_running_max_from_db(city: str, target_date: str) -> dict | None:
 
     # Query all obs for this station from the past 48h
     # (wider window to catch timezone edge cases)
-    conn = get_db()
+    conn = get_conn("weather")
     try:
         rows = conn.execute(
             """SELECT obs_time, temp_f, temp_c FROM station_obs_hourly
@@ -892,7 +894,7 @@ def get_running_max_from_db(city: str, target_date: str) -> dict | None:
 def _insert_obs(rows):
     if not rows:
         return 0
-    with open_db() as conn:
+    with closing(get_conn("weather")) as conn:
         cur = conn.executemany(
             "INSERT OR IGNORE INTO station_obs_hourly "
             "(station, obs_time, temp_f, dewpoint_f, wind_dir, wind_speed_kt, "
@@ -909,7 +911,7 @@ def _insert_obs_with_celsius(rows):
     """Insert hourly obs with temp_c column (13 values per row)."""
     if not rows:
         return 0
-    with open_db() as conn:
+    with closing(get_conn("weather")) as conn:
         cur = conn.executemany(
             "INSERT OR IGNORE INTO station_obs_hourly "
             "(station, obs_time, temp_f, dewpoint_f, wind_dir, wind_speed_kt, "

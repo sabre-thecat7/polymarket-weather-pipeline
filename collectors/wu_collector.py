@@ -17,7 +17,8 @@ from datetime import date, datetime, timedelta, timezone
 import httpx
 
 import config
-from collectors.db import log_collection, open_db
+from collectors.db import log_collection
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -115,7 +116,8 @@ def collect_wu_daily(target_date: str | None = None, city_filter: str | None = N
     total = 0
     errors = []
 
-    with open_db() as conn:
+    conn = get_conn("weather")
+    try:
         _init_wu_table(conn)
 
         # Check which cities already have data for this date
@@ -189,6 +191,8 @@ def collect_wu_daily(target_date: str | None = None, city_filter: str | None = N
                 time.sleep(0.5)
 
         conn.commit()
+    finally:
+        conn.close()
 
     status = "ok" if not errors else "partial" if total > 0 else "error"
     msg = f"{total}/{len(cities)} cities collected for {target_date}"

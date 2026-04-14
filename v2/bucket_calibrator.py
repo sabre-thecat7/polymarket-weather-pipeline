@@ -29,6 +29,7 @@ from scipy.stats import norm
 from sklearn.isotonic import IsotonicRegression
 
 from db_router import get_conn
+from split_db_reads import load_wu_city_actuals
 
 log = logging.getLogger(__name__)
 
@@ -250,7 +251,6 @@ class BucketCalibrator:
         """
         conn = None
         try:
-            # TODO(phase3): split to separate tier connections — v2_signals is trading, wu_daily is weather
             conn = get_conn("trading")
 
             city_filter = ""
@@ -273,14 +273,10 @@ class BucketCalibrator:
                     "s.signal_source = 'ols' AND (s.variant IS NULL OR s.variant = 'ols_base')"
                 )
 
-            # Load signals with actual temps for the given source
-            # TODO(phase3): v2_signals JOIN wu_daily spans trading + weather tiers
-            rows = conn.execute(
+            signal_rows = conn.execute(
                 f"""
-                SELECT s.city, s.market_date, s.lead_hours, s.bucket, s.our_prob,
-                       w.max_temp, w.units
+                SELECT s.city, s.market_date, s.lead_hours, s.bucket, s.our_prob
                 FROM v2_signals s
-                JOIN wu_daily w ON w.city = s.city AND w.date = s.market_date
                 WHERE {source_filter}
                 AND s.our_prob IS NOT NULL
                 AND s.market_date <= date('now', '-1 day')
@@ -291,6 +287,23 @@ class BucketCalibrator:
                 """,
                 params,
             ).fetchall()
+
+            actuals = load_wu_city_actuals(
+                ((row[0], row[1]) for row in signal_rows), include_units=True
+            )
+            rows = [
+                (
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    actuals[(row[0], row[1])]["temp"],
+                    actuals[(row[0], row[1])].get("units"),
+                )
+                for row in signal_rows
+                if (row[0], row[1]) in actuals
+            ]
 
             if not rows:
                 log.warning("BucketCalibrator[%s]: no calibration data found", signal_source)
@@ -704,13 +717,11 @@ class SigmaCalibrator:
                     "s.signal_source = 'ols' AND (s.variant IS NULL OR s.variant = 'ols_base')"
                 )
 
-            rows = conn.execute(
+            signal_rows = conn.execute(
                 f"""
                 SELECT s.city, s.market_date, s.lead_hours, s.bucket,
-                       s.posterior_mean, s.posterior_std, s.our_prob,
-                       w.max_temp, w.units
+                      s.posterior_mean, s.posterior_std, s.our_prob
                 FROM v2_signals s
-                JOIN wu_daily w ON w.city = s.city AND w.date = s.market_date
                 WHERE {source_filter}
                 AND s.posterior_mean IS NOT NULL
                 AND s.posterior_std IS NOT NULL
@@ -721,6 +732,25 @@ class SigmaCalibrator:
                 ORDER BY s.city, s.lead_hours, s.market_date
                 """,
             ).fetchall()
+
+            actuals = load_wu_city_actuals(
+                ((row[0], row[1]) for row in signal_rows), include_units=True
+            )
+            rows = [
+                (
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    actuals[(row[0], row[1])]["temp"],
+                    actuals[(row[0], row[1])].get("units"),
+                )
+                for row in signal_rows
+                if (row[0], row[1]) in actuals
+            ]
 
             if not rows:
                 log.warning("SigmaCalibrator[%s]: no data found", signal_source)

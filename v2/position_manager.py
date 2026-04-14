@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from db_router import get_conn
+from split_db_reads import load_market_snapshot_winners, load_wu_station_actuals
 
 log = logging.getLogger(__name__)
 
@@ -986,7 +987,6 @@ class PositionManager:
         conn = None
         resolutions = []
         try:
-            # TODO(phase3): split to separate tier connections — market_snapshots is market, wu_daily is weather
             conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
 
@@ -1004,27 +1004,18 @@ class PositionManager:
             if not positions:
                 return []
 
-            # Pre-compute market snapshot winners for all needed (city, date) pairs
-            from models.signals import _short_label
-
             city_dates = set((p["city"], p["market_date"]) for p in positions)
-            # TODO(phase3): market_snapshots reads should use get_conn("market")
-            snapshot_winners: dict[tuple, str] = {}  # (city, date) → winning bucket
-            for city, mdate in city_dates:
-                row = conn.execute(
-                    """
-                    SELECT bucket_label, yes_price
-                    FROM market_snapshots
-                    WHERE city = ? AND market_date = ?
-                      AND fetch_ts = (SELECT MAX(fetch_ts) FROM market_snapshots
-                                      WHERE city = ? AND market_date = ?)
-                    ORDER BY yes_price DESC
-                    LIMIT 1
-                    """,
-                    [city, mdate, city, mdate],
-                ).fetchone()
-                if row and row["yes_price"] is not None and row["yes_price"] >= 0.97:
-                    snapshot_winners[(city, mdate)] = _short_label(row["bucket_label"])
+            snapshot_winners = load_market_snapshot_winners(city_dates, min_yes_price=0.97)
+
+            station_dates: set[tuple[str, str]] = set()
+            for pos in positions:
+                key = (pos["city"], pos["market_date"])
+                if key in snapshot_winners:
+                    continue
+                station = config.CITIES.get(pos["city"], {}).get("primary_station")
+                if station:
+                    station_dates.add((station, pos["market_date"]))
+            wu_actuals = load_wu_station_actuals(station_dates)
 
             for pos in positions:
                 won = None
@@ -1056,23 +1047,18 @@ class PositionManager:
                         source = "snapshot"
 
                 # --- Source 2: WU daily temps (fallback) ---
-                # TODO(phase3): wu_daily reads should use get_conn("weather")
                 if won is None:
                     station = config.CITIES.get(pos["city"], {}).get("primary_station")
                     if not station:
                         continue
-                    actual = conn.execute(
-                        "SELECT max_temp FROM wu_daily WHERE station = ? AND date = ?",
-                        [station, pos["market_date"]],
-                    ).fetchone()
-
-                    if not actual or actual["max_temp"] is None:
+                    actual = wu_actuals.get((station, pos["market_date"]))
+                    if not actual:
                         continue  # Neither source available yet
 
                     is_celsius = (
                         config.CITIES.get(pos["city"], {}).get("temperature_unit") == "celsius"
                     )
-                    actual_temp = actual["max_temp"]
+                    actual_temp = actual["temp"]
 
                     won_bucket = _check_bucket_match(pos["bucket"], actual_temp, is_celsius)
                     won = won_bucket if pos["side"] == "YES" else not won_bucket

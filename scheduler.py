@@ -553,19 +553,29 @@ def run_wu_cross_check():
     Logs to data_quality_log table and via logger warnings.
     Scheduled at 09:00 UTC (1 hour after WU collection at 08:00).
     """
+    import sqlite3
     from datetime import date, timedelta
 
-    from collectors.db import open_db
+    import collectors.db as collectors_db
     from collectors.station_collector import get_running_max_from_db
+    from db_router import get_conn
 
     yesterday = (date.today() - timedelta(days=1)).isoformat()
     discrepancies = []
     checked = 0
 
     try:
-        with open_db() as conn:
+        trading_conn = None
+        weather_conn = None
+        if collectors_db.DB_PATH != config.DB_PATH:
+            trading_conn = sqlite3.connect(collectors_db.DB_PATH)
+            weather_conn = sqlite3.connect(collectors_db.DB_PATH)
+        else:
+            trading_conn = get_conn("trading")
+            weather_conn = get_conn("weather")
+        try:
             # Ensure data_quality_log table exists
-            conn.execute(
+            trading_conn.execute(
                 "CREATE TABLE IF NOT EXISTS data_quality_log ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "ts TEXT DEFAULT (datetime('now')), "
@@ -575,7 +585,7 @@ def run_wu_cross_check():
                 "detail TEXT, "
                 "severity TEXT DEFAULT 'warning')"
             )
-            conn.commit()
+            trading_conn.commit()
 
             for city_name, cfg in config.CITIES.items():
                 is_celsius = cfg.get("temperature_unit") == "celsius"
@@ -583,8 +593,8 @@ def run_wu_cross_check():
                 unit = "°C" if is_celsius else "°F"
 
                 # Get WU daily max
-                wu_row = conn.execute(
-                    "SELECT max_temp FROM wu_daily WHERE city = ? AND date = ?",
+                wu_row = weather_conn.execute(
+                    "SELECT max_temp FROM main.wu_daily WHERE city = ? AND date = ?",
                     [city_name, yesterday],
                 ).fetchone()
                 if not wu_row:
@@ -615,7 +625,7 @@ def run_wu_cross_check():
                             "severity": severity,
                         }
                     )
-                    conn.execute(
+                    trading_conn.execute(
                         "INSERT INTO data_quality_log "
                         "(check_type, city, date, detail, severity) "
                         "VALUES ('wu_metar_crosscheck', ?, ?, ?, ?)",
@@ -623,7 +633,12 @@ def run_wu_cross_check():
                     )
                     log.warning("WU cross-check %s %s: %s", city_name, yesterday, detail)
 
-            conn.commit()
+            trading_conn.commit()
+        finally:
+            if weather_conn:
+                weather_conn.close()
+            if trading_conn:
+                trading_conn.close()
 
         if discrepancies:
             log.warning(

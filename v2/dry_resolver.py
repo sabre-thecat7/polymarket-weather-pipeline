@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from db_router import get_conn
+from split_db_reads import load_market_snapshot_winners, load_wu_station_actuals
 
 log = logging.getLogger(__name__)
 
@@ -73,7 +74,6 @@ def resolve_v2_dry_positions(
     _ALLOWED = {"v2_positions", "mm_positions", "v2_orders", "mm_orders"}
     if positions_table not in _ALLOWED or orders_table not in _ALLOWED:
         raise ValueError(f"Invalid table: {positions_table}/{orders_table}")
-    # TODO(phase3): split to separate tier connections — market_snapshots is market, wu_daily is weather
     conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
@@ -125,41 +125,27 @@ def resolve_v2_dry_positions(
         city_dates.add((pos["city"], pos["market_date"]))
 
     # ── Source 1: Polymarket market snapshot (winning bucket YES ≥ 95¢) ──
-    # TODO(phase3): market_snapshots reads should use get_conn("market")
-    from models.signals import _short_label
-
-    pm_winners: dict[tuple, str] = {}  # (city, date) → winning bucket short label
-    for city, mdate in city_dates:
-        row = conn.execute(
-            """
-            SELECT bucket_label, yes_price
-            FROM market_snapshots
-            WHERE city = ? AND market_date = ?
-              AND fetch_ts = (SELECT MAX(fetch_ts) FROM market_snapshots
-                              WHERE city = ? AND market_date = ?)
-            ORDER BY yes_price DESC
-            LIMIT 1
-            """,
-            [city, mdate, city, mdate],
-        ).fetchone()
-        if row and row["yes_price"] is not None and row["yes_price"] >= 0.97:
-            pm_winners[(city, mdate)] = _short_label(row["bucket_label"])
+    pm_winners = load_market_snapshot_winners(city_dates, min_yes_price=0.97)
 
     # ── Source 2: WU daily temps (fallback) ──
-    # TODO(phase3): wu_daily reads should use get_conn("weather")
     wu_temps: dict[tuple, float] = {}  # (city, date) → actual temp
+    station_dates: set[tuple[str, str]] = set()
+    station_to_city_dates: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for city, mdate in city_dates:
         if (city, mdate) in pm_winners:
             continue  # already resolved via Polymarket
         station = config.CITIES.get(city, {}).get("primary_station")
         if not station:
             continue
-        row = conn.execute(
-            "SELECT max_temp FROM wu_daily WHERE station = ? AND date = ?",
-            [station, mdate],
-        ).fetchone()
-        if row and row["max_temp"] is not None:
-            wu_temps[(city, mdate)] = row["max_temp"]
+        key = (station, mdate)
+        station_dates.add(key)
+        station_to_city_dates.setdefault(key, []).append((city, mdate))
+
+    for station_date, actual in load_wu_station_actuals(station_dates).items():
+        if not actual or actual.get("temp") is None:
+            continue
+        for city_date in station_to_city_dates.get(station_date, []):
+            wu_temps[city_date] = actual["temp"]
 
     # ── Resolve positions ──
     stats = {"resolved": 0, "polymarket": 0, "wu": 0, "skipped": 0, "errors": 0}
