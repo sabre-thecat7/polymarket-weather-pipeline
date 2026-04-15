@@ -6,6 +6,14 @@ All notable changes to the Polymarket Weather Trading system.
 
 ## [2026-04-14d] — U11 + P1c-a + H17 Operational Hardening
 
+### CRITICAL: hash_struct() != CLOB orderID (confirmed Apr 14)
+- First live order with hash validation (order 3577, Istanbul YES) showed mismatch:
+  `order_hash=0xbddc...ca488` vs `clob_order_id=0xa56e...6a188`
+- The CLOB server assigns its own order ID, not the EIP-712 struct hash.
+- Validation gate triggered correctly: hash recovery disabled for process, persisted to DB.
+- **Hash-based restart recovery is dead.** Fill-loss-on-restart gap remains open.
+- Workaround: `reconcile_live --fix` after restart. Next: U12 (fuzzy match or sync ACK).
+
 ### Story 9 persisted kill-switch + live restart verification
 - Added `v2/runtime_state.py` to persist restart-safe runtime flags in `v2_runtime_state`.
 - `v2/oms.py` now persists `hash_recovery_disabled` on hash mismatch and reloads that flag on startup.

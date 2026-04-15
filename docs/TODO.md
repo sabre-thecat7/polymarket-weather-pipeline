@@ -30,18 +30,24 @@
 | U9 | **Canonical MtM backend unification** | Live loss-cap path still relies on fragile ATTACH-based market_snapshots reads via trading tier. Build explicit market-tier MtM helper; dashboard redesign out of scope. | **DONE** |
 | U10 | **V2 lock file race + FD exhaustion** | O_TRUNC race allowed duplicate processes, SQLite connections leaked, FD limit exhausted → crash-loop every ~30 min since Apr 7. 149 live orders churned, 0 fills. | **DONE** |
 | U11 | **Story 9 live restart verification + persisted kill-switch** | `hash_recovery_disabled` now persists across restart, startup reconcile honors it, and the Apr 14 launchd restart was verified with exactly one V2 PID plus a GO post-restart health gate. | **DONE** |
+| U12 | **Replace hash recovery with fuzzy match or sync ACK** | `hash_struct()` != CLOB `orderID` (confirmed Apr 14). Hash recovery disabled. Need token+price fuzzy match on restart (Option A) or synchronous ACK before fire-and-forget (Option B). Workaround: `reconcile_live --fix` after restart. | TODO |
 
 ### Restart Recovery Status (Story 9)
 
-Passive-limit live orders now persist `order_hash` before the first CLOB post, so restart
-reconciliation can query `get_order(order_hash)` when `clob_order_id` is still null, backfill
-the ID, and continue normal fill/cancel handling.
+**Hash-based recovery is dead.** `hash_struct()` != CLOB `orderID` — confirmed on first
+live order (order 3577, Apr 14 22:15 UTC). The CLOB server assigns its own order ID,
+not the EIP-712 struct hash. Kill-switch triggered and persisted correctly.
 
-Current status:
-- Apr 14 launchd restart verified the live restart path: PID rolled cleanly, exactly one `v2.main` process remained, and `python -m scripts.health_check --post-restart` returned GO.
-- `hash_recovery_disabled` now lives in `v2_runtime_state`, so a mismatch kill-switch survives restart and startup reconcile honors it immediately.
-- Multi-step / replacement child-order paths remain on the existing `clob_order_id` recovery flow by design.
-- Fresh post-deploy passive-order evidence is still opportunistic: the current code path is test-covered, but a new passive live order with non-null `order_hash` has not yet been observed since the final restart.
+The fill-loss-on-restart gap remains open for orders where the process dies between CLOB
+post and ACK write. Workaround: `python -m scripts.reconcile_live --fix` after restart.
+
+Next: U12 (token+price fuzzy match or synchronous ACK) replaces hash-based recovery.
+
+Status:
+- Story 9 infrastructure (order_hash column, runtime_state, validation gate) is live and
+  useful for diagnostics. Hash recovery path disabled by persisted mismatch.
+- P1c-a guard shadow persistence is live and independent of the hash issue.
+- H17 passive slippage fix is live and independent.
 
 ## HIGH — PF 1.5 Pillars (quant-approved plan, 2026-04-12)
 
