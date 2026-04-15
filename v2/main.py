@@ -114,11 +114,48 @@ async def _reconcile_clob_on_startup(exchange):
 
     conn = get_conn("trading")
     try:
+
+        def _persist_stale_cancel(
+            order_id: int, reason: str, order_hash: str | None = None
+        ) -> bool:
+            """Persist stale cancel with commit; never fail silently."""
+            try:
+                conn.execute(
+                    "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                    [datetime.now(timezone.utc).isoformat(), order_id],
+                )
+                conn.commit()
+                if order_hash:
+                    log.info(
+                        "Startup reconcile: order %d hash=%s cancelled (%s)",
+                        order_id,
+                        order_hash[:16],
+                        reason,
+                    )
+                else:
+                    log.info("Startup reconcile: order %d cancelled (%s)", order_id, reason)
+                return True
+            except Exception:
+                if order_hash:
+                    log.exception(
+                        "Startup reconcile: failed to persist stale cancel for order %d hash=%s (%s)",
+                        order_id,
+                        order_hash[:16],
+                        reason,
+                    )
+                else:
+                    log.exception(
+                        "Startup reconcile: failed to persist stale cancel for order %d (%s)",
+                        order_id,
+                        reason,
+                    )
+                return False
+
         # Step 1: Find DB orders that may have CLOB orders we lost track of
         orphans = conn.execute(
             """SELECT id, clob_order_id, city, market_date, bucket, side, price,
                       size_usd, shares, edge, signal_source, condition_id,
-                      clob_token_id, lead_hours, status
+                      clob_token_id, lead_hours, status, order_hash
             FROM v2_orders
             WHERE mode = 'live' AND status IN ('new', 'sent', 'acked', 'partial')"""
         ).fetchall()
@@ -131,23 +168,73 @@ async def _reconcile_clob_on_startup(exchange):
         pm = PositionManager(mode="live", exchange=exchange)
         fills_found = 0
         cancelled_stale = 0
+        hash_recovered = 0
 
         for row in orphans:
             order_id = row[0]
             clob_oid = row[1]
+            order_hash = row[15] if len(row) > 15 else None
+            prefetched_status = None
 
             if not clob_oid:
-                # No CLOB order ID — fire-and-forget never completed. Mark cancelled.
-                conn.execute(
-                    "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                    [datetime.now(timezone.utc).isoformat(), order_id],
-                )
-                cancelled_stale += 1
-                continue
+                # Story 9: if order_hash is present, try CLOB lookup before cancelling.
+                # The order may have landed despite the process dying before ACK.
+                if order_hash:
+                    try:
+                        prefetched_status = await exchange.get_order(order_hash)
+                    except Exception:
+                        log.exception(
+                            "Startup reconcile: hash lookup failed for order %d hash=%s — cancelling",
+                            order_id,
+                            order_hash[:16] if order_hash else "?",
+                        )
+                        if _persist_stale_cancel(order_id, "hash_lookup_exception", order_hash):
+                            cancelled_stale += 1
+                        continue
+
+                    if not prefetched_status:
+                        # Hash not found on CLOB — order never landed. Cancel as stale.
+                        if _persist_stale_cancel(order_id, "hash_not_found", order_hash):
+                            cancelled_stale += 1
+                        continue
+
+                    # Hash found on CLOB — backfill clob_order_id and continue
+                    # normal fill/cancel handling below.
+                    clob_oid = order_hash
+                    try:
+                        now = datetime.now(timezone.utc).isoformat()
+                        conn.execute(
+                            "UPDATE v2_orders SET clob_order_id = ?, updated_at = ? WHERE id = ?",
+                            [clob_oid, now, order_id],
+                        )
+                        conn.commit()
+                        hash_recovered += 1
+                        log.warning(
+                            "Startup reconcile: HASH RECOVERY — order %d recovered via hash=%s",
+                            order_id,
+                            order_hash[:16],
+                        )
+                    except Exception:
+                        # Keep the order retryable (sent) if backfill write fails.
+                        log.exception(
+                            "Startup reconcile: hash found but clob_order_id backfill failed for order %d hash=%s — leaving sent",
+                            order_id,
+                            order_hash[:16],
+                        )
+                        continue
+                else:
+                    # No clob_order_id AND no order_hash — legacy row. Cancel as stale.
+                    if _persist_stale_cancel(order_id, "legacy_no_id_no_hash"):
+                        cancelled_stale += 1
+                    continue
 
             # Poll CLOB for this order's status
             try:
-                status = await exchange.get_order(clob_oid)
+                status = (
+                    prefetched_status
+                    if prefetched_status is not None
+                    else await exchange.get_order(clob_oid)
+                )
                 if not status:
                     continue
 
@@ -203,7 +290,14 @@ async def _reconcile_clob_on_startup(exchange):
                     conn.commit()  # Per-order commit
                 else:
                     # Not filled — cancel the stale CLOB order
-                    await exchange.cancel_order(clob_oid)
+                    cancelled = await exchange.cancel_order(clob_oid)
+                    if not cancelled:
+                        log.error(
+                            "Startup reconcile: failed to cancel stale CLOB order %s for DB order %d — leaving status unchanged",
+                            clob_oid,
+                            order_id,
+                        )
+                        continue
                     conn.execute(
                         "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
                         [datetime.now(timezone.utc).isoformat(), order_id],
@@ -214,31 +308,37 @@ async def _reconcile_clob_on_startup(exchange):
             except Exception:
                 log.exception("Startup reconcile: error checking order %d", order_id)
 
+        log.info(
+            "Startup reconcile: %d fills recovered, %d stale cancelled, %d hash recovered",
+            fills_found,
+            cancelled_stale,
+            hash_recovered,
+        )
+
         # Step 2: Cancel any CLOB orders we don't know about (ghost prevention)
+        # Story 9: match against both clob_order_id AND order_hash to avoid
+        # cancelling orders that were placed via hash-tracked path.
         try:
             open_orders = await exchange.get_open_orders()
-            known_clob_ids = {
-                r[1]
-                for r in conn.execute(
-                    "SELECT id, clob_order_id FROM v2_orders WHERE mode = 'live' AND status IN ('acked', 'partial') AND clob_order_id IS NOT NULL"
-                ).fetchall()
-            }
+            known_ids = set()
+            for r in conn.execute(
+                """SELECT clob_order_id, order_hash FROM v2_orders
+                WHERE mode = 'live' AND status IN ('sent', 'acked', 'partial')"""
+            ).fetchall():
+                if r[0]:
+                    known_ids.add(r[0])
+                if r[1]:
+                    known_ids.add(r[1])
             ghost_ids = []
             for o in open_orders or []:
                 oid = o.get("id", o.get("orderID", ""))
-                if oid and oid not in known_clob_ids:
+                if oid and oid not in known_ids:
                     ghost_ids.append(oid)
             if ghost_ids:
                 ghost_cancelled = await exchange.cancel_all(ghost_ids)
                 log.warning("Startup reconcile: cancelled %d ghost CLOB orders", ghost_cancelled)
         except Exception:
             log.exception("Startup reconcile: ghost order check failed")
-
-        log.info(
-            "Startup reconcile: %d fills recovered, %d stale cancelled",
-            fills_found,
-            cancelled_stale,
-        )
     finally:
         conn.close()
 

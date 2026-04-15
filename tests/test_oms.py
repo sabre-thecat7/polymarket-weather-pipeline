@@ -704,3 +704,55 @@ class TestRepriceRaceCondition:
         # No reprice flags set
         assert "_reprice_cancel_clob_id" not in signal
         assert "_reprice_cancel_db_id" not in signal
+
+
+# ── Story 9: Hash validation gate ────────────────────────────────────
+
+
+class TestHashValidation:
+    """Story 9 Chunk 3: rollout validation gate + mismatch disable."""
+
+    def _make_oms(self):
+        from v2.oms import OMS
+
+        return OMS(mode="live")
+
+    def test_mismatch_then_match_never_reports_complete(self):
+        """Once disabled by mismatch, subsequent matches must not log PASS or COMPLETE."""
+        oms = self._make_oms()
+
+        # One match, then mismatch
+        oms._validate_order_hash("0xaaa", "0xaaa", 1)
+        assert oms._hash_validated_count == 1
+        assert oms.hash_recovery_enabled is True
+
+        oms._validate_order_hash("0xbbb", "0xccc", 2)  # mismatch
+        assert oms.hash_recovery_enabled is False
+        assert oms._hash_mismatch_count == 1
+
+        # Five more matches — count must NOT increment, recovery stays disabled
+        for i in range(5):
+            oms._validate_order_hash(f"0x{i}", f"0x{i}", 10 + i)
+
+        assert oms._hash_validated_count == 1, (
+            f"Validated count should stay frozen at 1, got {oms._hash_validated_count}"
+        )
+        assert oms.hash_recovery_enabled is False
+
+    def test_match_to_threshold_reports_complete_only_while_enabled(self):
+        """COMPLETE is only reachable when all N validations pass without mismatch."""
+        from v2 import config as v2cfg
+
+        oms = self._make_oms()
+
+        # Validate exactly N matches — should reach COMPLETE
+        for i in range(v2cfg.HASH_VALIDATION_COUNT):
+            oms._validate_order_hash(f"0x{i:04x}", f"0x{i:04x}", i)
+
+        assert oms._hash_validated_count == v2cfg.HASH_VALIDATION_COUNT
+        assert oms.hash_recovery_enabled is True
+
+        # One more match after threshold — no state change, still enabled
+        oms._validate_order_hash("0xextra", "0xextra", 999)
+        assert oms._hash_validated_count == v2cfg.HASH_VALIDATION_COUNT + 1
+        assert oms.hash_recovery_enabled is True

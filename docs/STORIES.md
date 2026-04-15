@@ -1,8 +1,8 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: tight
 Started: 2026-04-11
-Last updated: 2026-04-13
-Status: Stories 1-3, 5, 6, 7 done. Story 4 blocked on shadow data.
+Last updated: 2026-04-14
+Status: Stories 1-3, 5, 6, 7, 8 done. Story 4 blocked on shadow data. Story 9 in progress.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -391,3 +391,76 @@ unrecoverable gaps.
 | ExitMonitor guard slot | Immediate | Low | Log + manual | Crashes visibly, shadow safe |
 | Backtest replay | Immediate | Low | No test | One-time script, output verified |
 | Redis obs read | Immediate | Low | No test (log) | Missing obs logged, skips |
+
+---
+
+## Story 9: Durable Pre-Post Order Identity for Restart Reconciliation
+Status: in-progress
+Priority: P0 live ops
+Mode: tight
+
+Note:
+- This story treats order_hash as the canonical first-post identity for one live v2_orders row.
+- Multi-chunk, escalated, or replacement child order IDs remain on the existing execution path and are out of scope.
+- If rollout validation shows order_hash does not equal the server order ID, stop rollout and replace with a nonce-based identity story instead of enabling hash-based recovery.
+- Hash-based startup recovery is only trusted if the deployed CLOB API returns response["orderID"] == order_hash for validated live orders.
+
+As the live trading system, I want a durable pre-post order identity persisted to the DB
+before the first CLOB post for each live order row so that startup reconciliation can
+recover in-flight orders after a mid-flight crash instead of cancelling them blindly.
+
+Acceptance criteria:
+- [x] Idempotent live-schema migration ensures v2_orders.order_hash TEXT exists
+- [x] Exchange adapter split: create_signed_order() + post_signed_order()
+- [x] Compatibility wrapper: place_order() delegates to create + post (existing callers unchanged)
+- [x] Live OMS computes order_hash = 0x + hash_struct().hex() before first CLOB post
+- [x] Live OMS best-effort persists order_hash to v2_orders before post_signed_order()
+- [x] clob_order_id persisted from server response as today on success
+- [x] Startup reconciliation: null clob_order_id + present order_hash → get_order(order_hash) before cancel
+- [x] Successful hash lookup backfills clob_order_id, then continues normal fill/cancel handling
+- [x] Ghost sweep: CLOB order matches either clob_order_id or order_hash on active live row
+- [x] Legacy null-hash rows: current cancel-as-stale behavior unchanged
+- [x] Rollout validation: V2_HASH_VALIDATION_COUNT=5, hash recovery enabled while mismatch==0
+- [x] First mismatch: log ERROR, disable hash-based recovery for running process, preserve clob_order_id path
+- [x] Regression tests for hash, recovery, backfill, ghost sweep, mismatch disable, legacy null-hash
+- [ ] Manual verify: migration, hash persisted on live order, restart reconciliation uses hash
+
+Error handling:
+- hash_struct() failure → log ERROR, leave order_hash null, continue current flow
+- order_hash DB write failure → log ERROR, continue placement
+- post_signed_order() failure → preserve current sent/rejected handling
+- order_hash != response orderID → log ERROR, store response clob_order_id, disable hash recovery
+- get_order(order_hash) fails/empty → current stale-cancel path
+- clob_order_id backfill fails after hash lookup → log ERROR, do not cancel, leave for next pass
+
+### Chunks:
+- [x] Chunk 1: Schema migration + exchange split + compatibility wrapper
+- [x] Chunk 2: OMS first-post hash computation + best-effort persistence
+- [x] Chunk 3: Rollout validation gate + mismatch metric + in-process disable switch
+- [x] Chunk 4: Startup reconciliation + ghost sweep hash-aware recovery + backfill
+- [x] Chunk 5: Targeted unit and regression tests
+- [ ] Chunk 6: Live verification + restart verification + docs update (restart-path + docs complete; live env verify pending)
+
+Implementation notes (2026-04-14):
+- Chunk 4 hardened startup reconcile durability: stale-cancel branches now commit with explicit error logging, hash backfill write failures log ERROR and leave rows retryable (`sent`), and stale CLOB cancel failures no longer mark DB rows `cancelled`.
+- Chunk 4 ghost sweep now matches against both `clob_order_id` and `order_hash` while including `sent` status to protect hash-tracked in-flight rows.
+- Chunk 5 added dedicated reconcile tests in `tests/test_startup_reconcile.py` covering hash-not-found cancel persistence, backfill-commit failure retryability, legacy null-hash behavior, and ghost sweep ID matching.
+- Final audit baseline: `code_audit` is clean; `integration_test` is warning-only (`72 pass, 20 warn, 0 fail`); `health_check.py` shows V2 process running with fresh heartbeat and healthy collectors.
+- Regression command remains red with 8 pre-existing unrelated failures outside Story 9 scope (`tests/test_analytics.py`, `tests/test_bucket_calibrator.py`, `tests/test_e2e.py`, `tests/test_intraday.py`, `tests/test_sigma_calibrator.py`, `tests/test_wave1.py`). These are deferred to a separate stabilization pass.
+- Remaining Story 9 operational gaps: manual live verification is still pending, so hash-based recovery is not yet proven end-to-end against the live CLOB.
+- Remaining Story 9 operational gaps: hash-trust disable state is process-local and resets on restart; startup reconcile currently has no persisted cross-process kill-switch after a mismatch.
+
+### Test evaluation:
+| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
+|---|---|---|---|---|---|
+| create_signed_order() | Immediate | Money | Rarely | UNIT TEST | Wrong order = wrong CLOB state |
+| order_hash computation | Days | Money | Never | UNIT TEST | Wrong hash = silent reconciliation failure |
+| startup reconciliation w/ hash | Days | Money | Rarely | UNIT TEST | Core bug fix path |
+| hash recovery backfills clob_order_id | Days | Money | Rarely | UNIT TEST | Incomplete recovery = re-cancel next restart |
+| ghost sweep hash matching | Days | Money | Rarely | UNIT TEST | Second cancellation path |
+| mismatch disables recovery | Immediate | Low | Never | UNIT TEST | Safety gate must work |
+| schema migration | Immediate | None | Never | Manual verify | One-time |
+| live order hash persistence | Days | Money | Rarely | Manual verify | End-to-end confirmation |
+
+E2e tests: restart-path tests passing; live manual verification pending
+Docs updated: yes

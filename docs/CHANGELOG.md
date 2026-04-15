@@ -4,6 +4,43 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-14c] — Story 9 Chunk 4/5/6 Progress (Restart Reconcile Hardening)
+
+### Chunk 4: Startup reconcile hardening (`v2/main.py`)
+- Added explicit stale-cancel persistence helper so restart stale-cancel branches now commit and log failures instead of relying on implicit connection close behavior.
+- Separated hash lookup handling from backfill-write handling:
+  - hash not found -> stale cancel path (persisted + logged)
+  - hash found + backfill write failure -> ERROR log and leave row retryable (`sent`), no stale cancel.
+- Reused prefetched hash lookup status for the first post-recovery poll step (avoids redundant immediate second CLOB lookup).
+- Tightened stale unfilled cancel behavior: if CLOB cancel fails, DB row is no longer marked `cancelled`.
+- Removed duplicate summary ambiguity; startup reconcile now keeps a single summary line that includes `hash_recovered`.
+
+### Chunk 5: Targeted reconcile tests
+- Added `tests/test_startup_reconcile.py` with dedicated coverage for:
+  - hash-not-found cancel persistence
+  - backfill commit failure leaves row retryable
+  - legacy null-hash stale-cancel behavior
+  - ghost sweep matching against both `clob_order_id` and `order_hash`
+
+### Chunk 6: Verification + docs
+- Updated Story 9 tracking in `docs/STORIES.md` for completed chunks and implementation notes.
+- Documented current limitation: hash-trust disable (`_hash_recovery_enabled`) remains process-local and is not persisted across restarts.
+- Updated `docs/TODO.md` to replace the stale pre-Story-9 restart note with the current restart-recovery status and remaining follow-ups.
+
+### Validation and audit run (2026-04-14)
+- `pytest tests/test_startup_reconcile.py -q --no-cov` -> **4 passed**
+- `pytest tests/test_oms.py -q --no-cov` -> **30 passed**
+- `python -m scripts.agents.code_audit --verbose` -> **CLEAN**
+- `python -m scripts.agents.integration_test --verbose` -> **WARN only** (`72 pass, 20 warn, 0 fail`); warnings were data freshness / availability issues outside Story 9 logic
+- `python scripts/health_check.py` -> **V2 running and heartbeat fresh**; collectors healthy, no active live orders, but pre-existing ops warnings remain (budget violations, unresolved dry-run orders, missing auto-tier/NWS init)
+- Regression command (`pytest tests/ -q --no-cov --ignore=...`) -> **fails with 8 pre-existing non-Story-9 tests; deferred from Story 9**:
+  - `tests/test_analytics.py` (rebate expectation)
+  - `tests/test_bucket_calibrator.py` (load count mismatch)
+  - `tests/test_e2e.py` (market bucket seed expectation)
+  - `tests/test_intraday.py` (3 dry-run exit assertions)
+  - `tests/test_sigma_calibrator.py` (sigma widening expectation)
+  - `tests/test_wave1.py` (timezone lead-date expectation)
+
 ## [2026-04-14] — Obs Timestamp Normalization + Health Gate Hardening
 
 ### market_ts.db WAL: retained growth, not blocked checkpoint

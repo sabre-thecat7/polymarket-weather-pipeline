@@ -191,6 +191,11 @@ class OMS:
         self.redis = redis
         self.books = books or {}
         self.model_server = model_server
+        # Story 9: hash validation gate — tracks whether order_hash == CLOB orderID.
+        # Starts enabled; disabled on first mismatch for the rest of the process.
+        self._hash_validated_count = 0
+        self._hash_mismatch_count = 0
+        self._hash_recovery_enabled = True
         self._ensure_tables()
 
     def _is_trade_enabled(self, city: str) -> bool:
@@ -357,6 +362,13 @@ class OMS:
                 conn.execute("ALTER TABLE v2_positions ADD COLUMN clob_token_id TEXT")
             except sqlite3.OperationalError:
                 pass  # already exists
+            # Story 9: pre-post order identity for restart reconciliation
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN order_hash TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    log.error("Failed to add order_hash column: %s", e)
+                    raise
             conn.commit()
         except Exception:
             log.exception("Failed to create OMS tables")
@@ -943,6 +955,7 @@ class OMS:
         transition(OrderState.NEW, OrderState.SENT)
         await asyncio.to_thread(self._update_order_status, order["id"], OrderState.SENT)
 
+        is_single_order_algo = False  # set inside try after algo selection
         try:
             bid = order.get("bid", 0)
             ask = order.get("ask", 0)
@@ -965,23 +978,80 @@ class OMS:
                 return
 
             book_depth = order.get("book_depth", 0)
-            exec_result = await algo.execute(
-                exchange=self.exchange,
-                order=order,
-                bid=bid,
-                ask=ask,
-                book_depth=book_depth,
-            )
 
-            # Handle both single (clob_response) and multi-chunk (clob_responses) algos
-            clob_response = exec_result.get("clob_response")
-            # M8: IcebergOrder partial success — if clob_response is None (last chunk
-            # failed) but earlier chunks succeeded, we must still ACK the order.
-            # Check clob_responses for ANY successful entry regardless of clob_response.
-            responses = exec_result.get("clob_responses", [])
-            first_success = next((r for r in responses if r and r.get("orderID")), None)
-            if not clob_response and first_success:
-                clob_response = first_success
+            # Story 9: the live OMS owns the CLOB call directly for single-order
+            # algos so we can persist order_hash between create and post with no
+            # retry-with-fresh-salt ambiguity.
+            #
+            # Flow: algo.execute(exchange=None) computes target_price without
+            # making a CLOB call → OMS does create → persist hash → post (single
+            # attempt). If post fails, the order stays in 'sent' with the correct
+            # hash for restart reconciliation.
+            #
+            # Multi-step algos (IcebergOrder, LimitWithEscalation) fall back to
+            # the wrapper path via algo.execute(exchange=self.exchange) — hash
+            # tracking is out of scope for those (Story 9 note).
+            is_single_order_algo = algo.name in ("passive_limit",)
+
+            if is_single_order_algo:
+                # Step 1: algo computes target price (no CLOB call)
+                exec_result = await algo.execute(
+                    exchange=None,
+                    order=order,
+                    bid=bid,
+                    ask=ask,
+                    book_depth=book_depth,
+                )
+                algo_price = exec_result.get("target_price", target_price)
+
+                # Step 2: create signed order
+                created = await asyncio.to_thread(
+                    self.exchange.create_signed_order,
+                    order.get("clob_token_id"),
+                    order.get("side"),
+                    algo_price,
+                    order["size_usd"],
+                )
+                if created is None:
+                    transition(OrderState.SENT, OrderState.REJECTED)
+                    order["status"] = OrderState.REJECTED.value
+                    await asyncio.to_thread(
+                        self._update_order_status, order["id"], OrderState.REJECTED
+                    )
+                    log.warning("Live order create failed: %s %s", order["city"], order["bucket"])
+                    return
+
+                # Step 3: persist order_hash (best-effort)
+                if created["order_hash"]:
+                    await asyncio.to_thread(
+                        self._update_order_hash, order["id"], created["order_hash"]
+                    )
+                    order["order_hash"] = created["order_hash"]
+
+                # Step 4: post (single attempt — no retry with fresh salt)
+                clob_response = await self.exchange.post_signed_order(
+                    created["signed_order"],
+                    side=order.get("side", ""),
+                    token_id=order.get("clob_token_id", ""),
+                    price=created["rounded_price"],
+                    size=order["size_usd"],
+                )
+            else:
+                # Multi-step algo: use wrapper path (no hash tracking)
+                exec_result = await algo.execute(
+                    exchange=self.exchange,
+                    order=order,
+                    bid=bid,
+                    ask=ask,
+                    book_depth=book_depth,
+                )
+                clob_response = exec_result.get("clob_response")
+                # M8: IcebergOrder partial success
+                responses = exec_result.get("clob_responses", [])
+                first_success = next((r for r in responses if r and r.get("orderID")), None)
+                if not clob_response and first_success:
+                    clob_response = first_success
+
             if clob_response and clob_response.get("orderID"):
                 # SENT → ACKED
                 transition(OrderState.SENT, OrderState.ACKED)
@@ -1003,6 +1073,23 @@ class OMS:
                     algo.name,
                     clob_response["orderID"],
                 )
+                # Story 9: validate order_hash == CLOB orderID on single-order path.
+                if is_single_order_algo and order.get("order_hash"):
+                    self._validate_order_hash(
+                        order["order_hash"], clob_response["orderID"], order["id"]
+                    )
+            elif is_single_order_algo and order.get("order_hash"):
+                # Story 9: post failed or returned no response, but order_hash
+                # is persisted. Leave row in 'sent' so startup reconciliation
+                # can query CLOB by hash — the post may have landed despite
+                # the timeout/error. Reconciliation handles fill recovery or
+                # stale cancel after confirming CLOB state.
+                log.warning(
+                    "Live order post unclear (hash=%s): %s %s — leaving sent for reconciliation",
+                    order.get("order_hash", "?")[:16],
+                    order["city"],
+                    order["bucket"],
+                )
             else:
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
@@ -1010,10 +1097,92 @@ class OMS:
                 log.warning("Live order rejected: algo=%s resp=%s", algo.name, clob_response)
 
         except Exception:
-            log.exception("Failed to place live order %d", order["id"])
-            transition(OrderState.SENT, OrderState.REJECTED)
-            order["status"] = OrderState.REJECTED.value
-            await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+            if is_single_order_algo and order.get("order_hash"):
+                # Story 9: exception after hash persisted — leave sent for reconciliation.
+                log.exception(
+                    "Live order %d failed after hash persist (hash=%s) — leaving sent",
+                    order["id"],
+                    order.get("order_hash", "?")[:16],
+                )
+            else:
+                log.exception("Failed to place live order %d", order["id"])
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+
+    def _validate_order_hash(self, order_hash: str, clob_order_id: str, order_id: int):
+        """Story 9: compare pre-computed hash against CLOB response orderID.
+
+        If they match and recovery is still enabled, increment validated count.
+        If they don't match, log ERROR and disable hash-based recovery permanently.
+        Once disabled, no further validation logging occurs — the decision is final.
+        """
+        from v2 import config as v2cfg
+
+        if not self._hash_recovery_enabled:
+            # Already disabled by a prior mismatch. No further validation.
+            return
+
+        if order_hash == clob_order_id:
+            self._hash_validated_count += 1
+            if self._hash_validated_count <= v2cfg.HASH_VALIDATION_COUNT:
+                log.info(
+                    "Hash validation %d/%d PASS: order %d hash=%s == orderID",
+                    self._hash_validated_count,
+                    v2cfg.HASH_VALIDATION_COUNT,
+                    order_id,
+                    order_hash[:16],
+                )
+            if self._hash_validated_count == v2cfg.HASH_VALIDATION_COUNT:
+                log.info(
+                    "Hash validation COMPLETE: %d/%d orders matched. "
+                    "Hash-based recovery is trusted for this process.",
+                    self._hash_validated_count,
+                    v2cfg.HASH_VALIDATION_COUNT,
+                )
+        else:
+            self._hash_mismatch_count += 1
+            self._hash_recovery_enabled = False
+            log.error(
+                "Hash validation MISMATCH: order %d hash=%s != orderID=%s. "
+                "Hash-based recovery DISABLED for this process. "
+                "(mismatches=%d, validated=%d)",
+                order_id,
+                order_hash,
+                clob_order_id,
+                self._hash_mismatch_count,
+                self._hash_validated_count,
+            )
+
+    @property
+    def hash_recovery_enabled(self) -> bool:
+        """Whether hash-based startup recovery is trusted.
+
+        True if no mismatches observed. Chunk 4 reconciliation reads this.
+        """
+        return self._hash_recovery_enabled
+
+    def _update_order_hash(self, order_id: int, order_hash: str):
+        """Best-effort persist order_hash before CLOB post (Story 9).
+
+        Failures are logged but do not block placement — the hash is a
+        recovery aid, not a hard requirement for order placement.
+        """
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "UPDATE v2_orders SET order_hash = ?, updated_at = ? WHERE id = ?",
+                [order_hash, datetime.now(timezone.utc).isoformat(), order_id],
+            )
+            conn.commit()
+            log.debug("Persisted order_hash=%s for order %d", order_hash[:16], order_id)
+        except Exception:
+            log.exception("Failed to persist order_hash for order %d — continuing", order_id)
+        finally:
+            if conn:
+                conn.close()
 
     def _update_order_status(self, order_id: int, new_status: OrderState):
         """Update order status in DB. Fire-and-forget — swallows exceptions."""

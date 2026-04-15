@@ -1,6 +1,6 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-13
+> Updated: 2026-04-14
 > Status: **LIVE** — $1K, 10 cities, D-1 + D-0. Running max guard in SHADOW.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
@@ -29,13 +29,18 @@
 | U8 | **Reconcile dedup + commit order** | Check for existing position before create, commit after success | **DONE** |
 | U9 | **Canonical MtM backend unification** | Live loss-cap path still relies on fragile ATTACH-based market_snapshots reads via trading tier. Build explicit market-tier MtM helper; dashboard redesign out of scope. | **DONE** |
 | U10 | **V2 lock file race + FD exhaustion** | O_TRUNC race allowed duplicate processes, SQLite connections leaked, FD limit exhausted → crash-loop every ~30 min since Apr 7. 149 live orders churned, 0 fills. | **DONE** |
+| U11 | **Story 9 live restart verification + persisted kill-switch** | Hash-based restart recovery is implemented, but live verification is still pending and mismatch disable does not survive a restart. | TODO |
 
-### Still Happening: Fills Lost on Restart
+### Restart Recovery Status (Story 9)
 
-Startup reconciliation works for orders WITH `clob_order_id` in DB. But fire-and-forget
-orders that placed on CLOB before DB updated (process killed mid-flight) have no
-`clob_order_id` → reconciliation can't find them. Workaround: `python -m scripts.reconcile_live --fix`
-after every restart. Long-term fix: persist `clob_order_id` synchronously before placing order.
+Passive-limit live orders now persist `order_hash` before the first CLOB post, so restart
+reconciliation can query `get_order(order_hash)` when `clob_order_id` is still null, backfill
+the ID, and continue normal fill/cancel handling.
+
+Remaining limitations:
+- Live manual verification is still pending, so the hash path is not yet proven end-to-end on the production CLOB.
+- If hash validation ever mismatches, the disable switch is process-local today and resets on restart.
+- Multi-step / replacement child-order paths remain on the existing `clob_order_id` recovery flow by design.
 
 ## HIGH — PF 1.5 Pillars (quant-approved plan, 2026-04-12)
 
@@ -76,6 +81,7 @@ after every restart. Long-term fix: persist `clob_order_id` synchronously before
 
 | # | Item | Why | Status |
 |---|------|-----|--------|
+| H17 | **Slippage gate blocks passive limit orders** | `select_algo()` rejects >10% slippage, but PassiveLimit doesn't cross the spread — it posts a bid and waits. 27 live orders rejected Apr 14 (Taipei 14.7%, Shanghai 38%, Dallas 25%) that should have been posted. Gate should only apply to taker/escalation algos. | TODO |
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |
 | H2 | **TP sell order tracking** | Sells untracked when TP_EXECUTE_SELLS enabled. Safe: TP disabled. | TODO (before enabling TP) |
 | H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. Brier analysis pending. | ANALYSIS |

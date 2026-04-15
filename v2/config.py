@@ -102,6 +102,12 @@ TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "false").lower() == "tr
 # OLS is primary model; XGB is shadow only. Disable to reduce CPU + DB load.
 XGB_TRAINING_ENABLED = os.environ.get("V2_XGB_TRAINING", "false").lower() == "true"
 
+# ── Story 9: order hash validation ──────────────────────────────────────
+# Number of live orders with both order_hash and clob_order_id that must
+# match before hash-based startup recovery is trusted. On first mismatch,
+# hash recovery is disabled for the running process.
+HASH_VALIDATION_COUNT = int(os.environ.get("V2_HASH_VALIDATION_COUNT", "5"))
+
 # ── Execution routing (#75) ────────────────────────────────────────────
 # Limit-first: all orders use PassiveLimit with side-specific slippage tolerance.
 # YES lottos have higher tolerance (asymmetric payoff absorbs slippage).
