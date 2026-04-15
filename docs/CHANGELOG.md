@@ -4,6 +4,33 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-14d] — U11 + P1c-a + H17 Operational Hardening
+
+### Story 9 persisted kill-switch + live restart verification
+- Added `v2/runtime_state.py` to persist restart-safe runtime flags in `v2_runtime_state`.
+- `v2/oms.py` now persists `hash_recovery_disabled` on hash mismatch and reloads that flag on startup.
+- `v2/main.py` now checks the persisted kill-switch during startup reconcile and fails closed by stale-cancelling hash-only rows with reason `hash_recovery_disabled` instead of attempting hash recovery.
+- Verified the live launchd restart path on Apr 14: `com.polymarket.v2` was restarted cleanly, the PID rolled, exactly one `v2.main` process remained, and `python -m scripts.health_check --post-restart` returned GO.
+- Fixed a verification-side test isolation bug: legacy hash-validation unit tests were writing the live runtime-state flag. The tests now stub persistence, the contaminated live flag was reset, and V2 was restarted on the clean state.
+
+### H17 passive-limit slippage routing
+- `v2/execution.py` now routes wide-spread orders to `PassiveLimit` instead of rejecting them for `book_slippage > 10%`.
+- `v2/oms.py` now handles passive skip reasons as explicit local rejections and never calls `create_signed_order()` when the passive algo intentionally skips.
+
+### P1c-a guard shadow evidence integrity
+- Added `v2/guard_shadow.py` with persistent `guard_shadow_events` and `guard_shadow_counters` tables.
+- `v2/exit_monitor.py` now reloads frozen shadow positions on startup, persists only the first shadow fire per position, and checkpoints guard counters periodically for restart-safe totals.
+- Added `scripts/export_guard_shadow_data.py` to export replayable guard shadow evidence rows.
+
+### Validation
+- `pytest tests/test_execution.py tests/test_oms.py tests/test_startup_reconcile.py tests/test_guard_shadow.py tests/test_position_manager.py -q --no-cov` -> **passing**
+- Regression command (`pytest tests/ -q --no-cov --ignore=...`) -> **fails with 7 pre-existing unrelated tests; deferred from this change**:
+  - `tests/test_analytics.py`
+  - `tests/test_bucket_calibrator.py`
+  - `tests/test_e2e.py`
+  - `tests/test_intraday.py` (3 assertions)
+  - `tests/test_wave1.py`
+
 ## [2026-04-14c] — Story 9 Chunk 4/5/6 Progress (Restart Reconcile Hardening)
 
 ### Chunk 4: Startup reconcile hardening (`v2/main.py`)

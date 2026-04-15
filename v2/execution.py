@@ -40,10 +40,9 @@ EDGE_LIMIT_ESCALATION = 0.05  # edge > 5% → LimitWithEscalation
 
 # Slippage-first routing thresholds (#41)
 # Slippage = (best_ask - target_price) / target_price
-SLIPPAGE_AGGRESSIVE = 0.02  # ≤2% → AggressiveTaker (spread is tight)
+SLIPPAGE_AGGRESSIVE = 0.02  # ≤2% → LimitWithEscalation (maker-first)
 SLIPPAGE_LIMIT = 0.04  # 2-4% → LimitWithEscalation
-SLIPPAGE_PASSIVE = 0.10  # 4-10% → PassiveLimit
-# >10% → SKIP (no liquidity, edge is illusory)
+SLIPPAGE_PASSIVE = 0.10  # >4% → PassiveLimit; no upper cap because it posts passively
 
 LIMIT_ESCALATION_TIMEOUT_S = 300  # Escalate from mid to bid+1tick after 5min
 PASSIVE_LIMIT_TIMEOUT_S = 1800  # Cancel passive limit after 30 min (weather markets are thin)
@@ -459,7 +458,7 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
         book_slippage: (best_ask - target_price) / target_price. None = no book data.
 
     Returns:
-        ExecutionAlgo instance, or None if slippage > 10% (skip trade).
+        ExecutionAlgo instance.
     """
     size = order.get("size_usd", 0)
 
@@ -470,15 +469,17 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
     # Slippage-first routing: check book slippage before edge
     if book_slippage is not None and book_slippage > 0:
         if book_slippage > SLIPPAGE_PASSIVE:
-            # >10% slippage — no liquidity, skip this trade
-            log.warning(
-                "ALGO skip: %s %s slippage %.1f%% > %.0f%% max — no liquidity",
+            # Wide spreads should still post passively. This order sits on the bid
+            # and never crosses the ask, so the old hard skip was rejecting good
+            # maker opportunities (H17).
+            log.info(
+                "ALGO passive-wide (slippage %.1f%% > %.0f%%): %s %s",
                 order.get("city"),
                 order.get("bucket"),
                 book_slippage * 100,
                 SLIPPAGE_PASSIVE * 100,
             )
-            return None  # caller must handle None = skip
+            return PassiveLimit()
 
         if book_slippage > SLIPPAGE_LIMIT:
             # 4-10% — sit at target price, wait for fill

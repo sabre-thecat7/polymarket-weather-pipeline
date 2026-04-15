@@ -65,6 +65,22 @@ class TestAlgoSelection:
         algo = select_algo({"size_usd": 50, "edge": -0.09})
         assert isinstance(algo, LimitWithEscalation)  # AggressiveTaker disabled post fee update
 
+    def test_high_slippage_still_posts_passive_limit(self):
+        """H17: wide spreads should still use PassiveLimit, not reject."""
+        algo = select_algo(
+            {"size_usd": 50, "edge": 0.04, "city": "Taipei", "bucket": "31°C"},
+            book_slippage=0.147,
+        )
+        assert isinstance(algo, PassiveLimit)
+
+    def test_extreme_slippage_for_high_edge_falls_back_to_passive(self):
+        """H17: even high-edge orders should post passively when the spread is extreme."""
+        algo = select_algo(
+            {"size_usd": 50, "edge": 0.09, "city": "Shanghai", "bucket": "28°C"},
+            book_slippage=0.38,
+        )
+        assert isinstance(algo, PassiveLimit)
+
 
 class TestLimitEscalationMid:
     """Mid price = (bid+ask)/2, rounded to tick."""

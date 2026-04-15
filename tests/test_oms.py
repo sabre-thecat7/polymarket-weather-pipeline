@@ -713,26 +713,32 @@ class TestHashValidation:
     """Story 9 Chunk 3: rollout validation gate + mismatch disable."""
 
     def _make_oms(self):
+        from unittest.mock import patch
+
         from v2.oms import OMS
 
-        return OMS(mode="live")
+        with patch("v2.oms.get_bool", return_value=False):
+            return OMS(mode="live")
 
     def test_mismatch_then_match_never_reports_complete(self):
         """Once disabled by mismatch, subsequent matches must not log PASS or COMPLETE."""
+        from unittest.mock import patch
+
         oms = self._make_oms()
 
-        # One match, then mismatch
-        oms._validate_order_hash("0xaaa", "0xaaa", 1)
-        assert oms._hash_validated_count == 1
-        assert oms.hash_recovery_enabled is True
+        with patch("v2.oms.set_bool", return_value=True):
+            # One match, then mismatch
+            oms._validate_order_hash("0xaaa", "0xaaa", 1)
+            assert oms._hash_validated_count == 1
+            assert oms.hash_recovery_enabled is True
 
-        oms._validate_order_hash("0xbbb", "0xccc", 2)  # mismatch
-        assert oms.hash_recovery_enabled is False
-        assert oms._hash_mismatch_count == 1
+            oms._validate_order_hash("0xbbb", "0xccc", 2)  # mismatch
+            assert oms.hash_recovery_enabled is False
+            assert oms._hash_mismatch_count == 1
 
-        # Five more matches — count must NOT increment, recovery stays disabled
-        for i in range(5):
-            oms._validate_order_hash(f"0x{i}", f"0x{i}", 10 + i)
+            # Five more matches — count must NOT increment, recovery stays disabled
+            for i in range(5):
+                oms._validate_order_hash(f"0x{i}", f"0x{i}", 10 + i)
 
         assert oms._hash_validated_count == 1, (
             f"Validated count should stay frozen at 1, got {oms._hash_validated_count}"
@@ -756,3 +762,92 @@ class TestHashValidation:
         oms._validate_order_hash("0xextra", "0xextra", 999)
         assert oms._hash_validated_count == v2cfg.HASH_VALIDATION_COUNT + 1
         assert oms.hash_recovery_enabled is True
+
+    def test_mismatch_persists_disable_across_restart(self, tmp_path):
+        """Story 9: mismatch disable must survive OMS restart."""
+        import sqlite3
+        from unittest.mock import patch
+
+        from v2.oms import OMS
+
+        db_path = str(tmp_path / "hash_runtime_state.db")
+
+        def _conn(*args, **kwargs):
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                oms = OMS(mode="live")
+                oms._validate_order_hash("0xabc", "0xdef", 77)
+
+        conn = _conn()
+        row = conn.execute(
+            "SELECT value FROM v2_runtime_state WHERE key = 'hash_recovery_disabled'"
+        ).fetchone()
+        conn.close()
+
+        assert row == ("1",)
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                restarted = OMS(mode="live")
+
+        assert restarted.hash_recovery_enabled is False
+
+
+class TestLiveOrderSkipHandling:
+    @pytest.mark.asyncio
+    async def test_passive_skip_reason_rejects_before_order_create(self):
+        """Passive algo skip should reject locally without attempting order creation."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS, OrderState
+
+        class DummyPassiveAlgo:
+            name = "passive_limit"
+
+            async def execute(self, exchange, order, bid, ask, book_depth=0):
+                return {
+                    "algo": self.name,
+                    "target_price": 0,
+                    "chunks": 0,
+                    "skipped": True,
+                    "skip_reason": "bid_queue_depth $600 > $500",
+                    "clob_response": None,
+                }
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        exchange = MagicMock()
+        exchange.create_signed_order = MagicMock()
+        exchange.post_signed_order = AsyncMock()
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=exchange)
+
+        order = {
+            "id": 901,
+            "city": "Taipei",
+            "market_date": "2099-01-01",
+            "bucket": "31°C",
+            "side": "YES",
+            "price": 0.40,
+            "size_usd": 10.0,
+            "clob_token_id": "token-901",
+            "bid": 0.10,
+            "ask": 0.50,
+            "status": OrderState.NEW.value,
+        }
+
+        with patch("v2.execution.select_algo", return_value=DummyPassiveAlgo()):
+            with patch.object(oms, "_update_order_status") as mock_update_status:
+                await oms._place_live_order(order)
+
+        exchange.create_signed_order.assert_not_called()
+        exchange.post_signed_order.assert_not_called()
+        mock_update_status.assert_any_call(order["id"], OrderState.SENT)
+        mock_update_status.assert_any_call(order["id"], OrderState.REJECTED)
+        assert order["status"] == OrderState.REJECTED.value

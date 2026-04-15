@@ -23,6 +23,13 @@ from time import monotonic
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db_router import get_conn
+from v2.guard_shadow import (
+    checkpoint_guard_shadow_counters,
+    ensure_guard_shadow_tables,
+    load_guard_shadow_counters,
+    load_guard_shadow_position_ids,
+    record_guard_shadow_fire,
+)
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +39,7 @@ INDEX_REFRESH_INTERVAL = 60  # Seconds between position index rebuilds
 DEBOUNCE_INTERVAL = 5.0  # Min seconds between checks for same position
 SPREAD_GUARD = 0.20  # Skip prices with bid-ask spread > 20¢
 STATS_LOG_INTERVAL = 300  # Log stats every 5 min
+GUARD_COUNTER_FLUSH_INTERVAL = 60  # Persist guard counters every minute
 
 
 @dataclass(frozen=True)
@@ -72,6 +80,7 @@ class ExitMonitor:
             "debounced": 0,
             "spread_skips": 0,
         }
+        self._guard_shadow_frozen_positions: set[int] = set()
 
     # ── Public: called from WebSocket handler ──────────────────────
 
@@ -239,6 +248,37 @@ class ExitMonitor:
         except Exception:
             log.exception("ExitMonitor: index refresh — index build failed")
 
+    def _load_guard_shadow_state(self):
+        """Load persisted guard counters and frozen shadow decisions."""
+        try:
+            ensure_guard_shadow_tables()
+            counters = load_guard_shadow_counters()
+            self._stats["guard_checks"] = counters["guard_checks"]
+            self._stats["guard_fires"] = counters["guard_fires"]
+            self._stats["guard_exits"] = counters["guard_exits"]
+            self._guard_shadow_frozen_positions = load_guard_shadow_position_ids()
+            log.info(
+                "ExitMonitor: loaded guard shadow state — checks=%d fires=%d exits=%d frozen=%d",
+                self._stats["guard_checks"],
+                self._stats["guard_fires"],
+                self._stats["guard_exits"],
+                len(self._guard_shadow_frozen_positions),
+            )
+        except Exception:
+            log.exception("ExitMonitor: failed to load guard shadow state")
+
+    def _checkpoint_guard_counters(self):
+        """Persist cumulative guard counters for restart-safe stats."""
+        ok = checkpoint_guard_shadow_counters(
+            {
+                "guard_checks": self._stats["guard_checks"],
+                "guard_fires": self._stats["guard_fires"],
+                "guard_exits": self._stats["guard_exits"],
+            }
+        )
+        if not ok:
+            log.error("ExitMonitor: failed to checkpoint guard shadow counters")
+
     # ── Worker: drains queue, dispatches exit checks ───────────────
 
     async def _exit_worker(self):
@@ -364,8 +404,34 @@ class ExitMonitor:
                                 if guard:
                                     self._stats["guard_checks"] += 1
                                     if guard["should_fire"]:
-                                        self._stats["guard_fires"] += 1
-                                        # Shadow mode: log only, no sell
+                                        if guard.get("shadow", True):
+                                            if (
+                                                pos.position_id
+                                                not in self._guard_shadow_frozen_positions
+                                            ):
+                                                persisted = await asyncio.to_thread(
+                                                    record_guard_shadow_fire,
+                                                    guard,
+                                                    yes_best_bid=best_bid,
+                                                    yes_best_ask=best_ask,
+                                                    mode="shadow",
+                                                )
+                                                if persisted:
+                                                    self._guard_shadow_frozen_positions.add(
+                                                        pos.position_id
+                                                    )
+                                                    self._stats["guard_fires"] += 1
+                                                    await asyncio.to_thread(
+                                                        self._checkpoint_guard_counters
+                                                    )
+                                                else:
+                                                    log.error(
+                                                        "ExitMonitor: failed to persist guard shadow evidence for pos %d",
+                                                        pos.position_id,
+                                                    )
+                                        else:
+                                            self._stats["guard_fires"] += 1
+                                        # Shadow mode: persist once per position, no sell
                                         # Live mode: execute_guard_exit (Story 3 Chunk 3)
                             except Exception:
                                 log.debug(
@@ -422,12 +488,24 @@ class ExitMonitor:
                 n_positions,
             )
 
+    async def _guard_counter_loop(self):
+        """Persist guard counters periodically so restarts keep the evidence totals."""
+        while self._running:
+            await asyncio.sleep(GUARD_COUNTER_FLUSH_INTERVAL)
+            try:
+                await asyncio.to_thread(self._checkpoint_guard_counters)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("ExitMonitor guard counter checkpoint error")
+
     # ── Main entry point ──────────────────────────────────────────
 
     async def run(self):
         """Start all ExitMonitor loops. Called as an asyncio task from main.py."""
         log.info("ExitMonitor starting (mode=%s)", self.mode)
 
+        await asyncio.to_thread(self._load_guard_shadow_state)
         # Initial index build
         await asyncio.to_thread(self._refresh_position_index)
 
@@ -437,6 +515,7 @@ class ExitMonitor:
             self._exit_worker(),
             self._refresh_loop(),
             self._stats_loop(),
+            self._guard_counter_loop(),
             return_exceptions=True,
         )
         for i, r in enumerate(results):

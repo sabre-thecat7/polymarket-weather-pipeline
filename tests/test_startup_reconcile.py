@@ -171,6 +171,25 @@ def _fetch_order_state(db_path, order_id):
     return row
 
 
+def _set_runtime_flag(db_path, key, value):
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS v2_runtime_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO v2_runtime_state (key, value, updated_at) VALUES (?, ?, ?)",
+        [key, value, datetime.now(timezone.utc).isoformat()],
+    )
+    conn.commit()
+    conn.close()
+
+
 def test_hash_not_found_cancels_and_persists(tmp_path):
     import v2.main as main
 
@@ -252,6 +271,33 @@ def test_legacy_null_hash_cancels_and_persists(tmp_path):
     assert status == "cancelled"
     assert clob_order_id is None
     assert order_hash is None
+
+
+def test_hash_lookup_skipped_when_recovery_persistently_disabled(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_hash_disabled.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=350,
+        clob_order_id=None,
+        status="sent",
+        order_hash="0xhash350",
+    )
+    _set_runtime_flag(db_path, "hash_recovery_disabled", "1")
+
+    exchange = SequenceExchange(open_orders=[])
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash = _fetch_order_state(db_path, 350)
+    assert status == "cancelled"
+    assert clob_order_id is None
+    assert order_hash == "0xhash350"
+    assert exchange.get_order_calls == []
 
 
 def test_ghost_sweep_matches_both_clob_and_hash_ids(tmp_path):
