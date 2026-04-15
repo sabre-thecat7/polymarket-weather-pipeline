@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     mode TEXT NOT NULL DEFAULT 'dry',
     latency_ms REAL,
     simulated_fill_price REAL,
+    order_hash TEXT,
+    posted_price REAL,
+    posted_shares REAL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (signal_id) REFERENCES v2_signals(id)
@@ -378,6 +381,18 @@ class OMS:
             except sqlite3.OperationalError as e:
                 if "duplicate column" not in str(e).lower():
                     log.error("Failed to add order_hash column: %s", e)
+                    raise
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN posted_price REAL")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    log.error("Failed to add posted_price column: %s", e)
+                    raise
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN posted_shares REAL")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    log.error("Failed to add posted_shares column: %s", e)
                     raise
             conn.commit()
         except Exception:
@@ -989,14 +1004,16 @@ class OMS:
 
             book_depth = order.get("book_depth", 0)
 
-            # Story 9: the live OMS owns the CLOB call directly for single-order
-            # algos so we can persist order_hash between create and post with no
-            # retry-with-fresh-salt ambiguity.
+            # Story 9/U12: the live OMS owns the CLOB call directly for single-order
+            # algos so we can persist recovery identity between create and post
+            # with no retry-with-fresh-salt ambiguity.
             #
             # Flow: algo.execute(exchange=None) computes target_price without
-            # making a CLOB call → OMS does create → persist hash → post (single
-            # attempt). If post fails, the order stays in 'sent' with the correct
-            # hash for restart reconciliation.
+            # making a CLOB call → OMS does create → persist pre-post identity →
+            # post (single attempt). If post fails after a successful persist, the
+            # order stays in 'sent' for restart reconciliation. If the persist
+            # itself fails, fail closed locally rather than risking an
+            # unrecoverable live order.
             #
             # Multi-step algos (IcebergOrder, LimitWithEscalation) fall back to
             # the wrapper path via algo.execute(exchange=self.exchange) — hash
@@ -1044,12 +1061,30 @@ class OMS:
                     log.warning("Live order create failed: %s %s", order["city"], order["bucket"])
                     return
 
-                # Step 3: persist order_hash (best-effort)
-                if created["order_hash"]:
+                # Step 3: persist pre-post identity before the first post.
+                persisted_identity = await asyncio.to_thread(
+                    self._persist_pre_post_order_identity,
+                    order["id"],
+                    created["order_hash"],
+                    created["rounded_price"],
+                    created["shares"],
+                )
+                if not persisted_identity:
+                    transition(OrderState.SENT, OrderState.REJECTED)
+                    order["status"] = OrderState.REJECTED.value
                     await asyncio.to_thread(
-                        self._update_order_hash, order["id"], created["order_hash"]
+                        self._update_order_status, order["id"], OrderState.REJECTED
                     )
-                    order["order_hash"] = created["order_hash"]
+                    log.error(
+                        "Live order rejected before post: failed to persist pre-post identity for %s %s",
+                        order["city"],
+                        order["bucket"],
+                    )
+                    return
+
+                order["order_hash"] = created["order_hash"]
+                order["posted_price"] = created["rounded_price"]
+                order["posted_shares"] = created["shares"]
 
                 # Step 4: post (single attempt — no retry with fresh salt)
                 clob_response = await self.exchange.post_signed_order(
@@ -1188,27 +1223,56 @@ class OMS:
         """
         return self._hash_recovery_enabled
 
+    def _persist_pre_post_order_identity(
+        self,
+        order_id: int,
+        order_hash: str | None,
+        posted_price: float | None,
+        posted_shares: float | None,
+    ) -> bool:
+        """Persist pre-post recovery fields before the first CLOB post."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                """UPDATE v2_orders
+                SET order_hash = ?, posted_price = ?, posted_shares = ?, updated_at = ?
+                WHERE id = ?""",
+                [
+                    order_hash,
+                    posted_price,
+                    posted_shares,
+                    datetime.now(timezone.utc).isoformat(),
+                    order_id,
+                ],
+            )
+            conn.commit()
+            log.debug(
+                "Persisted pre-post identity for order %d: hash=%s posted_price=%s posted_shares=%s",
+                order_id,
+                order_hash[:16] if order_hash else None,
+                posted_price,
+                posted_shares,
+            )
+            return True
+        except Exception:
+            log.exception(
+                "Failed to persist pre-post identity for order %d",
+                order_id,
+            )
+            return False
+        finally:
+            if conn:
+                conn.close()
+
     def _update_order_hash(self, order_id: int, order_hash: str):
         """Best-effort persist order_hash before CLOB post (Story 9).
 
         Failures are logged but do not block placement — the hash is a
         recovery aid, not a hard requirement for order placement.
         """
-        conn = None
-        try:
-            conn = get_conn("trading")
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute(
-                "UPDATE v2_orders SET order_hash = ?, updated_at = ? WHERE id = ?",
-                [order_hash, datetime.now(timezone.utc).isoformat(), order_id],
-            )
-            conn.commit()
-            log.debug("Persisted order_hash=%s for order %d", order_hash[:16], order_id)
-        except Exception:
-            log.exception("Failed to persist order_hash for order %d — continuing", order_id)
-        finally:
-            if conn:
-                conn.close()
+        self._persist_pre_post_order_identity(order_id, order_hash, None, None)
 
     def _update_order_status(self, order_id: int, new_status: OrderState):
         """Update order status in DB. Fire-and-forget — swallows exceptions."""

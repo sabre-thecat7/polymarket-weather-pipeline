@@ -179,3 +179,100 @@ class TestHybridSnapshotCompaction:
 
         assert len(archived_rows) == 5
         assert "fetch_ts" in header
+
+
+class TestTieredBackups:
+    def _make_db(self, path: Path, table: str):
+        conn = sqlite3.connect(path)
+        conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, value TEXT)")
+        conn.execute(f"INSERT INTO {table} (value) VALUES ('ok')")
+        conn.commit()
+        conn.close()
+
+    def test_run_backup_covers_all_active_tiers(self, tmp_path):
+        from unittest.mock import patch
+
+        import scripts.db_maintenance as maint
+
+        trading_db = tmp_path / "trading.db"
+        weather_db = tmp_path / "weather.db"
+        market_db = tmp_path / "market_ts.db"
+        self._make_db(trading_db, "v2_orders")
+        self._make_db(weather_db, "nwp_forecasts")
+        self._make_db(market_db, "market_snapshots")
+
+        backup_dir = tmp_path / "backups"
+        with (
+            patch.object(maint, "BACKUP_DIR", str(backup_dir)),
+            patch.object(
+                maint,
+                "BACKUP_TARGETS",
+                {
+                    "trading": {"db_path": str(trading_db), "prefix": "trading"},
+                    "weather": {"db_path": str(weather_db), "prefix": "weather"},
+                    "market": {"db_path": str(market_db), "prefix": "market_ts"},
+                },
+            ),
+            patch.object(
+                maint,
+                "BACKUP_RETENTION_FAMILIES",
+                {
+                    "trading": ("trading",),
+                    "weather": ("weather",),
+                    "market": ("market_ts",),
+                },
+            ),
+        ):
+            result = maint.run_backup(compress=False)
+
+        assert result["status"] == "ok"
+        assert set(result["targets"]) == {"trading", "weather", "market"}
+
+        for tier, table in {
+            "trading": "v2_orders",
+            "weather": "nwp_forecasts",
+            "market": "market_snapshots",
+        }.items():
+            path = Path(result["targets"][tier]["path"])
+            assert path.exists()
+            conn = sqlite3.connect(path)
+            row = conn.execute(f"SELECT value FROM {table}").fetchone()
+            conn.close()
+            assert row[0] == "ok"
+
+    def test_cleanup_backups_keeps_each_tier_family_independently(self, tmp_path):
+        from unittest.mock import patch
+
+        import scripts.db_maintenance as maint
+
+        backup_dir = tmp_path / "backups"
+        backup_dir.mkdir()
+        for name in [
+            "trading_2026-04-01.db.gz",
+            "trading_2026-04-02.db.gz",
+            "trading_2026-04-03.db.gz",
+            "weather_2026-04-01.db.gz",
+            "weather_2026-04-02.db.gz",
+            "weather_2026-04-03.db.gz",
+            "market_ts_2026-04-02.db.gz",
+            "market_ts_2026-04-03.db.gz",
+            "weather_trading_2026-04-03.db.gz",
+        ]:
+            (backup_dir / name).write_bytes(b"x")
+
+        with (
+            patch.object(maint, "BACKUP_DIR", str(backup_dir)),
+            patch.object(maint, "DAILY_BACKUPS_KEEP", 2),
+            patch.object(maint, "WEEKLY_BACKUPS_KEEP", 0),
+        ):
+            maint._cleanup_backups()
+
+        remaining = sorted(path.name for path in backup_dir.iterdir())
+        assert remaining == [
+            "market_ts_2026-04-02.db.gz",
+            "market_ts_2026-04-03.db.gz",
+            "trading_2026-04-02.db.gz",
+            "trading_2026-04-03.db.gz",
+            "weather_2026-04-02.db.gz",
+            "weather_2026-04-03.db.gz",
+        ]

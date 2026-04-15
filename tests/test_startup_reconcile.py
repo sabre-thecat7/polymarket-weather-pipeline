@@ -27,7 +27,9 @@ class SequenceExchange:
 
     def __init__(self, get_order_results=None, open_orders=None, cancel_order_result=True):
         self._get_order_results = list(get_order_results or [])
-        self._open_orders = list(open_orders or [])
+        self._open_orders = (
+            open_orders if isinstance(open_orders, Exception) else list(open_orders or [])
+        )
         self._cancel_order_result = cancel_order_result
         self.get_order_calls = []
         self.cancel_order_calls = []
@@ -47,6 +49,8 @@ class SequenceExchange:
         return self._cancel_order_result
 
     async def get_open_orders(self):
+        if isinstance(self._open_orders, Exception):
+            raise self._open_orders
         return self._open_orders
 
     async def cancel_all(self, order_ids):
@@ -100,6 +104,8 @@ def _init_db(db_path):
             lead_hours REAL,
             status TEXT,
             order_hash TEXT,
+            posted_price REAL,
+            posted_shares REAL,
             mode TEXT,
             updated_at TEXT
         )
@@ -125,6 +131,9 @@ def _insert_order(
     clob_order_id,
     status,
     order_hash,
+    posted_price=None,
+    posted_shares=None,
+    side="YES",
     mode="live",
 ):
     conn = sqlite3.connect(db_path)
@@ -133,8 +142,9 @@ def _insert_order(
         INSERT INTO v2_orders (
             id, clob_order_id, city, market_date, bucket, side, price,
             size_usd, shares, edge, signal_source, condition_id,
-            clob_token_id, lead_hours, status, order_hash, mode, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            clob_token_id, lead_hours, status, order_hash, posted_price,
+            posted_shares, mode, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
             order_id,
@@ -142,7 +152,7 @@ def _insert_order(
             "NYC",
             "2099-01-01",
             "60-61",
-            "YES",
+            side,
             0.40,
             10.0,
             25.0,
@@ -153,6 +163,8 @@ def _insert_order(
             12.0,
             status,
             order_hash,
+            posted_price,
+            posted_shares,
             mode,
             datetime.now(timezone.utc).isoformat(),
         ],
@@ -164,7 +176,7 @@ def _insert_order(
 def _fetch_order_state(db_path, order_id):
     conn = sqlite3.connect(db_path)
     row = conn.execute(
-        "SELECT status, clob_order_id, order_hash FROM v2_orders WHERE id = ?",
+        "SELECT status, clob_order_id, order_hash, posted_price, posted_shares FROM v2_orders WHERE id = ?",
         [order_id],
     ).fetchone()
     conn.close()
@@ -209,7 +221,7 @@ def test_hash_not_found_cancels_and_persists(tmp_path):
         with patch("v2.position_manager.PositionManager", DummyPositionManager):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
-    status, clob_order_id, order_hash = _fetch_order_state(db_path, 101)
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 101)
     assert status == "cancelled"
     assert clob_order_id is None
     assert order_hash == "0xhash101"
@@ -241,7 +253,7 @@ def test_backfill_commit_failure_leaves_order_retryable(tmp_path):
         with patch("v2.position_manager.PositionManager", DummyPositionManager):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
-    status, clob_order_id, order_hash = _fetch_order_state(db_path, 202)
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 202)
     assert status == "sent"
     assert clob_order_id is None
     assert order_hash == "0xhash202"
@@ -267,7 +279,7 @@ def test_legacy_null_hash_cancels_and_persists(tmp_path):
         with patch("v2.position_manager.PositionManager", DummyPositionManager):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
-    status, clob_order_id, order_hash = _fetch_order_state(db_path, 303)
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 303)
     assert status == "cancelled"
     assert clob_order_id is None
     assert order_hash is None
@@ -293,7 +305,7 @@ def test_hash_lookup_skipped_when_recovery_persistently_disabled(tmp_path):
         with patch("v2.position_manager.PositionManager", DummyPositionManager):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
-    status, clob_order_id, order_hash = _fetch_order_state(db_path, 350)
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 350)
     assert status == "cancelled"
     assert clob_order_id is None
     assert order_hash == "0xhash350"
@@ -322,4 +334,285 @@ def test_ghost_sweep_matches_both_clob_and_hash_ids(tmp_path):
         with patch("v2.position_manager.PositionManager", DummyPositionManager):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
+    assert exchange.cancel_all_calls == [["0xghost999"]]
+
+
+def test_fingerprint_unique_match_backfills_and_reserves_ghost_sweep(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_fingerprint_unique.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=501,
+        clob_order_id=None,
+        status="sent",
+        order_hash="0xhash501",
+        posted_price=0.41,
+        posted_shares=24.3902439,
+    )
+
+    exchange = SequenceExchange(
+        get_order_results=[None],
+        open_orders=[
+            {
+                "id": "0xopen501",
+                "asset_id": "token-1",
+                "side": "BUY",
+                "price": "0.41",
+                "original_size": "24.3902439",
+            },
+            {
+                "id": "0xghost999",
+                "asset_id": "token-other",
+                "side": "BUY",
+                "price": "0.55",
+                "original_size": "10",
+            },
+        ],
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, posted_price, posted_shares = _fetch_order_state(
+        db_path, 501
+    )
+    assert status == "sent"
+    assert clob_order_id == "0xopen501"
+    assert order_hash == "0xhash501"
+    assert posted_price == 0.41
+    assert posted_shares == 24.3902439
+    assert exchange.get_order_calls == ["0xopen501"]
+    assert exchange.cancel_all_calls == [["0xghost999"]]
+
+
+def test_fingerprint_no_side_still_matches_buy_open_order(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_fingerprint_no_side.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=506,
+        clob_order_id=None,
+        status="sent",
+        order_hash="0xhash506",
+        posted_price=0.41,
+        posted_shares=24.3902439,
+        side="NO",
+    )
+
+    exchange = SequenceExchange(
+        get_order_results=[None],
+        open_orders=[
+            {
+                "id": "0xopen506",
+                "asset_id": "token-1",
+                "side": "BUY",
+                "price": "0.41",
+                "original_size": "24.3902439",
+            },
+            {
+                "id": "0xghost999",
+                "asset_id": "token-other",
+                "side": "BUY",
+                "price": "0.55",
+                "original_size": "10",
+            },
+        ],
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, posted_price, posted_shares = _fetch_order_state(
+        db_path, 506
+    )
+    assert status == "sent"
+    assert clob_order_id == "0xopen506"
+    assert order_hash == "0xhash506"
+    assert posted_price == 0.41
+    assert posted_shares == 24.3902439
+    assert exchange.get_order_calls == ["0xopen506"]
+    assert exchange.cancel_all_calls == [["0xghost999"]]
+
+
+def test_fingerprint_ambiguous_match_leaves_order_retryable(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_fingerprint_ambiguous.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=502,
+        clob_order_id=None,
+        status="sent",
+        order_hash="0xhash502",
+        posted_price=0.41,
+        posted_shares=24.3902439,
+    )
+
+    exchange = SequenceExchange(
+        open_orders=[
+            {
+                "id": "0xopen502a",
+                "asset_id": "token-1",
+                "side": "BUY",
+                "price": "0.41",
+                "original_size": "24.3902439",
+            },
+            {
+                "id": "0xopen502b",
+                "asset_id": "token-1",
+                "side": "BUY",
+                "price": "0.41",
+                "original_size": "24.3902439",
+            },
+            {
+                "id": "0xghost999",
+                "asset_id": "token-other",
+                "side": "BUY",
+                "price": "0.55",
+                "original_size": "10",
+            },
+        ]
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, posted_price, posted_shares = _fetch_order_state(
+        db_path, 502
+    )
+    assert status == "sent"
+    assert clob_order_id is None
+    assert order_hash == "0xhash502"
+    assert posted_price == 0.41
+    assert posted_shares == 24.3902439
+    assert exchange.get_order_calls == []
+    assert exchange.cancel_all_calls == [["0xghost999"]]
+
+
+def test_fingerprint_no_match_leaves_order_retryable(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_fingerprint_no_match.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=503,
+        clob_order_id=None,
+        status="sent",
+        order_hash="0xhash503",
+        posted_price=0.41,
+        posted_shares=24.3902439,
+    )
+
+    exchange = SequenceExchange(
+        open_orders=[
+            {
+                "id": "0xghost999",
+                "asset_id": "token-other",
+                "side": "BUY",
+                "price": "0.41",
+                "original_size": "24.3902439",
+            }
+        ]
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, posted_price, posted_shares = _fetch_order_state(
+        db_path, 503
+    )
+    assert status == "sent"
+    assert clob_order_id is None
+    assert order_hash == "0xhash503"
+    assert posted_price == 0.41
+    assert posted_shares == 24.3902439
+    assert exchange.get_order_calls == []
+    assert exchange.cancel_all_calls == [["0xghost999"]]
+
+
+def test_fingerprint_open_order_fetch_failure_leaves_order_retryable(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_fingerprint_open_orders_error.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=504,
+        clob_order_id=None,
+        status="sent",
+        order_hash="0xhash504",
+        posted_price=0.41,
+        posted_shares=24.3902439,
+    )
+
+    exchange = SequenceExchange(open_orders=RuntimeError("open orders unavailable"))
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, posted_price, posted_shares = _fetch_order_state(
+        db_path, 504
+    )
+    assert status == "sent"
+    assert clob_order_id is None
+    assert order_hash == "0xhash504"
+    assert posted_price == 0.41
+    assert posted_shares == 24.3902439
+    assert exchange.get_order_calls == []
+    assert exchange.cancel_all_calls == []
+
+
+def test_filled_order_from_startup_snapshot_is_not_ghost_cancelled(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_filled_not_ghost.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=505,
+        clob_order_id="0xclob505",
+        status="acked",
+        order_hash=None,
+    )
+
+    exchange = SequenceExchange(
+        get_order_results=[{"size_matched": "5", "price": "0.44"}],
+        open_orders=[
+            {
+                "id": "0xclob505",
+                "asset_id": "token-1",
+                "side": "BUY",
+                "price": "0.44",
+                "original_size": "5",
+            },
+            {
+                "id": "0xghost999",
+                "asset_id": "token-other",
+                "side": "BUY",
+                "price": "0.55",
+                "original_size": "10",
+            },
+        ],
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 505)
+    assert status == "filled"
+    assert clob_order_id == "0xclob505"
+    assert order_hash is None
+    assert exchange.get_order_calls == ["0xclob505"]
     assert exchange.cancel_all_calls == [["0xghost999"]]

@@ -1,7 +1,7 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-14
-> Status: **LIVE** — $1K, 10 cities, D-1 + D-0. Running max guard in SHADOW.
+> Updated: 2026-04-15
+> Status: **LIVE** — $2.5K. The reviewed 8-city weighted set is active, and the shared live bankroll base was raised to $2.5K on Apr 15.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
 > **Strategy**: OLS + isotonic + sigma, hold-to-binary, D-1 primary, D-0/D-2 shadow.
@@ -10,8 +10,30 @@
 >   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
 > **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
 >   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Next**: Apr 19 alpha decay (P5), region scorecard (P6a), guard promotion review (P1d/P1e gate).
-> **Ops (Apr 14)**: H10/H11/H16/U9/U10/U11/H17/P1c-a done. Launchd restart verified, single V2 process confirmed, post-restart gate GO.
+> **Next**: Monitor the first 24-48h of the $2.5K top-8 live run and continue the Apr 19 / Apr 22 PF 1.5 research checkpoints independently.
+> **Ops (Apr 15)**: `config.LIVE_BANKROLL_START` was raised to $2.5K, `com.polymarket.v2` and `com.polymarket.dashboard` were restarted through launchd, `python -m scripts.health_check --post-restart` returned GO, and `/api/summary?mode=live` now reports `base_bankroll=2500.0` and `bankroll=2465.71`. Audit follow-through is clean on code, with non-blocking runtime warnings only: focused V2 regression passed (92 passed), `scripts.agents.code_audit --verbose` returned CLEAN, and `scripts.agents.integration_test --verbose` returned WARN for stale-data gaps outside the scale-up change.
+
+---
+
+## Current Priority Queue (Apr 15)
+
+| # | Item | Priority | Target | Status / Note |
+|---|------|----------|--------|---------------|
+| 1 | **P1c-a: Guard shadow evidence integrity** | HIGH | DONE | Completed Apr 14 |
+| 2 | **Live city set + Dallas/NYC tier/sizing review (via P6a)** | HIGH | DONE | Completed Apr 15, applied in `v2/config.py`, and activated live via launchd restart. Running set is now Taipei/Istanbul/Shenzhen/Singapore/Wuhan/Sao Paulo/Ankara/Seoul. |
+| 3 | **Backup scope: `trading.db` + `weather.db`** | HIGH | DONE | Scope + restore drill written Apr 15, automation is on disk, and Apr 15 manual backup verification produced fresh `trading_*.db.gz` and `weather_*.db.gz` artifacts. |
+| 4 | **U12: Replace hash recovery with exact posted-order fingerprint** | HIGH | DONE | Completed Apr 15 |
+| 5 | **L-1: Scale live to $2.5K (post city/sizing review + U12)** | HIGH | DONE | Executed Apr 15 under the same 8-city weighted set. Live API now reports `base_bankroll=$2500.0` and effective bankroll `=$2465.71`. |
+| 6 | **H17: Slippage gate fix** | HIGH | DONE | Completed Apr 14 |
+| 7 | **P5: Alpha decay analysis** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 checkpoint |
+| 8 | **P6a: Region scorecard** | MEDIUM | ~Apr 22 | Research; also supplies Dallas/NYC tier review context |
+| 9 | **H2: TP sell order tracking** | MEDIUM | Before TP | Still required before enabling TP sells |
+| 10 | **P5/P6a/P6b: Apr 22 checkpoint research** | MEDIUM | ~Apr 22 | Prepare the checkpoint packet for kill/scale decisions |
+
+Immediate sequencing:
+1. Monitor the first 24-48h of the $2.5K live run: order counts, rejects, wallet, and daily loss-cap behavior.
+2. Keep watching the scheduled 02:00 ET maintenance runs so trading/weather artifacts continue to land without manual intervention.
+3. Continue the Apr 19 / Apr 22 PF 1.5 research checkpoints independently of the near-term bankroll step.
 
 ---
 
@@ -30,7 +52,7 @@
 | U9 | **Canonical MtM backend unification** | Live loss-cap path still relies on fragile ATTACH-based market_snapshots reads via trading tier. Build explicit market-tier MtM helper; dashboard redesign out of scope. | **DONE** |
 | U10 | **V2 lock file race + FD exhaustion** | O_TRUNC race allowed duplicate processes, SQLite connections leaked, FD limit exhausted → crash-loop every ~30 min since Apr 7. 149 live orders churned, 0 fills. | **DONE** |
 | U11 | **Story 9 live restart verification + persisted kill-switch** | `hash_recovery_disabled` now persists across restart, startup reconcile honors it, and the Apr 14 launchd restart was verified with exactly one V2 PID plus a GO post-restart health gate. | **DONE** |
-| U12 | **Replace hash recovery with fuzzy match or sync ACK** | `hash_struct()` != CLOB `orderID` (confirmed Apr 14). Hash recovery disabled. Need token+price fuzzy match on restart (Option A) or synchronous ACK before fire-and-forget (Option B). Workaround: `reconcile_live --fix` after restart. | TODO |
+| U12 | **Replace hash recovery with exact posted-order fingerprint** | `hash_struct()` != CLOB `orderID` (confirmed Apr 14). Hash recovery is permanently disabled. Exact posted price/shares now persist before first post, startup reconcile recovers missing ACKs by matching open orders, identity-write failures reject locally before post, and `reconcile_live --fix` remains the fallback for already-filled downtime gaps. | **DONE** |
 
 ### Restart Recovery Status (Story 9)
 
@@ -41,7 +63,7 @@ not the EIP-712 struct hash. Kill-switch triggered and persisted correctly.
 The fill-loss-on-restart gap remains open for orders where the process dies between CLOB
 post and ACK write. Workaround: `python -m scripts.reconcile_live --fix` after restart.
 
-Next: U12 (token+price fuzzy match or synchronous ACK) replaces hash-based recovery.
+Next: Hash recovery is retired. U12 exact posted-order fingerprint recovery is live for still-open in-flight orders; use `python -m scripts.reconcile_live --fix` for already-filled downtime gaps.
 
 Status:
 - Story 9 infrastructure (order_hash column, runtime_state, validation gate) is live and
@@ -89,6 +111,7 @@ Status:
 | # | Item | Why | Status |
 |---|------|-----|--------|
 | H17 | **Slippage gate blocks passive limit orders** | Wide-spread orders now route to `PassiveLimit` instead of being rejected, and passive skip reasons reject locally without attempting order creation. | **DONE** |
+| H18 | **Auto-tier epoch filter + persistence** | `scripts/auto_tier` uses 30-day window mixing legacy+Strategy J data — gives wrong signals (Dallas PF 1.24 in 30d vs PF 0.08 post-epoch). Needs `market_date >= DRY_EPOCH_DATE` filter and `city_tier_state`/`tier_audit_log` tables for persistence. | TODO |
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |
 | H2 | **TP sell order tracking** | Sells untracked when TP_EXECUTE_SELLS enabled. Safe: TP disabled. | TODO (before enabling TP) |
 | H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. Brier analysis pending. | ANALYSIS |

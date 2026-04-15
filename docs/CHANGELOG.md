@@ -28,6 +28,25 @@ All notable changes to the Polymarket Weather Trading system.
 ### Planning docs refreshed
 - `docs/TODO.md` now marks U12 done and promotes the Apr 15 operator queue: Dallas/NYC tier review, `trading.db` + `weather.db` backup scope, then the $2.5K live scale-up gate.
 
+### Story 11 / 12 follow-through is now on disk
+- `v2/config.py` default live set moved from the old equal-weight 10-city book to the reviewed 8-city weighted set: Taipei, Istanbul, Shenzhen, Singapore, Wuhan, Sao Paulo, Ankara, Seoul with 15/15/15/12.5/12.5/10/10/10 weights.
+- `scripts/db_maintenance.py` now backs up `trading.db`, `weather.db`, and `market_ts.db` in one run, with retention applied per tier family so same-date trading/weather snapshots are not deleted as market duplicates.
+- Added focused follow-through coverage: `tests/test_v2_config.py` and expanded `tests/test_db_maintenance.py`.
+- Focused regression passed: `tests/test_db_maintenance.py tests/test_v2_config.py` -> **8 passed**.
+- Operational follow-through completed Apr 15: `com.polymarket.v2` was restarted through launchd, the PID rolled cleanly from `26185` to `37093`, exactly one `v2.main` process remained, `python -m scripts.health_check --post-restart` returned **GO**, and the legacy monolith had no open handles after restart.
+- Manual tiered backup verification completed Apr 15: `python -m scripts.db_maintenance --backup` produced verified `trading_2026-04-15.db.gz`, `weather_2026-04-15.db.gz`, and `market_ts_2026-04-15.db.gz`; retention pruned one old market-family backup.
+- Story 13 docs now mark the near-term $2.5K scale-up gate **GO** under the same reviewed 8-city weighted set. The Apr 19 / Apr 22 PF 1.5 research gates remain separate.
+
+### Story 13 scale-up executed
+- Raised `config.LIVE_BANKROLL_START` from `$1K` to `$2.5K`. Despite the old comment, V2 live sizing actually reads this shared base through `v2/bankroll.py`.
+- Restarted `com.polymarket.v2` and `com.polymarket.dashboard` through launchd after the bankroll change; live PIDs rolled to `44554` and `44575`.
+- Post-restart verification remained green: `python -m scripts.health_check --post-restart` returned **GO**, `lsof data/weather_trading.db` showed no legacy monolith handles, and `/api/summary?mode=live` now reports `base_bankroll=2500.0` and `bankroll=2465.71`.
+- Audit follow-through after the scale change:
+  `python -m scripts.agents.code_audit --verbose` -> **CLEAN**
+  `python -m scripts.agents.integration_test --verbose` -> **WARN only** (`74 pass, 18 warn, 0 fail`), driven by stale-data gaps outside this change
+  `pytest tests/test_oms.py tests/test_startup_reconcile.py tests/test_execution.py tests/test_v2_lockfile.py tests/test_v2_collector_wiring.py tests/test_v2_config.py --override-ini addopts=''` -> **92 passed**
+- Runtime notes after scale-up: Apr 15 live rejects were local minimum-order rejects on sub-5-share tickets rather than exchange post failures, and the `market_ts.db` WAL warning was non-blocking (`PRAGMA wal_checkpoint(PASSIVE)` returned `busy=0`).
+
 ## [2026-04-14d] — U11 + P1c-a + H17 Operational Hardening
 
 ### CRITICAL: hash_struct() != CLOB orderID (confirmed Apr 14)

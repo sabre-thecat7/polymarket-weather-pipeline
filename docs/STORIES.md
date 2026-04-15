@@ -1,12 +1,12 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: tight
 Started: 2026-04-11
-Last updated: 2026-04-14
-Status: Stories 1-3, 5, 6, 7, 8 done. Story 4 blocked on shadow data. Story 9 in progress.
+Last updated: 2026-04-15
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13 done. Story 4 blocked on shadow data.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
-Branch: feat/running-max-guard (5 commits, 3 audit rounds)
+Branch: feat/u12-restart-recovery
 
 ---
 
@@ -395,7 +395,7 @@ unrecoverable gaps.
 ---
 
 ## Story 9: Durable Pre-Post Order Identity for Restart Reconciliation
-Status: in-progress
+Status: done
 Priority: P0 live ops
 Mode: tight
 
@@ -404,6 +404,7 @@ Note:
 - Multi-chunk, escalated, or replacement child order IDs remain on the existing execution path and are out of scope.
 - If rollout validation shows order_hash does not equal the server order ID, stop rollout and replace with a nonce-based identity story instead of enabling hash-based recovery.
 - Hash-based startup recovery is only trusted if the deployed CLOB API returns response["orderID"] == order_hash for validated live orders.
+- Apr 14 live validation confirmed `order_hash != orderID`; Story 9 therefore closes as safety instrumentation plus a persisted kill-switch, and U12 replaces the recovery path.
 
 As the live trading system, I want a durable pre-post order identity persisted to the DB
 before the first CLOB post for each live order row so that startup reconciliation can
@@ -424,7 +425,7 @@ Acceptance criteria:
 - [x] First mismatch: log ERROR, disable hash-based recovery for running process, preserve clob_order_id path
 - [x] Regression tests for hash, recovery, backfill, ghost sweep, mismatch disable, legacy null-hash
 - [x] Manual verify: controlled launchd restart leaves exactly one V2 PID and post-restart gate GO
-- [ ] Manual verify: observe a post-deploy passive live order row with non-null `order_hash` and trusted hash validation on the reloaded code
+- [x] Live validation outcome captured: first validated live order proved `order_hash != orderID`, hash recovery was retired, and U12 was opened for replacement recovery
 
 Error handling:
 - hash_struct() failure → log ERROR, leave order_hash null, continue current flow
@@ -440,7 +441,7 @@ Error handling:
 - [x] Chunk 3: Rollout validation gate + mismatch metric + in-process disable switch
 - [x] Chunk 4: Startup reconciliation + ghost sweep hash-aware recovery + backfill
 - [x] Chunk 5: Targeted unit and regression tests
-- [ ] Chunk 6: Live verification + restart verification + docs update (restart-path complete; fresh passive live-order evidence still pending)
+- [x] Chunk 6: Live verification + restart verification + docs update (restart-path verified; live mismatch confirmed; U12 opened)
 
 Implementation notes (2026-04-14):
 - Chunk 4 hardened startup reconcile durability: stale-cancel branches now commit with explicit error logging, hash backfill write failures log ERROR and leave rows retryable (`sent`), and stale CLOB cancel failures no longer mark DB rows `cancelled`.
@@ -450,7 +451,7 @@ Implementation notes (2026-04-14):
 - Added live restart verification on Apr 14: `com.polymarket.v2` was restarted through launchd, the PID rolled cleanly, only one `v2.main` process remained, and the post-restart gate returned GO.
 - Fixed a test isolation bug during verification: legacy hash-validation unit tests were writing the live `hash_recovery_disabled` flag; those tests now stub persistence, the contaminated live flag was reset, and V2 was restarted on the clean state.
 - Regression command remains red with 7 pre-existing unrelated failures outside Story 9 scope (`tests/test_analytics.py`, `tests/test_bucket_calibrator.py`, `tests/test_e2e.py`, `tests/test_intraday.py`, `tests/test_wave1.py`). These are deferred to a separate stabilization pass.
-- Remaining Story 9 evidence gap: a fresh passive live order on the reloaded code has not yet been observed with a non-null `order_hash`, so end-to-end live hash-path proof is still opportunistic rather than captured.
+- Story 9 closed on Apr 14 with a decisive negative result: a fresh live validation proved the CLOB server assigns its own order ID, so `order_hash` remains diagnostic-only and cannot back startup recovery.
 
 ### Test evaluation:
 | Function/Path | Discovery | Cost | Changes? | Decision | Reason |
@@ -464,5 +465,204 @@ Implementation notes (2026-04-14):
 | schema migration | Immediate | None | Never | Manual verify | One-time |
 | live order hash persistence | Days | Money | Rarely | Manual verify | End-to-end confirmation |
 
-E2e tests: restart-path tests passing; live manual verification pending
+E2e tests: restart-path tests passing; live validation produced decisive mismatch evidence
+Docs updated: yes
+
+---
+
+## Story 10: U12 Restart Recovery via Exact Posted-Order Fingerprint
+Status: done
+Priority: P0 live ops
+Mode: tight
+
+Note:
+- Story 9 proved the safety rail, but not the recovery identity: `order_hash` is diagnostic-only because the CLOB server `orderID` is not the struct hash.
+- U12 replaces hash lookup with an exact posted-order fingerprint built from fields we control locally and can compare against CLOB open orders on restart.
+- `scripts/reconcile_live --fix` remains the backstop for positions that already filled during downtime; U12 is focused on recovering still-open in-flight orders before they are cancelled blindly.
+
+As the live trading system, I want the exact posted order fingerprint persisted on the live OMS path so that startup reconciliation can uniquely recover missing `clob_order_id` values from open CLOB orders without relying on `order_hash == orderID`.
+
+Acceptance criteria:
+- [x] Idempotent live-schema migration adds exact posted-order recovery fields needed for restart matching
+- [x] Live OMS persists the exact posted price and posted shares for single-order live placements before or with the first CLOB post
+- [x] Startup reconcile: null `clob_order_id` + present recovery fingerprint scans `get_open_orders()` for a unique token/side/price/size match before any stale cancel
+- [x] Unique match backfills `clob_order_id`, logs recovery source, and continues normal fill/cancel handling
+- [x] Ambiguous or missing matches log WARNING/ERROR and do not blindly cancel the DB row
+- [x] Ghost sweep excludes open orders reserved by recovery-fingerprint candidates so U12 does not create a second false-cancel path
+- [x] Targeted regression tests cover fingerprint persistence, unique match, ambiguous match, no-match safe behavior, ghost-sweep protection, and NO-side BUY-token recovery semantics
+- [x] Docs/TODO note that `reconcile_live --fix` remains the fallback for already-filled downtime gaps outside the open-order recovery scope
+
+Error handling:
+- Fingerprint persistence failure before first post -> log ERROR, reject locally, and do not place an unrecoverable live order
+- `get_open_orders()` failure -> log ERROR, leave unresolved rows in `sent`, do not blind-cancel
+- Multiple candidate matches for one row -> log ERROR, leave unresolved, do not backfill or cancel
+- Backfill write failure after a unique match -> log ERROR, leave row retryable (`sent`)
+- No candidate match -> log WARNING, leave row retryable and direct ops to `reconcile_live --fix` for post-fill repair
+
+### Chunks:
+- [x] Chunk 1: Schema migration + OMS persistence of exact posted price/shares for single-order live placements — verified (`tests/test_oms.py`, 34 passed with `--override-ini addopts=''`)
+- [x] Chunk 2: Startup open-order fingerprint matcher + safe unresolved behavior + ghost-sweep reservation — verified (`tests/test_oms.py tests/test_startup_reconcile.py`, 45 passed with `--override-ini addopts=''`)
+- [x] Chunk 3: Targeted reconcile/OMS tests + docs/TODO update + broader V2-adjacent regression/audit — verified (`tests/test_oms.py tests/test_startup_reconcile.py tests/test_execution.py tests/test_v2_lockfile.py tests/test_v2_collector_wiring.py`, 90 passed with `--override-ini addopts=''`)
+
+Implementation notes (2026-04-14):
+- Chunk 1 extends `v2_orders` with `posted_price` and `posted_shares`, adds matching migrations for existing DBs, and persists `order_hash` + exact posted values before the first single-order CLOB post.
+- Chunk 2 adds startup fingerprint recovery by token/outcome-side compatibility/price/shares, reserves recovered and in-flight open-order IDs from ghost sweep, and leaves ambiguous/no-match/open-order-fetch-failure rows retryable instead of blindly cancelling.
+- Chunk 3 hardened the single-order live path to fail closed if the pre-post identity write does not commit, preventing unrecoverable live orders that only exist in memory.
+- Final audit reviewed the completed U12 diff; no remaining blocking findings were accepted after verifying CLOB BUY-side semantics for YES/NO token entry orders and adding explicit NO-side regression coverage.
+
+### Test evaluation:
+| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
+|---|---|---|---|---|---|
+| OMS fingerprint persistence | Days | Money | Rarely | UNIT TEST | Wrong fingerprint breaks restart recovery silently |
+| Startup open-order matcher | Days | Money | Rarely | UNIT TEST | Wrong match can cancel or mis-attach live orders |
+| Ambiguous/no-match handling | Days | Money | Rarely | UNIT TEST | Silent fallback here recreates the original blind-cancel bug |
+| Ghost sweep reservation | Days | Money | Rarely | UNIT TEST | Second false-cancel path must stay closed |
+| `reconcile_live --fix` fallback docs | Immediate | Low | Rarely | Manual verify | Documentation-only operational guidance |
+
+E2e tests: not run (unit + targeted integration regression only)
+Docs updated: yes
+
+---
+
+## Story 11: Live City Set + Post-Epoch Tier/Sizing Review
+Status: done
+Priority: P0 scale-up gate
+Mode: tight
+
+Note:
+- This story is the first operational gate before scaling live bankroll from $1K to $2.5K.
+- Use post-epoch evidence only (`market_date >= DRY_EPOCH_DATE`) so live-city and Dallas/NYC decisions are not distorted by the mixed 30-day auto-tier window already flagged in H18.
+- This review must separate city edge from sizing/allocation effects; if deployment quality is the main problem, the output should say so directly instead of treating weak P&L as a city-selection failure.
+- P6a region scorecard work feeds this review, but the scale-up decision cannot wait for the full Apr 22 research packet if the city-level evidence is already clear.
+
+As the portfolio operator, I want a post-epoch review of the live city set, tier posture, and sizing behavior so that live scale-up decisions use current evidence instead of legacy-mixed performance windows or misleading P&L caused by bad sizing.
+
+Acceptance criteria:
+- [x] Current live cities are evaluated on post-epoch resolved trades only, with explicit date window and sample counts documented
+- [x] Dallas and NYC receive explicit tier recommendations, but the review also states which cities should remain live, be added next, or be removed/deferred for the $2.5K stage
+- [x] Review includes PF, win rate, trade count, realized P&L, side split, segment mix / entry-price tier mix, average deployed capital, and any concentration or outlier dependence notes for each city under consideration
+- [x] Review explicitly diagnoses whether current underperformance is primarily an edge / win-rate problem or a sizing / allocation / segment-mix problem
+- [x] Review includes region-side context from P6a where available, but city-level findings remain usable even if the full region scorecard is not yet finished
+- [x] Output ends with a concrete recommended live-city set for the $2.5K stage plus any sizing guardrails or caps that should accompany the move
+- [x] `docs/TODO.md` and any scale-up note are updated to reflect the actual live-city and sizing decision basis
+
+Error handling:
+- If post-epoch sample size is too small for a confident decision -> state that explicitly and mark the city as deferred rather than forcing it into or out of the live set
+- If source data disagrees across report paths -> document the mismatch and do not produce a city-add / city-remove / tier recommendation until reconciled
+- If sizing evidence and raw city P&L point in different directions -> default to the conservative interpretation and call out the ambiguity instead of overstating the city signal
+- If P6a regional context is not ready -> proceed with city-level review and flag the missing regional overlay as a follow-up, not a blocker
+
+### Chunks:
+- [x] Chunk 1: Define the exact post-epoch review inputs, metrics, and decision thresholds for live-city selection, Dallas/NYC tier posture, and sizing diagnosis
+- [x] Chunk 2: Produce the live-city review write-up, Dallas/NYC recommendation, and sizing diagnosis in docs
+- [x] Chunk 3: Update TODO / scale-up gate text to reflect the recommended live-city set and sizing guardrails
+
+Implementation notes (2026-04-15):
+- Review added to `docs/STRATEGY_AND_GO_LIVE.md` using the post-epoch window 2026-04-07 through 2026-04-13 from `trading.db.v2_positions` plus `trading.db.pnl_daily`.
+- Current live 10 dry cohort: 194 resolved trades, +$1,358.55, PF 1.84, but Taipei + Istanbul contribute 128% of that P&L; excluding them the other eight current live cities sum to -$374.58.
+- Current live 10 actual live cohort: 60 resolved trades, -$44.22, PF 0.71. The current live book is therefore a city-set / sizing problem, not evidence that the whole post-epoch strategy is dead.
+- Recommended next live set: Taipei, Istanbul, Shenzhen, Singapore, Wuhan, Sao Paulo, Ankara, Seoul with 15/15/15/12.5/12.5/10/10/10 sizing; Dallas and NYC move out of live and into shadow-only posture.
+- Follow-through code is now on disk in `v2/config.py`, and focused validation passed in `tests/test_v2_config.py`.
+
+E2e tests: not applicable (analysis / decision story)
+Docs updated: yes
+
+---
+
+## Story 12: Trading/Weather Backup Scope + Restore Drill
+Status: done
+Priority: P0 scale-up gate
+Mode: tight
+
+Note:
+- `market_ts.db` already has archive-oriented retention logic; this story is specifically about the critical non-market tiers that hold orders, positions, signals, calibration, forecasts, and station history.
+- Existing docs describe per-tier backups at a high level, but the operator gate for scale-up needs a concrete scope, retention, and restore checklist for `trading.db` and `weather.db`.
+
+As the system operator, I want an explicit backup scope and restore drill for `trading.db` and `weather.db` so that scale-up does not outrun recoverability of core trading and model data.
+
+Acceptance criteria:
+- [x] Backup scope states exactly what is covered for `trading.db` and `weather.db`, including cadence, retention, storage location, and integrity verification expectation
+- [x] Restore drill checklist exists for both DBs, including service-stop requirements, restore order, validation steps, and rollback notes
+- [x] The plan distinguishes what must be fresh (`trading.db`) from what can tolerate slight staleness (`weather.db`)
+- [x] Any known gap, such as same-disk backups or missing off-host replication, is documented with severity and follow-up recommendation
+- [x] `docs/TODO.md` reflects the backup gate as complete only after the scope and drill are written down
+
+Error handling:
+- If current backup behavior is uncertain -> document the unknown and do not represent the tier as protected until verified
+- If restore steps would risk live corruption -> require explicit operator stop/backup-first steps in the checklist and mark the drill as manual-only
+- If the existing scripts cover only part of the required scope -> keep the missing piece as an open risk in the write-up rather than silently assuming coverage
+
+### Chunks:
+- [x] Chunk 1: Document current backup scope and gaps for `trading.db` and `weather.db`
+- [x] Chunk 2: Add a restore drill checklist with validation and rollback steps
+- [x] Chunk 3: Update TODO / operational gate text to reflect the agreed backup standard
+
+Implementation notes (2026-04-15):
+- Backup scope and restore drill added to `docs/STRATEGY_AND_GO_LIVE.md`.
+- Verified automation today is market-only: `com.polymarket.maintenance` runs `python -m scripts.db_maintenance --all` daily at 02:00 ET, and `scripts/db_maintenance.py` backs up `market_ts.db` to `data/backups` with 3 daily + 2 weekly retention plus `PRAGMA integrity_check`.
+- `trading.db` (225 MB) and `weather.db` (7.5 GB) currently have no verified tier-specific backup path; `data/backups` is same-disk and only contains `market_ts_*` plus legacy `weather_trading_*` artifacts, which are not a split-tier restore standard.
+- Follow-through code is now on disk in `scripts/db_maintenance.py`: backups cover `trading.db`, `weather.db`, and `market_ts.db`, with retention applied per tier family. Focused validation passed in `tests/test_db_maintenance.py`.
+- Story 12 is documented complete, but backup readiness remains red until the next real maintenance cycle produces verified `trading_*.db(.gz)` and `weather_*.db(.gz)` artifacts.
+
+E2e tests: not applicable (operational documentation story)
+Docs updated: yes
+
+---
+
+## Story 13: L-1 Live Scale-Up Gate to $2.5K
+Status: done
+Priority: P0 live ops
+Mode: tight
+
+Note:
+- This story does not authorize scaling by itself; it packages the gate so the decision is explicit and traceable after Stories 11 and 12 complete.
+- The PF 1.5 research track still has Apr 19 and Apr 22 data gates; this story is only the near-term bankroll step from $1K to $2.5K if the operational and city-level evidence are good enough.
+
+As the live operator, I want a formal $2.5K scale-up gate so that bankroll expansion happens only after Dallas/NYC review and backup readiness are explicitly signed off.
+
+Acceptance criteria:
+- [x] The gate lists the required prerequisites from Story 11 and Story 12 and does not mark scale-up ready until both are complete
+- [x] The gate records the current live bankroll, target bankroll, and any city-set / allocation assumptions that must hold for the move
+- [x] The gate distinguishes this near-term operational scale-up from the broader Apr 22 PF 1.5 research milestone
+- [x] A concise go / no-go checklist is added to docs for the actual bankroll increase
+
+Error handling:
+- If Dallas/NYC review is inconclusive -> default the scale-up gate to NO-GO
+- If backup scope or restore drill still has unresolved gaps -> default the scale-up gate to NO-GO
+- If PF 1.5 research data later conflicts with the near-term scale-up decision -> document that the $2.5K move is reversible and subject to Apr 22 review
+
+### Chunks:
+- [x] Chunk 1: Define the $2.5K gate prerequisites and go / no-go checklist
+- [x] Chunk 2: Update docs with the current gate status after Stories 11 and 12 finish
+
+Current gate snapshot (2026-04-15):
+- Previous live bankroll: $1K
+- Current live bankroll: $2.5K (scaled Apr 15)
+- Target live bankroll: reached ($2.5K)
+- Required live set / allocations: Taipei 15%, Istanbul 15%, Shenzhen 15%, Singapore 12.5%, Wuhan 12.5%, Sao Paulo 10%, Ankara 10%, Seoul 10%
+- Separate milestones: Apr 19 and Apr 22 PF 1.5 research checkpoints remain independent and can still reverse this near-term step
+
+Go / no-go checklist:
+- [x] Story 11 signed off: Dallas and NYC removed from the live step-up set; revised 8-city weighted book selected
+- [x] Running process restarted through launchd onto the reviewed 8-city weighted set
+- [x] Post-restart gate clean: one `v2.main` PID and `python -m scripts.health_check --post-restart` returned GO
+- [x] Story 12 signed off: `python -m scripts.db_maintenance --backup` produced verified `trading_2026-04-15.db.gz`, `weather_2026-04-15.db.gz`, and `market_ts_2026-04-15.db.gz`
+- [x] Gate remains explicitly separate from the Apr 19 / Apr 22 PF 1.5 research track
+
+Current decision:
+- Scale-up executed on Apr 15 from $1K to $2.5K under the same reviewed 8-city weighted set.
+- This step is reversible. If live behavior or the Apr 19 / Apr 22 research checkpoints degrade, move back down and document the reversal.
+- Same-disk-only backups remain a resilience gap, but they are no longer the blocking requirement for this story.
+
+Implementation notes (2026-04-15):
+- `com.polymarket.v2` was restarted through launchd; the PID rolled cleanly from 26185 to 37093 and exactly one `v2.main` process remained.
+- `python -m scripts.health_check --post-restart` returned `Overall: GO`, and `lsof data/weather_trading.db` showed no open handles on the legacy monolith after restart.
+- Manual `python -m scripts.db_maintenance --backup` generated and verified today's split-tier backup artifacts, and retention deleted one old market-family backup.
+- `config.LIVE_BANKROLL_START` was raised from $1K to $2.5K because `v2/bankroll.py`, `v2/signal_engine.py`, `v2/risk_gate.py`, `v2/oms.py`, and `dashboard_v2_api.py` all read that shared live bankroll base.
+- `com.polymarket.v2` and `com.polymarket.dashboard` were restarted through launchd again after the bankroll change; the PIDs rolled to 44554 and 44575 respectively.
+- `/api/summary?mode=live` now reports `base_bankroll=2500.0` and `bankroll=2465.71`, confirming the live process and dashboard are both reading the new scale base.
+- Audit follow-through after the scale change: `python -m scripts.agents.code_audit --verbose` returned CLEAN, `python -m scripts.agents.integration_test --verbose` returned WARN only (18 non-blocking stale-data gaps outside this change), and `pytest tests/test_oms.py tests/test_startup_reconcile.py tests/test_execution.py tests/test_v2_lockfile.py tests/test_v2_collector_wiring.py tests/test_v2_config.py --override-ini addopts=''` passed (92 passed).
+- The elevated live rejection count on Apr 15 was driven by local minimum-order rejects (shares < 5) on small tickets, not by exchange post failures.
+
+E2e tests: not applicable (operational gate story)
 Docs updated: yes

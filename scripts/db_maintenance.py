@@ -1,7 +1,7 @@
 """DB Maintenance — tier-aware archive, backup, integrity checks.
 
 Targets the split-tier databases via db_router (H10 refactor).
-Market tier (market_ts.db) is the primary maintenance target.
+Archive/check focus on the market tier; verified backups cover all active tiers.
 
 Usage:
     python -m scripts.db_maintenance --archive        # Archive old data + VACUUM
@@ -32,9 +32,24 @@ log = logging.getLogger(__name__)
 # H10: Route to active split-tier DBs, not legacy monolith.
 MARKET_DB_PATH = get_path("market")
 TRADING_DB_PATH = get_path("trading")
+WEATHER_DB_PATH = get_path("weather")
 DATA_DIR = os.path.dirname(MARKET_DB_PATH)
 ARCHIVE_DIR = os.path.join(DATA_DIR, "archive")
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+
+BACKUP_TARGETS: dict[str, dict[str, str]] = {
+    "trading": {"db_path": TRADING_DB_PATH, "prefix": "trading"},
+    "weather": {"db_path": WEATHER_DB_PATH, "prefix": "weather"},
+    "market": {"db_path": MARKET_DB_PATH, "prefix": "market_ts"},
+}
+
+# Legacy weather_trading_* files were monolithic copies of what is now the market
+# tier. Keep cleaning them up alongside market_ts_* until they age out.
+BACKUP_RETENTION_FAMILIES: dict[str, tuple[str, ...]] = {
+    "trading": ("trading",),
+    "weather": ("weather",),
+    "market": ("market_ts", "weather_trading"),
+}
 
 # ── Market-tier archival config ──────────────────────────────
 # table → (date_column, retention_days, mode)
@@ -105,7 +120,7 @@ def archive_table(
 
 def _archive_full(
     conn: sqlite3.Connection,
-    db_path: str,
+    _db_path: str,
     table: str,
     date_col: str,
     cutoff: str,
@@ -138,7 +153,7 @@ def _archive_full(
 
 def _archive_compact(
     conn: sqlite3.Connection,
-    db_path: str,
+    _db_path: str,
     table: str,
     date_col: str,
     cutoff: str,
@@ -426,18 +441,17 @@ def run_archive(dry_run: bool = False) -> list[dict]:
 # ── Backup ────────────────────────────────────────────────────
 
 
-def run_backup(compress: bool = True) -> dict:
-    """Create verified backup of market_ts.db with optional gzip compression.
+def _backup_target(db_path: str, prefix: str, compress: bool = True) -> dict:
+    """Create verified backup of one DB tier with optional gzip compression.
 
     Args:
         compress: If True, gzip the backup after creation + verification.
     """
-    import gzip as gzip_mod
     import shutil
 
     os.makedirs(BACKUP_DIR, exist_ok=True)
     today = datetime.now().strftime("%Y-%m-%d")
-    backup_path = os.path.join(BACKUP_DIR, f"market_ts_{today}.db")
+    backup_path = os.path.join(BACKUP_DIR, f"{prefix}_{today}.db")
     gz_path = backup_path + ".gz"
 
     # Check if backup already exists
@@ -448,10 +462,10 @@ def run_backup(compress: bool = True) -> dict:
         log.info("Backup already exists for today: %s", backup_path)
         return {"status": "exists", "path": backup_path}
 
-    log.info("Creating backup: %s (source: %s)", backup_path, MARKET_DB_PATH)
+    log.info("Creating backup: %s (source: %s)", backup_path, db_path)
     t0 = time.time()
 
-    src = sqlite3.connect(MARKET_DB_PATH)
+    src = sqlite3.connect(db_path)
     dst = sqlite3.connect(backup_path)
     try:
         src.backup(dst)
@@ -468,7 +482,7 @@ def run_backup(compress: bool = True) -> dict:
     try:
         result = verify_conn.execute("PRAGMA integrity_check").fetchone()[0]
         integrity_ok = result == "ok"
-    except Exception:
+    except sqlite3.DatabaseError:
         integrity_ok = False
     finally:
         verify_conn.close()
@@ -487,7 +501,7 @@ def run_backup(compress: bool = True) -> dict:
         t1 = time.time()
         try:
             with open(backup_path, "rb") as f_in:
-                with gzip_mod.open(gz_path, "wb", compresslevel=6) as f_out:
+                with gzip.open(gz_path, "wb", compresslevel=6) as f_out:
                     shutil.copyfileobj(f_in, f_out, length=16 * 1024 * 1024)
             gz_size_mb = os.path.getsize(gz_path) / (1024 * 1024)
             ratio = gz_size_mb / size_mb * 100 if size_mb > 0 else 0
@@ -505,14 +519,11 @@ def run_backup(compress: bool = True) -> dict:
                     os.remove(sc)
             final_path = gz_path
             size_mb = gz_size_mb
-        except Exception:
+        except OSError:
             log.exception("Gzip compression failed — keeping uncompressed backup")
             if os.path.exists(gz_path):
                 os.remove(gz_path)
             final_path = backup_path
-
-    # Retention cleanup (handles both old weather_trading_* and new market_ts_* names)
-    _cleanup_backups()
 
     return {
         "status": "ok",
@@ -523,58 +534,72 @@ def run_backup(compress: bool = True) -> dict:
     }
 
 
-def _cleanup_backups():
-    """Keep DAILY_BACKUPS_KEEP most recent + WEEKLY_BACKUPS_KEEP weekly (Sundays).
+def run_backup(compress: bool = True) -> dict:
+    """Create verified backups of all active DB tiers with optional gzip compression."""
+    results = {}
+    overall_status = "ok"
 
-    Handles both legacy weather_trading_* and new market_ts_* naming.
-    """
-    patterns = [
-        "market_ts_*.db",
-        "market_ts_*.db.gz",
-        "weather_trading_*.db",
-        "weather_trading_*.db.gz",
-    ]
+    for tier, target in BACKUP_TARGETS.items():
+        result = _backup_target(target["db_path"], target["prefix"], compress=compress)
+        results[tier] = result
+        if result["status"] not in {"ok", "exists"}:
+            overall_status = "error"
+
+    # Retention cleanup runs once after all tier copies are handled.
+    _cleanup_backups()
+    return {"status": overall_status, "targets": results}
+
+
+def _cleanup_backups():
+    """Keep DAILY_BACKUPS_KEEP most recent + WEEKLY_BACKUPS_KEEP weekly per tier family."""
+    total_deleted = 0
+    total_kept = 0
+
+    for family, prefixes in BACKUP_RETENTION_FAMILIES.items():
+        deleted, kept = _cleanup_backup_family(family, prefixes)
+        total_deleted += deleted
+        total_kept += kept
+
+    if total_deleted:
+        log.info("Backup retention: deleted %d old backups, kept %d", total_deleted, total_kept)
+
+
+def _cleanup_backup_family(family: str, prefixes: tuple[str, ...]) -> tuple[int, int]:
     all_backups = []
 
-    for pattern in patterns:
-        for path in sorted(Path(BACKUP_DIR).glob(pattern), reverse=True):
-            try:
-                # Extract date from either naming convention
-                name = path.name
-                for prefix in ["market_ts_", "weather_trading_"]:
-                    if name.startswith(prefix):
-                        date_str = name.replace(prefix, "").replace(".db.gz", "").replace(".db", "")
-                        break
-                dt = datetime.strptime(date_str, "%Y-%m-%d")
-                is_gz = name.endswith(".gz")
-                all_backups.append((path, dt, is_gz))
-            except (ValueError, UnboundLocalError):
-                continue
+    for prefix_rank, prefix in enumerate(reversed(prefixes), start=1):
+        for pattern in (f"{prefix}_*.db", f"{prefix}_*.db.gz"):
+            for path in sorted(Path(BACKUP_DIR).glob(pattern), reverse=True):
+                try:
+                    name = path.name
+                    if not name.startswith(f"{prefix}_"):
+                        continue
+                    date_str = (
+                        name.replace(f"{prefix}_", "").replace(".db.gz", "").replace(".db", "")
+                    )
+                    dt = datetime.strptime(date_str, "%Y-%m-%d")
+                    is_gz = name.endswith(".gz")
+                    all_backups.append((path, dt, prefix_rank, is_gz))
+                except ValueError:
+                    continue
 
-    # Sort by date descending, then prefer: market_ts > weather_trading, compressed > raw
-    def _sort_key(item):
-        path, dt, is_gz = item
-        is_new_name = 1 if path.name.startswith("market_ts_") else 0
-        return (dt, is_new_name, is_gz)
+    all_backups.sort(key=lambda item: (item[1], item[2], item[3]), reverse=True)
 
-    all_backups.sort(key=_sort_key, reverse=True)
-
-    # Deduplicate: same date → keep the first (best) entry, delete others
     seen_dates = set()
     unique_backups = []
-    for path, dt, is_gz in all_backups:
+    for path, dt, prefix_rank, is_gz in all_backups:
         date_key = dt.date()
         if date_key in seen_dates:
             _delete_backup_files(path)
             continue
         seen_dates.add(date_key)
-        unique_backups.append((path, dt, is_gz))
+        unique_backups.append((path, dt, prefix_rank, is_gz))
 
     keep = set()
     daily_kept = 0
     weekly_kept = 0
 
-    for path, dt, _ in unique_backups:
+    for path, dt, _, _ in unique_backups:
         is_sunday = dt.weekday() == 6
         if daily_kept < DAILY_BACKUPS_KEEP:
             keep.add(path)
@@ -584,13 +609,16 @@ def _cleanup_backups():
             weekly_kept += 1
 
     deleted = 0
-    for path, _, _ in unique_backups:
+    for path, _, _, _ in unique_backups:
         if path not in keep:
             _delete_backup_files(path)
             deleted += 1
 
     if deleted:
-        log.info("Backup retention: deleted %d old backups, kept %d", deleted, len(keep))
+        log.info(
+            "Backup retention (%s): deleted %d old backups, kept %d", family, deleted, len(keep)
+        )
+    return deleted, len(keep)
 
 
 def _delete_backup_files(path: Path):
@@ -685,12 +713,18 @@ def main():
 
     args = sys.argv[1:]
 
-    log.info("DB maintenance targeting: %s", MARKET_DB_PATH)
+    log.info("DB maintenance targeting market archive/check: %s", MARKET_DB_PATH)
+    log.info(
+        "DB maintenance backup targets: trading=%s weather=%s market=%s",
+        TRADING_DB_PATH,
+        WEATHER_DB_PATH,
+        MARKET_DB_PATH,
+    )
 
     dry_run = "--dry-run" in args
 
     if "--all" in args or not args:
-        print("=== DB Maintenance — Market Tier ===\n")
+        print("=== DB Maintenance — Tiered Run ===\n")
 
         # 1. Check (read-only — safe in dry-run)
         print("── Integrity Check ──")
@@ -704,7 +738,9 @@ def main():
             print("\n── Backup ── (skipped in dry-run)")
         else:
             print("\n── Backup ──")
-            run_backup()
+            backup_results = run_backup()
+            for tier, result in backup_results["targets"].items():
+                print(f"  {tier}: {result['status']} → {result.get('path', '-')}")
 
         # 3. Archive
         print("\n── Archive ──")
@@ -726,8 +762,10 @@ def main():
     elif "--backup" in args:
         result = run_backup()
         print(f"  Status: {result['status']}")
-        if result.get("path"):
-            print(f"  Path: {result['path']}")
+        for tier, target_result in result["targets"].items():
+            print(f"  {tier}: {target_result['status']}")
+            if target_result.get("path"):
+                print(f"    Path: {target_result['path']}")
 
     elif "--archive" in args:
         results = run_archive(dry_run=dry_run)

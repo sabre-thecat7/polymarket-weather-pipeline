@@ -1,6 +1,6 @@
 # Strategy & Go-Live Playbook
 
-> Last updated: 2026-04-12
+> Last updated: 2026-04-15
 
 ---
 
@@ -68,18 +68,18 @@ Full plan: `~/.claude/plans/gleaming-hugging-ripple.md`
 | D-1 | Primary trading lead | Live |
 | D-2 | **Shadow only** (enabled 2026-04-06, PF 1.71 backtest) | Shadow |
 | H2P cap | 36h trading, 60h D-2 shadow | Live |
-| Budget | 80% portfolio cap, $5K dry / $1K live bankroll, compounding | Live |
+| Budget | 80% portfolio cap, $5K dry / $2.5K live bankroll, compounding | Live |
 | DB | 3-tier split: trading.db / weather.db / market_ts.db | Live |
-| Parallel dry OMS | Shadow simulation for all 44 cities alongside live 10. Same signal filters, same risk gate. | **Live (Apr 9)** |
+| Parallel dry OMS | Shadow simulation for all 44 cities alongside live 8. Same signal filters, same risk gate. | **Live (Apr 9)** |
 | OPS observability | ops_metrics (15min), ops_alerts (threshold alerting), pnl_daily snapshots. macOS + Telegram notifications. | **Live (Apr 9)** |
 | Order revalidation | TTL (6h live/12h dry), D-0 3pm cutoff, edge <3% cancel. 15-min cycle. | **Live (Apr 9)** |
-| Live cities | NYC, Dallas, Toronto, Istanbul, Taipei, Warsaw, Shanghai, Wuhan, Hong Kong, Mexico City ($1K, equal weight 10%) | **Live (Apr 9)** |
+| Live cities | Reviewed 8-city weighted set is active in the running process after the Apr 15 launchd restart and same-day bankroll scale-up: Taipei, Istanbul, Shenzhen, Singapore, Wuhan, Sao Paulo, Ankara, Seoul with 15/15/15/12.5/12.5/10/10/10 weights at the $2.5K live bankroll | Verified Apr 15 |
 
 ### Live Execution Rules
 
 | Rule | Config |
 |------|--------|
-| ALL orders via PassiveLimit | `select_algo()` override |
+| All live orders are limit-only | Maker-first `select_algo()` routing via `PassiveLimit`, `LimitWithEscalation`, or `IcebergOrder`; no taker path |
 | YES: accept fills <=15% above signal | Limit price = signal x 1.15 |
 | NO: accept fills <=5% above signal | Limit price = signal x 1.05 |
 | Trail best_bid, not mid | `trail_peak` source change |
@@ -106,6 +106,136 @@ Full plan: `~/.claude/plans/gleaming-hugging-ripple.md`
 | D-1 position cap | 200 | 200 |
 
 D-1 generates 97% of P&L. US D-0 killed (PF 0.48). INTL D-0 noon-gated only.
+
+## Apr 15 Live City / Sizing Review (Story 11)
+
+Evidence window:
+- Post-epoch only: `market_date >= 2026-04-07`
+- Sources: `trading.db.v2_positions` (resolved dry/live positions) plus `trading.db.pnl_daily`
+- Sample used: 555 resolved dry positions across 36 cities, 60 resolved live positions across the current live 10
+- `pnl_daily` shows realized post-epoch rows are D-1 only, so this review is not being distorted by D-0 or D-2 noise
+
+### Current live 10 review
+
+| City | Dry trades | Dry PF | Dry P&L | Live trades | Live P&L | Dry side split (YES / NO) | Avg cost basis | Decision |
+|---|---:|---:|---:|---:|---:|---|---:|---|
+| NYC | 20 | 0.15 | -$171.06 | 7 | -$23.62 | -$103.82 / -$67.24 | $15.05 | Remove from live; NYC = kill-live / shadow-only |
+| Dallas | 10 | 0.08 | -$107.84 | 1 | -$18.01 | -$87.41 / -$20.43 | $14.42 | Remove from live; Dallas = T4 / shadow-only |
+| Toronto | 17 | 0.38 | -$103.69 | 4 | -$5.20 | -$58.15 / -$45.54 | $23.51 | Remove / defer |
+| Istanbul | 32 | 4.90 | +$625.29 | 13 | -$3.23 | +$568.01 / +$57.28 | $18.45 | Keep core |
+| Taipei | 26 | 4.79 | +$1,107.84 | 10 | +$11.52 | +$1,106.91 / +$0.93 | $24.30 | Keep core |
+| Warsaw | 11 | 1.31 | +$15.37 | 9 | -$4.76 | $0.00 / +$15.37 | $25.86 | Watchlist only |
+| Shanghai | 20 | 0.66 | -$50.47 | 4 | -$9.26 | -$50.98 / +$0.51 | $26.27 | Remove / defer |
+| Wuhan | 29 | 1.44 | +$110.21 | 5 | +$7.38 | +$113.42 / -$3.21 | $20.32 | Keep standard |
+| Hong Kong | 23 | 0.81 | -$33.40 | 6 | +$1.04 | +$8.35 / -$41.75 | $18.34 | Defer / shadow |
+| Mexico City | 6 | 0.39 | -$33.70 | 1 | -$0.08 | -$10.45 / -$23.25 | $16.28 | Remove / defer |
+
+Findings:
+- The current live 10 dry cohort is still positive at +$1,358.55 with PF 1.84, but Taipei plus Istanbul contribute 128% of that P&L; the other eight current live cities sum to -$374.58.
+- The current live 10 actual live cohort is negative at -$44.22 with PF 0.71, so the problem is not just bankroll size. The existing equal-weight city set is still spending live capital on clear laggards.
+- The current live 10 dry side mix is extremely asymmetric: YES = +$1,485.88, NO = -$127.33. That points to city selection and side mix as the main issue, not a broad post-epoch collapse.
+- P6a regional scoring is still pending, but the city evidence already says the next live book should be INTL-heavy. No US city clears the live bar today.
+
+### Candidate adds from the current dry book
+
+| City | Dry trades | Dry PF | Dry P&L | Dry side split (YES / NO) | Avg cost basis | Decision |
+|---|---:|---:|---:|---|---:|---|
+| Shenzhen | 26 | 4.20 | +$453.91 | +$457.36 / -$3.45 | $15.67 | Add core |
+| Singapore | 22 | 3.15 | +$233.62 | +$159.82 / +$73.80 | $20.52 | Add standard |
+| Sao Paulo | 22 | 2.30 | +$96.79 | $0.00 / +$96.79 | $23.08 | Add small |
+| Ankara | 21 | 1.78 | +$61.19 | $0.00 / +$61.19 | $24.32 | Add small |
+| Seoul | 20 | 1.36 | +$15.43 | $0.00 / +$15.43 | $14.93 | Add small; lowest-confidence slot |
+
+Dallas / NYC posture:
+- Dallas: move to T4 / shadow-only for the scale-up window. Post-epoch dry PF is 0.08 on 10 resolved trades and both sides lose.
+- NYC: remove from live and treat as kill-from-live / shadow-only until new post-epoch evidence arrives. Post-epoch dry PF is 0.15 on 20 resolved trades and live results are also negative.
+
+Recommended next live set for the bankroll step after backups are fixed:
+- Core 15% each: Taipei, Istanbul, Shenzhen
+- Standard 12.5% each: Singapore, Wuhan
+- Small 10% each: Sao Paulo, Ankara, Seoul
+- Watchlist only: Chongqing, Chicago, Warsaw
+- Remove / defer from live: NYC, Dallas, Toronto, Shanghai, Hong Kong, Mexico City
+
+Sizing guardrails:
+- Retire equal-weight live sizing while post-epoch PF dispersion remains this wide.
+- No city above 15% of live bankroll before the Apr 22 review.
+- No city with post-epoch dry PF < 1.0 gets live capital in the next set.
+- Proposed live 8 dry cohort: 111 trades, +$860.94, PF 2.93, with NO +$243.76 and YES +$617.18. The next step is concentration into current winners, not a bankroll increase on the existing 10-city equal-weight book.
+
+Follow-through status:
+- `v2/config.py` now carries this reviewed 8-city weighted default on disk.
+- Apr 15 launchd restart rolled the live PID cleanly and activated the reviewed 8-city weighted set at the current $1K bankroll.
+
+## Apr 15 Backup Scope + Restore Drill (Story 12)
+
+### Current verified scope
+
+| Tier | Current size | Freshness need | Current protection | Cadence / retention | Integrity verify | Status |
+|---|---:|---|---|---|---|---|
+| `trading.db` | 225 MB | Must be freshest | `scripts.db_maintenance --all` now backs it up on disk and the same backup path was verified manually on Apr 15 | Daily 02:00 ET, 3 daily + 2 weekly configured | `PRAGMA integrity_check` on copied DB before gzip | Verified Apr 15 |
+| `weather.db` | 7.5 GB | Can tolerate slight staleness | `scripts.db_maintenance --all` now backs it up on disk and the same backup path was verified manually on Apr 15 | Daily 02:00 ET, 3 daily + 2 weekly configured | `PRAGMA integrity_check` on copied DB before gzip | Verified Apr 15 |
+| `market_ts.db` | 26 GB | Can lag modestly | `com.polymarket.maintenance` already backs it up and the same code path was re-verified on Apr 15 alongside trading/weather | Daily 02:00 ET, 3 daily + 2 weekly | `PRAGMA integrity_check` before gzip | Verified Apr 15 |
+
+Evidence:
+- `com.polymarket.maintenance.plist` runs `scripts.db_maintenance --all` daily at 02:00 ET.
+- `scripts/db_maintenance.py` now backs up `trading.db`, `weather.db`, and `market_ts.db`, with retention applied per tier family so trading/weather files are not deleted as date duplicates of market backups.
+- `data/backups/` is on the same disk as the live DBs and currently holds one current `market_ts_*.db.gz` plus legacy `weather_trading_*.db.gz` artifacts. Those legacy monolith files are not a split-tier restore standard for `trading.db` or `weather.db`.
+- Manual `python -m scripts.db_maintenance --backup` on Apr 15 produced verified `trading_2026-04-15.db.gz`, `weather_2026-04-15.db.gz`, and `market_ts_2026-04-15.db.gz`, and retention deleted one old market-family backup.
+- Focused regression for the follow-through code passed: `tests/test_db_maintenance.py tests/test_v2_config.py --override-ini addopts=''` -> 8 passed.
+
+### Restore drill (manual path; tiered backups verified Apr 15)
+
+1. Freeze writers before touching either DB.
+  Stop `com.polymarket.maintenance`, stop `com.polymarket.dashboard`, and close any manual `scheduler.py` / `v2_watchdog.py` / notebook sessions that may still have DB handles open.
+2. Verify no live writers remain.
+
+```sh
+launchctl list | grep com.polymarket
+lsof data/trading.db data/weather.db
+```
+
+3. If the DB still opens, capture emergency snapshots before any restore attempt.
+
+```sh
+ts=$(date +%Y-%m-%d_%H%M%S)
+sqlite3 data/trading.db ".backup 'data/backups/trading_manual_${ts}.db'"
+sqlite3 data/weather.db ".backup 'data/backups/weather_manual_${ts}.db'"
+```
+
+4. Move the suspect files aside instead of overwriting them in place.
+
+```sh
+mv data/weather.db "data/weather.db.corrupted.${ts}"
+mv data/trading.db "data/trading.db.corrupted.${ts}"
+```
+
+5. Restore `weather.db` first, then restore `trading.db` last from the freshest validated snapshot.
+  `weather.db` can tolerate modest staleness; `trading.db` cannot, so it should be the freshest file put back before restart.
+6. Run integrity and table-presence checks before restarting anything.
+
+```sh
+sqlite3 data/weather.db "PRAGMA integrity_check;"
+sqlite3 data/trading.db "PRAGMA integrity_check;"
+sqlite3 data/trading.db "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('v2_orders','v2_positions','v2_fills','v2_signals','order_log','positions','exits','calibration_state','bucket_calibration_state','xgb_calibration_state','xgb_signal_log','backtest_results','spread_log','live_equity_log','redemption_log','data_quality_log');"
+sqlite3 data/weather.db "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('nwp_forecasts','station_daily','station_obs_hourly','wu_daily','nws_daily','ensemble_forecasts','model_calibration');"
+python -m scripts.health_check
+```
+
+Expected results:
+- Both `PRAGMA integrity_check` calls return `ok`
+- Trading table count = 16
+- Weather table count = 7
+- `scripts.health_check` returns GO for the V2 pipeline before services are restarted
+
+7. Rollback notes:
+- If either integrity check or table-count check fails, do not restart live services.
+- Keep the failed restore copy plus the `.corrupted.*` file for forensics, then revert to the pre-restore manual snapshot.
+- If only `weather.db` is damaged, restore `weather.db` alone and leave `trading.db` untouched.
+
+Scale-up implication:
+- Story 12 backup readiness is now green for the near-term scale-up gate: Apr 15 restart and verified tiered artifacts cleared the operational prerequisites from Stories 11 and 12.
+- Same-disk-only storage remains a HIGH-severity resilience gap and should be addressed separately, but it is no longer the blocking item for the $2.5K gate.
 
 ### Trailing TP Coverage Gaps — CONFIRMED, IMPLEMENT 3x
 

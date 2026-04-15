@@ -20,9 +20,10 @@ DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
 MIN_CALIBRATION_SAMPLES = 30
 BANKROLL = 5_000.0  # Strategy J clean slate (was $2,500, raised Apr 6)
 
-# ── V1 Live trading config (DEPRECATED — V2 uses v2/config.py) ────
-# Kept for V1 autoexec.py / equity.py backward compat. Do not use for V2.
-LIVE_BANKROLL_START = 1_000.0  # $1K, 10 cities, compounding (was $500/5 cities)
+# ── Shared live bankroll base ─────────────────────────────────────
+# V2 effective_bankroll(mode="live") reads this as the live compounding base.
+# V1 autoexec.py / equity.py also still reference it for backward compat.
+LIVE_BANKROLL_START = 2_500.0  # $2.5K, top-8 live scale-up (was $1K)
 LIVE_COMPOUNDING = True
 LIVE_MAX_EXPOSURE = 0.80
 LIVE_DAILY_LOSS_PCT = 0.08

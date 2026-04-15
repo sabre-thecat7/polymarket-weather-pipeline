@@ -107,6 +107,7 @@ async def _reconcile_clob_on_startup(exchange):
     3. Create positions for any fills found
     4. Cancel remaining unfilled CLOB orders (stale)
     """
+    import math
     from datetime import datetime, timezone
 
     from db_router import get_conn
@@ -125,6 +126,96 @@ async def _reconcile_clob_on_startup(exchange):
             log.warning(
                 "Startup reconcile: hash-based recovery disabled by persisted mismatch state"
             )
+
+        def _coerce_float(value):
+            try:
+                if value in (None, ""):
+                    return None
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        def _extract_open_order_id(open_order: dict) -> str | None:
+            order_id = open_order.get("id") or open_order.get("orderID")
+            return str(order_id) if order_id else None
+
+        def _extract_open_order_token_id(open_order: dict) -> str | None:
+            token_id = (
+                open_order.get("asset_id")
+                or open_order.get("assetId")
+                or open_order.get("token_id")
+                or open_order.get("tokenID")
+                or open_order.get("tokenId")
+                or open_order.get("clob_token_id")
+            )
+            return str(token_id) if token_id else None
+
+        def _extract_open_order_side(open_order: dict) -> str | None:
+            side = open_order.get("side") or open_order.get("side_type")
+            if side is None:
+                return None
+            return str(side).strip().upper()
+
+        def _normalize_open_orders(open_orders: list[dict]) -> list[dict]:
+            normalized = []
+            for open_order in open_orders or []:
+                order_id = _extract_open_order_id(open_order)
+                if not order_id:
+                    continue
+                normalized.append(
+                    {
+                        "id": order_id,
+                        "token_id": _extract_open_order_token_id(open_order),
+                        "side": _extract_open_order_side(open_order),
+                        "price": _coerce_float(
+                            open_order.get("price")
+                            or open_order.get("limit_price")
+                            or open_order.get("limitPrice")
+                        ),
+                        "shares": _coerce_float(
+                            open_order.get("original_size")
+                            or open_order.get("originalSize")
+                            or open_order.get("size")
+                            or open_order.get("quantity")
+                        ),
+                    }
+                )
+            return normalized
+
+        def _sides_compatible(order_side: str, open_order_side: str | None) -> bool:
+            if not open_order_side:
+                return True
+            # V2 stores the outcome side (YES/NO), while live entry orders buy the
+            # corresponding token on the CLOB. BUY/BID is therefore compatible with
+            # both YES and NO outcome rows during startup recovery.
+            if open_order_side in {"BUY", "BID"}:
+                return True
+            return open_order_side == str(order_side).strip().upper()
+
+        def _find_fingerprint_matches(
+            token_id: str,
+            side: str,
+            posted_price: float,
+            posted_shares: float,
+            normalized_open_orders: list[dict],
+            reserved_ids: set[str],
+        ) -> list[dict]:
+            matches = []
+            for open_order in normalized_open_orders:
+                if open_order["id"] in reserved_ids:
+                    continue
+                if open_order.get("token_id") != token_id:
+                    continue
+                if not _sides_compatible(side, open_order.get("side")):
+                    continue
+                if open_order.get("price") is None or open_order.get("shares") is None:
+                    continue
+                if not math.isclose(open_order["price"], posted_price, abs_tol=1e-6):
+                    continue
+                if not math.isclose(open_order["shares"], posted_shares, abs_tol=1e-6):
+                    continue
+                matches.append(open_order)
+            return matches
 
         def _persist_stale_cancel(
             order_id: int, reason: str, order_hash: str | None = None
@@ -162,11 +253,20 @@ async def _reconcile_clob_on_startup(exchange):
                     )
                 return False
 
+        open_orders_error = False
+        normalized_open_orders = []
+        try:
+            normalized_open_orders = _normalize_open_orders(await exchange.get_open_orders())
+        except Exception:
+            open_orders_error = True
+            log.exception("Startup reconcile: failed to fetch open orders for fingerprint recovery")
+
         # Step 1: Find DB orders that may have CLOB orders we lost track of
         orphans = conn.execute(
             """SELECT id, clob_order_id, city, market_date, bucket, side, price,
                       size_usd, shares, edge, signal_source, condition_id,
-                      clob_token_id, lead_hours, status, order_hash
+                      clob_token_id, lead_hours, status, order_hash,
+                      posted_price, posted_shares
             FROM v2_orders
             WHERE mode = 'live' AND status IN ('new', 'sent', 'acked', 'partial')"""
         ).fetchall()
@@ -180,42 +280,66 @@ async def _reconcile_clob_on_startup(exchange):
         fills_found = 0
         cancelled_stale = 0
         hash_recovered = 0
+        reserved_open_order_ids: set[str] = set()
 
         for row in orphans:
             order_id = row[0]
             clob_oid = row[1]
             order_hash = row[15] if len(row) > 15 else None
+            posted_price = row[16] if len(row) > 16 else None
+            posted_shares = row[17] if len(row) > 17 else None
             prefetched_status = None
 
             if not clob_oid:
-                # Story 9: if order_hash is present, try CLOB lookup before cancelling.
-                # The order may have landed despite the process dying before ACK.
-                if order_hash:
-                    if hash_recovery_disabled:
-                        if _persist_stale_cancel(order_id, "hash_recovery_disabled", order_hash):
-                            cancelled_stale += 1
-                        continue
-                    try:
-                        prefetched_status = await exchange.get_order(order_hash)
-                    except Exception:
-                        log.exception(
-                            "Startup reconcile: hash lookup failed for order %d hash=%s — cancelling",
+                has_recovery_fingerprint = (
+                    bool(row[12])
+                    and bool(row[5])
+                    and posted_price is not None
+                    and posted_shares is not None
+                )
+
+                if has_recovery_fingerprint:
+                    if open_orders_error:
+                        log.error(
+                            "Startup reconcile: fingerprint scan unavailable for order %d token=%s price=%.3f shares=%.6f — leaving sent",
                             order_id,
-                            order_hash[:16] if order_hash else "?",
+                            row[12],
+                            posted_price,
+                            posted_shares,
                         )
-                        if _persist_stale_cancel(order_id, "hash_lookup_exception", order_hash):
-                            cancelled_stale += 1
                         continue
 
-                    if not prefetched_status:
-                        # Hash not found on CLOB — order never landed. Cancel as stale.
-                        if _persist_stale_cancel(order_id, "hash_not_found", order_hash):
-                            cancelled_stale += 1
+                    matches = _find_fingerprint_matches(
+                        row[12],
+                        row[5],
+                        float(posted_price),
+                        float(posted_shares),
+                        normalized_open_orders,
+                        reserved_open_order_ids,
+                    )
+                    if not matches:
+                        log.warning(
+                            "Startup reconcile: no fingerprint match for order %d token=%s price=%.3f shares=%.6f — leaving sent; use reconcile_live --fix if fills landed during downtime",
+                            order_id,
+                            row[12],
+                            posted_price,
+                            posted_shares,
+                        )
                         continue
 
-                    # Hash found on CLOB — backfill clob_order_id and continue
-                    # normal fill/cancel handling below.
-                    clob_oid = order_hash
+                    reserved_open_order_ids.update(match["id"] for match in matches)
+                    if len(matches) > 1:
+                        log.error(
+                            "Startup reconcile: ambiguous fingerprint match for order %d token=%s price=%.3f shares=%.6f (%d candidates) — leaving sent",
+                            order_id,
+                            row[12],
+                            posted_price,
+                            posted_shares,
+                            len(matches),
+                        )
+                        continue
+
+                    clob_oid = matches[0]["id"]
                     try:
                         now = datetime.now(timezone.utc).isoformat()
                         conn.execute(
@@ -223,25 +347,82 @@ async def _reconcile_clob_on_startup(exchange):
                             [clob_oid, now, order_id],
                         )
                         conn.commit()
-                        hash_recovered += 1
                         log.warning(
-                            "Startup reconcile: HASH RECOVERY — order %d recovered via hash=%s",
+                            "Startup reconcile: FINGERPRINT RECOVERY — order %d recovered via open order %s token=%s price=%.3f shares=%.6f",
                             order_id,
-                            order_hash[:16],
+                            clob_oid,
+                            row[12],
+                            posted_price,
+                            posted_shares,
                         )
                     except Exception:
-                        # Keep the order retryable (sent) if backfill write fails.
                         log.exception(
-                            "Startup reconcile: hash found but clob_order_id backfill failed for order %d hash=%s — leaving sent",
+                            "Startup reconcile: fingerprint match found but clob_order_id backfill failed for order %d token=%s — leaving sent",
                             order_id,
-                            order_hash[:16],
+                            row[12],
                         )
                         continue
-                else:
-                    # No clob_order_id AND no order_hash — legacy row. Cancel as stale.
-                    if _persist_stale_cancel(order_id, "legacy_no_id_no_hash"):
-                        cancelled_stale += 1
-                    continue
+
+                if not clob_oid:
+                    # Story 9: if order_hash is present, try CLOB lookup before cancelling.
+                    # The order may have landed despite the process dying before ACK.
+                    if order_hash:
+                        if hash_recovery_disabled:
+                            if _persist_stale_cancel(
+                                order_id, "hash_recovery_disabled", order_hash
+                            ):
+                                cancelled_stale += 1
+                            continue
+                        try:
+                            prefetched_status = await exchange.get_order(order_hash)
+                        except Exception:
+                            log.exception(
+                                "Startup reconcile: hash lookup failed for order %d hash=%s — cancelling",
+                                order_id,
+                                order_hash[:16] if order_hash else "?",
+                            )
+                            if _persist_stale_cancel(order_id, "hash_lookup_exception", order_hash):
+                                cancelled_stale += 1
+                            continue
+
+                        if not prefetched_status:
+                            # Hash not found on CLOB — order never landed. Cancel as stale.
+                            if _persist_stale_cancel(order_id, "hash_not_found", order_hash):
+                                cancelled_stale += 1
+                            continue
+
+                        # Hash found on CLOB — backfill clob_order_id and continue
+                        # normal fill/cancel handling below.
+                        clob_oid = order_hash
+                        try:
+                            now = datetime.now(timezone.utc).isoformat()
+                            conn.execute(
+                                "UPDATE v2_orders SET clob_order_id = ?, updated_at = ? WHERE id = ?",
+                                [clob_oid, now, order_id],
+                            )
+                            conn.commit()
+                            hash_recovered += 1
+                            log.warning(
+                                "Startup reconcile: HASH RECOVERY — order %d recovered via hash=%s",
+                                order_id,
+                                order_hash[:16],
+                            )
+                        except Exception:
+                            # Keep the order retryable (sent) if backfill write fails.
+                            log.exception(
+                                "Startup reconcile: hash found but clob_order_id backfill failed for order %d hash=%s — leaving sent",
+                                order_id,
+                                order_hash[:16],
+                            )
+                            continue
+                    else:
+                        # No clob_order_id AND no order_hash — legacy row. Cancel as stale.
+                        if _persist_stale_cancel(order_id, "legacy_no_id_no_hash"):
+                            cancelled_stale += 1
+                        continue
+
+            if clob_oid:
+                reserved_open_order_ids.add(str(clob_oid))
 
             # Poll CLOB for this order's status
             try:
@@ -333,9 +514,11 @@ async def _reconcile_clob_on_startup(exchange):
         # Step 2: Cancel any CLOB orders we don't know about (ghost prevention)
         # Story 9: match against both clob_order_id AND order_hash to avoid
         # cancelling orders that were placed via hash-tracked path.
+        # U12: reserve fingerprint candidates so unresolved recovery rows are not
+        # falsely swept as ghosts.
         try:
-            open_orders = await exchange.get_open_orders()
             known_ids = set()
+            known_ids.update(reserved_open_order_ids)
             for r in conn.execute(
                 """SELECT clob_order_id, order_hash FROM v2_orders
                 WHERE mode = 'live' AND status IN ('sent', 'acked', 'partial')"""
@@ -345,8 +528,8 @@ async def _reconcile_clob_on_startup(exchange):
                 if r[1]:
                     known_ids.add(r[1])
             ghost_ids = []
-            for o in open_orders or []:
-                oid = o.get("id", o.get("orderID", ""))
+            for o in normalized_open_orders:
+                oid = o.get("id", "")
                 if oid and oid not in known_ids:
                     ghost_ids.append(oid)
             if ghost_ids:

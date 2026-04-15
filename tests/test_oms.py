@@ -122,14 +122,20 @@ class TestDryModeSafety:
         assert result["mode"] == "dry"
 
     def test_live_mode_calls_exchange(self):
-        """OMS in live mode MUST call exchange.place_order()."""
+        """OMS single-order live path must create and post a signed order directly."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
         mock_exchange = MagicMock()
-        mock_exchange.place_order = AsyncMock(return_value={"orderID": "test-order-123"})
-        # LimitWithEscalation awaits get_order/cancel_order after placing
-        mock_exchange.get_order = AsyncMock(return_value={"size_matched": "30"})
-        mock_exchange.cancel_order = AsyncMock()
+        mock_exchange.place_order = AsyncMock()
+        mock_exchange.create_signed_order = MagicMock(
+            return_value={
+                "signed_order": object(),
+                "order_hash": "0xtesthash123",
+                "rounded_price": 0.60,
+                "shares": 50.0,
+            }
+        )
+        mock_exchange.post_signed_order = AsyncMock(return_value={"orderID": "test-order-123"})
 
         from v2.oms import OMS
 
@@ -140,7 +146,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 2,
-            "city": "NYC",
+            "city": "Taipei",
             "market_date": "2099-01-02",
             "bucket": f"test_live_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -154,21 +160,40 @@ class TestDryModeSafety:
             "clob_token_id": "token_abc",
         }
 
+        class DummyPassiveAlgo:
+            name = "passive_limit"
+
+            async def execute(self, exchange, order, bid, ask, book_depth=0):
+                del exchange, order, bid, ask, book_depth
+                return {
+                    "algo": self.name,
+                    "target_price": 0.60,
+                    "chunks": 1,
+                    "clob_response": None,
+                }
+
         async def _run():
             with (
+                patch("v2.execution.select_algo", return_value=DummyPassiveAlgo()),
+                patch.object(oms, "_is_trade_enabled", return_value=True),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999),
                 patch.object(oms, "_update_order_status"),
                 patch.object(oms, "_update_order_acked"),
+                patch.object(oms, "_persist_pre_post_order_identity", return_value=True),
+                patch.object(oms, "_validate_order_hash"),
+                patch.object(oms, "_insert_fill"),
             ):
                 result = await oms.on_signal(signal)
-            # C2: live orders are fire-and-forget — give event loop time to run
-            await asyncio.sleep(0.1)
-            return result
+                # C2: live orders are fire-and-forget — give event loop time to run
+                await asyncio.sleep(0.1)
+                return result
 
         result = asyncio.run(_run())
 
-        mock_exchange.place_order.assert_called_once()
+        mock_exchange.place_order.assert_not_called()
+        mock_exchange.create_signed_order.assert_called_once_with("token_abc", "NO", 0.60, 30.0)
+        mock_exchange.post_signed_order.assert_awaited_once()
         assert result is not None
         # C2: status is 'new' immediately (fire-and-forget hasn't completed yet)
         assert result["mode"] == "live"
@@ -851,3 +876,183 @@ class TestLiveOrderSkipHandling:
         mock_update_status.assert_any_call(order["id"], OrderState.SENT)
         mock_update_status.assert_any_call(order["id"], OrderState.REJECTED)
         assert order["status"] == OrderState.REJECTED.value
+
+
+class TestPrePostOrderIdentity:
+    def test_schema_includes_posted_identity_columns(self, tmp_path):
+        """U12 Chunk 1: OMS schema should expose posted identity fields on new DBs."""
+        import sqlite3
+        from unittest.mock import patch
+
+        from v2.oms import OMS
+
+        db_path = str(tmp_path / "u12_pre_post_identity.db")
+
+        def _conn(*_args, **_kwargs):
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                OMS(mode="live")
+
+        conn = _conn()
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+        conn.close()
+
+        assert "order_hash" in cols
+        assert "posted_price" in cols
+        assert "posted_shares" in cols
+
+    @pytest.mark.asyncio
+    async def test_single_order_path_persists_identity_before_post(self):
+        """U12 Chunk 1: persist exact posted price/shares before the first CLOB post."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        class DummyPassiveAlgo:
+            name = "passive_limit"
+
+            async def execute(self, exchange, order, bid, ask, book_depth=0):
+                del exchange, order, bid, ask, book_depth
+                return {
+                    "algo": self.name,
+                    "target_price": 0.41,
+                    "chunks": 1,
+                    "clob_response": None,
+                }
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        exchange = MagicMock()
+        exchange.create_signed_order = MagicMock(
+            return_value={
+                "signed_order": object(),
+                "order_hash": "0xprepost123",
+                "rounded_price": 0.41,
+                "shares": 24.3902439024,
+            }
+        )
+        events = []
+
+        async def _post_signed_order(*args, **kwargs):
+            events.append(("post", kwargs["price"], kwargs["size"]))
+            return {"orderID": "clob-123"}
+
+        exchange.post_signed_order = AsyncMock(side_effect=_post_signed_order)
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=exchange)
+
+        order = {
+            "id": 902,
+            "city": "Taipei",
+            "market_date": "2099-01-01",
+            "bucket": "31°C",
+            "side": "YES",
+            "price": 0.40,
+            "size_usd": 10.0,
+            "clob_token_id": "token-902",
+            "bid": 0.10,
+            "ask": 0.50,
+            "status": OrderState.NEW.value,
+        }
+
+        def _persist(order_id, order_hash, posted_price, posted_shares):
+            events.append(("persist", order_id, order_hash, posted_price, posted_shares))
+            return True
+
+        with patch("v2.execution.select_algo", return_value=DummyPassiveAlgo()):
+            with (
+                patch.object(
+                    oms,
+                    "_persist_pre_post_order_identity",
+                    side_effect=_persist,
+                ) as mock_persist,
+                patch.object(oms, "_update_order_status"),
+                patch.object(oms, "_update_order_acked"),
+                patch.object(oms, "_validate_order_hash"),
+            ):
+                await oms._place_live_order(order)
+
+        mock_persist.assert_called_once_with(902, "0xprepost123", 0.41, 24.3902439024)
+        assert events[0][0] == "persist"
+        assert events[1][0] == "post"
+        assert order["order_hash"] == "0xprepost123"
+        assert order["posted_price"] == pytest.approx(0.41)
+        assert order["posted_shares"] == pytest.approx(24.3902439024)
+
+    @pytest.mark.asyncio
+    async def test_single_order_path_rejects_when_identity_persist_fails(self):
+        """U12: do not post a live order if restart recovery identity was not persisted."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        class DummyPassiveAlgo:
+            name = "passive_limit"
+
+            async def execute(self, exchange, order, bid, ask, book_depth=0):
+                del exchange, order, bid, ask, book_depth
+                return {
+                    "algo": self.name,
+                    "target_price": 0.41,
+                    "chunks": 1,
+                    "clob_response": None,
+                }
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        exchange = MagicMock()
+        exchange.create_signed_order = MagicMock(
+            return_value={
+                "signed_order": object(),
+                "order_hash": "0xprepost124",
+                "rounded_price": 0.41,
+                "shares": 24.3902439024,
+            }
+        )
+        exchange.post_signed_order = AsyncMock()
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=exchange)
+
+        order = {
+            "id": 903,
+            "city": "Taipei",
+            "market_date": "2099-01-01",
+            "bucket": "31°C",
+            "side": "YES",
+            "price": 0.40,
+            "size_usd": 10.0,
+            "clob_token_id": "token-903",
+            "bid": 0.10,
+            "ask": 0.50,
+            "status": OrderState.NEW.value,
+        }
+
+        with patch("v2.execution.select_algo", return_value=DummyPassiveAlgo()):
+            with (
+                patch.object(
+                    oms,
+                    "_persist_pre_post_order_identity",
+                    return_value=False,
+                ) as mock_persist,
+                patch.object(oms, "_update_order_status") as mock_update_status,
+                patch.object(oms, "_update_order_acked"),
+                patch.object(oms, "_validate_order_hash"),
+            ):
+                await oms._place_live_order(order)
+
+        mock_persist.assert_called_once_with(903, "0xprepost124", 0.41, 24.3902439024)
+        exchange.post_signed_order.assert_not_awaited()
+        mock_update_status.assert_any_call(903, OrderState.SENT)
+        mock_update_status.assert_any_call(903, OrderState.REJECTED)
+        assert order["status"] == OrderState.REJECTED.value
+        assert "order_hash" not in order
+        assert "posted_price" not in order
+        assert "posted_shares" not in order

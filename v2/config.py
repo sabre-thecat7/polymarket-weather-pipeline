@@ -63,31 +63,33 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # ── Live mode constraints ────────────────────────────────────────────
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
-# Top 10 by dry-run P&L: 3 US + 7 INTL. $1K/10 = $100/city = $12.50/signal.
+# Apr 15 Story 11 follow-through: the default live set is now the post-epoch
+# recommendation, weighted toward the current INTL winners instead of the old
+# equal-weight 10-city book.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
-_DEFAULT_LIVE_CITIES = {
-    # US (3)
-    "NYC",  # +$31 dry PnL, 49% WR — NO grind
-    "Dallas",  # -$4 dry PnL, 48% WR — NO grind
-    "Toronto",  # +$70 dry PnL, 61% WR — steady
-    # INTL (7)
-    "Istanbul",  # +$678 dry PnL, 62% WR — top performer
-    "Taipei",  # +$313 dry PnL, 70% WR — strong
-    "Wuhan",  # +$288 dry PnL, 69% WR — strong
-    "Shanghai",  # +$280 dry PnL, 69% WR — strong
-    "Hong Kong",  # +$251 dry PnL, 61% WR — strong
-    "Mexico City",  # +$96 dry PnL, 76% WR — highest WR
-    "Warsaw",  # -$13 dry PnL, 72% WR — high WR, small neg
+_DEFAULT_LIVE_ALLOCATIONS = {
+    "Taipei": 0.15,  # post-epoch core
+    "Istanbul": 0.15,  # post-epoch core
+    "Shenzhen": 0.15,  # add core
+    "Singapore": 0.125,  # add standard
+    "Wuhan": 0.125,  # keep standard
+    "Sao Paulo": 0.10,  # add small
+    "Ankara": 0.10,  # add small
+    "Seoul": 0.10,  # add small / lowest-confidence slot
 }
+_DEFAULT_LIVE_CITIES = set(_DEFAULT_LIVE_ALLOCATIONS)
 V2_LIVE_CITIES: set[str] = (
     {c.strip() for c in _live_cities_env.split(",") if c.strip()}
     if _live_cities_env
     else _DEFAULT_LIVE_CITIES
 )
-# Equal-weight allocations for live cities (computed from actual live set, not default)
-V2_LIVE_ALLOCATIONS: dict[str, float] = {
-    c: 1.0 / max(len(V2_LIVE_CITIES), 1) for c in V2_LIVE_CITIES
-}
+# Default live mode uses the reviewed weighted set above. An env override falls
+# back to equal weights across the explicit override set.
+V2_LIVE_ALLOCATIONS: dict[str, float] = (
+    {c: 1.0 / max(len(V2_LIVE_CITIES), 1) for c in V2_LIVE_CITIES}
+    if _live_cities_env
+    else dict(_DEFAULT_LIVE_ALLOCATIONS)
+)
 # Max lead hours for live (D-1 only = 24h, D-0+D-1 = 48h)
 V2_LIVE_MAX_LEAD_HOURS = int(os.environ.get("V2_LIVE_MAX_LEAD_HOURS", "36"))
 
