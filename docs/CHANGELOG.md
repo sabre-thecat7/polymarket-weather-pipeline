@@ -4,6 +4,30 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-15] — U12 Restart Recovery Complete + Scale-Up Gate Refresh
+
+### U12 exact posted-order fingerprint recovery is complete
+- Replaced dead hash-based restart recovery with exact posted-order fingerprint matching for still-open in-flight orders.
+- `v2/oms.py` now persists `order_hash`, `posted_price`, and `posted_shares` before the first single-order live post and rejects locally if that identity write does not commit.
+- `v2/main.py` now scans startup open orders and matches by token, outcome-side compatibility, exact posted price, and exact posted shares before any stale cancel.
+- Unique startup matches backfill `clob_order_id`; ambiguous matches, missing matches, and open-order fetch failures leave rows retryable in `sent` instead of blindly cancelling.
+- Ghost sweep now reserves recovered and already-processed open-order IDs so restart recovery does not create a second false-cancel path.
+- `python -m scripts.reconcile_live --fix` remains the fallback for already-filled downtime gaps outside the open-order recovery scope.
+
+### Tests and verification
+- Added U12 coverage in `tests/test_oms.py` for pre-post identity persistence and the fail-closed path when identity persistence fails before post.
+- Expanded `tests/test_startup_reconcile.py` for unique-match, ambiguous-match, no-match, open-order-fetch-failure, ghost-sweep protection, and NO-side BUY-token recovery semantics.
+- Final targeted/broader regression bundle passed: `tests/test_oms.py tests/test_startup_reconcile.py tests/test_execution.py tests/test_v2_lockfile.py tests/test_v2_collector_wiring.py` -> **90 passed**.
+- Live restart verified Apr 15 00:15 UTC: clean PID roll, single process, post-restart
+  health gate GO. 2 stale orders cancelled (existing acked, unfilled). Fingerprint recovery
+  not exercised (no eligible rows — both had clob_order_id already).
+- Identity persistence path not yet observed live: 89% of live orders route to
+  `limit_escalation`, not `passive_limit`. Awaiting a wide-spread order to trigger the
+  single-order path. Code-covered by 90 tests including fail-closed case.
+
+### Planning docs refreshed
+- `docs/TODO.md` now marks U12 done and promotes the Apr 15 operator queue: Dallas/NYC tier review, `trading.db` + `weather.db` backup scope, then the $2.5K live scale-up gate.
+
 ## [2026-04-14d] — U11 + P1c-a + H17 Operational Hardening
 
 ### CRITICAL: hash_struct() != CLOB orderID (confirmed Apr 14)
