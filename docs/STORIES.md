@@ -423,7 +423,8 @@ Acceptance criteria:
 - [x] Rollout validation: V2_HASH_VALIDATION_COUNT=5, hash recovery enabled while mismatch==0
 - [x] First mismatch: log ERROR, disable hash-based recovery for running process, preserve clob_order_id path
 - [x] Regression tests for hash, recovery, backfill, ghost sweep, mismatch disable, legacy null-hash
-- [ ] Manual verify: migration, hash persisted on live order, restart reconciliation uses hash
+- [x] Manual verify: controlled launchd restart leaves exactly one V2 PID and post-restart gate GO
+- [ ] Manual verify: observe a post-deploy passive live order row with non-null `order_hash` and trusted hash validation on the reloaded code
 
 Error handling:
 - hash_struct() failure → log ERROR, leave order_hash null, continue current flow
@@ -439,16 +440,17 @@ Error handling:
 - [x] Chunk 3: Rollout validation gate + mismatch metric + in-process disable switch
 - [x] Chunk 4: Startup reconciliation + ghost sweep hash-aware recovery + backfill
 - [x] Chunk 5: Targeted unit and regression tests
-- [ ] Chunk 6: Live verification + restart verification + docs update (restart-path + docs complete; live env verify pending)
+- [ ] Chunk 6: Live verification + restart verification + docs update (restart-path complete; fresh passive live-order evidence still pending)
 
 Implementation notes (2026-04-14):
 - Chunk 4 hardened startup reconcile durability: stale-cancel branches now commit with explicit error logging, hash backfill write failures log ERROR and leave rows retryable (`sent`), and stale CLOB cancel failures no longer mark DB rows `cancelled`.
 - Chunk 4 ghost sweep now matches against both `clob_order_id` and `order_hash` while including `sent` status to protect hash-tracked in-flight rows.
 - Chunk 5 added dedicated reconcile tests in `tests/test_startup_reconcile.py` covering hash-not-found cancel persistence, backfill-commit failure retryability, legacy null-hash behavior, and ghost sweep ID matching.
-- Final audit baseline: `code_audit` is clean; `integration_test` is warning-only (`72 pass, 20 warn, 0 fail`); `health_check.py` shows V2 process running with fresh heartbeat and healthy collectors.
-- Regression command remains red with 8 pre-existing unrelated failures outside Story 9 scope (`tests/test_analytics.py`, `tests/test_bucket_calibrator.py`, `tests/test_e2e.py`, `tests/test_intraday.py`, `tests/test_sigma_calibrator.py`, `tests/test_wave1.py`). These are deferred to a separate stabilization pass.
-- Remaining Story 9 operational gaps: manual live verification is still pending, so hash-based recovery is not yet proven end-to-end against the live CLOB.
-- Remaining Story 9 operational gaps: hash-trust disable state is process-local and resets on restart; startup reconcile currently has no persisted cross-process kill-switch after a mismatch.
+- Added cross-process runtime-state persistence in `v2/runtime_state.py`; mismatch disable now survives restart and startup reconcile honors the persisted flag before any hash lookup.
+- Added live restart verification on Apr 14: `com.polymarket.v2` was restarted through launchd, the PID rolled cleanly, only one `v2.main` process remained, and the post-restart gate returned GO.
+- Fixed a test isolation bug during verification: legacy hash-validation unit tests were writing the live `hash_recovery_disabled` flag; those tests now stub persistence, the contaminated live flag was reset, and V2 was restarted on the clean state.
+- Regression command remains red with 7 pre-existing unrelated failures outside Story 9 scope (`tests/test_analytics.py`, `tests/test_bucket_calibrator.py`, `tests/test_e2e.py`, `tests/test_intraday.py`, `tests/test_wave1.py`). These are deferred to a separate stabilization pass.
+- Remaining Story 9 evidence gap: a fresh passive live order on the reloaded code has not yet been observed with a non-null `order_hash`, so end-to-end live hash-path proof is still opportunistic rather than captured.
 
 ### Test evaluation:
 | Function/Path | Discovery | Cost | Changes? | Decision | Reason |

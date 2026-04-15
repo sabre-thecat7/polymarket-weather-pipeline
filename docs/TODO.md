@@ -10,8 +10,8 @@
 >   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
 > **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
 >   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Next**: Apr 19 guard checkpoint prep (P1c-a), alpha decay (P5), region scorecard (P6a).
-> **Ops (Apr 13)**: H10/H11/H16/U9/U10 done. Lock race + FD leak fixed. Single V2 process, FDs at 1%.
+> **Next**: Apr 19 alpha decay (P5), region scorecard (P6a), guard promotion review (P1d/P1e gate).
+> **Ops (Apr 14)**: H10/H11/H16/U9/U10/U11/H17/P1c-a done. Launchd restart verified, single V2 process confirmed, post-restart gate GO.
 
 ---
 
@@ -29,7 +29,7 @@
 | U8 | **Reconcile dedup + commit order** | Check for existing position before create, commit after success | **DONE** |
 | U9 | **Canonical MtM backend unification** | Live loss-cap path still relies on fragile ATTACH-based market_snapshots reads via trading tier. Build explicit market-tier MtM helper; dashboard redesign out of scope. | **DONE** |
 | U10 | **V2 lock file race + FD exhaustion** | O_TRUNC race allowed duplicate processes, SQLite connections leaked, FD limit exhausted → crash-loop every ~30 min since Apr 7. 149 live orders churned, 0 fills. | **DONE** |
-| U11 | **Story 9 live restart verification + persisted kill-switch** | Hash-based restart recovery is implemented, but live verification is still pending and mismatch disable does not survive a restart. | TODO |
+| U11 | **Story 9 live restart verification + persisted kill-switch** | `hash_recovery_disabled` now persists across restart, startup reconcile honors it, and the Apr 14 launchd restart was verified with exactly one V2 PID plus a GO post-restart health gate. | **DONE** |
 
 ### Restart Recovery Status (Story 9)
 
@@ -37,10 +37,11 @@ Passive-limit live orders now persist `order_hash` before the first CLOB post, s
 reconciliation can query `get_order(order_hash)` when `clob_order_id` is still null, backfill
 the ID, and continue normal fill/cancel handling.
 
-Remaining limitations:
-- Live manual verification is still pending, so the hash path is not yet proven end-to-end on the production CLOB.
-- If hash validation ever mismatches, the disable switch is process-local today and resets on restart.
+Current status:
+- Apr 14 launchd restart verified the live restart path: PID rolled cleanly, exactly one `v2.main` process remained, and `python -m scripts.health_check --post-restart` returned GO.
+- `hash_recovery_disabled` now lives in `v2_runtime_state`, so a mismatch kill-switch survives restart and startup reconcile honors it immediately.
 - Multi-step / replacement child-order paths remain on the existing `clob_order_id` recovery flow by design.
+- Fresh post-deploy passive-order evidence is still opportunistic: the current code path is test-covered, but a new passive live order with non-null `order_hash` has not yet been observed since the final restart.
 
 ## HIGH — PF 1.5 Pillars (quant-approved plan, 2026-04-12)
 
@@ -49,7 +50,7 @@ Remaining limitations:
 | P1a | P1 | **Exceedance model** — p_bucket_hit per city/hour | **DONE** | Apr 12 |
 | P1b | P1 | **FP backtest** — +$330 delta, b/c 3.91, 67% active-date | **DONE** | Apr 12 |
 | P1c | P1 | **Guard in ExitMonitor (shadow)** — frozen spec, 3 audit rounds | **SHADOW** | Apr 12 |
-| P1c-a | P1 | **Guard shadow evidence integrity** — freeze eval window, export replayable shadow data, verify restart-safe counters | TODO | Apr 19 prep |
+| P1c-a | P1 | **Guard shadow evidence integrity** — freeze eval window, export replayable shadow data, verify restart-safe counters | **DONE** | Apr 14 |
 | P1d | P1 | **XGB fitted guard feature** — logistic model on bucket-hit | BLOCKED | ~Apr 19 (needs 7d shadow) |
 | P1e | P1 | **Dedicated guard exit (execute_guard_exit)** — first-class sell | BLOCKED | OOS 70% active-date gate |
 | P3a | P3 | **NO sizing overlay** — XGB <5% up, 5-10% haircut, calibration | **DONE** | Apr 12 |
@@ -81,7 +82,7 @@ Remaining limitations:
 
 | # | Item | Why | Status |
 |---|------|-----|--------|
-| H17 | **Slippage gate blocks passive limit orders** | `select_algo()` rejects >10% slippage, but PassiveLimit doesn't cross the spread — it posts a bid and waits. 27 live orders rejected Apr 14 (Taipei 14.7%, Shanghai 38%, Dallas 25%) that should have been posted. Gate should only apply to taker/escalation algos. | TODO |
+| H17 | **Slippage gate blocks passive limit orders** | Wide-spread orders now route to `PassiveLimit` instead of being rejected, and passive skip reasons reject locally without attempting order creation. | **DONE** |
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |
 | H2 | **TP sell order tracking** | Sells untracked when TP_EXECUTE_SELLS enabled. Safe: TP disabled. | TODO (before enabling TP) |
 | H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. Brier analysis pending. | ANALYSIS |

@@ -22,6 +22,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db_router import get_conn
 from v2 import config as v2cfg
+from v2.runtime_state import (
+    HASH_RECOVERY_DISABLED_KEY,
+    ensure_runtime_state_table,
+    get_bool,
+    set_bool,
+)
 
 log = logging.getLogger(__name__)
 
@@ -197,6 +203,9 @@ class OMS:
         self._hash_mismatch_count = 0
         self._hash_recovery_enabled = True
         self._ensure_tables()
+        self._hash_recovery_enabled = not get_bool(HASH_RECOVERY_DISABLED_KEY, default=False)
+        if not self._hash_recovery_enabled:
+            log.warning("Hash recovery remains disabled by persisted mismatch state")
 
     def _is_trade_enabled(self, city: str) -> bool:
         """Check if trading is enabled for this city (dashboard toggle)."""
@@ -350,6 +359,7 @@ class OMS:
             conn.execute(_CREATE_V2_ORDERS)
             conn.execute(_CREATE_V2_FILLS)
             conn.execute(_CREATE_V2_POSITIONS)
+            ensure_runtime_state_table(conn)
             for idx in _CREATE_INDEXES:
                 conn.execute(idx)
             # Migration: add latency_ms column if missing
@@ -1002,6 +1012,19 @@ class OMS:
                     ask=ask,
                     book_depth=book_depth,
                 )
+                if exec_result.get("skipped"):
+                    transition(OrderState.SENT, OrderState.REJECTED)
+                    order["status"] = OrderState.REJECTED.value
+                    await asyncio.to_thread(
+                        self._update_order_status, order["id"], OrderState.REJECTED
+                    )
+                    log.warning(
+                        "Live order skipped (%s): %s %s",
+                        exec_result.get("skip_reason", "algo_skip"),
+                        order["city"],
+                        order["bucket"],
+                    )
+                    return
                 algo_price = exec_result.get("target_price", target_price)
 
                 # Step 2: create signed order
@@ -1117,8 +1140,6 @@ class OMS:
         If they don't match, log ERROR and disable hash-based recovery permanently.
         Once disabled, no further validation logging occurs — the decision is final.
         """
-        from v2 import config as v2cfg
-
         if not self._hash_recovery_enabled:
             # Already disabled by a prior mismatch. No further validation.
             return
@@ -1143,6 +1164,7 @@ class OMS:
         else:
             self._hash_mismatch_count += 1
             self._hash_recovery_enabled = False
+            persisted = set_bool(HASH_RECOVERY_DISABLED_KEY, True)
             log.error(
                 "Hash validation MISMATCH: order %d hash=%s != orderID=%s. "
                 "Hash-based recovery DISABLED for this process. "
@@ -1153,6 +1175,10 @@ class OMS:
                 self._hash_mismatch_count,
                 self._hash_validated_count,
             )
+            if not persisted:
+                log.error(
+                    "Hash validation MISMATCH: failed to persist disable flag; in-process disable still active"
+                )
 
     @property
     def hash_recovery_enabled(self) -> bool:

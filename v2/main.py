@@ -111,9 +111,20 @@ async def _reconcile_clob_on_startup(exchange):
 
     from db_router import get_conn
     from v2.position_manager import PositionManager
+    from v2.runtime_state import HASH_RECOVERY_DISABLED_KEY, get_bool
 
     conn = get_conn("trading")
     try:
+        hash_recovery_disabled = get_bool(
+            HASH_RECOVERY_DISABLED_KEY,
+            default=False,
+            conn=conn,
+            fail_closed_on_error=True,
+        )
+        if hash_recovery_disabled:
+            log.warning(
+                "Startup reconcile: hash-based recovery disabled by persisted mismatch state"
+            )
 
         def _persist_stale_cancel(
             order_id: int, reason: str, order_hash: str | None = None
@@ -180,6 +191,10 @@ async def _reconcile_clob_on_startup(exchange):
                 # Story 9: if order_hash is present, try CLOB lookup before cancelling.
                 # The order may have landed despite the process dying before ACK.
                 if order_hash:
+                    if hash_recovery_disabled:
+                        if _persist_stale_cancel(order_id, "hash_recovery_disabled", order_hash):
+                            cancelled_stale += 1
+                        continue
                     try:
                         prefetched_status = await exchange.get_order(order_hash)
                     except Exception:
