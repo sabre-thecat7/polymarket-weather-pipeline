@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS ops_metrics (
     clob_errors_today INTEGER,
     -- Money
     wallet_usdc REAL,
+    deployed_live REAL,
+    committed_live REAL,
+    wallet_expected_usdc REAL,
+    wallet_drift_usdc REAL,
     bankroll_live REAL,
     loss_cap_pct REAL
 )
@@ -106,6 +110,18 @@ _CREATE_OPS_INDEXES = [
 
 METRICS_INTERVAL_S = 900  # 15 minutes
 RETENTION_DAYS = 30
+_WALLET_CACHE_TTL_S = 60
+_WALLET_CACHE = {"value": None, "ts": 0.0}
+
+_OPS_METRICS_REQUIRED_COLUMNS = {
+    "wallet_usdc": "REAL",
+    "deployed_live": "REAL",
+    "committed_live": "REAL",
+    "wallet_expected_usdc": "REAL",
+    "wallet_drift_usdc": "REAL",
+    "bankroll_live": "REAL",
+    "loss_cap_pct": "REAL",
+}
 
 
 def ensure_ops_tables():
@@ -115,6 +131,7 @@ def ensure_ops_tables():
         conn = get_conn("trading")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(_CREATE_OPS_METRICS)
+        _ensure_ops_metrics_columns(conn)
         conn.execute(_CREATE_OPS_ALERTS)
         conn.execute(_CREATE_PNL_DAILY)
         for idx in _CREATE_OPS_INDEXES:
@@ -125,6 +142,31 @@ def ensure_ops_tables():
     finally:
         if conn:
             conn.close()
+
+
+def _ensure_ops_metrics_columns(conn):
+    """Backfill newly added ops_metrics columns on existing DBs."""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(ops_metrics)").fetchall()}
+    for name, col_type in _OPS_METRICS_REQUIRED_COLUMNS.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE ops_metrics ADD COLUMN {name} {col_type}")
+
+
+def _get_wallet_usdc_cached(now_ts: float) -> float | None:
+    """Fetch wallet USDC with a short cache to avoid duplicate CLOB reads."""
+    if now_ts - _WALLET_CACHE["ts"] < _WALLET_CACHE_TTL_S:
+        return _WALLET_CACHE["value"]
+
+    try:
+        from trading.redeem import _get_wallet_usdc as _raw_get_wallet_usdc
+
+        _WALLET_CACHE["value"] = _raw_get_wallet_usdc()
+    except Exception:
+        log.warning("OPS: wallet balance fetch failed", exc_info=True)
+        _WALLET_CACHE["value"] = None
+
+    _WALLET_CACHE["ts"] = now_ts
+    return _WALLET_CACHE["value"]
 
 
 # ── Metrics Collection ────────────────────────────────────────────
@@ -170,6 +212,20 @@ def _collect_db_metrics(now: datetime) -> dict:
             "SELECT mode, COUNT(*) FROM v2_positions WHERE status='open' GROUP BY mode"
         ).fetchall():
             m[f"open_positions_{mode}"] = count
+
+        m["deployed_live"] = float(
+            conn.execute(
+                "SELECT COALESCE(SUM(cost_basis), 0) FROM v2_positions WHERE status='open' AND mode='live'"
+            ).fetchone()[0]
+            or 0.0
+        )
+        m["committed_live"] = float(
+            conn.execute(
+                """SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
+                   WHERE status IN ('new', 'sent', 'acked', 'partial') AND mode='live'"""
+            ).fetchone()[0]
+            or 0.0
+        )
 
         # Daily P&L — range comparison instead of DATE() (audit Finding 11)
         for mode in ("dry", "live"):
@@ -224,6 +280,19 @@ def _collect_db_metrics(now: datetime) -> dict:
         daily_cap = effective_bankroll(mode="live") * DAILY_LOSS_CAP_PCT
         daily_loss = abs(min(m.get("daily_pnl_live", 0), 0))
         m["loss_cap_pct"] = (daily_loss / daily_cap * 100) if daily_cap > 0 else 0.0
+
+        wallet_usdc = _get_wallet_usdc_cached(now.timestamp())
+        m["wallet_usdc"] = wallet_usdc
+        if wallet_usdc is not None:
+            expected_wallet = round(
+                m["bankroll_live"] - m["deployed_live"] - m["committed_live"],
+                2,
+            )
+            m["wallet_expected_usdc"] = expected_wallet
+            m["wallet_drift_usdc"] = round(wallet_usdc - expected_wallet, 2)
+        else:
+            m["wallet_expected_usdc"] = None
+            m["wallet_drift_usdc"] = None
 
     except Exception:
         log.exception("OPS: DB metrics collection error")
@@ -331,6 +400,10 @@ async def collect_metrics(redis=None) -> dict:
 
     # Wallet USDC (cached in dashboard)
     m.setdefault("wallet_usdc", None)
+    m.setdefault("deployed_live", None)
+    m.setdefault("committed_live", None)
+    m.setdefault("wallet_expected_usdc", None)
+    m.setdefault("wallet_drift_usdc", None)
     m.setdefault("hrrr_coverage_pct", None)
     m.setdefault("task_count", None)
 
@@ -363,6 +436,10 @@ def _persist_metrics(metrics: dict):
         "avg_slippage_7d",
         "clob_errors_today",
         "wallet_usdc",
+        "deployed_live",
+        "committed_live",
+        "wallet_expected_usdc",
+        "wallet_drift_usdc",
         "bankroll_live",
         "loss_cap_pct",
     ]
@@ -444,6 +521,15 @@ _THRESHOLDS = {
         "severity": "WARNING",
         "field": "clob_errors_today",
         "check": lambda v: (v is not None and v > 20, f"{v} CLOB errors today", ""),
+    },
+    "wallet_drift_high": {
+        "severity": "WARNING",
+        "field": "wallet_drift_usdc",
+        "check": lambda v: (
+            v is not None and abs(v) > 50,
+            f"Wallet drift ${v:+.2f} vs expected cash",
+            "",
+        ),
     },
     "cumulative_pnl_negative": {
         "severity": "WARNING",

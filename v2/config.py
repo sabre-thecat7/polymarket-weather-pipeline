@@ -4,12 +4,39 @@ import os
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
+
+def _env_float(name: str, default: float) -> float:
+    """Parse float env var with safe fallback."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    """Parse int env var with safe fallback."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 # ── Redis key schema (prefix: "pm:" for polymarket) ──────────────────
 
 # HASH keys — structured state
 KEY_PRICES = "pm:prices:{token_id}"  # {yes, no, ts, city, bucket, market_date}
 KEY_OBS = "pm:obs:{city}"  # {max_so_far, latest_temp, latest_time}
 KEY_MODEL = "pm:model:{city}"  # {intercept, beta_json, gamma_json, ...}
+KEY_MODEL_AUDIT = "pm:model_audit:{city}"  # {status, publish_ok, audit_json, ...}
+KEY_MORNING_REEVAL = (
+    "pm:morning_reval:{city}:{date}"  # {status, flagged_positions, blocked_keys_json, ...}
+)
 KEY_RISK = "pm:risk:state"  # {daily_pnl, open_count, consecutive_sl}
 KEY_FORECASTS = "pm:forecasts:{city}:{date}"  # {model_name: temp, ...}
 KEY_ENSEMBLE = "pm:ensemble:{city}:{date}"  # {spread, mean, ts}
@@ -141,6 +168,41 @@ GUARD_FLOOR_HOUR = 12  # Hard floor: never fire before 12h local
 GUARD_EV_MARGIN = 0.030  # Fitted from replay — exit_ev must exceed hold_ev by this
 GUARD_EXIT_SLIPPAGE = 0.02  # 2% assumed slippage on guard exit sells
 GUARD_OBS_MAX_AGE_S = 7200  # Skip guard if Redis obs > 2h stale
+
+# ── Story 14: INTL OLS NO runtime guardrails ─────────────────────────
+# Block NO on severe model-vs-panel divergence, and require XGB confirmation
+# when available. Designed as a live runtime safety layer (no retrain needed).
+INTL_OLS_NO_DIVERGENCE_BLOCK_C = _env_float("V2_INTL_OLS_NO_DIVERGENCE_BLOCK_C", 3.0)
+INTL_OLS_NO_DIVERGENCE_MIN_MODELS = max(1, _env_int("V2_INTL_OLS_NO_DIVERGENCE_MIN_MODELS", 5))
+INTL_OLS_NO_XGB_CONFIRM_EDGE = _env_float("V2_INTL_OLS_NO_XGB_CONFIRM_EDGE", -0.03)
+INTL_OLS_NO_XGB_FAIL_OPEN = os.environ.get("V2_INTL_OLS_NO_XGB_FAIL_OPEN", "true").lower() == "true"
+
+# ── Story 17: carried INTL morning re-evaluation ───────────────────
+# Forecast-driven pre-noon check for carried INTL NO positions.
+# On divergence breach, block new adds for affected city/date/bucket pairs
+# and emit operator-visible flags. This is log/block only (no auto-exit).
+MORNING_REEVAL_ENABLED = os.environ.get("V2_MORNING_REEVAL_ENABLED", "true").lower() == "true"
+MORNING_REEVAL_BLOCK_HOUR_LOCAL = max(
+    0,
+    min(23, _env_int("V2_MORNING_REEVAL_BLOCK_HOUR_LOCAL", 12)),
+)
+MORNING_REEVAL_DEBOUNCE_S = max(30, _env_int("V2_MORNING_REEVAL_DEBOUNCE_S", 300))
+MORNING_REEVAL_MAX_FORECAST_AGE_S = max(
+    900,
+    _env_int("V2_MORNING_REEVAL_MAX_FORECAST_AGE_S", 14400),
+)
+
+# ── Story 16: model publish pathology audit ─────────────────────────
+# Publish guardrails for model pathologies (effective weights + behavior).
+# If any check fails, publish is blocked and last-good model state is kept.
+MODEL_AUDIT_ENABLED = os.environ.get("V2_MODEL_AUDIT_ENABLED", "true").lower() == "true"
+MODEL_AUDIT_MIN_WORST_WEIGHT = _env_float("V2_MODEL_AUDIT_MIN_WORST_WEIGHT", -1.5)
+MODEL_AUDIT_MAX_NEGATIVE_WEIGHTS = max(0, _env_int("V2_MODEL_AUDIT_MAX_NEGATIVE_WEIGHTS", 8))
+MODEL_AUDIT_MAX_EVAL_ROWS = max(20, _env_int("V2_MODEL_AUDIT_MAX_EVAL_ROWS", 180))
+MODEL_AUDIT_MIN_PANEL_MODELS = max(1, _env_int("V2_MODEL_AUDIT_MIN_PANEL_MODELS", 3))
+MODEL_AUDIT_PANEL_P95_MAX_C = _env_float("V2_MODEL_AUDIT_PANEL_P95_MAX_C", 3.0)
+MODEL_AUDIT_PANEL_P95_MAX_F = _env_float("V2_MODEL_AUDIT_PANEL_P95_MAX_F", 5.0)
+MODEL_AUDIT_PANEL_OVER_BLOCK_MAX_PCT = _env_float("V2_MODEL_AUDIT_PANEL_OVER_BLOCK_MAX_PCT", 40.0)
 
 # ── Polymarket CLOB websocket ────────────────────────────────────────
 

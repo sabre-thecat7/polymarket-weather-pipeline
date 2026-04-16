@@ -18,6 +18,7 @@ Noise filters (P1-P6):
 """
 
 import asyncio
+import json
 import logging
 import os
 import sqlite3
@@ -142,6 +143,17 @@ def _sizing_multiplier(
     return max(0.1, min(1.1, mult))
 
 
+def _panel_snapshot_stats(city: str, forecasts_f: dict[str, float]) -> tuple[float | None, int]:
+    """Return panel mean and model count for a city forecast snapshot."""
+    city_models = config.CITIES.get(city, {}).get("nwp_models", [])
+    values = [forecasts_f[m] for m in city_models if m in forecasts_f]
+    if not values:
+        values = list(forecasts_f.values())
+    if not values:
+        return None, 0
+    return (sum(values) / len(values)), len(values)
+
+
 # Schema for v2_signals table
 _CREATE_V2_SIGNALS = """
 CREATE TABLE IF NOT EXISTS v2_signals (
@@ -158,6 +170,12 @@ CREATE TABLE IF NOT EXISTS v2_signals (
     kelly REAL,
     size_usd REAL,
     posterior_mean REAL,
+    likelihood_mean REAL,
+    panel_mean REAL,
+    panel_gap REAL,
+    xgb_confirmed INTEGER,
+    xgb_disagree INTEGER,
+    negative_weight_count INTEGER,
     posterior_std REAL,
     trigger_event TEXT,
     local_hour INTEGER,
@@ -171,6 +189,30 @@ CREATE TABLE IF NOT EXISTS v2_signals (
     xgb_q10 REAL,
     xgb_q50 REAL,
     xgb_q90 REAL
+)
+"""
+
+_CREATE_V2_SIGNAL_BLOCKS = """
+CREATE TABLE IF NOT EXISTS v2_signal_blocks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    city TEXT NOT NULL,
+    market_date TEXT NOT NULL,
+    lead_hours INTEGER,
+    bucket TEXT,
+    side TEXT,
+    reason TEXT NOT NULL,
+    trigger_event TEXT,
+    local_hour INTEGER,
+    signal_source TEXT,
+    variant TEXT,
+    mkt_prob REAL,
+    our_prob REAL,
+    panel_mean REAL,
+    likelihood_mean REAL,
+    posterior_mean REAL,
+    panel_gap REAL,
+    xgb_prob REAL
 )
 """
 
@@ -188,6 +230,12 @@ _MIGRATE_V2_SIGNALS = [
     "ALTER TABLE v2_signals ADD COLUMN xgb_q50 REAL",
     "ALTER TABLE v2_signals ADD COLUMN xgb_q90 REAL",
     "ALTER TABLE v2_signals ADD COLUMN sigma_multiplier REAL DEFAULT 1.0",
+    "ALTER TABLE v2_signals ADD COLUMN likelihood_mean REAL",
+    "ALTER TABLE v2_signals ADD COLUMN panel_mean REAL",
+    "ALTER TABLE v2_signals ADD COLUMN panel_gap REAL",
+    "ALTER TABLE v2_signals ADD COLUMN xgb_confirmed INTEGER",
+    "ALTER TABLE v2_signals ADD COLUMN xgb_disagree INTEGER",
+    "ALTER TABLE v2_signals ADD COLUMN negative_weight_count INTEGER",
 ]
 
 # Peak hour for hours_to_peak computation (match V1: config.DEFAULT_PEAK_HOUR_LOCAL)
@@ -212,6 +260,8 @@ class SignalEngine:
         self._budget_date: str = ""  # date when budget was last reset
         # Observability: per-cycle metrics (reset on each event)
         self._cycle_metrics: dict[str, int] = {}
+        # Story 17: city/date/bucket/side combinations blocked by morning carried re-eval.
+        self._morning_reval_blocks: dict[str, dict[str, str]] = {}
         self._reset_cycle_metrics()
         self._ensure_table()
 
@@ -229,6 +279,13 @@ class SignalEngine:
             "hard_reject": 0,
             "yes_edge_cap": 0,
             "prediction_failures": 0,
+            "guardrail_divergence_block": 0,
+            "guardrail_xgb_disagree_block": 0,
+            "guardrail_fail_open": 0,
+            "morning_reval_positions": 0,
+            "morning_reval_flagged": 0,
+            "morning_reval_blocked_adds": 0,
+            "morning_reval_fail_open": 0,
         }
 
     def _ensure_table(self):
@@ -237,6 +294,7 @@ class SignalEngine:
         try:
             conn = get_conn("trading")
             conn.execute(_CREATE_V2_SIGNALS)
+            conn.execute(_CREATE_V2_SIGNAL_BLOCKS)
             # Migrate: add columns if missing (safe to run on every startup)
             for stmt in _MIGRATE_V2_SIGNALS:
                 try:
@@ -348,6 +406,20 @@ class SignalEngine:
                     now_ts - self._last_run.get(hrrr_debounce_key, 0),
                 )
 
+        # Story 17: forecast-driven carried-position re-evaluation (separate from running max)
+        is_forecast_event = "forecast" in stream
+        if is_forecast_event:
+            today_str = now_local.date().isoformat()
+            try:
+                await self._re_evaluate_carried_intl_positions_morning(
+                    city,
+                    today_str,
+                    now_local,
+                    now_ts,
+                )
+            except Exception:
+                log.exception("Morning re-evaluation failed: %s %s", city, today_str)
+
         for target_date in target_dates:
             debounce_key = f"{city}:{target_date}"
 
@@ -373,7 +445,9 @@ class SignalEngine:
             log.log(
                 level,
                 "Signal cycle: city=%s trigger=%s cities=%d/%d signals=%d "
-                "forecast_miss=%d market_miss=%d model_miss=%d budget_cap=%d no_edge=%d",
+                "forecast_miss=%d market_miss=%d model_miss=%d budget_cap=%d no_edge=%d "
+                "guard_div_block=%d guard_xgb_block=%d guard_fail_open=%d "
+                "morning_pos=%d morning_flagged=%d morning_block_add=%d morning_fail_open=%d",
                 city,
                 event_type,
                 m["cities_processed"],
@@ -384,7 +458,414 @@ class SignalEngine:
                 m["model_miss"],
                 m["budget_cap"],
                 m["no_edge"],
+                m["guardrail_divergence_block"],
+                m["guardrail_xgb_disagree_block"],
+                m["guardrail_fail_open"],
+                m["morning_reval_positions"],
+                m["morning_reval_flagged"],
+                m["morning_reval_blocked_adds"],
+                m["morning_reval_fail_open"],
             )
+
+    @staticmethod
+    def _morning_block_key(city: str, target_date: str, bucket: str, side: str) -> str:
+        return f"{city}:{target_date}:{bucket}:{side}"
+
+    @staticmethod
+    def _decode_redis_scalar(raw):
+        if isinstance(raw, bytes):
+            return raw.decode()
+        return raw
+
+    @staticmethod
+    def _parse_iso_ts(raw) -> datetime | None:
+        if raw is None:
+            return None
+        value = raw
+        if isinstance(value, bytes):
+            value = value.decode()
+        if not isinstance(value, str):
+            value = str(value)
+        if not value:
+            return None
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            return None
+
+    def _clear_morning_reval_blocks_for(self, city: str, target_date: str) -> None:
+        prefix = f"{city}:{target_date}:"
+        stale = [k for k in self._morning_reval_blocks if k.startswith(prefix)]
+        for key in stale:
+            self._morning_reval_blocks.pop(key, None)
+
+    async def _load_carried_intl_positions(
+        self,
+        city: str,
+        target_date: str,
+        target_local_date: date,
+        tz: ZoneInfo,
+    ) -> list[dict]:
+        """Load open INTL NO positions carried in from a prior local date.
+
+        Carried eligibility uses order creation time in city-local time. We only
+        evaluate OLS positions with a resolvable source signal reference.
+        """
+
+        def _read_rows() -> list[sqlite3.Row]:
+            conn = None
+            try:
+                conn = get_conn("trading")
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """SELECT p.id AS position_id,
+                              p.bucket AS bucket,
+                              p.side AS side,
+                              p.created_at AS position_created_at,
+                              o.id AS order_id,
+                              o.signal_id AS signal_id,
+                              o.signal_source AS signal_source,
+                              o.created_at AS order_created_at,
+                              s.id AS thesis_signal_id
+                       FROM v2_positions p
+                       JOIN v2_orders o ON o.id = p.order_id
+                       LEFT JOIN v2_signals s ON s.id = o.signal_id
+                       WHERE p.city = ?
+                         AND p.market_date = ?
+                         AND p.status = 'open'
+                         AND p.mode = ?
+                         AND p.side = 'NO'""",
+                    [city, target_date, v2cfg.V2_TRADE_MODE],
+                ).fetchall()
+                return rows
+            except Exception:
+                log.exception(
+                    "Morning re-eval: failed to read open positions for %s %s", city, target_date
+                )
+                return []
+            finally:
+                if conn:
+                    conn.close()
+
+        rows = await asyncio.to_thread(_read_rows)
+        carried: list[dict] = []
+        for row in rows:
+            signal_source = (row["signal_source"] or "").lower()
+            if signal_source != "ols":
+                continue
+
+            thesis_signal_id = row["thesis_signal_id"] or row["signal_id"]
+            if not thesis_signal_id:
+                log.warning(
+                    "Morning re-eval skip: pos#%s %s %s missing original thesis signal reference",
+                    row["position_id"],
+                    city,
+                    target_date,
+                )
+                continue
+
+            created_raw = row["order_created_at"] or row["position_created_at"]
+            created_ts = self._parse_iso_ts(created_raw)
+            if created_ts is None:
+                log.warning(
+                    "Morning re-eval skip: pos#%s %s %s has unparseable created_at=%r",
+                    row["position_id"],
+                    city,
+                    target_date,
+                    created_raw,
+                )
+                continue
+
+            if created_ts.astimezone(tz).date() >= target_local_date:
+                continue
+
+            carried.append(
+                {
+                    "position_id": row["position_id"],
+                    "order_id": row["order_id"],
+                    "bucket": row["bucket"],
+                    "side": row["side"],
+                    "thesis_signal_id": thesis_signal_id,
+                    "signal_source": signal_source,
+                }
+            )
+
+        return carried
+
+    async def _publish_morning_reval_state(
+        self,
+        city: str,
+        target_date: str,
+        *,
+        status: str,
+        carried_count: int,
+        flagged_count: int,
+        panel_mean: float | None,
+        posterior_mean: float | None,
+        divergence_c: float | None,
+        block_keys: list[str],
+    ) -> None:
+        """Persist machine-readable morning re-eval status for operator visibility."""
+        if not hasattr(self.redis, "hset"):
+            return
+
+        key = v2cfg.KEY_MORNING_REEVAL.format(city=city, date=target_date)
+        mapping = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "status": status,
+            "carried_positions": str(carried_count),
+            "flagged_positions": str(flagged_count),
+            "panel_mean": "" if panel_mean is None else f"{panel_mean:.4f}",
+            "posterior_mean": "" if posterior_mean is None else f"{posterior_mean:.4f}",
+            "divergence_c": "" if divergence_c is None else f"{divergence_c:.4f}",
+            "blocked_keys_json": json.dumps(sorted(block_keys)),
+        }
+        try:
+            await self.redis.hset(key, mapping=mapping)
+        except Exception:
+            log.warning(
+                "Morning re-eval: failed to persist redis state for %s %s", city, target_date
+            )
+
+    async def _re_evaluate_carried_intl_positions_morning(
+        self,
+        city: str,
+        target_date: str,
+        now_local: datetime,
+        now_ts: float,
+    ) -> None:
+        """Story 17 morning check for carried INTL NO positions.
+
+        This is intentionally separate from running-max logic: it only uses latest
+        forecast updates + model posterior divergence and never auto-exits positions.
+        """
+        if not v2cfg.MORNING_REEVAL_ENABLED:
+            return
+        city_unit = config.CITIES.get(city, {}).get("temperature_unit")
+        if city_unit != "celsius":
+            return
+
+        if now_local.hour >= v2cfg.MORNING_REEVAL_BLOCK_HOUR_LOCAL:
+            self._clear_morning_reval_blocks_for(city, target_date)
+            return
+
+        debounce_key = f"morning_reval:{city}:{target_date}"
+        last_ts = self._last_run.get(debounce_key)
+        if last_ts is not None and (now_ts - last_ts) < v2cfg.MORNING_REEVAL_DEBOUNCE_S:
+            return
+        self._last_run[debounce_key] = now_ts
+
+        try:
+            target_local_date = date.fromisoformat(target_date)
+        except ValueError:
+            return
+
+        tz = ZoneInfo(config.CITIES[city]["tz"])
+        carried_positions = await self._load_carried_intl_positions(
+            city,
+            target_date,
+            target_local_date,
+            tz,
+        )
+        self._cycle_metrics["morning_reval_positions"] += len(carried_positions)
+
+        if not carried_positions:
+            self._clear_morning_reval_blocks_for(city, target_date)
+            await self._publish_morning_reval_state(
+                city,
+                target_date,
+                status="no_carried_positions",
+                carried_count=0,
+                flagged_count=0,
+                panel_mean=None,
+                posterior_mean=None,
+                divergence_c=None,
+                block_keys=[],
+            )
+            return
+
+        forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
+        forecasts = await self.redis.hgetall(forecast_key)
+        if not isinstance(forecasts, dict):
+            self._cycle_metrics["morning_reval_fail_open"] += 1
+            self._clear_morning_reval_blocks_for(city, target_date)
+            log.warning(
+                "Morning re-eval fail-open: %s %s malformed forecast payload (%s)",
+                city,
+                target_date,
+                type(forecasts).__name__,
+            )
+            await self._publish_morning_reval_state(
+                city,
+                target_date,
+                status="forecast_malformed",
+                carried_count=len(carried_positions),
+                flagged_count=0,
+                panel_mean=None,
+                posterior_mean=None,
+                divergence_c=None,
+                block_keys=[],
+            )
+            return
+        if not forecasts:
+            self._cycle_metrics["morning_reval_fail_open"] += 1
+            self._clear_morning_reval_blocks_for(city, target_date)
+            log.warning(
+                "Morning re-eval fail-open: %s %s missing latest panel forecasts",
+                city,
+                target_date,
+            )
+            await self._publish_morning_reval_state(
+                city,
+                target_date,
+                status="forecast_missing",
+                carried_count=len(carried_positions),
+                flagged_count=0,
+                panel_mean=None,
+                posterior_mean=None,
+                divergence_c=None,
+                block_keys=[],
+            )
+            return
+
+        ts_raw = self._decode_redis_scalar(forecasts.get("ts") or forecasts.get(b"ts"))
+        forecast_ts = self._parse_iso_ts(ts_raw)
+        if forecast_ts is not None:
+            forecast_age_s = (datetime.now(timezone.utc) - forecast_ts).total_seconds()
+            if forecast_age_s > v2cfg.MORNING_REEVAL_MAX_FORECAST_AGE_S:
+                self._cycle_metrics["morning_reval_fail_open"] += 1
+                self._clear_morning_reval_blocks_for(city, target_date)
+                log.warning(
+                    "Morning re-eval fail-open: %s %s forecast stale (%.1fh)",
+                    city,
+                    target_date,
+                    forecast_age_s / 3600,
+                )
+                await self._publish_morning_reval_state(
+                    city,
+                    target_date,
+                    status="forecast_stale",
+                    carried_count=len(carried_positions),
+                    flagged_count=0,
+                    panel_mean=None,
+                    posterior_mean=None,
+                    divergence_c=None,
+                    block_keys=[],
+                )
+                return
+
+        forecasts_f: dict[str, float] = {}
+        for model_name, temp_raw in forecasts.items():
+            model_key = self._decode_redis_scalar(model_name)
+            if model_key == "ts":
+                continue
+            try:
+                forecasts_f[model_key] = float(self._decode_redis_scalar(temp_raw))
+            except (TypeError, ValueError):
+                continue
+
+        panel_mean, panel_count = _panel_snapshot_stats(city, forecasts_f)
+        if panel_mean is None or panel_count < v2cfg.INTL_OLS_NO_DIVERGENCE_MIN_MODELS:
+            self._cycle_metrics["morning_reval_fail_open"] += 1
+            self._clear_morning_reval_blocks_for(city, target_date)
+            log.warning(
+                "Morning re-eval fail-open: %s %s panel unavailable (%d models, min=%d)",
+                city,
+                target_date,
+                panel_count,
+                v2cfg.INTL_OLS_NO_DIVERGENCE_MIN_MODELS,
+            )
+            await self._publish_morning_reval_state(
+                city,
+                target_date,
+                status="panel_unavailable",
+                carried_count=len(carried_positions),
+                flagged_count=0,
+                panel_mean=panel_mean,
+                posterior_mean=None,
+                divergence_c=None,
+                block_keys=[],
+            )
+            return
+
+        try:
+            prediction = self.model_server.predict(city, forecasts_f, target_date, 0)
+            posterior_mean = float(prediction.get("posterior_mean", 0.0))
+        except Exception:
+            self._cycle_metrics["morning_reval_fail_open"] += 1
+            self._clear_morning_reval_blocks_for(city, target_date)
+            log.exception(
+                "Morning re-eval fail-open: prediction failed for %s %s", city, target_date
+            )
+            await self._publish_morning_reval_state(
+                city,
+                target_date,
+                status="prediction_error",
+                carried_count=len(carried_positions),
+                flagged_count=0,
+                panel_mean=panel_mean,
+                posterior_mean=None,
+                divergence_c=None,
+                block_keys=[],
+            )
+            return
+
+        divergence_c = panel_mean - posterior_mean
+
+        self._clear_morning_reval_blocks_for(city, target_date)
+        if divergence_c <= v2cfg.INTL_OLS_NO_DIVERGENCE_BLOCK_C:
+            await self._publish_morning_reval_state(
+                city,
+                target_date,
+                status="pass",
+                carried_count=len(carried_positions),
+                flagged_count=0,
+                panel_mean=panel_mean,
+                posterior_mean=posterior_mean,
+                divergence_c=divergence_c,
+                block_keys=[],
+            )
+            return
+
+        block_keys: list[str] = []
+        for pos in carried_positions:
+            block_key = self._morning_block_key(
+                city,
+                target_date,
+                pos["bucket"],
+                pos["side"],
+            )
+            self._morning_reval_blocks[block_key] = {
+                "reason": "morning_divergence",
+                "position_id": str(pos["position_id"]),
+            }
+            block_keys.append(block_key)
+            log.warning(
+                "Morning carried flag: pos#%s %s %s %s gap=%.2fC (panel=%.2f posterior=%.2f) -> block new adds",
+                pos["position_id"],
+                city,
+                target_date,
+                pos["bucket"],
+                divergence_c,
+                panel_mean,
+                posterior_mean,
+            )
+
+        self._cycle_metrics["morning_reval_flagged"] += len(block_keys)
+        await self._publish_morning_reval_state(
+            city,
+            target_date,
+            status="flagged",
+            carried_count=len(carried_positions),
+            flagged_count=len(block_keys),
+            panel_mean=panel_mean,
+            posterior_mean=posterior_mean,
+            divergence_c=divergence_c,
+            block_keys=block_keys,
+        )
 
     async def _generate_signals(self, city: str, target_date: str, trigger: str):
         """Generate signals for one city+date using Redis state."""
@@ -496,6 +977,7 @@ class SignalEngine:
 
         # Reject stale forecasts (>4h old = collector likely down)
         _MAX_FORECAST_AGE_S = 14400  # 4 hours
+        forecast_ts = None
         _fc_ts = forecasts.get(b"ts") or forecasts.get("ts")
         if _fc_ts:
             try:
@@ -503,9 +985,8 @@ class SignalEngine:
                 from datetime import datetime as _dt
                 from datetime import timezone as _tz
 
-                _fc_age = (
-                    _dt.now(_tz.utc) - _dt.fromisoformat(_fc_ts_str.replace("Z", "+00:00"))
-                ).total_seconds()
+                forecast_ts = _dt.fromisoformat(_fc_ts_str.replace("Z", "+00:00"))
+                _fc_age = (_dt.now(_tz.utc) - forecast_ts).total_seconds()
                 if _fc_age > _MAX_FORECAST_AGE_S:
                     self._cycle_metrics["forecast_miss"] += 1
                     log.warning(
@@ -530,6 +1011,8 @@ class SignalEngine:
             self._cycle_metrics["forecast_miss"] += 1
             log.warning("All forecast values unparseable for %s %s", city, target_date)
             return
+
+        panel_mean, panel_count = _panel_snapshot_stats(city, forecasts_f)
 
         # Load ensemble spread from Redis
         ensemble_key = v2cfg.KEY_ENSEMBLE.format(city=city, date=target_date)
@@ -691,16 +1174,90 @@ class SignalEngine:
         max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
         is_intl = _is_international(city)
 
+        # Story 14: runtime NO guardrails for INTL OLS path
+        guardrail_mode = is_intl and signal_source == "ols"
+        divergence_block_no = False
+        xgb_fail_open_logged = False
+        xgb_shadow_expected = False
+        if guardrail_mode:
+            if panel_mean is None:
+                self._cycle_metrics["guardrail_fail_open"] += 1
+                log.warning(
+                    "Guard fail-open: %s %s panel mean unavailable (INTL OLS NO guard bypassed)",
+                    city,
+                    target_date,
+                )
+            elif panel_count < v2cfg.INTL_OLS_NO_DIVERGENCE_MIN_MODELS:
+                self._cycle_metrics["guardrail_fail_open"] += 1
+                log.warning(
+                    "Guard fail-open: %s %s panel has %d models < %d minimum",
+                    city,
+                    target_date,
+                    panel_count,
+                    v2cfg.INTL_OLS_NO_DIVERGENCE_MIN_MODELS,
+                )
+            elif forecast_ts and forecast_ts > datetime.now(timezone.utc):
+                self._cycle_metrics["guardrail_fail_open"] += 1
+                log.warning(
+                    "Guard fail-open: %s %s forecast ts is in the future (%s)",
+                    city,
+                    target_date,
+                    forecast_ts.isoformat(),
+                )
+            else:
+                posterior_mean = float(prediction.get("posterior_mean", 0.0))
+                divergence_c = panel_mean - posterior_mean
+                divergence_block_no = divergence_c > v2cfg.INTL_OLS_NO_DIVERGENCE_BLOCK_C
+                if divergence_block_no:
+                    log.warning(
+                        "NO divergence guard armed: %s %s panel=%.2f posterior=%.2f gap=%.2fC (>%.2fC)",
+                        city,
+                        target_date,
+                        panel_mean,
+                        posterior_mean,
+                        divergence_c,
+                        v2cfg.INTL_OLS_NO_DIVERGENCE_BLOCK_C,
+                    )
+
         # Extract XGB bucket probs from current-cycle shadow predictions (not DB)
         # Avoids stale/wrong-lead cross-contamination from xgb_bucket_prob() DB query
         # bucket_probs keys are full labels; build short-label lookup for sizing overlay
         _label_to_short = {b["label"]: b["short"] for b in buckets}
         _xgb_bucket_probs: dict[str, float] = {}
+        xgb_shadow_expected = guardrail_mode and any(
+            scfg.name == "xgb" and scfg.variant == "xgb_base" for scfg in shadow_cfgs
+        )
         for scfg, spred in shadow_results:
             if scfg.name == "xgb" and spred and "bucket_probs" in spred:
                 for label_key, prob in spred["bucket_probs"].items():
                     short_key = _label_to_short.get(label_key, label_key)
                     _xgb_bucket_probs[short_key] = prob
+
+        likelihood_mean = None
+        likelihood = prediction.get("likelihood")
+        if isinstance(likelihood, dict):
+            try:
+                likelihood_mean = float(likelihood.get("mean"))
+            except (TypeError, ValueError):
+                likelihood_mean = None
+
+        try:
+            posterior_mean_diag = float(prediction.get("posterior_mean", 0.0))
+        except (TypeError, ValueError):
+            posterior_mean_diag = 0.0
+
+        panel_gap = panel_mean - posterior_mean_diag if panel_mean is not None else None
+
+        negative_weight_count = None
+        eff_weights = prediction.get("effective_weights")
+        if isinstance(eff_weights, dict):
+            negative_weight_count = sum(
+                1
+                for weight in eff_weights.values()
+                if isinstance(weight, (int, float)) and weight < 0
+            )
+
+        blocked_rows: list[dict] = []
 
         # P5: Portfolio + city budget gates (DB-backed, survives restarts)
         # D-0/D-1 budget split — per-region:
@@ -857,6 +1414,99 @@ class SignalEngine:
             if side == "NO" and mkt_prob > _CONSENSUS_THRESHOLD:
                 continue
 
+            # Story 14 P0-a: block INTL OLS NO when posterior is too cold vs panel
+            if side == "NO" and divergence_block_no:
+                self._cycle_metrics["guardrail_divergence_block"] += 1
+                blocked_rows.append(
+                    {
+                        "bucket": b["short"],
+                        "side": side,
+                        "reason": "guardrail_divergence_block",
+                        "mkt_prob": mkt_prob,
+                        "our_prob": our_prob,
+                        "xgb_prob": None,
+                    }
+                )
+                continue
+
+            # Story 14 P0-b: require XGB NO confirmation when available
+            if side == "NO" and guardrail_mode:
+                if not xgb_shadow_expected:
+                    if not xgb_fail_open_logged:
+                        self._cycle_metrics["guardrail_fail_open"] += 1
+                        xgb_fail_open_logged = True
+                        log.warning(
+                            "Guard fail-open: %s %s XGB NO confirmation unavailable (no shadow configured)",
+                            city,
+                            target_date,
+                        )
+                else:
+                    xgb_prob = _xgb_bucket_probs.get(b["short"])
+                    if xgb_prob is None:
+                        if v2cfg.INTL_OLS_NO_XGB_FAIL_OPEN:
+                            if not xgb_fail_open_logged:
+                                self._cycle_metrics["guardrail_fail_open"] += 1
+                                xgb_fail_open_logged = True
+                                log.warning(
+                                    "Guard fail-open: %s %s XGB NO confirmation unavailable (prediction missing)",
+                                    city,
+                                    target_date,
+                                )
+                        else:
+                            self._cycle_metrics["guardrail_xgb_disagree_block"] += 1
+                            blocked_rows.append(
+                                {
+                                    "bucket": b["short"],
+                                    "side": side,
+                                    "reason": "guardrail_xgb_disagree_block",
+                                    "mkt_prob": mkt_prob,
+                                    "our_prob": our_prob,
+                                    "xgb_prob": None,
+                                }
+                            )
+                            continue
+                    else:
+                        xgb_edge = xgb_prob - mkt_prob
+                        if xgb_edge >= v2cfg.INTL_OLS_NO_XGB_CONFIRM_EDGE:
+                            self._cycle_metrics["guardrail_xgb_disagree_block"] += 1
+                            blocked_rows.append(
+                                {
+                                    "bucket": b["short"],
+                                    "side": side,
+                                    "reason": "guardrail_xgb_disagree_block",
+                                    "mkt_prob": mkt_prob,
+                                    "our_prob": our_prob,
+                                    "xgb_prob": xgb_prob,
+                                }
+                            )
+                            continue
+
+            # Story 17: if morning carried re-eval flagged this combo, block new adds.
+            morning_block = self._morning_reval_blocks.get(
+                self._morning_block_key(city, target_date, b["short"], side)
+            )
+            if morning_block:
+                self._cycle_metrics["morning_reval_blocked_adds"] += 1
+                log.info(
+                    "Morning carried add block: %s %s %s %s (%s)",
+                    city,
+                    target_date,
+                    b["short"],
+                    side,
+                    morning_block.get("reason", "morning_divergence"),
+                )
+                blocked_rows.append(
+                    {
+                        "bucket": b["short"],
+                        "side": side,
+                        "reason": morning_block.get("reason", "morning_divergence"),
+                        "mkt_prob": mkt_prob,
+                        "our_prob": our_prob,
+                        "xgb_prob": None,
+                    }
+                )
+                continue
+
             # Apply tier side policy
             if side == "YES":
                 if policy["yes_factor"] == 0.0:
@@ -963,6 +1613,26 @@ class SignalEngine:
                     "edge": round(edge, 4),
                     "kelly": round(kelly, 4),
                     "size_usd": round(size, 2),
+                    "panel_mean": panel_mean,
+                    "likelihood_mean": likelihood_mean,
+                    "panel_gap": panel_gap,
+                    "xgb_confirmed": (
+                        1
+                        if side == "NO"
+                        and guardrail_mode
+                        and xgb_shadow_expected
+                        and _xgb_bucket_probs.get(b["short"]) is not None
+                        else None
+                    ),
+                    "xgb_disagree": (
+                        0
+                        if side == "NO"
+                        and guardrail_mode
+                        and xgb_shadow_expected
+                        and _xgb_bucket_probs.get(b["short"]) is not None
+                        else None
+                    ),
+                    "negative_weight_count": negative_weight_count,
                 }
             )
 
@@ -979,6 +1649,22 @@ class SignalEngine:
         # P6: Sort by absolute edge, limit to top 8 per city-date (match V1)
         signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
         signals = signals[:_MAX_SIGNALS_PER_CITY_DATE]
+
+        if blocked_rows:
+            await self._log_signal_blocks(
+                city,
+                target_date,
+                lead_hours,
+                blocked_rows,
+                trigger,
+                local_hour=local_hour,
+                signal_source=signal_source,
+                variant=variant,
+                panel_mean=panel_mean,
+                likelihood_mean=likelihood_mean,
+                posterior_mean=posterior_mean_diag,
+                panel_gap=panel_gap,
+            )
 
         self._cycle_metrics["cities_processed"] += 1
         if not signals:
@@ -1662,6 +2348,12 @@ class SignalEngine:
                 s["kelly"],
                 s["size_usd"],
                 prediction["posterior_mean"],
+                s.get("likelihood_mean"),
+                s.get("panel_mean"),
+                s.get("panel_gap"),
+                s.get("xgb_confirmed"),
+                s.get("xgb_disagree"),
+                s.get("negative_weight_count"),
                 prediction["posterior_std"],
                 trigger,
                 local_hour,
@@ -1689,11 +2381,12 @@ class SignalEngine:
                     cur = conn.execute(
                         "INSERT INTO v2_signals "
                         "(ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, "
-                        "edge, kelly, size_usd, posterior_mean, posterior_std, trigger_event, "
+                        "edge, kelly, size_usd, posterior_mean, likelihood_mean, panel_mean, panel_gap, "
+                        "xgb_confirmed, xgb_disagree, negative_weight_count, posterior_std, trigger_event, "
                         "local_hour, hours_to_peak, local_lead, signal_source, variant, "
                         "conformal_width, cqr_adjustment, base_posterior_std, "
                         "xgb_q10, xgb_q50, xgb_q90, sigma_multiplier) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         row,
                     )
                     ids.append(cur.lastrowid)
@@ -1707,6 +2400,72 @@ class SignalEngine:
 
         # Run blocking SQLite in thread pool to avoid blocking event loop
         return await asyncio.to_thread(_write)
+
+    async def _log_signal_blocks(
+        self,
+        city: str,
+        target_date: str,
+        lead_hours: int,
+        blocked_rows: list[dict],
+        trigger: str,
+        *,
+        local_hour=None,
+        signal_source="ols",
+        variant=None,
+        panel_mean: float | None = None,
+        likelihood_mean: float | None = None,
+        posterior_mean: float | None = None,
+        panel_gap: float | None = None,
+    ) -> None:
+        """Persist blocked-trade reasons for dashboard/runtime diagnostics."""
+        if not blocked_rows:
+            return
+
+        ts = datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                ts,
+                city,
+                target_date,
+                lead_hours,
+                br.get("bucket"),
+                br.get("side"),
+                br.get("reason"),
+                trigger,
+                local_hour,
+                signal_source,
+                variant,
+                br.get("mkt_prob"),
+                br.get("our_prob"),
+                panel_mean,
+                likelihood_mean,
+                posterior_mean,
+                panel_gap,
+                br.get("xgb_prob"),
+            )
+            for br in blocked_rows
+        ]
+
+        def _write_blocks():
+            conn = None
+            try:
+                conn = get_conn("trading")
+                conn.executemany(
+                    "INSERT INTO v2_signal_blocks "
+                    "(ts, city, market_date, lead_hours, bucket, side, reason, trigger_event, "
+                    "local_hour, signal_source, variant, mkt_prob, our_prob, panel_mean, "
+                    "likelihood_mean, posterior_mean, panel_gap, xgb_prob) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                conn.commit()
+            except Exception:
+                log.warning("Failed to log signal block diagnostics", exc_info=True)
+            finally:
+                if conn:
+                    conn.close()
+
+        await asyncio.to_thread(_write_blocks)
 
     @staticmethod
     def _load_deployed_capital(

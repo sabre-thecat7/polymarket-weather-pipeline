@@ -41,6 +41,9 @@ All notable changes to the Polymarket Weather Trading system.
 - Raised `config.LIVE_BANKROLL_START` from `$1K` to `$2.5K`. Despite the old comment, V2 live sizing actually reads this shared base through `v2/bankroll.py`.
 - Restarted `com.polymarket.v2` and `com.polymarket.dashboard` through launchd after the bankroll change; live PIDs rolled to `44554` and `44575`.
 - Post-restart verification remained green: `python -m scripts.health_check --post-restart` returned **GO**, `lsof data/weather_trading.db` showed no legacy monolith handles, and `/api/summary?mode=live` now reports `base_bankroll=2500.0` and `bankroll=2465.71`.
+- Added post-scale wallet reconciliation metrics: `v2/ops_monitor.py` now persists `wallet_usdc`, `deployed_live`, `committed_live`, `wallet_expected_usdc`, and `wallet_drift_usdc`, `/api/ops-metrics` exposes them, and ops alerting now warns when the wallet gap exceeds `$50`.
+- Added the Apr 16 operator follow-up to docs: re-check the scheduled 02:00 ET maintenance run for an unattended green split-tier backup cycle without manual pre-seeding.
+- Taipei Apr 16 review flagged a model-vs-forecast mismatch: the live OLS posterior is centered around `27.4°C`, while the latest NWP panel averages about `30.3°C` and the market is centered at `31°C`. The current Taipei NO ladder follows the live model, but it should be treated as under review rather than obvious market edge.
 - Audit follow-through after the scale change:
   `python -m scripts.agents.code_audit --verbose` -> **CLEAN**
   `python -m scripts.agents.integration_test --verbose` -> **WARN only** (`74 pass, 18 warn, 0 fail`), driven by stale-data gaps outside this change

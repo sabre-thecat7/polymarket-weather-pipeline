@@ -1,0 +1,494 @@
+import asyncio
+import sqlite3
+import tempfile
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import pytest
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _create_budget_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS v2_orders (
+            id INTEGER PRIMARY KEY,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            status TEXT,
+            size_usd REAL,
+            lead_hours INTEGER,
+            mode TEXT,
+            signal_id INTEGER,
+            signal_source TEXT,
+            created_at TEXT,
+            edge REAL,
+            price REAL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            status TEXT,
+            mode TEXT,
+            created_at TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            pnl REAL
+        )"""
+    )
+    conn.commit()
+
+
+def test_story18_signal_rows_include_diagnostics_fields():
+    from v2.signal_engine import SignalEngine
+
+    city = "Taipei"
+    tz = ZoneInfo("Asia/Taipei")
+    target_date = (datetime.now(tz).date() + timedelta(days=1)).isoformat()
+    bucket_label = "Will the high be between 30-31\u00b0C on March 12?"
+
+    redis_mock = AsyncMock()
+    redis_mock.hgetall = AsyncMock(
+        side_effect=[
+            {
+                "gfs_seamless": "28.0",
+                "ecmwf_ifs025": "28.2",
+                "icon_seamless": "28.1",
+                "gem_seamless": "27.9",
+                "metno_seamless": "28.3",
+                "ts": datetime.now(timezone.utc).isoformat(),
+            },
+            {},
+            {bucket_label: "0.60"},
+            {},
+        ]
+    )
+
+    server = MagicMock()
+    server.is_loaded.return_value = True
+    server.xgb_loaded.return_value = False
+    server.registry = MagicMock()
+    server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+    server.registry.get_shadows.return_value = []
+    server.isotonic_sample_count.return_value = 120
+    server.sigma_multiplier_for.return_value = 1.0
+    server.predict.return_value = {
+        "posterior_mean": 28.0,
+        "posterior_std": 2.0,
+        "bucket_probs": {bucket_label: 0.21},
+        "likelihood": {"mean": 29.2, "std": 2.5},
+        "effective_weights": {
+            "gfs_seamless": -0.2,
+            "ecmwf_ifs025": 0.4,
+        },
+    }
+
+    with tempfile.NamedTemporaryFile(suffix=".db") as f:
+        with patch(
+            "v2.signal_engine.get_conn",
+            side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+        ):
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.CITIES = {
+                    city: {
+                        "tz": "Asia/Taipei",
+                        "temperature_unit": "celsius",
+                        "nwp_models": [
+                            "gfs_seamless",
+                            "ecmwf_ifs025",
+                            "icon_seamless",
+                            "gem_seamless",
+                            "metno_seamless",
+                        ],
+                    }
+                }
+                mock_cfg.BANKROLL = 10000
+                mock_cfg.CITY_ALLOCATIONS = {city: 0.20}
+                mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+
+                conn = sqlite3.connect(f.name)
+                _create_budget_tables(conn)
+                conn.close()
+
+                engine = SignalEngine(server, redis_mock)
+                with (
+                    patch("v2.bankroll.effective_bankroll", return_value=10000.0),
+                    patch("v2.bankroll.drawdown_multiplier", return_value=1.0),
+                    patch("scripts.auto_tier.get_allocation", return_value=0.20),
+                ):
+                    _run(engine._generate_signals(city, target_date, "story18_test"))
+
+            conn = sqlite3.connect(f.name)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                """SELECT likelihood_mean, panel_mean, panel_gap, posterior_mean,
+                          xgb_confirmed, xgb_disagree, negative_weight_count
+                   FROM v2_signals
+                   WHERE city = ? AND market_date = ?
+                   ORDER BY id DESC LIMIT 1""",
+                [city, target_date],
+            ).fetchone()
+            conn.close()
+
+    assert row is not None
+    assert row["likelihood_mean"] == pytest.approx(29.2)
+    assert row["panel_mean"] is not None
+    assert row["panel_gap"] == pytest.approx(row["panel_mean"] - row["posterior_mean"])
+    assert row["negative_weight_count"] == 1
+    assert row["xgb_confirmed"] is None
+    assert row["xgb_disagree"] is None
+
+
+def test_story18_block_reasons_are_persisted():
+    from v2.signal_engine import SignalEngine
+
+    city = "Taipei"
+    tz = ZoneInfo("Asia/Taipei")
+    target_date = (datetime.now(tz).date() + timedelta(days=1)).isoformat()
+    bucket_label = "Will the high be between 30-31\u00b0C on March 12?"
+
+    redis_mock = AsyncMock()
+    redis_mock.hgetall = AsyncMock(
+        side_effect=[
+            {
+                "gfs_seamless": "30.0",
+                "ecmwf_ifs025": "30.2",
+                "icon_seamless": "30.1",
+                "gem_seamless": "29.9",
+                "metno_seamless": "30.3",
+                "ts": datetime.now(timezone.utc).isoformat(),
+            },
+            {},
+            {bucket_label: "0.60"},
+            {},
+        ]
+    )
+
+    server = MagicMock()
+    server.is_loaded.return_value = True
+    server.xgb_loaded.return_value = False
+    server.registry = MagicMock()
+    server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+    server.registry.get_shadows.return_value = []
+    server.isotonic_sample_count.return_value = 120
+    server.sigma_multiplier_for.return_value = 1.0
+    server.predict.return_value = {
+        "posterior_mean": 24.0,
+        "posterior_std": 2.0,
+        "bucket_probs": {bucket_label: 0.21},
+        "likelihood": {"mean": 24.5, "std": 2.5},
+        "effective_weights": {"gfs_seamless": -0.1},
+    }
+
+    with tempfile.NamedTemporaryFile(suffix=".db") as f:
+        with patch(
+            "v2.signal_engine.get_conn",
+            side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+        ):
+            with patch("v2.signal_engine.config") as mock_cfg:
+                mock_cfg.CITIES = {
+                    city: {
+                        "tz": "Asia/Taipei",
+                        "temperature_unit": "celsius",
+                        "nwp_models": [
+                            "gfs_seamless",
+                            "ecmwf_ifs025",
+                            "icon_seamless",
+                            "gem_seamless",
+                            "metno_seamless",
+                        ],
+                    }
+                }
+                mock_cfg.BANKROLL = 10000
+                mock_cfg.CITY_ALLOCATIONS = {city: 0.20}
+                mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+
+                conn = sqlite3.connect(f.name)
+                _create_budget_tables(conn)
+                conn.close()
+
+                engine = SignalEngine(server, redis_mock)
+                with (
+                    patch("v2.bankroll.effective_bankroll", return_value=10000.0),
+                    patch("v2.bankroll.drawdown_multiplier", return_value=1.0),
+                    patch("scripts.auto_tier.get_allocation", return_value=0.20),
+                ):
+                    _run(engine._generate_signals(city, target_date, "story18_test"))
+
+            conn = sqlite3.connect(f.name)
+            conn.row_factory = sqlite3.Row
+            reason_rows = conn.execute(
+                "SELECT reason, COUNT(*) AS count FROM v2_signal_blocks GROUP BY reason"
+            ).fetchall()
+            signal_count = conn.execute(
+                "SELECT COUNT(*) FROM v2_signals WHERE city = ? AND market_date = ?",
+                [city, target_date],
+            ).fetchone()[0]
+            conn.close()
+
+    reason_map = {r["reason"]: r["count"] for r in reason_rows}
+    assert signal_count == 0
+    assert reason_map.get("guardrail_divergence_block", 0) >= 1
+
+
+def _create_min_market_schema(conn: sqlite3.Connection, city: str, market_date: str) -> None:
+    conn.execute(
+        """CREATE TABLE market_snapshots (
+            city TEXT,
+            market_date TEXT,
+            bucket_label TEXT,
+            yes_price REAL,
+            fetch_ts TEXT
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO market_snapshots
+           (city, market_date, bucket_label, yes_price, fetch_ts)
+           VALUES (?, ?, ?, ?, ?)""",
+        [
+            city,
+            market_date,
+            "Will the high be between 30-31\u00b0C on March 12?",
+            0.60,
+            datetime.now(timezone.utc).isoformat(),
+        ],
+    )
+    conn.commit()
+
+
+def _create_min_trading_schema_old(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE v2_signals (
+            ts TEXT,
+            city TEXT,
+            market_date TEXT,
+            lead_hours INTEGER,
+            bucket TEXT,
+            side TEXT,
+            our_prob REAL,
+            mkt_prob REAL,
+            edge REAL,
+            signal_source TEXT,
+            variant TEXT,
+            posterior_mean REAL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            pnl REAL,
+            status TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            edge REAL,
+            price REAL,
+            lead_hours INTEGER,
+            created_at TEXT
+        )"""
+    )
+    conn.commit()
+
+
+def test_story18_bucket_probs_degrades_cleanly_for_older_schema():
+    import dashboard_v2_api
+
+    city = "Taipei"
+    market_date = "2026-04-17"
+    bucket_short = "30-31\u00b0C"
+
+    with tempfile.TemporaryDirectory() as d:
+        trading_db = f"{d}/trading.db"
+        market_db = f"{d}/market.db"
+
+        tconn = sqlite3.connect(trading_db)
+        tconn.row_factory = sqlite3.Row
+        _create_min_trading_schema_old(tconn)
+        tconn.execute(
+            """INSERT INTO v2_signals
+               (ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, edge, signal_source, variant, posterior_mean)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
+            [
+                datetime.now(timezone.utc).isoformat(),
+                city,
+                market_date,
+                24,
+                bucket_short,
+                "NO",
+                0.21,
+                0.60,
+                -0.39,
+                "ols",
+                28.0,
+            ],
+        )
+        tconn.commit()
+        tconn.close()
+
+        mconn = sqlite3.connect(market_db)
+        mconn.row_factory = sqlite3.Row
+        _create_min_market_schema(mconn, city, market_date)
+        mconn.close()
+
+        def _get_trading():
+            conn = sqlite3.connect(trading_db)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        def _get_market():
+            conn = sqlite3.connect(market_db)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        with (
+            patch("dashboard_v2_api._get_db", side_effect=_get_trading),
+            patch("dashboard_v2_api._get_market_db", side_effect=_get_market),
+        ):
+            payload = _run(dashboard_v2_api.bucket_probs(city, market_date, lead="all", mode="dry"))
+
+    assert payload["city"] == city
+    assert payload["date"] == market_date
+    assert payload["diagnostics"]["panel_mean"] is None
+    assert payload["diagnostics"]["likelihood_mean"] is None
+    assert payload["diagnostics"]["xgb_state"] == "unknown"
+    assert payload["blocked_reasons"] == []
+    assert payload["blocked_reasons_24h"] == []
+
+
+def test_story18_bucket_probs_exposes_diagnostics_and_block_reasons():
+    import dashboard_v2_api
+
+    city = "Taipei"
+    market_date = "2026-04-17"
+    bucket_short = "30-31\u00b0C"
+
+    with tempfile.TemporaryDirectory() as d:
+        trading_db = f"{d}/trading.db"
+        market_db = f"{d}/market.db"
+
+        tconn = sqlite3.connect(trading_db)
+        tconn.row_factory = sqlite3.Row
+        _create_min_trading_schema_old(tconn)
+        tconn.execute("ALTER TABLE v2_signals ADD COLUMN likelihood_mean REAL")
+        tconn.execute("ALTER TABLE v2_signals ADD COLUMN panel_mean REAL")
+        tconn.execute("ALTER TABLE v2_signals ADD COLUMN panel_gap REAL")
+        tconn.execute("ALTER TABLE v2_signals ADD COLUMN xgb_confirmed INTEGER")
+        tconn.execute("ALTER TABLE v2_signals ADD COLUMN xgb_disagree INTEGER")
+        tconn.execute("ALTER TABLE v2_signals ADD COLUMN negative_weight_count INTEGER")
+        tconn.execute(
+            """INSERT INTO v2_signals
+               (ts, city, market_date, lead_hours, bucket, side, our_prob, mkt_prob, edge, signal_source, variant, posterior_mean)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
+            [
+                datetime.now(timezone.utc).isoformat(),
+                city,
+                market_date,
+                24,
+                bucket_short,
+                "NO",
+                0.21,
+                0.60,
+                -0.39,
+                "ols",
+                28.0,
+            ],
+        )
+        tconn.execute(
+            """UPDATE v2_signals
+               SET likelihood_mean = 29.2,
+                   panel_mean = 30.1,
+                   panel_gap = 2.1,
+                   xgb_confirmed = 1,
+                   xgb_disagree = 0,
+                   negative_weight_count = 2"""
+        )
+        tconn.execute(
+            """CREATE TABLE v2_signal_blocks (
+                id INTEGER PRIMARY KEY,
+                ts TEXT,
+                city TEXT,
+                market_date TEXT,
+                reason TEXT
+            )"""
+        )
+        tconn.execute(
+            "INSERT INTO v2_signal_blocks (ts, city, market_date, reason) VALUES (?, ?, ?, ?)",
+            [
+                datetime.now(timezone.utc).isoformat(),
+                city,
+                market_date,
+                "guardrail_divergence_block",
+            ],
+        )
+        tconn.execute(
+            "INSERT INTO v2_signal_blocks (ts, city, market_date, reason) VALUES (?, ?, ?, ?)",
+            [
+                datetime.now(timezone.utc).isoformat(),
+                city,
+                market_date,
+                "guardrail_divergence_block",
+            ],
+        )
+        tconn.execute(
+            "INSERT INTO v2_signal_blocks (ts, city, market_date, reason) VALUES (?, ?, ?, ?)",
+            [datetime.now(timezone.utc).isoformat(), city, market_date, "morning_divergence"],
+        )
+        tconn.commit()
+        tconn.close()
+
+        mconn = sqlite3.connect(market_db)
+        mconn.row_factory = sqlite3.Row
+        _create_min_market_schema(mconn, city, market_date)
+        mconn.close()
+
+        def _get_trading():
+            conn = sqlite3.connect(trading_db)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        def _get_market():
+            conn = sqlite3.connect(market_db)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        with (
+            patch("dashboard_v2_api._get_db", side_effect=_get_trading),
+            patch("dashboard_v2_api._get_market_db", side_effect=_get_market),
+        ):
+            payload = _run(dashboard_v2_api.bucket_probs(city, market_date, lead="all", mode="dry"))
+
+    assert payload["diagnostics"]["panel_mean"] == pytest.approx(30.1)
+    assert payload["diagnostics"]["likelihood_mean"] == pytest.approx(29.2)
+    assert payload["diagnostics"]["posterior_mean"] == pytest.approx(28.0)
+    assert payload["diagnostics"]["panel_gap"] == pytest.approx(2.1)
+    assert payload["diagnostics"]["negative_weight_count"] == 2
+    assert payload["diagnostics"]["xgb_state"] == "confirmed"
+    reason_map = {row["reason"]: row["count"] for row in payload["blocked_reasons"]}
+    assert reason_map["guardrail_divergence_block"] == 2
+    assert reason_map["morning_divergence"] == 1

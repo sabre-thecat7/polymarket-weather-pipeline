@@ -1066,18 +1066,44 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
             lead_filter = "AND lead_hours >= 12"
 
         # Latest model predictions from v2_signals (most recent per bucket, filtered by lead)
-        signal_rows = conn.execute(
-            f"""SELECT bucket, our_prob, mkt_prob, edge, side, signal_source, lead_hours, ts
-            FROM v2_signals
-            WHERE city = ? AND market_date = ? AND variant IS NULL {lead_filter}
-              AND ts = (SELECT MAX(ts) FROM v2_signals
-                        WHERE city = ? AND market_date = ? AND variant IS NULL {lead_filter})
-            ORDER BY our_prob DESC""",
-            [city, date, city, date],
-        ).fetchall()
+        signal_required_cols = [
+            "bucket",
+            "our_prob",
+            "mkt_prob",
+            "edge",
+            "side",
+            "signal_source",
+            "lead_hours",
+            "ts",
+            "posterior_mean",
+        ]
+        signal_optional_cols = [
+            "likelihood_mean",
+            "panel_mean",
+            "panel_gap",
+            "xgb_confirmed",
+            "xgb_disagree",
+            "negative_weight_count",
+        ]
+        available_cols = {r[1] for r in conn.execute("PRAGMA table_info(v2_signals)").fetchall()}
+        selected_cols = [c for c in signal_required_cols if c in available_cols] + [
+            c for c in signal_optional_cols if c in available_cols
+        ]
+        signal_rows = []
+        if selected_cols:
+            signal_rows = conn.execute(
+                f"""SELECT {", ".join(selected_cols)}
+                FROM v2_signals
+                WHERE city = ? AND market_date = ? AND variant IS NULL {lead_filter}
+                  AND ts = (SELECT MAX(ts) FROM v2_signals
+                            WHERE city = ? AND market_date = ? AND variant IS NULL {lead_filter})
+                ORDER BY our_prob DESC""",
+                [city, date, city, date],
+            ).fetchall()
 
         model_probs = {}
         for s in signal_rows:
+            row = dict(s)
             b = s["bucket"]
             if b not in model_probs:
                 model_probs[b] = {
@@ -1085,18 +1111,88 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
                     "edge": round(s["edge"], 4),
                     "side": s["side"],
                     "source": s["signal_source"],
+                    "posterior_mean": row.get("posterior_mean"),
+                    "likelihood_mean": row.get("likelihood_mean"),
+                    "panel_mean": row.get("panel_mean"),
+                    "panel_gap": row.get("panel_gap"),
+                    "xgb_confirmed": row.get("xgb_confirmed"),
+                    "xgb_disagree": row.get("xgb_disagree"),
+                    "negative_weight_count": row.get("negative_weight_count"),
                 }
 
-                # Latest market prices from snapshots
-                snap_rows = market_conn.execute(
-                    """SELECT bucket_label, yes_price
-                        FROM main.market_snapshots
-                        WHERE city = ? AND market_date = ?
-                            AND fetch_ts = (SELECT MAX(fetch_ts) FROM main.market_snapshots
-                                                            WHERE city = ? AND market_date = ?)
+        # Latest market prices from snapshots
+        snap_rows = market_conn.execute(
+            """SELECT bucket_label, yes_price
+                FROM main.market_snapshots
+                WHERE city = ? AND market_date = ?
+                    AND fetch_ts = (SELECT MAX(fetch_ts) FROM main.market_snapshots
+                                            WHERE city = ? AND market_date = ?)
             ORDER BY yes_price DESC""",
-                    [city, date, city, date],
-                ).fetchall()
+            [city, date, city, date],
+        ).fetchall()
+
+        diagnostics = {
+            "panel_mean": None,
+            "likelihood_mean": None,
+            "posterior_mean": None,
+            "panel_gap": None,
+            "negative_weight_count": None,
+            "xgb_confirmed_count": 0,
+            "xgb_disagree_count": 0,
+            "xgb_state": "unknown",
+        }
+        if signal_rows:
+            latest = dict(signal_rows[0])
+            diagnostics["panel_mean"] = latest.get("panel_mean")
+            diagnostics["likelihood_mean"] = latest.get("likelihood_mean")
+            diagnostics["posterior_mean"] = latest.get("posterior_mean")
+            diagnostics["panel_gap"] = latest.get("panel_gap")
+            if diagnostics["panel_gap"] is None:
+                pm = diagnostics["panel_mean"]
+                post = diagnostics["posterior_mean"]
+                if pm is not None and post is not None:
+                    diagnostics["panel_gap"] = pm - post
+            diagnostics["negative_weight_count"] = latest.get("negative_weight_count")
+
+            confirmed_count = 0
+            disagree_count = 0
+            for row in signal_rows:
+                item = dict(row)
+                if item.get("xgb_confirmed") == 1:
+                    confirmed_count += 1
+                if item.get("xgb_disagree") == 1:
+                    disagree_count += 1
+            diagnostics["xgb_confirmed_count"] = confirmed_count
+            diagnostics["xgb_disagree_count"] = disagree_count
+            if disagree_count > 0:
+                diagnostics["xgb_state"] = "disagree"
+            elif confirmed_count > 0:
+                diagnostics["xgb_state"] = "confirmed"
+
+        blocked_reasons = []
+        blocked_reasons_24h = []
+        block_cols = {r[1] for r in conn.execute("PRAGMA table_info(v2_signal_blocks)").fetchall()}
+        if block_cols:
+            blocked_rows = conn.execute(
+                """SELECT reason, COUNT(*) AS count
+                   FROM v2_signal_blocks
+                   WHERE city = ? AND market_date = ?
+                   GROUP BY reason
+                   ORDER BY count DESC, reason ASC""",
+                [city, date],
+            ).fetchall()
+            blocked_reasons = [dict(r) for r in blocked_rows]
+
+            blocked_rows_24h = conn.execute(
+                """SELECT reason, COUNT(*) AS count
+                   FROM v2_signal_blocks
+                   WHERE city = ?
+                     AND ts >= datetime('now', '-24 hours')
+                   GROUP BY reason
+                   ORDER BY count DESC, reason ASC""",
+                [city],
+            ).fetchall()
+            blocked_reasons_24h = [dict(r) for r in blocked_rows_24h]
 
         market_prices = {}
         for s in snap_rows:
@@ -1196,8 +1292,13 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
         ).fetchall()
 
         # Determine model source and lead from signals
-        signal_source = signal_rows[0]["signal_source"] if signal_rows else None
-        signal_lead_hours = signal_rows[0]["lead_hours"] if signal_rows else None
+        if signal_rows:
+            latest_signal = dict(signal_rows[0])
+            signal_source = latest_signal.get("signal_source")
+            signal_lead_hours = latest_signal.get("lead_hours")
+        else:
+            signal_source = None
+            signal_lead_hours = None
         signal_lead = (
             ("D-0" if signal_lead_hours is not None and signal_lead_hours < 12 else "D-1")
             if signal_lead_hours is not None
@@ -1216,6 +1317,9 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
             "city": city,
             "date": date,
             "buckets": buckets,
+            "diagnostics": diagnostics,
+            "blocked_reasons": blocked_reasons,
+            "blocked_reasons_24h": blocked_reasons_24h,
             "signal_ts": signal_rows[0]["ts"] if signal_rows else None,
             "signal_source": signal_source,
             "lead": signal_lead,
@@ -2003,17 +2107,6 @@ async def ops_metrics(hours: int = 24):
         cutoff = (
             datetime.now(timezone.utc) - __import__("datetime").timedelta(hours=hours)
         ).isoformat()
-        rows = conn.execute(
-            """SELECT ts, heartbeat_age_s, redis_ok, signals_15m, orders_15m,
-                      fills_15m, cancels_15m, rejects_15m,
-                      open_positions_dry, open_positions_live,
-                      daily_pnl_dry, daily_pnl_live, cumulative_pnl_live,
-                      forecast_age_max_s, station_age_max_s, market_snapshot_age_s,
-                      fill_rate_7d, avg_slippage_7d, clob_errors_today,
-                      wallet_usdc, bankroll_live, loss_cap_pct
-               FROM ops_metrics WHERE ts > ? ORDER BY ts""",
-            [cutoff],
-        ).fetchall()
         cols = [
             "ts",
             "heartbeat_age_s",
@@ -2035,10 +2128,27 @@ async def ops_metrics(hours: int = 24):
             "avg_slippage_7d",
             "clob_errors_today",
             "wallet_usdc",
+            "deployed_live",
+            "committed_live",
+            "wallet_expected_usdc",
+            "wallet_drift_usdc",
             "bankroll_live",
             "loss_cap_pct",
         ]
-        return [dict(zip(cols, r)) for r in rows]
+        available = {r[1] for r in conn.execute("PRAGMA table_info(ops_metrics)").fetchall()}
+        selected = [c for c in cols if c in available]
+        rows = conn.execute(
+            f"SELECT {', '.join(selected)} FROM ops_metrics WHERE ts > ? ORDER BY ts",
+            [cutoff],
+        ).fetchall()
+        payload = []
+        missing = [c for c in cols if c not in selected]
+        for row in rows:
+            item = dict(zip(selected, row))
+            for key in missing:
+                item[key] = None
+            payload.append(item)
+        return payload
     except Exception:
         return []
     finally:

@@ -43,6 +43,10 @@ def _now_et_timestamp() -> str:
 # Widens to 30 after 12-month backfill (Phase 2).
 DECAY_HALF_LIFE_DAYS = 14
 
+# Walk-forward alpha candidates for Ridge regularization.
+# Dynamic scales around the heuristic alpha are added per fit call.
+RIDGE_ALPHA_GRID = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0]
+
 
 def _doy_features(date_str: str) -> tuple[float, float]:
     """Compute sin/cos seasonal features from date string.
@@ -207,6 +211,12 @@ class BayesianTempModel:
         self.per_lead_n: dict[int, int] = {}
         self.per_lead_r2: dict[int, float] = {}
         self.use_per_lead: bool = False  # set True when per-lead fitting activates
+        # Story 15: audit-friendly Ridge alpha selection metadata.
+        self.ridge_alpha_mode: str = "walkforward"
+        self.ridge_alpha_global: float = 0.0
+        self.ridge_alpha_cv_mse_global: float | None = None
+        self.ridge_alpha_by_lead: dict[int, float] = {}
+        self.ridge_alpha_cv_mse_by_lead: dict[int, float] = {}
 
     # ------------------------------------------------------------------
     # Feature detection
@@ -462,12 +472,90 @@ class BayesianTempModel:
         self._era5_cache = rows
         return rows
 
+    @staticmethod
+    def _decay_weights(dates: list[str]) -> np.ndarray:
+        """Compute exponential-decay sample weights from date strings."""
+        ref_date = max(dates)
+        age_days = np.array(
+            [
+                (datetime.strptime(ref_date, "%Y-%m-%d") - datetime.strptime(d, "%Y-%m-%d")).days
+                for d in dates
+            ],
+            dtype=float,
+        )
+        return np.exp(-age_days * np.log(2) / DECAY_HALF_LIFE_DAYS)
+
+    @staticmethod
+    def _select_ridge_alpha_walkforward(
+        X_aug: np.ndarray,
+        y: np.ndarray,
+        dates: list[str],
+        *,
+        alphas: list[float],
+        default_alpha: float,
+        min_train_rows: int,
+        sample_weight: Optional[np.ndarray] = None,
+    ) -> tuple[float, float | None, int]:
+        """Select Ridge alpha via walk-forward CV (RidgeCV-equivalent for time series)."""
+        if len(y) == 0 or len(set(dates)) < 3:
+            return float(default_alpha), None, 0
+
+        date_arr = np.array(dates)
+        unique_dates = sorted(set(dates))
+
+        sse_by_alpha = {float(a): 0.0 for a in alphas}
+        n_by_alpha = {float(a): 0 for a in alphas}
+        folds = 0
+
+        for val_date in unique_dates[1:]:
+            train_mask = date_arr < val_date
+            val_mask = date_arr == val_date
+            if int(train_mask.sum()) < min_train_rows or int(val_mask.sum()) == 0:
+                continue
+
+            X_tr = X_aug[train_mask]
+            y_tr = y[train_mask]
+            X_val = X_aug[val_mask]
+            y_val = y[val_mask]
+            w_tr = sample_weight[train_mask] if sample_weight is not None else None
+
+            fold_used = False
+            for alpha in sorted(set(float(a) for a in alphas if a > 0)):
+                model = Ridge(alpha=alpha, fit_intercept=False)
+                try:
+                    if w_tr is not None:
+                        model.fit(X_tr, y_tr, sample_weight=w_tr)
+                    else:
+                        model.fit(X_tr, y_tr)
+                except Exception:
+                    continue
+
+                pred = model.predict(X_val)
+                err = pred - y_val
+                sse_by_alpha[alpha] += float(np.sum(err * err))
+                n_by_alpha[alpha] += len(y_val)
+                fold_used = True
+
+            if fold_used:
+                folds += 1
+
+        candidates = [a for a, n in n_by_alpha.items() if n > 0]
+        if not candidates:
+            return float(default_alpha), None, folds
+
+        mse_by_alpha = {a: sse_by_alpha[a] / n_by_alpha[a] for a in candidates}
+        best_alpha = min(sorted(candidates), key=lambda a: mse_by_alpha[a])
+        return float(best_alpha), float(mse_by_alpha[best_alpha]), folds
+
     # ------------------------------------------------------------------
     # Fitting
     # ------------------------------------------------------------------
 
     def fit(
-        self, as_of_date: Optional[str] = None, coverage_threshold: float = 0.75
+        self,
+        as_of_date: Optional[str] = None,
+        coverage_threshold: float = 0.75,
+        ridge_alpha_mode: str = "walkforward",
     ) -> "BayesianTempModel":
         """
         Fit lead-time interaction regression with per-lead model selection.
@@ -491,7 +579,22 @@ class BayesianTempModel:
                         must appear in to be included in the global OLS.
                         Default 0.75 (75%). Lower to include newer models
                         with less history.
+            ridge_alpha_mode: Alpha selection mode for Ridge regularization.
+                        "walkforward" (default): time-aware CV selection.
+                        "heuristic": use legacy heuristic alpha directly.
         """
+        if ridge_alpha_mode not in {"walkforward", "heuristic"}:
+            raise ValueError(
+                f"Unsupported ridge_alpha_mode '{ridge_alpha_mode}'. "
+                "Expected 'walkforward' or 'heuristic'."
+            )
+        self.ridge_alpha_mode = ridge_alpha_mode
+        # Reset alpha metadata on each fit.
+        self.ridge_alpha_global = 0.0
+        self.ridge_alpha_cv_mse_global = None
+        self.ridge_alpha_by_lead = {}
+        self.ridge_alpha_cv_mse_by_lead = {}
+
         raw_data = self._load_training_data(as_of_date=as_of_date)
         if not raw_data:
             raise RuntimeError("No forecast-actual pairs found in database.")
@@ -639,22 +742,50 @@ class BayesianTempModel:
 
         # Ridge regression: y = α + β·f + γ·f·L + δ·sin(2π·doy/365) + ε·cos(2π·doy/365)
         # Ridge prevents gamma explosion from multicollinearity.
-        # Decay weights: recent data weighted more (half-life = DECAY_HALF_LIFE_DAYS).
+        # Story 15: alpha is selected by walk-forward CV (time-aware RidgeCV-equivalent).
         X_aug = np.column_stack([np.ones(self.n_samples), X])
-        _ridge_alpha = max(1.0, n_params / max(self.n_samples, 1) * 10)
+        default_alpha = max(1.0, n_params / max(self.n_samples, 1) * 10)
+        decay_weights = self._decay_weights([d for d, _ in dates_leads])
+        if ridge_alpha_mode == "heuristic":
+            self.ridge_alpha_global = float(default_alpha)
+            self.ridge_alpha_cv_mse_global = None
+            wf_folds = 0
+            log.info(
+                "Ridge alpha global heuristic for %s: alpha=%.3f",
+                self.city,
+                self.ridge_alpha_global,
+            )
+        else:
+            alpha_grid = sorted(
+                set(RIDGE_ALPHA_GRID + [default_alpha / 3.0, default_alpha, default_alpha * 3.0])
+            )
+            self.ridge_alpha_global, self.ridge_alpha_cv_mse_global, wf_folds = (
+                self._select_ridge_alpha_walkforward(
+                    X_aug,
+                    y,
+                    [d for d, _ in dates_leads],
+                    alphas=alpha_grid,
+                    default_alpha=default_alpha,
+                    min_train_rows=n_params + 1,
+                    sample_weight=decay_weights,
+                )
+            )
+            if self.ridge_alpha_cv_mse_global is None:
+                log.info(
+                    "Ridge alpha global fallback for %s: alpha=%.3f (insufficient walk-forward folds)",
+                    self.city,
+                    self.ridge_alpha_global,
+                )
+            else:
+                log.info(
+                    "Ridge alpha global for %s: alpha=%.3f wf_mse=%.4f folds=%d",
+                    self.city,
+                    self.ridge_alpha_global,
+                    self.ridge_alpha_cv_mse_global,
+                    wf_folds,
+                )
 
-        # Compute exponential decay sample weights
-        ref_date = max(d for d, _ in dates_leads)
-        age_days = np.array(
-            [
-                (datetime.strptime(ref_date, "%Y-%m-%d") - datetime.strptime(d, "%Y-%m-%d")).days
-                for d, _ in dates_leads
-            ],
-            dtype=float,
-        )
-        decay_weights = np.exp(-age_days * np.log(2) / DECAY_HALF_LIFE_DAYS)
-
-        ridge = Ridge(alpha=_ridge_alpha, fit_intercept=False)
+        ridge = Ridge(alpha=self.ridge_alpha_global, fit_intercept=False)
         ridge.fit(X_aug, y, sample_weight=decay_weights)
         beta_vec = ridge.coef_
 
@@ -726,6 +857,7 @@ class BayesianTempModel:
             # Fit per-lead regression: y = α_l + Σ(β_m × f_m) using debiased data
             X_lead = []
             y_lead = []
+            lead_dates = []
             per_lead_raw_indices = []
             for raw_idx, obs in enumerate(debiased_data):
                 if obs["lead_hours"] != lh:
@@ -733,6 +865,7 @@ class BayesianTempModel:
                 if all(m in obs for m in lead_models):
                     X_lead.append([obs[m] for m in lead_models])
                     y_lead.append(obs["actual"])
+                    lead_dates.append(obs["date"])
                     per_lead_raw_indices.append(raw_idx)
 
             X_l = np.array(X_lead)
@@ -744,9 +877,33 @@ class BayesianTempModel:
                 continue
 
             X_l_aug = np.column_stack([np.ones(n_l), X_l])
-            _ridge_alpha_l = max(1.0, k_l / max(n_l, 1) * 10)
-            ridge_l = Ridge(alpha=_ridge_alpha_l, fit_intercept=False)
-            ridge_l.fit(X_l_aug, y_l)
+            default_alpha_l = max(1.0, k_l / max(n_l, 1) * 10)
+            decay_weights_l = self._decay_weights(lead_dates)
+            if ridge_alpha_mode == "heuristic":
+                ridge_alpha_l = float(default_alpha_l)
+                ridge_mse_l = None
+            else:
+                alpha_grid_l = sorted(
+                    set(
+                        RIDGE_ALPHA_GRID
+                        + [default_alpha_l / 3.0, default_alpha_l, default_alpha_l * 3.0]
+                    )
+                )
+                ridge_alpha_l, ridge_mse_l, _ = self._select_ridge_alpha_walkforward(
+                    X_l_aug,
+                    y_l,
+                    lead_dates,
+                    alphas=alpha_grid_l,
+                    default_alpha=default_alpha_l,
+                    min_train_rows=k_l + 2,
+                    sample_weight=decay_weights_l,
+                )
+            self.ridge_alpha_by_lead[lh] = float(ridge_alpha_l)
+            if ridge_mse_l is not None:
+                self.ridge_alpha_cv_mse_by_lead[lh] = float(ridge_mse_l)
+
+            ridge_l = Ridge(alpha=ridge_alpha_l, fit_intercept=False)
+            ridge_l.fit(X_l_aug, y_l, sample_weight=decay_weights_l)
             b_l = ridge_l.coef_
 
             self.per_lead_models[lh] = lead_models
@@ -772,12 +929,13 @@ class BayesianTempModel:
 
             self.use_per_lead = True
             log.info(
-                "Per-lead fit D-%d: %d models (%s), n=%d, R²=%.4f",
+                "Per-lead fit D-%d: %d models (%s), n=%d, R²=%.4f, alpha=%.3f",
                 lh // 24,
                 k_l,
                 ", ".join(lead_models),
                 n_l,
                 self.per_lead_r2[lh],
+                ridge_alpha_l,
             )
 
         # --- Stage 2: calibrate δ from ensemble spread vs |residual| ---
@@ -1017,6 +1175,13 @@ class BayesianTempModel:
                 "gamma": self.gamma,
                 "seasonal_sin": self.seasonal_sin,
                 "seasonal_cos": self.seasonal_cos,
+                "ridge_alpha_mode": self.ridge_alpha_mode,
+                "ridge_alpha_global": self.ridge_alpha_global,
+                "ridge_alpha_cv_mse_global": self.ridge_alpha_cv_mse_global,
+                "ridge_alpha_by_lead": {str(k): v for k, v in self.ridge_alpha_by_lead.items()},
+                "ridge_alpha_cv_mse_by_lead": {
+                    str(k): v for k, v in self.ridge_alpha_cv_mse_by_lead.items()
+                },
             }
         )
         std_by_lead = json.dumps({str(k): v for k, v in self.residual_std_by_lead.items()})
@@ -1129,6 +1294,18 @@ class BayesianTempModel:
         self.gamma = coefs["gamma"]
         self.seasonal_sin = coefs.get("seasonal_sin", 0.0)
         self.seasonal_cos = coefs.get("seasonal_cos", 0.0)
+        self.ridge_alpha_mode = coefs.get("ridge_alpha_mode", "walkforward")
+        self.ridge_alpha_global = float(coefs.get("ridge_alpha_global", 0.0) or 0.0)
+        ridge_mse_global = coefs.get("ridge_alpha_cv_mse_global")
+        self.ridge_alpha_cv_mse_global = (
+            float(ridge_mse_global) if ridge_mse_global is not None else None
+        )
+        self.ridge_alpha_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_by_lead", {}).items()
+        }
+        self.ridge_alpha_cv_mse_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_cv_mse_by_lead", {}).items()
+        }
 
         self.residual_std = row["residual_std"]
         self.residual_std_by_lead = {

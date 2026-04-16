@@ -134,6 +134,16 @@ class ModelServer:
             model.gamma = coefs.get("gamma", {})
             model.seasonal_sin = coefs.get("seasonal_sin", 0.0)
             model.seasonal_cos = coefs.get("seasonal_cos", 0.0)
+            model.ridge_alpha_global = float(coefs.get("ridge_alpha_global", 0.0) or 0.0)
+            model.ridge_alpha_cv_mse_global = coefs.get("ridge_alpha_cv_mse_global")
+            if model.ridge_alpha_cv_mse_global is not None:
+                model.ridge_alpha_cv_mse_global = float(model.ridge_alpha_cv_mse_global)
+            model.ridge_alpha_by_lead = {
+                int(k): float(v) for k, v in coefs.get("ridge_alpha_by_lead", {}).items()
+            }
+            model.ridge_alpha_cv_mse_by_lead = {
+                int(k): float(v) for k, v in coefs.get("ridge_alpha_cv_mse_by_lead", {}).items()
+            }
             model.intercept = float(data.get("intercept", 0))
             model.residual_std = float(data.get("residual_std", 0))
             model.residual_std_by_lead = {

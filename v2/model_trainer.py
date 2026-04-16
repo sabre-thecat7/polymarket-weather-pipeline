@@ -23,6 +23,7 @@ from split_db_reads import load_wu_city_actuals
 from v2 import config as v2cfg
 from v2.bucket_calibrator import BucketCalibrator
 from v2.conformal import ConformalOLSWrapper, ConformalXGBWrapper
+from v2.model_publish_audit import run_model_publish_audit
 
 log = logging.getLogger(__name__)
 
@@ -34,17 +35,56 @@ _XGB_MAX_OUTLIER_CITIES = 3  # Skip warm-start if >3 cities have WU outliers
 
 
 def _fit_city(city: str) -> dict | None:
-    """Fit model for one city (sync, runs in thread pool).
+    """Fit + audit one city model (sync, runs in thread pool).
 
-    Returns Redis HASH data dict on success, None on failure.
+    Returns a dict with publish status, audit payload, and model_data (on pass).
     """
     try:
         model = BayesianTempModel(city=city, use_wu=config.WU_TRAIN_ENABLED)
         model.fit()
+
+        audit = run_model_publish_audit(city, model)
+        audit_dict = audit.to_dict()
+
+        if not audit.passed:
+            metrics = audit_dict.get("metrics", {})
+            log.warning(
+                "Model publish audit BLOCK for %s: reasons=%s worst_weight=%s neg_w=%s p95_gap=%s",
+                city,
+                ",".join(audit_dict.get("reasons", [])),
+                metrics.get("worst_weight"),
+                metrics.get("negative_weights"),
+                metrics.get("panel_gap_p95"),
+            )
+            return {
+                "city": city,
+                "status": "audit_failed",
+                "publish_ok": False,
+                "audit": audit_dict,
+                "error": None,
+                "model_data": None,
+            }
+
+        # Audit passed — publish candidate is allowed to replace current state.
         model.save_state()  # Write to SQLite (canonical)
 
         # Build Redis-compatible data dict
-        coefs = json.dumps({"beta": model.beta, "gamma": model.gamma})
+        coefs = json.dumps(
+            {
+                "beta": model.beta,
+                "gamma": model.gamma,
+                "seasonal_sin": getattr(model, "seasonal_sin", 0.0),
+                "seasonal_cos": getattr(model, "seasonal_cos", 0.0),
+                "ridge_alpha_global": getattr(model, "ridge_alpha_global", 0.0),
+                "ridge_alpha_cv_mse_global": getattr(model, "ridge_alpha_cv_mse_global", None),
+                "ridge_alpha_by_lead": {
+                    str(k): v for k, v in getattr(model, "ridge_alpha_by_lead", {}).items()
+                },
+                "ridge_alpha_cv_mse_by_lead": {
+                    str(k): v for k, v in getattr(model, "ridge_alpha_cv_mse_by_lead", {}).items()
+                },
+            }
+        )
         std_by_lead = json.dumps({str(k): v for k, v in model.residual_std_by_lead.items()})
         rolling_bias = json.dumps({str(k): v for k, v in model.rolling_bias.items()})
         rolling_n = json.dumps({str(k): v for k, v in model.rolling_n.items()})
@@ -78,26 +118,70 @@ def _fit_city(city: str) -> dict | None:
                 }
             )
 
+        metrics = audit_dict.get("metrics", {})
         log.info(
-            "Fitted %s: N=%d, δ=%.4f%s",
+            "Fitted %s: N=%d, δ=%.4f%s, audit=PASS (worst_weight=%s p95_gap=%s)",
             city,
             model.n_samples,
             model.delta,
             " (per-lead)" if model.use_per_lead else "",
+            metrics.get("worst_weight"),
+            metrics.get("panel_gap_p95"),
         )
-        return data
+        return {
+            "city": city,
+            "status": "published",
+            "publish_ok": True,
+            "audit": audit_dict,
+            "error": None,
+            "model_data": data,
+        }
 
     except Exception:
         log.exception("Fit failed for %s", city)
-        return None
+        return {
+            "city": city,
+            "status": "fit_failed",
+            "publish_ok": False,
+            "audit": None,
+            "error": "fit_failed",
+            "model_data": None,
+        }
+
+
+def _audit_redis_payload(city: str, fit_result: dict) -> dict[str, str]:
+    """Build machine-readable audit payload for Redis."""
+    audit = fit_result.get("audit") or {}
+    return {
+        "city": city,
+        "status": fit_result.get("status", "unknown"),
+        "publish_ok": str(int(bool(fit_result.get("publish_ok")))),
+        "error": fit_result.get("error") or "",
+        "audit_json": json.dumps(audit, sort_keys=True),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 async def train_city(redis, bus, city: str) -> bool:
     """Fit one city in a thread, publish to Redis + event bus."""
     # Run sync fit() in thread pool
-    data = await asyncio.to_thread(_fit_city, city)
-    if data is None:
+    fit_result = await asyncio.to_thread(_fit_city, city)
+    if fit_result is None:
         return False
+
+    # Always persist machine-readable audit state for this publish attempt.
+    audit_key = v2cfg.KEY_MODEL_AUDIT.format(city=city)
+    audit_payload = _audit_redis_payload(city, fit_result)
+    try:
+        await redis.hset(audit_key, mapping=audit_payload)
+    except Exception:
+        log.exception("Model audit persistence failed for %s — blocking publish", city)
+        return False
+
+    if not fit_result.get("publish_ok"):
+        return False
+
+    data = fit_result.get("model_data") or {}
 
     # Write to Redis
     key = v2cfg.KEY_MODEL.format(city=city)

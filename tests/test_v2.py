@@ -13,8 +13,9 @@ import json
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -327,11 +328,14 @@ class TestModelTrainer:
 
     def test_fit_city_returns_redis_data(self):
         """_fit_city should return a dict with all required Redis HASH fields."""
+        from v2.model_publish_audit import ModelPublishAuditResult
         from v2.model_trainer import _fit_city
 
         mock_model = MagicMock()
         mock_model.beta = {"gfs_seamless": 0.5}
         mock_model.gamma = {}
+        mock_model.seasonal_sin = 0.1
+        mock_model.seasonal_cos = -0.2
         mock_model.intercept = 1.0
         mock_model.residual_std = 2.5
         mock_model.residual_std_by_lead = {0: 1.8}
@@ -343,52 +347,120 @@ class TestModelTrainer:
         mock_model.models_used = ["gfs_seamless"]
         mock_model.rolling_bias = {0: -0.3}
         mock_model.rolling_n = {0: 50}
+        mock_model.ridge_alpha_global = 3.0
+        mock_model.ridge_alpha_cv_mse_global = 1.25
+        mock_model.ridge_alpha_by_lead = {0: 2.0}
+        mock_model.ridge_alpha_cv_mse_by_lead = {0: 1.1}
         mock_model.use_per_lead = False
 
-        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
-            data = _fit_city(CITY)
+        audit = ModelPublishAuditResult(
+            city=CITY,
+            passed=True,
+            checks={
+                "coef_worst_weight": True,
+                "coef_negative_weight_count": True,
+                "behavior_panel_gap_p95": True,
+                "behavior_panel_gap_over_block_rate": True,
+            },
+            reasons=[],
+            metrics={"worst_weight": -0.4, "panel_gap_p95": 1.2},
+            thresholds={},
+            audited_at="2026-04-16T00:00:00+00:00",
+        )
 
-        assert data is not None
+        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
+            with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
+                fit_result = _fit_city(CITY)
+
+        assert fit_result is not None
+        assert fit_result["publish_ok"] is True
+        assert fit_result["status"] == "published"
+        data = fit_result["model_data"]
+
         assert data["city"] == CITY
         assert "intercept" in data
         assert "regression_coefs" in data
         assert "n_samples" in data
         assert "last_updated" in data
+        coefs = json.loads(data["regression_coefs"])
+        assert "ridge_alpha_global" in coefs
+        assert "ridge_alpha_by_lead" in coefs
 
-    def test_fit_city_returns_none_on_failure(self):
-        """_fit_city should return None if fit() raises."""
+    def test_fit_city_returns_failure_status_on_fit_error(self):
+        """_fit_city should return fit_failed status if fit() raises."""
         from v2.model_trainer import _fit_city
 
         mock_model = MagicMock()
         mock_model.fit.side_effect = RuntimeError("no data")
 
         with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
-            data = _fit_city(CITY)
+            fit_result = _fit_city(CITY)
 
-        assert data is None
+        assert fit_result is not None
+        assert fit_result["publish_ok"] is False
+        assert fit_result["status"] == "fit_failed"
+
+    def test_fit_city_blocks_publish_on_audit_failure_and_keeps_last_good(self):
+        """If publish audit fails, _fit_city should not save_state() or publish candidate."""
+        from v2.model_publish_audit import ModelPublishAuditResult
+        from v2.model_trainer import _fit_city
+
+        mock_model = MagicMock()
+        audit = ModelPublishAuditResult(
+            city=CITY,
+            passed=False,
+            checks={
+                "coef_worst_weight": False,
+                "coef_negative_weight_count": True,
+                "behavior_panel_gap_p95": True,
+                "behavior_panel_gap_over_block_rate": True,
+            },
+            reasons=["coef_worst_weight"],
+            metrics={"worst_weight": -2.4, "negative_weights": 9, "panel_gap_p95": 1.1},
+            thresholds={},
+            audited_at="2026-04-16T00:00:00+00:00",
+        )
+
+        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
+            with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
+                fit_result = _fit_city(CITY)
+
+        assert fit_result["publish_ok"] is False
+        assert fit_result["status"] == "audit_failed"
+        mock_model.save_state.assert_not_called()
 
     def test_train_city_publishes_event(self):
         """train_city should publish a model_refit event on success."""
+        from v2 import config as v2cfg
         from v2.model_trainer import train_city
 
         redis_mock = AsyncMock()
         bus_mock = AsyncMock()
 
-        fit_data = {
+        fit_result = {
             "city": CITY,
-            "n_samples": "100",
-            "delta": "0.15",
-            "intercept": "1.0",
+            "status": "published",
+            "publish_ok": True,
+            "audit": {"passed": True, "reasons": []},
+            "error": None,
+            "model_data": {
+                "city": CITY,
+                "n_samples": "100",
+                "delta": "0.15",
+                "intercept": "1.0",
+            },
         }
 
         async def go():
             return await train_city(redis_mock, bus_mock, CITY)
 
-        with patch("v2.model_trainer._fit_city", return_value=fit_data):
+        with patch("v2.model_trainer._fit_city", return_value=fit_result):
             result = _run(go())
 
         assert result is True
-        redis_mock.hset.assert_called_once()
+        assert redis_mock.hset.call_count == 2
+        assert redis_mock.hset.call_args_list[0][0][0] == v2cfg.KEY_MODEL_AUDIT.format(city=CITY)
+        assert redis_mock.hset.call_args_list[1][0][0] == v2cfg.KEY_MODEL.format(city=CITY)
         bus_mock.publish.assert_called_once()
         pub_args = bus_mock.publish.call_args
         event_data = pub_args[0][1]
@@ -396,6 +468,33 @@ class TestModelTrainer:
         assert event_data["city"] == CITY
 
     def test_train_city_returns_false_on_failure(self):
+        from v2 import config as v2cfg
+        from v2.model_trainer import train_city
+
+        fit_result = {
+            "city": CITY,
+            "status": "audit_failed",
+            "publish_ok": False,
+            "audit": {"passed": False, "reasons": ["coef_worst_weight"]},
+            "error": None,
+            "model_data": None,
+        }
+
+        redis_mock = AsyncMock()
+        bus_mock = AsyncMock()
+
+        async def go_fail():
+            return await train_city(redis_mock, bus_mock, CITY)
+
+        with patch("v2.model_trainer._fit_city", return_value=fit_result):
+            result = _run(go_fail())
+
+        assert result is False
+        redis_mock.hset.assert_called_once()
+        assert redis_mock.hset.call_args[0][0] == v2cfg.KEY_MODEL_AUDIT.format(city=CITY)
+        bus_mock.publish.assert_not_called()
+
+    def test_train_city_returns_false_on_missing_fit_result(self):
         from v2.model_trainer import train_city
 
         async def go():
@@ -419,6 +518,11 @@ class TestV2Config:
         from v2 import config as v2cfg
 
         assert v2cfg.KEY_MODEL.format(city="NYC") == "pm:model:NYC"
+        assert v2cfg.KEY_MODEL_AUDIT.format(city="NYC") == "pm:model_audit:NYC"
+        assert (
+            v2cfg.KEY_MORNING_REEVAL.format(city="NYC", date="2026-03-12")
+            == "pm:morning_reval:NYC:2026-03-12"
+        )
         assert (
             v2cfg.KEY_FORECASTS.format(city="NYC", date="2026-03-12")
             == "pm:forecasts:NYC:2026-03-12"
@@ -728,6 +832,114 @@ class TestSignalEngine:
 
         return SignalEngine(model_server, redis_mock or AsyncMock())
 
+    def _run_story14_case(
+        self,
+        *,
+        posterior_mean: float,
+        panel_models: int = 5,
+        xgb_loaded: bool = True,
+        xgb_prob: float = 0.35,
+        market_prob: float = 0.60,
+        ols_prob: float = 0.21,
+        include_xgb_shadow: bool = True,
+    ):
+        """Run one INTL OLS NO guardrail scenario and return (rows, engine)."""
+        import tempfile
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        fixed_now = datetime.now(timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
+
+        bucket_label = "Will the high be between 30-31°C on March 12?"
+        model_names = [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "cma_grapes_global",
+            "metno_seamless",
+        ]
+        city_models = model_names[:panel_models]
+
+        forecasts = {model: f"{29.0 + idx * 0.2:.2f}" for idx, model in enumerate(city_models)}
+        forecasts["ts"] = fixed_now.isoformat()
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                forecasts,
+                {},
+                {bucket_label: str(market_prob)},
+                {},
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.xgb_loaded.return_value = xgb_loaded
+        server.registry = MagicMock()
+        server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+        server.registry.get_shadows.return_value = (
+            [SimpleNamespace(name="xgb", variant="xgb_base", predict_fn="predict_xgb")]
+            if include_xgb_shadow
+            else []
+        )
+        server.predict.return_value = {
+            "posterior_mean": posterior_mean,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: ols_prob},
+        }
+        server.predict_xgb.return_value = {
+            "posterior_mean": posterior_mean + 1.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: xgb_prob},
+        }
+
+        target_date = (
+            fixed_now.astimezone(ZoneInfo("Asia/Taipei")).date() + timedelta(days=1)
+        ).isoformat()
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "Taipei": {
+                            "tz": "Asia/Taipei",
+                            "temperature_unit": "celsius",
+                            "nwp_models": city_models,
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"Taipei": 0.20}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+                    async def go():
+                        await engine._generate_signals("Taipei", target_date, "test")
+
+                    with patch("v2.signal_engine.datetime", fixed_datetime):
+                        with (
+                            patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12),
+                            patch("v2.signal_engine.v2cfg.INTL_OLS_NO_DIVERGENCE_BLOCK_C", 3.0),
+                            patch("v2.signal_engine.v2cfg.INTL_OLS_NO_DIVERGENCE_MIN_MODELS", 5),
+                            patch("v2.signal_engine.v2cfg.INTL_OLS_NO_XGB_CONFIRM_EDGE", -0.03),
+                            patch("v2.signal_engine.v2cfg.INTL_OLS_NO_XGB_FAIL_OPEN", True),
+                        ):
+                            _run(go())
+
+            conn = sqlite3.connect(f.name)
+            rows = conn.execute(
+                "SELECT city, market_date, bucket, side FROM v2_signals WHERE signal_source='ols' ORDER BY id"
+            ).fetchall()
+            conn.close()
+            return rows, engine
+
     def test_debounce_prevents_duplicate_signal_generation(self):
         """Calling _on_event twice rapidly should only generate signals once."""
         import tempfile
@@ -778,6 +990,7 @@ class TestSignalEngine:
     def test_debounce_allows_after_window(self):
         """city+date should generate signals after debounce window expires."""
         import tempfile
+        from zoneinfo import ZoneInfo
 
         from v2.signal_engine import _DEBOUNCE_SECONDS
 
@@ -802,25 +1015,37 @@ class TestSignalEngine:
         }
 
         with tempfile.NamedTemporaryFile(suffix=".db") as f:
-            with patch("v2.signal_engine.config") as mock_cfg:
-                mock_cfg.DB_PATH = f.name
-                mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
-                mock_cfg.BANKROLL = 10000
-                engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.DB_PATH = f.name
+                    mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    mock_cfg.US_MIN_HOURS_TO_PEAK = 0
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
 
-            # Seed debounce with EXPIRED timestamps
-            from datetime import date, timedelta
+                    # Seed debounce with EXPIRED timestamps
+                    from datetime import timedelta
 
-            now = time.time()
-            today = date.today().isoformat()
-            tomorrow = (date.today() + timedelta(days=1)).isoformat()
-            engine._last_run[f"NYC:{today}"] = now - _DEBOUNCE_SECONDS - 1
-            engine._last_run[f"NYC:{tomorrow}"] = now - _DEBOUNCE_SECONDS - 1
+                    now = time.time()
+                    nyc_today = datetime.now(ZoneInfo("America/New_York")).date()
+                    today = nyc_today.isoformat()
+                    tomorrow = (nyc_today + timedelta(days=1)).isoformat()
+                    engine._last_run[f"NYC:{today}"] = now - _DEBOUNCE_SECONDS - 1
+                    engine._last_run[f"NYC:{tomorrow}"] = now - _DEBOUNCE_SECONDS - 1
 
-            async def go():
-                await engine._on_event("stream", "msg-1", {"type": "forecast", "city": "NYC"})
+                    async def go():
+                        await engine._on_event(
+                            "stream", "msg-1", {"type": "forecast", "city": "NYC"}
+                        )
 
-            _run(go())
+                    with patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12):
+                        _run(go())
 
             # predict SHOULD be called — debounce window expired
             assert server.predict.call_count >= 1
@@ -861,11 +1086,15 @@ class TestSignalEngine:
         import tempfile
 
         with tempfile.NamedTemporaryFile(suffix=".db") as f:
-            with patch("v2.signal_engine.config") as mock_cfg:
-                mock_cfg.DB_PATH = f.name
-                mock_cfg.CITIES = {}
-                mock_cfg.BANKROLL = 10000
-                self._make_engine()  # side effect: creates table
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.DB_PATH = f.name
+                    mock_cfg.CITIES = {}
+                    mock_cfg.BANKROLL = 10000
+                    self._make_engine()  # side effect: creates table
 
             conn = sqlite3.connect(f.name)
             tables = conn.execute(
@@ -879,11 +1108,15 @@ class TestSignalEngine:
         import tempfile
 
         with tempfile.NamedTemporaryFile(suffix=".db") as f:
-            with patch("v2.signal_engine.config") as mock_cfg:
-                mock_cfg.DB_PATH = f.name
-                mock_cfg.CITIES = {}
-                mock_cfg.BANKROLL = 10000
-                self._make_engine()  # side effect: creates table
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.DB_PATH = f.name
+                    mock_cfg.CITIES = {}
+                    mock_cfg.BANKROLL = 10000
+                    self._make_engine()  # side effect: creates table
 
             conn = sqlite3.connect(f.name)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(v2_signals)").fetchall()}
@@ -958,6 +1191,12 @@ class TestSignalEngine:
         Strategy G calls predict twice (primary OLS + shadow XGB for US cities).
         """
         import tempfile
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        target_date = (
+            datetime.now(ZoneInfo("America/New_York")).date() + timedelta(days=2)
+        ).isoformat()
 
         redis_mock = AsyncMock()
         redis_mock.hgetall = AsyncMock(
@@ -988,21 +1227,27 @@ class TestSignalEngine:
         }
 
         with tempfile.NamedTemporaryFile(suffix=".db") as f:
-            with patch("v2.signal_engine.config") as mock_cfg:
-                mock_cfg.DB_PATH = f.name
-                mock_cfg.CITIES = {
-                    "NYC": {"tz": "America/New_York", "temperature_unit": "fahrenheit"}
-                }
-                mock_cfg.BANKROLL = 10000
-                mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
-                mock_cfg.LIVE_AVOID_HOURS_ET = set()
-                mock_cfg.INTL_MIN_HOURS_TO_PEAK = 6
-                engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.DB_PATH = f.name
+                    mock_cfg.CITIES = {
+                        "NYC": {"tz": "America/New_York", "temperature_unit": "fahrenheit"}
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 6
+                    mock_cfg.US_MIN_HOURS_TO_PEAK = 0
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
 
-            async def go():
-                await engine._generate_signals("NYC", "2026-03-12", "test")
+                    async def go():
+                        await engine._generate_signals("NYC", target_date, "test")
 
-            _run(go())
+                    with patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12):
+                        _run(go())
 
             server.predict.assert_called_once()
             call_args = server.predict.call_args
@@ -1014,40 +1259,46 @@ class TestSignalEngine:
         import tempfile
 
         with tempfile.NamedTemporaryFile(suffix=".db") as f:
-            with patch("v2.signal_engine.config") as mock_cfg:
-                mock_cfg.DB_PATH = f.name
-                mock_cfg.CITIES = {}
-                mock_cfg.BANKROLL = 10000
-                engine = self._make_engine()
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.DB_PATH = f.name
+                    mock_cfg.CITIES = {}
+                    mock_cfg.BANKROLL = 10000
+                    engine = self._make_engine()
 
-                signals = [
-                    {
-                        "bucket": "54-55",
-                        "label": "54-55°F",
-                        "side": "YES",
-                        "our_prob": 0.50,
-                        "mkt_prob": 0.15,
-                        "edge": 0.35,
-                        "kelly": 0.10,
-                        "size_usd": 100.0,
-                    },
-                    {
-                        "bucket": "56-57",
-                        "label": "56-57°F",
-                        "side": "NO",
-                        "our_prob": 0.10,
-                        "mkt_prob": 0.30,
-                        "edge": -0.20,
-                        "kelly": -0.05,
-                        "size_usd": 50.0,
-                    },
-                ]
-                prediction = {"posterior_mean": 55.0, "posterior_std": 2.5}
+                    signals = [
+                        {
+                            "bucket": "54-55",
+                            "label": "54-55°F",
+                            "side": "YES",
+                            "our_prob": 0.50,
+                            "mkt_prob": 0.15,
+                            "edge": 0.35,
+                            "kelly": 0.10,
+                            "size_usd": 100.0,
+                        },
+                        {
+                            "bucket": "56-57",
+                            "label": "56-57°F",
+                            "side": "NO",
+                            "our_prob": 0.10,
+                            "mkt_prob": 0.30,
+                            "edge": -0.20,
+                            "kelly": -0.05,
+                            "size_usd": 50.0,
+                        },
+                    ]
+                    prediction = {"posterior_mean": 55.0, "posterior_std": 2.5}
 
-                async def go():
-                    await engine._log_signals("NYC", "2026-03-12", 0, signals, prediction, "test")
+                    async def go():
+                        await engine._log_signals(
+                            "NYC", "2026-03-12", 0, signals, prediction, "test"
+                        )
 
-                _run(go())
+                    _run(go())
 
             conn = sqlite3.connect(f.name)
             rows = conn.execute("SELECT * FROM v2_signals").fetchall()
@@ -1163,6 +1414,9 @@ class TestSignalEngine:
     def test_signals_sorted_by_edge_and_limited(self):
         """Signals should be sorted by |edge| descending and limited to 5."""
         import tempfile
+        from datetime import date, timedelta
+
+        target_date = (date.today() + timedelta(days=1)).isoformat()
 
         redis_mock = AsyncMock()
         # Create 7 buckets so we can verify the top-5 limit
@@ -1195,16 +1449,23 @@ class TestSignalEngine:
         }
 
         with tempfile.NamedTemporaryFile(suffix=".db") as f:
-            with patch("v2.signal_engine.config") as mock_cfg:
-                mock_cfg.DB_PATH = f.name
-                mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
-                mock_cfg.BANKROLL = 10000
-                engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.DB_PATH = f.name
+                    mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
 
-            async def go():
-                await engine._generate_signals("NYC", "2026-03-12", "test")
+                    async def go():
+                        await engine._generate_signals("NYC", target_date, "test")
 
-            _run(go())
+                    _run(go())
 
             # Check DB has at most 5 rows
             conn = sqlite3.connect(f.name)
@@ -1240,17 +1501,410 @@ class TestSignalEngine:
 
     def test_generate_signals_early_return_on_empty_forecasts(self):
         """Should return after first hgetall, not call ensemble or market."""
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        target_date = (
+            datetime.now(ZoneInfo("America/New_York")).date() + timedelta(days=2)
+        ).isoformat()
+
         redis_mock = AsyncMock()
         redis_mock.hgetall = AsyncMock(return_value={})
 
-        engine = self._make_engine(redis_mock=redis_mock)
+        with patch("v2.signal_engine.config") as mock_cfg:
+            mock_cfg.CITIES = {"NYC": {"tz": "America/New_York", "temperature_unit": "fahrenheit"}}
+            mock_cfg.BANKROLL = 10000
+            mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
+            mock_cfg.LIVE_AVOID_HOURS_ET = set()
+            mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+            mock_cfg.US_MIN_HOURS_TO_PEAK = 0
+            engine = self._make_engine(redis_mock=redis_mock)
 
-        async def go():
-            await engine._generate_signals("NYC", "2026-03-12", "test")
+            async def go():
+                await engine._generate_signals("NYC", target_date, "test")
 
-        _run(go())
+            with patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12):
+                _run(go())
         # Should only call hgetall once (forecasts), not 3 times
         assert redis_mock.hgetall.call_count == 1
+
+    def test_story14_divergence_block_no(self):
+        """INTL OLS NO should be blocked when posterior is >3C below panel mean."""
+        rows, engine = self._run_story14_case(posterior_mean=24.0, xgb_loaded=True, xgb_prob=0.20)
+        assert rows == []
+        assert engine._cycle_metrics["guardrail_divergence_block"] >= 1
+
+    def test_story14_divergence_pass_allows_no(self):
+        """INTL OLS NO should pass when divergence is below threshold and XGB confirms."""
+        rows, engine = self._run_story14_case(posterior_mean=28.0, xgb_loaded=True, xgb_prob=0.20)
+        assert len(rows) == 1
+        assert rows[0][3] == "NO"
+        assert engine._cycle_metrics["guardrail_divergence_block"] == 0
+
+    def test_story14_low_model_count_fail_open(self):
+        """Guard should fail open (with metric) when panel model count is below minimum."""
+        rows, engine = self._run_story14_case(
+            posterior_mean=20.0,
+            panel_models=4,
+            xgb_loaded=True,
+            xgb_prob=0.20,
+        )
+        assert len(rows) == 1
+        assert rows[0][3] == "NO"
+        assert engine._cycle_metrics["guardrail_fail_open"] >= 1
+
+    def test_story14_xgb_unavailable_fail_open(self):
+        """When XGB confirmation is unavailable, NO should fail open with warning metric."""
+        rows, engine = self._run_story14_case(
+            posterior_mean=28.0,
+            xgb_loaded=False,
+            xgb_prob=0.20,
+        )
+        assert len(rows) == 1
+        assert rows[0][3] == "NO"
+        assert engine._cycle_metrics["guardrail_fail_open"] >= 1
+
+    def test_story14_xgb_disagree_blocks_no(self):
+        """INTL OLS NO should be blocked when XGB does not confirm NO."""
+        rows, engine = self._run_story14_case(
+            posterior_mean=28.0,
+            xgb_loaded=True,
+            xgb_prob=0.62,
+        )
+        assert rows == []
+        assert engine._cycle_metrics["guardrail_xgb_disagree_block"] >= 1
+
+    def test_story14_xgb_agree_allows_no(self):
+        """INTL OLS NO should pass when XGB confirms NO."""
+        rows, engine = self._run_story14_case(
+            posterior_mean=28.0,
+            xgb_loaded=True,
+            xgb_prob=0.20,
+        )
+        assert len(rows) == 1
+        assert rows[0][3] == "NO"
+        assert engine._cycle_metrics["guardrail_xgb_disagree_block"] == 0
+
+    def test_story17_carried_position_detection(self):
+        """Carried INTL positions should only include prior-local-day open NO rows."""
+        import tempfile
+        from zoneinfo import ZoneInfo
+
+        from v2 import config as v2cfg
+
+        now_local = datetime(2026, 4, 16, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        target_date = "2026-04-16"
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "Taipei": {
+                            "tz": "Asia/Taipei",
+                            "temperature_unit": "celsius",
+                            "nwp_models": [
+                                "gfs_seamless",
+                                "ecmwf_ifs025",
+                                "icon_seamless",
+                                "gem_seamless",
+                                "metno_seamless",
+                            ],
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"Taipei": 0.20}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    engine = self._make_engine(model_server=MagicMock(), redis_mock=AsyncMock())
+
+                    conn = sqlite3.connect(f.name)
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS v2_orders (
+                            id INTEGER PRIMARY KEY,
+                            signal_id INTEGER,
+                            signal_source TEXT,
+                            created_at TEXT
+                        )"""
+                    )
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS v2_positions (
+                            id INTEGER PRIMARY KEY,
+                            order_id INTEGER,
+                            city TEXT,
+                            market_date TEXT,
+                            bucket TEXT,
+                            side TEXT,
+                            status TEXT,
+                            mode TEXT,
+                            created_at TEXT
+                        )"""
+                    )
+                    conn.execute(
+                        "INSERT INTO v2_signals (id, ts, city, market_date, lead_hours, bucket, side) "
+                        "VALUES (1, ?, ?, ?, ?, ?, ?)",
+                        (
+                            "2026-04-15T00:00:00+00:00",
+                            "Taipei",
+                            target_date,
+                            24,
+                            "30-31",
+                            "NO",
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO v2_orders (id, signal_id, signal_source, created_at) VALUES (1, 1, 'ols', ?)",
+                        ("2026-04-15T10:00:00+00:00",),
+                    )
+                    conn.execute(
+                        "INSERT INTO v2_orders (id, signal_id, signal_source, created_at) VALUES (2, 1, 'ols', ?)",
+                        ("2026-04-16T02:00:00+00:00",),
+                    )
+                    conn.execute(
+                        """INSERT INTO v2_positions
+                           (id, order_id, city, market_date, bucket, side, status, mode, created_at)
+                           VALUES (1, 1, 'Taipei', ?, '30-31', 'NO', 'open', ?, ?)""",
+                        (target_date, v2cfg.V2_TRADE_MODE, "2026-04-15T10:00:00+00:00"),
+                    )
+                    conn.execute(
+                        """INSERT INTO v2_positions
+                           (id, order_id, city, market_date, bucket, side, status, mode, created_at)
+                           VALUES (2, 2, 'Taipei', ?, '31-32', 'NO', 'open', ?, ?)""",
+                        (target_date, v2cfg.V2_TRADE_MODE, "2026-04-16T02:00:00+00:00"),
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    carried = _run(
+                        engine._load_carried_intl_positions(
+                            "Taipei",
+                            target_date,
+                            now_local.date(),
+                            ZoneInfo("Asia/Taipei"),
+                        )
+                    )
+
+        assert len(carried) == 1
+        assert carried[0]["position_id"] == 1
+        assert carried[0]["bucket"] == "30-31"
+
+    def test_story17_morning_divergence_flags_and_blocks(self):
+        """Pre-noon carried INTL divergence breach should flag positions and block adds."""
+        import tempfile
+        from zoneinfo import ZoneInfo
+
+        from v2 import config as v2cfg
+
+        now_local = datetime(2026, 4, 16, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        target_date = "2026-04-16"
+        model_names = [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "metno_seamless",
+        ]
+        forecasts = {name: str(30.0 + idx * 0.1) for idx, name in enumerate(model_names)}
+        forecasts["ts"] = datetime.now(timezone.utc).isoformat()
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(return_value=forecasts)
+        server = MagicMock()
+        server.predict.return_value = {
+            "posterior_mean": 24.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {},
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "Taipei": {
+                            "tz": "Asia/Taipei",
+                            "temperature_unit": "celsius",
+                            "nwp_models": model_names,
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"Taipei": 0.20}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+                    conn = sqlite3.connect(f.name)
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS v2_orders (
+                            id INTEGER PRIMARY KEY,
+                            signal_id INTEGER,
+                            signal_source TEXT,
+                            created_at TEXT
+                        )"""
+                    )
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS v2_positions (
+                            id INTEGER PRIMARY KEY,
+                            order_id INTEGER,
+                            city TEXT,
+                            market_date TEXT,
+                            bucket TEXT,
+                            side TEXT,
+                            status TEXT,
+                            mode TEXT,
+                            created_at TEXT
+                        )"""
+                    )
+                    conn.execute(
+                        "INSERT INTO v2_signals (id, ts, city, market_date, lead_hours, bucket, side) "
+                        "VALUES (1, ?, ?, ?, ?, ?, ?)",
+                        (
+                            "2026-04-15T00:00:00+00:00",
+                            "Taipei",
+                            target_date,
+                            24,
+                            "30-31",
+                            "NO",
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO v2_orders (id, signal_id, signal_source, created_at) VALUES (1, 1, 'ols', ?)",
+                        ("2026-04-15T10:00:00+00:00",),
+                    )
+                    conn.execute(
+                        """INSERT INTO v2_positions
+                           (id, order_id, city, market_date, bucket, side, status, mode, created_at)
+                           VALUES (1, 1, 'Taipei', ?, '30-31', 'NO', 'open', ?, ?)""",
+                        (target_date, v2cfg.V2_TRADE_MODE, "2026-04-15T10:00:00+00:00"),
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    _run(
+                        engine._re_evaluate_carried_intl_positions_morning(
+                            "Taipei",
+                            target_date,
+                            now_local,
+                            now_local.astimezone(timezone.utc).timestamp(),
+                        )
+                    )
+
+        block_key = engine._morning_block_key("Taipei", target_date, "30-31", "NO")
+        assert block_key in engine._morning_reval_blocks
+        assert engine._cycle_metrics["morning_reval_flagged"] == 1
+        assert redis_mock.hset.await_count >= 1
+
+    def test_story17_blocked_combo_skips_new_add_signal(self):
+        """When a combo is morning-blocked, _generate_signals should not emit that add."""
+        import tempfile
+        from zoneinfo import ZoneInfo
+
+        from v2.signal_engine import _short_label
+
+        now_taipei = datetime.now(ZoneInfo("Asia/Taipei"))
+        target_date = (now_taipei.date() + timedelta(days=1)).isoformat()
+        bucket_label = "Will the high be between 30-31°C on March 12?"
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {
+                    "gfs_seamless": "28.0",
+                    "ecmwf_ifs025": "28.2",
+                    "icon_seamless": "28.1",
+                    "gem_seamless": "27.9",
+                    "metno_seamless": "28.3",
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                },
+                {},
+                {bucket_label: "0.60"},
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.xgb_loaded.return_value = False
+        server.registry = MagicMock()
+        server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+        server.registry.get_shadows.return_value = []
+        server.predict.return_value = {
+            "posterior_mean": 28.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: 0.21},
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "Taipei": {
+                            "tz": "Asia/Taipei",
+                            "temperature_unit": "celsius",
+                            "nwp_models": [
+                                "gfs_seamless",
+                                "ecmwf_ifs025",
+                                "icon_seamless",
+                                "gem_seamless",
+                                "metno_seamless",
+                            ],
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"Taipei": 0.20}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+                    conn = sqlite3.connect(f.name)
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS v2_orders (
+                            id INTEGER PRIMARY KEY,
+                            city TEXT,
+                            market_date TEXT,
+                            bucket TEXT,
+                            side TEXT,
+                            status TEXT,
+                            size_usd REAL,
+                            lead_hours INTEGER,
+                            mode TEXT
+                        )"""
+                    )
+                    conn.execute(
+                        """CREATE TABLE IF NOT EXISTS v2_positions (
+                            order_id INTEGER,
+                            status TEXT
+                        )"""
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    engine._morning_reval_blocks[
+                        engine._morning_block_key(
+                            "Taipei",
+                            target_date,
+                            _short_label(bucket_label),
+                            "NO",
+                        )
+                    ] = {"reason": "morning_divergence", "position_id": "1"}
+
+                    async def go():
+                        await engine._generate_signals("Taipei", target_date, "test")
+
+                    _run(go())
+
+            conn = sqlite3.connect(f.name)
+            logged = conn.execute("SELECT COUNT(*) FROM v2_signals").fetchone()[0]
+            conn.close()
+
+        assert logged == 0
+        assert engine._cycle_metrics["morning_reval_blocked_adds"] >= 1
 
 
 # ------------------------------------------------------------------

@@ -1,12 +1,17 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
-Mode: tight
+Mode: batch
 Started: 2026-04-11
-Last updated: 2026-04-15
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13 done. Story 4 blocked on shadow data.
+Last updated: 2026-04-16
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18 done. Story 4 blocked on shadow data. Story 15 in progress (chunks 1-4 complete; validation sign-off pending; latest review confirms containment improved but not globally fixed). Story 19 approved and pending (contingent, still warranted by latest validation review).
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
-Branch: feat/u12-restart-recovery
+Branch: Story 15 started on `feat/story14-intl-no-guardrails`
+
+Approved planning assumptions (2026-04-15):
+- XGB unavailable during NO confirmation -> fail open with WARNING
+- Divergence guardrail uses the latest forecast snapshot at or before signal time with a minimum of 5 models
+- RidgeCV retrain scope is all cities, but rollout remains staged and INTL-first in validation
 
 ---
 
@@ -663,6 +668,240 @@ Implementation notes (2026-04-15):
 - `/api/summary?mode=live` now reports `base_bankroll=2500.0` and `bankroll=2465.71`, confirming the live process and dashboard are both reading the new scale base.
 - Audit follow-through after the scale change: `python -m scripts.agents.code_audit --verbose` returned CLEAN, `python -m scripts.agents.integration_test --verbose` returned WARN only (18 non-blocking stale-data gaps outside this change), and `pytest tests/test_oms.py tests/test_startup_reconcile.py tests/test_execution.py tests/test_v2_lockfile.py tests/test_v2_collector_wiring.py tests/test_v2_config.py --override-ini addopts=''` passed (92 passed).
 - The elevated live rejection count on Apr 15 was driven by local minimum-order rejects (shares < 5) on small tickets, not by exchange post failures.
+- Follow-up observability patch on disk: `v2/ops_monitor.py` now persists `wallet_usdc`, `deployed_live`, `committed_live`, `wallet_expected_usdc`, and `wallet_drift_usdc`, and `/api/ops-metrics` exposes those fields for post-scale wallet reconciliation. A warning now fires when wallet drift exceeds `$50`.
+- Apr 16 operator reminder: re-check the scheduled 02:00 ET maintenance run and confirm the unattended split-tier backup flow stays green without manual pre-seeding.
+- Taipei Apr 16 live sanity review: the current live OLS ladder is internally consistent with its own posterior (`27.4°C ± 3.6`), but that posterior is materially below the latest Taipei NWP panel (`~30.3°C` mean, `27.3°C` to `33.4°C`) and the market center (`31°C`). Treat the current Taipei NO ladder as a model-driven position under review, not as confirmed market mispricing.
 
 E2e tests: not applicable (operational gate story)
 Docs updated: yes
+
+---
+
+## Story 14: INTL OLS Runtime NO Guardrails
+Status: done
+
+As the V2 signal engine, I want runtime guardrails on the INTL OLS NO path so that pathological model divergence cannot place new NO trades live.
+
+Acceptance criteria:
+- [x] Block INTL OLS NO entries when `posterior_mean < panel_mean - 3°C`
+- [x] Panel mean uses the latest forecast snapshot at or before signal time and requires at least 5 usable model forecasts
+- [x] Promote `xgb_disagree` from shadow-only to a real NO block when XGB is available and does not confirm the NO thesis
+- [x] If XGB is unavailable or XGB inference fails, fail open with WARNING and continue evaluating the divergence guardrail
+- [x] Guardrail blocks are observable via explicit logs and per-cycle counters or metrics
+- [x] Unit tests cover: divergence block, divergence pass, <5 models fail-open, XGB unavailable fail-open, XGB disagree block, XGB agree pass
+
+Error handling:
+- Missing or stale forecast snapshot -> WARNING + fail open
+- Fewer than 5 usable model values -> WARNING + fail open
+- XGB prediction error or unavailable model -> WARNING + fail open
+- Unparseable forecast values -> WARNING + exclude those models from panel mean
+
+### Chunks:
+- [x] Chunk 1: Add panel-mean helper + configurable divergence threshold in `v2/config.py` / signal path
+- [x] Chunk 2: Add INTL OLS divergence block in `v2/signal_engine.py`
+- [x] Chunk 3: Promote `xgb_disagree` from shadow tag to active NO block in `v2/signal_engine.py`
+- [x] Chunk 4: Add targeted tests for runtime NO guardrails
+
+Implementation notes (2026-04-15):
+- Added env-configurable Story 14 guardrail knobs in `v2/config.py` for divergence threshold, panel minimum model count, XGB confirmation edge, and fail-open behavior.
+- Added `v2/signal_engine.py` panel snapshot stats helper, per-cycle guardrail counters, and cycle-summary logging of guardrail outcomes.
+- Added runtime guardrail logic for INTL OLS NO: divergence block when `panel_mean - posterior_mean` exceeds threshold, plus active XGB confirmation blocking when XGB does not confirm NO.
+- Added explicit fail-open warnings and counters for missing panel/XGB conditions, preserving the approved policy.
+- Added targeted `tests/test_v2.py` Story 14 scenarios and `tests/test_v2_config.py` env override coverage for new guardrail settings.
+
+E2e tests: targeted dry signal replay / manual live-safe verification
+Docs updated: yes
+
+---
+
+## Story 15: RidgeCV Alpha Selection for All Cities
+Status: in-progress
+
+As the model training system, I want data-driven ridge alpha selection for every city so that sign-flip pathologies are reduced before new coefficients are published.
+
+Acceptance criteria:
+- [x] Replace the heuristic alpha in `models/bayesian_temp.py` with walk-forward `RidgeCV` or an equivalent alpha-selection routine for both global and per-lead fits
+- [x] Persist selected alpha values for auditability and before/after comparison
+- [x] Retrain all cities offline and produce a comparison artifact showing alpha, worst negative weights, and panel-divergence changes
+- [x] Validation is staged INTL-first even though retraining scope is all cities
+- [ ] No live rollout happens in this story without a separate validation sign-off
+
+Error handling:
+- Alpha search failure -> WARNING + keep last good model state, do not publish partial retrain
+- Missing training fold or insufficient data for CV -> WARNING + skip publish for that city
+- Persistence failure for selected alpha -> ERROR + fail publish for that city
+
+### Chunks:
+- [x] Chunk 1: Implement alpha-selection path for global and per-lead ridge fits
+- [x] Chunk 2: Persist selected alpha values and surface them in model state / diagnostics
+- [x] Chunk 3: Build offline retrain + comparison artifact for all cities
+- [x] Chunk 4: Review INTL-first validation criteria for rollout readiness
+
+Implementation notes (2026-04-15):
+- Replaced heuristic ridge alpha in `models/bayesian_temp.py` with a walk-forward alpha selector (RidgeCV-equivalent) for both global and per-lead fits.
+- Added audit metadata in model state: `ridge_alpha_global`, `ridge_alpha_cv_mse_global`, `ridge_alpha_by_lead`, and `ridge_alpha_cv_mse_by_lead`.
+- Propagated ridge alpha metadata through trainer/model-server serialization via `v2/model_trainer.py` and `v2/model_server.py`.
+- Added targeted coverage for Story 15 start in `tests/test_wave2.py` and updated `tests/test_v2.py` model-trainer serialization assertions.
+- Focused validation: `pytest tests/test_wave2.py -k RidgeAlphaSelection --override-ini addopts=''` and `pytest tests/test_v2.py::TestModelTrainer::test_fit_city_returns_redis_data --override-ini addopts=''` passed.
+
+Comparison artifact + INTL-first review (2026-04-16):
+- Generated offline all-city comparison artifact with `scripts/story15_alpha_comparison.py` using max eval rows 180:
+      `reports/story15_alpha_comparison_20260415_234702.csv` and `reports/story15_alpha_comparison_20260415_234702.md`.
+- Coverage: 44/44 cities succeeded, 0 failures, elapsed 1749s.
+- Headline results: 13/44 improved worst negative weight, 17/44 improved p95(panel - posterior) divergence.
+- INTL subset: 9/33 improved worst negative weight, 11/33 improved p95 divergence.
+- INTL divergence-worsening watchlist from artifact deltas (`div_p95_delta > 0.20`): Shenzhen, Chongqing, Istanbul, Shanghai, Beijing, Amsterdam.
+- INTL high-absolute-divergence watchlist (`div_p95_new > 1.50`): Kuala Lumpur, Taipei, Lucknow, Busan, Shenzhen, Chongqing.
+- Rollout posture: no live rollout in Story 15; outputs are inputs to Story 16 publish-audit thresholds and final validation sign-off.
+- Staged rollout sign-off package prepared: `reports/story15_18_rollout_signoff_20260416_051515.md` (fresh evidence includes 47/47 regression pass, single-instance V2 process check, live dashboard API 200 checks, and `scripts.health_check --post-restart` Overall GO).
+- Follow-up validation review: `reports/post_epoch_edge_review_20260416_053215.md` confirms RidgeCV helped some cities but did not globally fix pathology risk. Fresh watchlist dry-run blocked 6/9 publish attempts (`Taipei`, `Shenzhen`, `Chongqing`, `Beijing`, `Kuala Lumpur`, `Lucknow`), so Story 16 remains the active safety layer rather than a temporary check.
+
+E2e tests: not applicable; offline retrain/comparison complete, pending publish-audit gate + validation sign-off
+Docs updated: yes
+
+---
+
+## Story 16: Model Publish Pathology Audit
+Status: done
+
+As the model publish pipeline, I want hard validation gates so that pathological models are rejected before deployment.
+
+Acceptance criteria:
+- [x] Add publish-time audit checks for extreme negative effective weights and behavioral divergence against panel sanity scenarios
+- [x] Reject publish when effective weight thresholds or panel-divergence thresholds fail
+- [x] Preserve the last good model when a publish audit fails
+- [x] Emit a machine-readable audit result and explicit log summary for every city publish attempt
+- [x] Unit tests cover coefficient-threshold failure, behavioral-divergence failure, and last-good-model preservation
+
+Error handling:
+- Audit failure -> WARNING/ERROR + block publish, keep previous model live
+- Audit runner exception -> ERROR + block publish
+- Missing audit inputs -> WARNING + block publish rather than silently passing
+
+### Chunks:
+- [x] Chunk 1: Define coefficient and behavioral audit thresholds
+- [x] Chunk 2: Wire audit gate into the model publish path
+- [x] Chunk 3: Add tests for reject / preserve-last-good behavior
+
+Implementation notes (2026-04-16):
+- Added `v2/model_publish_audit.py` with publish-time pathology checks for effective-weight thresholds and behavioral panel-gap checks on recent training rows.
+- Added Story 16 threshold/config knobs and a machine-readable audit key in `v2/config.py` (`KEY_MODEL_AUDIT` + `MODEL_AUDIT_*`).
+- Wired audit gating into `v2/model_trainer.py`: each city fit now emits an audit payload, blocks publish on failed checks, persists audit JSON to `pm:model_audit:{city}`, and keeps the previous model state live when blocked.
+- Updated trainer tests in `tests/test_v2.py` for structured fit results, audit persistence, publish blocking, and last-good preservation behavior.
+- Added focused audit tests in `tests/test_model_publish_audit.py` for coefficient-threshold failure and behavioral-divergence failure.
+- Validation run: `pytest tests/test_model_publish_audit.py tests/test_v2.py::TestModelTrainer tests/test_v2_config.py --override-ini addopts=''` passed.
+
+Trainer dry-run validation (2026-04-16):
+- Ran reproducible trainer dry-run script: `python -m scripts.story16_trainer_dry_run --scope intl`.
+- Validation artifacts: `reports/story16_trainer_dry_run_intl_20260416_012927.csv` and `reports/story16_trainer_dry_run_intl_20260416_012927.md`.
+- Scope/result: 33 INTL cities evaluated, 13 publish-pass, 20 publish-block, 13 model_refit events emitted.
+- Dominant block reasons in dry-run: `coef_negative_weight_count` (19), `coef_worst_weight` (4), `behavior_panel_gap_p95` (2).
+- Outcome: publish gate behavior validated end-to-end with machine-readable per-city audit output; Story 16 implementation accepted complete.
+- Focused watchlist rerun: `reports/story16_trainer_dry_run_intl_20260416_052524.md` rechecked the nine highest-risk cities and blocked 6/9. Fresh passes were `Istanbul`, `Amsterdam`, and `Busan`; the rest stayed blocked. This confirms the gate is still actively containing unresolved coefficient/divergence pathologies.
+
+E2e tests: trainer dry-run publish validation complete (INTL scope)
+Docs updated: yes
+
+---
+
+## Story 17: Morning Re-Evaluation for Carried INTL Positions
+Status: done
+
+As the execution system, I want forecast-driven morning checks on carried INTL positions so that stale D-1 positions are flagged before the noon running-max guard window.
+
+Acceptance criteria:
+- [x] Before local noon, identify carried INTL positions whose updated panel breaches the approved divergence rule
+- [x] First implementation blocks new adds for affected city/date/bucket combinations and flags carried positions for operator visibility
+- [x] First implementation does not auto-exit carried positions
+- [x] Morning re-evaluation is explicitly separate from the running-max guard and uses forecast updates rather than running-max observations
+- [x] Unit tests cover carried-position detection, divergence flagging, and block-new-adds behavior
+
+Error handling:
+- Missing latest panel data -> WARNING + no flag / no block change
+- Missing original signal or thesis reference -> WARNING + skip position
+- Stale forecast data -> WARNING + no action
+
+### Chunks:
+- [x] Chunk 1: Define carried-position eligibility and thesis reference inputs
+- [x] Chunk 2: Add pre-noon forecast re-evaluation logic for INTL carried positions
+- [x] Chunk 3: Block new adds and surface operator-visible flags for affected positions
+- [x] Chunk 4: Add tests for morning re-evaluation behavior
+
+Implementation notes (2026-04-16):
+- Added Story 17 config/redis surface in `v2/config.py`: `KEY_MORNING_REEVAL`, `MORNING_REEVAL_*` knobs for enablement, local-hour cutoff, debounce, and forecast staleness.
+- Added forecast-stream morning carry check in `v2/signal_engine.py` (`_re_evaluate_carried_intl_positions_morning`) with explicit carried-position eligibility:
+      open INTL NO position, prior local-day entry, OLS source, and resolvable thesis signal reference.
+- Added operator-visible morning status payload persistence in Redis (`pm:morning_reval:{city}:{date}`) plus warning logs on flagged positions.
+- Added add-block enforcement in signal generation for flagged city/date/bucket/side combinations (log/block only, no auto-exit path).
+- Added focused Story 17 tests in `tests/test_v2.py` for carried detection, divergence flagging, and blocked-add behavior.
+- Validation run: `pytest tests/test_v2.py::TestSignalEngine::test_story17_carried_position_detection tests/test_v2.py::TestSignalEngine::test_story17_morning_divergence_flags_and_blocks tests/test_v2.py::TestSignalEngine::test_story17_blocked_combo_skips_new_add_signal tests/test_v2_config.py::test_story17_morning_reeval_config_defaults_and_overrides tests/test_v2.py::TestV2Config::test_key_format_strings --override-ini addopts=''` passed.
+- Added reproducible targeted replay harness `scripts/story17_morning_replay.py` to run synthetic carried INTL NO scenarios through real morning re-eval + add-block paths without touching production DB/Redis.
+- Replay validation artifacts: `reports/story17_morning_replay_intl_20260416_024826.csv` and `reports/story17_morning_replay_intl_20260416_024826.md`.
+- Replay result: 33/33 INTL cities passed (`status=flagged`, `morning_reval_blocked_adds>=1`, and zero `story17_replay` signal rows for blocked combos).
+
+E2e tests: targeted dry-run replay complete (INTL scope, 33/33 pass)
+Docs updated: yes
+
+---
+
+## Story 18: Model Pathology Diagnostics and Dashboard Exposure
+Status: done
+
+As an operator, I want visibility into panel mean, likelihood, posterior, and disagreement diagnostics so that model failures are visible before they hit live P&L.
+
+Acceptance criteria:
+- [x] Expose `panel_mean`, `likelihood_mean`, `posterior_mean`, `panel_gap`, `xgb_disagree`/confirmation state, and negative-weight count through the relevant API or ops surface
+- [x] Make blocked-trade reasons auditable from runtime metrics or dashboard views
+- [x] Older rows or older DB state without the new fields degrade cleanly
+- [x] Unit tests cover API compatibility and missing-field behavior
+
+Error handling:
+- Missing diagnostic inputs -> WARNING + return partial diagnostics
+- Older DB rows without new fields -> graceful fallback, no crash
+- Serialization failure -> ERROR + omit the problematic field instead of failing the whole response
+
+### Chunks:
+- [x] Chunk 1: Define diagnostic fields and data source wiring
+- [x] Chunk 2: Expose pathology diagnostics through API / ops surface
+- [x] Chunk 3: Add compatibility tests for older rows / missing fields
+
+Implementation notes (2026-04-16):
+- Added Story 18 diagnostics persistence fields in `v2/signal_engine.py` (`likelihood_mean`, `panel_mean`, `panel_gap`, `xgb_confirmed`, `xgb_disagree`, `negative_weight_count`) and wired schema migration for older DBs.
+- Added blocked-trade audit persistence via `v2_signal_blocks` plus `_log_signal_blocks(...)` writes for divergence/XGB/morning blocks.
+- Extended `/api/bucket_probs` in `dashboard_v2_api.py` to expose `diagnostics`, `blocked_reasons`, and `blocked_reasons_24h` with PRAGMA-based column/table fallback for older schemas.
+- Added focused Story 18 coverage in `tests/test_story18_diagnostics.py` for diagnostics persistence, block-reason persistence, and older-schema API compatibility.
+- Validation run: `pytest tests/test_story18_diagnostics.py --override-ini addopts=''` passed (4/4); targeted guardrail regression slice in `tests/test_v2.py::TestSignalEngine` for Story 14/17 scenarios passed (6/6).
+- Broader regression run completed after stabilizing legacy SignalEngine tests for current `get_conn` + date-gating behavior: `pytest tests/test_v2.py::TestSignalEngine tests/test_ops_monitor.py tests/test_story18_diagnostics.py --override-ini addopts=''` passed (47/47).
+- Code-workspace API smoke verified Story 18 payload shape directly via endpoint functions (`bucket_probs`, `ops_metrics`), including diagnostics fields and blocked-reason arrays.
+- Live dashboard restart + smoke complete: `launchctl kickstart -k "gui/$(id -u)/com.polymarket.dashboard"` rolled the PID (84450 -> 10321), `/api/bucket_probs?city=Taipei&date=2026-04-17&lead=all&mode=dry` now returns 200 with `diagnostics` + `blocked_reasons` keys, and `/api/ops-metrics?hours=1` remains 200 with wallet reconciliation fields.
+
+E2e tests: targeted API smoke complete in code workspace and live dashboard API smoke complete after restart
+Docs updated: yes
+
+---
+
+## Story 19: Constrained INTL Model Fallback
+Status: pending (contingent)
+Note: This story is deferred unless Stories 14-18 show that RidgeCV + runtime guardrails still leave sign-flip failures.
+
+Latest validation note (2026-04-16):
+- The fresh post-epoch review in `reports/post_epoch_edge_review_20260416_053215.md` still supports keeping Story 19 contingent-but-valid. Story 15 improved some cities, but Story 16 is still required to block multiple watchlist publishes, so a constrained fallback remains a justified next option if more post-epoch data does not reduce those failures.
+
+As the model training system, I want a constrained fallback model option so that the live INTL path has a monotonic alternative if ridge stabilization is insufficient.
+
+Acceptance criteria:
+- [ ] Evaluate non-negative or monotonic model alternatives against the same INTL validation set used for RidgeCV
+- [ ] Compare constrained-model behavior against RidgeCV on coefficient stability, panel divergence, and trading outcomes
+- [ ] Do not promote the constrained model without a separate validation sign-off
+
+Error handling:
+- Constrained-model fit failure -> WARNING + keep RidgeCV path as primary candidate
+- Validation shortfall -> document and defer, do not partially switch cities
+
+### Chunks:
+- [ ] Chunk 1: Select constrained-model candidate(s) and evaluation protocol
+- [ ] Chunk 2: Run comparison against RidgeCV outputs
+- [ ] Chunk 3: Decide whether constrained fallback should become an active implementation story
+
+E2e tests: not applicable until promoted from contingent backlog
+Docs updated: no

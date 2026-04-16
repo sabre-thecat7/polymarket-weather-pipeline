@@ -71,6 +71,12 @@ class TestSchema:
         assert "ops_metrics" in tables
         assert "ops_alerts" in tables
         assert "pnl_daily" in tables
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(ops_metrics)").fetchall()}
+        assert "wallet_usdc" in cols
+        assert "deployed_live" in cols
+        assert "committed_live" in cols
+        assert "wallet_expected_usdc" in cols
+        assert "wallet_drift_usdc" in cols
         conn.close()
 
     def test_ensure_ops_tables_idempotent(self, ops_db):
@@ -104,6 +110,11 @@ class TestPersistMetrics:
             "fill_rate_7d": 18.0,
             "avg_slippage_7d": 2.5,
             "clob_errors_today": 3,
+            "wallet_usdc": 420.0,
+            "deployed_live": 50.0,
+            "committed_live": 20.0,
+            "wallet_expected_usdc": 430.0,
+            "wallet_drift_usdc": -10.0,
             "bankroll_live": 500.0,
             "loss_cap_pct": 10.0,
         }
@@ -112,11 +123,12 @@ class TestPersistMetrics:
 
         conn = make_conn()
         row = conn.execute(
-            "SELECT ts, signals_15m, open_positions_live FROM ops_metrics"
+            "SELECT ts, signals_15m, open_positions_live, wallet_drift_usdc FROM ops_metrics"
         ).fetchone()
         assert row[0] == "2026-04-09T12:00:00+00:00"
         assert row[1] == 500
         assert row[2] == 7
+        assert row[3] == -10.0
         conn.close()
 
 
@@ -156,6 +168,18 @@ class TestThresholds:
         metrics = {"heartbeat_age_s": None, "redis_ok": None, "fill_rate_7d": None}
         breaches = check_thresholds(metrics)
         assert len(breaches) == 0
+
+    def test_wallet_drift_triggers(self):
+        metrics = {"wallet_drift_usdc": 75.0}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "wallet_drift_high" in keys
+
+    def test_wallet_drift_small_gap_ok(self):
+        metrics = {"wallet_drift_usdc": 12.5}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "wallet_drift_high" not in keys
 
     def test_multiple_breaches(self):
         metrics = {
@@ -218,8 +242,38 @@ class TestCollectMetrics:
         _, make_conn = ops_db
         with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
             with patch("v2.bankroll.effective_bankroll", return_value=500.0):
-                metrics = await collect_metrics(redis=None)
+                with patch("v2.ops_monitor._get_wallet_usdc_cached", return_value=None):
+                    metrics = await collect_metrics(redis=None)
 
         assert "ts" in metrics
         assert metrics["redis_ok"] == 0
         assert metrics.get("signals_15m", 0) == 0
+
+    @pytest.mark.asyncio
+    async def test_collect_computes_wallet_drift(self, ops_db):
+        """collect_metrics computes expected cash and drift from wallet + inventory."""
+        _, make_conn = ops_db
+        conn = make_conn()
+        conn.execute(
+            """INSERT INTO v2_orders
+               (id, created_at, status, mode, city, market_date, bucket, side, price, size_usd, lead_hours, signal_source)
+               VALUES (1, '2026-04-09T12:00:00+00:00', 'acked', 'live', 'Taipei', '2026-04-10', '31°C', 'NO', 0.75, 20.0, 24, 'ols')"""
+        )
+        conn.execute(
+            """INSERT INTO v2_positions
+               (id, order_id, city, market_date, bucket, side, entry_price, shares, cost_basis, status, mode, pnl, exit_ts, created_at, updated_at)
+               VALUES (1, 1, 'Taipei', '2026-04-10', '31°C', 'NO', 0.75, 66.67, 50.0, 'open', 'live', 0.0, NULL, '2026-04-09T12:00:00+00:00', '2026-04-09T12:00:00+00:00')"""
+        )
+        conn.commit()
+        conn.close()
+
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            with patch("v2.bankroll.effective_bankroll", return_value=500.0):
+                with patch("v2.ops_monitor._get_wallet_usdc_cached", return_value=430.0):
+                    metrics = await collect_metrics(redis=None)
+
+        assert metrics["wallet_usdc"] == 430.0
+        assert metrics["deployed_live"] == 50.0
+        assert metrics["committed_live"] == 20.0
+        assert metrics["wallet_expected_usdc"] == 430.0
+        assert metrics["wallet_drift_usdc"] == 0.0

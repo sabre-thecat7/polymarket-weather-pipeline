@@ -208,6 +208,53 @@ class TestFitAsOfDate:
 
 
 # ==================================================================
+# Story 15: Ridge alpha walk-forward selection metadata
+# ==================================================================
+
+
+class TestRidgeAlphaSelection:
+    def test_fit_sets_ridge_alpha_metadata(self, tmp_db):
+        """fit() should select and persist global/per-lead ridge alpha metadata in memory."""
+        from models.bayesian_temp import BayesianTempModel
+
+        model = BayesianTempModel(city=CITY, db_path=tmp_db)
+        model.fit()
+
+        assert model.ridge_alpha_global > 0
+        assert isinstance(model.ridge_alpha_by_lead, dict)
+        assert isinstance(model.ridge_alpha_cv_mse_by_lead, dict)
+        if model.ridge_alpha_cv_mse_global is not None:
+            assert model.ridge_alpha_cv_mse_global >= 0
+
+    def test_save_load_preserves_ridge_alpha_metadata(self, tmp_db):
+        """save_state/load_state should round-trip ridge alpha selection metadata."""
+        from models.bayesian_temp import BayesianTempModel
+
+        m1 = BayesianTempModel(city=CITY, db_path=tmp_db)
+        m1.fit()
+        m1.save_state()
+
+        m2 = BayesianTempModel(city=CITY, db_path=tmp_db)
+        assert m2.load_state() is True
+
+        assert m2.ridge_alpha_global == pytest.approx(m1.ridge_alpha_global)
+        assert m2.ridge_alpha_by_lead.keys() == m1.ridge_alpha_by_lead.keys()
+        for lh, alpha in m1.ridge_alpha_by_lead.items():
+            assert m2.ridge_alpha_by_lead[lh] == pytest.approx(alpha)
+
+    def test_fit_heuristic_mode_sets_mode_metadata(self, tmp_db):
+        """fit(..., ridge_alpha_mode='heuristic') should keep heuristic mode metadata."""
+        from models.bayesian_temp import BayesianTempModel
+
+        model = BayesianTempModel(city=CITY, db_path=tmp_db)
+        model.fit(ridge_alpha_mode="heuristic")
+
+        assert model.ridge_alpha_mode == "heuristic"
+        assert model.ridge_alpha_global > 0
+        assert model.ridge_alpha_cv_mse_global is None
+
+
+# ==================================================================
 # #3: Walk-forward backtester
 # ==================================================================
 
