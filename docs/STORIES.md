@@ -2,7 +2,7 @@
 Mode: batch
 Started: 2026-04-11
 Last updated: 2026-04-16
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18 done. Story 4 blocked on shadow data. Story 15 in progress (chunks 1-4 complete; validation sign-off pending; latest review confirms containment improved but not globally fixed). Story 19 approved and pending (contingent, still warranted by latest validation review).
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18 done. Story 4 blocked on shadow data. Story 15 in progress (chunks 1-4 complete; validation sign-off pending). Story 19 contingent. Story 20 pending (magnitude-aware publish gate).
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -904,4 +904,63 @@ Error handling:
 - [ ] Chunk 3: Decide whether constrained fallback should become an active implementation story
 
 E2e tests: not applicable until promoted from contingent backlog
+Docs updated: no
+
+---
+
+## Story 20: Magnitude-Aware Publish Gate + Lead-Scoped Audit
+Status: pending
+Priority: P1 model quality
+Mode: batch
+
+Note:
+- Hard BLOCK applies to OMS-dispatched leads (D-0 + D-1, lead_hours <= 24). D-2+ is WARNING-only (shadow today).
+- Threshold selection uses the candidate retrain book as primary dataset, not the persisted approved book.
+- Taipei continues running on its current model even if publish is blocked — lotto engine is unaffected by coefficient quality. Blocking prevents a WORSE model from replacing it, not revoking the existing one.
+- This story does not change OMS dispatch policy or Story 15 retraining logic.
+
+As the model publish pipeline, I want a magnitude-aware, lead-scoped audit gate so that
+healthy retrained city models can publish while truly pathological coefficient states are
+still blocked before deployment.
+
+Acceptance criteria:
+- [ ] Replace coef_negative_weight_count hard block with magnitude-aware metric (neg_ratio, sum_abs, or combined)
+- [ ] Keep worst_eff and behavior_panel_gap gates unchanged
+- [ ] Hard BLOCK applies only to OMS-dispatched leads (lead_hours <= 24)
+- [ ] Shadow-only leads (D-2+) emit persistent WARNING in audit output, not BLOCK
+- [ ] Threshold selected primarily on candidate retrain book, not persisted approved book
+- [ ] Comparison artifact: old gate vs new gate, city flips documented
+- [ ] Trainer dry-run confirms healthy overblocked cities now pass on dispatched leads
+- [ ] Known-bad candidates still fail on dispatched leads
+- [ ] Current live 8 not unintentionally gated (except Taipei if still warranted)
+- [ ] D-2+ pathology WARNING persisted in audit result and surfaced in ops_monitor
+- [ ] Tests cover metric computation, lead-scoped block, WARNING persistence
+- [ ] V2 restarted after deployment
+
+Error handling:
+- Candidate-book analysis inconclusive → do not change the gate, emit artifact and defer
+- D-2/D-3 pathologies strongly predict D-0/D-1 failures → stop and revisit policy before shipping
+- Audit metric computation fails for a city → BLOCK publish, persist failure reason
+- WARNING persistence or ops-surface exposure fails → fail story validation, do not ship partial observability
+
+### Chunks:
+- [ ] Chunk 1: Define lead-scope policy, confirm OMS-dispatched = D-0 + D-1, lock audit target surface
+- [ ] Chunk 2: Candidate-book analysis — per-city per-lead worst_eff, neg_ratio, sum_abs, panel_gap_p95
+- [ ] Chunk 3: Persisted-book overlay — same metrics on current calibration_state, cross-check live 8
+- [ ] Chunk 4: Select threshold with candidate-book evidence, document rationale
+- [ ] Chunk 5: Implement — config knobs, audit logic, lead-scope BLOCK/WARNING, ops_monitor surface
+- [ ] Chunk 6: Verify — dry-run comparison artifact, three-outcome validation
+- [ ] Chunk 7: Deploy — merge, restart V2, observe next trainer cycle
+
+### Risks:
+| Risk | Severity | Mitigation |
+|---|---|---|
+| Threshold too loose — bad model publishes | HIGH | worst_eff + panel_gap unchanged; validate on candidate book; Story 14 is partial backstop only |
+| Threshold too tight — still blocks healthy cities | MEDIUM | Comparison artifact required before deploy; thresholds config-driven |
+| Shadow-lead pathology signals broader fit instability | MEDIUM | WARNING persisted prominently in audit + ops, not log-only |
+| Audit scope mismatch with runtime dispatch | MEDIUM | Policy locked in Chunk 1; story does not change OMS dispatch |
+| RidgeCV retrain shifts coefficient distribution | MEDIUM | Revalidate thresholds after Story 15 sign-off |
+| Restart omission | MEDIUM | Explicit restart in definition of done |
+
+E2e tests: trainer dry-run comparison artifact required
 Docs updated: no
