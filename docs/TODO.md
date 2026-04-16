@@ -38,7 +38,9 @@ Immediate sequencing:
 4. **Explicit watch: Istanbul + Taipei.** Istanbul: published model healthy (-0.099 worst_eff) but candidate quality deteriorating (p95 divergence 0.773 → 1.067). Taipei: still failing candidate audits, running on retained Apr 15 model.
 5. **Seoul + Wuhan under review.** Coefficients weaker than the rest of the sleeve (Seoul -0.248, Wuhan -0.432) — not a kill signal, but worth monitoring for drift.
 6. **Revisit allocations only after:** constrained selector is live AND 1-2 retrain cycles show materially fewer blocked candidates without worsening post-epoch edge.
-7. Continue Apr 19 / Apr 22 PF 1.5 research checkpoints independently.
+7. **Apr 19: Running max guard OOS review.** Score resolved shadow fires against the 70% active-date gate. Only 3 fires so far (all wrong on 3 data points — too thin to judge). Need more resolved positions. If gate passes → P1d (XGB fitted feature) + P1e (guard exit).
+8. **Lotto trailing TP review.** Post-epoch sweep shows 4x activation / 15% pullback / 100% sell = +$3,365 vs +$1,643 hold (+$1,723 delta, PF 20.10 vs 2.66). Combined with guard: TP captures +$1,984 on YES lotto losers, guard saves ~$796 on NO expensive losers. Prerequisites: H2 (TP sell tracking) before enabling. Shadow-test for 1 week before live.
+9. Continue Apr 22 PF 1.5 research checkpoints independently.
 
 ---
 
