@@ -31,6 +31,7 @@ from v2.model_trainer import train_city
 class DryRunResult:
     rows: list[dict]
     reason_counts: Counter
+    warning_counts: Counter
     elapsed_seconds: float
     event_count: int
 
@@ -93,16 +94,25 @@ async def run_dry_validation(cities: list[str]) -> DryRunResult:
 
             metrics = audit.get("metrics", {}) if isinstance(audit, dict) else {}
             reasons = audit.get("reasons", []) if isinstance(audit, dict) else []
+            warnings = audit.get("warnings", []) if isinstance(audit, dict) else []
 
             row = {
                 "city": city,
                 "publish_ok": bool(publish_ok),
                 "status": payload.get("status", ""),
+                "legacy_would_block": bool(metrics.get("legacy_negative_weight_count_exceeded")),
                 "worst_weight": metrics.get("worst_weight"),
+                "worst_weight_dispatched": metrics.get("worst_weight_dispatched"),
+                "worst_weight_shadow": metrics.get("worst_weight_shadow"),
                 "negative_weights": metrics.get("negative_weights"),
+                "negative_ratio_dispatched_pct": metrics.get("negative_ratio_dispatched_pct"),
+                "negative_sum_abs_dispatched": metrics.get("negative_sum_abs_dispatched"),
+                "negative_ratio_shadow_pct": metrics.get("negative_ratio_shadow_pct"),
+                "negative_sum_abs_shadow": metrics.get("negative_sum_abs_shadow"),
                 "panel_gap_p95": metrics.get("panel_gap_p95"),
-                "panel_gap_rate": metrics.get("panel_gap_rate"),
+                "panel_gap_over_block_pct": metrics.get("panel_gap_over_block_pct"),
                 "reasons": ";".join(reasons) if reasons else "",
+                "warnings": ";".join(warnings) if warnings else "",
             }
             rows.append(row)
 
@@ -110,22 +120,29 @@ async def run_dry_validation(cities: list[str]) -> DryRunResult:
                 f"[{idx:02d}/{len(cities)}] {city:<14} "
                 f"{'PASS' if publish_ok else 'BLOCK'} "
                 f"status={row['status'] or 'unknown'} "
-                f"reasons={row['reasons'] or '-'}"
+                f"reasons={row['reasons'] or '-'} "
+                f"warnings={row['warnings'] or '-'}"
             )
 
     finally:
         BayesianTempModel.save_state = original_save_state
 
     reason_counts: Counter = Counter()
+    warning_counts: Counter = Counter()
     for row in rows:
         if not row["reasons"]:
-            continue
-        for reason in row["reasons"].split(";"):
-            reason_counts[reason] += 1
+            pass
+        else:
+            for reason in row["reasons"].split(";"):
+                reason_counts[reason] += 1
+        if row["warnings"]:
+            for warning in row["warnings"].split(";"):
+                warning_counts[warning] += 1
 
     return DryRunResult(
         rows=rows,
         reason_counts=reason_counts,
+        warning_counts=warning_counts,
         elapsed_seconds=time.monotonic() - started,
         event_count=len(fake_bus.events),
     )
@@ -141,11 +158,19 @@ def write_reports(result: DryRunResult, scope: str, report_prefix: str) -> tuple
         "city",
         "publish_ok",
         "status",
+        "legacy_would_block",
         "worst_weight",
+        "worst_weight_dispatched",
+        "worst_weight_shadow",
         "negative_weights",
+        "negative_ratio_dispatched_pct",
+        "negative_sum_abs_dispatched",
+        "negative_ratio_shadow_pct",
+        "negative_sum_abs_shadow",
         "panel_gap_p95",
-        "panel_gap_rate",
+        "panel_gap_over_block_pct",
         "reasons",
+        "warnings",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=csv_fields)
@@ -154,8 +179,13 @@ def write_reports(result: DryRunResult, scope: str, report_prefix: str) -> tuple
 
     passed = sum(1 for row in result.rows if row["publish_ok"])
     blocked = len(result.rows) - passed
+    legacy_blocked = sum(1 for row in result.rows if row["legacy_would_block"])
 
     blocked_rows = [row for row in result.rows if not row["publish_ok"]]
+    warning_rows = [row for row in result.rows if row["warnings"]]
+    flipped_to_pass = [
+        row for row in result.rows if row["publish_ok"] and row["legacy_would_block"]
+    ]
     top_gap = sorted(
         [row for row in result.rows if row["panel_gap_p95"] is not None],
         key=lambda row: float(row["panel_gap_p95"]),
@@ -163,12 +193,13 @@ def write_reports(result: DryRunResult, scope: str, report_prefix: str) -> tuple
     )[:10]
 
     with md_path.open("w", encoding="utf-8") as f:
-        f.write("# Story 16 Trainer Dry-Run Validation\n\n")
+        f.write("# Story 20 Magnitude-Aware Trainer Dry-Run Validation\n\n")
         f.write(f"- Timestamp (UTC): {datetime.now(timezone.utc).isoformat()}\\n")
         f.write(f"- Scope: {scope}\\n")
         f.write(f"- Cities evaluated: {len(result.rows)}\\n")
         f.write(f"- Publish pass: {passed}\\n")
         f.write(f"- Publish blocked: {blocked}\\n")
+        f.write(f"- Legacy count gate would block: {legacy_blocked}\\n")
         f.write(f"- Model refit events emitted: {result.event_count}\\n")
         f.write(f"- Elapsed seconds: {result.elapsed_seconds:.1f}\\n")
 
@@ -179,13 +210,50 @@ def write_reports(result: DryRunResult, scope: str, report_prefix: str) -> tuple
         else:
             f.write("- none\\n")
 
+        f.write("\n## Warning reasons\n")
+        if result.warning_counts:
+            for warning, count in sorted(
+                result.warning_counts.items(), key=lambda x: (-x[1], x[0])
+            ):
+                f.write(f"- {warning}: {count}\\n")
+        else:
+            f.write("- none\\n")
+
+        f.write("\n## Legacy count-gate flips to PASS\n")
+        if flipped_to_pass:
+            for row in flipped_to_pass:
+                f.write(
+                    f"- {row['city']}: worst_weight_d0d1={row['worst_weight_dispatched']}, "
+                    f"neg_ratio_d0d1={row['negative_ratio_dispatched_pct']}, "
+                    f"neg_abs_d0d1={row['negative_sum_abs_dispatched']}, "
+                    f"warnings={row['warnings'] or '-'}\\n"
+                )
+        else:
+            f.write("- none\\n")
+
         f.write("\n## Blocked cities\n")
         if blocked_rows:
             for row in blocked_rows:
                 f.write(
                     f"- {row['city']}: status={row['status']}, reasons={row['reasons'] or '-'}, "
-                    f"worst_weight={row['worst_weight']}, negative_weights={row['negative_weights']}, "
-                    f"panel_gap_p95={row['panel_gap_p95']}, panel_gap_rate={row['panel_gap_rate']}\\n"
+                    f"worst_weight_d0d1={row['worst_weight_dispatched']}, "
+                    f"neg_ratio_d0d1={row['negative_ratio_dispatched_pct']}, "
+                    f"neg_abs_d0d1={row['negative_sum_abs_dispatched']}, "
+                    f"panel_gap_p95={row['panel_gap_p95']}, "
+                    f"panel_gap_over_block_pct={row['panel_gap_over_block_pct']}, "
+                    f"warnings={row['warnings'] or '-'}\\n"
+                )
+        else:
+            f.write("- none\\n")
+
+        f.write("\n## Warning-only shadow cities\n")
+        if warning_rows:
+            for row in warning_rows:
+                f.write(
+                    f"- {row['city']}: warnings={row['warnings']}, "
+                    f"worst_weight_shadow={row['worst_weight_shadow']}, "
+                    f"neg_ratio_shadow={row['negative_ratio_shadow_pct']}, "
+                    f"neg_abs_shadow={row['negative_sum_abs_shadow']}\\n"
                 )
         else:
             f.write("- none\\n")
@@ -194,7 +262,8 @@ def write_reports(result: DryRunResult, scope: str, report_prefix: str) -> tuple
         for row in top_gap:
             f.write(
                 f"- {row['city']}: panel_gap_p95={row['panel_gap_p95']}, "
-                f"publish_ok={row['publish_ok']}, reasons={row['reasons'] or '-'}\\n"
+                f"publish_ok={row['publish_ok']}, reasons={row['reasons'] or '-'}, "
+                f"warnings={row['warnings'] or '-'}\\n"
             )
 
     return csv_path, md_path

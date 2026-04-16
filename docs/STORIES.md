@@ -2,7 +2,7 @@
 Mode: batch
 Started: 2026-04-11
 Last updated: 2026-04-16
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18 done. Story 4 blocked on shadow data. Story 15 in progress (chunks 1-4 complete; validation sign-off pending). Story 19 contingent. Story 20 pending (magnitude-aware publish gate).
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20 done. Story 4 blocked on shadow data. Story 15 in progress (chunks 1-4 complete; validation sign-off pending). Story 19 contingent.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -909,7 +909,7 @@ Docs updated: no
 ---
 
 ## Story 20: Magnitude-Aware Publish Gate + Lead-Scoped Audit
-Status: pending
+Status: done
 Priority: P1 model quality
 Mode: batch
 
@@ -924,18 +924,18 @@ healthy retrained city models can publish while truly pathological coefficient s
 still blocked before deployment.
 
 Acceptance criteria:
-- [ ] Replace coef_negative_weight_count hard block with magnitude-aware metric (neg_ratio, sum_abs, or combined)
-- [ ] Keep worst_eff and behavior_panel_gap gates unchanged
-- [ ] Hard BLOCK applies only to OMS-dispatched leads (lead_hours <= 24)
-- [ ] Shadow-only leads (D-2+) emit persistent WARNING in audit output, not BLOCK
-- [ ] Threshold selected primarily on candidate retrain book, not persisted approved book
-- [ ] Comparison artifact: old gate vs new gate, city flips documented
-- [ ] Trainer dry-run confirms healthy overblocked cities now pass on dispatched leads
-- [ ] Known-bad candidates still fail on dispatched leads
-- [ ] Current live 8 not unintentionally gated (except Taipei if still warranted)
-- [ ] D-2+ pathology WARNING persisted in audit result and surfaced in ops_monitor
-- [ ] Tests cover metric computation, lead-scoped block, WARNING persistence
-- [ ] V2 restarted after deployment
+- [x] Replace coef_negative_weight_count hard block with magnitude-aware metric (neg_ratio, sum_abs, or combined)
+- [x] Keep worst_eff and behavior_panel_gap gates unchanged
+- [x] Hard BLOCK applies only to OMS-dispatched leads (lead_hours <= 24)
+- [x] Shadow-only leads (D-2+) emit persistent WARNING in audit output, not BLOCK
+- [x] Threshold selected primarily on candidate retrain book, not persisted approved book
+- [x] Comparison artifact: old gate vs new gate, city flips documented
+- [x] Trainer dry-run confirms healthy overblocked cities now pass on dispatched leads
+- [x] Known-bad candidates still fail on dispatched leads
+- [x] Current live 8 not unintentionally gated (except Taipei if still warranted)
+- [x] D-2+ pathology WARNING persisted in audit result and surfaced in ops_monitor
+- [x] Tests cover metric computation, lead-scoped block, WARNING persistence
+- [x] V2 restarted after deployment
 
 Error handling:
 - Candidate-book analysis inconclusive → do not change the gate, emit artifact and defer
@@ -944,13 +944,13 @@ Error handling:
 - WARNING persistence or ops-surface exposure fails → fail story validation, do not ship partial observability
 
 ### Chunks:
-- [ ] Chunk 1: Define lead-scope policy, confirm OMS-dispatched = D-0 + D-1, lock audit target surface
-- [ ] Chunk 2: Candidate-book analysis — per-city per-lead worst_eff, neg_ratio, sum_abs, panel_gap_p95
-- [ ] Chunk 3: Persisted-book overlay — same metrics on current calibration_state, cross-check live 8
-- [ ] Chunk 4: Select threshold with candidate-book evidence, document rationale
-- [ ] Chunk 5: Implement — config knobs, audit logic, lead-scope BLOCK/WARNING, ops_monitor surface
-- [ ] Chunk 6: Verify — dry-run comparison artifact, three-outcome validation
-- [ ] Chunk 7: Deploy — merge, restart V2, observe next trainer cycle
+- [x] Chunk 1: Define lead-scope policy, confirm OMS-dispatched = D-0 + D-1, lock audit target surface
+- [x] Chunk 2: Candidate-book analysis — per-city per-lead worst_eff, neg_ratio, sum_abs, panel_gap_p95
+- [x] Chunk 3: Persisted-book overlay — same metrics on current calibration_state, cross-check live 8
+- [x] Chunk 4: Select threshold with candidate-book evidence, document rationale
+- [x] Chunk 5: Implement — config knobs, audit logic, lead-scope BLOCK/WARNING, ops_monitor surface
+- [x] Chunk 6: Verify — dry-run comparison artifact, three-outcome validation
+- [x] Chunk 7: Deploy — merge, restart V2, observe next trainer cycle
 
 ### Risks:
 | Risk | Severity | Mitigation |
@@ -962,5 +962,21 @@ Error handling:
 | RidgeCV retrain shifts coefficient distribution | MEDIUM | Revalidate thresholds after Story 15 sign-off |
 | Restart omission | MEDIUM | Explicit restart in definition of done |
 
-E2e tests: trainer dry-run comparison artifact required
-Docs updated: no
+Implementation notes (2026-04-16):
+- Reworked `v2/model_publish_audit.py` so the hard block now evaluates the D-0/D-1 dispatched scope only, keeps the existing worst-weight and panel-gap protections, replaces the old count gate with aggregate negative-ratio + negative-mass checks, and emits shadow-only D-2+ warnings instead of blocking publish.
+- Added new Story 20 config knobs in `v2/config.py`: `MODEL_AUDIT_MAX_NEGATIVE_RATIO_PCT` (final default `50.0`), `MODEL_AUDIT_MAX_NEGATIVE_SUM_ABS` (`3.0`), and `MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS` (`24`). The old count knob is still retained for comparison artifacts only.
+- Updated `v2/model_trainer.py` logging so blocked publishes report dispatched-scope magnitude metrics and successful publishes report warning-only shadow pathologies when present.
+- Updated `scripts/story16_trainer_dry_run.py` to emit Story 20 comparison artifacts with legacy-count comparisons, dispatched-scope metrics, shadow-warning summaries, and city flip lists.
+- Added shadow-warning surfacing in `v2/ops_monitor.py` and `dashboard_v2_api.py`: `ops_metrics` now persists `model_audit_shadow_warning_cities` and `model_audit_shadow_warning_live_cities`, and `ops_alerts` raises a warning when live cities carry shadow-only audit warnings.
+- Expanded focused tests in `tests/test_model_publish_audit.py`, `tests/test_v2_config.py`, and `tests/test_ops_monitor.py` for dispatched ratio/mass blocks, warning-only shadow pathologies, new config knobs, and ops-metric persistence.
+
+Validation notes (2026-04-16):
+- Focused regression: `pytest tests/test_model_publish_audit.py tests/test_v2_config.py tests/test_ops_monitor.py tests/test_v2.py::TestModelTrainer --override-ini addopts=''` passed (34/34).
+- Diagnostics/API regression: `pytest tests/test_story18_diagnostics.py --override-ini addopts=''` passed (4/4).
+- Watchlist sanity artifact: `reports/story20_gate_watchlist_intl_20260416_070724.md` evaluated 9 key cities and moved the set from 5 legacy count blocks to 3 hard blocks (`Taipei`, `Beijing`, `Kuala Lumpur`) while clearing `Shenzhen`, `Chongqing`, and `Istanbul`.
+- Final INTL candidate-book artifact: `reports/story20_gate_intl_intl_20260416_073152.md` evaluated 33 INTL cities; 30 publish-pass, 3 hard-block (`Taipei`, `Beijing`, `Kuala Lumpur`), 19 cities that the legacy count gate would have blocked now pass, and the current live 8 all pass except `Taipei`.
+- Shadow-warning live watchlist from the final INTL artifact is now explicit instead of hidden: `Shenzhen` and `Wuhan` pass on dispatched leads but still emit shadow negative-mass warnings; `Chongqing` passes with a shadow warning in the broader INTL artifact.
+- Runtime rollout: `com.polymarket.v2` and `com.polymarket.dashboard` were restarted through launchd, `/api/ops-metrics?hours=1` and `/api/ops-alerts` returned 200, and `python -m scripts.health_check --post-restart` returned GO with one pre-existing `market_ts.db` WAL-size warning.
+
+E2e tests: trainer dry-run comparison artifact complete; runtime restart + smoke complete
+Docs updated: yes

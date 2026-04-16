@@ -49,11 +49,12 @@ def _fit_city(city: str) -> dict | None:
         if not audit.passed:
             metrics = audit_dict.get("metrics", {})
             log.warning(
-                "Model publish audit BLOCK for %s: reasons=%s worst_weight=%s neg_w=%s p95_gap=%s",
+                "Model publish audit BLOCK for %s: reasons=%s worst_weight_d0d1=%s neg_ratio_d0d1=%s neg_abs_d0d1=%s p95_gap=%s",
                 city,
                 ",".join(audit_dict.get("reasons", [])),
-                metrics.get("worst_weight"),
-                metrics.get("negative_weights"),
+                metrics.get("worst_weight_dispatched"),
+                metrics.get("negative_ratio_dispatched_pct"),
+                metrics.get("negative_sum_abs_dispatched"),
                 metrics.get("panel_gap_p95"),
             )
             return {
@@ -119,14 +120,25 @@ def _fit_city(city: str) -> dict | None:
             )
 
         metrics = audit_dict.get("metrics", {})
+        warnings = audit_dict.get("warnings", [])
+        if warnings:
+            log.warning(
+                "Model publish audit WARNING for %s: warnings=%s worst_weight_shadow=%s neg_ratio_shadow=%s neg_abs_shadow=%s",
+                city,
+                ",".join(warnings),
+                metrics.get("worst_weight_shadow"),
+                metrics.get("negative_ratio_shadow_pct"),
+                metrics.get("negative_sum_abs_shadow"),
+            )
         log.info(
-            "Fitted %s: N=%d, δ=%.4f%s, audit=PASS (worst_weight=%s p95_gap=%s)",
+            "Fitted %s: N=%d, δ=%.4f%s, audit=PASS (worst_weight_d0d1=%s p95_gap=%s warnings=%d)",
             city,
             model.n_samples,
             model.delta,
             " (per-lead)" if model.use_per_lead else "",
-            metrics.get("worst_weight"),
+            metrics.get("worst_weight_dispatched"),
             metrics.get("panel_gap_p95"),
+            len(warnings),
         )
         return {
             "city": city,

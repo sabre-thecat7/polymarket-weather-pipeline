@@ -8,6 +8,7 @@ Wired into v2/main.py as an async task.
 """
 
 import asyncio
+import json
 import logging
 import os
 import subprocess
@@ -56,7 +57,9 @@ CREATE TABLE IF NOT EXISTS ops_metrics (
     wallet_expected_usdc REAL,
     wallet_drift_usdc REAL,
     bankroll_live REAL,
-    loss_cap_pct REAL
+    loss_cap_pct REAL,
+    model_audit_shadow_warning_cities INTEGER,
+    model_audit_shadow_warning_live_cities INTEGER
 )
 """
 
@@ -121,6 +124,8 @@ _OPS_METRICS_REQUIRED_COLUMNS = {
     "wallet_drift_usdc": "REAL",
     "bankroll_live": "REAL",
     "loss_cap_pct": "REAL",
+    "model_audit_shadow_warning_cities": "INTEGER",
+    "model_audit_shadow_warning_live_cities": "INTEGER",
 }
 
 
@@ -167,6 +172,46 @@ def _get_wallet_usdc_cached(now_ts: float) -> float | None:
 
     _WALLET_CACHE["ts"] = now_ts
     return _WALLET_CACHE["value"]
+
+
+async def _collect_model_audit_warning_metrics(redis) -> dict[str, int]:
+    """Count persisted shadow-only model-audit warnings from Redis."""
+    from config import CITIES
+    from v2 import config as v2cfg
+
+    warning_cities = 0
+    warning_live_cities = 0
+
+    for city in CITIES:
+        try:
+            raw_audit = await redis.hget(v2cfg.KEY_MODEL_AUDIT.format(city=city), "audit_json")
+        except Exception:
+            continue
+
+        if not raw_audit:
+            continue
+
+        audit_text = raw_audit.decode() if isinstance(raw_audit, bytes) else raw_audit
+        try:
+            audit = json.loads(audit_text)
+        except (TypeError, ValueError):
+            continue
+
+        if not isinstance(audit, dict):
+            continue
+
+        warnings = audit.get("warnings") or []
+        if not warnings:
+            continue
+
+        warning_cities += 1
+        if city in v2cfg.V2_LIVE_CITIES:
+            warning_live_cities += 1
+
+    return {
+        "model_audit_shadow_warning_cities": warning_cities,
+        "model_audit_shadow_warning_live_cities": warning_live_cities,
+    }
 
 
 # ── Metrics Collection ────────────────────────────────────────────
@@ -395,6 +440,8 @@ async def collect_metrics(redis=None) -> dict:
             finally:
                 if mkt_conn:
                     mkt_conn.close()
+
+            m.update(await _collect_model_audit_warning_metrics(redis))
     except Exception:
         log.warning("OPS: failed to collect freshness metrics")
 
@@ -406,6 +453,8 @@ async def collect_metrics(redis=None) -> dict:
     m.setdefault("wallet_drift_usdc", None)
     m.setdefault("hrrr_coverage_pct", None)
     m.setdefault("task_count", None)
+    m.setdefault("model_audit_shadow_warning_cities", None)
+    m.setdefault("model_audit_shadow_warning_live_cities", None)
 
     return m
 
@@ -442,6 +491,8 @@ def _persist_metrics(metrics: dict):
         "wallet_drift_usdc",
         "bankroll_live",
         "loss_cap_pct",
+        "model_audit_shadow_warning_cities",
+        "model_audit_shadow_warning_live_cities",
     ]
     try:
         conn = get_conn("trading")
@@ -535,6 +586,15 @@ _THRESHOLDS = {
         "severity": "WARNING",
         "field": "cumulative_pnl_live",
         "check": lambda v: (v is not None and v < -50, f"Cumulative live P&L ${v:.0f}", ""),
+    },
+    "model_audit_shadow_warning_live": {
+        "severity": "WARNING",
+        "field": "model_audit_shadow_warning_live_cities",
+        "check": lambda v: (
+            v is not None and v > 0,
+            f"{int(v)} live cities with shadow-lead model-audit warnings",
+            "",
+        ),
     },
 }
 

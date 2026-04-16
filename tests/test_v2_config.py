@@ -59,6 +59,9 @@ def test_story16_model_audit_config_defaults_and_overrides(monkeypatch):
     monkeypatch.setenv("V2_MODEL_AUDIT_ENABLED", "true")
     monkeypatch.setenv("V2_MODEL_AUDIT_MIN_WORST_WEIGHT", "-1.25")
     monkeypatch.setenv("V2_MODEL_AUDIT_MAX_NEGATIVE_WEIGHTS", "5")
+    monkeypatch.setenv("V2_MODEL_AUDIT_MAX_NEGATIVE_RATIO_PCT", "35")
+    monkeypatch.setenv("V2_MODEL_AUDIT_MAX_NEGATIVE_SUM_ABS", "2.75")
+    monkeypatch.setenv("V2_MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS", "24")
     monkeypatch.setenv("V2_MODEL_AUDIT_MAX_EVAL_ROWS", "120")
     monkeypatch.setenv("V2_MODEL_AUDIT_MIN_PANEL_MODELS", "4")
     monkeypatch.setenv("V2_MODEL_AUDIT_PANEL_P95_MAX_C", "2.8")
@@ -70,6 +73,9 @@ def test_story16_model_audit_config_defaults_and_overrides(monkeypatch):
     assert cfg.MODEL_AUDIT_ENABLED is True
     assert cfg.MODEL_AUDIT_MIN_WORST_WEIGHT == pytest.approx(-1.25)
     assert cfg.MODEL_AUDIT_MAX_NEGATIVE_WEIGHTS == 5
+    assert cfg.MODEL_AUDIT_MAX_NEGATIVE_RATIO_PCT == pytest.approx(35.0)
+    assert cfg.MODEL_AUDIT_MAX_NEGATIVE_SUM_ABS == pytest.approx(2.75)
+    assert cfg.MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS == 24
     assert cfg.MODEL_AUDIT_MAX_EVAL_ROWS == 120
     assert cfg.MODEL_AUDIT_MIN_PANEL_MODELS == 4
     assert cfg.MODEL_AUDIT_PANEL_P95_MAX_C == pytest.approx(2.8)

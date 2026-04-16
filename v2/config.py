@@ -197,7 +197,12 @@ MORNING_REEVAL_MAX_FORECAST_AGE_S = max(
 # If any check fails, publish is blocked and last-good model state is kept.
 MODEL_AUDIT_ENABLED = os.environ.get("V2_MODEL_AUDIT_ENABLED", "true").lower() == "true"
 MODEL_AUDIT_MIN_WORST_WEIGHT = _env_float("V2_MODEL_AUDIT_MIN_WORST_WEIGHT", -1.5)
+# Legacy count gate kept for comparison artifacts only. Story 20 no longer
+# uses it as a hard publish block.
 MODEL_AUDIT_MAX_NEGATIVE_WEIGHTS = max(0, _env_int("V2_MODEL_AUDIT_MAX_NEGATIVE_WEIGHTS", 8))
+MODEL_AUDIT_MAX_NEGATIVE_RATIO_PCT = _env_float("V2_MODEL_AUDIT_MAX_NEGATIVE_RATIO_PCT", 50.0)
+MODEL_AUDIT_MAX_NEGATIVE_SUM_ABS = _env_float("V2_MODEL_AUDIT_MAX_NEGATIVE_SUM_ABS", 3.0)
+MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS = max(0, _env_int("V2_MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS", 24))
 MODEL_AUDIT_MAX_EVAL_ROWS = max(20, _env_int("V2_MODEL_AUDIT_MAX_EVAL_ROWS", 180))
 MODEL_AUDIT_MIN_PANEL_MODELS = max(1, _env_int("V2_MODEL_AUDIT_MIN_PANEL_MODELS", 3))
 MODEL_AUDIT_PANEL_P95_MAX_C = _env_float("V2_MODEL_AUDIT_PANEL_P95_MAX_C", 3.0)

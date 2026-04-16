@@ -2134,6 +2134,8 @@ async def ops_metrics(hours: int = 24):
             "wallet_drift_usdc",
             "bankroll_live",
             "loss_cap_pct",
+            "model_audit_shadow_warning_cities",
+            "model_audit_shadow_warning_live_cities",
         ]
         available = {r[1] for r in conn.execute("PRAGMA table_info(ops_metrics)").fetchall()}
         selected = [c for c in cols if c in available]

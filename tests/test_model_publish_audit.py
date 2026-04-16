@@ -62,6 +62,67 @@ def test_publish_audit_fails_on_coefficient_threshold():
     assert audit.metrics["pred_rows"] > 0
 
 
+def test_publish_audit_blocks_on_dispatched_negative_ratio_threshold():
+    city = _pick_city()
+    eval_rows, models = _build_eval_rows(city)
+
+    fake = _FakeModel(
+        weights_by_lead={
+            24: {
+                models[0]: -1.0,
+                models[1]: -0.7,
+                models[2]: -0.5,
+                models[3]: 0.5,
+                models[4]: 0.4,
+            },
+        },
+        panel_gap=0.6,
+        models=models,
+    )
+
+    audit = run_model_publish_audit(city, fake, eval_rows=eval_rows)
+
+    assert audit.passed is False
+    assert "coef_negative_ratio" in audit.reasons
+    assert audit.metrics["negative_ratio_dispatched_pct"] > 45.0
+    assert audit.metrics["pred_rows"] > 0
+
+
+def test_publish_audit_blocks_on_dispatched_negative_sum_abs_threshold():
+    city = _pick_city()
+    eval_rows, base_models = _build_eval_rows(city)
+    models = list(base_models) + [f"extra_{idx}" for idx in range(7)]
+
+    fake = _FakeModel(
+        weights_by_lead={
+            24: {
+                models[0]: -1.1,
+                models[1]: -1.1,
+                models[2]: -1.1,
+                models[3]: 0.6,
+                models[4]: 0.5,
+                models[5]: 0.5,
+                models[6]: 0.4,
+                models[7]: 0.4,
+                models[8]: 0.4,
+                models[9]: 0.3,
+                models[10]: 0.3,
+                models[11]: 0.3,
+            },
+        },
+        panel_gap=0.6,
+        models=models,
+    )
+
+    audit = run_model_publish_audit(city, fake, eval_rows=eval_rows)
+
+    assert audit.passed is False
+    assert "coef_negative_sum_abs" in audit.reasons
+    assert audit.metrics["negative_ratio_dispatched_pct"] < 30.0
+    assert audit.metrics["negative_sum_abs_dispatched"] > 3.0
+    assert audit.metrics["pred_rows"] > 0
+
+
 def test_publish_audit_fails_on_behavioral_divergence():
     city = _pick_city()
     eval_rows, models = _build_eval_rows(city)
@@ -80,3 +141,42 @@ def test_publish_audit_fails_on_behavioral_divergence():
     assert audit.passed is False
     assert "behavior_panel_gap_p95" in audit.reasons
     assert audit.metrics["pred_rows"] > 0
+
+
+def test_publish_audit_shadow_only_pathology_warns_without_block():
+    city = _pick_city()
+    eval_rows, base_models = _build_eval_rows(city)
+    models = list(base_models) + [f"shadow_{idx}" for idx in range(3)]
+
+    fake = _FakeModel(
+        weights_by_lead={
+            0: {
+                models[0]: 0.8,
+                models[1]: 0.6,
+                models[2]: 0.4,
+            },
+            24: {
+                models[0]: 0.7,
+                models[1]: 0.5,
+                models[2]: 0.3,
+            },
+            48: {
+                models[0]: -1.8,
+                models[1]: -1.6,
+                models[2]: -0.4,
+                models[3]: 0.3,
+                models[4]: 0.2,
+            },
+        },
+        panel_gap=0.6,
+        models=models,
+    )
+
+    audit = run_model_publish_audit(city, fake, eval_rows=eval_rows)
+
+    assert audit.passed is True
+    assert audit.reasons == []
+    assert "shadow_coef_worst_weight" in audit.warnings
+    assert "shadow_coef_negative_ratio" in audit.warnings
+    assert "shadow_coef_negative_sum_abs" in audit.warnings
+    assert audit.metrics["worst_weight_shadow"] < -1.5

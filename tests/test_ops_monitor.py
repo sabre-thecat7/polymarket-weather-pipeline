@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from v2.ops_monitor import (
+    _collect_model_audit_warning_metrics,
     _persist_metrics,
     _upsert_alerts,
     check_thresholds,
@@ -77,6 +78,8 @@ class TestSchema:
         assert "committed_live" in cols
         assert "wallet_expected_usdc" in cols
         assert "wallet_drift_usdc" in cols
+        assert "model_audit_shadow_warning_cities" in cols
+        assert "model_audit_shadow_warning_live_cities" in cols
         conn.close()
 
     def test_ensure_ops_tables_idempotent(self, ops_db):
@@ -117,18 +120,21 @@ class TestPersistMetrics:
             "wallet_drift_usdc": -10.0,
             "bankroll_live": 500.0,
             "loss_cap_pct": 10.0,
+            "model_audit_shadow_warning_cities": 2,
+            "model_audit_shadow_warning_live_cities": 1,
         }
         with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
             _persist_metrics(metrics)
 
         conn = make_conn()
         row = conn.execute(
-            "SELECT ts, signals_15m, open_positions_live, wallet_drift_usdc FROM ops_metrics"
+            "SELECT ts, signals_15m, open_positions_live, wallet_drift_usdc, model_audit_shadow_warning_live_cities FROM ops_metrics"
         ).fetchone()
         assert row[0] == "2026-04-09T12:00:00+00:00"
         assert row[1] == 500
         assert row[2] == 7
         assert row[3] == -10.0
+        assert row[4] == 1
         conn.close()
 
 
@@ -191,6 +197,12 @@ class TestThresholds:
         breaches = check_thresholds(metrics)
         assert len(breaches) == 4
 
+    def test_shadow_audit_warning_live_triggers(self):
+        metrics = {"model_audit_shadow_warning_live_cities": 2}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "model_audit_shadow_warning_live" in keys
+
 
 class TestAlertUpsert:
     def test_create_and_resolve(self, ops_db):
@@ -236,6 +248,27 @@ class TestAlertUpsert:
 
 
 class TestCollectMetrics:
+    @pytest.mark.asyncio
+    async def test_collect_model_audit_warning_metrics_counts_live_and_total(self):
+        class RedisStub:
+            async def hget(self, key, field):
+                payloads = {
+                    "pm:model_audit:Taipei": '{"warnings": ["shadow_coef_negative_ratio"]}',
+                    "pm:model_audit:Seoul": '{"warnings": ["shadow_coef_worst_weight"]}',
+                    "pm:model_audit:NYC": '{"warnings": []}',
+                }
+                return payloads.get(key)
+
+        with patch(
+            "config.CITIES",
+            {"Taipei": {}, "Seoul": {}, "NYC": {}},
+        ):
+            with patch("v2.config.V2_LIVE_CITIES", {"Taipei", "Seoul"}):
+                metrics = await _collect_model_audit_warning_metrics(RedisStub())
+
+        assert metrics["model_audit_shadow_warning_cities"] == 2
+        assert metrics["model_audit_shadow_warning_live_cities"] == 2
+
     @pytest.mark.asyncio
     async def test_collect_with_no_redis(self, ops_db):
         """collect_metrics handles redis=None gracefully."""
