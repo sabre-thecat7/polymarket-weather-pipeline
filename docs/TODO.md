@@ -1,6 +1,6 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-15
+> Updated: 2026-04-16
 > Status: **LIVE** — $2.5K. The reviewed 8-city weighted set is active, and the shared live bankroll base was raised to $2.5K on Apr 15.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
@@ -10,12 +10,12 @@
 >   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
 > **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
 >   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Next**: Monitor the first 24-48h of the $2.5K top-8 live run and continue the Apr 19 / Apr 22 PF 1.5 research checkpoints independently.
+> **Next**: Monitor the first 24-48h of the $2.5K top-8 live run, including wallet drift via `ops_metrics.wallet_usdc` vs `wallet_expected_usdc`, re-check the Apr 16 02:00 ET unattended maintenance create-path, and continue the Apr 19 / Apr 22 PF 1.5 research checkpoints independently.
 > **Ops (Apr 15)**: `config.LIVE_BANKROLL_START` was raised to $2.5K, `com.polymarket.v2` and `com.polymarket.dashboard` were restarted through launchd, `python -m scripts.health_check --post-restart` returned GO, and `/api/summary?mode=live` now reports `base_bankroll=2500.0` and `bankroll=2465.71`. Audit follow-through is clean on code, with non-blocking runtime warnings only: focused V2 regression passed (92 passed), `scripts.agents.code_audit --verbose` returned CLEAN, and `scripts.agents.integration_test --verbose` returned WARN for stale-data gaps outside the scale-up change.
 
 ---
 
-## Current Priority Queue (Apr 15)
+## Current Priority Queue (Apr 16)
 
 | # | Item | Priority | Target | Status / Note |
 |---|------|----------|--------|---------------|
@@ -29,11 +29,14 @@
 | 8 | **P6a: Region scorecard** | MEDIUM | ~Apr 22 | Research; also supplies Dallas/NYC tier review context |
 | 9 | **H2: TP sell order tracking** | MEDIUM | Before TP | Still required before enabling TP sells |
 | 10 | **P5/P6a/P6b: Apr 22 checkpoint research** | MEDIUM | ~Apr 22 | Prepare the checkpoint packet for kill/scale decisions |
+| 11 | **Approved story group: INTL OLS runtime guardrails + model stabilization** | HIGH | In progress | Story 14 runtime guardrails shipped; Story 15 chunks 1-4 are complete on `feat/story14-intl-no-guardrails` with walk-forward ridge alpha selection, alpha metadata persistence, and offline all-city comparison artifact (`reports/story15_alpha_comparison_20260415_234702.md`). Story 16 is now validated through trainer dry-run (`reports/story16_trainer_dry_run_intl_20260416_012927.md`). Story 17 is now complete with targeted replay evidence (`reports/story17_morning_replay_intl_20260416_024826.md`, 33/33 INTL pass). Story 18 diagnostics/API exposure is now complete: compatibility tests in `tests/test_story18_diagnostics.py` passed (4/4), broader regression is green (`tests/test_v2.py::TestSignalEngine` + `tests/test_ops_monitor.py` + Story 18 tests: 47/47), and live dashboard API smoke is green after restart (bucket_probs + ops-metrics 200). |
 
 Immediate sequencing:
-1. Monitor the first 24-48h of the $2.5K live run: order counts, rejects, wallet, and daily loss-cap behavior.
-2. Keep watching the scheduled 02:00 ET maintenance runs so trading/weather artifacts continue to land without manual intervention.
-3. Continue the Apr 19 / Apr 22 PF 1.5 research checkpoints independently of the near-term bankroll step.
+1. Monitor the first 24-48h of the $2.5K live run: order counts, rejects, daily loss-cap usage, and wallet drift via `wallet_usdc`, `wallet_expected_usdc`, and `wallet_drift_usdc`.
+2. Apr 16 reminder: re-check the scheduled 02:00 ET maintenance window and confirm the unattended split-tier backup flow stays green without manual pre-seeding.
+3. Story 14 is now shipped in code; before increasing Taipei or other INTL city size further, monitor guardrail behavior in dry/live-safe mode and confirm no unintended NO starvation.
+4. Story 15 offline retrain/comparison output, Story 16 publish-audit dry-run validation, Story 17 targeted carried-position replay, and Story 18 diagnostics/API implementation are in place; broader regression + code-workspace + live dashboard API smoke are complete. Next: package staged rollout sign-off evidence.
+5. Continue the Apr 19 / Apr 22 PF 1.5 research checkpoints independently of the near-term bankroll step.
 
 ---
 
@@ -112,6 +115,7 @@ Status:
 |---|------|-----|--------|
 | H17 | **Slippage gate blocks passive limit orders** | Wide-spread orders now route to `PassiveLimit` instead of being rejected, and passive skip reasons reject locally without attempting order creation. | **DONE** |
 | H18 | **Auto-tier epoch filter + persistence** | `scripts/auto_tier` uses 30-day window mixing legacy+Strategy J data — gives wrong signals (Dallas PF 1.24 in 30d vs PF 0.08 post-epoch). Needs `market_date >= DRY_EPOCH_DATE` filter and `city_tier_state`/`tier_audit_log` tables for persistence. | TODO |
+| H19 | **Enable lotto TP (4x/15%/100%)** | Post-epoch sweep on 59 lottos: 4x activation, 15% pullback, 100% sell → +$3,365 vs +$1,643 hold (+$1,723 delta). 88% of lottos hit 4x. Requires: (1) H2 TP sell order tracking first, (2) per-strategy TP params in config (currently global), (3) lotto-only scope — NO positions keep hold-to-binary. Shadow-test for 1 week before live. | TODO (after H2) |
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |
 | H2 | **TP sell order tracking** | Sells untracked when TP_EXECUTE_SELLS enabled. Safe: TP disabled. | TODO (before enabling TP) |
 | H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. Brier analysis pending. | ANALYSIS |

@@ -885,6 +885,16 @@ async def main(
     # C1: Fill monitor — polls ACKED live orders for fills, creates positions
     if trade_mode == "live":
         tasks.append(asyncio.create_task(oms.fill_monitor_loop(), name="fill_monitor"))
+        # Dry positions need their own lifecycle loop when V2 is in live mode.
+        # Without this, dry positions accumulate indefinitely (no resolver runs).
+        # Safe: dry_pos_mgr has exchange=None and mode='dry' — cannot touch CLOB or live data.
+        if dry_pos_mgr:
+            tasks.append(
+                asyncio.create_task(
+                    _position_lifecycle_loop(redis, dry_pos_mgr),
+                    name="position_lifecycle_dry",
+                )
+            )
 
     # Add MM loop as peer task
     if mm_loop_instance:
