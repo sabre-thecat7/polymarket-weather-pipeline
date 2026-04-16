@@ -2,7 +2,7 @@
 Mode: batch
 Started: 2026-04-11
 Last updated: 2026-04-16
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20 done. Story 4 blocked on shadow data. Story 15 in progress (chunks 1-4 complete; validation sign-off pending). Story 19 contingent.
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20 done. Story 4 blocked on shadow data. Story 15 in progress (validation pending — constrained selector replaces pure MSE). Story 19 contingent. Story 21 pending (constrained alpha selector + candidate reporting).
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -980,3 +980,53 @@ Validation notes (2026-04-16):
 
 E2e tests: trainer dry-run comparison artifact complete; runtime restart + smoke complete
 Docs updated: yes
+
+---
+
+## Story 21: Constrained Alpha Selector + Candidate-vs-Published Reporting
+Status: pending
+Priority: P1 model quality
+Mode: tight
+
+Note:
+- The current walk-forward CV selector minimizes MSE and picks alpha=0.1 for most cities.
+  This is too low — it produces unstable coefficients that the publish audit then blocks.
+  26→4 cities are blocked after Story 20, but the root cause (alpha too low) remains.
+- The fix: two-pass selection. First find the MSE-optimal region, then pick the most
+  regularized alpha within a tolerance band that ALSO passes the dispatched-lead audit
+  envelope (worst_eff, neg_ratio, sum_abs thresholds from Story 20 config).
+- This gives one standard for both selection and publishing instead of optimizing for MSE
+  first and cleaning up afterward.
+- Candidate-vs-published reporting closes the observability gap that caused confusion
+  between dry-run candidate artifacts and actual published model state.
+
+As the model training system, I want a constrained alpha selector that jointly optimizes
+prediction accuracy and coefficient stability, plus per-cycle candidate-vs-published
+reporting, so that fewer healthy city models are blocked by the publish audit and model
+state changes are transparent per retrain cycle.
+
+Acceptance criteria:
+- [ ] Alpha selector finds the best walk-forward MSE region, then selects the most regularized alpha within a configurable MSE tolerance band
+- [ ] Selected alpha must also pass the dispatched-lead audit envelope (worst_eff, neg_ratio, sum_abs from config)
+- [ ] If no alpha in the grid passes both MSE tolerance and audit envelope, the selector falls back to the most regularized alpha in the grid and logs WARNING
+- [ ] Per-cycle report shows for each live city: prior published metrics, candidate metrics, publish decision, retain reason if blocked
+- [ ] Report is generated alongside the trainer cycle, not as a separate script
+- [ ] Istanbul and Taipei are explicitly tracked in the report as watch items
+- [ ] Tests cover: MSE-tolerance band selection, audit-envelope constraint, fallback behavior, report generation
+- [ ] No expansion or allocation changes in this story
+
+Error handling:
+- Walk-forward CV fails for a city → WARNING + use heuristic alpha, log failure reason
+- No alpha passes both MSE + audit → WARNING + pick most regularized, document the tradeoff
+- Report generation fails → ERROR + do not block the retrain cycle itself
+- Candidate metrics unavailable → report shows "unavailable" rather than omitting the city
+
+### Chunks:
+- [ ] Chunk 1: Implement constrained alpha selector in bayesian_temp.py — MSE tolerance band + audit envelope check
+- [ ] Chunk 2: Wire selector into trainer loop, verify alpha choices improve vs current
+- [ ] Chunk 3: Add candidate-vs-published per-cycle report in model_trainer.py
+- [ ] Chunk 4: Tests for selector, fallback, and report
+- [ ] Chunk 5: Verify on 1-2 trainer cycles — fewer blocks, stable live cities, Istanbul/Taipei tracked
+
+E2e tests: trainer cycle observation (1-2 cycles)
+Docs updated: no
