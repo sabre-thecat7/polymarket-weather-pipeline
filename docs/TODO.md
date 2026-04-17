@@ -11,9 +11,10 @@
 >   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
 > **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
 >   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Shipped today**: H20 (sigma sizing removed), H2 (tracked TP exits), H19 (live TP sells for YES lotto), 10-city expansion.
-> **Next**: Monitor first live TP SELL fires. Run Apr 19 guard OOS review. Prepare Apr 22 governance gates.
-> **Ops (Apr 17)**: Live expanded to 10 cities, `TP_EXECUTE_SELLS=true`, V2 + dashboard restarted, API reports `bankroll=$2,659.83`, 47 open positions, PF 1.87.
+> **Shipped today**: H20 (sigma sizing removed), H2 (tracked TP exits), H19 (live TP sells for YES lotto), 10-city expansion, Story 22 (fill tracking fix + calibration guard).
+> **Next**: Reconcile live fills (`python -m scripts.reconcile_live --fills`). Monitor calibration health. Run Apr 19 guard OOS review. Prepare Apr 22 governance gates.
+> **Ops (Apr 17)**: Live expanded to 10 cities, `TP_EXECUTE_SELLS=true`, V2 restarted with Story 22 fixes. Calibration degeneracy guard active. BUY fill cumulative tracking deployed.
+> **Key finding (Story 22)**: YES lotto PF 2.28 is entire alpha. NO is PF 1.04 break-even. Without lotto, PF 1.01.
 
 ---
 
@@ -27,7 +28,10 @@
 | 4 | **Live city expansion to 10** | HIGH | DONE | Apr 17. Dropped Wuhan, added Jakarta/Chongqing/Chengdu. Allocations reweighted by non-lotto PF. |
 | 5 | **Story 21: Constrained alpha selector** | HIGH | DONE | Completed Apr 17. Constrained selector + candidate-vs-published cycle reporting shipped. |
 | 6 | **10-agent audit** | HIGH | DONE | 5 critical fixes applied, 115 tests pass, V2+dashboard restarted. |
-| 7 | **P5: Alpha decay analysis** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 checkpoint |
+| 7 | **Story 22: Fill tracking + calibration guard** | HIGH | DONE | BUY fill cumulative tracking, calibration degeneracy guard, dashboard transparency. 10 new tests. |
+| 8 | **Reconcile live fills** | HIGH | TODO | `python -m scripts.reconcile_live --fills` then `--fix-fills`. Seoul 4/17 positions need correction. |
+| 9 | **NO price cap investigation** | MEDIUM | ~Apr 22 | NO tokens ≥80¢ are PF 0.87-0.90 (UNDERWATER: 82% WR but need 83%+). Tokens <80¢ are PF 1.12. Hypothesis: cap NO entry at 80¢ cuts 217 underwater trades. Needs empirical validation on forward data before implementing. |
+| 10 | **P5: Alpha decay analysis** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 checkpoint |
 | 8 | **P6a: Region scorecard** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 kill/scale decisions |
 | 9 | **Apr 19: Guard OOS review** | HIGH | Apr 19 | Score shadow fires against 70% active-date gate |
 | 10 | **Apr 22: Governance gates** | MEDIUM | Apr 22 | Mid-tier kill, region decisions, allocation changes |

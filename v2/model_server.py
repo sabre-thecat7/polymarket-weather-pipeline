@@ -333,9 +333,12 @@ class ModelServer:
         # Layer 2: per-bucket isotonic calibration
         if self._bucket_calibrator.is_calibrated(city, lead_hours):
             raw_probs = result["bucket_probs"]
-            result["raw_bucket_probs"] = dict(raw_probs)
-            result["bucket_probs"] = self._bucket_calibrator.apply(city, lead_hours, raw_probs)
-            result["calibrated"] = True
+            calibrated_probs = self._bucket_calibrator.apply(city, lead_hours, raw_probs)
+            if calibrated_probs is not raw_probs:
+                # Calibration applied (not degeneracy fallback)
+                result["raw_bucket_probs"] = dict(raw_probs)
+                result["bucket_probs"] = calibrated_probs
+                result["calibrated"] = True
 
         return result
 
@@ -378,9 +381,11 @@ class ModelServer:
         # Layer 2: per-bucket isotonic calibration for XGB
         if self._xgb_bucket_calibrator.is_calibrated(city, lead_hours):
             raw_probs = result["bucket_probs"]
-            result["raw_bucket_probs"] = dict(raw_probs)
-            result["bucket_probs"] = self._xgb_bucket_calibrator.apply(city, lead_hours, raw_probs)
-            result["xgb_calibrated"] = True
+            calibrated_probs = self._xgb_bucket_calibrator.apply(city, lead_hours, raw_probs)
+            if calibrated_probs is not raw_probs:
+                result["raw_bucket_probs"] = dict(raw_probs)
+                result["bucket_probs"] = calibrated_probs
+                result["xgb_calibrated"] = True
 
         return result
 

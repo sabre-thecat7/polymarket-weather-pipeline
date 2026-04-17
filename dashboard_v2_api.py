@@ -1280,8 +1280,8 @@ async def bucket_probs(city: str, date: str, lead: str = "all", mode: str = "dry
         for b in all_buckets:
             mp = model_probs.get(b, {})
             mkt = market_prices.get(b, 0)
-            # If model has no signal for this bucket, it agrees with market
-            model_p = mp.get("our_prob", mkt)
+            # If model has no signal for this bucket, show None (not market price)
+            model_p = mp.get("our_prob")
             buckets.append(
                 {
                     "bucket": b,

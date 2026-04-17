@@ -4,6 +4,39 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-17f] — Fill Tracking Fix + Calibration Degeneracy Guard (Story 22)
+
+### BUY fill tracking fix (real money — critical)
+- `v2/oms.py`: BUY fill path in `_poll_live_fills()` now uses cumulative delta tracking matching the SELL path. Previously, any `size_matched > 0` immediately marked order FILLED and created a position with only the first partial fill amount (Seoul: DB showed 5.56 shares, Polymarket filled 43.6).
+- `v2/oms.py`: Added `_get_position_for_order()` helper for augment lookups.
+- `v2/position_manager.py`: Added `augment_position()` — adds shares/cost from incremental BUY fills to existing open position.
+- Proper ACKED → PARTIAL → FILLED state transitions for BUY orders.
+
+### Calibration degeneracy guard
+- `v2/bucket_calibrator.py`: `apply()` detects flat isotonic output (max/min ratio < 3.0) and falls back to raw sigma-calibrated probs instead of returning near-uniform 1/N values.
+- `v2/bucket_calibrator.py`: `calibrate()` rejects calibrations where Brier score worsens.
+- Fixes intermittent flat probability distributions for Tokyo, Chengdu, Seoul, and others.
+
+### Dashboard transparency
+- `dashboard_v2_api.py`: Bucket probability chart no longer masks missing model signals with market prices. Returns null when no signal exists.
+
+### Tests
+- 3 BUY fill tracking regression tests (partial→filled, single full, no-duplicate)
+- 4 calibration degeneracy guard tests
+- 3 E2E calibration pipeline tests
+
+### Key finding
+- YES lotto is the entire alpha engine: PF 2.28, +$1,702 (104 trades)
+- NO side is structural break-even: PF 1.04
+- Without lotto, system is PF 1.01
+
+### Post-fix analytics & monitoring
+- `python -m scripts.reconcile_live --fills` — check live position share counts vs CLOB
+- `python -m scripts.reconcile_live --fix-fills` — correct mismatched share counts
+- `calibration_flat_count` metric in ops_monitor — flags degenerate calibrations each cycle
+- Segment PF tracking: YES lotto PF 2.28 is the alpha engine, NO PF 1.04 break-even
+- V2 restarted at 14:37 UTC to load new code; verify flat cities (Tokyo, Chengdu, London, Madrid) produce healthy distributions on next signal cycle
+
 ## [2026-04-17e] — Reconcile SELL Fix + Stale Docs Cleanup
 
 ### Startup reconcile SELL fill handling hardened (real money path)

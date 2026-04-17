@@ -1674,6 +1674,24 @@ class OMS:
             if conn:
                 conn.close()
 
+    def _get_position_for_order(self, order_id: int) -> int | None:
+        """Return the position ID for a given order, or None."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            row = conn.execute(
+                "SELECT id FROM v2_positions WHERE order_id = ? AND mode = 'live' AND status = 'open'",
+                [order_id],
+            ).fetchone()
+            return row[0] if row else None
+        except Exception:
+            log.exception("Failed to find position for order %d", order_id)
+            return None
+        finally:
+            if conn:
+                conn.close()
+
     # ── C1: Async Fill Monitor ────────────────────────────────────
 
     async def fill_monitor_loop(self, poll_interval_s: int = 15):
@@ -1757,8 +1775,7 @@ class OMS:
                     )
                     continue
 
-                # Any fill creates a position (was 0.9 — missed partial fills)
-                fill_ratio = size_matched / order_shares if order_shares > 0 else 0
+                # Overfill detection (logging only)
 
                 if size_matched > order_shares * 1.05 and order_shares > 0:
                     log.warning(
@@ -1818,61 +1835,103 @@ class OMS:
                     continue
 
                 if size_matched > 0:
-                    # FILLED — record fill and create position
-                    if current_status != OrderState.FILLED:
-                        transition(current_status, OrderState.FILLED)
-                        fill_price = float(status.get("price", order_price))
-                        await asyncio.to_thread(
-                            self._update_order_status, order_id, OrderState.FILLED
-                        )
-                        await asyncio.to_thread(
-                            self._insert_fill, order_id, size_matched, fill_price
-                        )
-
-                        # Create position
-                        if self.position_manager:
-                            order_dict = {
-                                "id": order_id,
-                                "city": row["city"],
-                                "market_date": row["market_date"],
-                                "bucket": row["bucket"],
-                                "side": row["side"],
-                                "price": fill_price,
-                                "shares": size_matched,
-                                "edge": row["edge"],
-                                "signal_source": row["signal_source"],
-                                "condition_id": row["condition_id"],
-                                "clob_token_id": row["clob_token_id"],
-                                "lead_hours": row["lead_hours"],
-                                "mode": "live",  # Critical: without this, defaults to 'dry'
-                            }
-                            pos_id = await asyncio.to_thread(
-                                self.position_manager.create_position, order_dict
-                            )
-                            if pos_id is None:
-                                log.error(
-                                    "Fill monitor: order %d FILLED but position creation FAILED",
-                                    order_id,
-                                )
-                            else:
-                                log.info(
-                                    "Fill monitor: order %d FILLED (%.0f shares @ %.3f) → position %d",
-                                    order_id,
-                                    size_matched,
-                                    fill_price,
-                                    pos_id,
-                                )
-
-                elif fill_ratio > 0 and current_status == OrderState.ACKED:
-                    # PARTIAL — update status
-                    transition(OrderState.ACKED, OrderState.PARTIAL)
-                    await asyncio.to_thread(self._update_order_status, order_id, OrderState.PARTIAL)
-                    log.info(
-                        "Fill monitor: order %d PARTIAL (%.0f/%.0f shares)",
+                    # ── BUY fill path: cumulative tracking (mirrors SELL path) ──
+                    fill_price = float(status.get("price", order_price))
+                    recorded_cumulative = await asyncio.to_thread(
+                        self._get_recorded_cumulative_fill,
                         order_id,
-                        size_matched,
-                        order_shares,
                     )
+                    delta_filled = max(0.0, size_matched - recorded_cumulative)
+
+                    if delta_filled > 0:
+                        # Record incremental fill
+                        await asyncio.to_thread(
+                            self._insert_fill,
+                            order_id,
+                            delta_filled,
+                            fill_price,
+                            size_matched,
+                        )
+
+                        if self.position_manager:
+                            if recorded_cumulative == 0:
+                                # First fill: create position (I4: use delta_filled for safety)
+                                order_dict = {
+                                    "id": order_id,
+                                    "city": row["city"],
+                                    "market_date": row["market_date"],
+                                    "bucket": row["bucket"],
+                                    "side": row["side"],
+                                    "price": fill_price,
+                                    "shares": delta_filled,
+                                    "edge": row["edge"],
+                                    "signal_source": row["signal_source"],
+                                    "condition_id": row["condition_id"],
+                                    "clob_token_id": row["clob_token_id"],
+                                    "lead_hours": row["lead_hours"],
+                                    "mode": "live",
+                                }
+                                pos_id = await asyncio.to_thread(
+                                    self.position_manager.create_position, order_dict
+                                )
+                                if pos_id is None:
+                                    log.error(
+                                        "Fill monitor: order %d BUY fill but position creation FAILED",
+                                        order_id,
+                                    )
+                                else:
+                                    log.info(
+                                        "Fill monitor: order %d BUY %.0f shares @ %.3f → position %d",
+                                        order_id,
+                                        delta_filled,
+                                        fill_price,
+                                        pos_id,
+                                    )
+                            else:
+                                # Subsequent fill: augment existing position
+                                pos_id = await asyncio.to_thread(
+                                    self._get_position_for_order, order_id
+                                )
+                                if not pos_id:
+                                    log.error(
+                                        "Fill monitor: order %d position not found for augment "
+                                        "(%.0f shares lost)",
+                                        order_id,
+                                        delta_filled,
+                                    )
+                                else:
+                                    ok = await asyncio.to_thread(
+                                        self.position_manager.augment_position,
+                                        pos_id,
+                                        delta_filled,
+                                        fill_price,
+                                    )
+                                    if not ok:
+                                        log.error(
+                                            "Fill monitor: order %d augment FAILED "
+                                            "(pos %d, +%.0f shares)",
+                                            order_id,
+                                            pos_id,
+                                            delta_filled,
+                                        )
+                                    else:
+                                        log.info(
+                                            "Fill monitor: order %d BUY +%.0f shares @ %.3f (total %.0f)",
+                                            order_id,
+                                            delta_filled,
+                                            fill_price,
+                                            size_matched,
+                                        )
+
+                    # Determine correct status (matches SELL path — no transition() validation)
+                    target_status = (
+                        OrderState.FILLED
+                        if size_matched >= order_shares - 1e-6
+                        or clob_status in {"FILLED", "MATCHED", "EXECUTED"}
+                        else OrderState.PARTIAL
+                    )
+                    if current_status != target_status:
+                        await asyncio.to_thread(self._update_order_status, order_id, target_status)
 
             except Exception:
                 log.exception("Fill monitor: error checking order %d", order_id)

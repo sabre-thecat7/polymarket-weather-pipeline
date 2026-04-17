@@ -190,6 +190,18 @@ class BucketCalibrator:
         calibrated_probs = iso.predict(probs)
         cal.brier_calibrated = float(np.mean((calibrated_probs - hits) ** 2))
 
+        # Guard: reject calibration if it makes Brier worse (strict >)
+        if cal.brier_calibrated > cal.brier_raw:
+            log.warning(
+                "Calibration rejected for %s D-%d: Brier worsened (%.4f → %.4f, N=%d)",
+                city,
+                lead_hours // 24,
+                cal.brier_raw,
+                cal.brier_calibrated,
+                cal.n_pairs,
+            )
+            cal.isotonic = None
+
         self._calibrations[(city, lead_hours)] = cal
         return cal
 
@@ -197,15 +209,13 @@ class BucketCalibrator:
         """Apply calibration to a full set of bucket probabilities.
 
         Maps each raw prob → calibrated prob, then renormalizes to sum to 1.0.
-        Returns raw probs unchanged if not calibrated for this (city, lead).
+        Returns raw probs unchanged if not calibrated or if calibration is degenerate.
 
-        Args:
-            city: City name.
-            lead_hours: Lead hours.
-            bucket_probs: {bucket_label: raw_probability}.
-
-        Returns:
-            {bucket_label: calibrated_probability}, normalized to sum ~1.0.
+        Degeneracy detection: if max/min ratio of calibrated values < 3.0, the
+        isotonic has flattened the distribution (all outputs near-identical). This
+        happens when training data shows all buckets have similar hit rates, making
+        the calibrator destroy the model's discriminative signal. In this case,
+        raw (sigma-calibrated) probabilities are more informative.
         """
         cal = self._calibrations.get((city, lead_hours))
         if cal is None or cal.isotonic is None:
@@ -217,6 +227,24 @@ class BucketCalibrator:
             cp = cal.apply(raw_prob)
             calibrated[label] = cp
             total += cp
+
+        # Guard: detect degenerate (flat) calibration
+        cal_values = list(calibrated.values())
+        if len(cal_values) >= 2:
+            min_val = min(cal_values)
+            max_val = max(cal_values)
+            ratio = max_val / max(min_val, 1e-9)
+            if ratio < 3.0:
+                log.warning(
+                    "Degenerate calibration for %s D-%d: max/min ratio %.1f < 3.0, "
+                    "using raw probs (max_cal=%.4f, min_cal=%.4f)",
+                    city,
+                    lead_hours // 24,
+                    ratio,
+                    max_val,
+                    min_val,
+                )
+                return bucket_probs
 
         # Renormalize to sum to 1.0
         if total > 0:

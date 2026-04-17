@@ -2,7 +2,7 @@
 Mode: batch
 Started: 2026-04-11
 Last updated: 2026-04-17
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21 done. Story 4 blocked on shadow data. Story 15 in progress (validation pending — constrained selector replaces pure MSE). Story 19 contingent. H20 sizing shipped, H2 tracked TP exit plumbing shipped, H19 live TP sells enabled Apr 17, live city set expanded to 10 (dropped Wuhan, added Jakarta/Chongqing/Chengdu).
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22 done. Story 4 blocked on shadow data. Story 15 in progress (validation pending — constrained selector replaces pure MSE). Story 19 contingent. H20 sizing shipped, H2 tracked TP exit plumbing shipped, H19 live TP sells enabled Apr 17, live city set expanded to 10 (dropped Wuhan, added Jakarta/Chongqing/Chengdu). Story 22: BUY fill fix + calibration guard shipped.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -1058,3 +1058,39 @@ Validation notes (2026-04-17):
 
 E2e tests: trainer cycle observation complete (report artifacts on disk); direct e2e pytest executed with known unrelated fixture/schema failure in `tests/test_e2e.py`
 Docs updated: yes
+
+## Story 22: BUY Fill Tracking Fix + Calibration Degeneracy Guard
+
+**Bug 1 — Fill Tracker (real money)**: BUY orders in `_poll_live_fills()` marked FILLED on first partial fill. Seoul 4/17: DB showed 5.56 shares, Polymarket filled 43.6. Root cause: BUY path at `oms.py:1820` treated any `size_matched > 0` as complete fill. SELL path (line 1810) had correct cumulative tracking.
+
+**Fix**: Rewrote BUY path to mirror SELL path — uses `_get_recorded_cumulative_fill()` + delta tracking, proper ACKED→PARTIAL→FILLED transitions. Added `augment_position()` to PositionManager for incremental fill updates.
+
+**Bug 2 — Calibration Degeneracy**: Isotonic bucket calibration intermittently produces flat outputs (all probs → 0.001-0.007), renormalization makes them ~1/N uniform. Affected Tokyo, Chengdu, Seoul. 32 flat calibrations across all cities.
+
+**Fix**: Runtime degeneracy guard in `BucketCalibrator.apply()` — detects max/min ratio < 3.0, falls back to raw sigma-calibrated probs. Training-time guard rejects calibrations that worsen Brier score.
+
+**Bug 3 — Dashboard masking**: `dashboard_v2_api.py` showed market price for buckets without signals, hiding the flat distribution problem. Fixed to return null.
+
+**Key performance finding (V2 dry, 914 closed since epoch)**:
+- YES lotto (<15¢): PF 2.28, +$1,702, ROI 113% — **entire alpha engine**
+- YES core (≥15¢): PF 0.64, -$136
+- NO total: PF 1.04, +$176 — break-even
+- Without lotto: PF 1.01, +$61 — no edge
+- Degenerate NO: PF 1.21 (accidentally profitable blanket sell)
+- Healthy NO: PF 0.94 (model-driven, loses)
+
+Tests: 3 BUY fill regression + 4 degeneracy guard + 3 E2E = 10 new tests. 99/100 pass (1 pre-existing).
+
+**Post-fix analytics & monitoring:**
+- `python -m scripts.reconcile_live --fills` — check live share counts vs CLOB actual fills
+- `python -m scripts.reconcile_live --fix-fills` — correct mismatched positions (Seoul 4/17 at minimum)
+- `calibration_flat_count` in ops_monitor — flags cities with degenerate flat probability distributions
+- Segment PF report: track YES lotto (PF 2.28, the alpha), YES core (PF 0.64, losing), NO (PF 1.04, break-even) separately
+- V2 restarted 14:37 UTC Apr 17 to activate guards; verify Tokyo/Chengdu/London/Madrid no longer flat
+
+**Code review audits (2 agents):**
+- Fill tracking: 2 critical fixes (atomic SQL for race condition, augment return value check), 3 important (state machine parity, dead code, delta_filled consistency). All applied.
+- Calibration: 1 critical fix (calibrated flag identity check in model_server OLS + XGB paths), 4 important (Brier strict >, ratio false positive documentation, dual-guard necessity). All applied.
+
+Docs updated: yes
+Status: done

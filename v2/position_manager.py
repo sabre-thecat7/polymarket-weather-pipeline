@@ -297,6 +297,70 @@ class PositionManager:
             if conn:
                 conn.close()
 
+    def augment_position(
+        self,
+        position_id: int,
+        additional_shares: float,
+        fill_price: float,
+    ) -> bool:
+        """Add shares from an incremental BUY fill to an existing position.
+
+        Updates shares, cost_basis, and updated_at. Does NOT change entry_price
+        (used for TP activation — changing it mid-position would break exit logic).
+
+        Returns True on success, False on failure.
+        """
+        if additional_shares <= 0:
+            log.warning("augment_position: ignoring non-positive shares %.4f", additional_shares)
+            return False
+
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+
+            # Atomic UPDATE — no read-then-write race with ExitMonitor
+            conn.execute(
+                """UPDATE v2_positions
+                SET shares = shares + ?,
+                    cost_basis = cost_basis + (? * ?),
+                    updated_at = ?
+                WHERE id = ? AND status = 'open'""",
+                [
+                    additional_shares,
+                    additional_shares,
+                    fill_price,
+                    datetime.now(timezone.utc).isoformat(),
+                    position_id,
+                ],
+            )
+            if conn.total_changes == 0:
+                log.error("augment_position: position %d not found or not open", position_id)
+                return False
+
+            conn.commit()
+
+            # Read back for logging
+            row = conn.execute(
+                "SELECT shares, cost_basis FROM v2_positions WHERE id = ?",
+                [position_id],
+            ).fetchone()
+            log.info(
+                "augment_position: pos %d += %.1f shares @ %.3f → total %.1f shares, $%.2f cost",
+                position_id,
+                additional_shares,
+                fill_price,
+                row[0] if row else 0,
+                row[1] if row else 0,
+            )
+            return True
+        except Exception:
+            log.exception("augment_position failed for position %d", position_id)
+            return False
+        finally:
+            if conn:
+                conn.close()
+
     def apply_exit_fill(
         self,
         order_id: int,

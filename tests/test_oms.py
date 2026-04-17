@@ -1211,3 +1211,301 @@ class TestTrackedExitOrders:
                         0.63,
                         "tp_trailing",
                     )
+
+    @pytest.mark.asyncio
+    async def test_poll_live_fills_buy_partial_then_filled(self, tmp_path):
+        """BUY path: partial fill then full fill uses cumulative tracking."""
+        import sqlite3
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        db_path = str(tmp_path / "buy_partial_then_filled.db")
+
+        def _conn(*_args, **_kwargs):
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+
+        exchange = MagicMock()
+        exchange.get_order = AsyncMock(
+            side_effect=[
+                {"size_matched": "5.56", "price": "0.81", "status": "LIVE"},
+                {"size_matched": "43.6", "price": "0.81", "status": "MATCHED"},
+            ]
+        )
+        position_manager = MagicMock()
+        position_manager.create_position.return_value = 10
+        position_manager.augment_position = MagicMock()
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                with patch("v2.oms.get_bool", return_value=False):
+                    oms = OMS(mode="live", exchange=exchange, position_manager=position_manager)
+
+                    conn = _conn()
+                    now = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        """INSERT INTO v2_orders (
+                        ts, signal_id, city, market_date, bucket, side, price, size_usd, shares,
+                        edge, signal_source, status, clob_order_id, condition_id, clob_token_id,
+                        lead_hours, local_hour, hours_to_peak, mode, order_action, source_position_id,
+                        exit_reason, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            now,
+                            None,
+                            "Seoul",
+                            "2099-01-01",
+                            "17°C",
+                            "NO",
+                            0.81,
+                            35.78,
+                            44.17,
+                            0.06,
+                            "ols",
+                            "acked",
+                            "clob-buy-1",
+                            None,
+                            "token-seoul-1",
+                            None,
+                            None,
+                            None,
+                            "live",
+                            "BUY",
+                            None,
+                            None,
+                            now,
+                            now,
+                        ],
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    # Poll 1: partial fill (5.56 of 44.17)
+                    await oms._poll_live_fills()
+
+                    conn = _conn()
+                    status_1 = conn.execute(
+                        "SELECT status FROM v2_orders WHERE clob_order_id = 'clob-buy-1'"
+                    ).fetchone()[0]
+                    fills_1 = conn.execute(
+                        "SELECT shares_filled, cumulative_filled FROM v2_fills WHERE order_id = 1 ORDER BY id"
+                    ).fetchall()
+                    conn.close()
+
+                    assert status_1 == "partial"
+                    assert len(fills_1) == 1
+                    assert fills_1[0] == pytest.approx((5.56, 5.56), abs=0.01)
+                    position_manager.create_position.assert_called_once()
+                    create_arg = position_manager.create_position.call_args.args[0]
+                    assert create_arg["shares"] == pytest.approx(5.56)
+
+                    # Simulate what create_position would have done: insert position row
+                    conn = _conn()
+                    conn.execute(
+                        """INSERT INTO v2_positions (id, order_id, city, market_date, bucket,
+                           side, entry_price, shares, cost_basis, status, mode, created_at, updated_at)
+                        VALUES (10, 1, 'Seoul', '2026-04-17', '17°C', 'NO',
+                                0.81, 5.56, 4.50, 'open', 'live', ?, ?)""",
+                        [now, now],
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    # Poll 2: full fill (43.6 total matched)
+                    await oms._poll_live_fills()
+
+                    conn = _conn()
+                    status_2 = conn.execute(
+                        "SELECT status FROM v2_orders WHERE clob_order_id = 'clob-buy-1'"
+                    ).fetchone()[0]
+                    fills_2 = conn.execute(
+                        "SELECT shares_filled, cumulative_filled FROM v2_fills WHERE order_id = 1 ORDER BY id"
+                    ).fetchall()
+                    conn.close()
+
+                    assert status_2 == "filled"
+                    assert len(fills_2) == 2
+                    # Second fill: delta = 43.6 - 5.56 = 38.04
+                    assert fills_2[1][0] == pytest.approx(38.04, abs=0.01)
+                    assert fills_2[1][1] == pytest.approx(43.6, abs=0.01)
+                    position_manager.augment_position.assert_called_once_with(
+                        10, pytest.approx(38.04, abs=0.01), 0.81
+                    )
+
+    @pytest.mark.asyncio
+    async def test_poll_live_fills_buy_single_full_fill(self, tmp_path):
+        """BUY path: single full fill creates position without augment."""
+        import sqlite3
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        db_path = str(tmp_path / "buy_single_full.db")
+
+        def _conn(*_args, **_kwargs):
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+
+        exchange = MagicMock()
+        exchange.get_order = AsyncMock(
+            return_value={"size_matched": "44.0", "price": "0.81", "status": "MATCHED"}
+        )
+        position_manager = MagicMock()
+        position_manager.create_position.return_value = 20
+        position_manager.augment_position = MagicMock()
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                with patch("v2.oms.get_bool", return_value=False):
+                    oms = OMS(mode="live", exchange=exchange, position_manager=position_manager)
+
+                    conn = _conn()
+                    now = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        """INSERT INTO v2_orders (
+                        ts, signal_id, city, market_date, bucket, side, price, size_usd, shares,
+                        edge, signal_source, status, clob_order_id, condition_id, clob_token_id,
+                        lead_hours, local_hour, hours_to_peak, mode, order_action, source_position_id,
+                        exit_reason, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            now,
+                            None,
+                            "Seoul",
+                            "2099-01-01",
+                            "17°C",
+                            "NO",
+                            0.81,
+                            35.64,
+                            44.0,
+                            0.06,
+                            "ols",
+                            "acked",
+                            "clob-buy-2",
+                            None,
+                            "token-seoul-2",
+                            None,
+                            None,
+                            None,
+                            "live",
+                            "BUY",
+                            None,
+                            None,
+                            now,
+                            now,
+                        ],
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    await oms._poll_live_fills()
+
+                    conn = _conn()
+                    status = conn.execute(
+                        "SELECT status FROM v2_orders WHERE clob_order_id = 'clob-buy-2'"
+                    ).fetchone()[0]
+                    fills = conn.execute(
+                        "SELECT shares_filled, cumulative_filled FROM v2_fills WHERE order_id = 1 ORDER BY id"
+                    ).fetchall()
+                    conn.close()
+
+                    assert status == "filled"
+                    assert len(fills) == 1
+                    assert fills[0][0] == pytest.approx(44.0)
+                    position_manager.create_position.assert_called_once()
+                    create_arg = position_manager.create_position.call_args.args[0]
+                    assert create_arg["shares"] == pytest.approx(44.0)
+                    position_manager.augment_position.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_poll_live_fills_buy_no_duplicate_position(self, tmp_path):
+        """BUY path: same size_matched on two polls must not create duplicate fills or positions."""
+        import sqlite3
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        db_path = str(tmp_path / "buy_no_dup.db")
+
+        def _conn(*_args, **_kwargs):
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+
+        exchange = MagicMock()
+        exchange.get_order = AsyncMock(
+            side_effect=[
+                {"size_matched": "10.0", "price": "0.81", "status": "LIVE"},
+                {"size_matched": "10.0", "price": "0.81", "status": "LIVE"},
+            ]
+        )
+        position_manager = MagicMock()
+        position_manager.create_position.return_value = 30
+        position_manager.augment_position = MagicMock()
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                with patch("v2.oms.get_bool", return_value=False):
+                    oms = OMS(mode="live", exchange=exchange, position_manager=position_manager)
+
+                    conn = _conn()
+                    now = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        """INSERT INTO v2_orders (
+                        ts, signal_id, city, market_date, bucket, side, price, size_usd, shares,
+                        edge, signal_source, status, clob_order_id, condition_id, clob_token_id,
+                        lead_hours, local_hour, hours_to_peak, mode, order_action, source_position_id,
+                        exit_reason, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            now,
+                            None,
+                            "Seoul",
+                            "2099-01-01",
+                            "17°C",
+                            "NO",
+                            0.81,
+                            8.10,
+                            10.0,
+                            0.06,
+                            "ols",
+                            "acked",
+                            "clob-buy-3",
+                            None,
+                            "token-seoul-3",
+                            None,
+                            None,
+                            None,
+                            "live",
+                            "BUY",
+                            None,
+                            None,
+                            now,
+                            now,
+                        ],
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    # Poll 1: first fill
+                    await oms._poll_live_fills()
+
+                    # Poll 2: same size_matched — no new fill
+                    await oms._poll_live_fills()
+
+                    conn = _conn()
+                    fills = conn.execute(
+                        "SELECT shares_filled, cumulative_filled FROM v2_fills WHERE order_id = 1 ORDER BY id"
+                    ).fetchall()
+                    conn.close()
+
+                    assert len(fills) == 1
+                    assert fills[0][0] == pytest.approx(10.0)
+                    position_manager.create_position.assert_called_once()
+                    position_manager.augment_position.assert_not_called()

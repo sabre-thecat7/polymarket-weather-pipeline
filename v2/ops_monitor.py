@@ -339,6 +339,30 @@ def _collect_db_metrics(now: datetime) -> dict:
             m["wallet_expected_usdc"] = None
             m["wallet_drift_usdc"] = None
 
+        # ── Calibration health: detect flat probability distributions ──
+        try:
+            flat_rows = conn.execute("""
+                WITH latest AS (
+                    SELECT city, market_date, bucket, our_prob,
+                           ROW_NUMBER() OVER (PARTITION BY city, market_date, bucket
+                                              ORDER BY ts DESC) as rn
+                    FROM v2_signals
+                    WHERE signal_source = 'ols' AND market_date >= date('now')
+                      AND variant IS NULL
+                )
+                SELECT city, market_date,
+                       MIN(our_prob) as min_p, MAX(our_prob) as max_p,
+                       COUNT(*) as n_buckets
+                FROM latest WHERE rn = 1
+                GROUP BY city, market_date
+                HAVING n_buckets >= 3
+            """).fetchall()
+            flat_count = sum(1 for r in flat_rows if r[3] - r[2] < 0.05)
+            m["calibration_flat_count"] = flat_count
+            m["calibration_checked"] = len(flat_rows)
+        except Exception:
+            log.debug("OPS: calibration health check skipped")
+
     except Exception:
         log.exception("OPS: DB metrics collection error")
     finally:
