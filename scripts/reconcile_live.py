@@ -148,7 +148,7 @@ def reconcile_fills(fix: bool = False):
     """
     import asyncio
 
-    from v2.exchange import PolymarketExchange
+    from v2.exchange import Exchange
 
     conn = get_conn("trading")
     conn.row_factory = __import__("sqlite3").Row
@@ -168,7 +168,7 @@ def reconcile_fills(fix: bool = False):
         print("No open live positions with CLOB orders.")
         return
 
-    exchange = PolymarketExchange()
+    exchange = Exchange()
     discrepancies = []
 
     async def check_all():
