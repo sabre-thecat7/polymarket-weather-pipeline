@@ -10,14 +10,16 @@ import json
 import logging
 import os
 import sys
+from collections import Counter
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 
 import config
-from models.bayesian_temp import BayesianTempModel
+from models.bayesian_temp import BayesianTempModel, RidgeAlphaSelectionUnavailable
 from models.xgboost_temp import XGBoostTempModel
 from split_db_reads import load_wu_city_actuals
 from v2 import config as v2cfg
@@ -34,17 +36,248 @@ _XGB_WARM_START_ROUNDS = 250  # Daily retrain rounds (was 50 — too few, caused
 _XGB_MAX_OUTLIER_CITIES = 3  # Skip warm-start if >3 cities have WU outliers
 
 
+def _safe_float(value):
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _audit_report_metrics(audit_dict: dict | None) -> dict[str, float | str | None]:
+    metrics = (audit_dict or {}).get("metrics", {}) if isinstance(audit_dict, dict) else {}
+    return {
+        "worst_weight_dispatched": _safe_float(metrics.get("worst_weight_dispatched")),
+        "negative_ratio_dispatched_pct": _safe_float(metrics.get("negative_ratio_dispatched_pct")),
+        "negative_sum_abs_dispatched": _safe_float(metrics.get("negative_sum_abs_dispatched")),
+        "panel_gap_p95": _safe_float(metrics.get("panel_gap_p95")),
+    }
+
+
+def _load_published_model_snapshot(city: str) -> dict[str, object]:
+    current = BayesianTempModel(city=city, use_wu=config.WU_TRAIN_ENABLED)
+    if not current.load_state():
+        return {"available": False}
+
+    current_audit = run_model_publish_audit(city, current).to_dict()
+    report = {
+        "available": True,
+        "selected_alpha_global": current.ridge_alpha_global,
+        "selected_cv_mse_global": current.ridge_alpha_cv_mse_global,
+        "best_alpha_global": current.ridge_alpha_best_global or None,
+        "best_cv_mse_global": current.ridge_alpha_best_cv_mse_global,
+        "fold_count_global": current.ridge_alpha_fold_count_global,
+        "selected_alpha_by_lead": dict(current.ridge_alpha_by_lead),
+        "selected_cv_mse_by_lead": dict(current.ridge_alpha_cv_mse_by_lead),
+        "best_alpha_by_lead": dict(current.ridge_alpha_best_by_lead),
+        "best_cv_mse_by_lead": dict(current.ridge_alpha_best_cv_mse_by_lead),
+        "selection_reason_global": current.ridge_alpha_selection_reason_global or None,
+        "selection_reason_by_lead": dict(current.ridge_alpha_selection_reason_by_lead),
+        "audit": current_audit,
+    }
+    report.update(_audit_report_metrics(current_audit))
+    return report
+
+
+def _candidate_model_snapshot(
+    model: BayesianTempModel, audit_dict: dict | None
+) -> dict[str, object]:
+    report = {
+        "selected_alpha_global": model.ridge_alpha_global,
+        "selected_cv_mse_global": model.ridge_alpha_cv_mse_global,
+        "best_alpha_global": model.ridge_alpha_best_global or None,
+        "best_cv_mse_global": model.ridge_alpha_best_cv_mse_global,
+        "fold_count_global": model.ridge_alpha_fold_count_global,
+        "selected_alpha_by_lead": dict(model.ridge_alpha_by_lead),
+        "selected_cv_mse_by_lead": dict(model.ridge_alpha_cv_mse_by_lead),
+        "best_alpha_by_lead": dict(model.ridge_alpha_best_by_lead),
+        "best_cv_mse_by_lead": dict(model.ridge_alpha_best_cv_mse_by_lead),
+        "selection_reason_global": model.ridge_alpha_selection_reason_global or None,
+        "selection_reason_by_lead": dict(model.ridge_alpha_selection_reason_by_lead),
+        "audit": audit_dict,
+    }
+    report.update(_audit_report_metrics(audit_dict))
+    return report
+
+
+def _report_row_from_fit_result(fit_result: dict) -> dict[str, object]:
+    audit = fit_result.get("audit") or {}
+    prior = fit_result.get("previous_model") or {"available": False}
+    candidate = fit_result.get("candidate_model") or {}
+    live = fit_result["city"] in v2cfg.V2_LIVE_CITIES
+    watch_flags = []
+    if fit_result["city"] in {"Istanbul", "Taipei"}:
+        watch_flags.append("watch_city")
+    if live:
+        watch_flags.append("live_city")
+    return {
+        "city": fit_result["city"],
+        "status": fit_result.get("status"),
+        "publish_ok": bool(fit_result.get("publish_ok")),
+        "error": fit_result.get("error") or "",
+        "retain_reason": ";".join(audit.get("reasons", [])) if isinstance(audit, dict) else "",
+        "warnings": ";".join(audit.get("warnings", [])) if isinstance(audit, dict) else "",
+        "watch_flags": ";".join(watch_flags),
+        "prev_selected_alpha_global": prior.get("selected_alpha_global"),
+        "prev_selected_cv_mse_global": prior.get("selected_cv_mse_global"),
+        "prev_best_alpha_global": prior.get("best_alpha_global"),
+        "prev_best_cv_mse_global": prior.get("best_cv_mse_global"),
+        "prev_worst_weight_dispatched": prior.get("worst_weight_dispatched"),
+        "prev_negative_ratio_dispatched_pct": prior.get("negative_ratio_dispatched_pct"),
+        "prev_negative_sum_abs_dispatched": prior.get("negative_sum_abs_dispatched"),
+        "prev_panel_gap_p95": prior.get("panel_gap_p95"),
+        "candidate_best_alpha_global": candidate.get("best_alpha_global"),
+        "candidate_best_cv_mse_global": candidate.get("best_cv_mse_global"),
+        "candidate_selected_alpha_global": candidate.get("selected_alpha_global"),
+        "candidate_selected_cv_mse_global": candidate.get("selected_cv_mse_global"),
+        "candidate_selection_reason_global": candidate.get("selection_reason_global"),
+        "candidate_fold_count_global": candidate.get("fold_count_global"),
+        "candidate_worst_weight_dispatched": candidate.get("worst_weight_dispatched"),
+        "candidate_negative_ratio_dispatched_pct": candidate.get("negative_ratio_dispatched_pct"),
+        "candidate_negative_sum_abs_dispatched": candidate.get("negative_sum_abs_dispatched"),
+        "candidate_panel_gap_p95": candidate.get("panel_gap_p95"),
+        "candidate_selected_alpha_by_lead_json": json.dumps(
+            candidate.get("selected_alpha_by_lead", {}), sort_keys=True
+        ),
+        "candidate_best_alpha_by_lead_json": json.dumps(
+            candidate.get("best_alpha_by_lead", {}), sort_keys=True
+        ),
+    }
+
+
+def _write_story21_cycle_report(rows: list[dict[str, object]]) -> tuple[Path, Path]:
+    import csv
+
+    def _display(value: object) -> str:
+        if value is None:
+            return "unavailable"
+        if isinstance(value, str) and not value.strip():
+            return "unavailable"
+        return str(value)
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    base = Path("reports") / f"story21_candidate_vs_published_{ts}"
+    csv_path = base.with_suffix(".csv")
+    md_path = base.with_suffix(".md")
+
+    csv_fields = [
+        "city",
+        "status",
+        "publish_ok",
+        "error",
+        "retain_reason",
+        "warnings",
+        "watch_flags",
+        "prev_selected_alpha_global",
+        "prev_selected_cv_mse_global",
+        "prev_best_alpha_global",
+        "prev_best_cv_mse_global",
+        "prev_worst_weight_dispatched",
+        "prev_negative_ratio_dispatched_pct",
+        "prev_negative_sum_abs_dispatched",
+        "prev_panel_gap_p95",
+        "candidate_best_alpha_global",
+        "candidate_best_cv_mse_global",
+        "candidate_selected_alpha_global",
+        "candidate_selected_cv_mse_global",
+        "candidate_selection_reason_global",
+        "candidate_fold_count_global",
+        "candidate_worst_weight_dispatched",
+        "candidate_negative_ratio_dispatched_pct",
+        "candidate_negative_sum_abs_dispatched",
+        "candidate_panel_gap_p95",
+        "candidate_selected_alpha_by_lead_json",
+        "candidate_best_alpha_by_lead_json",
+    ]
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=csv_fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    published = sum(1 for row in rows if row["status"] == "published")
+    blocked = sum(1 for row in rows if row["status"] == "audit_failed")
+    selector_unavailable = sum(1 for row in rows if row["status"] == "selector_unavailable")
+    reason_counts = Counter()
+    for row in rows:
+        if row["retain_reason"]:
+            for reason in str(row["retain_reason"]).split(";"):
+                reason_counts[reason] += 1
+
+    live_rows = [row for row in rows if "live_city" in str(row["watch_flags"])]
+    watch_rows = [row for row in rows if "watch_city" in str(row["watch_flags"])]
+
+    with md_path.open("w", encoding="utf-8") as handle:
+        handle.write("# Story 21 Candidate-vs-Published Trainer Cycle Report\n\n")
+        handle.write(f"- Timestamp (UTC): {datetime.now(timezone.utc).isoformat()}\n")
+        handle.write(f"- Cities evaluated: {len(rows)}\n")
+        handle.write(f"- Published: {published}\n")
+        handle.write(f"- Audit failed / retained: {blocked}\n")
+        handle.write(f"- Selector unavailable / retained: {selector_unavailable}\n")
+
+        handle.write("\n## Retain reasons\n")
+        if reason_counts:
+            for reason, count in sorted(
+                reason_counts.items(), key=lambda item: (-item[1], item[0])
+            ):
+                handle.write(f"- {reason}: {count}\n")
+        else:
+            handle.write("- none\n")
+
+        handle.write("\n## Live cities\n")
+        if live_rows:
+            for row in live_rows:
+                handle.write(
+                    f"- {row['city']}: status={_display(row['status'])}, publish_ok={_display(row['publish_ok'])}, "
+                    f"prev_alpha={_display(row['prev_selected_alpha_global'])}, "
+                    f"candidate_best_alpha={_display(row['candidate_best_alpha_global'])}, "
+                    f"candidate_selected_alpha={_display(row['candidate_selected_alpha_global'])}, "
+                    f"candidate_reason={_display(row['candidate_selection_reason_global'])}, "
+                    f"retain_reason={_display(row['retain_reason'])}\n"
+                )
+        else:
+            handle.write("- none\n")
+
+        handle.write("\n## Watch items\n")
+        if watch_rows:
+            for row in watch_rows:
+                handle.write(
+                    f"- {row['city']}: status={_display(row['status'])}, publish_ok={_display(row['publish_ok'])}, "
+                    f"prev_worst={_display(row['prev_worst_weight_dispatched'])}, "
+                    f"candidate_worst={_display(row['candidate_worst_weight_dispatched'])}, "
+                    f"candidate_panel_gap_p95={_display(row['candidate_panel_gap_p95'])}, "
+                    f"retain_reason={_display(row['retain_reason'])}\n"
+                )
+        else:
+            handle.write("- none\n")
+
+        handle.write("\n## All cities\n")
+        for row in sorted(rows, key=lambda item: (not item["publish_ok"], item["city"])):
+            handle.write(
+                f"- {row['city']}: status={_display(row['status'])}, publish_ok={_display(row['publish_ok'])}, "
+                f"prev_alpha={_display(row['prev_selected_alpha_global'])}, "
+                f"candidate_best_alpha={_display(row['candidate_best_alpha_global'])}, "
+                f"candidate_selected_alpha={_display(row['candidate_selected_alpha_global'])}, "
+                f"candidate_reason={_display(row['candidate_selection_reason_global'])}, "
+                f"retain_reason={_display(row['retain_reason'])}, warnings={_display(row['warnings'])}\n"
+            )
+
+    return csv_path, md_path
+
+
 def _fit_city(city: str) -> dict | None:
     """Fit + audit one city model (sync, runs in thread pool).
 
     Returns a dict with publish status, audit payload, and model_data (on pass).
     """
+    previous_model = _load_published_model_snapshot(city)
     try:
         model = BayesianTempModel(city=city, use_wu=config.WU_TRAIN_ENABLED)
         model.fit()
 
         audit = run_model_publish_audit(city, model)
         audit_dict = audit.to_dict()
+        candidate_model = _candidate_model_snapshot(model, audit_dict)
 
         if not audit.passed:
             metrics = audit_dict.get("metrics", {})
@@ -64,6 +297,8 @@ def _fit_city(city: str) -> dict | None:
                 "audit": audit_dict,
                 "error": None,
                 "model_data": None,
+                "previous_model": previous_model,
+                "candidate_model": candidate_model,
             }
 
         # Audit passed — publish candidate is allowed to replace current state.
@@ -78,11 +313,41 @@ def _fit_city(city: str) -> dict | None:
                 "seasonal_cos": getattr(model, "seasonal_cos", 0.0),
                 "ridge_alpha_global": getattr(model, "ridge_alpha_global", 0.0),
                 "ridge_alpha_cv_mse_global": getattr(model, "ridge_alpha_cv_mse_global", None),
+                "ridge_alpha_best_global": getattr(model, "ridge_alpha_best_global", 0.0),
+                "ridge_alpha_best_cv_mse_global": getattr(
+                    model, "ridge_alpha_best_cv_mse_global", None
+                ),
+                "ridge_alpha_fold_count_global": getattr(model, "ridge_alpha_fold_count_global", 0),
                 "ridge_alpha_by_lead": {
                     str(k): v for k, v in getattr(model, "ridge_alpha_by_lead", {}).items()
                 },
                 "ridge_alpha_cv_mse_by_lead": {
                     str(k): v for k, v in getattr(model, "ridge_alpha_cv_mse_by_lead", {}).items()
+                },
+                "ridge_alpha_best_by_lead": {
+                    str(k): v for k, v in getattr(model, "ridge_alpha_best_by_lead", {}).items()
+                },
+                "ridge_alpha_best_cv_mse_by_lead": {
+                    str(k): v
+                    for k, v in getattr(model, "ridge_alpha_best_cv_mse_by_lead", {}).items()
+                },
+                "ridge_alpha_fold_count_by_lead": {
+                    str(k): v
+                    for k, v in getattr(model, "ridge_alpha_fold_count_by_lead", {}).items()
+                },
+                "ridge_alpha_selection_reason_global": getattr(
+                    model, "ridge_alpha_selection_reason_global", ""
+                ),
+                "ridge_alpha_selection_reason_by_lead": {
+                    str(k): v
+                    for k, v in getattr(model, "ridge_alpha_selection_reason_by_lead", {}).items()
+                },
+                "ridge_alpha_admissible_mse_global": getattr(
+                    model, "ridge_alpha_admissible_mse_global", None
+                ),
+                "ridge_alpha_admissible_mse_by_lead": {
+                    str(k): v
+                    for k, v in getattr(model, "ridge_alpha_admissible_mse_by_lead", {}).items()
                 },
             }
         )
@@ -147,8 +412,22 @@ def _fit_city(city: str) -> dict | None:
             "audit": audit_dict,
             "error": None,
             "model_data": data,
+            "previous_model": previous_model,
+            "candidate_model": candidate_model,
         }
 
+    except RidgeAlphaSelectionUnavailable as exc:
+        log.warning("Selector unavailable for %s: %s", city, exc)
+        return {
+            "city": city,
+            "status": "selector_unavailable",
+            "publish_ok": False,
+            "audit": None,
+            "error": "selector_unavailable",
+            "model_data": None,
+            "previous_model": previous_model,
+            "candidate_model": None,
+        }
     except Exception:
         log.exception("Fit failed for %s", city)
         return {
@@ -158,7 +437,48 @@ def _fit_city(city: str) -> dict | None:
             "audit": None,
             "error": "fit_failed",
             "model_data": None,
+            "previous_model": previous_model,
+            "candidate_model": None,
         }
+
+
+async def _train_city_with_result(redis, bus, city: str) -> dict | None:
+    fit_result = await asyncio.to_thread(_fit_city, city)
+    if fit_result is None:
+        return None
+
+    audit_key = v2cfg.KEY_MODEL_AUDIT.format(city=city)
+    audit_payload = _audit_redis_payload(city, fit_result)
+    try:
+        await redis.hset(audit_key, mapping=audit_payload)
+    except Exception:
+        log.exception("Model audit persistence failed for %s — blocking publish", city)
+        fit_result = dict(fit_result)
+        fit_result["status"] = "audit_persist_failed"
+        fit_result["publish_ok"] = False
+        fit_result["error"] = "audit_persist_failed"
+        return fit_result
+
+    if not fit_result.get("publish_ok"):
+        return fit_result
+
+    data = fit_result.get("model_data") or {}
+    key = v2cfg.KEY_MODEL.format(city=city)
+    await redis.hset(key, mapping=data)
+
+    if bus is not None:
+        stream = v2cfg.STREAM_MODEL.format(city=city)
+        await bus.publish(
+            stream,
+            {
+                "type": "model_refit",
+                "city": city,
+                "n_samples": data["n_samples"],
+                "delta": data["delta"],
+            },
+        )
+
+    return fit_result
 
 
 def _audit_redis_payload(city: str, fit_result: dict) -> dict[str, str]:
@@ -176,43 +496,10 @@ def _audit_redis_payload(city: str, fit_result: dict) -> dict[str, str]:
 
 async def train_city(redis, bus, city: str) -> bool:
     """Fit one city in a thread, publish to Redis + event bus."""
-    # Run sync fit() in thread pool
-    fit_result = await asyncio.to_thread(_fit_city, city)
+    fit_result = await _train_city_with_result(redis, bus, city)
     if fit_result is None:
         return False
-
-    # Always persist machine-readable audit state for this publish attempt.
-    audit_key = v2cfg.KEY_MODEL_AUDIT.format(city=city)
-    audit_payload = _audit_redis_payload(city, fit_result)
-    try:
-        await redis.hset(audit_key, mapping=audit_payload)
-    except Exception:
-        log.exception("Model audit persistence failed for %s — blocking publish", city)
-        return False
-
-    if not fit_result.get("publish_ok"):
-        return False
-
-    data = fit_result.get("model_data") or {}
-
-    # Write to Redis
-    key = v2cfg.KEY_MODEL.format(city=city)
-    await redis.hset(key, mapping=data)
-
-    # Publish refit event
-    if bus is not None:
-        stream = v2cfg.STREAM_MODEL.format(city=city)
-        await bus.publish(
-            stream,
-            {
-                "type": "model_refit",
-                "city": city,
-                "n_samples": data["n_samples"],
-                "delta": data["delta"],
-            },
-        )
-
-    return True
+    return bool(fit_result.get("publish_ok"))
 
 
 def _fit_xgb() -> bool:
@@ -565,12 +852,29 @@ async def trainer_loop(redis, bus, model_server=None):
         log.info("Starting OLS training cycle for %d cities", len(config.CITIES))
         fitted = 0
         failed = []
+        cycle_rows = []
         for city_name in config.CITIES:
-            if await train_city(redis, bus, city_name):
+            fit_result = await _train_city_with_result(redis, bus, city_name)
+            if fit_result is None:
+                failed.append(city_name)
+                continue
+            cycle_rows.append(_report_row_from_fit_result(fit_result))
+            if fit_result.get("publish_ok"):
                 fitted += 1
             else:
                 failed.append(city_name)
             await asyncio.sleep(1)
+
+        if cycle_rows:
+            try:
+                csv_path, md_path = _write_story21_cycle_report(cycle_rows)
+                log.info(
+                    "Story 21 trainer cycle report written: %s, %s",
+                    csv_path,
+                    md_path,
+                )
+            except Exception:
+                log.exception("Story 21 trainer cycle report generation failed")
 
         if failed:
             log.warning(
@@ -583,8 +887,6 @@ async def trainer_loop(redis, bus, model_server=None):
             log.info("Training cycle complete: %d/%d cities fitted", fitted, len(config.CITIES))
 
         # ── XGB: weekly on Sunday + daily warm-start ──
-        from v2 import config as v2cfg
-
         now = datetime.now(timezone.utc)
         is_post_wu = now.hour >= 8  # WU collector runs at 08:00 UTC
 

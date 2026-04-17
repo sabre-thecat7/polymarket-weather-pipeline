@@ -3,8 +3,8 @@
 Creates positions from filled orders. Assigns hybrid exit strategy based on
 segment classification. Resolves positions at binary outcome.
 
-Exit strategy (expanded 2026-03-26, V1 sim +$55K on 882 orders):
-  - yes_lotto: YES + <10¢ any bucket → trailing TP at 8x activation
+Exit strategy (expanded 2026-03-26, H19 rollout refreshed 2026-04-17):
+    - yes_lotto: YES + <10¢ any bucket → trailing TP at 3x activation
   - yes_edge_5_plus: YES + edge ≥5% → trailing TP at 3x activation
   - no_core: NO + 10-50¢ → trailing TP at 1.5x activation
   - no_expensive: NO + >50¢ → trailing TP at 1.2x activation (V1 sim +$2.7K)
@@ -17,6 +17,7 @@ import logging
 import os
 import sqlite3
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -84,11 +85,10 @@ EXIT_RULES = {
     "hold": (2.0, 0.20, 0.75),  # Backward compat: treat old "hold" as safety
 }
 
-# Default: safety fallback with conservative TP (replaces "hold" which had no protection).
-# Every position MUST have trailing TP in live mode. This catches any position that
-# somehow bypasses the 4 primary segments (should never happen with MIN_EDGE=5%, but
-# protects against code bugs, config changes, or new market types).
+# Default: safety fallback with conservative TP for newly opened positions that do not
+# match a primary segment. Post-TP holdbacks are represented separately by null TP fields.
 DEFAULT_EXIT = "safety"
+POST_TP_HOLDBACK_STRATEGY = "tp_hold"
 
 # Stop-loss: DISABLED for most segments. Shallow SL (<50%) destroys value — binary markets
 # dip through 30% before resolving to $1. SL 30%: -$23K vs hold +$51K.
@@ -118,14 +118,14 @@ def classify_exit_segment(side: str, edge: float, price: float, bucket: str) -> 
         bucket: bucket label (e.g., "≥50", "14°C", "42-43")
 
     Returns:
-        Segment name for EXIT_RULES lookup. Always has trailing TP (no unprotected positions).
+        Segment name for EXIT_RULES lookup.
     """
     abs_edge = abs(edge) if edge else 0
     is_lotto = price < 0.10
     is_core = 0.10 <= price < 0.50
     is_expensive = price >= 0.50
 
-    # YES + lotto (<10¢, any bucket) → trail 8x (highest activation, lottos need room)
+    # YES + lotto (<10¢, any bucket) → trail 3x
     if side == "YES" and is_lotto:
         return "yes_lotto"
 
@@ -161,7 +161,7 @@ def get_exit_config(segment: str) -> dict:
             "tp_pullback": pb,
             "tp_take_pct": take,
         }
-    # Unknown segment — use safety fallback. Every position MUST have TP in live.
+    # Unknown segment — use safety fallback for new positions.
     log.warning("Unknown exit segment '%s' — using safety fallback TP (2.0x, 20%%)", segment)
     act, pb, take = EXIT_RULES["safety"]
     return {
@@ -181,7 +181,30 @@ class PositionManager:
     def __init__(self, mode: str = "dry", redis=None, exchange=None):
         self.mode = mode
         self.redis = redis
-        self.exchange = exchange  # Exchange adapter for live TP sells (H10)
+        self.exchange = exchange
+        self._exit_order_submitter: Callable[..., dict | None] | None = None
+
+    def set_exit_order_submitter(self, submitter: Callable[..., dict | None]):
+        """Attach a synchronous tracked-exit submitter from the OMS layer."""
+        self._exit_order_submitter = submitter
+
+    def _should_execute_trailing_exit(self, pos: sqlite3.Row) -> bool:
+        """Return whether a triggered TP should submit a tracked exit order now.
+
+        Both live and dry modes gate by segment — NO positions are excluded
+        because TP hurts NO (shadow data: -$862). YES lotto only.
+        TP_EXECUTE_SELLS is the master kill switch for both modes.
+        """
+        from v2 import config as v2cfg
+
+        if not v2cfg.TP_EXECUTE_SELLS:
+            return False
+        segment = str(pos["exit_strategy"])
+        if self.mode == "live":
+            return segment in v2cfg.TP_SHADOW_EXECUTE_SEGMENTS
+        if not v2cfg.TP_SHADOW_EXECUTE_ENABLED:
+            return False
+        return segment in v2cfg.TP_SHADOW_EXECUTE_SEGMENTS
 
     def create_position(self, order: dict) -> int | None:
         """Create a position from a filled order.
@@ -274,6 +297,159 @@ class PositionManager:
             if conn:
                 conn.close()
 
+    def apply_exit_fill(
+        self,
+        order_id: int,
+        position_id: int,
+        shares_filled: float,
+        fill_price: float,
+        exit_reason: str,
+    ) -> dict | None:
+        """Apply a tracked SELL fill against an open position."""
+        if shares_filled <= 0:
+            return None
+
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.row_factory = sqlite3.Row
+            pos = conn.execute(
+                "SELECT * FROM v2_positions WHERE id = ? AND status = 'open' AND mode = ?",
+                [position_id, self.mode],
+            ).fetchone()
+            if not pos:
+                log.warning(
+                    "apply_exit_fill: position %d not found/open for order %d",
+                    position_id,
+                    order_id,
+                )
+                return None
+
+            current_shares = float(pos["shares"] or 0)
+            if current_shares <= 0:
+                return None
+
+            realized_shares = min(float(shares_filled), current_shares)
+            cost_fraction = float(pos["cost_basis"] or 0) * (realized_shares / current_shares)
+            realized_pnl = (realized_shares * fill_price) - cost_fraction
+            shares_remaining = max(0.0, current_shares - realized_shares)
+            cost_remaining = max(0.0, float(pos["cost_basis"] or 0) - cost_fraction)
+            now = datetime.now(timezone.utc).isoformat()
+
+            if shares_remaining <= 1e-6:
+                conn.execute(
+                    """UPDATE v2_positions
+                    SET shares = 0,
+                        cost_basis = 0,
+                        status = 'closed',
+                        exit_price = ?,
+                        exit_ts = ?,
+                        pnl = COALESCE(pnl, 0) + ?,
+                        resolution_source = ?,
+                        tp_activated = 0,
+                        trail_peak = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'open'""",
+                    [fill_price, now, round(realized_pnl, 2), exit_reason, now, position_id],
+                )
+            else:
+                conn.execute(
+                    """UPDATE v2_positions
+                    SET shares = ?,
+                        cost_basis = ?,
+                        exit_strategy = ?,
+                        tp_activation = NULL,
+                        tp_pullback = NULL,
+                        tp_take_pct = NULL,
+                        tp_activated = 0,
+                        trail_peak = NULL,
+                        pnl = COALESCE(pnl, 0) + ?,
+                        updated_at = ?
+                    WHERE id = ? AND status = 'open'""",
+                    [
+                        shares_remaining,
+                        cost_remaining,
+                        POST_TP_HOLDBACK_STRATEGY,
+                        round(realized_pnl, 2),
+                        now,
+                        position_id,
+                    ],
+                )
+
+            conn.commit()
+
+            log.warning(
+                "Tracked exit fill: order %d pos=%d %s %s %s %.0f @ %.3f P&L=$%+.2f remaining=%.0f",
+                order_id,
+                position_id,
+                pos["city"],
+                pos["bucket"],
+                pos["side"],
+                realized_shares,
+                fill_price,
+                realized_pnl,
+                shares_remaining,
+            )
+            return {
+                "position_id": position_id,
+                "city": pos["city"],
+                "bucket": pos["bucket"],
+                "side": pos["side"],
+                "shares_filled": realized_shares,
+                "shares_remaining": shares_remaining,
+                "realized_pnl": round(realized_pnl, 2),
+                "closed": shares_remaining <= 1e-6,
+            }
+        except Exception:
+            log.exception(
+                "Failed to apply exit fill for order %d position %d", order_id, position_id
+            )
+            return None
+        finally:
+            if conn:
+                conn.close()
+
+    def _has_active_exit_order(
+        self, conn: sqlite3.Connection, position_id: int, exit_reason: str
+    ) -> bool:
+        row = conn.execute(
+            """SELECT 1 FROM v2_orders
+            WHERE source_position_id = ? AND exit_reason = ? AND mode = ?
+              AND order_action = 'SELL'
+              AND status IN ('new', 'sent', 'acked', 'partial')
+            LIMIT 1""",
+            [position_id, exit_reason, self.mode],
+        ).fetchone()
+        return row is not None
+
+    def _submit_trailing_exit_order(
+        self,
+        conn: sqlite3.Connection,
+        pos: sqlite3.Row,
+        current_price: float,
+        take_pct: float,
+    ) -> dict | None:
+        if self._exit_order_submitter is None:
+            log.error(
+                "TP exit triggered with no tracked-exit submitter: pos=%d %s %s",
+                pos["id"],
+                pos["city"],
+                pos["bucket"],
+            )
+            return None
+        if self._has_active_exit_order(conn, pos["id"], "tp_trailing"):
+            return None
+        try:
+            return self._exit_order_submitter(
+                dict(pos),
+                exit_price=current_price,
+                take_pct=take_pct,
+                exit_reason="tp_trailing",
+            )
+        except Exception:
+            log.exception("Failed to submit tracked TP exit order for position %d", pos["id"])
+            return None
+
     def resolve_position(
         self, position_id: int, won: bool, resolution_source: str = "wu", conn=None
     ) -> float | None:
@@ -364,7 +540,7 @@ class PositionManager:
 
             # Get all open positions with trailing TP config (scoped to mode)
             positions = conn.execute(
-                """SELECT * FROM v2_positions
+                """SELECT p.* FROM v2_positions p
                 WHERE status = 'open' AND mode = ? AND exit_strategy != 'hold'
                   AND tp_activation IS NOT NULL""",
                 [self.mode],
@@ -428,9 +604,7 @@ class PositionManager:
                             # ExitMonitor path (#76): current_price = best_bid (realistic sell price)
                             # Batch lifecycle path: current_price = snapshot mid (less accurate fallback)
                             # Live mode: route through OMS → LimitWithEscalation SELL (#77)
-                            from v2 import config as v2cfg
-
-                            if not v2cfg.TP_EXECUTE_SELLS:
+                            if not self._should_execute_trailing_exit(pos):
                                 # Shadow mode: log what WOULD happen, don't execute
                                 log.info(
                                     "TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
@@ -445,91 +619,40 @@ class PositionManager:
                                     pullback * 100,
                                 )
                             else:
-                                shares_to_sell = pos["shares"] * take_pct
-                                remaining = pos["shares"] - shares_to_sell
-                                sell_revenue = shares_to_sell * current_price
-                                partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
-
-                                # H10: Route TP sell through Exchange (GTC limit at bid)
-                                if self.exchange is not None and self.mode == "live":
-                                    token_id = pos.get("clob_token_id", "")
-                                    if token_id:
-                                        import asyncio
-
-                                        # WARNING: TP sell is NOT tracked in v2_orders.
-                                        # When TP_EXECUTE_SELLS is enabled, this needs
-                                        # a v2_orders record + clob_order_id tracking.
-                                        # Currently safe: TP_EXECUTE_SELLS=False (shadow only).
-                                        asyncio.ensure_future(
-                                            self.exchange.place_order(
-                                                token_id=token_id,
-                                                side="SELL",
-                                                price=current_price,
-                                                size=sell_revenue,
-                                            )
-                                        )
-                                        log.info(
-                                            "TP SELL ORDER: %s %s %s — %.0f shares @ %.3f via Exchange",
-                                            pos["city"],
-                                            pos["bucket"],
-                                            pos["side"],
-                                            shares_to_sell,
-                                            current_price,
-                                        )
-                                    else:
-                                        log.warning(
-                                            "TP sell skipped — no clob_token_id for position %d",
-                                            pos["id"],
-                                        )
-
-                                # Update position: reduce shares, record partial exit
-                                conn.execute(
-                                    """UPDATE v2_positions
-                                SET shares = ?, cost_basis = ?,
-                                    exit_strategy = 'safety', tp_activation = 2.0,
-                                    tp_pullback = 0.20, tp_take_pct = 0.75,
-                                    tp_activated = 0, trail_peak = NULL,
-                                    pnl = COALESCE(pnl, 0) + ?,
-                                    updated_at = ?
-                                WHERE id = ? AND status = 'open'""",
-                                    [
-                                        remaining,
-                                        pos["cost_basis"] * (1 - take_pct),
-                                        round(partial_pnl, 2),
-                                        now,
-                                        pos["id"],
-                                    ],
-                                )
-
-                                exits.append(
-                                    {
-                                        "position_id": pos["id"],
-                                        "city": pos["city"],
-                                        "market_date": pos["market_date"],
-                                        "bucket": pos["bucket"],
-                                        "side": pos["side"],
-                                        "exit_price": current_price,
-                                        "shares_sold": shares_to_sell,
-                                        "shares_remaining": remaining,
-                                        "partial_pnl": round(partial_pnl, 2),
-                                        "peak": trail_peak,
-                                    }
-                                )
-
-                                log.warning(
-                                    "TRAILING TP EXIT: %s %s %s %s — sold %.0f shares @ %.3f "
-                                    "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain (hold)",
-                                    pos["city"],
-                                    pos["market_date"],
-                                    pos["bucket"],
-                                    pos["side"],
-                                    shares_to_sell,
+                                conn.commit()
+                                exit_order = self._submit_trailing_exit_order(
+                                    conn,
+                                    pos,
                                     current_price,
-                                    trail_peak,
-                                    pullback * 100,
-                                    partial_pnl,
-                                    remaining,
+                                    take_pct,
                                 )
+                                if exit_order:
+                                    exits.append(
+                                        {
+                                            "position_id": pos["id"],
+                                            "city": pos["city"],
+                                            "market_date": pos["market_date"],
+                                            "bucket": pos["bucket"],
+                                            "side": pos["side"],
+                                            "exit_price": current_price,
+                                            "take_pct": take_pct,
+                                            "exit_order_id": exit_order.get("id"),
+                                            "peak": trail_peak,
+                                        }
+                                    )
+                                    log.warning(
+                                        "TRAILING TP EXIT ORDER: %s %s %s %s — order=%s sell %.0f%% @ %.3f "
+                                        "(peak=%.3f, pullback=%.0f%%)",
+                                        pos["city"],
+                                        pos["market_date"],
+                                        pos["bucket"],
+                                        pos["side"],
+                                        exit_order.get("id"),
+                                        take_pct * 100,
+                                        current_price,
+                                        trail_peak,
+                                        pullback * 100,
+                                    )
 
                 except Exception:
                     # M11: Per-position safety — one failure must not block remaining positions
@@ -541,12 +664,14 @@ class PositionManager:
                     )
 
             conn.commit()
+            return exits
 
         except Exception:
             log.exception("Failed to check trailing exits")
         finally:
             if conn:
                 conn.close()
+        return exits
 
     def check_single_trailing(self, position_id: int, current_yes_price: float) -> dict | None:
         """Check trailing TP for a single position. Called by ExitMonitor on each price tick.
@@ -564,7 +689,7 @@ class PositionManager:
             conn.row_factory = sqlite3.Row
 
             pos = conn.execute(
-                """SELECT * FROM v2_positions
+                """SELECT p.* FROM v2_positions p
                 WHERE id = ? AND status = 'open' AND mode = ?
                   AND exit_strategy != 'hold' AND tp_activation IS NOT NULL""",
                 [position_id, self.mode],
@@ -628,9 +753,7 @@ class PositionManager:
                 # Check pullback
                 pullback_threshold = trail_peak * (1 - pullback)
                 if current_price <= pullback_threshold:
-                    from v2 import config as v2cfg
-
-                    if not v2cfg.TP_EXECUTE_SELLS:
+                    if not self._should_execute_trailing_exit(pos):
                         # Shadow mode: log what WOULD happen, don't execute
                         log.info(
                             "RT TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
@@ -647,49 +770,34 @@ class PositionManager:
                             entry,
                         )
                     else:
-                        shares_to_sell = pos["shares"] * take_pct
-                        remaining = pos["shares"] - shares_to_sell
-                        # ExitMonitor passes best_bid (#76) — realistic sell price
-                        sell_revenue = shares_to_sell * current_price
-                        partial_pnl = sell_revenue - (pos["cost_basis"] * take_pct)
-
-                        conn.execute(
-                            """UPDATE v2_positions
-                            SET shares = ?, cost_basis = ?,
-                                exit_strategy = 'safety', tp_activation = 2.0,
-                                tp_pullback = 0.20, tp_take_pct = 0.75,
-                                tp_activated = 0, trail_peak = NULL,
-                                pnl = COALESCE(pnl, 0) + ?,
-                                updated_at = ?
-                            WHERE id = ? AND status = 'open'""",
-                            [
-                                remaining,
-                                pos["cost_basis"] * (1 - take_pct),
-                                round(partial_pnl, 2),
-                                now,
-                                position_id,
-                            ],
-                        )
-
-                        result["exited"] = True
-                        result["pnl"] = round(partial_pnl, 2)
-
-                        log.warning(
-                            "RT TRAILING TP EXIT: %s %s %s — sold %.0f shares @ %.3f "
-                            "(peak=%.3f, pullback=%.0f%%), P&L=$%+.0f, %.0f shares remain",
-                            pos["city"],
-                            pos["bucket"],
-                            pos["side"],
-                            shares_to_sell,
+                        conn.commit()
+                        exit_order = self._submit_trailing_exit_order(
+                            conn,
+                            pos,
                             current_price,
-                            trail_peak,
-                            pullback * 100,
-                            partial_pnl,
-                            remaining,
+                            take_pct,
                         )
+                        if exit_order:
+                            result["exit_order_submitted"] = True
+                            log.warning(
+                                "RT TRAILING TP EXIT ORDER: %s %s %s — order=%s sell %.0f%% @ %.3f "
+                                "(peak=%.3f, pullback=%.0f%%)",
+                                pos["city"],
+                                pos["bucket"],
+                                pos["side"],
+                                exit_order.get("id"),
+                                take_pct * 100,
+                                current_price,
+                                trail_peak,
+                                pullback * 100,
+                            )
 
             conn.commit()
-            return result if (result["activated"] or result["exited"]) else None
+            return (
+                result
+                if (result["activated"] or result["exited"] or result.get("exit_order_submitted"))
+                else None
+            )
 
         except Exception:
             log.debug("RT trailing check failed for position %d", position_id)
@@ -869,8 +977,6 @@ class PositionManager:
         finally:
             if conn:
                 conn.close()
-
-        return exits
 
         return exits
 
@@ -1227,6 +1333,10 @@ class PositionManager:
             p_hit = exceedance_model.p_bucket_hit(
                 running_max, bucket_lo, bucket_hi, city, local_hour
             )
+
+            # Skip low-confidence fires — p_hit < threshold is 100% false positive
+            if p_hit < v2cfg.GUARD_MIN_P_HIT:
+                return None
 
             # Side-aware liquidation: NO position, sell at ~(1 - yes_best_ask)
             no_liquidation = max(0.0, (1.0 - yes_best_ask) - v2cfg.GUARD_EXIT_SLIPPAGE)

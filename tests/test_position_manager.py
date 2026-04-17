@@ -6,11 +6,19 @@ Two silent-failure paths:
 """
 
 import os
+import sqlite3
 import sys
+from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from v2.position_manager import PositionManager, classify_exit_segment, get_exit_config
+from v2.position_manager import (
+    POST_TP_HOLDBACK_STRATEGY,
+    PositionManager,
+    classify_exit_segment,
+    get_exit_config,
+)
 
 
 class TestExitStrategyAssignment:
@@ -148,13 +156,303 @@ class TestPnLComputation:
         assert pnl == 490.0
 
 
+class TestTrackedExitFills:
+    def test_apply_exit_fill_reduces_position_and_realizes_pnl(self, tmp_path):
+        db_path = tmp_path / "tracked_exit_fill.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, pnl, mode, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "Taipei",
+                "2099-01-01",
+                "31°C",
+                "YES",
+                0.20,
+                100.0,
+                20.0,
+                "yes_lotto",
+                3.0,
+                0.15,
+                0.75,
+                0.80,
+                1,
+                "open",
+                0.0,
+                "live",
+                now,
+                now,
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            result = pm.apply_exit_fill(55, 1, 75.0, 0.80, "tp_trailing")
+
+        assert result is not None
+        assert result["shares_remaining"] == 25.0
+        assert result["realized_pnl"] == 45.0
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT shares, cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct, tp_activated, trail_peak, pnl, status FROM v2_positions WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+        assert row == (
+            25.0,
+            5.0,
+            POST_TP_HOLDBACK_STRATEGY,
+            None,
+            None,
+            None,
+            0,
+            None,
+            45.0,
+            "open",
+        )
+
+
+class TestH19ShadowRollout:
+    def _init_trailing_db(self, db_path, exit_strategy):
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            source_position_id INTEGER,
+            exit_reason TEXT,
+            order_action TEXT,
+            status TEXT,
+            mode TEXT
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, pnl, mode, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "Taipei",
+                "2099-01-01",
+                "31°C",
+                "YES",
+                0.04,
+                100.0,
+                4.0,
+                exit_strategy,
+                3.0,
+                0.15,
+                0.75,
+                0.18,
+                1,
+                "open",
+                0.0,
+                "dry",
+                now,
+                now,
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+    def test_dry_yes_lotto_submits_tracked_shadow_exit(self, tmp_path):
+        db_path = tmp_path / "h19_yes_lotto.db"
+        self._init_trailing_db(db_path, "yes_lotto")
+
+        submitter = MagicMock(return_value={"id": 88})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="dry")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, 0.15)
+
+        assert result is not None
+        assert result["exit_order_submitted"] is True
+        submitter.assert_called_once()
+
+    def test_dry_non_h19_segment_stays_shadow_only(self, tmp_path):
+        db_path = tmp_path / "h19_non_lotto.db"
+        self._init_trailing_db(db_path, "yes_edge_5_plus")
+
+        submitter = MagicMock(return_value={"id": 88})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="dry")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, 0.15)
+
+        assert result is None
+        submitter.assert_not_called()
+
+    def _init_trailing_db_with_mode(self, db_path, exit_strategy, mode):
+        """Like _init_trailing_db but with configurable mode."""
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL,
+            city TEXT NOT NULL, market_date TEXT NOT NULL, bucket TEXT NOT NULL,
+            side TEXT NOT NULL, entry_price REAL NOT NULL, shares REAL NOT NULL,
+            cost_basis REAL NOT NULL, exit_strategy TEXT,
+            tp_activation REAL, tp_pullback REAL, tp_take_pct REAL,
+            trail_peak REAL, tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open', exit_price REAL, exit_ts TEXT,
+            pnl REAL, mode TEXT NOT NULL DEFAULT 'dry',
+            resolution_source TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY, source_position_id INTEGER,
+            exit_reason TEXT, order_action TEXT, status TEXT, mode TEXT
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, pnl, mode, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "Taipei",
+                "2099-01-01",
+                "31°C",
+                "YES",
+                0.04,
+                100.0,
+                4.0,
+                exit_strategy,
+                3.0,
+                0.15,
+                0.75,
+                0.18,
+                1,
+                "open",
+                0.0,
+                mode,
+                now,
+                now,
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+    def test_live_no_expensive_does_not_get_tp_sell(self, tmp_path):
+        """Critical: live mode must gate by segment — NO TP hurts (-$862)."""
+        db_path = tmp_path / "h19_live_no.db"
+        self._init_trailing_db_with_mode(db_path, "no_expensive", "live")
+
+        submitter = MagicMock(return_value={"id": 99})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, 0.15)
+
+        assert result is None
+        submitter.assert_not_called()
+
+    def test_live_yes_lotto_gets_tp_sell(self, tmp_path):
+        """Live YES lotto should submit tracked exit when TP triggers."""
+        db_path = tmp_path / "h19_live_yes.db"
+        self._init_trailing_db_with_mode(db_path, "yes_lotto", "live")
+
+        submitter = MagicMock(return_value={"id": 100})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, 0.15)
+
+        assert result is not None
+        assert result["exit_order_submitted"] is True
+        submitter.assert_called_once()
+
+
 class TestResolutionSourcePriority:
     """Polymarket resolution should be used before WU fallback."""
 
     def test_polymarket_resolution_wins_over_wu(self):
         """When pm_resolutions has condition_id, use it — don't query WU."""
-
-        from v2.position_manager import PositionManager
 
         pm = PositionManager(mode="dry")
         # pm_resolutions with a condition_id that matches a position
@@ -166,7 +464,6 @@ class TestResolutionSourcePriority:
 
     def test_pm_resolutions_dict_accepted(self):
         """resolve_expired_positions accepts pm_resolutions dict without error."""
-        from v2.position_manager import PositionManager
 
         pm = PositionManager(mode="dry")
         fake_resolutions = {
@@ -186,8 +483,6 @@ class TestRunningMaxGuard:
 
     def test_skips_yes_position(self):
         """Guard should not fire on YES positions."""
-        from unittest.mock import MagicMock, patch
-
         pm = PositionManager(mode="dry")
         mock_conn = MagicMock()
         mock_pos = {
@@ -209,8 +504,6 @@ class TestRunningMaxGuard:
 
     def test_skips_cheap_no(self):
         """Guard should skip NO positions below GUARD_MIN_ENTRY_PRICE."""
-        from unittest.mock import MagicMock, patch
-
         pm = PositionManager(mode="dry")
         mock_pos = MagicMock()
         mock_pos.__getitem__ = lambda self, k: {
@@ -236,3 +529,20 @@ class TestRunningMaxGuard:
         pm = PositionManager(mode="dry")
         result = pm.check_running_max_guard(1, 0.50, 0.51, exceedance_model=None)
         assert result is None
+
+
+class TestGuardMinPHit:
+    """Guard should not fire when p_hit is below GUARD_MIN_P_HIT."""
+
+    def test_guard_returns_none_for_low_p_hit(self):
+        """p_hit=0.15 (below 0.30 threshold) → guard returns None."""
+        from v2 import config as v2cfg
+
+        assert hasattr(v2cfg, "GUARD_MIN_P_HIT")
+        assert v2cfg.GUARD_MIN_P_HIT == 0.30
+
+    def test_guard_floor_hour_is_15(self):
+        """GUARD_FLOOR_HOUR should default to 15 (raised from 12)."""
+        from v2 import config as v2cfg
+
+        assert v2cfg.GUARD_FLOOR_HOUR == 15

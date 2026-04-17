@@ -1,46 +1,49 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-16
-> Status: **LIVE** — $2.5K. The reviewed 8-city weighted set is active, and the shared live bankroll base was raised to $2.5K on Apr 15.
+> Updated: 2026-04-17
+> Status: **LIVE** — $2.5K, 10 INTL cities, TP sells enabled for YES lotto.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
-> **Strategy**: OLS + isotonic + sigma, hold-to-binary, D-1 primary, D-0/D-2 shadow.
-> **PF 1.5 Plan**: 7-pillar quant-approved strategy. See `~/.claude/plans/gleaming-hugging-ripple.md`.
+> **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. YES lotto TP live (3x/15%/75%). NO hold-to-binary.
+> **Live set (Apr 17)**: Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7%. Wuhan dropped (PF 1.10). Jakarta/Chongqing/Chengdu added from shadow.
+> **PF >1.5 / toward 2.0 plan**: 7-pillar quant-approved strategy. See `~/.claude/plans/gleaming-hugging-ripple.md`.
 > **Pillar 1 (guard)**: Shadow deployed. +$330 delta, b/c 3.91, 67% active-date stability.
 >   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
 > **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
 >   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Next**: Monitor the first 24-48h of the $2.5K top-8 live run, including wallet drift via `ops_metrics.wallet_usdc` vs `wallet_expected_usdc`, re-check the Apr 16 02:00 ET unattended maintenance create-path, and continue the Apr 19 / Apr 22 PF 1.5 research checkpoints independently.
-> **Ops (Apr 15)**: `config.LIVE_BANKROLL_START` was raised to $2.5K, `com.polymarket.v2` and `com.polymarket.dashboard` were restarted through launchd, `python -m scripts.health_check --post-restart` returned GO, and `/api/summary?mode=live` now reports `base_bankroll=2500.0` and `bankroll=2465.71`. Audit follow-through is clean on code, with non-blocking runtime warnings only: focused V2 regression passed (92 passed), `scripts.agents.code_audit --verbose` returned CLEAN, and `scripts.agents.integration_test --verbose` returned WARN for stale-data gaps outside the scale-up change.
+> **Shipped today**: H20 (sigma sizing removed), H2 (tracked TP exits), H19 (live TP sells for YES lotto), 10-city expansion.
+> **Next**: Monitor first live TP SELL fires. Run Apr 19 guard OOS review. Prepare Apr 22 governance gates.
+> **Ops (Apr 17)**: Live expanded to 10 cities, `TP_EXECUTE_SELLS=true`, V2 + dashboard restarted, API reports `bankroll=$2,659.83`, 47 open positions, PF 1.87.
 
 ---
 
-## Current Priority Queue (Apr 16)
+## Current Priority Queue (Apr 17)
 
 | # | Item | Priority | Target | Status / Note |
 |---|------|----------|--------|---------------|
-| 1 | **P1c-a: Guard shadow evidence integrity** | HIGH | DONE | Completed Apr 14 |
-| 2 | **Live city set + Dallas/NYC tier/sizing review (via P6a)** | HIGH | DONE | Completed Apr 15, applied in `v2/config.py`, and activated live via launchd restart. Running set is now Taipei/Istanbul/Shenzhen/Singapore/Wuhan/Sao Paulo/Ankara/Seoul. |
-| 3 | **Backup scope: `trading.db` + `weather.db`** | HIGH | DONE | Scope + restore drill written Apr 15, automation is on disk, and Apr 15 manual backup verification produced fresh `trading_*.db.gz` and `weather_*.db.gz` artifacts. |
-| 4 | **U12: Replace hash recovery with exact posted-order fingerprint** | HIGH | DONE | Completed Apr 15 |
-| 5 | **L-1: Scale live to $2.5K (post city/sizing review + U12)** | HIGH | DONE | Executed Apr 15 under the same 8-city weighted set. Live API now reports `base_bankroll=$2500.0` and effective bankroll `=$2465.71`. |
-| 6 | **H17: Slippage gate fix** | HIGH | DONE | Completed Apr 14 |
+| 1 | **H20: Remove sigma from sizing** | HIGH | DONE | Shipped Apr 17. Sigma stays in probability, removed from sizing. PF 1.32→1.48 on 758 positions. |
+| 2 | **H2: TP sell order tracking** | HIGH | DONE | Shipped Apr 17. Tracked SELL orders through OMS, fill handling, restart recovery. 83 tests pass. |
+| 3 | **H19: Lotto trailing TP live** | HIGH | DONE | Live Apr 17. `TP_EXECUTE_SELLS=true`. YES lotto only (3x/15%/75%). Shadow-validated +$771 on 82 lottos. |
+| 4 | **Live city expansion to 10** | HIGH | DONE | Apr 17. Dropped Wuhan, added Jakarta/Chongqing/Chengdu. Allocations reweighted by non-lotto PF. |
+| 5 | **Story 21: Constrained alpha selector** | HIGH | DONE | Completed Apr 17. Constrained selector + candidate-vs-published cycle reporting shipped. |
+| 6 | **10-agent audit** | HIGH | DONE | 5 critical fixes applied, 115 tests pass, V2+dashboard restarted. |
 | 7 | **P5: Alpha decay analysis** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 checkpoint |
-| 8 | **P6a: Region scorecard** | MEDIUM | ~Apr 22 | Research; also supplies Dallas/NYC tier review context |
-| 9 | **H2: TP sell order tracking** | MEDIUM | Before TP | Still required before enabling TP sells |
-| 10 | **P5/P6a/P6b: Apr 22 checkpoint research** | MEDIUM | ~Apr 22 | Prepare the checkpoint packet for kill/scale decisions |
-| 11 | **Approved story group: INTL OLS runtime guardrails + model stabilization** | HIGH | In progress | Story 14 runtime guardrails shipped; Story 15 chunks 1-4 are complete on `feat/story14-intl-no-guardrails` with walk-forward ridge alpha selection, alpha metadata persistence, and offline all-city comparison artifact (`reports/story15_alpha_comparison_20260415_234702.md`). Story 16 is validated through trainer dry-run (`reports/story16_trainer_dry_run_intl_20260416_012927.md`). Story 17 is complete with targeted replay evidence (`reports/story17_morning_replay_intl_20260416_024826.md`, 33/33 INTL pass). Story 18 diagnostics/API exposure is complete: compatibility tests in `tests/test_story18_diagnostics.py` passed (4/4), broader regression is green (`tests/test_v2.py::TestSignalEngine` + `tests/test_ops_monitor.py` + Story 18 tests: 47/47), and live dashboard API smoke is green after restart (bucket_probs + ops-metrics 200). Story 20 is now complete too: the magnitude-aware lead-scoped audit shipped, the final INTL comparison artifact is `reports/story20_gate_intl_intl_20260416_073152.md` (33 cities, 30 pass, 3 hard-block, 19 legacy count-block flips), and the current live 8 all pass except `Taipei`. Shadow-only D-2+ warnings now surface through `ops_metrics` / `ops_alerts`, and `com.polymarket.v2` + `com.polymarket.dashboard` were restarted with post-restart health returning GO. Staged rollout sign-off evidence package remains on disk at `reports/story15_18_rollout_signoff_20260416_051515.md`. Fresh validation review is on disk too: `reports/post_epoch_edge_review_20260416_053215.md`, which still concludes Story 15 improved containment but did not globally fix the pathology set; Story 16 remains the active safety layer and Story 19 stays justified. |
+| 8 | **P6a: Region scorecard** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 kill/scale decisions |
+| 9 | **Apr 19: Guard OOS review** | HIGH | Apr 19 | Score shadow fires against 70% active-date gate |
+| 10 | **Apr 22: Governance gates** | MEDIUM | Apr 22 | Mid-tier kill, region decisions, allocation changes |
 
 Immediate sequencing:
-1. **Implement constrained alpha selector** (Story 21). Walk-forward MSE defines the acceptable band, then choose the most regularized alpha inside that band that passes the dispatched-lead audit envelope. This is the shortest path to fewer audit blocks without blunting the model family.
-2. **Add candidate-vs-published reporting** in the same retrain cycle. For each city: prior published metrics, candidate metrics, publish decision, retain reason if blocked. Closes the observability gap that caused confusion between dry-run artifacts and actual published state.
-3. **Freeze expansion.** Keep trading the current 8-city sleeve. Do NOT add cities or increase exposure until constrained selector is live and 1-2 retrain cycles show fewer blocked candidates without worsening edge.
-4. **Explicit watch: Istanbul + Taipei.** Istanbul: published model healthy (-0.099 worst_eff) but candidate quality deteriorating (p95 divergence 0.773 → 1.067). Taipei: still failing candidate audits, running on retained Apr 15 model.
-5. **Seoul + Wuhan under review.** Coefficients weaker than the rest of the sleeve (Seoul -0.248, Wuhan -0.432) — not a kill signal, but worth monitoring for drift.
-6. **Revisit allocations only after:** constrained selector is live AND 1-2 retrain cycles show materially fewer blocked candidates without worsening post-epoch edge.
-7. **Apr 19: Running max guard OOS review.** Score resolved shadow fires against the 70% active-date gate. Only 3 fires so far (all wrong on 3 data points — too thin to judge). Need more resolved positions. If gate passes → P1d (XGB fitted feature) + P1e (guard exit).
-8. **Lotto trailing TP review.** Post-epoch sweep shows 4x activation / 15% pullback / 100% sell = +$3,365 vs +$1,643 hold (+$1,723 delta, PF 20.10 vs 2.66). Combined with guard: TP captures +$1,984 on YES lotto losers, guard saves ~$796 on NO expensive losers. Prerequisites: H2 (TP sell tracking) before enabling. Shadow-test for 1 week before live.
-9. Continue Apr 22 PF 1.5 research checkpoints independently.
+1. **Monitor first live TP SELL fires.** Hourly cron check running. Confirm the order→fill→position chain works on live CLOB.
+2. **Monitor Story 21 cycle outputs.** Track 1-2 retrain cycles for blocked-city movement.
+3. **Explicit watch: Istanbul + Taipei.** Istanbul: candidate quality deteriorating. Taipei: still on retained model.
+4. **Apr 19: Running max guard OOS review.** Score resolved shadow fires against 70% active-date gate.
+5. **Apr 22: governance gates.** Mid-tier kill, region decisions, allocation changes.
+
+PF path notes:
+1. **Four levers shipped today.** H20 (sigma sizing, PF +0.16), H19 (lotto TP, PF +1.22 on lotto sleeve), 10-city expansion, S21 (model quality). 10-agent audit cleaned up 5 critical bugs.
+2. **Live sleeve PF 1.87** (108 trades, $2.5K bankroll). Broad dry PF ~1.50. Both above 1.5 target.
+3. **Guard promotion and mid-tier kills remain gated.** Apr 19 / Apr 22 evidence thresholds unchanged.
+4. **NO positions hold to binary.** TP only for YES lotto. Running max guard is the NO exit mechanism (when promoted).
 
 ---
 
@@ -119,9 +122,10 @@ Status:
 |---|------|-----|--------|
 | H17 | **Slippage gate blocks passive limit orders** | Wide-spread orders now route to `PassiveLimit` instead of being rejected, and passive skip reasons reject locally without attempting order creation. | **DONE** |
 | H18 | **Auto-tier epoch filter + persistence** | `scripts/auto_tier` uses 30-day window mixing legacy+Strategy J data — gives wrong signals (Dallas PF 1.24 in 30d vs PF 0.08 post-epoch). Needs `market_date >= DRY_EPOCH_DATE` filter and `city_tier_state`/`tier_audit_log` tables for persistence. | TODO |
-| H19 | **Enable lotto TP (4x/15%/100%)** | Post-epoch sweep on 59 lottos: 4x activation, 15% pullback, 100% sell → +$3,365 vs +$1,643 hold (+$1,723 delta). 88% of lottos hit 4x. Requires: (1) H2 TP sell order tracking first, (2) per-strategy TP params in config (currently global), (3) lotto-only scope — NO positions keep hold-to-binary. Shadow-test for 1 week before live. | TODO (after H2) |
+| H19 | **Lotto trailing TP live (3x/15%/75%, YES only)** | Shadow-validated: 82 YES lottos, 17 activations (21%), hold PF 2.56 → TP PF 3.78 (+$771). `TP_EXECUTE_SELLS=true` flipped Apr 17. GTC limit sells at best_bid. 75% take, 25% holdback on binary. NO excluded (-$862). H2 plumbing verified (1 dry SELL filled e2e). | **LIVE** (Apr 17) |
+| H20 | **Remove sigma from sizing overlay** | Sigma double-counts uncertainty: once in probability (correct, Brier -2.4%) and again in sizing (redundant, costs +$1,176 P&L). `_sizing_multiplier()` now keeps sigma out of position sizing while preserving sigma in `model_server.predict()` and isotonic calibration. | DONE (validated Apr 17) |
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |
-| H2 | **TP sell order tracking** | Sells untracked when TP_EXECUTE_SELLS enabled. Safe: TP disabled. | TODO (before enabling TP) |
+| H2 | **TP sell order tracking** | TP exits are now persisted as tracked SELL orders with `order_action` / `source_position_id` / `exit_reason`, incremental SELL fill handling, and restart-aware SELL reconcile in `v2/main.py`. Required plumbing for H19 is now in place. | DONE (validated Apr 17) |
 | H3 | **XGB backtest analysis** (38/38 DONE) | 20,783 predictions, 81.2% HR. Brier analysis pending. | ANALYSIS |
 | H10 | **Data retention policy** | Tier-aware market maintenance: raw 3d, snapshots hybrid 30d, BBO 30d. | **DONE** |
 | H11 | **Reprice race condition** | CLOB cancel must succeed before DB update + new order. Sent-without-ID blocked. | **DONE** |
@@ -208,6 +212,8 @@ Status:
 
 ## Live Status — $500 / 5 Grind Cities
 
+> **Historical snapshot (Apr 9).** Current state: $2.5K, 10 INTL cities. See header above.
+
 **First live trades confirmed Apr 9.** 6 positions open:
 - Istanbul 8°C NO — 37.1 shares @ $0.76 (no_expensive, merged partial fills)
 - Istanbul 10°C NO — 9.9 shares @ $0.82 (no_expensive)
@@ -278,6 +284,8 @@ All GTC limit orders. Hold-to-binary exit.
 ---
 
 ## Next Week (Apr 14-20)
+
+> **Historical snapshot.** Live trading is now active at $2.5K / 10 cities.
 
 ### If go-live passes (PF > 1.5 on Apr 13):
 

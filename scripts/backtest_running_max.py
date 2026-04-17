@@ -18,6 +18,8 @@ Usage:
     python -m scripts.backtest_running_max
     python -m scripts.backtest_running_max --verbose
     python -m scripts.backtest_running_max --city Dallas
+    python -m scripts.backtest_running_max --sweep
+    python -m scripts.backtest_running_max --sweep --city Dallas
 """
 
 import argparse
@@ -26,6 +28,8 @@ import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+
+import numpy as np
 
 from config import CITIES
 from db_router import get_conn
@@ -193,6 +197,194 @@ def _compute_evs(
     return exit_ev, hold_ev
 
 
+def _replay_position(
+    pos_row,
+    model: ExceedanceModel,
+    conn_w,
+    conn_t,
+    conn_mts,
+    ev_margin: float = 0.0,
+    min_entry: float = GUARD_MIN_ENTRY_PRICE,
+    floor_hour: int = GUARD_FLOOR_HOUR,
+) -> dict:
+    """Replay a single NO position through the running-max guard.
+
+    Args:
+        pos_row: tuple from v2_positions query (id, city, market_date, bucket,
+                 side, entry_price, pnl, exit_strategy, shares, cost_basis)
+        model: ExceedanceModel instance
+        conn_w: weather DB connection
+        conn_t: trading DB connection
+        conn_mts: market timeseries DB connection
+        ev_margin: required margin exit_ev must exceed hold_ev by to fire
+        min_entry: minimum NO entry price to be in-scope
+        floor_hour: earliest local hour the guard may fire
+
+    Returns:
+        dict with keys: id, city, date, bucket, entry_price, actual_pnl,
+        guard_pnl, guard_fired, was_winner, fire_hour, fire_p_hit,
+        fire_exit_ev, fire_hold_ev, shares, excluded
+    """
+    (
+        pos_id,
+        city,
+        mdate,
+        bucket,
+        side,
+        entry_price,
+        actual_pnl,
+        exit_strat,
+        shares,
+        cost_basis,
+    ) = pos_row
+
+    # Base result template (returned early for skip / exclusion cases)
+    base = {
+        "id": pos_id,
+        "city": city,
+        "date": mdate,
+        "bucket": bucket,
+        "entry_price": entry_price,
+        "actual_pnl": actual_pnl,
+        "guard_pnl": actual_pnl,
+        "guard_fired": False,
+        "was_winner": actual_pnl > 0,
+        "fire_hour": None,
+        "fire_p_hit": None,
+        "fire_exit_ev": None,
+        "fire_hold_ev": None,
+        "fire_source": None,
+        "exit_strategy": exit_strat,
+        "shares": shares,
+        "excluded": False,
+    }
+
+    cfg = CITIES.get(city, {})
+    tz_name = cfg.get("tz", "UTC")
+    station = cfg.get("primary_station", "")
+    is_c = cfg.get("temperature_unit", "fahrenheit") == "celsius"
+    temp_col = "temp_c" if is_c else "temp_f"
+
+    if not station:
+        base["excluded"] = True
+        return base
+
+    # Targeted NO guard: only >= min_entry
+    if entry_price < min_entry:
+        base["excluded"] = True
+        return base
+
+    bounds = parse_bucket_bounds(bucket, city)
+    if bounds is None:
+        base["excluded"] = True
+        return base
+
+    bucket_lo, bucket_hi = bounds
+
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        base["excluded"] = True
+        return base
+
+    guard_start = max(model.guard_start_hour(city), floor_hour)
+
+    # Get station obs for this date
+    obs_rows = conn_w.execute(
+        f"""SELECT obs_time, {temp_col} as temp FROM station_obs_hourly
+            WHERE station=? AND {temp_col} IS NOT NULL
+            AND date(obs_time) BETWEEN date(?, '-1 day') AND date(?, '+1 day')
+            ORDER BY obs_time""",
+        (station, mdate, mdate),
+    ).fetchall()
+
+    if not obs_rows:
+        base["excluded"] = True
+        return base
+
+    # Reconstruct running max hour by hour on market_date
+    running_max = float("-inf")
+    guard_fired = False
+    fire_hour = None
+    fire_p_hit = None
+    fire_exit_ev = None
+    fire_hold_ev = None
+    fire_price_source = None
+
+    for obs_time_str, temp in obs_rows:
+        try:
+            if "T" in str(obs_time_str):
+                dt = datetime.fromisoformat(str(obs_time_str).replace("Z", "+00:00"))
+            else:
+                dt = datetime.strptime(str(obs_time_str), "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone.utc
+                )
+            local_dt = dt.astimezone(tz)
+            if local_dt.strftime("%Y-%m-%d") != mdate:
+                continue
+
+            local_hour = local_dt.hour
+            running_max = max(running_max, temp)
+
+            # Only check guard after start hour
+            if local_hour < guard_start:
+                continue
+
+            if guard_fired:
+                continue  # Already decided
+
+            p_hit = model.p_bucket_hit(running_max, bucket_lo, bucket_hi, city, local_hour)
+
+            # Get executable price at this hour
+            bbo = _get_bbo_at_hour(conn_t, city, bucket, mdate, local_hour, tz)
+            if bbo is None:
+                bbo = _get_snapshot_at_hour(conn_mts, city, bucket, mdate, local_hour, tz)
+            if bbo is None:
+                continue  # No price data at this hour
+
+            exit_ev, hold_ev = _compute_evs(p_hit, entry_price, bbo["yes_ask"], side)
+
+            if exit_ev > hold_ev + ev_margin:
+                guard_fired = True
+                fire_hour = local_hour
+                fire_p_hit = p_hit
+                fire_exit_ev = exit_ev
+                fire_hold_ev = hold_ev
+                fire_price_source = bbo["source"]
+
+        except Exception:
+            continue
+
+    was_winner = actual_pnl > 0
+
+    # If guard fired: compute what we'd have gotten vs what we actually got
+    if guard_fired:
+        # Guard exit P&L: exit_ev per share × shares
+        guard_pnl = fire_exit_ev * (shares if shares else cost_basis / max(entry_price, 0.01))
+    else:
+        guard_pnl = actual_pnl  # No change — held to resolution
+
+    return {
+        "id": pos_id,
+        "city": city,
+        "date": mdate,
+        "bucket": bucket,
+        "entry_price": entry_price,
+        "actual_pnl": actual_pnl,
+        "guard_pnl": guard_pnl,
+        "guard_fired": guard_fired,
+        "was_winner": was_winner,
+        "fire_hour": fire_hour,
+        "fire_p_hit": fire_p_hit,
+        "fire_exit_ev": fire_exit_ev,
+        "fire_hold_ev": fire_hold_ev,
+        "fire_source": fire_price_source,
+        "exit_strategy": exit_strat,
+        "shares": shares,
+        "excluded": False,
+    }
+
+
 def run_backtest(city_filter: str | None = None, verbose: bool = False):
     """Run false positive backtest on all resolved NO positions."""
     model = ExceedanceModel.from_db()
@@ -223,162 +415,35 @@ def run_backtest(city_filter: str | None = None, verbose: bool = False):
     skipped_no_bucket = 0
 
     for pos in positions:
-        (
-            pos_id,
-            city,
-            mdate,
-            bucket,
-            side,
-            entry_price,
-            actual_pnl,
-            exit_strat,
-            shares,
-            cost_basis,
-        ) = pos
-
-        cfg = CITIES.get(city, {})
-        tz_name = cfg.get("tz", "UTC")
-        station = cfg.get("primary_station", "")
-        is_c = cfg.get("temperature_unit", "fahrenheit") == "celsius"
-        temp_col = "temp_c" if is_c else "temp_f"
-
-        if not station:
-            skipped_no_obs += 1
-            continue
-
-        # Targeted NO guard: only >= 60c entry
-        if entry_price < GUARD_MIN_ENTRY_PRICE:
-            results.append(
-                {
-                    "id": pos_id,
-                    "city": city,
-                    "date": mdate,
-                    "bucket": bucket,
-                    "entry_price": entry_price,
-                    "actual_pnl": actual_pnl,
-                    "guard_pnl": actual_pnl,
-                    "guard_fired": False,
-                    "was_winner": actual_pnl > 0,
-                    "fire_hour": None,
-                    "fire_p_hit": None,
-                    "fire_exit_ev": None,
-                    "fire_hold_ev": None,
-                    "fire_source": None,
-                    "exit_strategy": exit_strat,
-                    "excluded": True,
-                }
-            )
-            continue
-
-        bounds = parse_bucket_bounds(bucket, city)
-        if bounds is None:
-            skipped_no_bucket += 1
-            continue
-
-        bucket_lo, bucket_hi = bounds
-
-        try:
-            tz = ZoneInfo(tz_name)
-        except Exception:
-            skipped_no_obs += 1
-            continue
-
-        guard_start = max(model.guard_start_hour(city), GUARD_FLOOR_HOUR)
-
-        # Get station obs for this date
-        obs_rows = conn_w.execute(
-            f"""SELECT obs_time, {temp_col} as temp FROM station_obs_hourly
-                WHERE station=? AND {temp_col} IS NOT NULL
-                AND date(obs_time) BETWEEN date(?, '-1 day') AND date(?, '+1 day')
-                ORDER BY obs_time""",
-            (station, mdate, mdate),
-        ).fetchall()
-
-        if not obs_rows:
-            skipped_no_obs += 1
-            continue
-
-        # Reconstruct running max hour by hour on market_date
-        running_max = float("-inf")
-        guard_fired = False
-        fire_hour = None
-        fire_p_hit = None
-        fire_exit_ev = None
-        fire_hold_ev = None
-        fire_price_source = None
-
-        for obs_time_str, temp in obs_rows:
-            try:
-                if "T" in str(obs_time_str):
-                    dt = datetime.fromisoformat(str(obs_time_str).replace("Z", "+00:00"))
-                else:
-                    dt = datetime.strptime(str(obs_time_str), "%Y-%m-%d %H:%M:%S").replace(
-                        tzinfo=timezone.utc
-                    )
-                local_dt = dt.astimezone(tz)
-                if local_dt.strftime("%Y-%m-%d") != mdate:
-                    continue
-
-                local_hour = local_dt.hour
-                running_max = max(running_max, temp)
-
-                # Only check guard after start hour
-                if local_hour < guard_start:
-                    continue
-
-                if guard_fired:
-                    continue  # Already decided
-
-                p_hit = model.p_bucket_hit(running_max, bucket_lo, bucket_hi, city, local_hour)
-
-                # Get executable price at this hour
-                bbo = _get_bbo_at_hour(conn_t, city, bucket, mdate, local_hour, tz)
-                if bbo is None:
-                    bbo = _get_snapshot_at_hour(conn_mts, city, bucket, mdate, local_hour, tz)
-                if bbo is None:
-                    continue  # No price data at this hour
-
-                exit_ev, hold_ev = _compute_evs(p_hit, entry_price, bbo["yes_ask"], side)
-
-                if exit_ev > hold_ev:
-                    guard_fired = True
-                    fire_hour = local_hour
-                    fire_p_hit = p_hit
-                    fire_exit_ev = exit_ev
-                    fire_hold_ev = hold_ev
-                    fire_price_source = bbo["source"]
-
-            except Exception:
-                continue
-
-        was_winner = actual_pnl > 0
-
-        # If guard fired: compute what we'd have gotten vs what we actually got
-        if guard_fired:
-            # Guard exit P&L: exit_ev per share × shares
-            guard_pnl = fire_exit_ev * (shares if shares else cost_basis / max(entry_price, 0.01))
-        else:
-            guard_pnl = actual_pnl  # No change — held to resolution
-
-        results.append(
-            {
-                "id": pos_id,
-                "city": city,
-                "date": mdate,
-                "bucket": bucket,
-                "entry_price": entry_price,
-                "actual_pnl": actual_pnl,
-                "guard_pnl": guard_pnl,
-                "guard_fired": guard_fired,
-                "was_winner": was_winner,
-                "fire_hour": fire_hour,
-                "fire_p_hit": fire_p_hit,
-                "fire_exit_ev": fire_exit_ev,
-                "fire_hold_ev": fire_hold_ev,
-                "fire_source": fire_price_source,
-                "exit_strategy": exit_strat,
-            }
+        r = _replay_position(
+            pos,
+            model,
+            conn_w,
+            conn_t,
+            conn_mts,
+            ev_margin=0.0,  # No margin — raw replay
+            min_entry=GUARD_MIN_ENTRY_PRICE,
+            floor_hour=GUARD_FLOOR_HOUR,
         )
+        # Track skip reasons for reporting (check exclusion cause)
+        if r["excluded"]:
+            cfg = CITIES.get(r["city"], {})
+            station = cfg.get("primary_station", "")
+            if not station:
+                skipped_no_obs += 1
+                continue
+            if r["entry_price"] < GUARD_MIN_ENTRY_PRICE:
+                # This is a below-threshold exclusion, keep in results
+                results.append(r)
+                continue
+            bounds = parse_bucket_bounds(r["bucket"], r["city"])
+            if bounds is None:
+                skipped_no_bucket += 1
+                continue
+            # Other exclusion (no obs data, bad tz)
+            skipped_no_obs += 1
+            continue
+        results.append(r)
 
     conn_t.close()
     conn_w.close()
@@ -618,10 +683,204 @@ def run_backtest(city_filter: str | None = None, verbose: bool = False):
     return all_pass
 
 
+def run_param_sweep(city_filter: str | None = None):
+    """Sweep ev_margin × min_entry × floor_hour grid on post-epoch positions.
+
+    Prints a formatted table with PF, Sharpe, fire rate, delta, and stability
+    for every parameter combination, then highlights the best combo.
+    """
+    model = ExceedanceModel.from_db()
+    conn_t = get_conn("trading")
+    conn_w = get_conn("weather")
+    conn_mts = get_conn("market")
+
+    # Load post-epoch resolved NO positions
+    query = """
+        SELECT p.id, p.city, p.market_date, p.bucket, p.side,
+               p.entry_price, p.pnl, p.exit_strategy, p.shares, p.cost_basis
+        FROM v2_positions p
+        WHERE p.status='closed' AND p.mode='dry' AND p.side='NO'
+        AND p.pnl IS NOT NULL
+        AND p.market_date >= '2026-04-07'
+    """
+    params = []
+    if city_filter:
+        query += " AND p.city=?"
+        params.append(city_filter)
+    query += " ORDER BY p.market_date"
+
+    positions = conn_t.execute(query, params).fetchall()
+    logger.info("Post-epoch resolved NO positions: %d", len(positions))
+    if not positions:
+        print("No post-epoch positions found. Nothing to sweep.")
+        conn_t.close()
+        conn_w.close()
+        conn_mts.close()
+        return
+
+    # Parameter grid
+    margins = [0.0, 0.005, 0.01, 0.015, 0.02, 0.025, 0.03]
+    min_entries = [0.50, 0.60, 0.70]
+    floor_hours = [12, 14, 15]
+
+    # Header
+    print("\n" + "=" * 120)
+    print("RUNNING MAX GUARD — PARAMETER SWEEP (post-epoch >= 2026-04-07)")
+    print("=" * 120)
+    print(f"Positions: {len(positions)}  |  City filter: {city_filter or 'ALL'}")
+    print(
+        f"Grid: {len(margins)} margins x {len(min_entries)} min_entries x {len(floor_hours)} floor_hours"
+        f" = {len(margins) * len(min_entries) * len(floor_hours)} combos"
+    )
+
+    header = (
+        f"{'margin':>7s}  {'min_ent':>7s}  {'floor':>5s}  "
+        f"{'hold_pf':>7s}  {'guard_pf':>8s}  "
+        f"{'hold_pnl':>9s}  {'guard_pnl':>9s}  {'delta':>8s}  "
+        f"{'fires':>5s}  {'rate':>6s}  {'sharpe':>7s}  {'stab%':>6s}"
+    )
+    print("\n" + header)
+    print("-" * len(header))
+
+    best_combo = None
+    best_guard_pf = float("-inf")
+    sweep_rows = []
+
+    for margin in margins:
+        for min_entry in min_entries:
+            for floor_hour in floor_hours:
+                # Replay all positions with this param combo
+                results = []
+                for pos in positions:
+                    r = _replay_position(
+                        pos,
+                        model,
+                        conn_w,
+                        conn_t,
+                        conn_mts,
+                        ev_margin=margin,
+                        min_entry=min_entry,
+                        floor_hour=floor_hour,
+                    )
+                    results.append(r)
+
+                in_scope = [r for r in results if not r["excluded"]]
+                if not in_scope:
+                    continue
+
+                # Hold P&L and Guard P&L
+                hold_pnl = sum(r["actual_pnl"] for r in in_scope)
+                guard_pnl = sum(r["guard_pnl"] for r in in_scope)
+                delta = guard_pnl - hold_pnl
+
+                # PF: gross_win / gross_loss
+                hold_wins = sum(r["actual_pnl"] for r in in_scope if r["actual_pnl"] > 0)
+                hold_losses = abs(sum(r["actual_pnl"] for r in in_scope if r["actual_pnl"] < 0))
+                hold_pf = hold_wins / max(hold_losses, 0.01)
+
+                guard_wins = sum(r["guard_pnl"] for r in in_scope if r["guard_pnl"] > 0)
+                guard_losses = abs(sum(r["guard_pnl"] for r in in_scope if r["guard_pnl"] < 0))
+                guard_pf = guard_wins / max(guard_losses, 0.01)
+
+                # Fire count and rate
+                fired = [r for r in in_scope if r["guard_fired"]]
+                fire_count = len(fired)
+                fire_rate = fire_count / max(len(in_scope), 1)
+
+                # Daily Sharpe (annualized)
+                daily_pnl = defaultdict(float)
+                for r in in_scope:
+                    daily_pnl[r["date"]] += r["guard_pnl"]
+                daily_values = list(daily_pnl.values())
+                if len(daily_values) >= 2:
+                    daily_arr = np.array(daily_values)
+                    sharpe = (np.mean(daily_arr) / max(np.std(daily_arr, ddof=1), 1e-9)) * np.sqrt(
+                        365
+                    )
+                else:
+                    sharpe = 0.0
+
+                # Per-date stability: of dates where guard fired, % with positive delta
+                by_date = defaultdict(lambda: {"actual": 0.0, "guard": 0.0, "fires": 0})
+                for r in in_scope:
+                    by_date[r["date"]]["actual"] += r["actual_pnl"]
+                    by_date[r["date"]]["guard"] += r["guard_pnl"]
+                    if r["guard_fired"]:
+                        by_date[r["date"]]["fires"] += 1
+
+                active_dates = {d: v for d, v in by_date.items() if v["fires"] > 0}
+                active_positive = sum(
+                    1 for v in active_dates.values() if v["guard"] - v["actual"] > 0
+                )
+                stability = (
+                    active_positive / max(len(active_dates), 1) * 100 if active_dates else 0.0
+                )
+
+                # Track best (highest guard_pf with >= 5 fires)
+                is_best = False
+                if fire_count >= 5 and guard_pf > best_guard_pf:
+                    best_guard_pf = guard_pf
+                    best_combo = {
+                        "margin": margin,
+                        "min_entry": min_entry,
+                        "floor_hour": floor_hour,
+                        "hold_pf": hold_pf,
+                        "guard_pf": guard_pf,
+                        "hold_pnl": hold_pnl,
+                        "guard_pnl": guard_pnl,
+                        "delta": delta,
+                        "fire_count": fire_count,
+                        "fire_rate": fire_rate,
+                        "sharpe": sharpe,
+                        "stability": stability,
+                    }
+                    is_best = True
+
+                tag = " <<<" if is_best else ""
+                row = (
+                    f"{margin:>7.3f}  {min_entry:>7.2f}  {floor_hour:>5d}  "
+                    f"{hold_pf:>7.2f}  {guard_pf:>8.2f}  "
+                    f"${hold_pnl:>8.2f}  ${guard_pnl:>8.2f}  ${delta:>+7.2f}  "
+                    f"{fire_count:>5d}  {fire_rate:>5.1%}  {sharpe:>7.2f}  {stability:>5.0f}%"
+                    f"{tag}"
+                )
+                print(row)
+                sweep_rows.append(row)
+
+    print("-" * len(header))
+
+    # Best summary
+    if best_combo:
+        bc = best_combo
+        print("\nBEST COMBO (highest guard_pf with >= 5 fires):")
+        print(
+            f"  margin={bc['margin']:.3f}  min_entry={bc['min_entry']:.2f}  "
+            f"floor_hour={bc['floor_hour']}"
+        )
+        print(
+            f"  Guard PF={bc['guard_pf']:.2f}  Hold PF={bc['hold_pf']:.2f}  "
+            f"Delta=${bc['delta']:+.2f}"
+        )
+        print(
+            f"  Fires={bc['fire_count']}  Rate={bc['fire_rate']:.1%}  "
+            f"Sharpe={bc['sharpe']:.2f}  Stability={bc['stability']:.0f}%"
+        )
+    else:
+        print("\nNo combo achieved >= 5 fires. Consider widening the grid.")
+
+    conn_t.close()
+    conn_w.close()
+    conn_mts.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Running Max Guard Backtest")
     parser.add_argument("--city", help="Filter to single city")
     parser.add_argument("--verbose", "-v", action="store_true", help="Show per-date detail")
+    parser.add_argument("--sweep", action="store_true", help="Run parameter sweep grid")
     args = parser.parse_args()
 
-    run_backtest(city_filter=args.city, verbose=args.verbose)
+    if args.sweep:
+        run_param_sweep(city_filter=args.city)
+    else:
+        run_backtest(city_filter=args.city, verbose=args.verbose)

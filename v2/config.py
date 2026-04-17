@@ -27,6 +27,12 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_csv_set(name: str, default: str) -> set[str]:
+    """Parse a comma-separated env var into a normalized string set."""
+    raw = os.environ.get(name, default)
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
 # ── Redis key schema (prefix: "pm:" for polymarket) ──────────────────
 
 # HASH keys — structured state
@@ -95,14 +101,16 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # equal-weight 10-city book.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
 _DEFAULT_LIVE_ALLOCATIONS = {
-    "Taipei": 0.15,  # post-epoch core
-    "Istanbul": 0.15,  # post-epoch core
-    "Shenzhen": 0.15,  # add core
-    "Singapore": 0.125,  # add standard
-    "Wuhan": 0.125,  # keep standard
-    "Sao Paulo": 0.10,  # add small
-    "Ankara": 0.10,  # add small
-    "Seoul": 0.10,  # add small / lowest-confidence slot
+    "Singapore": 0.14,  # PF 4.42, Sharpe 9.4 — top non-lotto
+    "Jakarta": 0.12,  # PF 3.61, Sharpe 9.5 — added Apr 17
+    "Taipei": 0.12,  # PF 1.99, Sharpe 9.4 — lotto engine
+    "Sao Paulo": 0.11,  # PF 2.18, Sharpe 8.4
+    "Chongqing": 0.10,  # PF 2.24, Sharpe 7.0 — added Apr 17
+    "Seoul": 0.10,  # PF 1.81, Sharpe 6.1
+    "Chengdu": 0.09,  # PF 1.71, Sharpe 6.3 — added Apr 17
+    "Shenzhen": 0.08,  # PF 1.56, Sharpe 3.5
+    "Ankara": 0.07,  # PF 1.34, Sharpe 4.4
+    "Istanbul": 0.07,  # PF 1.29, Sharpe 3.6
 }
 _DEFAULT_LIVE_CITIES = set(_DEFAULT_LIVE_ALLOCATIONS)
 V2_LIVE_CITIES: set[str] = (
@@ -121,10 +129,28 @@ V2_LIVE_ALLOCATIONS: dict[str, float] = (
 V2_LIVE_MAX_LEAD_HOURS = int(os.environ.get("V2_LIVE_MAX_LEAD_HOURS", "36"))
 
 # ── TP execution toggle ───────────────────────────────────────────
-# When False: ExitMonitor still tracks activations + trail_peak (shadow data)
-# but does NOT execute partial sells. Positions hold to binary resolution.
-# Backtest evidence: hold beats TP by 8x on binary markets ($30.6K vs $3.9K).
-TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "false").lower() == "true"
+# When True: ExitMonitor submits tracked SELL orders through OMS on TP trigger.
+# YES lotto only (3x/15%/75%). Shadow-validated: hold PF 2.56 → TP PF 3.78.
+# H2 plumbing verified Apr 17 (1 dry tracked SELL filled end-to-end).
+TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "true").lower() == "true"
+
+# H19: segment gate for TP exits. Both live and dry modes use this set to
+# restrict which exit strategies are eligible for tracked TP sells.
+# YES lotto only — NO TP hurts (-$862 in shadow). Do NOT add no_* segments.
+TP_SHADOW_EXECUTE_ENABLED = os.environ.get("V2_TP_SHADOW_EXECUTE_ENABLED", "true").lower() == "true"
+TP_SHADOW_EXECUTE_SEGMENTS = _env_csv_set(
+    "V2_TP_SHADOW_EXECUTE_SEGMENTS",
+    "yes_lotto,yes_lotto_tail",
+)
+# Safety: warn if NO-side segments are configured (they destroy value)
+_NO_SIDE_SEGMENTS = {"no_core", "no_expensive", "safety"}
+if TP_SHADOW_EXECUTE_SEGMENTS & _NO_SIDE_SEGMENTS:
+    import logging as _log
+
+    _log.getLogger(__name__).warning(
+        "TP_SHADOW_EXECUTE_SEGMENTS contains NO-side segments %s — NO TP sells are harmful (-$862 in shadow)",
+        TP_SHADOW_EXECUTE_SEGMENTS & _NO_SIDE_SEGMENTS,
+    )
 
 # ── XGB training toggle ──────────────────────────────────────────────
 # When False: skip XGB weekly retrain + daily warm-start entirely.
@@ -164,9 +190,15 @@ WS_HEARTBEAT = 30  # Ping interval
 # Shadow mode until OOS sample clears 70% active-date gate.
 GUARD_SHADOW = os.environ.get("V2_GUARD_SHADOW", "true").lower() == "true"
 GUARD_MIN_ENTRY_PRICE = 0.60  # Only guard NO positions >= 60c entry
-GUARD_FLOOR_HOUR = 12  # Hard floor: never fire before 12h local
+GUARD_FLOOR_HOUR = _env_int(
+    "V2_GUARD_FLOOR_HOUR", 15
+)  # Raised from 12→15: per-date stability 64%→89% in param sweep
 GUARD_EV_MARGIN = 0.030  # Fitted from replay — exit_ev must exceed hold_ev by this
 GUARD_EXIT_SLIPPAGE = 0.02  # 2% assumed slippage on guard exit sells
+# Minimum p_bucket_hit to fire the guard. Eliminates low-confidence exits.
+# Analysis on 784 post-epoch NO positions: p_hit < 30% = 100% false positive (0 TP, 27 FP).
+# At 0.30: keeps all 20 TP, eliminates 27 FP, precision 32% → 56%, P&L +$22.
+GUARD_MIN_P_HIT = _env_float("V2_GUARD_MIN_P_HIT", 0.30)
 GUARD_OBS_MAX_AGE_S = 7200  # Skip guard if Redis obs > 2h stale
 
 # ── Story 14: INTL OLS NO runtime guardrails ─────────────────────────
@@ -208,6 +240,17 @@ MODEL_AUDIT_MIN_PANEL_MODELS = max(1, _env_int("V2_MODEL_AUDIT_MIN_PANEL_MODELS"
 MODEL_AUDIT_PANEL_P95_MAX_C = _env_float("V2_MODEL_AUDIT_PANEL_P95_MAX_C", 3.0)
 MODEL_AUDIT_PANEL_P95_MAX_F = _env_float("V2_MODEL_AUDIT_PANEL_P95_MAX_F", 5.0)
 MODEL_AUDIT_PANEL_OVER_BLOCK_MAX_PCT = _env_float("V2_MODEL_AUDIT_PANEL_OVER_BLOCK_MAX_PCT", 40.0)
+
+# ── Story 21: constrained ridge alpha selector ─────────────────────
+# Use the most regularized alpha inside an admissible walk-forward MSE band.
+# Global fits require more folds than per-lead fits because per-lead samples are smaller.
+RIDGE_SELECTOR_GLOBAL_MIN_FOLDS = max(1, _env_int("V2_RIDGE_SELECTOR_GLOBAL_MIN_FOLDS", 5))
+RIDGE_SELECTOR_PER_LEAD_MIN_FOLDS = max(1, _env_int("V2_RIDGE_SELECTOR_PER_LEAD_MIN_FOLDS", 3))
+RIDGE_SELECTOR_GLOBAL_MIN_REL_MSE = _env_float("V2_RIDGE_SELECTOR_GLOBAL_MIN_REL_MSE", 0.01)
+RIDGE_SELECTOR_GLOBAL_MAX_REL_MSE = _env_float("V2_RIDGE_SELECTOR_GLOBAL_MAX_REL_MSE", 0.03)
+RIDGE_SELECTOR_PER_LEAD_MIN_REL_MSE = _env_float("V2_RIDGE_SELECTOR_PER_LEAD_MIN_REL_MSE", 0.02)
+RIDGE_SELECTOR_PER_LEAD_MAX_REL_MSE = _env_float("V2_RIDGE_SELECTOR_PER_LEAD_MAX_REL_MSE", 0.05)
+RIDGE_SELECTOR_STDERR_MULTIPLIER = _env_float("V2_RIDGE_SELECTOR_STDERR_MULTIPLIER", 1.0)
 
 # ── Polymarket CLOB websocket ────────────────────────────────────────
 

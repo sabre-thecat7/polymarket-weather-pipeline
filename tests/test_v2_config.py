@@ -15,14 +15,16 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     cfg = _reload_v2_config()
 
     expected = {
-        "Taipei": 0.15,
-        "Istanbul": 0.15,
-        "Shenzhen": 0.15,
-        "Singapore": 0.125,
-        "Wuhan": 0.125,
-        "Sao Paulo": 0.10,
-        "Ankara": 0.10,
+        "Singapore": 0.14,
+        "Jakarta": 0.12,
+        "Taipei": 0.12,
+        "Sao Paulo": 0.11,
+        "Chongqing": 0.10,
         "Seoul": 0.10,
+        "Chengdu": 0.09,
+        "Shenzhen": 0.08,
+        "Ankara": 0.07,
+        "Istanbul": 0.07,
     }
     assert cfg.V2_LIVE_CITIES == set(expected)
     assert cfg.V2_LIVE_ALLOCATIONS == expected
@@ -81,6 +83,36 @@ def test_story16_model_audit_config_defaults_and_overrides(monkeypatch):
     assert cfg.MODEL_AUDIT_PANEL_P95_MAX_C == pytest.approx(2.8)
     assert cfg.MODEL_AUDIT_PANEL_P95_MAX_F == pytest.approx(5.2)
     assert cfg.MODEL_AUDIT_PANEL_OVER_BLOCK_MAX_PCT == pytest.approx(30)
+
+
+def test_story21_ridge_selector_config_defaults_and_overrides(monkeypatch):
+    monkeypatch.setenv("V2_RIDGE_SELECTOR_GLOBAL_MIN_FOLDS", "6")
+    monkeypatch.setenv("V2_RIDGE_SELECTOR_PER_LEAD_MIN_FOLDS", "4")
+    monkeypatch.setenv("V2_RIDGE_SELECTOR_GLOBAL_MIN_REL_MSE", "0.015")
+    monkeypatch.setenv("V2_RIDGE_SELECTOR_GLOBAL_MAX_REL_MSE", "0.04")
+    monkeypatch.setenv("V2_RIDGE_SELECTOR_PER_LEAD_MIN_REL_MSE", "0.03")
+    monkeypatch.setenv("V2_RIDGE_SELECTOR_PER_LEAD_MAX_REL_MSE", "0.06")
+    monkeypatch.setenv("V2_RIDGE_SELECTOR_STDERR_MULTIPLIER", "1.5")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.RIDGE_SELECTOR_GLOBAL_MIN_FOLDS == 6
+    assert cfg.RIDGE_SELECTOR_PER_LEAD_MIN_FOLDS == 4
+    assert cfg.RIDGE_SELECTOR_GLOBAL_MIN_REL_MSE == pytest.approx(0.015)
+    assert cfg.RIDGE_SELECTOR_GLOBAL_MAX_REL_MSE == pytest.approx(0.04)
+    assert cfg.RIDGE_SELECTOR_PER_LEAD_MIN_REL_MSE == pytest.approx(0.03)
+    assert cfg.RIDGE_SELECTOR_PER_LEAD_MAX_REL_MSE == pytest.approx(0.06)
+    assert cfg.RIDGE_SELECTOR_STDERR_MULTIPLIER == pytest.approx(1.5)
+
+
+def test_h19_shadow_tp_config_defaults_and_overrides(monkeypatch):
+    monkeypatch.setenv("V2_TP_SHADOW_EXECUTE_ENABLED", "false")
+    monkeypatch.setenv("V2_TP_SHADOW_EXECUTE_SEGMENTS", "yes_lotto,yes_edge_5_plus")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.TP_SHADOW_EXECUTE_ENABLED is False
+    assert cfg.TP_SHADOW_EXECUTE_SEGMENTS == {"yes_lotto", "yes_edge_5_plus"}
 
 
 def test_story17_morning_reeval_config_defaults_and_overrides(monkeypatch):

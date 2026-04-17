@@ -4,6 +4,115 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-17e] — Reconcile SELL Fix + Stale Docs Cleanup
+
+### Startup reconcile SELL fill handling hardened (real money path)
+- `v2/main.py`: Fixed v2_fills INSERT using wrong column names (`shares`→`shares_filled`, `price`→`fill_price`, `cumulative_shares`→`cumulative_filled`, `ts`→`fill_ts`). Would have crashed on every fill recovery.
+- `v2/main.py`: Fill row + order status now committed ONLY after position update succeeds. On failure, nothing is committed — order stays retryable on next restart. Eliminates orphaned fill rows and half-state commits.
+- `v2/main.py`: Delta query uses `MAX(cumulative_filled)` instead of `SUM(shares_filled)` to match OMS fill_monitor pattern.
+- `v2/main.py`: When delta=0 (fill already recorded), order status is updated to correct value without re-calling apply_exit_fill. Eliminates over-deduction risk on retry.
+- `v2/main.py`: Partial fill support — `size_matched < order_shares` → status `'partial'`.
+- `v2/main.py`: Fixed error log messages printing `row[7]` (size_usd) instead of `row[14]` (status).
+- `v2/main.py`: Non-live stale cleanup now includes `'partial'` status.
+- `static/dashboard.html`: `refreshAll()` now calls `loadHealth()` and `loadOpsMetrics()` on mode switch.
+- `tests/test_startup_reconcile.py`: v2_fills fixture schema matches real OMS schema.
+
+### Stale documentation cleaned up
+- `docs/STRATEGY_AND_GO_LIVE.md`: 6 updates — 10-city set, TP live, sigma removed from sizing, known limitations.
+- `docs/STORIES.md`: Story 15 marked "done (superseded by Story 21)".
+- `docs/TODO.md`: Historical snapshot notes on stale sections.
+
+### Verification
+- Regression: 110 passed, 0 failed. V2 restarted, no errors.
+
+## [2026-04-17d] — 10-Agent Audit Fixes
+
+### Critical fixes from 10-agent code audit
+- `v2/position_manager.py`: `check_trailing_exits()` was missing `return exits` — batch TP exit events were always `None`. Fixed.
+- `v2/position_manager.py`: `_should_execute_trailing_exit()` now checks `TP_EXECUTE_SELLS` as master kill switch for BOTH live and dry modes (dry was ignoring it).
+- `v2/main.py`: `position_lifecycle_dry` task now has a `task_factories` entry — prevents crash-to-shutdown when dry lifecycle encounters an exception.
+- `v2/oms.py`: BUY dedup index `idx_v2_orders_dedup` now excludes SELL orders via `COALESCE(order_action, 'BUY') != 'SELL'` — prevents active SELL from blocking new BUY entries.
+- `dashboard_v2_api.py`: `tp_trigger` no longer hardcodes 0.85 pullback — uses actual `pos["tp_pullback"]` from DB.
+
+### Non-blocking items identified (deferred)
+- `v2/main.py`: startup reconcile commits SELL fill status before confirming `apply_exit_fill` success — should rollback on failure.
+- `v2/main.py`: `_cleanup_stale_orders` missing `partial` from stale statuses for non-live orders.
+- `static/dashboard.html`: `loadHealth()` not called in `refreshAll()` — health banner stale for up to 30s after mode switch.
+- `v2/oms.py`: dry-mode exit skips `transition()` state validation (NEW → FILLED directly) — cosmetic inconsistency.
+
+### Verification
+- Core regression: 115 passed, 0 failed.
+- V2 + dashboard restarted with all fixes. Dedup index recreated on live DB.
+
+## [2026-04-17c] — Story 21 Constrained Selector + Cycle Reporting Closeout
+
+### Story 21 constrained ridge selector is complete
+- `models/bayesian_temp.py` now records per-alpha walk-forward frontier stats (mean MSE, stderr, fold count, eval rows) and applies an admissible-band selector for both global and per-lead fits.
+- Selector logic now enforces the dispatched-lead coefficient envelope during alpha selection and logs `WARNING` when no admissible alpha passes envelope checks (`admissible_band_fallback`).
+- If walk-forward selection is unavailable (for example, insufficient folds), trainer behavior is retain-last-good for that city (`selector_unavailable`) instead of publishing a heuristic fallback candidate.
+
+### Candidate-vs-published trainer-cycle reporting is complete
+- `v2/model_trainer.py` now emits per-cycle candidate-vs-published artifacts during the trainer run, including prior metrics, candidate best-vs-selected metrics, publish/retain status, retain reasons, live-city highlights, and Istanbul/Taipei watch rows.
+- Markdown report generation was corrected to write real newlines and explicitly render missing candidate values as `unavailable`.
+- Refreshed artifact example: `reports/story21_candidate_vs_published_20260417_045351.md`.
+
+### Validation and operational safety
+- Focused Story 21 regression passed: `tests/test_wave2.py::TestRidgeAlphaSelection tests/test_v2.py::TestModelTrainer tests/test_v2_config.py::test_story21_ridge_selector_config_defaults_and_overrides --override-ini addopts=''` -> **17 passed**.
+- Operational checks passed: `python -m scripts.validate_v2_execution --hours 24` PASS, `python -m scripts.validate_v2_collectors --hours 48` PASS, `python -m scripts.agents.code_audit --verbose` CLEAN.
+- Integration runner returned WARN-only (`74 pass, 18 warn, 0 fail`) from stale-data warnings.
+- Requested broad regression and direct e2e were executed; remaining failures were outside Story 21 scope (`tests/test_analytics.py`, `tests/test_bucket_calibrator.py`, `tests/test_intraday.py`, `tests/test_wave1.py`, and `tests/test_e2e.py` fixture/schema path).
+
+## [2026-04-17b] — Live City Expansion (10 cities) + H19 TP Live Enablement + Dashboard TP Visibility
+
+### Live city set expanded from 8 to 10
+- Dropped Wuhan (PF 1.10, marginal non-lotto performance, YES lottos were the drag).
+- Added Jakarta (PF 3.61, Sharpe 9.5), Chongqing (PF 2.24, Sharpe 7.0), Chengdu (PF 1.71, Sharpe 6.3).
+- Allocations reweighted by non-lotto PF/Sharpe: Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7%. Sum = 1.00.
+- All rankings based on post-epoch non-lotto data (entry >= 10c) to avoid lotto-inflated city selection.
+
+### H19 live TP sells enabled
+- `TP_EXECUTE_SELLS` flipped to `true` (default). YES lotto positions (3x activation, 15% pullback, 75% take) now submit tracked SELL orders through OMS on TP trigger.
+- H2 plumbing verified: 1 dry tracked SELL order created and filled end-to-end before enablement.
+- Shadow evidence: 82 YES lottos, 17 activations (21%), hold $1,515 PF 2.56 → TP $2,286 PF 3.78 (+$771 delta). 75% take is essential — 25% holdback preserves $1.00 binary upside.
+- NO positions remain excluded from TP (shadow showed -$862 damage on NO).
+- Sell orders are GTC limit orders at best_bid price — no market sweeping.
+- Prior H19 numbers (59 lottos, 88% activation, +$1,723) were from a buggy simulation that used pre-entry price data in `load_price_path()`.
+
+### Dashboard TP visibility for live mode
+- TP column now shows "ACTIVE" (yellow) for live mode instead of "SHADOW" for all modes.
+- KPI line shows "TP Live: N" when viewing live mode.
+- Exit strategy / closed positions view uses same mode-aware labels.
+
+### Operational
+- V2 restarted through launchd: 1 process, no errors, schema migration for H2 columns verified.
+- Dashboard restarted: live API reports $2,500 base bankroll, 47 open positions, PF 1.87.
+- Hourly cron monitoring for first live TP SELL fire.
+
+## [2026-04-17a] — H20 Sizing Fix + H2 Tracked TP Exit Plumbing + H19 Shadow Rollout
+
+### H20 remove-sigma-from-sizing is complete
+- `v2/signal_engine.py` no longer applies sigma as a second size penalty inside `_sizing_multiplier()`.
+- Sigma remains in model probability generation, so the probability-calibration gains stay intact while position sizing no longer double-counts uncertainty.
+- Added focused regression coverage in `tests/test_running_max_model.py` to lock the new sizing behavior.
+
+### H2 tracked TP exits are now wired end-to-end
+- `v2/oms.py` now persists tracked SELL exit metadata in `v2_orders` via `order_action`, `source_position_id`, and `exit_reason`, plus active-exit dedup and cumulative SELL-fill handling.
+- `v2/position_manager.py` no longer mutates positions at TP trigger time. It now submits tracked exit orders and only realizes P&L when SELL fills arrive.
+- `v2/main.py` startup reconcile now distinguishes BUY entry fills from SELL exit fills, routing recovered SELL fills back through `apply_exit_fill()` instead of creating new positions.
+- Added focused coverage in `tests/test_oms.py`, `tests/test_position_manager.py`, and `tests/test_startup_reconcile.py` for tracked exit creation, incremental SELL fills, and restart-aware SELL fill recovery.
+
+### H19 yes-lotto shadow rollout is now live on the dry tracked-exit path
+- `v2/config.py` now separates live TP execution from dry shadow execution, defaulting the shadow tracked-exit rollout to `yes_lotto` / `yes_lotto_tail` only while leaving `TP_EXECUTE_SELLS` as the live kill-switch.
+- `v2/position_manager.py` now gates tracked TP submissions by mode and segment so the dry sleeve exercises H19 without turning on live TP sells.
+- Partial TP fills now leave the remaining 25% on binary hold instead of re-arming another TP, matching the H19 thesis that the holdback preserves resolution upside.
+- `v2/exit_monitor.py` now skips any position with no active TP config, including post-TP holdbacks.
+- Added focused regression coverage in `tests/test_position_manager.py` and `tests/test_v2_config.py` for dry yes-lotto shadow exits, non-H19 segments staying shadow-only, post-TP holdback state, and H19 config parsing.
+
+### Verification and planning follow-through
+- Focused regression bundle passed: `tests/test_position_manager.py tests/test_v2_config.py tests/test_oms.py tests/test_startup_reconcile.py --no-cov` -> **83 passed**.
+- Execution smoke passed: `python -m scripts.validate_v2_execution --hours 24` reported no schema mismatches, no order/position orphans, and no TP lifecycle anomalies.
+- `docs/TODO.md` and `docs/STORIES.md` were refreshed to reflect that H19 shadow is now enabled while live TP sells remain gated behind the existing evidence checkpoints.
+
 ## [2026-04-15] — U12 Restart Recovery Complete + Scale-Up Gate Refresh
 
 ### U12 exact posted-order fingerprint recovery is complete

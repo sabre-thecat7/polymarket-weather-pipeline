@@ -1,8 +1,8 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: batch
 Started: 2026-04-11
-Last updated: 2026-04-16
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20 done. Story 4 blocked on shadow data. Story 15 in progress (validation pending — constrained selector replaces pure MSE). Story 19 contingent. Story 21 pending (constrained alpha selector + candidate reporting).
+Last updated: 2026-04-17
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21 done. Story 4 blocked on shadow data. Story 15 in progress (validation pending — constrained selector replaces pure MSE). Story 19 contingent. H20 sizing shipped, H2 tracked TP exit plumbing shipped, H19 live TP sells enabled Apr 17, live city set expanded to 10 (dropped Wuhan, added Jakarta/Chongqing/Chengdu).
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -12,6 +12,15 @@ Approved planning assumptions (2026-04-15):
 - XGB unavailable during NO confirmation -> fail open with WARNING
 - Divergence guardrail uses the latest forecast snapshot at or before signal time with a minimum of 5 models
 - RidgeCV retrain scope is all cities, but rollout remains staged and INTL-first in validation
+
+Validated batch follow-through (2026-04-17):
+- H20 shipped: sigma no longer reduces position size in `v2/signal_engine.py`; sigma remains in probability generation.
+- H2 shipped: TP exits now persist tracked SELL metadata, apply incremental SELL fills back onto positions, and recover SELL fills during startup reconcile. 1 dry tracked SELL verified end-to-end before live enablement.
+- H19 live: `TP_EXECUTE_SELLS=true` flipped Apr 17. YES lotto only (3x/15%/75%). GTC limit sells at best_bid. Shadow-validated: 82 lottos, 17 activations, hold PF 2.56 → TP PF 3.78 (+$771). NO excluded (TP hurts NO: -$862).
+- Live city expansion: 10 cities (dropped Wuhan PF 1.10, added Jakarta PF 3.61, Chongqing PF 2.24, Chengdu PF 1.71). All rankings on post-epoch non-lotto data.
+- Dashboard: TP column shows "ACTIVE" (yellow) for live mode, "SHADOW" for dry. KPI shows "TP Live: N".
+- Focused regression passed: 83 tests. V2 + dashboard restarted, API reports PF 1.87, 47 open positions.
+- Prior H19 numbers (59 lottos, 88% activation, +$1,723) were from a buggy simulation using pre-entry price data in `load_price_path()`. Corrected and documented in memory.
 
 ---
 
@@ -715,7 +724,7 @@ Docs updated: yes
 ---
 
 ## Story 15: RidgeCV Alpha Selection for All Cities
-Status: in-progress
+Status: done (superseded by Story 21)
 
 As the model training system, I want data-driven ridge alpha selection for every city so that sign-flip pathologies are reduced before new coefficients are published.
 
@@ -984,49 +993,68 @@ Docs updated: yes
 ---
 
 ## Story 21: Constrained Alpha Selector + Candidate-vs-Published Reporting
-Status: pending
+Status: done
 Priority: P1 model quality
 Mode: tight
 
 Note:
 - The current walk-forward CV selector minimizes MSE and picks alpha=0.1 for most cities.
-  This is too low — it produces unstable coefficients that the publish audit then blocks.
-  26→4 cities are blocked after Story 20, but the root cause (alpha too low) remains.
-- The fix: two-pass selection. First find the MSE-optimal region, then pick the most
-  regularized alpha within a tolerance band that ALSO passes the dispatched-lead audit
-  envelope (worst_eff, neg_ratio, sum_abs thresholds from Story 20 config).
-- This gives one standard for both selection and publishing instead of optimizing for MSE
-  first and cleaning up afterward.
-- Candidate-vs-published reporting closes the observability gap that caused confusion
-  between dry-run candidate artifacts and actual published model state.
+  Story 20 contains the tail, but low-alpha candidates still create unnecessary retain-last-good
+  publishes and coefficient-driven blocks.
+- Final publish safety remains the full Story 20 audit. Story 21 only constrains the selector on
+  coefficient stability; behavior-panel checks still run after fit and can still retain the prior
+  published model state.
+- The fix: bounded two-pass selection for both global and per-lead fits. For each alpha, compute
+  walk-forward fold MSE stats, define an admissible MSE band around the best alpha, then pick the
+  most regularized alpha inside that band that ALSO passes the dispatched-lead coefficient envelope
+  (worst_eff, neg_ratio, sum_abs thresholds from Story 20 config).
+- If no alpha inside the admissible band passes the coefficient envelope, choose the most
+  regularized alpha still inside the band, emit WARNING, and let the full Story 20 audit decide
+  whether to publish or retain.
+- Candidate-vs-published reporting closes the observability gap that caused confusion between
+  dry-run candidate artifacts and actual published model state. The report should cover all trained
+  cities, with live cities highlighted and Istanbul/Taipei explicitly flagged as watch items.
 
 As the model training system, I want a constrained alpha selector that jointly optimizes
 prediction accuracy and coefficient stability, plus per-cycle candidate-vs-published
-reporting, so that fewer healthy city models are blocked by the publish audit and model
-state changes are transparent per retrain cycle.
+reporting, so that fewer coefficient-driven candidate retrains are blocked by the publish
+audit and model state changes are transparent per retrain cycle.
 
 Acceptance criteria:
-- [ ] Alpha selector finds the best walk-forward MSE region, then selects the most regularized alpha within a configurable MSE tolerance band
-- [ ] Selected alpha must also pass the dispatched-lead audit envelope (worst_eff, neg_ratio, sum_abs from config)
-- [ ] If no alpha in the grid passes both MSE tolerance and audit envelope, the selector falls back to the most regularized alpha in the grid and logs WARNING
-- [ ] Per-cycle report shows for each live city: prior published metrics, candidate metrics, publish decision, retain reason if blocked
-- [ ] Report is generated alongside the trainer cycle, not as a separate script
-- [ ] Istanbul and Taipei are explicitly tracked in the report as watch items
-- [ ] Tests cover: MSE-tolerance band selection, audit-envelope constraint, fallback behavior, report generation
-- [ ] No expansion or allocation changes in this story
+- [x] Walk-forward selector records per-alpha mean fold MSE, MSE standard error, and fold count for both global and per-lead fits
+- [x] Alpha selector finds the best walk-forward MSE region, then selects the most regularized alpha within a configurable admissible MSE band
+- [x] Global and per-lead fits use the same selector logic but separate configurable admissible-band defaults because per-lead folds are noisier
+- [x] Selected alpha must also pass the dispatched-lead coefficient envelope (worst_eff, neg_ratio, sum_abs from config)
+- [x] If no alpha inside the admissible band passes the coefficient envelope, the selector falls back to the most regularized alpha still inside the admissible band and logs WARNING
+- [x] If walk-forward selection is unavailable or insufficient for a city, the trainer retains the last good published model state for that cycle; it does not publish a heuristic-fallback candidate
+- [x] Per-cycle report shows for each trained city: prior published metrics, candidate best-MSE metrics, candidate selected metrics, publish decision, retain reason if blocked, with live cities highlighted
+- [x] Report is generated alongside the trainer cycle, not as a separate script
+- [x] Istanbul and Taipei are explicitly tracked in the report as watch items
+- [x] Full Story 20 audit still runs after constrained selection and remains the final publish gate
+- [x] Tests cover: frontier-stat generation, admissible-band selection, audit-envelope constraint, band fallback behavior, selector-unavailable retain behavior, and report generation
+- [x] No expansion or allocation changes in this story
 
 Error handling:
-- Walk-forward CV fails for a city → WARNING + use heuristic alpha, log failure reason
-- No alpha passes both MSE + audit → WARNING + pick most regularized, document the tradeoff
+- Walk-forward selection fails or has insufficient folds for a city → WARNING + retain last good published model state for that cycle, log failure reason
+- No alpha inside the admissible band passes the coefficient envelope → WARNING + pick the most regularized alpha inside the band, document the tradeoff, then defer final publish to the full Story 20 audit
+- Full Story 20 audit fails after constrained selection → INFO/WARNING + retain last good published model state
 - Report generation fails → ERROR + do not block the retrain cycle itself
 - Candidate metrics unavailable → report shows "unavailable" rather than omitting the city
 
 ### Chunks:
-- [ ] Chunk 1: Implement constrained alpha selector in bayesian_temp.py — MSE tolerance band + audit envelope check
-- [ ] Chunk 2: Wire selector into trainer loop, verify alpha choices improve vs current
-- [ ] Chunk 3: Add candidate-vs-published per-cycle report in model_trainer.py
-- [ ] Chunk 4: Tests for selector, fallback, and report
-- [ ] Chunk 5: Verify on 1-2 trainer cycles — fewer blocks, stable live cities, Istanbul/Taipei tracked
+- [x] Chunk 1: Extend walk-forward selector outputs in bayesian_temp.py — per-alpha frontier stats, standard error, fold count
+- [x] Chunk 2: Implement constrained admissible-band selection for global and per-lead fits, with separate defaults and retain-last-good failure semantics
+- [x] Chunk 3: Wire selector into trainer flow and confirm full Story 20 audit remains the final publish gate
+- [x] Chunk 4: Add candidate-vs-published per-cycle report for all trained cities with live highlights and Istanbul/Taipei watch flags
+- [x] Chunk 5: Tests for selector, band fallback, retain behavior, and reporting
+- [x] Chunk 6: Verify on 1-2 trainer cycles — fewer coefficient-driven blocks, stable live cities, Istanbul/Taipei tracked
 
-E2e tests: trainer cycle observation (1-2 cycles)
-Docs updated: no
+Validation notes (2026-04-17):
+- Story 21 focused regression passed: `pytest tests/test_wave2.py::TestRidgeAlphaSelection tests/test_v2.py::TestModelTrainer tests/test_v2_config.py::test_story21_ridge_selector_config_defaults_and_overrides --override-ini addopts=''` -> **17 passed**.
+- Candidate-vs-published cycle artifact regenerated with fixed markdown/newline rendering and explicit unavailable fields: `reports/story21_candidate_vs_published_20260417_045351.md`.
+- Operational checks passed: `python -m scripts.validate_v2_execution --hours 24` PASS, `python -m scripts.validate_v2_collectors --hours 48` PASS, `python -m scripts.agents.code_audit --verbose` CLEAN.
+- Broader regression and direct e2e were executed per closeout request; remaining failures are outside Story 21 scope (`tests/test_analytics.py`, `tests/test_bucket_calibrator.py`, `tests/test_intraday.py`, `tests/test_wave1.py`, and `tests/test_e2e.py` fixture/schema path).
+- Integration suite returned WARN-only (`74 pass, 18 warn, 0 fail`) with stale-data warnings.
+
+E2e tests: trainer cycle observation complete (report artifacts on disk); direct e2e pytest executed with known unrelated fixture/schema failure in `tests/test_e2e.py`
+Docs updated: yes

@@ -31,10 +31,10 @@ Full plan: `~/.claude/plans/gleaming-hugging-ripple.md`
 ### Sizing Overlay (P3)
 
 - Calibration confidence: isotonic N → 1.0/0.75/0.50
-- Sigma confidence: tight σ → up, wide → down
 - XGB overlay (NO only): <5% → 1.1x, 5-10% → 0.85x (from current-cycle shadow, not DB)
 - Drawdown throttle: 5%→0.8x, 10%→0.5x, 15%→0.25x
 - All composited into single multiplier on every signal
+- Sigma removed from sizing Apr 17 (H20) — stays in probability generation only.
 
 ### Key Data-Driven Findings (Apr 11 analysis)
 
@@ -58,7 +58,7 @@ Full plan: `~/.claude/plans/gleaming-hugging-ripple.md`
 | Sigma calibration | Brier-optimal per (city, lead, source). OLS 57, XGB 28 calibrated (53% of signals use non-default multiplier). | **Live (Apr 8)** |
 | Isotonic calibration | OLS=74, XGB=59. Per-side (NO/YES/pooled) enabled. | Live |
 | Edge filters | MAX_EDGE=0.15 (sizing), HARD_REJECT=0.50, YES_CAP=0.20 | **Live (Apr 8)** |
-| Exit strategy | **Hold-to-binary** (`TP_EXECUTE_SELLS=False`) | Live |
+| Exit strategy | **YES lotto trailing TP live (3x/15%/75%), NO hold-to-binary** (`TP_EXECUTE_SELLS=true`, Apr 17) | Live |
 | TP shadow | ExitMonitor tracks activations/peaks, logs shadow events | Collecting |
 | Price resolution | Close winners at >=97% market price | Live |
 | SL | **REMOVED** — destroys value on binary markets | Removed |
@@ -70,10 +70,10 @@ Full plan: `~/.claude/plans/gleaming-hugging-ripple.md`
 | H2P cap | 36h trading, 60h D-2 shadow | Live |
 | Budget | 80% portfolio cap, $5K dry / $2.5K live bankroll, compounding | Live |
 | DB | 3-tier split: trading.db / weather.db / market_ts.db | Live |
-| Parallel dry OMS | Shadow simulation for all 44 cities alongside live 8. Same signal filters, same risk gate. | **Live (Apr 9)** |
+| Parallel dry OMS | Shadow simulation for all 44 cities alongside live 10. Same signal filters, same risk gate. | **Live (Apr 9)** |
 | OPS observability | ops_metrics (15min), ops_alerts (threshold alerting), pnl_daily snapshots. macOS + Telegram notifications. | **Live (Apr 9)** |
 | Order revalidation | TTL (6h live/12h dry), D-0 3pm cutoff, edge <3% cancel. 15-min cycle. | **Live (Apr 9)** |
-| Live cities | Reviewed 8-city weighted set is active in the running process after the Apr 15 launchd restart and same-day bankroll scale-up: Taipei, Istanbul, Shenzhen, Singapore, Wuhan, Sao Paulo, Ankara, Seoul with 15/15/15/12.5/12.5/10/10/10 weights at the $2.5K live bankroll | Verified Apr 15 |
+| Live cities | Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7% (10 cities, Apr 17) at the $2.5K live bankroll | Verified Apr 17 |
 
 ### Live Execution Rules
 
@@ -702,7 +702,7 @@ Hybrid informed MM -- quote idle buckets for spread capture, lean quotes on edge
 | Edge filters | DEPLOYED (HARD_REJECT 50%, YES cap 20%, sizing 15%) |
 | Sigma calibration | LIVE (29/44 cities, Brier -10.9% OLS, -17.0% XGB) |
 | Execution | GTC limit only (AggressiveTaker removed), PassiveLimit 30min timeout |
-| Trailing TP | Shadow (TP_EXECUTE_SELLS=False, hold-to-binary) |
+| Trailing TP | YES lotto TP live (3x/15%/75%), NO hold-to-binary (Apr 17) |
 | BBO history | ANALYZED (3M+ rows, avg spread 5.1c) |
 | Dry-run P&L | 194 closed, +$863, PF 1.85 (post-epoch Apr 7+) |
 | Live fills | 3 positions (Taipei 31°C, Taipei 32°C, Istanbul 8°C) |
@@ -746,7 +746,7 @@ Equal-weight 20% allocation. $100/city, $12.50/signal.
 
 - Fills can be lost during restart if fire-and-forget didn't persist clob_order_id
 - Workaround: `reconcile_live --fix` after every restart
-- TP sell orders untracked when TP_EXECUTE_SELLS enabled (currently disabled)
+- TP sell orders now tracked via H2 (order_action/source_position_id/exit_reason in v2_orders, Apr 17)
 - Weather markets are thin — passive limits may not fill (30min timeout then cancel)
 
 **Risk flag**: Expensive NO segment: 78% WR but only 3.2% ROI, PF 1.14. High win rate masks thin edge — fees and slippage could flip this negative live.

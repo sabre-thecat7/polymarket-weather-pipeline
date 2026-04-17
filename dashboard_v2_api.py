@@ -425,7 +425,8 @@ async def positions(mode: str = "dry"):
         rows = conn.execute(
             """SELECT p.id, p.order_id, p.city, p.market_date, p.bucket, p.side,
                       p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
-                      p.tp_activation, p.tp_activated, p.trail_peak, p.pnl,
+                      p.tp_activation, p.tp_pullback, p.tp_take_pct,
+                      p.tp_activated, p.trail_peak, p.pnl,
                       o.lead_hours, o.signal_source
             FROM v2_positions p
             LEFT JOIN v2_orders o ON o.id = p.order_id
@@ -435,7 +436,7 @@ async def positions(mode: str = "dry"):
             [mode, _epoch(mode)],
         ).fetchall()
 
-        positions = []
+        open_positions = []
         total_unrealized = 0
         for pos in rows:
             # Get current price from Redis
@@ -465,7 +466,7 @@ async def positions(mode: str = "dry"):
                 round(current_price * shares, 2) if current_price else round(pos["cost_basis"], 2)
             )
             lead = "D-0" if (pos["lead_hours"] or 0) < 12 else "D-1"
-            positions.append(
+            open_positions.append(
                 {
                     "id": pos["id"],
                     "city": pos["city"],
@@ -480,11 +481,22 @@ async def positions(mode: str = "dry"):
                     "unrealized_pnl": unrealized,
                     "pct_change": pct_change,
                     "exit_strategy": pos["exit_strategy"],
-                    "tp_activation": pos["tp_activation"],
+                    "tp_activation": float(pos["tp_activation"])
+                    if pos["tp_activation"] is not None
+                    else None,
+                    "tp_pullback": float(pos["tp_pullback"])
+                    if pos["tp_pullback"] is not None
+                    else None,
+                    "tp_take_pct": float(pos["tp_take_pct"])
+                    if pos["tp_take_pct"] is not None
+                    else None,
+                    "tp_activation_price": round(entry * float(pos["tp_activation"]), 3)
+                    if pos["tp_activation"] is not None
+                    else None,
                     "tp_activated": bool(pos["tp_activated"]),
                     "trail_peak": round(pos["trail_peak"], 3) if pos["trail_peak"] else None,
-                    "tp_trigger": round(pos["trail_peak"] * 0.85, 3)
-                    if pos["tp_activated"] and pos["trail_peak"]
+                    "tp_trigger": round(pos["trail_peak"] * (1 - float(pos["tp_pullback"])), 3)
+                    if pos["tp_activated"] and pos["trail_peak"] and pos["tp_pullback"]
                     else None,
                     "partial_pnl": round(pos["pnl"] or 0, 2),
                     "lead": lead,
@@ -492,13 +504,13 @@ async def positions(mode: str = "dry"):
                 }
             )
 
-        total_partial_tp = sum(p["partial_pnl"] for p in positions)
+        total_partial_tp = sum(p["partial_pnl"] for p in open_positions)
         return {
-            "positions": positions,
+            "positions": open_positions,
             "total_unrealized": round(total_unrealized, 2),
             "total_partial_tp": round(total_partial_tp, 2),
             "total_unrealized_incl_tp": round(total_unrealized + total_partial_tp, 2),
-            "count": len(positions),
+            "count": len(open_positions),
         }
     finally:
         conn.close()

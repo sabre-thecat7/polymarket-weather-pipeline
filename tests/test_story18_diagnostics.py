@@ -492,3 +492,101 @@ def test_story18_bucket_probs_exposes_diagnostics_and_block_reasons():
     reason_map = {row["reason"]: row["count"] for row in payload["blocked_reasons"]}
     assert reason_map["guardrail_divergence_block"] == 2
     assert reason_map["morning_divergence"] == 1
+
+
+def test_positions_exposes_tp_note_fields_for_open_positions():
+    import dashboard_v2_api
+
+    city = "Taipei"
+    market_date = "2026-04-17"
+
+    with tempfile.TemporaryDirectory() as d:
+        trading_db = f"{d}/trading.db"
+
+        conn = sqlite3.connect(trading_db)
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            """CREATE TABLE v2_orders (
+                id INTEGER PRIMARY KEY,
+                lead_hours INTEGER,
+                signal_source TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_positions (
+                id INTEGER PRIMARY KEY,
+                order_id INTEGER,
+                city TEXT,
+                market_date TEXT,
+                bucket TEXT,
+                side TEXT,
+                entry_price REAL,
+                shares REAL,
+                cost_basis REAL,
+                exit_strategy TEXT,
+                tp_activation REAL,
+                tp_pullback REAL,
+                tp_take_pct REAL,
+                tp_activated INTEGER,
+                trail_peak REAL,
+                pnl REAL,
+                status TEXT,
+                mode TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO v2_orders (id, lead_hours, signal_source) VALUES (?, ?, ?)",
+            [1, 24, "ols"],
+        )
+        conn.execute(
+            """INSERT INTO v2_positions (
+                id, order_id, city, market_date, bucket, side, entry_price, shares,
+                cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+                tp_activated, trail_peak, pnl, status, mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                11,
+                1,
+                city,
+                market_date,
+                "30-31°C",
+                "YES",
+                0.04,
+                100.0,
+                4.0,
+                "yes_lotto",
+                3.0,
+                0.15,
+                0.75,
+                0,
+                0.04,
+                0.0,
+                "open",
+                "live",
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        def _get_trading():
+            test_conn = sqlite3.connect(trading_db)
+            test_conn.row_factory = sqlite3.Row
+            return test_conn
+
+        redis_mock = MagicMock()
+        redis_mock.hgetall.return_value = {"Will the high be between 30-31°C on March 12?": "0.08"}
+
+        with (
+            patch("dashboard_v2_api._get_db", side_effect=_get_trading),
+            patch("dashboard_v2_api._get_redis", return_value=redis_mock),
+        ):
+            payload = _run(dashboard_v2_api.positions(mode="live"))
+
+    assert payload["count"] == 1
+    row = payload["positions"][0]
+    assert row["exit_strategy"] == "yes_lotto"
+    assert row["tp_activation"] == pytest.approx(3.0)
+    assert row["tp_pullback"] == pytest.approx(0.15)
+    assert row["tp_take_pct"] == pytest.approx(0.75)
+    assert row["tp_activation_price"] == pytest.approx(0.12)
+    assert row["tp_activated"] is False

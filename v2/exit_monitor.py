@@ -310,8 +310,8 @@ class ExitMonitor:
                             continue
                         self._last_check[pos.position_id] = now
 
-                        # Skip hold positions (no TP to check)
-                        if pos.exit_strategy == "hold" and pos.tp_activation is None:
+                        # Skip positions with no active TP configuration.
+                        if pos.tp_activation is None:
                             # Still check price resolution
                             try:
                                 pr = await asyncio.to_thread(

@@ -152,26 +152,48 @@ class TestGuardStartHour:
 class TestSizingMultiplier:
     """Test _sizing_multiplier from signal_engine."""
 
+    def test_sigma_no_longer_reduces_size(self):
+        from unittest.mock import MagicMock, patch
+
+        from v2.signal_engine import _sizing_multiplier
+
+        server = MagicMock()
+        server.isotonic_sample_count.return_value = 120
+        server.sigma_multiplier_for.return_value = 3.0
+
+        with patch("v2.bankroll.drawdown_multiplier", return_value=1.0):
+            mult = _sizing_multiplier("Dallas", 24, "ols", "YES", None, server)
+        assert mult == 1.0
+
     def test_xgb_strong_agree_sizes_up(self):
+        from unittest.mock import patch
+
         from v2.signal_engine import _sizing_multiplier
 
         # XGB <5% on NO → 1.1x
-        mult = _sizing_multiplier("Dallas", 24, "ols", "NO", 0.03, None)
-        assert mult >= 1.0  # XGB overlay gives 1.1x (other factors may reduce)
+        with patch("v2.bankroll.drawdown_multiplier", return_value=1.0):
+            mult = _sizing_multiplier("Dallas", 24, "ols", "NO", 0.03, None)
+        assert mult >= 1.0  # XGB overlay gives 1.1x
 
     def test_xgb_amber_zone_haircut(self):
+        from unittest.mock import patch
+
         from v2.signal_engine import _sizing_multiplier
 
         # XGB 5-10% on NO → 0.85x
-        mult = _sizing_multiplier("Dallas", 24, "ols", "NO", 0.07, None)
+        with patch("v2.bankroll.drawdown_multiplier", return_value=1.0):
+            mult = _sizing_multiplier("Dallas", 24, "ols", "NO", 0.07, None)
         assert mult < 1.0
 
     def test_xgb_ignored_for_yes(self):
+        from unittest.mock import patch
+
         from v2.signal_engine import _sizing_multiplier
 
         # YES side: XGB overlay not applied
-        mult_with = _sizing_multiplier("Dallas", 24, "ols", "YES", 0.03, None)
-        mult_without = _sizing_multiplier("Dallas", 24, "ols", "YES", None, None)
+        with patch("v2.bankroll.drawdown_multiplier", return_value=1.0):
+            mult_with = _sizing_multiplier("Dallas", 24, "ols", "YES", 0.03, None)
+            mult_without = _sizing_multiplier("Dallas", 24, "ols", "YES", None, None)
         assert mult_with == mult_without
 
     def test_no_xgb_data_returns_baseline(self):

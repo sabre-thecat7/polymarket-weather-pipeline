@@ -221,8 +221,12 @@ class TestRidgeAlphaSelection:
         model.fit()
 
         assert model.ridge_alpha_global > 0
+        assert model.ridge_alpha_best_global > 0
+        assert model.ridge_alpha_fold_count_global >= 0
         assert isinstance(model.ridge_alpha_by_lead, dict)
         assert isinstance(model.ridge_alpha_cv_mse_by_lead, dict)
+        assert isinstance(model.ridge_alpha_best_by_lead, dict)
+        assert isinstance(model.ridge_alpha_fold_count_by_lead, dict)
         if model.ridge_alpha_cv_mse_global is not None:
             assert model.ridge_alpha_cv_mse_global >= 0
 
@@ -238,9 +242,14 @@ class TestRidgeAlphaSelection:
         assert m2.load_state() is True
 
         assert m2.ridge_alpha_global == pytest.approx(m1.ridge_alpha_global)
+        assert m2.ridge_alpha_best_global == pytest.approx(m1.ridge_alpha_best_global)
+        assert m2.ridge_alpha_fold_count_global == m1.ridge_alpha_fold_count_global
         assert m2.ridge_alpha_by_lead.keys() == m1.ridge_alpha_by_lead.keys()
         for lh, alpha in m1.ridge_alpha_by_lead.items():
             assert m2.ridge_alpha_by_lead[lh] == pytest.approx(alpha)
+        assert m2.ridge_alpha_best_by_lead.keys() == m1.ridge_alpha_best_by_lead.keys()
+        for lh, alpha in m1.ridge_alpha_best_by_lead.items():
+            assert m2.ridge_alpha_best_by_lead[lh] == pytest.approx(alpha)
 
     def test_fit_heuristic_mode_sets_mode_metadata(self, tmp_db):
         """fit(..., ridge_alpha_mode='heuristic') should keep heuristic mode metadata."""
@@ -251,7 +260,144 @@ class TestRidgeAlphaSelection:
 
         assert model.ridge_alpha_mode == "heuristic"
         assert model.ridge_alpha_global > 0
+        assert model.ridge_alpha_best_global == pytest.approx(model.ridge_alpha_global)
         assert model.ridge_alpha_cv_mse_global is None
+        assert model.ridge_alpha_selection_reason_global == "heuristic"
+
+    def test_walkforward_frontier_records_mean_stderr_and_fold_count(self):
+        """Walk-forward selector should emit per-alpha frontier stats for Story 21."""
+        from models.bayesian_temp import BayesianTempModel
+
+        X_aug = np.array(
+            [
+                [1.0, 0.1],
+                [1.0, 0.2],
+                [1.0, 0.3],
+                [1.0, 0.4],
+                [1.0, 0.5],
+                [1.0, 0.6],
+                [1.0, 0.7],
+                [1.0, 0.8],
+            ],
+            dtype=float,
+        )
+        y = np.array([1.0, 1.1, 1.2, 1.35, 1.5, 1.65, 1.8, 1.95], dtype=float)
+        dates = [
+            "2026-01-01",
+            "2026-01-01",
+            "2026-01-02",
+            "2026-01-02",
+            "2026-01-03",
+            "2026-01-03",
+            "2026-01-04",
+            "2026-01-04",
+        ]
+
+        frontier, folds = BayesianTempModel._select_ridge_alpha_walkforward(
+            X_aug,
+            y,
+            dates,
+            alphas=[0.1, 1.0],
+            min_train_rows=2,
+        )
+
+        assert folds >= 1
+        assert set(frontier.keys()) == {0.1, 1.0}
+        for stats in frontier.values():
+            assert stats["mean_mse"] >= 0
+            assert stats["stderr_mse"] >= 0
+            assert stats["fold_count"] >= 1
+            assert stats["eval_rows"] >= 1
+
+    def test_selector_coef_envelope_enforces_dispatch_thresholds(self):
+        """Selector envelope should pass stable coefficients and block unstable ones."""
+        from models.bayesian_temp import BayesianTempModel
+
+        passes, metrics = BayesianTempModel._selector_coef_envelope(
+            {
+                0: {"gfs": 0.25, "ecmwf": 0.18},
+                24: {"gfs": 0.22, "ecmwf": 0.15},
+            }
+        )
+        assert passes is True
+        assert metrics["worst_weight_dispatched"] is not None
+
+        fails, fail_metrics = BayesianTempModel._selector_coef_envelope(
+            {
+                0: {"gfs": -2.5, "ecmwf": -1.8},
+                24: {"gfs": -1.9, "ecmwf": -1.4},
+            }
+        )
+        assert fails is False
+        assert fail_metrics["worst_weight_dispatched"] is not None
+        assert fail_metrics["worst_weight_dispatched"] < 0
+
+    def test_constrained_selector_prefers_regularized_alpha_within_band(self):
+        """Within the admissible band, choose the most regularized alpha that passes coef checks."""
+        from models.bayesian_temp import BayesianTempModel
+
+        frontier = {
+            0.1: {"mean_mse": 1.00, "stderr_mse": 0.0, "fold_count": 6.0, "eval_rows": 60.0},
+            1.0: {"mean_mse": 1.01, "stderr_mse": 0.0, "fold_count": 6.0, "eval_rows": 60.0},
+            10.0: {"mean_mse": 1.04, "stderr_mse": 0.0, "fold_count": 6.0, "eval_rows": 60.0},
+        }
+
+        selection = BayesianTempModel._select_constrained_ridge_alpha(
+            frontier,
+            min_required_folds=5,
+            min_rel_mse_tolerance=0.01,
+            max_rel_mse_tolerance=0.03,
+            stderr_multiplier=1.0,
+            coef_eval=lambda alpha: (alpha >= 1.0, {}),
+        )
+
+        assert selection["status"] == "selected"
+        assert selection["best_alpha"] == pytest.approx(0.1)
+        assert selection["selected_alpha"] == pytest.approx(1.0)
+        assert selection["reason"] == "coef_constrained"
+
+    def test_constrained_selector_band_fallback_when_no_alpha_passes_envelope(self):
+        """If no admissible alpha passes coef checks, pick the most regularized alpha in-band."""
+        from models.bayesian_temp import BayesianTempModel
+
+        frontier = {
+            0.1: {"mean_mse": 1.00, "stderr_mse": 0.0, "fold_count": 6.0, "eval_rows": 60.0},
+            1.0: {"mean_mse": 1.01, "stderr_mse": 0.0, "fold_count": 6.0, "eval_rows": 60.0},
+            10.0: {"mean_mse": 1.04, "stderr_mse": 0.0, "fold_count": 6.0, "eval_rows": 60.0},
+        }
+
+        selection = BayesianTempModel._select_constrained_ridge_alpha(
+            frontier,
+            min_required_folds=5,
+            min_rel_mse_tolerance=0.01,
+            max_rel_mse_tolerance=0.03,
+            stderr_multiplier=1.0,
+            coef_eval=lambda alpha: (False, {}),
+        )
+
+        assert selection["status"] == "selected"
+        assert selection["selected_alpha"] == pytest.approx(1.0)
+        assert selection["reason"] == "admissible_band_fallback"
+
+    def test_constrained_selector_marks_insufficient_folds_unavailable(self):
+        """Selector should reject walk-forward frontiers that do not meet fold minimums."""
+        from models.bayesian_temp import BayesianTempModel
+
+        frontier = {
+            0.1: {"mean_mse": 1.00, "stderr_mse": 0.02, "fold_count": 2.0, "eval_rows": 20.0},
+            1.0: {"mean_mse": 1.01, "stderr_mse": 0.02, "fold_count": 2.0, "eval_rows": 20.0},
+        }
+
+        selection = BayesianTempModel._select_constrained_ridge_alpha(
+            frontier,
+            min_required_folds=5,
+            min_rel_mse_tolerance=0.01,
+            max_rel_mse_tolerance=0.03,
+            stderr_multiplier=1.0,
+        )
+
+        assert selection["status"] == "unavailable"
+        assert selection["reason"] == "insufficient_folds"
 
 
 # ==================================================================

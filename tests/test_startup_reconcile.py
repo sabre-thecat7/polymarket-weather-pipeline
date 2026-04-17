@@ -13,13 +13,22 @@ from unittest.mock import patch
 
 
 class DummyPositionManager:
-    """Minimal stub; startup reconcile only calls create_position on fills."""
+    """Minimal stub for startup reconcile fill routing."""
+
+    last_instance = None
 
     def __init__(self, *args, **kwargs):
-        pass
+        self.create_calls = []
+        self.exit_fill_calls = []
+        DummyPositionManager.last_instance = self
 
     def create_position(self, order_dict):
+        self.create_calls.append(order_dict)
         return 999
+
+    def apply_exit_fill(self, order_id, position_id, shares_filled, fill_price, exit_reason):
+        self.exit_fill_calls.append((order_id, position_id, shares_filled, fill_price, exit_reason))
+        return {"position_id": position_id}
 
 
 class SequenceExchange:
@@ -106,6 +115,9 @@ def _init_db(db_path):
             order_hash TEXT,
             posted_price REAL,
             posted_shares REAL,
+            order_action TEXT,
+            source_position_id INTEGER,
+            exit_reason TEXT,
             mode TEXT,
             updated_at TEXT
         )
@@ -117,6 +129,18 @@ def _init_db(db_path):
             id INTEGER PRIMARY KEY,
             order_id INTEGER,
             mode TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE v2_fills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            fill_ts TEXT NOT NULL,
+            shares_filled REAL NOT NULL,
+            fill_price REAL NOT NULL,
+            cumulative_filled REAL
         )
         """
     )
@@ -134,6 +158,9 @@ def _insert_order(
     posted_price=None,
     posted_shares=None,
     side="YES",
+    order_action="BUY",
+    source_position_id=None,
+    exit_reason=None,
     mode="live",
 ):
     conn = sqlite3.connect(db_path)
@@ -143,8 +170,9 @@ def _insert_order(
             id, clob_order_id, city, market_date, bucket, side, price,
             size_usd, shares, edge, signal_source, condition_id,
             clob_token_id, lead_hours, status, order_hash, posted_price,
-            posted_shares, mode, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            posted_shares, order_action, source_position_id, exit_reason,
+            mode, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
             order_id,
@@ -165,6 +193,9 @@ def _insert_order(
             order_hash,
             posted_price,
             posted_shares,
+            order_action,
+            source_position_id,
+            exit_reason,
             mode,
             datetime.now(timezone.utc).isoformat(),
         ],
@@ -226,6 +257,39 @@ def test_hash_not_found_cancels_and_persists(tmp_path):
     assert clob_order_id is None
     assert order_hash == "0xhash101"
     assert exchange.get_order_calls == ["0xhash101"]
+
+
+def test_sell_fill_routes_to_apply_exit_fill(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_sell_fill.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=151,
+        clob_order_id="0xsell151",
+        status="acked",
+        order_hash=None,
+        order_action="SELL",
+        source_position_id=42,
+        exit_reason="tp_trailing",
+    )
+
+    DummyPositionManager.last_instance = None
+    exchange = SequenceExchange(get_order_results=[{"size_matched": "30", "price": "0.64"}])
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, _, _, _ = _fetch_order_state(db_path, 151)
+    assert status == "filled"
+    assert clob_order_id == "0xsell151"
+    assert DummyPositionManager.last_instance is not None
+    assert DummyPositionManager.last_instance.create_calls == []
+    assert DummyPositionManager.last_instance.exit_fill_calls == [
+        (151, 42, 30.0, 0.64, "tp_trailing")
+    ]
 
 
 def test_backfill_commit_failure_leaves_order_retryable(tmp_path):
@@ -611,8 +675,10 @@ def test_filled_order_from_startup_snapshot_is_not_ghost_cancelled(tmp_path):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
     status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 505)
-    assert status == "filled"
+    # size_matched=5 < shares=25 → partial fill, not fully filled
+    assert status == "partial"
     assert clob_order_id == "0xclob505"
     assert order_hash is None
     assert exchange.get_order_calls == ["0xclob505"]
+    # Partial-filled order should NOT be ghost-cancelled — it's still active on CLOB
     assert exchange.cancel_all_calls == [["0xghost999"]]

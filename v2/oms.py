@@ -103,6 +103,9 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     local_hour INTEGER,
     hours_to_peak REAL,
     mode TEXT NOT NULL DEFAULT 'dry',
+    order_action TEXT NOT NULL DEFAULT 'BUY',
+    source_position_id INTEGER,
+    exit_reason TEXT,
     latency_ms REAL,
     simulated_fill_price REAL,
     order_hash TEXT,
@@ -159,11 +162,14 @@ _CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_v2_orders_status ON v2_orders(status)",
     "CREATE INDEX IF NOT EXISTS idx_v2_orders_city_date ON v2_orders(city, market_date)",
     "CREATE INDEX IF NOT EXISTS idx_v2_orders_signal ON v2_orders(signal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_v2_orders_source_position ON v2_orders(source_position_id)",
     "CREATE INDEX IF NOT EXISTS idx_v2_positions_status ON v2_positions(status)",
     "CREATE INDEX IF NOT EXISTS idx_v2_fills_order ON v2_fills(order_id)",
-    # Dedup constraint: one active order per (city, date, bucket, side, mode)
-    # Covers active statuses only via partial index — closed/resolved orders don't block
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_orders_dedup ON v2_orders(city, market_date, bucket, side, mode) WHERE status IN ('new', 'sent', 'acked', 'partial')",
+    # Dedup constraint: one active BUY order per (city, date, bucket, side, mode)
+    # Covers active statuses only via partial index — closed/resolved orders don't block.
+    # order_action != 'SELL' excludes exit orders so a pending SELL doesn't block re-entry.
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_orders_dedup ON v2_orders(city, market_date, bucket, side, mode) WHERE status IN ('new', 'sent', 'acked', 'partial') AND COALESCE(order_action, 'BUY') != 'SELL'",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_orders_exit_dedup ON v2_orders(source_position_id, exit_reason, mode) WHERE order_action = 'SELL' AND status IN ('new', 'sent', 'acked', 'partial')",
 ]
 
 
@@ -393,6 +399,24 @@ class OMS:
             except sqlite3.OperationalError as e:
                 if "duplicate column" not in str(e).lower():
                     log.error("Failed to add posted_shares column: %s", e)
+                    raise
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN order_action TEXT DEFAULT 'BUY'")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    log.error("Failed to add order_action column: %s", e)
+                    raise
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN source_position_id INTEGER")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    log.error("Failed to add source_position_id column: %s", e)
+                    raise
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN exit_reason TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    log.error("Failed to add exit_reason column: %s", e)
                     raise
             conn.commit()
         except Exception:
@@ -706,6 +730,139 @@ class OMS:
 
         return order
 
+    async def submit_position_exit(
+        self,
+        position: dict,
+        *,
+        exit_price: float,
+        take_pct: float,
+        exit_reason: str = "tp_trailing",
+    ) -> dict | None:
+        """Create a tracked SELL order for an existing position."""
+        from v2.exchange import round_to_tick
+
+        position_id = position.get("id")
+        if not position_id:
+            return None
+
+        existing = await asyncio.to_thread(self._get_active_exit_order, position_id, exit_reason)
+        if existing is not None:
+            return existing
+
+        rounded_price = round_to_tick(exit_price)
+        shares_to_sell = float(position.get("shares", 0.0) or 0.0) * float(take_pct)
+        if rounded_price <= 0 or shares_to_sell <= 0:
+            return None
+
+        min_order_shares = self._resolve_min_order_shares({})
+        if shares_to_sell < min_order_shares:
+            log.warning(
+                "Exit order skipped: position %s %s %s %.2f shares below %.0f-share minimum",
+                position.get("city", ""),
+                position.get("bucket", ""),
+                position.get("side", ""),
+                shares_to_sell,
+                min_order_shares,
+            )
+            return None
+
+        now = datetime.now(timezone.utc).isoformat()
+        size_usd = rounded_price * shares_to_sell
+        order = {
+            "signal_id": position.get("signal_id"),
+            "city": position.get("city", ""),
+            "market_date": position.get("market_date", ""),
+            "bucket": position.get("bucket", ""),
+            "side": position.get("side", ""),
+            "price": rounded_price,
+            "size_usd": size_usd,
+            "shares": shares_to_sell,
+            "edge": None,
+            "signal_source": "tp_exit",
+            "status": OrderState.NEW.value,
+            "condition_id": position.get("condition_id"),
+            "clob_token_id": position.get("clob_token_id"),
+            "lead_hours": position.get("lead_hours"),
+            "local_hour": position.get("local_hour"),
+            "hours_to_peak": position.get("hours_to_peak"),
+            "mode": self.mode,
+            "order_action": "SELL",
+            "source_position_id": position_id,
+            "exit_reason": exit_reason,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+        order_id = await asyncio.to_thread(self._insert_order, order)
+        if order_id is None:
+            return None
+        order["id"] = order_id
+
+        if self.mode == "dry":
+            order["status"] = OrderState.FILLED.value
+            await asyncio.to_thread(self._update_order_status, order_id, OrderState.FILLED)
+            await asyncio.to_thread(
+                self._insert_fill,
+                order_id,
+                shares_to_sell,
+                rounded_price,
+                shares_to_sell,
+            )
+            if self.position_manager is not None:
+                await asyncio.to_thread(
+                    self.position_manager.apply_exit_fill,
+                    order_id,
+                    position_id,
+                    shares_to_sell,
+                    rounded_price,
+                    exit_reason,
+                )
+            return order
+
+        task = asyncio.ensure_future(self._place_live_exit_order(order))
+        task.add_done_callback(
+            lambda t: (
+                t.result()
+                if not t.cancelled() and t.exception() is None
+                else log.error("Live exit order task failed: %s", t.exception())
+                if t.exception()
+                else None
+            )
+        )
+        return order
+
+    def _get_active_exit_order(self, source_position_id: int, exit_reason: str) -> dict | None:
+        """Return an active SELL order for a position if one already exists."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            row = conn.execute(
+                """SELECT id, status, price, shares FROM v2_orders
+                WHERE source_position_id = ? AND exit_reason = ? AND mode = ?
+                  AND order_action = 'SELL'
+                  AND status IN ('new', 'sent', 'acked', 'partial')
+                ORDER BY id DESC LIMIT 1""",
+                [source_position_id, exit_reason, self.mode],
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": row[0],
+                "status": row[1],
+                "price": row[2],
+                "shares": row[3],
+                "order_action": "SELL",
+                "source_position_id": source_position_id,
+                "exit_reason": exit_reason,
+            }
+        except Exception:
+            log.exception("Failed to look up active exit order for position %d", source_position_id)
+            return None
+        finally:
+            if conn:
+                conn.close()
+
     def _insert_order(self, order: dict) -> int | None:
         """Insert order into v2_orders. Returns order ID.
 
@@ -725,9 +882,9 @@ class OMS:
                 f"""{insert_verb} INTO v2_orders
                 (ts, signal_id, city, market_date, bucket, side, price, size_usd,
                  shares, edge, signal_source, status, condition_id, clob_token_id,
-                 lead_hours, local_hour, hours_to_peak, mode, latency_ms,
-                 created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 lead_hours, local_hour, hours_to_peak, mode, order_action,
+                 source_position_id, exit_reason, latency_ms, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -747,6 +904,9 @@ class OMS:
                     order["local_hour"],
                     order["hours_to_peak"],
                     order["mode"],
+                    order.get("order_action", "BUY"),
+                    order.get("source_position_id"),
+                    order.get("exit_reason"),
                     order.get("latency_ms"),
                     order["created_at"],
                     order["updated_at"],
@@ -1168,6 +1328,116 @@ class OMS:
                 order["status"] = OrderState.REJECTED.value
                 await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
 
+    async def _place_live_exit_order(self, order: dict):
+        """Place a tracked SELL order for a live position exit."""
+        if self.exchange is None:
+            log.error("Live exit but no Exchange adapter — order %d rejected", order["id"])
+            await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+            order["status"] = OrderState.REJECTED.value
+            return
+
+        transition(OrderState.NEW, OrderState.SENT)
+        await asyncio.to_thread(self._update_order_status, order["id"], OrderState.SENT)
+
+        try:
+            created = await asyncio.to_thread(
+                self.exchange.create_signed_order,
+                order.get("clob_token_id"),
+                "SELL",
+                order.get("price", 0),
+                order["size_usd"],
+            )
+            if created is None:
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                log.warning(
+                    "Live exit order create failed: pos=%s %s %s",
+                    order.get("source_position_id"),
+                    order.get("city", ""),
+                    order.get("bucket", ""),
+                )
+                return
+
+            persisted_identity = await asyncio.to_thread(
+                self._persist_pre_post_order_identity,
+                order["id"],
+                created["order_hash"],
+                created["rounded_price"],
+                created["shares"],
+            )
+            if not persisted_identity:
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                log.error(
+                    "Live exit order rejected before post: failed to persist identity for pos=%s",
+                    order.get("source_position_id"),
+                )
+                return
+
+            order["order_hash"] = created["order_hash"]
+            order["posted_price"] = created["rounded_price"]
+            order["posted_shares"] = created["shares"]
+
+            clob_response = await self.exchange.post_signed_order(
+                created["signed_order"],
+                side="SELL",
+                token_id=order.get("clob_token_id", ""),
+                price=created["rounded_price"],
+                size=order["size_usd"],
+            )
+            if clob_response and clob_response.get("orderID"):
+                transition(OrderState.SENT, OrderState.ACKED)
+                order["clob_order_id"] = clob_response["orderID"]
+                order["status"] = OrderState.ACKED.value
+                await asyncio.to_thread(
+                    self._update_order_acked,
+                    order["id"],
+                    clob_response["orderID"],
+                )
+                log.info(
+                    "Live exit order ACKED: pos=%s %s %s %s $%.2f → %s",
+                    order.get("source_position_id"),
+                    order.get("city", ""),
+                    order.get("bucket", ""),
+                    order.get("side", ""),
+                    order["size_usd"],
+                    clob_response["orderID"],
+                )
+                if order.get("order_hash"):
+                    self._validate_order_hash(
+                        order["order_hash"], clob_response["orderID"], order["id"]
+                    )
+            elif order.get("order_hash"):
+                log.warning(
+                    "Live exit order post unclear (hash=%s): pos=%s %s — leaving sent for reconciliation",
+                    order.get("order_hash", "?")[:16],
+                    order.get("source_position_id"),
+                    order.get("bucket", ""),
+                )
+            else:
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                log.warning(
+                    "Live exit order rejected: pos=%s resp=%s",
+                    order.get("source_position_id"),
+                    clob_response,
+                )
+        except Exception:
+            if order.get("order_hash"):
+                log.exception(
+                    "Live exit order %d failed after hash persist (hash=%s) — leaving sent",
+                    order["id"],
+                    order.get("order_hash", "?")[:16],
+                )
+            else:
+                log.exception("Failed to place live exit order %d", order["id"])
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+
     def _validate_order_hash(self, order_hash: str, clob_order_id: str, order_id: int):
         """Story 9: compare pre-computed hash against CLOB response orderID.
 
@@ -1356,7 +1626,13 @@ class OMS:
             if conn:
                 conn.close()
 
-    def _insert_fill(self, order_id: int, shares: float, price: float):
+    def _insert_fill(
+        self,
+        order_id: int,
+        shares: float,
+        price: float,
+        cumulative_filled: float | None = None,
+    ):
         """Record a fill event in v2_fills."""
         conn = None
         try:
@@ -1365,11 +1641,35 @@ class OMS:
             conn.execute(
                 """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
                 VALUES (?, ?, ?, ?, ?)""",
-                [order_id, datetime.now(timezone.utc).isoformat(), shares, price, shares],
+                [
+                    order_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    shares,
+                    price,
+                    shares if cumulative_filled is None else cumulative_filled,
+                ],
             )
             conn.commit()
         except Exception:
             log.exception("Failed to insert fill for order %d", order_id)
+        finally:
+            if conn:
+                conn.close()
+
+    def _get_recorded_cumulative_fill(self, order_id: int) -> float:
+        """Return the latest cumulative matched shares recorded for an order."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            row = conn.execute(
+                "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
+                [order_id],
+            ).fetchone()
+            return float((row[0] if row else 0) or 0)
+        except Exception:
+            log.exception("Failed to load cumulative fills for order %d", order_id)
+            return 0.0
         finally:
             if conn:
                 conn.close()
@@ -1400,10 +1700,13 @@ class OMS:
         conn = None
         try:
             conn = get_conn("trading")
+            conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """SELECT id, clob_order_id, price, size_usd, shares, city,
                           market_date, bucket, side, edge, signal_source,
-                          condition_id, clob_token_id, lead_hours, status
+                          condition_id, clob_token_id, lead_hours, status,
+                          COALESCE(order_action, 'BUY') AS order_action,
+                          source_position_id, exit_reason
                 FROM v2_orders
                 WHERE status IN ('sent', 'acked', 'partial')
                 AND mode = 'live' AND clob_order_id IS NOT NULL"""
@@ -1416,13 +1719,16 @@ class OMS:
             return
 
         for row in rows:
-            order_id = row[0]
-            clob_oid = row[1]
-            order_price = row[2] or 0
+            order_id = row["id"]
+            clob_oid = row["clob_order_id"]
+            order_price = row["price"] or 0
             if order_price <= 0:
                 log.warning("Fill monitor: order %d has price=0, skipping", order_id)
                 continue
-            order_shares = row[4] or (row[3] / order_price)
+            order_shares = row["shares"] or (row["size_usd"] / order_price)
+            order_action = row["order_action"] or "BUY"
+            source_position_id = row["source_position_id"]
+            exit_reason = row["exit_reason"] or "tp_trailing"
 
             try:
                 status = await self.exchange.get_order(clob_oid)
@@ -1442,12 +1748,12 @@ class OMS:
                     continue
 
                 try:
-                    current_status = OrderState(row[14])
+                    current_status = OrderState(row["status"])
                 except ValueError:
                     log.warning(
                         "Fill monitor: order %d has invalid status '%s', skipping",
                         order_id,
-                        row[14],
+                        row["status"],
                     )
                     continue
 
@@ -1461,6 +1767,55 @@ class OMS:
                         size_matched,
                         order_shares,
                     )
+
+                if order_action == "SELL" and source_position_id is not None and size_matched > 0:
+                    fill_price = float(status.get("price", order_price))
+                    recorded_cumulative = await asyncio.to_thread(
+                        self._get_recorded_cumulative_fill,
+                        order_id,
+                    )
+                    delta_filled = max(0.0, size_matched - recorded_cumulative)
+                    if delta_filled > 0:
+                        await asyncio.to_thread(
+                            self._insert_fill,
+                            order_id,
+                            delta_filled,
+                            fill_price,
+                            size_matched,
+                        )
+                        if self.position_manager:
+                            exit_result = await asyncio.to_thread(
+                                self.position_manager.apply_exit_fill,
+                                order_id,
+                                source_position_id,
+                                delta_filled,
+                                fill_price,
+                                exit_reason,
+                            )
+                            if exit_result is None:
+                                log.error(
+                                    "Fill monitor: exit order %d filled but position update FAILED",
+                                    order_id,
+                                )
+                            else:
+                                log.warning(
+                                    "Fill monitor: exit order %d %s %.0f shares @ %.3f → remaining %.0f",
+                                    order_id,
+                                    exit_reason,
+                                    delta_filled,
+                                    fill_price,
+                                    exit_result.get("shares_remaining", 0),
+                                )
+
+                    target_status = (
+                        OrderState.FILLED
+                        if size_matched >= order_shares - 1e-6
+                        or clob_status in {"FILLED", "MATCHED", "EXECUTED"}
+                        else OrderState.PARTIAL
+                    )
+                    if current_status != target_status:
+                        await asyncio.to_thread(self._update_order_status, order_id, target_status)
+                    continue
 
                 if size_matched > 0:
                     # FILLED — record fill and create position
@@ -1478,17 +1833,17 @@ class OMS:
                         if self.position_manager:
                             order_dict = {
                                 "id": order_id,
-                                "city": row[5],
-                                "market_date": row[6],
-                                "bucket": row[7],
-                                "side": row[8],
+                                "city": row["city"],
+                                "market_date": row["market_date"],
+                                "bucket": row["bucket"],
+                                "side": row["side"],
                                 "price": fill_price,
                                 "shares": size_matched,
-                                "edge": row[9],
-                                "signal_source": row[10],
-                                "condition_id": row[11],
-                                "clob_token_id": row[12],
-                                "lead_hours": row[13],
+                                "edge": row["edge"],
+                                "signal_source": row["signal_source"],
+                                "condition_id": row["condition_id"],
+                                "clob_token_id": row["clob_token_id"],
+                                "lead_hours": row["lead_hours"],
                                 "mode": "live",  # Critical: without this, defaults to 'dry'
                             }
                             pos_id = await asyncio.to_thread(

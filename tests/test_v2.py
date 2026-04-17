@@ -184,6 +184,46 @@ class TestModelServer:
         for v in model.rolling_n.values():
             assert isinstance(v, int)
 
+    def test_load_from_redis_data_restores_story21_ridge_metadata(self):
+        """Story 21 ridge selector metadata should survive Redis deserialization."""
+        server = self._make_server()
+        data = self._make_redis_data()
+        data["regression_coefs"] = json.dumps(
+            {
+                "beta": {"gfs_seamless": 0.4, "ecmwf_ifs025": 0.6},
+                "gamma": {},
+                "ridge_alpha_global": 3.0,
+                "ridge_alpha_cv_mse_global": 1.25,
+                "ridge_alpha_best_global": 0.3,
+                "ridge_alpha_best_cv_mse_global": 1.21,
+                "ridge_alpha_fold_count_global": 6,
+                "ridge_alpha_by_lead": {"0": 2.0},
+                "ridge_alpha_cv_mse_by_lead": {"0": 1.1},
+                "ridge_alpha_best_by_lead": {"0": 0.5},
+                "ridge_alpha_best_cv_mse_by_lead": {"0": 1.05},
+                "ridge_alpha_fold_count_by_lead": {"0": 4},
+                "ridge_alpha_selection_reason_global": "coef_constrained",
+                "ridge_alpha_selection_reason_by_lead": {"0": "best_mse"},
+                "ridge_alpha_admissible_mse_global": 1.28,
+                "ridge_alpha_admissible_mse_by_lead": {"0": 1.12},
+            }
+        )
+
+        assert server.load_from_redis_data(CITY, data) is True
+
+        model = server._models[CITY]
+        assert model.ridge_alpha_global == pytest.approx(3.0)
+        assert model.ridge_alpha_best_global == pytest.approx(0.3)
+        assert model.ridge_alpha_best_cv_mse_global == pytest.approx(1.21)
+        assert model.ridge_alpha_fold_count_global == 6
+        assert model.ridge_alpha_by_lead[0] == pytest.approx(2.0)
+        assert model.ridge_alpha_best_by_lead[0] == pytest.approx(0.5)
+        assert model.ridge_alpha_fold_count_by_lead[0] == 4
+        assert model.ridge_alpha_selection_reason_global == "coef_constrained"
+        assert model.ridge_alpha_selection_reason_by_lead[0] == "best_mse"
+        assert model.ridge_alpha_admissible_mse_global == pytest.approx(1.28)
+        assert model.ridge_alpha_admissible_mse_by_lead[0] == pytest.approx(1.12)
+
 
 # ------------------------------------------------------------------
 # Event Bus
@@ -301,21 +341,31 @@ class TestSyncBridge:
 
         bridge = SyncBridge(redis=AsyncMock(), bus=AsyncMock())
 
+        mock_pool = MagicMock()
         mock_r = MagicMock()
-        mock_conn = MagicMock()
+        mock_weather_conn = MagicMock()
+        mock_market_conn = MagicMock()
 
         with (
-            patch("redis.from_url", return_value=mock_r),
-            patch("sqlite3.connect", return_value=mock_conn),
+            patch("redis.ConnectionPool.from_url", return_value=mock_pool),
+            patch("redis.Redis", return_value=mock_r),
+            patch(
+                "v2.sync_bridge.get_conn",
+                side_effect=[mock_weather_conn, mock_market_conn],
+            ),
+            patch.object(bridge, "_publish_sync_events") as mock_publish,
         ):
             bridge._sync_cycle()
 
-        mock_fc.assert_called_once_with(mock_r, mock_conn)
-        mock_ens.assert_called_once_with(mock_r, mock_conn)
-        mock_obs.assert_called_once_with(mock_r, mock_conn)
-        mock_market.assert_called_once_with(mock_r, mock_conn)
-        mock_conn.close.assert_called_once()
+        mock_fc.assert_called_once_with(mock_r, mock_weather_conn)
+        mock_ens.assert_called_once_with(mock_r, mock_weather_conn)
+        mock_obs.assert_called_once_with(mock_r, mock_weather_conn)
+        mock_market.assert_called_once_with(mock_r, mock_market_conn)
+        mock_publish.assert_called_once_with(mock_r, 10, 3)
+        mock_weather_conn.close.assert_called_once()
+        mock_market_conn.close.assert_called_once()
         mock_r.close.assert_called_once()
+        mock_pool.disconnect.assert_called_once()
 
 
 # ------------------------------------------------------------------
@@ -349,8 +399,18 @@ class TestModelTrainer:
         mock_model.rolling_n = {0: 50}
         mock_model.ridge_alpha_global = 3.0
         mock_model.ridge_alpha_cv_mse_global = 1.25
+        mock_model.ridge_alpha_best_global = 0.3
+        mock_model.ridge_alpha_best_cv_mse_global = 1.21
+        mock_model.ridge_alpha_fold_count_global = 6
         mock_model.ridge_alpha_by_lead = {0: 2.0}
         mock_model.ridge_alpha_cv_mse_by_lead = {0: 1.1}
+        mock_model.ridge_alpha_best_by_lead = {0: 0.5}
+        mock_model.ridge_alpha_best_cv_mse_by_lead = {0: 1.05}
+        mock_model.ridge_alpha_fold_count_by_lead = {0: 4}
+        mock_model.ridge_alpha_selection_reason_global = "coef_constrained"
+        mock_model.ridge_alpha_selection_reason_by_lead = {0: "best_mse"}
+        mock_model.ridge_alpha_admissible_mse_global = 1.28
+        mock_model.ridge_alpha_admissible_mse_by_lead = {0: 1.12}
         mock_model.use_per_lead = False
 
         audit = ModelPublishAuditResult(
@@ -370,7 +430,11 @@ class TestModelTrainer:
 
         with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
             with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
-                fit_result = _fit_city(CITY)
+                with patch(
+                    "v2.model_trainer._load_published_model_snapshot",
+                    return_value={"available": False},
+                ):
+                    fit_result = _fit_city(CITY)
 
         assert fit_result is not None
         assert fit_result["publish_ok"] is True
@@ -384,6 +448,8 @@ class TestModelTrainer:
         assert "last_updated" in data
         coefs = json.loads(data["regression_coefs"])
         assert "ridge_alpha_global" in coefs
+        assert "ridge_alpha_best_global" in coefs
+        assert "ridge_alpha_fold_count_global" in coefs
         assert "ridge_alpha_by_lead" in coefs
 
     def test_fit_city_returns_failure_status_on_fit_error(self):
@@ -394,11 +460,35 @@ class TestModelTrainer:
         mock_model.fit.side_effect = RuntimeError("no data")
 
         with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
-            fit_result = _fit_city(CITY)
+            with patch(
+                "v2.model_trainer._load_published_model_snapshot",
+                return_value={"available": False},
+            ):
+                fit_result = _fit_city(CITY)
 
         assert fit_result is not None
         assert fit_result["publish_ok"] is False
         assert fit_result["status"] == "fit_failed"
+
+    def test_fit_city_returns_selector_unavailable_status(self):
+        """Selector-unavailable candidates should retain last-good state instead of publishing."""
+        from models.bayesian_temp import RidgeAlphaSelectionUnavailable
+        from v2.model_trainer import _fit_city
+
+        mock_model = MagicMock()
+        mock_model.fit.side_effect = RidgeAlphaSelectionUnavailable("insufficient folds")
+
+        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
+            with patch(
+                "v2.model_trainer._load_published_model_snapshot",
+                return_value={"available": True, "selected_alpha_global": 0.1},
+            ):
+                fit_result = _fit_city(CITY)
+
+        assert fit_result is not None
+        assert fit_result["publish_ok"] is False
+        assert fit_result["status"] == "selector_unavailable"
+        assert fit_result["error"] == "selector_unavailable"
 
     def test_fit_city_blocks_publish_on_audit_failure_and_keeps_last_good(self):
         """If publish audit fails, _fit_city should not save_state() or publish candidate."""
@@ -423,11 +513,105 @@ class TestModelTrainer:
 
         with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
             with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
-                fit_result = _fit_city(CITY)
+                with patch(
+                    "v2.model_trainer._load_published_model_snapshot",
+                    return_value={"available": False},
+                ):
+                    fit_result = _fit_city(CITY)
 
         assert fit_result["publish_ok"] is False
         assert fit_result["status"] == "audit_failed"
         mock_model.save_state.assert_not_called()
+
+    def test_story21_cycle_report_writes_watch_and_live_sections(self, tmp_path, monkeypatch):
+        """Story 21 trainer-cycle report should include live highlights and watch items."""
+        from v2.model_trainer import _report_row_from_fit_result, _write_story21_cycle_report
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "reports").mkdir()
+
+        rows = [
+            _report_row_from_fit_result(
+                {
+                    "city": "Istanbul",
+                    "status": "audit_failed",
+                    "publish_ok": False,
+                    "error": None,
+                    "audit": {"reasons": ["coef_negative_sum_abs"], "warnings": []},
+                    "previous_model": {
+                        "available": True,
+                        "selected_alpha_global": 0.1,
+                        "selected_cv_mse_global": 1.0,
+                        "best_alpha_global": 0.1,
+                        "best_cv_mse_global": 1.0,
+                        "worst_weight_dispatched": -0.1,
+                        "negative_ratio_dispatched_pct": 20.0,
+                        "negative_sum_abs_dispatched": 0.5,
+                        "panel_gap_p95": 0.8,
+                    },
+                    "candidate_model": {
+                        "best_alpha_global": 0.1,
+                        "best_cv_mse_global": 0.95,
+                        "selected_alpha_global": 1.0,
+                        "selected_cv_mse_global": 0.97,
+                        "selection_reason_global": "coef_constrained",
+                        "fold_count_global": 6,
+                        "worst_weight_dispatched": -1.9,
+                        "negative_ratio_dispatched_pct": 50.0,
+                        "negative_sum_abs_dispatched": 4.4,
+                        "panel_gap_p95": 1.1,
+                        "selected_alpha_by_lead": {0: 1.0},
+                        "best_alpha_by_lead": {0: 0.1},
+                    },
+                }
+            ),
+            _report_row_from_fit_result(
+                {
+                    "city": "Taipei",
+                    "status": "published",
+                    "publish_ok": True,
+                    "error": None,
+                    "audit": {"reasons": [], "warnings": ["shadow_coef_negative_sum_abs"]},
+                    "previous_model": {"available": False},
+                    "candidate_model": {
+                        "best_alpha_global": 0.1,
+                        "best_cv_mse_global": 0.90,
+                        "selected_alpha_global": 1.0,
+                        "selected_cv_mse_global": 0.91,
+                        "selection_reason_global": "coef_constrained",
+                        "fold_count_global": 6,
+                        "worst_weight_dispatched": -0.4,
+                        "negative_ratio_dispatched_pct": 30.0,
+                        "negative_sum_abs_dispatched": 1.2,
+                        "panel_gap_p95": 1.0,
+                        "selected_alpha_by_lead": {24: 1.0},
+                        "best_alpha_by_lead": {24: 0.1},
+                    },
+                }
+            ),
+            _report_row_from_fit_result(
+                {
+                    "city": "Madrid",
+                    "status": "selector_unavailable",
+                    "publish_ok": False,
+                    "error": "selector_unavailable",
+                    "audit": None,
+                    "previous_model": {"available": True, "selected_alpha_global": 0.1},
+                    "candidate_model": None,
+                }
+            ),
+        ]
+
+        csv_path, md_path = _write_story21_cycle_report(rows)
+
+        assert csv_path.exists()
+        assert md_path.exists()
+        text = md_path.read_text(encoding="utf-8")
+        assert "## Live cities" in text
+        assert "## Watch items" in text
+        assert "Istanbul" in text
+        assert "Taipei" in text
+        assert "unavailable" in text
 
     def test_train_city_publishes_event(self):
         """train_city should publish a model_refit event on success."""
@@ -968,21 +1152,26 @@ class TestSignalEngine:
                 mock_cfg.DB_PATH = f.name
                 mock_cfg.CITIES = {"NYC": {"tz": "America/New_York"}}
                 mock_cfg.BANKROLL = 10000
+                mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
+                mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                mock_cfg.US_MIN_HOURS_TO_PEAK = 0
                 engine = self._make_engine(model_server=server, redis_mock=redis_mock)
 
-            # Pre-seed debounce for both today and tomorrow
-            now = time.time()
-            from datetime import date, timedelta
+                # Pre-seed debounce for today, tomorrow, and D+2 shadow.
+                now = time.time()
+                from datetime import date, timedelta
 
-            today = date.today().isoformat()
-            tomorrow = (date.today() + timedelta(days=1)).isoformat()
-            engine._last_run[f"NYC:{today}"] = now
-            engine._last_run[f"NYC:{tomorrow}"] = now
+                today = date.today().isoformat()
+                tomorrow = (date.today() + timedelta(days=1)).isoformat()
+                day_after = (date.today() + timedelta(days=2)).isoformat()
+                engine._last_run[f"NYC:{today}"] = now
+                engine._last_run[f"NYC:{tomorrow}"] = now
+                engine._last_run[f"NYC:{day_after}"] = now
 
-            async def go():
-                await engine._on_event("stream", "msg-1", {"type": "forecast", "city": "NYC"})
+                async def go():
+                    await engine._on_event("stream", "msg-1", {"type": "forecast", "city": "NYC"})
 
-            _run(go())
+                _run(go())
 
             # predict should NOT be called — both dates debounced
             server.predict.assert_not_called()
@@ -1460,6 +1649,7 @@ class TestSignalEngine:
                     mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
                     mock_cfg.LIVE_AVOID_HOURS_ET = set()
                     mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    mock_cfg.US_MIN_HOURS_TO_PEAK = 0
                     engine = self._make_engine(model_server=server, redis_mock=redis_mock)
 
                     async def go():
@@ -2177,9 +2367,16 @@ class TestSyncBridgeAdditional:
 
         bridge = SyncBridge(redis=AsyncMock(), bus=AsyncMock())
 
+        mock_pool = MagicMock()
+        mock_r = MagicMock()
         with (
-            patch("redis.from_url", return_value=MagicMock()),
-            patch("sqlite3.connect", return_value=MagicMock()),
+            patch("redis.ConnectionPool.from_url", return_value=mock_pool),
+            patch("redis.Redis", return_value=mock_r),
+            patch(
+                "v2.sync_bridge.get_conn",
+                side_effect=[MagicMock(), MagicMock()],
+            ),
+            patch.object(bridge, "_publish_sync_events"),
         ):
             bridge._sync_cycle()  # Should not raise
 
@@ -2193,9 +2390,15 @@ class TestSyncBridgeAdditional:
 
         bridge = SyncBridge(redis=AsyncMock(), bus=AsyncMock())
 
+        mock_pool = MagicMock()
+        mock_r = MagicMock()
         with (
-            patch("redis.from_url", return_value=MagicMock()),
-            patch("sqlite3.connect", return_value=MagicMock()),
+            patch("redis.ConnectionPool.from_url", return_value=mock_pool),
+            patch("redis.Redis", return_value=mock_r),
+            patch(
+                "v2.sync_bridge.get_conn",
+                side_effect=[MagicMock(), MagicMock()],
+            ),
             patch("v2.sync_bridge.log") as mock_log,
         ):
             bridge._sync_cycle()

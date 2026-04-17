@@ -58,7 +58,7 @@ def _cleanup_stale_orders():
     try:
         now = datetime.now(timezone.utc).isoformat()
 
-        stale_statuses = ("new", "sent", "acked")
+        stale_statuses = ("new", "sent", "acked", "partial")
         # M8: Skip live orders — reconcile_clob_on_startup handles those AFTER this
         cursor = conn.execute(
             f"SELECT id, city, market_date, bucket, side, status, mode FROM v2_orders "
@@ -266,7 +266,9 @@ async def _reconcile_clob_on_startup(exchange):
             """SELECT id, clob_order_id, city, market_date, bucket, side, price,
                       size_usd, shares, edge, signal_source, condition_id,
                       clob_token_id, lead_hours, status, order_hash,
-                      posted_price, posted_shares
+                      posted_price, posted_shares,
+                      COALESCE(order_action, 'BUY') AS order_action,
+                      source_position_id, exit_reason
             FROM v2_orders
             WHERE mode = 'live' AND status IN ('new', 'sent', 'acked', 'partial')"""
         ).fetchall()
@@ -437,53 +439,144 @@ async def _reconcile_clob_on_startup(exchange):
                 size_matched = float(status.get("size_matched", 0))
                 order_price = row[6] or 0.01
 
+                order_action = row[18] if len(row) > 18 else "BUY"
+                source_position_id = row[19] if len(row) > 19 else None
+                exit_reason = row[20] if len(row) > 20 else None
+
                 if size_matched > 0:
-                    # Any fill → create position (was 0.9 threshold — missed partial fills)
+                    # Fill recovery: position update first, then fill row + order status.
+                    # All three committed atomically. On failure, nothing is committed
+                    # and the order stays retryable on next restart.
                     fill_price = float(status.get("price", order_price))
                     now = datetime.now(timezone.utc).isoformat()
-                    conn.execute(
-                        "UPDATE v2_orders SET status = 'filled', updated_at = ? WHERE id = ?",
-                        [now, order_id],
-                    )
-                    # Check if position already exists
-                    existing = conn.execute(
-                        "SELECT id FROM v2_positions WHERE order_id = ? AND mode = 'live'",
+                    order_shares = float(row[8]) if row[8] else size_matched
+                    is_partial = size_matched < order_shares - 1e-6
+                    target_status = "partial" if is_partial else "filled"
+
+                    # Delta-aware: use MAX(cumulative_filled) to match OMS pattern
+                    existing_cumulative = conn.execute(
+                        "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
                         [order_id],
-                    ).fetchone()
-                    if not existing:
-                        order_dict = {
-                            "id": order_id,
-                            "city": row[2],
-                            "market_date": row[3],
-                            "bucket": row[4],
-                            "side": row[5],
-                            "price": fill_price,
-                            "shares": size_matched,
-                            "edge": row[9],
-                            "signal_source": row[10],
-                            "condition_id": row[11],
-                            "clob_token_id": row[12],
-                            "lead_hours": row[13],
-                            "mode": "live",
-                        }
-                        pos_id = pm.create_position(order_dict)
-                        if pos_id:
+                    ).fetchone()[0]
+                    delta_filled = max(0.0, size_matched - existing_cumulative)
+
+                    if delta_filled <= 0:
+                        # Fill already fully recorded — just ensure order status is correct
+                        conn.execute(
+                            "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                            [target_status, now, order_id],
+                        )
+                        conn.commit()
+                        fills_found += 1
+                        log.info(
+                            "Startup reconcile: fill already recorded for order %d, status → %s",
+                            order_id,
+                            target_status,
+                        )
+                        continue
+
+                    if order_action == "SELL" and source_position_id is not None:
+                        exit_result = pm.apply_exit_fill(
+                            order_id,
+                            source_position_id,
+                            delta_filled,
+                            fill_price,
+                            exit_reason or "tp_trailing",
+                        )
+                        if exit_result:
+                            # Position updated — now record fill + finalize order atomically
+                            conn.execute(
+                                "INSERT INTO v2_fills (order_id, shares_filled, fill_price, cumulative_filled, fill_ts) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                [order_id, delta_filled, fill_price, size_matched, now],
+                            )
+                            conn.execute(
+                                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                                [target_status, now, order_id],
+                            )
+                            conn.commit()
                             fills_found += 1
                             log.warning(
-                                "Startup reconcile: FOUND FILL — order %d %s %s → position %d",
+                                "Startup reconcile: FOUND EXIT FILL — order %d pos=%d %s %s (%s, %.0f shares)",
                                 order_id,
+                                source_position_id,
                                 row[2],
                                 row[4],
-                                pos_id,
+                                target_status,
+                                delta_filled,
                             )
                         else:
+                            # Do NOT commit — no fill row, no status change. Next restart retries.
                             log.error(
-                                "Startup reconcile: order %d filled but position creation FAILED",
+                                "Startup reconcile: exit order %d filled on CLOB but position "
+                                "update FAILED — leaving order as '%s' for retry",
                                 order_id,
+                                row[14],
                             )
                     else:
-                        fills_found += 1  # Already has position
-                    conn.commit()  # Per-order commit
+                        # BUY path — create position, then record fill + finalize order
+                        existing = conn.execute(
+                            "SELECT id FROM v2_positions WHERE order_id = ? AND mode = 'live'",
+                            [order_id],
+                        ).fetchone()
+                        if not existing:
+                            order_dict = {
+                                "id": order_id,
+                                "city": row[2],
+                                "market_date": row[3],
+                                "bucket": row[4],
+                                "side": row[5],
+                                "price": fill_price,
+                                "shares": size_matched,
+                                "edge": row[9],
+                                "signal_source": row[10],
+                                "condition_id": row[11],
+                                "clob_token_id": row[12],
+                                "lead_hours": row[13],
+                                "mode": "live",
+                            }
+                            pos_id = pm.create_position(order_dict)
+                            if pos_id:
+                                conn.execute(
+                                    "INSERT INTO v2_fills (order_id, shares_filled, fill_price, cumulative_filled, fill_ts) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    [order_id, delta_filled, fill_price, size_matched, now],
+                                )
+                                conn.execute(
+                                    "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                                    [target_status, now, order_id],
+                                )
+                                conn.commit()
+                                fills_found += 1
+                                log.warning(
+                                    "Startup reconcile: FOUND FILL — order %d %s %s → position %d (%s)",
+                                    order_id,
+                                    row[2],
+                                    row[4],
+                                    pos_id,
+                                    target_status,
+                                )
+                            else:
+                                # Do NOT commit — next restart retries
+                                log.error(
+                                    "Startup reconcile: order %d filled on CLOB but position "
+                                    "creation FAILED — leaving as '%s' for retry",
+                                    order_id,
+                                    row[14],
+                                )
+                        else:
+                            # Already has position — record fill + update order status
+                            conn.execute(
+                                "INSERT INTO v2_fills (order_id, shares_filled, fill_price, cumulative_filled, fill_ts) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                [order_id, delta_filled, fill_price, size_matched, now],
+                            )
+                            conn.execute(
+                                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                                [target_status, now, order_id],
+                            )
+                            conn.commit()
+                            fills_found += 1
                 else:
                     # Not filled — cancel the stale CLOB order
                     cancelled = await exchange.cancel_order(clob_oid)
@@ -823,6 +916,25 @@ async def main(
         model_server=model_server,
     )
 
+    def _make_exit_submitter(exit_oms):
+        loop = asyncio.get_running_loop()
+
+        def _submit(position, *, exit_price, take_pct, exit_reason):
+            future = asyncio.run_coroutine_threadsafe(
+                exit_oms.submit_position_exit(
+                    position,
+                    exit_price=exit_price,
+                    take_pct=take_pct,
+                    exit_reason=exit_reason,
+                ),
+                loop,
+            )
+            return future.result(timeout=15)
+
+        return _submit
+
+    pos_mgr.set_exit_order_submitter(_make_exit_submitter(oms))
+
     # Parallel dry OMS: shadow simulation alongside live.
     # Same risk gate logic, same filters — but simulated fills for all 44 cities.
     # Gives a proper dry-vs-live comparison when V2_TRADE_MODE=live.
@@ -839,6 +951,7 @@ async def main(
             books=ws_client._books,
             model_server=model_server,
         )
+        dry_pos_mgr.set_exit_order_submitter(_make_exit_submitter(dry_oms))
         log.info("V2 parallel dry OMS active (shadow simulation for all 44 cities)")
 
     signal_engine = SignalEngine(model_server, redis, bus, oms=oms, dry_oms=dry_oms)
@@ -895,6 +1008,7 @@ async def main(
                     name="position_lifecycle_dry",
                 )
             )
+            # task_factories entry added below after dict is created
 
     # Add MM loop as peer task
     if mm_loop_instance:
@@ -1028,6 +1142,10 @@ async def main(
     task_factories["order_reval"] = lambda: oms.order_revalidation_loop()
     if dry_oms:
         task_factories["order_reval_dry"] = lambda: dry_oms.order_revalidation_loop()
+    if dry_pos_mgr:
+        task_factories["position_lifecycle_dry"] = lambda: _position_lifecycle_loop(
+            redis, dry_pos_mgr
+        )
 
     try:
         # Supervise tasks: restart crashed ones, exit on shutdown signal

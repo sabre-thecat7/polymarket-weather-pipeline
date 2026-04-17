@@ -92,11 +92,10 @@ def _sizing_multiplier(
     """Compute composite sizing multiplier from calibration quality, XGB overlay,
     and drawdown throttle. Returns a multiplier in (0, 1.1].
 
-    Components:
-      - Calibration confidence: isotonic sample count → 1.0/0.75/0.50
-      - Sigma confidence: tight σ → size up, wide → size down
-      - XGB overlay (NO only): <5% → 1.1x, 5-10% → 0.85x, else 1.0x
-      - Drawdown throttle: 5%→0.8x, 10%→0.5x, 15%→0.25x
+        Components:
+            - Calibration confidence: isotonic sample count → 1.0/0.75/0.50
+            - XGB overlay (NO only): <5% → 1.1x, 5-10% → 0.85x, else 1.0x
+            - Drawdown throttle: 5%→0.8x, 10%→0.5x, 15%→0.25x
     """
     mult = 1.0
 
@@ -113,16 +112,7 @@ def _sizing_multiplier(
         except Exception:
             mult *= 0.75  # Unknown calibration → conservative
 
-        # Sigma confidence
-        try:
-            sigma = model_server.sigma_multiplier_for(city, lead_hours, signal_source)
-            if sigma != 1.0 and sigma > 0:
-                sigma_wt = min(1.0, 1.0 / max(sigma, 0.5))
-                mult *= sigma_wt
-            else:
-                mult *= 0.75  # Uncalibrated → conservative
-        except Exception:
-            pass
+        # H20: sigma stays in probability generation, not in position sizing.
 
     # XGB overlay — NO only, narrow and data-driven
     if side == "NO" and xgb_bucket_prob is not None:

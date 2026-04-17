@@ -18,7 +18,7 @@ import logging
 import sqlite3
 import sys
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -28,10 +28,15 @@ from sklearn.linear_model import Ridge
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
 from db_router import get_conn
+from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
 
 _ET = ZoneInfo("America/New_York")
+
+
+class RidgeAlphaSelectionUnavailable(RuntimeError):
+    """Raised when constrained walk-forward alpha selection cannot safely proceed."""
 
 
 def _now_et_timestamp() -> str:
@@ -217,6 +222,18 @@ class BayesianTempModel:
         self.ridge_alpha_cv_mse_global: float | None = None
         self.ridge_alpha_by_lead: dict[int, float] = {}
         self.ridge_alpha_cv_mse_by_lead: dict[int, float] = {}
+        self.ridge_alpha_best_global: float = 0.0
+        self.ridge_alpha_best_cv_mse_global: float | None = None
+        self.ridge_alpha_fold_count_global: int = 0
+        self.ridge_alpha_best_by_lead: dict[int, float] = {}
+        self.ridge_alpha_best_cv_mse_by_lead: dict[int, float] = {}
+        self.ridge_alpha_fold_count_by_lead: dict[int, int] = {}
+        self.ridge_alpha_selection_reason_global: str = ""
+        self.ridge_alpha_selection_reason_by_lead: dict[int, str] = {}
+        self.ridge_alpha_admissible_mse_global: float | None = None
+        self.ridge_alpha_admissible_mse_by_lead: dict[int, float] = {}
+        self.ridge_alpha_frontier_global: dict[str, dict[str, float]] = {}
+        self.ridge_alpha_frontier_by_lead: dict[int, dict[str, dict[str, float]]] = {}
 
     # ------------------------------------------------------------------
     # Feature detection
@@ -492,19 +509,20 @@ class BayesianTempModel:
         dates: list[str],
         *,
         alphas: list[float],
-        default_alpha: float,
         min_train_rows: int,
         sample_weight: Optional[np.ndarray] = None,
-    ) -> tuple[float, float | None, int]:
-        """Select Ridge alpha via walk-forward CV (RidgeCV-equivalent for time series)."""
+    ) -> tuple[dict[float, dict[str, float]], int]:
+        """Compute walk-forward frontier stats for Ridge alpha selection."""
         if len(y) == 0 or len(set(dates)) < 3:
-            return float(default_alpha), None, 0
+            return {}, 0
 
         date_arr = np.array(dates)
         unique_dates = sorted(set(dates))
 
-        sse_by_alpha = {float(a): 0.0 for a in alphas}
-        n_by_alpha = {float(a): 0 for a in alphas}
+        fold_mse_by_alpha: dict[float, list[float]] = {
+            float(a): [] for a in sorted(set(float(a) for a in alphas if a > 0))
+        }
+        n_by_alpha = {alpha: 0 for alpha in fold_mse_by_alpha}
         folds = 0
 
         for val_date in unique_dates[1:]:
@@ -520,7 +538,7 @@ class BayesianTempModel:
             w_tr = sample_weight[train_mask] if sample_weight is not None else None
 
             fold_used = False
-            for alpha in sorted(set(float(a) for a in alphas if a > 0)):
+            for alpha in sorted(fold_mse_by_alpha):
                 model = Ridge(alpha=alpha, fit_intercept=False)
                 try:
                     if w_tr is not None:
@@ -532,20 +550,173 @@ class BayesianTempModel:
 
                 pred = model.predict(X_val)
                 err = pred - y_val
-                sse_by_alpha[alpha] += float(np.sum(err * err))
+                fold_mse_by_alpha[alpha].append(float(np.mean(err * err)))
                 n_by_alpha[alpha] += len(y_val)
                 fold_used = True
 
             if fold_used:
                 folds += 1
 
-        candidates = [a for a, n in n_by_alpha.items() if n > 0]
-        if not candidates:
-            return float(default_alpha), None, folds
+        frontier = {}
+        for alpha, fold_mses in fold_mse_by_alpha.items():
+            if not fold_mses:
+                continue
+            mean_mse = float(np.mean(fold_mses))
+            stderr_mse = (
+                float(np.std(fold_mses, ddof=1) / np.sqrt(len(fold_mses)))
+                if len(fold_mses) > 1
+                else 0.0
+            )
+            frontier[alpha] = {
+                "mean_mse": mean_mse,
+                "stderr_mse": stderr_mse,
+                "fold_count": float(len(fold_mses)),
+                "eval_rows": float(n_by_alpha[alpha]),
+            }
+        return frontier, folds
 
-        mse_by_alpha = {a: sse_by_alpha[a] / n_by_alpha[a] for a in candidates}
-        best_alpha = min(sorted(candidates), key=lambda a: mse_by_alpha[a])
-        return float(best_alpha), float(mse_by_alpha[best_alpha]), folds
+    @staticmethod
+    def _selector_coef_envelope(
+        weights_by_lead: dict[int, dict[str, float]],
+    ) -> tuple[bool, dict[str, float | None]]:
+        """Evaluate the Story 20 dispatched-lead coefficient envelope on raw weight maps."""
+        lead_stats = []
+        for lead_hours, weights in sorted(weights_by_lead.items()):
+            if lead_hours > v2cfg.MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS:
+                continue
+            values = [float(weight) for weight in weights.values()]
+            if not values:
+                continue
+            negatives = [weight for weight in values if weight < 0]
+            lead_stats.append(
+                {
+                    "lead_hours": int(lead_hours),
+                    "worst_weight": float(min(values)),
+                    "negative_ratio_pct": float(len(negatives) / len(values) * 100.0),
+                    "negative_sum_abs": float(sum(abs(weight) for weight in negatives)),
+                }
+            )
+
+        if not lead_stats:
+            return True, {
+                "worst_weight_dispatched": None,
+                "negative_ratio_dispatched_pct": None,
+                "negative_sum_abs_dispatched": 0.0,
+            }
+
+        worst_entry = min(lead_stats, key=lambda item: item["worst_weight"])
+        total_weights = 0
+        negative_weights = 0
+        negative_sum_abs_total = 0.0
+        for lead_hours, weights in sorted(weights_by_lead.items()):
+            if lead_hours > v2cfg.MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS:
+                continue
+            values = [float(weight) for weight in weights.values()]
+            total_weights += len(values)
+            negative_values = [weight for weight in values if weight < 0]
+            negative_weights += len(negative_values)
+            negative_sum_abs_total += sum(abs(weight) for weight in negative_values)
+
+        negative_ratio_pct = (
+            float(negative_weights / total_weights * 100.0) if total_weights else None
+        )
+        metrics = {
+            "worst_weight_dispatched": float(worst_entry["worst_weight"]),
+            "negative_ratio_dispatched_pct": negative_ratio_pct,
+            "negative_sum_abs_dispatched": float(negative_sum_abs_total),
+        }
+        passes = (
+            metrics["worst_weight_dispatched"] is not None
+            and metrics["worst_weight_dispatched"] >= v2cfg.MODEL_AUDIT_MIN_WORST_WEIGHT
+            and metrics["negative_ratio_dispatched_pct"] is not None
+            and metrics["negative_ratio_dispatched_pct"] <= v2cfg.MODEL_AUDIT_MAX_NEGATIVE_RATIO_PCT
+            and metrics["negative_sum_abs_dispatched"] <= v2cfg.MODEL_AUDIT_MAX_NEGATIVE_SUM_ABS
+        )
+        return passes, metrics
+
+    @staticmethod
+    def _select_constrained_ridge_alpha(
+        frontier: dict[float, dict[str, float]],
+        *,
+        min_required_folds: int,
+        min_rel_mse_tolerance: float,
+        max_rel_mse_tolerance: float,
+        stderr_multiplier: float,
+        coef_eval: Callable[[float], tuple[bool, dict[str, float | None]]] | None = None,
+    ) -> dict[str, Any]:
+        """Pick the most regularized alpha in the admissible band, subject to coef constraints."""
+        if not frontier:
+            return {
+                "status": "unavailable",
+                "reason": "no_frontier",
+                "fold_count": 0,
+            }
+
+        available_folds = int(max(stats["fold_count"] for stats in frontier.values()))
+        if available_folds < min_required_folds:
+            return {
+                "status": "unavailable",
+                "reason": "insufficient_folds",
+                "fold_count": available_folds,
+            }
+
+        best_alpha = min(sorted(frontier), key=lambda alpha: frontier[alpha]["mean_mse"])
+        best_stats = frontier[best_alpha]
+        base_mse = max(float(best_stats["mean_mse"]), 1e-9)
+        stderr_delta = float(best_stats["stderr_mse"]) * float(stderr_multiplier)
+        tolerance_delta = min(
+            max(stderr_delta, base_mse * float(min_rel_mse_tolerance)),
+            base_mse * float(max_rel_mse_tolerance),
+        )
+        admissible_mse_max = float(best_stats["mean_mse"] + tolerance_delta)
+        admissible_alphas = [
+            alpha
+            for alpha, stats in frontier.items()
+            if float(stats["mean_mse"]) <= admissible_mse_max
+        ]
+        admissible_alphas = sorted(admissible_alphas, reverse=True)
+
+        best_coef_ok = None
+        best_coef_metrics = None
+        if coef_eval is not None:
+            best_coef_ok, best_coef_metrics = coef_eval(best_alpha)
+
+        selected_alpha = None
+        selected_reason = "admissible_regularized"
+        selected_coef_metrics = None
+        for alpha in admissible_alphas:
+            if coef_eval is None:
+                selected_alpha = alpha
+                break
+            passes, coef_metrics = coef_eval(alpha)
+            if passes:
+                selected_alpha = alpha
+                selected_coef_metrics = coef_metrics
+                selected_reason = "best_mse" if alpha == best_alpha else "coef_constrained"
+                break
+
+        if selected_alpha is None:
+            selected_alpha = admissible_alphas[0]
+            selected_reason = "admissible_band_fallback"
+            if coef_eval is not None:
+                _, selected_coef_metrics = coef_eval(selected_alpha)
+
+        if selected_coef_metrics is None and coef_eval is not None:
+            _, selected_coef_metrics = coef_eval(selected_alpha)
+
+        return {
+            "status": "selected",
+            "reason": selected_reason,
+            "fold_count": available_folds,
+            "best_alpha": float(best_alpha),
+            "best_mse": float(best_stats["mean_mse"]),
+            "best_stderr": float(best_stats["stderr_mse"]),
+            "best_coef_ok": best_coef_ok,
+            "best_coef_metrics": best_coef_metrics,
+            "selected_alpha": float(selected_alpha),
+            "selected_mse": float(frontier[selected_alpha]["mean_mse"]),
+            "admissible_mse_max": admissible_mse_max,
+        }
 
     # ------------------------------------------------------------------
     # Fitting
@@ -594,6 +765,18 @@ class BayesianTempModel:
         self.ridge_alpha_cv_mse_global = None
         self.ridge_alpha_by_lead = {}
         self.ridge_alpha_cv_mse_by_lead = {}
+        self.ridge_alpha_best_global = 0.0
+        self.ridge_alpha_best_cv_mse_global = None
+        self.ridge_alpha_fold_count_global = 0
+        self.ridge_alpha_best_by_lead = {}
+        self.ridge_alpha_best_cv_mse_by_lead = {}
+        self.ridge_alpha_fold_count_by_lead = {}
+        self.ridge_alpha_selection_reason_global = ""
+        self.ridge_alpha_selection_reason_by_lead = {}
+        self.ridge_alpha_admissible_mse_global = None
+        self.ridge_alpha_admissible_mse_by_lead = {}
+        self.ridge_alpha_frontier_global = {}
+        self.ridge_alpha_frontier_by_lead = {}
 
         raw_data = self._load_training_data(as_of_date=as_of_date)
         if not raw_data:
@@ -704,6 +887,34 @@ class BayesianTempModel:
             best = max(model_counts, key=model_counts.get)
             self.models_used = [best]
 
+        per_lead_plan: dict[int, dict[str, Any]] = {}
+        for lh in LEAD_HOURS:
+            lead_obs = [obs for obs in debiased_data if obs["lead_hours"] == lh]
+            n_lead = len(lead_obs)
+            if n_lead < 10:
+                continue
+            lead_model_counts = {}
+            for obs in lead_obs:
+                for model_name in self.candidate_models:
+                    if model_name in obs:
+                        lead_model_counts[model_name] = lead_model_counts.get(model_name, 0) + 1
+
+            lead_models = [
+                model_name
+                for model_name in self.candidate_models
+                if lead_model_counts.get(model_name, 0)
+                >= MODEL_COVERAGE_OVERRIDES.get(model_name, coverage_threshold) * n_lead
+            ]
+            if not lead_models:
+                continue
+            extra_models = set(lead_models) - set(self.models_used)
+            missing_models = set(self.models_used) - set(lead_models)
+            per_lead_plan[lh] = {
+                "lead_models": lead_models,
+                "will_override": bool(extra_models or missing_models),
+                "n_lead": n_lead,
+            }
+
         # Build design matrix for global model (using debiased forecasts).
         dates_leads = []
         X_rows = []
@@ -749,7 +960,10 @@ class BayesianTempModel:
         if ridge_alpha_mode == "heuristic":
             self.ridge_alpha_global = float(default_alpha)
             self.ridge_alpha_cv_mse_global = None
-            wf_folds = 0
+            self.ridge_alpha_best_global = float(default_alpha)
+            self.ridge_alpha_best_cv_mse_global = None
+            self.ridge_alpha_fold_count_global = 0
+            self.ridge_alpha_selection_reason_global = "heuristic"
             log.info(
                 "Ridge alpha global heuristic for %s: alpha=%.3f",
                 self.city,
@@ -759,31 +973,79 @@ class BayesianTempModel:
             alpha_grid = sorted(
                 set(RIDGE_ALPHA_GRID + [default_alpha / 3.0, default_alpha, default_alpha * 3.0])
             )
-            self.ridge_alpha_global, self.ridge_alpha_cv_mse_global, wf_folds = (
-                self._select_ridge_alpha_walkforward(
-                    X_aug,
-                    y,
-                    [d for d, _ in dates_leads],
-                    alphas=alpha_grid,
-                    default_alpha=default_alpha,
-                    min_train_rows=n_params + 1,
-                    sample_weight=decay_weights,
-                )
+            frontier_global, _ = self._select_ridge_alpha_walkforward(
+                X_aug,
+                y,
+                [d for d, _ in dates_leads],
+                alphas=alpha_grid,
+                min_train_rows=n_params + 1,
+                sample_weight=decay_weights,
             )
-            if self.ridge_alpha_cv_mse_global is None:
-                log.info(
-                    "Ridge alpha global fallback for %s: alpha=%.3f (insufficient walk-forward folds)",
+            self.ridge_alpha_frontier_global = {
+                str(alpha): dict(stats) for alpha, stats in frontier_global.items()
+            }
+
+            global_envelope_leads = [
+                lh
+                for lh in LEAD_HOURS
+                if lh <= v2cfg.MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS
+                and not per_lead_plan.get(lh, {}).get("will_override", False)
+            ]
+
+            def _global_coef_eval(alpha: float) -> tuple[bool, dict[str, float | None]]:
+                ridge_candidate = Ridge(alpha=alpha, fit_intercept=False)
+                ridge_candidate.fit(X_aug, y, sample_weight=decay_weights)
+                beta_candidate = ridge_candidate.coef_
+                candidate_weights = {}
+                for lead_hours in global_envelope_leads:
+                    lead_days = lead_hours / 24.0
+                    candidate_weights[lead_hours] = {
+                        model_name: float(
+                            beta_candidate[1 + idx] + beta_candidate[1 + k + idx] * lead_days
+                        )
+                        for idx, model_name in enumerate(self.models_used)
+                    }
+                return self._selector_coef_envelope(candidate_weights)
+
+            selection_global = self._select_constrained_ridge_alpha(
+                frontier_global,
+                min_required_folds=v2cfg.RIDGE_SELECTOR_GLOBAL_MIN_FOLDS,
+                min_rel_mse_tolerance=v2cfg.RIDGE_SELECTOR_GLOBAL_MIN_REL_MSE,
+                max_rel_mse_tolerance=v2cfg.RIDGE_SELECTOR_GLOBAL_MAX_REL_MSE,
+                stderr_multiplier=v2cfg.RIDGE_SELECTOR_STDERR_MULTIPLIER,
+                coef_eval=_global_coef_eval if global_envelope_leads else None,
+            )
+            if selection_global["status"] != "selected":
+                raise RidgeAlphaSelectionUnavailable(
+                    f"{self.city}: global constrained alpha selection unavailable "
+                    f"({selection_global['reason']}, folds={selection_global['fold_count']}, "
+                    f"required={v2cfg.RIDGE_SELECTOR_GLOBAL_MIN_FOLDS})"
+                )
+
+            self.ridge_alpha_best_global = float(selection_global["best_alpha"])
+            self.ridge_alpha_best_cv_mse_global = float(selection_global["best_mse"])
+            self.ridge_alpha_fold_count_global = int(selection_global["fold_count"])
+            self.ridge_alpha_global = float(selection_global["selected_alpha"])
+            self.ridge_alpha_cv_mse_global = float(selection_global["selected_mse"])
+            self.ridge_alpha_selection_reason_global = str(selection_global["reason"])
+            self.ridge_alpha_admissible_mse_global = float(selection_global["admissible_mse_max"])
+            if self.ridge_alpha_selection_reason_global == "admissible_band_fallback":
+                log.warning(
+                    "Ridge alpha global fallback for %s: selected=%.3f best=%.3f (no admissible alpha passed coefficient envelope)",
                     self.city,
                     self.ridge_alpha_global,
+                    self.ridge_alpha_best_global,
                 )
-            else:
-                log.info(
-                    "Ridge alpha global for %s: alpha=%.3f wf_mse=%.4f folds=%d",
-                    self.city,
-                    self.ridge_alpha_global,
-                    self.ridge_alpha_cv_mse_global,
-                    wf_folds,
-                )
+            log.info(
+                "Ridge alpha global for %s: selected=%.3f best=%.3f selected_wf_mse=%.4f best_wf_mse=%.4f folds=%d reason=%s",
+                self.city,
+                self.ridge_alpha_global,
+                self.ridge_alpha_best_global,
+                self.ridge_alpha_cv_mse_global,
+                self.ridge_alpha_best_cv_mse_global,
+                self.ridge_alpha_fold_count_global,
+                self.ridge_alpha_selection_reason_global,
+            )
 
         ridge = Ridge(alpha=self.ridge_alpha_global, fit_intercept=False)
         ridge.fit(X_aug, y, sample_weight=decay_weights)
@@ -819,38 +1081,13 @@ class BayesianTempModel:
         self.r_squared = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
 
         # ========== Pass 2: Per-lead models ==========
-        # For each lead, find models with ≥75% coverage at that lead.
-        # Activate per-lead fitting when a lead has EXTRA models beyond
-        # the global set, OR when a global model is MISSING at that lead
-        # (e.g., HRRR has data at D-0 but not D-2/D-3).
         self.use_per_lead = False
         for lh in LEAD_HOURS:
-            lead_obs = [obs for obs in debiased_data if obs["lead_hours"] == lh]
-            n_lead = len(lead_obs)
-            if n_lead < 10:
+            plan = per_lead_plan.get(lh)
+            if not plan:
                 continue
-
-            # Count model coverage at this specific lead
-            lead_model_counts = {}
-            for obs in lead_obs:
-                for m in self.candidate_models:
-                    if m in obs:
-                        lead_model_counts[m] = lead_model_counts.get(m, 0) + 1
-
-            lead_models = [
-                m
-                for m in self.candidate_models
-                if lead_model_counts.get(m, 0)
-                >= MODEL_COVERAGE_OVERRIDES.get(m, coverage_threshold) * n_lead
-            ]
-            if not lead_models:
-                continue
-
-            # Check for extra models (not in global) or missing models
-            # (in global but lacking coverage at this lead)
-            extra_models = set(lead_models) - set(self.models_used)
-            missing_models = set(self.models_used) - set(lead_models)
-            if not extra_models and not missing_models:
+            lead_models = plan["lead_models"]
+            if not plan["will_override"]:
                 self.per_lead_models[lh] = list(self.models_used)
                 continue
 
@@ -882,6 +1119,10 @@ class BayesianTempModel:
             if ridge_alpha_mode == "heuristic":
                 ridge_alpha_l = float(default_alpha_l)
                 ridge_mse_l = None
+                self.ridge_alpha_best_by_lead[lh] = float(default_alpha_l)
+                self.ridge_alpha_best_cv_mse_by_lead[lh] = None
+                self.ridge_alpha_fold_count_by_lead[lh] = 0
+                self.ridge_alpha_selection_reason_by_lead[lh] = "heuristic"
             else:
                 alpha_grid_l = sorted(
                     set(
@@ -889,15 +1130,90 @@ class BayesianTempModel:
                         + [default_alpha_l / 3.0, default_alpha_l, default_alpha_l * 3.0]
                     )
                 )
-                ridge_alpha_l, ridge_mse_l, _ = self._select_ridge_alpha_walkforward(
+                frontier_l, _ = self._select_ridge_alpha_walkforward(
                     X_l_aug,
                     y_l,
                     lead_dates,
                     alphas=alpha_grid_l,
-                    default_alpha=default_alpha_l,
                     min_train_rows=k_l + 2,
                     sample_weight=decay_weights_l,
                 )
+                self.ridge_alpha_frontier_by_lead[lh] = {
+                    str(alpha): dict(stats) for alpha, stats in frontier_l.items()
+                }
+
+                def _make_lead_coef_eval(
+                    lead_hours: int,
+                    X_l_aug_local: np.ndarray,
+                    y_l_local: np.ndarray,
+                    decay_weights_l_local: np.ndarray,
+                    lead_models_local: list[str],
+                ) -> Callable[[float], tuple[bool, dict[str, float | None]]]:
+                    def _lead_coef_eval(alpha: float) -> tuple[bool, dict[str, float | None]]:
+                        if lead_hours > v2cfg.MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS:
+                            return True, {
+                                "worst_weight_dispatched": None,
+                                "negative_ratio_dispatched_pct": None,
+                                "negative_sum_abs_dispatched": 0.0,
+                            }
+                        ridge_candidate = Ridge(alpha=alpha, fit_intercept=False)
+                        ridge_candidate.fit(
+                            X_l_aug_local,
+                            y_l_local,
+                            sample_weight=decay_weights_l_local,
+                        )
+                        beta_candidate = ridge_candidate.coef_
+                        candidate_weights = {
+                            lead_hours: {
+                                model_name: float(beta_candidate[1 + idx])
+                                for idx, model_name in enumerate(lead_models_local)
+                            }
+                        }
+                        return self._selector_coef_envelope(candidate_weights)
+
+                    return _lead_coef_eval
+
+                lead_coef_eval = _make_lead_coef_eval(
+                    lh,
+                    X_l_aug,
+                    y_l,
+                    decay_weights_l,
+                    list(lead_models),
+                )
+
+                selection_lead = self._select_constrained_ridge_alpha(
+                    frontier_l,
+                    min_required_folds=v2cfg.RIDGE_SELECTOR_PER_LEAD_MIN_FOLDS,
+                    min_rel_mse_tolerance=v2cfg.RIDGE_SELECTOR_PER_LEAD_MIN_REL_MSE,
+                    max_rel_mse_tolerance=v2cfg.RIDGE_SELECTOR_PER_LEAD_MAX_REL_MSE,
+                    stderr_multiplier=v2cfg.RIDGE_SELECTOR_STDERR_MULTIPLIER,
+                    coef_eval=lead_coef_eval
+                    if lh <= v2cfg.MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS
+                    else None,
+                )
+                if selection_lead["status"] != "selected":
+                    raise RidgeAlphaSelectionUnavailable(
+                        f"{self.city}: D-{lh // 24} constrained alpha selection unavailable "
+                        f"({selection_lead['reason']}, folds={selection_lead['fold_count']}, "
+                        f"required={v2cfg.RIDGE_SELECTOR_PER_LEAD_MIN_FOLDS})"
+                    )
+                ridge_alpha_l = float(selection_lead["selected_alpha"])
+                ridge_mse_l = float(selection_lead["selected_mse"])
+                self.ridge_alpha_best_by_lead[lh] = float(selection_lead["best_alpha"])
+                self.ridge_alpha_best_cv_mse_by_lead[lh] = float(selection_lead["best_mse"])
+                self.ridge_alpha_fold_count_by_lead[lh] = int(selection_lead["fold_count"])
+                self.ridge_alpha_selection_reason_by_lead[lh] = str(selection_lead["reason"])
+                self.ridge_alpha_admissible_mse_by_lead[lh] = float(
+                    selection_lead["admissible_mse_max"]
+                )
+                if self.ridge_alpha_selection_reason_by_lead[lh] == "admissible_band_fallback":
+                    log.warning(
+                        "Ridge alpha per-lead fallback for %s D-%d: selected=%.3f best=%.3f (no admissible alpha passed coefficient envelope)",
+                        self.city,
+                        lh // 24,
+                        ridge_alpha_l,
+                        self.ridge_alpha_best_by_lead[lh],
+                    )
             self.ridge_alpha_by_lead[lh] = float(ridge_alpha_l)
             if ridge_mse_l is not None:
                 self.ridge_alpha_cv_mse_by_lead[lh] = float(ridge_mse_l)
@@ -929,13 +1245,15 @@ class BayesianTempModel:
 
             self.use_per_lead = True
             log.info(
-                "Per-lead fit D-%d: %d models (%s), n=%d, R²=%.4f, alpha=%.3f",
+                "Per-lead fit D-%d: %d models (%s), n=%d, R²=%.4f, selected_alpha=%.3f, best_alpha=%.3f, reason=%s",
                 lh // 24,
                 k_l,
                 ", ".join(lead_models),
                 n_l,
                 self.per_lead_r2[lh],
                 ridge_alpha_l,
+                self.ridge_alpha_best_by_lead.get(lh, ridge_alpha_l),
+                self.ridge_alpha_selection_reason_by_lead.get(lh, "heuristic"),
             )
 
         # --- Stage 2: calibrate δ from ensemble spread vs |residual| ---
@@ -1178,9 +1496,29 @@ class BayesianTempModel:
                 "ridge_alpha_mode": self.ridge_alpha_mode,
                 "ridge_alpha_global": self.ridge_alpha_global,
                 "ridge_alpha_cv_mse_global": self.ridge_alpha_cv_mse_global,
+                "ridge_alpha_best_global": self.ridge_alpha_best_global,
+                "ridge_alpha_best_cv_mse_global": self.ridge_alpha_best_cv_mse_global,
+                "ridge_alpha_fold_count_global": self.ridge_alpha_fold_count_global,
                 "ridge_alpha_by_lead": {str(k): v for k, v in self.ridge_alpha_by_lead.items()},
                 "ridge_alpha_cv_mse_by_lead": {
                     str(k): v for k, v in self.ridge_alpha_cv_mse_by_lead.items()
+                },
+                "ridge_alpha_best_by_lead": {
+                    str(k): v for k, v in self.ridge_alpha_best_by_lead.items()
+                },
+                "ridge_alpha_best_cv_mse_by_lead": {
+                    str(k): v for k, v in self.ridge_alpha_best_cv_mse_by_lead.items()
+                },
+                "ridge_alpha_fold_count_by_lead": {
+                    str(k): v for k, v in self.ridge_alpha_fold_count_by_lead.items()
+                },
+                "ridge_alpha_selection_reason_global": self.ridge_alpha_selection_reason_global,
+                "ridge_alpha_selection_reason_by_lead": {
+                    str(k): v for k, v in self.ridge_alpha_selection_reason_by_lead.items()
+                },
+                "ridge_alpha_admissible_mse_global": self.ridge_alpha_admissible_mse_global,
+                "ridge_alpha_admissible_mse_by_lead": {
+                    str(k): v for k, v in self.ridge_alpha_admissible_mse_by_lead.items()
                 },
             }
         )
@@ -1300,11 +1638,39 @@ class BayesianTempModel:
         self.ridge_alpha_cv_mse_global = (
             float(ridge_mse_global) if ridge_mse_global is not None else None
         )
+        self.ridge_alpha_best_global = float(coefs.get("ridge_alpha_best_global", 0.0) or 0.0)
+        ridge_best_mse_global = coefs.get("ridge_alpha_best_cv_mse_global")
+        self.ridge_alpha_best_cv_mse_global = (
+            float(ridge_best_mse_global) if ridge_best_mse_global is not None else None
+        )
+        self.ridge_alpha_fold_count_global = int(coefs.get("ridge_alpha_fold_count_global", 0) or 0)
         self.ridge_alpha_by_lead = {
             int(k): float(v) for k, v in coefs.get("ridge_alpha_by_lead", {}).items()
         }
         self.ridge_alpha_cv_mse_by_lead = {
             int(k): float(v) for k, v in coefs.get("ridge_alpha_cv_mse_by_lead", {}).items()
+        }
+        self.ridge_alpha_best_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_best_by_lead", {}).items()
+        }
+        self.ridge_alpha_best_cv_mse_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_best_cv_mse_by_lead", {}).items()
+        }
+        self.ridge_alpha_fold_count_by_lead = {
+            int(k): int(v) for k, v in coefs.get("ridge_alpha_fold_count_by_lead", {}).items()
+        }
+        self.ridge_alpha_selection_reason_global = coefs.get(
+            "ridge_alpha_selection_reason_global", ""
+        )
+        self.ridge_alpha_selection_reason_by_lead = {
+            int(k): str(v) for k, v in coefs.get("ridge_alpha_selection_reason_by_lead", {}).items()
+        }
+        admissible_global = coefs.get("ridge_alpha_admissible_mse_global")
+        self.ridge_alpha_admissible_mse_global = (
+            float(admissible_global) if admissible_global is not None else None
+        )
+        self.ridge_alpha_admissible_mse_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_admissible_mse_by_lead", {}).items()
         }
 
         self.residual_std = row["residual_std"]

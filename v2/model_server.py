@@ -138,11 +138,44 @@ class ModelServer:
             model.ridge_alpha_cv_mse_global = coefs.get("ridge_alpha_cv_mse_global")
             if model.ridge_alpha_cv_mse_global is not None:
                 model.ridge_alpha_cv_mse_global = float(model.ridge_alpha_cv_mse_global)
+            model.ridge_alpha_best_global = float(coefs.get("ridge_alpha_best_global", 0.0) or 0.0)
+            best_cv_mse = coefs.get("ridge_alpha_best_cv_mse_global")
+            model.ridge_alpha_best_cv_mse_global = (
+                float(best_cv_mse) if best_cv_mse is not None else None
+            )
+            model.ridge_alpha_fold_count_global = int(
+                coefs.get("ridge_alpha_fold_count_global", 0) or 0
+            )
             model.ridge_alpha_by_lead = {
                 int(k): float(v) for k, v in coefs.get("ridge_alpha_by_lead", {}).items()
             }
             model.ridge_alpha_cv_mse_by_lead = {
                 int(k): float(v) for k, v in coefs.get("ridge_alpha_cv_mse_by_lead", {}).items()
+            }
+            model.ridge_alpha_best_by_lead = {
+                int(k): float(v) for k, v in coefs.get("ridge_alpha_best_by_lead", {}).items()
+            }
+            model.ridge_alpha_best_cv_mse_by_lead = {
+                int(k): float(v)
+                for k, v in coefs.get("ridge_alpha_best_cv_mse_by_lead", {}).items()
+            }
+            model.ridge_alpha_fold_count_by_lead = {
+                int(k): int(v) for k, v in coefs.get("ridge_alpha_fold_count_by_lead", {}).items()
+            }
+            model.ridge_alpha_selection_reason_global = coefs.get(
+                "ridge_alpha_selection_reason_global", ""
+            )
+            model.ridge_alpha_selection_reason_by_lead = {
+                int(k): str(v)
+                for k, v in coefs.get("ridge_alpha_selection_reason_by_lead", {}).items()
+            }
+            admissible_global = coefs.get("ridge_alpha_admissible_mse_global")
+            model.ridge_alpha_admissible_mse_global = (
+                float(admissible_global) if admissible_global is not None else None
+            )
+            model.ridge_alpha_admissible_mse_by_lead = {
+                int(k): float(v)
+                for k, v in coefs.get("ridge_alpha_admissible_mse_by_lead", {}).items()
             }
             model.intercept = float(data.get("intercept", 0))
             model.residual_std = float(data.get("residual_std", 0))
