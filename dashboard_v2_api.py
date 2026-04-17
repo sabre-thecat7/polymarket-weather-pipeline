@@ -524,7 +524,7 @@ async def equity(mode: str = "dry"):
     try:
         from v2.bankroll import effective_bankroll
 
-        bankroll_start = config.BANKROLL
+        bankroll_start = config.LIVE_BANKROLL_START if mode == "live" else config.BANKROLL
 
         daily = conn.execute(
             """SELECT DATE(exit_ts) as d,
