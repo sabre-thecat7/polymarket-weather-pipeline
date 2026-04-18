@@ -18,12 +18,18 @@ import logging
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
 from config import CITIES
 from db_router import get_conn
-from scripts.backtest_running_max import _replay_position
+from scripts.backtest_running_max import (
+    _compute_evs,
+    _get_bbo_at_hour,
+    _get_snapshot_at_hour,
+    parse_bucket_bounds,
+)
 from v2.running_max_model import ExceedanceModel
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -131,42 +137,177 @@ FLOOR_HOURS = list(range(10, 19))  # 10 to 18
 MIN_ENTRIES = [round(0.40 + i * 0.10, 2) for i in range(5)]  # 0.40 to 0.80
 
 
-def _evaluate_combo(
-    positions,
-    model,
-    conn_w,
-    conn_t,
-    conn_mts,
-    p_hit_thresh,
-    margin,
-    floor_hour,
-    min_entry,
-):
-    """Evaluate one parameter combo on a set of positions.
+def _collect_position_timeline(pos_row, model, conn_w, conn_t, conn_mts):
+    """Replay a position once and collect all hourly guard evaluation data.
+
+    Returns dict with:
+      - metadata: id, city, date, bucket, entry_price, actual_pnl, was_winner, shares, excluded
+      - timeline: list of {hour, p_hit, exit_ev, hold_ev, source} for each eligible hour
+    """
+    (
+        pos_id,
+        city,
+        mdate,
+        bucket,
+        side,
+        entry_price,
+        actual_pnl,
+        exit_strat,
+        shares,
+        cost_basis,
+    ) = pos_row
+
+    meta = {
+        "id": pos_id,
+        "city": city,
+        "date": mdate,
+        "bucket": bucket,
+        "entry_price": entry_price,
+        "actual_pnl": actual_pnl,
+        "was_winner": actual_pnl > 0,
+        "shares": shares,
+        "cost_basis": cost_basis,
+        "excluded": False,
+        "timeline": [],
+    }
+
+    cfg = CITIES.get(city, {})
+    tz_name = cfg.get("tz", "UTC")
+    station = cfg.get("primary_station", "")
+    is_c = cfg.get("temperature_unit", "fahrenheit") == "celsius"
+    temp_col = "temp_c" if is_c else "temp_f"
+
+    if not station:
+        meta["excluded"] = True
+        return meta
+
+    bounds = parse_bucket_bounds(bucket, city)
+    if bounds is None:
+        meta["excluded"] = True
+        return meta
+
+    bucket_lo, bucket_hi = bounds
+
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        meta["excluded"] = True
+        return meta
+
+    # Use the lowest possible guard_start so we collect ALL hours that
+    # any floor_hour combo might need (FLOOR_HOURS starts at 10)
+    earliest_guard_start = model.guard_start_hour(city)
+
+    # Get station obs for this date
+    obs_rows = conn_w.execute(
+        f"""SELECT obs_time, {temp_col} as temp FROM station_obs_hourly
+            WHERE station=? AND {temp_col} IS NOT NULL
+            AND date(obs_time) BETWEEN date(?, '-1 day') AND date(?, '+1 day')
+            ORDER BY obs_time""",
+        (station, mdate, mdate),
+    ).fetchall()
+
+    if not obs_rows:
+        meta["excluded"] = True
+        return meta
+
+    # Reconstruct running max hour by hour on market_date
+    running_max = float("-inf")
+    timeline = []
+
+    for obs_time_str, temp in obs_rows:
+        try:
+            if "T" in str(obs_time_str):
+                dt = datetime.fromisoformat(str(obs_time_str).replace("Z", "+00:00"))
+            else:
+                dt = datetime.strptime(str(obs_time_str), "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone.utc
+                )
+            local_dt = dt.astimezone(tz)
+            if local_dt.strftime("%Y-%m-%d") != mdate:
+                continue
+
+            local_hour = local_dt.hour
+            running_max = max(running_max, temp)
+
+            # Collect from earliest possible guard start
+            if local_hour < earliest_guard_start:
+                continue
+
+            p_hit = model.p_bucket_hit(running_max, bucket_lo, bucket_hi, city, local_hour)
+
+            # Get executable price at this hour
+            bbo = _get_bbo_at_hour(conn_t, city, bucket, mdate, local_hour, tz)
+            if bbo is None:
+                bbo = _get_snapshot_at_hour(conn_mts, city, bucket, mdate, local_hour, tz)
+            if bbo is None:
+                continue  # No price data at this hour
+
+            exit_ev, hold_ev = _compute_evs(p_hit, entry_price, bbo["yes_ask"], side)
+
+            timeline.append(
+                {
+                    "hour": local_hour,
+                    "p_hit": p_hit,
+                    "exit_ev": exit_ev,
+                    "hold_ev": hold_ev,
+                    "source": bbo["source"],
+                }
+            )
+
+        except Exception:
+            continue
+
+    meta["timeline"] = timeline
+    return meta
+
+
+def _evaluate_combo(cached_positions, p_hit_thresh, margin, floor_hour, min_entry):
+    """Evaluate one parameter combo using pre-cached position timelines. Pure in-memory.
 
     Returns dict with: fires, tp, fp, net_delta, benefit, cost, bc_ratio,
     active_dates, active_positive, stability.
     """
-    results = []
-    for pos in positions:
-        r = _replay_position(
-            pos,
-            model,
-            conn_w,
-            conn_t,
-            conn_mts,
-            ev_margin=margin,
-            min_entry=min_entry,
-            floor_hour=floor_hour,
-        )
-        # Apply p_hit threshold filter on top of replay
-        if r["guard_fired"] and r["fire_p_hit"] is not None and r["fire_p_hit"] < p_hit_thresh:
-            # Override: p_hit below threshold, un-fire
-            r["guard_fired"] = False
-            r["guard_pnl"] = r["actual_pnl"]
-        results.append(r)
+    in_scope = []
+    for pos in cached_positions:
+        if pos["excluded"]:
+            continue
+        if pos["entry_price"] < min_entry:
+            continue
 
-    in_scope = [r for r in results if not r["excluded"]]
+        actual_pnl = pos["actual_pnl"]
+        was_winner = pos["was_winner"]
+
+        # Find first qualifying hour in timeline
+        guard_fired = False
+        guard_pnl = actual_pnl
+        for t in pos["timeline"]:
+            if t["hour"] < floor_hour:
+                continue
+            if t["p_hit"] < p_hit_thresh:
+                continue
+            if t["exit_ev"] <= t["hold_ev"] + margin:
+                continue
+            # Guard fires
+            guard_fired = True
+            shares = (
+                pos["shares"]
+                if pos["shares"]
+                else pos["cost_basis"] / max(pos["entry_price"], 0.01)
+            )
+            guard_pnl = t["exit_ev"] * shares
+            break
+
+        in_scope.append(
+            {
+                "date": pos["date"],
+                "actual_pnl": actual_pnl,
+                "guard_pnl": guard_pnl,
+                "guard_fired": guard_fired,
+                "was_winner": was_winner,
+            }
+        )
+
     if not in_scope:
         return None
 
@@ -213,10 +354,47 @@ def _evaluate_combo(
     }
 
 
-def run_param_sweep(positions, dates, model, conn_w, conn_t, conn_mts, output_dir: Path):
+def _cache_timelines(positions, model, conn_w, conn_t, conn_mts, label=""):
+    """Phase 1: Replay each position ONCE and cache full hourly timelines.
+
+    Returns list of cached position dicts with metadata + timeline.
+    """
+    cached = []
+    for i, pos in enumerate(positions, 1):
+        tl = _collect_position_timeline(pos, model, conn_w, conn_t, conn_mts)
+        cached.append(tl)
+        if i % 100 == 0:
+            log.info("  %s: cached %d/%d positions", label, i, len(positions))
+    excluded = sum(1 for c in cached if c["excluded"])
+    with_data = sum(1 for c in cached if not c["excluded"] and c["timeline"])
+    log.info(
+        "  %s: %d total, %d excluded, %d with timeline data",
+        label,
+        len(cached),
+        excluded,
+        with_data,
+    )
+    return cached
+
+
+def run_param_sweep(
+    positions,
+    dates,
+    model,
+    conn_w,
+    conn_t,
+    conn_mts,
+    output_dir: Path,
+    cached_train=None,
+    cached_test=None,
+):
     """Section 1: Walk-forward parameter sweep.
 
     Train on dates[:8], test on dates[8:]. Report both.
+    Phase 1 replays each position ONCE (DB-heavy), Phase 2 sweeps in-memory.
+
+    If cached_train/cached_test are provided, skips Phase 1 caching.
+    Returns (final_results, cached_train, cached_test) so callers can reuse.
     """
     train, test, train_dates, test_dates = split_walk_forward(positions, dates)
     log.info(
@@ -230,22 +408,26 @@ def run_param_sweep(positions, dates, model, conn_w, conn_t, conn_mts, output_di
     if not test:
         log.warning("No test dates — walk-forward validation not possible")
 
-    # Coarse sweep first: skip some combos for speed
-    # Use every 2nd p_hit, every 2nd margin to reduce from 7425 to ~1800
+    # Phase 1: Cache all position timelines ONCE (slow, DB-heavy)
+    if cached_train is None:
+        log.info("Phase 1: Caching position timelines...")
+        cached_train = _cache_timelines(train, model, conn_w, conn_t, conn_mts, label="train")
+    if cached_test is None:
+        cached_test = (
+            _cache_timelines(test, model, conn_w, conn_t, conn_mts, label="test") if test else []
+        )
+
+    # Phase 2: Sweep all combos in-memory (fast)
     coarse_results = []
     total_combos = len(P_HIT_THRESHOLDS) * len(MARGINS) * len(FLOOR_HOURS) * len(MIN_ENTRIES)
-    log.info("Sweeping %d parameter combos on train block...", total_combos)
+    log.info("Phase 2: Sweeping %d parameter combos in-memory on train block...", total_combos)
 
     for p_thresh in P_HIT_THRESHOLDS:
         for margin in MARGINS:
             for floor_h in FLOOR_HOURS:
                 for min_ent in MIN_ENTRIES:
                     result_train = _evaluate_combo(
-                        train,
-                        model,
-                        conn_w,
-                        conn_t,
-                        conn_mts,
+                        cached_train,
                         p_thresh,
                         margin,
                         floor_h,
@@ -266,17 +448,13 @@ def run_param_sweep(positions, dates, model, conn_w, conn_t, conn_mts, output_di
     # Sort by train net_delta, take top 20 for test evaluation
     coarse_results.sort(key=lambda x: x["train"]["net_delta"], reverse=True)
     top_n = min(20, len(coarse_results))
-    log.info("Top %d combos by train net_delta, evaluating on test block...", top_n)
+    log.info("Top %d combos by train net_delta, evaluating on test block (in-memory)...", top_n)
 
     final_results = []
     for combo in coarse_results[:top_n]:
-        if test:
+        if cached_test:
             result_test = _evaluate_combo(
-                test,
-                model,
-                conn_w,
-                conn_t,
-                conn_mts,
+                cached_test,
                 combo["p_hit"],
                 combo["margin"],
                 combo["floor_hour"],
@@ -287,13 +465,9 @@ def run_param_sweep(positions, dates, model, conn_w, conn_t, conn_mts, output_di
         combo["test"] = result_test
         final_results.append(combo)
 
-    # Also evaluate current params on both blocks
+    # Also evaluate current params on both blocks (in-memory)
     current = _evaluate_combo(
-        train,
-        model,
-        conn_w,
-        conn_t,
-        conn_mts,
+        cached_train,
         0.30,
         0.030,
         15,
@@ -301,17 +475,13 @@ def run_param_sweep(positions, dates, model, conn_w, conn_t, conn_mts, output_di
     )
     current_test = (
         _evaluate_combo(
-            test,
-            model,
-            conn_w,
-            conn_t,
-            conn_mts,
+            cached_test,
             0.30,
             0.030,
             15,
             0.60,
         )
-        if test
+        if cached_test
         else None
     )
 
@@ -395,7 +565,7 @@ def run_param_sweep(positions, dates, model, conn_w, conn_t, conn_mts, output_di
 
     report_path.write_text("".join(lines))
     log.info("Parameter sweep report: %s", report_path)
-    return final_results
+    return final_results, cached_train, cached_test
 
 
 # --- Section 2: XGB vs OLS Shadow Comparison ---
@@ -569,68 +739,93 @@ def run_xgb_comparison(positions, xgb_signals, ols_signals, actuals, output_dir:
 # --- Section 3: Composite Guard with XGB ---
 
 
-def _replay_position_with_alpha(
-    pos_row,
-    model,
-    conn_w,
-    conn_t,
-    conn_mts,
-    xgb_signals,
-    alpha,
-    margin,
-    floor_hour,
-    min_entry,
-    p_hit_thresh,
+def _evaluate_alpha_combo(
+    cached_positions, xgb_signals, alpha, p_hit_thresh, margin, floor_hour, min_entry
 ):
-    """Replay a position with blended p_hit = α * exceedance + (1-α) * xgb_bucket_prob.
+    """Evaluate one α blend combo using pre-cached timelines + XGB signals. Pure in-memory.
 
-    First runs the normal replay to get fire_p_hit (exceedance),
-    then blends with XGB if available.
+    Blends p_hit = α * exceedance + (1-α) * xgb_bucket_prob at each hour,
+    then applies the same guard logic as _evaluate_combo.
     """
-    result = _replay_position(
-        pos_row,
-        model,
-        conn_w,
-        conn_t,
-        conn_mts,
-        ev_margin=margin,
-        min_entry=min_entry,
-        floor_hour=floor_hour,
-    )
+    in_scope = []
+    for pos in cached_positions:
+        if pos["excluded"]:
+            continue
+        if pos["entry_price"] < min_entry:
+            continue
 
-    if result["excluded"]:
-        return result
+        actual_pnl = pos["actual_pnl"]
+        was_winner = pos["was_winner"]
+        entry_price = pos["entry_price"]
 
-    # Get XGB signal for this position
-    city, mdate, bucket = pos_row[1], pos_row[2], pos_row[3]
-    key = (city, mdate, bucket)
-    xgb = xgb_signals.get(key)
+        # Get XGB signal for blending
+        key = (pos["city"], pos["date"], pos["bucket"])
+        xgb = xgb_signals.get(key)
 
-    if result["guard_fired"] and result["fire_p_hit"] is not None:
-        exceedance_p = result["fire_p_hit"]
+        guard_fired = False
+        guard_pnl = actual_pnl
+        for t in pos["timeline"]:
+            if t["hour"] < floor_hour:
+                continue
 
-        if xgb is not None and alpha < 1.0:
-            # XGB our_prob = P(bucket YES), which is what we need for p_hit
-            xgb_p = xgb["our_prob"]
-            blended_p = alpha * exceedance_p + (1 - alpha) * xgb_p
-        else:
-            blended_p = exceedance_p
+            exceedance_p = t["p_hit"]
 
-        # Re-evaluate with blended p_hit
-        if blended_p < p_hit_thresh:
-            result["guard_fired"] = False
-            result["guard_pnl"] = result["actual_pnl"]
-        else:
+            # Blend with XGB if available
+            if xgb is not None and alpha < 1.0:
+                xgb_p = xgb["our_prob"]
+                blended_p = alpha * exceedance_p + (1 - alpha) * xgb_p
+            else:
+                blended_p = exceedance_p
+
+            if blended_p < p_hit_thresh:
+                continue
+
             # Recompute hold_ev with blended p_hit
-            entry_price = pos_row[5]
-            hold_ev = (1 - blended_p) * (1 - entry_price) - blended_p * entry_price
-            if result["fire_exit_ev"] <= hold_ev + margin:
-                result["guard_fired"] = False
-                result["guard_pnl"] = result["actual_pnl"]
+            blended_hold_ev = (1.0 - blended_p) * (1.0 - entry_price) - blended_p * entry_price
 
-        result["blended_p_hit"] = blended_p
+            if t["exit_ev"] <= blended_hold_ev + margin:
+                continue
 
-    return result
+            # Guard fires
+            guard_fired = True
+            shares = pos["shares"] if pos["shares"] else pos["cost_basis"] / max(entry_price, 0.01)
+            guard_pnl = t["exit_ev"] * shares
+            break
+
+        in_scope.append(
+            {
+                "date": pos["date"],
+                "actual_pnl": actual_pnl,
+                "guard_pnl": guard_pnl,
+                "guard_fired": guard_fired,
+                "was_winner": was_winner,
+            }
+        )
+
+    if not in_scope:
+        return None
+
+    fired = [r for r in in_scope if r["guard_fired"]]
+    tp = [r for r in fired if not r["was_winner"]]
+    fp = [r for r in fired if r["was_winner"]]
+
+    hold_pnl = sum(r["actual_pnl"] for r in in_scope)
+    guard_pnl_total = sum(r["guard_pnl"] for r in in_scope)
+    net_delta = guard_pnl_total - hold_pnl
+
+    benefit = sum(r["guard_pnl"] - r["actual_pnl"] for r in tp)
+    cost = abs(sum(r["guard_pnl"] - r["actual_pnl"] for r in fp))
+    bc_ratio = benefit / max(cost, 0.01)
+
+    return {
+        "fires": len(fired),
+        "tp": len(tp),
+        "fp": len(fp),
+        "net_delta": round(net_delta, 2),
+        "benefit": round(benefit, 2),
+        "cost": round(cost, 2),
+        "bc_ratio": round(bc_ratio, 2),
+    }
 
 
 def run_alpha_sweep(
@@ -643,8 +838,13 @@ def run_alpha_sweep(
     xgb_signals,
     best_params,
     output_dir: Path,
+    cached_train=None,
+    cached_test=None,
 ):
-    """Section 3: Sweep α from 0.0 to 1.0 with walk-forward validation."""
+    """Section 3: Sweep α from 0.0 to 1.0 with walk-forward validation.
+
+    Reuses cached timelines from Section 1 if provided. All α combos evaluated in-memory.
+    """
     train, test, train_dates, test_dates = split_walk_forward(positions, dates)
     alphas = [round(i * 0.1, 1) for i in range(11)]  # 0.0 to 1.0
 
@@ -652,6 +852,17 @@ def run_alpha_sweep(
     margin = best_params.get("margin", 0.030)
     floor_hour = best_params.get("floor_hour", 15)
     min_entry = best_params.get("min_entry", 0.60)
+
+    # Reuse cached timelines from param sweep, or cache now
+    if cached_train is None:
+        log.info("Alpha sweep — caching position timelines...")
+        cached_train = _cache_timelines(train, model, conn_w, conn_t, conn_mts, label="alpha-train")
+    if cached_test is None:
+        cached_test = (
+            _cache_timelines(test, model, conn_w, conn_t, conn_mts, label="alpha-test")
+            if test
+            else []
+        )
 
     ts = datetime.now().strftime("%Y%m%d")
     report_path = output_dir / f"guard_alpha_sweep_{ts}.md"
@@ -669,75 +880,31 @@ def run_alpha_sweep(
         "|---|-------------|---------|-----------|------------|--------|----------|\n",
     ]
 
+    # Phase 2: Sweep all α combos in-memory
     for alpha in alphas:
-        # Train block
-        train_results = []
-        for pos in train:
-            r = _replay_position_with_alpha(
-                pos,
-                model,
-                conn_w,
-                conn_t,
-                conn_mts,
-                xgb_signals,
-                alpha,
-                margin,
-                floor_hour,
-                min_entry,
-                p_hit_thresh,
-            )
-            train_results.append(r)
+        train_result = _evaluate_alpha_combo(
+            cached_train, xgb_signals, alpha, p_hit_thresh, margin, floor_hour, min_entry
+        )
 
-        train_in_scope = [r for r in train_results if not r["excluded"]]
-        train_fired = [r for r in train_in_scope if r["guard_fired"]]
-        train_hold = sum(r["actual_pnl"] for r in train_in_scope)
-        train_guard = sum(r["guard_pnl"] for r in train_in_scope)
-        train_delta = train_guard - train_hold
-        train_tp = [r for r in train_fired if not r["was_winner"]]
-        train_fp = [r for r in train_fired if r["was_winner"]]
-        train_benefit = sum(r["guard_pnl"] - r["actual_pnl"] for r in train_tp)
-        train_cost = abs(sum(r["guard_pnl"] - r["actual_pnl"] for r in train_fp))
-        train_bc = train_benefit / max(train_cost, 0.01)
+        train_fired_str = str(train_result["fires"]) if train_result else "0"
+        train_delta_str = f"${train_result['net_delta']:+.2f}" if train_result else "$0.00"
+        train_bc_str = f"{train_result['bc_ratio']:.2f}" if train_result else "0.00"
 
-        # Test block
         test_delta_str = "N/A"
         test_fires_str = "N/A"
         test_bc_str = "N/A"
-        if test:
-            test_results = []
-            for pos in test:
-                r = _replay_position_with_alpha(
-                    pos,
-                    model,
-                    conn_w,
-                    conn_t,
-                    conn_mts,
-                    xgb_signals,
-                    alpha,
-                    margin,
-                    floor_hour,
-                    min_entry,
-                    p_hit_thresh,
-                )
-                test_results.append(r)
-
-            test_in_scope = [r for r in test_results if not r["excluded"]]
-            test_fired = [r for r in test_in_scope if r["guard_fired"]]
-            test_hold = sum(r["actual_pnl"] for r in test_in_scope)
-            test_guard = sum(r["guard_pnl"] for r in test_in_scope)
-            test_delta = test_guard - test_hold
-            test_tp = [r for r in test_fired if not r["was_winner"]]
-            test_fp = [r for r in test_fired if r["was_winner"]]
-            test_benefit = sum(r["guard_pnl"] - r["actual_pnl"] for r in test_tp)
-            test_cost = abs(sum(r["guard_pnl"] - r["actual_pnl"] for r in test_fp))
-            test_bc = test_benefit / max(test_cost, 0.01)
-            test_delta_str = f"${test_delta:+.2f}"
-            test_fires_str = str(len(test_fired))
-            test_bc_str = f"{test_bc:.2f}"
+        if cached_test:
+            test_result = _evaluate_alpha_combo(
+                cached_test, xgb_signals, alpha, p_hit_thresh, margin, floor_hour, min_entry
+            )
+            if test_result:
+                test_delta_str = f"${test_result['net_delta']:+.2f}"
+                test_fires_str = str(test_result["fires"])
+                test_bc_str = f"{test_result['bc_ratio']:.2f}"
 
         lines.append(
-            f"| {alpha:.1f} | {len(train_fired)} | ${train_delta:+.2f} | "
-            f"{train_bc:.2f} | {test_fires_str} | {test_delta_str} | {test_bc_str} |\n"
+            f"| {alpha:.1f} | {train_fired_str} | {train_delta_str} | "
+            f"{train_bc_str} | {test_fires_str} | {test_delta_str} | {test_bc_str} |\n"
         )
 
     # Recommendation
@@ -785,15 +952,17 @@ def main():
 
     log.info("Dates: %s", dates)
 
-    # Section 1: Parameter sweep
+    # Section 1: Parameter sweep (caches timelines for reuse in Section 3)
     log.info("\n--- Section 1: Parameter Sweep (Walk-Forward) ---")
-    sweep_results = run_param_sweep(positions, dates, model, conn_w, conn_t, conn_mts, output_dir)
+    sweep_results, cached_train, cached_test = run_param_sweep(
+        positions, dates, model, conn_w, conn_t, conn_mts, output_dir
+    )
 
     # Section 2: XGB vs OLS comparison
     log.info("\n--- Section 2: XGB vs OLS Shadow Comparison ---")
     run_xgb_comparison(positions, xgb_signals, ols_signals, actuals, output_dir)
 
-    # Section 3: Composite α sweep
+    # Section 3: Composite α sweep (reuses cached timelines from Section 1)
     log.info("\n--- Section 3: Composite Guard α Sweep ---")
     # Use best train params from Section 1, or current if sweep found nothing
     if sweep_results and sweep_results[0]["train"]["net_delta"] > 0:
@@ -810,7 +979,17 @@ def main():
         log.info("No positive train combo — using current params for α sweep")
 
     run_alpha_sweep(
-        positions, dates, model, conn_w, conn_t, conn_mts, xgb_signals, best_params, output_dir
+        positions,
+        dates,
+        model,
+        conn_w,
+        conn_t,
+        conn_mts,
+        xgb_signals,
+        best_params,
+        output_dir,
+        cached_train=cached_train,
+        cached_test=cached_test,
     )
 
     # Cleanup
