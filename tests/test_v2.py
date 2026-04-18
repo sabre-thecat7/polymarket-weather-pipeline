@@ -304,12 +304,9 @@ class TestModelServerValidationFallback:
 
         return ModelServer()
 
-    def test_on_model_refit_keeps_previous_model_on_broken_reload(self):
-        """Hot-reload with broken data must keep the previous good model."""
-        server = self._make_server()
-
-        # Install a good model first
-        good_data = {
+    def _make_minimal_redis_data(self, model_biases="{}"):
+        """Build a minimal valid Redis HASH data dict for parity tests."""
+        return {
             "city": CITY,
             "intercept": "1.5",
             "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
@@ -323,8 +320,16 @@ class TestModelServerValidationFallback:
             "models_used": json.dumps(["gfs_seamless"]),
             "rolling_bias": "{}",
             "rolling_n": "{}",
-            "model_biases": json.dumps({"gfs_seamless": {"0": -1.5}}),
+            "model_biases": model_biases,
         }
+
+    def test_on_model_refit_keeps_previous_model_on_broken_reload(self):
+        """Hot-reload with broken data must keep the previous good model."""
+        server = self._make_server()
+
+        good_data = self._make_minimal_redis_data(
+            model_biases=json.dumps({"gfs_seamless": {"0": -1.5}})
+        )
         assert server.load_from_redis_data(CITY, good_data) is True
         assert server._models[CITY].model_biases == {"gfs_seamless": {0: -1.5}}
 
@@ -343,36 +348,39 @@ class TestModelServerValidationFallback:
         assert server.is_loaded(CITY)
         assert server._models[CITY].model_biases == {"gfs_seamless": {0: -1.5}}
 
+    def test_load_from_sqlite_rejects_invalid_model_biases(self):
+        """SQLite fallback should honor the same structural model_biases checks."""
+        server = self._make_server()
+        mock_model = MagicMock()
+        mock_model.load_state.return_value = True
+        mock_model.n_samples = 100
+        mock_model.residual_std = 2.5
+        mock_model.residual_std_by_lead = {0: 1.8, 24: 2.2}
+        mock_model.delta = 0.15
+        mock_model.model_biases = {"gfs_seamless": {17: -1.5}}
+
+        with patch("v2.model_server.BayesianTempModel", return_value=mock_model):
+            assert server.load_from_sqlite(CITY) is False
+
+        assert not server.is_loaded(CITY)
+        assert server.model_validation_failures.get(CITY, {}).get("sqlite_validation", 0) > 0
+
+    def _load_with_sqlite_mock(self, sqlite_biases_json, redis_biases):
+        """Load Redis data with a mocked SQLite parity check."""
+        server = self._make_server()
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = {"model_biases": sqlite_biases_json}
+        data = self._make_minimal_redis_data(model_biases=redis_biases)
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            result = server.load_from_redis_data(CITY, data)
+        return server, result
+
     def test_redis_load_rejected_when_sqlite_has_model_biases_but_redis_doesnt(self):
         """Redis load with empty model_biases should be rejected if SQLite has non-empty."""
-        from unittest.mock import patch
-
-        server = self._make_server()
-
-        # Set up mock SQLite to return non-empty model_biases
-        mock_conn = MagicMock()
-        mock_row = {"model_biases": '{"gfs_seamless": {"0": -1.5}}'}
-        mock_conn.execute.return_value.fetchone.return_value = mock_row
-
-        with patch("v2.model_server.get_conn", return_value=mock_conn):
-            data = {
-                "city": CITY,
-                "intercept": "1.5",
-                "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
-                "residual_std": "2.5",
-                "residual_std_by_lead": json.dumps({"0": 1.8, "24": 2.2}),
-                "delta": "0.15",
-                "delta_n": "30",
-                "delta_calibrated": "1",
-                "mean_spread": "3.0",
-                "n_samples": "100",
-                "models_used": json.dumps(["gfs_seamless"]),
-                "rolling_bias": "{}",
-                "rolling_n": "{}",
-                "model_biases": "{}",  # Empty — but SQLite has non-empty
-            }
-            result = server.load_from_redis_data(CITY, data)
-
+        server, result = self._load_with_sqlite_mock(
+            sqlite_biases_json='{"gfs_seamless": {"0": -1.5}}',
+            redis_biases="{}",
+        )
         assert result is False, (
             "Should reject Redis load when SQLite has model_biases but Redis doesn't"
         )
@@ -380,64 +388,18 @@ class TestModelServerValidationFallback:
 
     def test_redis_load_accepted_when_both_have_model_biases(self):
         """Redis load with model_biases should pass parity check."""
-        from unittest.mock import patch
-
-        server = self._make_server()
-
-        mock_conn = MagicMock()
-        mock_row = {"model_biases": '{"gfs_seamless": {"0": -1.5}}'}
-        mock_conn.execute.return_value.fetchone.return_value = mock_row
-
-        with patch("v2.model_server.get_conn", return_value=mock_conn):
-            data = {
-                "city": CITY,
-                "intercept": "1.5",
-                "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
-                "residual_std": "2.5",
-                "residual_std_by_lead": json.dumps({"0": 1.8, "24": 2.2}),
-                "delta": "0.15",
-                "delta_n": "30",
-                "delta_calibrated": "1",
-                "mean_spread": "3.0",
-                "n_samples": "100",
-                "models_used": json.dumps(["gfs_seamless"]),
-                "rolling_bias": "{}",
-                "rolling_n": "{}",
-                "model_biases": json.dumps({"gfs_seamless": {"0": -1.5}}),
-            }
-            result = server.load_from_redis_data(CITY, data)
-
+        _server, result = self._load_with_sqlite_mock(
+            sqlite_biases_json='{"gfs_seamless": {"0": -1.5}}',
+            redis_biases=json.dumps({"gfs_seamless": {"0": -1.5}}),
+        )
         assert result is True
 
     def test_redis_load_accepted_when_sqlite_also_empty(self):
         """Redis load with empty model_biases should pass if SQLite is also empty."""
-        from unittest.mock import patch
-
-        server = self._make_server()
-
-        mock_conn = MagicMock()
-        mock_row = {"model_biases": "{}"}
-        mock_conn.execute.return_value.fetchone.return_value = mock_row
-
-        with patch("v2.model_server.get_conn", return_value=mock_conn):
-            data = {
-                "city": CITY,
-                "intercept": "1.5",
-                "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
-                "residual_std": "2.5",
-                "residual_std_by_lead": json.dumps({"0": 1.8, "24": 2.2}),
-                "delta": "0.15",
-                "delta_n": "30",
-                "delta_calibrated": "1",
-                "mean_spread": "3.0",
-                "n_samples": "100",
-                "models_used": json.dumps(["gfs_seamless"]),
-                "rolling_bias": "{}",
-                "rolling_n": "{}",
-                "model_biases": "{}",
-            }
-            result = server.load_from_redis_data(CITY, data)
-
+        _server, result = self._load_with_sqlite_mock(
+            sqlite_biases_json="{}",
+            redis_biases="{}",
+        )
         assert result is True
 
 
@@ -592,44 +554,47 @@ class TestSyncBridge:
 class TestModelTrainer:
     """Tests for v2.model_trainer."""
 
-    def test_fit_city_returns_redis_data(self):
-        """_fit_city should return a dict with all required Redis HASH fields."""
+    def _make_mock_model(self, **overrides):
+        """Build a MagicMock with all required BayesianTempModel attributes."""
+        m = MagicMock()
+        m.beta = {"gfs_seamless": 0.5}
+        m.gamma = {}
+        m.seasonal_sin = 0.1
+        m.seasonal_cos = -0.2
+        m.intercept = 1.0
+        m.residual_std = 2.5
+        m.residual_std_by_lead = {0: 1.8}
+        m.delta = 0.15
+        m.ensemble_cal_samples = 30
+        m.delta_calibrated = True
+        m.mean_spread = 3.0
+        m.n_samples = 100
+        m.models_used = ["gfs_seamless"]
+        m.rolling_bias = {0: -0.3}
+        m.rolling_n = {0: 50}
+        m.ridge_alpha_global = 3.0
+        m.ridge_alpha_cv_mse_global = 1.25
+        m.ridge_alpha_best_global = 0.3
+        m.ridge_alpha_best_cv_mse_global = 1.21
+        m.ridge_alpha_fold_count_global = 6
+        m.ridge_alpha_by_lead = {0: 2.0}
+        m.ridge_alpha_cv_mse_by_lead = {0: 1.1}
+        m.ridge_alpha_best_by_lead = {0: 0.5}
+        m.ridge_alpha_best_cv_mse_by_lead = {0: 1.05}
+        m.ridge_alpha_fold_count_by_lead = {0: 4}
+        m.ridge_alpha_selection_reason_global = "coef_constrained"
+        m.ridge_alpha_selection_reason_by_lead = {0: "best_mse"}
+        m.ridge_alpha_admissible_mse_global = 1.28
+        m.ridge_alpha_admissible_mse_by_lead = {0: 1.12}
+        m.use_per_lead = False
+        for k, v in overrides.items():
+            setattr(m, k, v)
+        return m
+
+    def _make_passing_audit(self):
         from v2.model_publish_audit import ModelPublishAuditResult
-        from v2.model_trainer import _fit_city
 
-        mock_model = MagicMock()
-        mock_model.beta = {"gfs_seamless": 0.5}
-        mock_model.gamma = {}
-        mock_model.seasonal_sin = 0.1
-        mock_model.seasonal_cos = -0.2
-        mock_model.intercept = 1.0
-        mock_model.residual_std = 2.5
-        mock_model.residual_std_by_lead = {0: 1.8}
-        mock_model.delta = 0.15
-        mock_model.ensemble_cal_samples = 30
-        mock_model.delta_calibrated = True
-        mock_model.mean_spread = 3.0
-        mock_model.n_samples = 100
-        mock_model.models_used = ["gfs_seamless"]
-        mock_model.rolling_bias = {0: -0.3}
-        mock_model.rolling_n = {0: 50}
-        mock_model.ridge_alpha_global = 3.0
-        mock_model.ridge_alpha_cv_mse_global = 1.25
-        mock_model.ridge_alpha_best_global = 0.3
-        mock_model.ridge_alpha_best_cv_mse_global = 1.21
-        mock_model.ridge_alpha_fold_count_global = 6
-        mock_model.ridge_alpha_by_lead = {0: 2.0}
-        mock_model.ridge_alpha_cv_mse_by_lead = {0: 1.1}
-        mock_model.ridge_alpha_best_by_lead = {0: 0.5}
-        mock_model.ridge_alpha_best_cv_mse_by_lead = {0: 1.05}
-        mock_model.ridge_alpha_fold_count_by_lead = {0: 4}
-        mock_model.ridge_alpha_selection_reason_global = "coef_constrained"
-        mock_model.ridge_alpha_selection_reason_by_lead = {0: "best_mse"}
-        mock_model.ridge_alpha_admissible_mse_global = 1.28
-        mock_model.ridge_alpha_admissible_mse_by_lead = {0: 1.12}
-        mock_model.use_per_lead = False
-
-        audit = ModelPublishAuditResult(
+        return ModelPublishAuditResult(
             city=CITY,
             passed=True,
             checks={
@@ -644,13 +609,24 @@ class TestModelTrainer:
             audited_at="2026-04-16T00:00:00+00:00",
         )
 
+    def _run_fit_city(self, mock_model, audit=None):
+        """Run _fit_city with standard patches and return the result."""
+        from v2.model_trainer import _fit_city
+
+        if audit is None:
+            audit = self._make_passing_audit()
         with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
             with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
                 with patch(
                     "v2.model_trainer._load_published_model_snapshot",
                     return_value={"available": False},
                 ):
-                    fit_result = _fit_city(CITY)
+                    return _fit_city(CITY)
+
+    def test_fit_city_returns_redis_data(self):
+        """_fit_city should return a dict with all required Redis HASH fields."""
+        mock_model = self._make_mock_model()
+        fit_result = self._run_fit_city(mock_model)
 
         assert fit_result is not None
         assert fit_result["publish_ok"] is True
@@ -670,67 +646,13 @@ class TestModelTrainer:
 
     def test_fit_city_includes_model_biases_in_redis_data(self):
         """model_biases must be serialized into the Redis data dict with string keys."""
-        from v2.model_publish_audit import ModelPublishAuditResult
-        from v2.model_trainer import _fit_city
-
-        mock_model = MagicMock()
-        mock_model.beta = {"gfs_seamless": 0.5}
-        mock_model.gamma = {}
-        mock_model.seasonal_sin = 0.1
-        mock_model.seasonal_cos = -0.2
-        mock_model.intercept = 1.0
-        mock_model.residual_std = 2.5
-        mock_model.residual_std_by_lead = {0: 1.8}
-        mock_model.delta = 0.15
-        mock_model.ensemble_cal_samples = 30
-        mock_model.delta_calibrated = True
-        mock_model.mean_spread = 3.0
-        mock_model.n_samples = 100
-        mock_model.models_used = ["gfs_seamless"]
-        mock_model.rolling_bias = {0: -0.3}
-        mock_model.rolling_n = {0: 50}
-        mock_model.ridge_alpha_global = 3.0
-        mock_model.ridge_alpha_cv_mse_global = 1.25
-        mock_model.ridge_alpha_best_global = 0.3
-        mock_model.ridge_alpha_best_cv_mse_global = 1.21
-        mock_model.ridge_alpha_fold_count_global = 6
-        mock_model.ridge_alpha_by_lead = {0: 2.0}
-        mock_model.ridge_alpha_cv_mse_by_lead = {0: 1.1}
-        mock_model.ridge_alpha_best_by_lead = {0: 0.5}
-        mock_model.ridge_alpha_best_cv_mse_by_lead = {0: 1.05}
-        mock_model.ridge_alpha_fold_count_by_lead = {0: 4}
-        mock_model.ridge_alpha_selection_reason_global = "coef_constrained"
-        mock_model.ridge_alpha_selection_reason_by_lead = {0: "best_mse"}
-        mock_model.ridge_alpha_admissible_mse_global = 1.28
-        mock_model.ridge_alpha_admissible_mse_by_lead = {0: 1.12}
-        mock_model.use_per_lead = False
-        mock_model.model_biases = {
-            "gfs_seamless": {0: -1.5, 24: -2.3},
-            "ecmwf_ifs025": {0: -0.8},
-        }
-
-        audit = ModelPublishAuditResult(
-            city=CITY,
-            passed=True,
-            checks={
-                "coef_worst_weight": True,
-                "coef_negative_weight_count": True,
-                "behavior_panel_gap_p95": True,
-                "behavior_panel_gap_over_block_rate": True,
+        mock_model = self._make_mock_model(
+            model_biases={
+                "gfs_seamless": {0: -1.5, 24: -2.3},
+                "ecmwf_ifs025": {0: -0.8},
             },
-            reasons=[],
-            metrics={"worst_weight": -0.4, "panel_gap_p95": 1.2},
-            thresholds={},
-            audited_at="2026-04-16T00:00:00+00:00",
         )
-
-        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
-            with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
-                with patch(
-                    "v2.model_trainer._load_published_model_snapshot",
-                    return_value={"available": False},
-                ):
-                    fit_result = _fit_city(CITY)
+        fit_result = self._run_fit_city(mock_model)
 
         assert fit_result is not None
         assert fit_result["publish_ok"] is True
@@ -744,64 +666,8 @@ class TestModelTrainer:
 
     def test_fit_city_includes_empty_model_biases(self):
         """model_biases must always be present — emit '{}' when empty (always-present contract)."""
-        from v2.model_publish_audit import ModelPublishAuditResult
-        from v2.model_trainer import _fit_city
-
-        mock_model = MagicMock()
-        mock_model.beta = {"gfs_seamless": 0.5}
-        mock_model.gamma = {}
-        mock_model.seasonal_sin = 0.1
-        mock_model.seasonal_cos = -0.2
-        mock_model.intercept = 1.0
-        mock_model.residual_std = 2.5
-        mock_model.residual_std_by_lead = {0: 1.8}
-        mock_model.delta = 0.15
-        mock_model.ensemble_cal_samples = 30
-        mock_model.delta_calibrated = True
-        mock_model.mean_spread = 3.0
-        mock_model.n_samples = 100
-        mock_model.models_used = ["gfs_seamless"]
-        mock_model.rolling_bias = {0: -0.3}
-        mock_model.rolling_n = {0: 50}
-        mock_model.ridge_alpha_global = 3.0
-        mock_model.ridge_alpha_cv_mse_global = 1.25
-        mock_model.ridge_alpha_best_global = 0.3
-        mock_model.ridge_alpha_best_cv_mse_global = 1.21
-        mock_model.ridge_alpha_fold_count_global = 6
-        mock_model.ridge_alpha_by_lead = {0: 2.0}
-        mock_model.ridge_alpha_cv_mse_by_lead = {0: 1.1}
-        mock_model.ridge_alpha_best_by_lead = {0: 0.5}
-        mock_model.ridge_alpha_best_cv_mse_by_lead = {0: 1.05}
-        mock_model.ridge_alpha_fold_count_by_lead = {0: 4}
-        mock_model.ridge_alpha_selection_reason_global = "coef_constrained"
-        mock_model.ridge_alpha_selection_reason_by_lead = {0: "best_mse"}
-        mock_model.ridge_alpha_admissible_mse_global = 1.28
-        mock_model.ridge_alpha_admissible_mse_by_lead = {0: 1.12}
-        mock_model.use_per_lead = False
-        mock_model.model_biases = {}
-
-        audit = ModelPublishAuditResult(
-            city=CITY,
-            passed=True,
-            checks={
-                "coef_worst_weight": True,
-                "coef_negative_weight_count": True,
-                "behavior_panel_gap_p95": True,
-                "behavior_panel_gap_over_block_rate": True,
-            },
-            reasons=[],
-            metrics={"worst_weight": -0.4, "panel_gap_p95": 1.2},
-            thresholds={},
-            audited_at="2026-04-16T00:00:00+00:00",
-        )
-
-        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
-            with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
-                with patch(
-                    "v2.model_trainer._load_published_model_snapshot",
-                    return_value={"available": False},
-                ):
-                    fit_result = _fit_city(CITY)
+        mock_model = self._make_mock_model(model_biases={})
+        fit_result = self._run_fit_city(mock_model)
 
         assert fit_result is not None
         assert fit_result["publish_ok"] is True
@@ -2455,7 +2321,7 @@ class TestSignalEngine:
         assert engine._cycle_metrics["morning_reval_blocked_adds"] >= 1
 
     def test_panel_gap_hard_block_suppresses_dispatch_and_records(self):
-        """A-Hard panel-gap breaker should suppress all signals and record blocked rows."""
+        """A-Hard panel-gap breaker should preempt NO guardrails and record blocked rows."""
         import tempfile
         from datetime import timedelta
         from zoneinfo import ZoneInfo
@@ -2481,23 +2347,30 @@ class TestSignalEngine:
             side_effect=[
                 forecasts,
                 {},
-                {bucket_label: "0.10"},  # market price — low so YES has edge
+                {bucket_label: "0.60"},
                 {},
             ]
         )
 
         server = MagicMock()
         server.is_loaded.return_value = True
-        server.xgb_loaded.return_value = False
+        server.xgb_loaded.return_value = True
         server.registry = MagicMock()
         server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
-        server.registry.get_shadows.return_value = []
+        server.registry.get_shadows.return_value = [
+            SimpleNamespace(name="xgb", variant="xgb_base", predict_fn="predict_xgb")
+        ]
         # posterior_mean=20.0 with panel_mean~29.5 => gap ~9.5°C > 8°C hard threshold
-        # our_prob=0.25 vs mkt_prob=0.10 gives YES edge=0.15 (survives sizing)
+        # our_prob=0.21 vs mkt_prob=0.60 gives a NO edge that would otherwise be guardrail-scoped.
         server.predict.return_value = {
             "posterior_mean": 20.0,
             "posterior_std": 2.0,
-            "bucket_probs": {bucket_label: 0.25},
+            "bucket_probs": {bucket_label: 0.21},
+        }
+        server.predict_xgb.return_value = {
+            "posterior_mean": 21.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: 0.62},
         }
 
         target_date = (
@@ -2563,11 +2436,14 @@ class TestSignalEngine:
                 f"Expected panel_gap_hard_block >= 1, got "
                 f"{engine._cycle_metrics['panel_gap_hard_block']}"
             )
+            assert engine._cycle_metrics["guardrail_divergence_block"] == 0
+            assert engine._cycle_metrics["guardrail_xgb_disagree_block"] == 0
 
             # Check no signals were generated (all blocked)
             assert engine._cycle_metrics["signals_generated"] == 0, (
                 f"Expected 0 signals generated, got {engine._cycle_metrics['signals_generated']}"
             )
+            server.predict_xgb.assert_not_called()
 
             # Check blocked rows were recorded in v2_signal_blocks
             conn = sqlite3.connect(db_path)
@@ -2988,10 +2864,10 @@ class TestRedisHydration:
 
 
 class TestModelBiasesEndToEnd:
-    """End-to-end: Redis-loaded and SQLite-loaded models produce matching model_biases."""
+    """End-to-end: Redis-loaded and SQLite-loaded models produce matching behavior."""
 
     def test_redis_and_sqlite_model_biases_match(self):
-        """model_biases must be identical whether loaded via real trainer path or SQLite."""
+        """model_biases and predictions must match via trainer Redis path and SQLite."""
         from v2.model_publish_audit import ModelPublishAuditResult
         from v2.model_server import ModelServer
         from v2.model_trainer import _fit_city
@@ -2999,7 +2875,7 @@ class TestModelBiasesEndToEnd:
         # Create a model with known model_biases
         mock_model = MagicMock()
         mock_model.beta = {"gfs_seamless": 0.5, "ecmwf_ifs025": 0.5}
-        mock_model.gamma = {}
+        mock_model.gamma = {"gfs_seamless": 0.0, "ecmwf_ifs025": 0.0}
         mock_model.seasonal_sin = 0.0
         mock_model.seasonal_cos = 0.0
         mock_model.intercept = 32.0
@@ -3073,7 +2949,7 @@ class TestModelBiasesEndToEnd:
 
         real_model = BayesianTempModel(city=CITY)
         real_model.beta = {"gfs_seamless": 0.5, "ecmwf_ifs025": 0.5}
-        real_model.gamma = {}
+        real_model.gamma = {"gfs_seamless": 0.0, "ecmwf_ifs025": 0.0}
         real_model.seasonal_sin = 0.0
         real_model.seasonal_cos = 0.0
         real_model.intercept = 32.0
@@ -3098,11 +2974,44 @@ class TestModelBiasesEndToEnd:
             "gfs_seamless": {0: -1.5, 24: -2.3},
             "ecmwf_ifs025": {0: -0.8, 24: -1.1},
         }
-        real_model.save_state()
 
-        server_sqlite = ModelServer()
-        assert server_sqlite.load_from_sqlite(CITY)
-        sqlite_model = server_sqlite._models[CITY]
+        # Save/load via a TEMP DB — never touch production
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            tmp_conn = sqlite3.connect(tmp.name)
+            tmp_conn.row_factory = sqlite3.Row
+            tmp_conn.execute("""
+                CREATE TABLE calibration_state (
+                    city TEXT PRIMARY KEY, tier TEXT, n_samples INTEGER,
+                    models_used TEXT, intercept REAL, regression_coefs TEXT,
+                    residual_std REAL, residual_std_by_lead TEXT,
+                    delta REAL, delta_n INTEGER, delta_calibrated INTEGER,
+                    mean_spread REAL, rolling_bias TEXT, rolling_n TEXT,
+                    bias_direction TEXT, last_updated TEXT,
+                    per_lead_state TEXT, model_biases TEXT
+                )
+            """)
+            tmp_conn.commit()
+            tmp_conn.close()
+
+            def _tmp_conn(tier="trading", **kwargs):
+                c = sqlite3.connect(tmp.name)
+                c.row_factory = sqlite3.Row
+                return c
+
+            # Patch get_conn AND skip detect_features (needs weather DB tables)
+            with (
+                patch("models.bayesian_temp.get_conn", side_effect=_tmp_conn),
+                patch.object(real_model, "detect_features", return_value={"tier": 1}),
+            ):
+                real_model.save_state()
+
+            # Load from temp DB (load_state doesn't call detect_features)
+            with patch("models.bayesian_temp.get_conn", side_effect=_tmp_conn):
+                server_sqlite = ModelServer()
+                assert server_sqlite.load_from_sqlite(CITY)
+                sqlite_model = server_sqlite._models[CITY]
 
         # model_biases must match exactly
         assert sqlite_model.model_biases == redis_model.model_biases, (
