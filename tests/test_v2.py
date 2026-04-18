@@ -1978,14 +1978,15 @@ class TestSignalEngine:
         assert rows[0][3] == "NO"
         assert engine._cycle_metrics["guardrail_fail_open"] >= 1
 
-    def test_story14_xgb_disagree_blocks_no(self):
-        """INTL OLS NO should be blocked when XGB does not confirm NO."""
+    def test_story14_xgb_disagree_shadow_only(self):
+        """XGB disagree demoted to shadow (Apr 18). Signal passes, counter still tracks."""
         rows, engine = self._run_story14_case(
             posterior_mean=28.0,
             xgb_loaded=True,
             xgb_prob=0.62,
         )
-        assert rows == []
+        assert len(rows) == 1  # No longer blocked — shadow only
+        assert rows[0][3] == "NO"
         assert engine._cycle_metrics["guardrail_xgb_disagree_block"] >= 1
 
     def test_story14_xgb_agree_allows_no(self):

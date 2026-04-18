@@ -22,6 +22,8 @@ from v2.model_registry import ModelConfig, ModelRegistry, is_us
 
 log = logging.getLogger(__name__)
 
+VALID_MODEL_BIAS_LEADS = {0, 24, 48, 72}
+
 
 class ModelServer:
     """Holds fitted OLS + XGB model state in memory. predict() is pure math."""
@@ -55,11 +57,10 @@ class ModelServer:
         return m is not None and m.is_fitted
 
     def load_from_sqlite(self, city: str) -> bool:
-        """Load model state from SQLite via existing load_state()."""
+        """Load model state from SQLite and validate before installing."""
         model = BayesianTempModel(city=city)
         if model.load_state():
-            self._models[city] = model
-            return True
+            return self._validate_and_install(city, model, source="sqlite")
         return False
 
     def load_all_from_sqlite(self) -> int:
@@ -198,24 +199,8 @@ class ModelServer:
                 int(k): int(v) for k, v in json.loads(data.get("rolling_n", "{}")).items()
             }
 
-            # Pre-regression model biases
-            _VALID_LEADS = {0, 24, 48, 72}
-            mb_raw = data.get("model_biases", "{}")
-            mb_parsed = json.loads(mb_raw)
-            model.model_biases = {}
-            for m_name, leads in mb_parsed.items():
-                if not isinstance(m_name, str):
-                    raise ValueError(f"model_biases key must be str, got {type(m_name)}")
-                parsed_leads = {}
-                for lh_str, bias_val in leads.items():
-                    lh = int(lh_str)
-                    if lh not in _VALID_LEADS:
-                        raise ValueError(f"model_biases lead {lh} not in {_VALID_LEADS}")
-                    b = float(bias_val)
-                    if not math.isfinite(b):
-                        raise ValueError(f"model_biases bias {b} is not finite")
-                    parsed_leads[lh] = b
-                model.model_biases[m_name] = parsed_leads
+            # Pre-regression model biases (type coercion + validation in _normalize_model_biases)
+            model.model_biases = json.loads(data.get("model_biases", "{}"))
 
             # Per-lead state
             pls_raw = data.get("per_lead_state")
@@ -228,37 +213,7 @@ class ModelServer:
                 model.per_lead_r2 = {int(k): float(v) for k, v in pls["r2"].items()}
                 model.use_per_lead = True
 
-            # Validate residual_std is positive (needed for predictions)
-            if model.residual_std <= 0:
-                log.warning(
-                    "Skipping %s: residual_std=%.4f (non-positive)", city, model.residual_std
-                )
-                return False
-
-            # Validate per-lead residual_std values (division-by-zero in _dynamic_sigma)
-            bad_leads = [k for k, v in model.residual_std_by_lead.items() if v <= 0]
-            if bad_leads:
-                log.warning(
-                    "Skipping %s: residual_std_by_lead has non-positive values for leads %s",
-                    city,
-                    bad_leads,
-                )
-                return False
-
-            # SQLite parity check — reject if SQLite has model_biases but Redis didn't carry them
-            if not self._check_model_biases_parity(city, model):
-                self._record_validation_failure(city, "redis_parity")
-                return False
-
-            model.is_fitted = True
-            self._models[city] = model
-            log.info(
-                "Model loaded from Redis for %s: N=%d, δ=%.4f",
-                city,
-                model.n_samples,
-                model.delta,
-            )
-            return True
+            return self._validate_and_install(city, model, source="redis")
 
         except (json.JSONDecodeError, ValueError, KeyError, TypeError) as e:
             log.error("Failed to deserialize model from Redis for %s: %s", city, e)
@@ -283,19 +238,18 @@ class ModelServer:
         for city_name in config.CITIES:
             if await self.load_from_redis(redis, city_name):
                 count += 1
+            elif self.load_from_sqlite(city_name):
+                self._record_validation_failure(city_name, "redis_fallback")
+                log.error(
+                    "Redis load failed for %s — fell back to SQLite (degraded redundancy)",
+                    city_name,
+                )
+                count += 1
             else:
-                if self.load_from_sqlite(city_name):
-                    self._record_validation_failure(city_name, "redis_fallback")
-                    log.error(
-                        "Redis load failed for %s — fell back to SQLite (degraded redundancy)",
-                        city_name,
-                    )
-                    count += 1
-                else:
-                    log.critical(
-                        "Both Redis and SQLite failed for %s — city will not trade",
-                        city_name,
-                    )
+                log.critical(
+                    "Both Redis and SQLite failed for %s — city will not trade",
+                    city_name,
+                )
         log.info("Loaded %d/%d OLS models (Redis + SQLite fallback)", count, len(config.CITIES))
 
         # Load XGB global model (SQLite only — not stored in Redis)
@@ -565,6 +519,79 @@ class ModelServer:
         except Exception:
             return None
 
+    def _normalize_model_biases(self, model: BayesianTempModel) -> None:
+        """Normalize and validate model_biases into {str: {int: float}}."""
+        normalized: dict[str, dict[int, float]] = {}
+        for model_name, leads in (model.model_biases or {}).items():
+            if not isinstance(model_name, str):
+                raise ValueError(f"model_biases key must be str, got {type(model_name)}")
+            if not isinstance(leads, dict):
+                raise ValueError(f"model_biases[{model_name}] must be dict, got {type(leads)}")
+
+            parsed_leads: dict[int, float] = {}
+            for lead_raw, bias_raw in leads.items():
+                lead = int(lead_raw)
+                if lead not in VALID_MODEL_BIAS_LEADS:
+                    raise ValueError(f"model_biases lead {lead} not in {VALID_MODEL_BIAS_LEADS}")
+                bias = float(bias_raw)
+                if not math.isfinite(bias):
+                    raise ValueError(f"model_biases bias {bias} is not finite")
+                parsed_leads[lead] = bias
+
+            normalized[model_name] = parsed_leads
+
+        model.model_biases = normalized
+
+    def _validate_and_install(self, city: str, model: BayesianTempModel, source: str) -> bool:
+        """Validate a loaded model and install it only when it is safe to serve."""
+        if model.n_samples <= 0:
+            log.warning("Skipping %s: n_samples=%d from %s", city, model.n_samples, source)
+            self._record_validation_failure(city, f"{source}_validation")
+            return False
+
+        if model.residual_std <= 0:
+            log.warning(
+                "Skipping %s: residual_std=%.4f (non-positive, source=%s)",
+                city,
+                model.residual_std,
+                source,
+            )
+            self._record_validation_failure(city, f"{source}_validation")
+            return False
+
+        bad_leads = [lead for lead, value in model.residual_std_by_lead.items() if value <= 0]
+        if bad_leads:
+            log.warning(
+                "Skipping %s: residual_std_by_lead has non-positive values for leads %s (source=%s)",
+                city,
+                bad_leads,
+                source,
+            )
+            self._record_validation_failure(city, f"{source}_validation")
+            return False
+
+        try:
+            self._normalize_model_biases(model)
+        except ValueError as exc:
+            log.warning("Skipping %s: invalid model_biases from %s: %s", city, source, exc)
+            self._record_validation_failure(city, f"{source}_validation")
+            return False
+
+        if source == "redis" and not self._check_model_biases_parity(city, model):
+            self._record_validation_failure(city, "redis_parity")
+            return False
+
+        model.is_fitted = True
+        self._models[city] = model
+        log.info(
+            "Model loaded from %s for %s: N=%d, δ=%.4f",
+            source.upper(),
+            city,
+            model.n_samples,
+            model.delta,
+        )
+        return True
+
     def _check_model_biases_parity(self, city: str, model: BayesianTempModel) -> bool:
         """Check if model_biases from Redis matches SQLite ground truth.
 
@@ -572,38 +599,36 @@ class ModelServer:
         Used only for Redis-sourced loads (SQLite is the source of truth).
         """
         if model.model_biases:
-            return True  # Model has biases, no parity issue
+            return True
         try:
             conn = get_conn("trading")
             row = conn.execute(
                 "SELECT model_biases FROM calibration_state WHERE city = ?", (city,)
             ).fetchone()
+            conn.close()
             if row is None:
-                return True  # No SQLite state for this city
+                return True
             sqlite_mb = row[0] if isinstance(row, (tuple, list)) else row["model_biases"]
             if not sqlite_mb or sqlite_mb in ("{}", "null"):
-                return True  # SQLite also has empty biases — no parity issue
-            # SQLite has non-empty biases but Redis-loaded model doesn't
+                return True
             parsed = json.loads(sqlite_mb)
             if not parsed or all(not leads for leads in parsed.values()):
-                return True  # Structurally empty
+                return True
             log.error(
-                "model_biases parity failure for %s: SQLite has %d model-lead combos but Redis-loaded model has none",
+                "model_biases parity failure for %s: SQLite has %d model-lead combos "
+                "but Redis-loaded model has none",
                 city,
                 sum(len(leads) for leads in parsed.values()),
             )
             return False
         except Exception:
             log.warning("model_biases parity check failed for %s (DB error), allowing load", city)
-            return True  # Fail open on DB errors
+            return True
 
     def _record_validation_failure(self, city: str, source: str):
         """Record a validation failure for diagnostics."""
-        if city not in self.model_validation_failures:
-            self.model_validation_failures[city] = {}
-        self.model_validation_failures[city][source] = (
-            self.model_validation_failures[city].get(source, 0) + 1
-        )
+        city_failures = self.model_validation_failures.setdefault(city, {})
+        city_failures[source] = city_failures.get(source, 0) + 1
 
     async def on_model_refit(self, redis, city: str):
         """Called when trainer publishes new coefficients. Hot-reload.

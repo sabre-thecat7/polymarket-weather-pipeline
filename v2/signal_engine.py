@@ -1131,30 +1131,68 @@ class SignalEngine:
             )
             return
 
-        # Shadow models: run all registered shadows for comparison logging
-        shadow_cfgs = self.model_server.registry.get_shadows(city, lead_hours)
-        shadow_results: list[tuple] = []  # (cfg, prediction)
-        for scfg in shadow_cfgs:
-            try:
-                predict_fn = getattr(self.model_server, scfg.predict_fn, None)
-                if predict_fn is None:
-                    continue
-                # Skip XGB shadow if not loaded
-                if scfg.name == "xgb" and not self.model_server.xgb_loaded():
-                    continue
-                if scfg.name == "ols" and not self.model_server.is_loaded(city):
-                    continue
-                spred = predict_fn(
+        # Panel-gap circuit breaker — independent of guardrail_mode
+        # Evaluated once per city/date cycle before shadow models and NO guardrails.
+        panel_gap_hard_blocked = False
+        if panel_mean is not None and prediction:
+            posterior_raw = float(prediction.get("posterior_mean", 0.0))
+            gap_abs = abs(panel_mean - posterior_raw)
+            gap_hard = v2cfg.PANEL_GAP_HARD_BLOCK_C if is_intl else v2cfg.PANEL_GAP_HARD_BLOCK_F
+            gap_shadow = v2cfg.PANEL_GAP_SHADOW_WARN_C if is_intl else v2cfg.PANEL_GAP_SHADOW_WARN_F
+            unit = "°C" if is_intl else "°F"
+
+            if gap_abs > gap_hard:
+                panel_gap_hard_blocked = True
+                self._cycle_metrics["panel_gap_hard_block"] += 1
+                log.error(
+                    "PANEL GAP HARD BLOCK: %s %s gap=%.1f%s (>%.1f) panel=%.1f posterior=%.1f",
                     city,
-                    forecasts_f,
                     target_date,
-                    lead_hours,
-                    ensemble_spread=ensemble_spread,
-                    buckets=model_buckets,
+                    gap_abs,
+                    unit,
+                    gap_hard,
+                    panel_mean,
+                    posterior_raw,
                 )
-                shadow_results.append((scfg, spred))
-            except Exception:
-                pass  # Shadow failure is not critical
+            elif gap_abs > gap_shadow:
+                self._cycle_metrics["panel_gap_shadow_warning"] += 1
+                log.warning(
+                    "PANEL GAP SHADOW: %s %s gap=%.1f%s (>%.1f) panel=%.1f posterior=%.1f",
+                    city,
+                    target_date,
+                    gap_abs,
+                    unit,
+                    gap_shadow,
+                    panel_mean,
+                    posterior_raw,
+                )
+
+        # Shadow models: run all registered shadows for comparison logging
+        shadow_cfgs = []
+        shadow_results: list[tuple] = []  # (cfg, prediction)
+        if not panel_gap_hard_blocked:
+            shadow_cfgs = self.model_server.registry.get_shadows(city, lead_hours)
+            for scfg in shadow_cfgs:
+                try:
+                    predict_fn = getattr(self.model_server, scfg.predict_fn, None)
+                    if predict_fn is None:
+                        continue
+                    # Skip XGB shadow if not loaded
+                    if scfg.name == "xgb" and not self.model_server.xgb_loaded():
+                        continue
+                    if scfg.name == "ols" and not self.model_server.is_loaded(city):
+                        continue
+                    spred = predict_fn(
+                        city,
+                        forecasts_f,
+                        target_date,
+                        lead_hours,
+                        ensemble_spread=ensemble_spread,
+                        buckets=model_buckets,
+                    )
+                    shadow_results.append((scfg, spred))
+                except Exception:
+                    pass  # Shadow failure is not critical
 
         # Compute signals — use effective bankroll (fixed or compounding)
         from v2.bankroll import effective_bankroll
@@ -1164,47 +1202,9 @@ class SignalEngine:
         policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
 
         max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
-        is_intl = _is_international(city)
-
-        # Panel-gap circuit breaker — independent of guardrail_mode
-        # Evaluated once per city/date cycle, before shadow models and INTL guard
-        panel_gap_hard_blocked = False
-        if panel_mean is not None and prediction:
-            _posterior_mean_raw = float(prediction.get("posterior_mean", 0.0))
-            _panel_gap_abs = abs(panel_mean - _posterior_mean_raw)
-            _gap_hard = v2cfg.PANEL_GAP_HARD_BLOCK_C if is_intl else v2cfg.PANEL_GAP_HARD_BLOCK_F
-            _gap_shadow = (
-                v2cfg.PANEL_GAP_SHADOW_WARN_C if is_intl else v2cfg.PANEL_GAP_SHADOW_WARN_F
-            )
-
-            if _panel_gap_abs > _gap_hard:
-                panel_gap_hard_blocked = True
-                self._cycle_metrics["panel_gap_hard_block"] += 1
-                log.error(
-                    "PANEL GAP HARD BLOCK: %s %s gap=%.1f%s (>%.1f) panel=%.1f posterior=%.1f",
-                    city,
-                    target_date,
-                    _panel_gap_abs,
-                    "°C" if is_intl else "°F",
-                    _gap_hard,
-                    panel_mean,
-                    _posterior_mean_raw,
-                )
-            elif _panel_gap_abs > _gap_shadow:
-                self._cycle_metrics["panel_gap_shadow_warning"] += 1
-                log.warning(
-                    "PANEL GAP SHADOW: %s %s gap=%.1f%s (>%.1f) panel=%.1f posterior=%.1f",
-                    city,
-                    target_date,
-                    _panel_gap_abs,
-                    "°C" if is_intl else "°F",
-                    _gap_shadow,
-                    panel_mean,
-                    _posterior_mean_raw,
-                )
 
         # Story 14: runtime NO guardrails for INTL OLS path
-        guardrail_mode = is_intl and signal_source == "ols"
+        guardrail_mode = (not panel_gap_hard_blocked) and is_intl and signal_source == "ols"
         divergence_block_no = False
         xgb_fail_open_logged = False
         xgb_shadow_expected = False
@@ -1458,57 +1458,37 @@ class SignalEngine:
                 )
                 continue
 
-            # Story 14 P0-b: require XGB NO confirmation when available
-            if side == "NO" and guardrail_mode:
-                if not xgb_shadow_expected:
-                    if not xgb_fail_open_logged:
-                        self._cycle_metrics["guardrail_fail_open"] += 1
-                        xgb_fail_open_logged = True
-                        log.warning(
-                            "Guard fail-open: %s %s XGB NO confirmation unavailable (no shadow configured)",
-                            city,
-                            target_date,
+            # Story 14 P0-b: XGB NO confirmation — DEMOTED to shadow-only (Apr 18).
+            # Analysis on 666 positions showed blocked group P&L = +$40 (p=0.81,
+            # indistinguishable from zero). Divergence guard (P0-a) stays active.
+            # Shadow telemetry: log xgb_edge + candidate thresholds for future review.
+            if side == "NO" and guardrail_mode and not xgb_shadow_expected:
+                if not xgb_fail_open_logged:
+                    self._cycle_metrics["guardrail_fail_open"] += 1
+                    xgb_fail_open_logged = True
+            elif side == "NO" and guardrail_mode and xgb_shadow_expected:
+                xgb_prob = _xgb_bucket_probs.get(b["short"])
+                if xgb_prob is not None:
+                    xgb_edge = xgb_prob - mkt_prob
+                    # Shadow telemetry: would-block at current and candidate thresholds
+                    would_block_current = xgb_edge >= v2cfg.INTL_OLS_NO_XGB_CONFIRM_EDGE
+                    would_block_000 = xgb_edge >= 0.00
+                    would_block_003 = xgb_edge >= 0.03
+                    if would_block_current:
+                        self._cycle_metrics["guardrail_xgb_disagree_block"] += 1
+                    # Log shadow block with telemetry (never hard-block)
+                    if would_block_current or would_block_000 or would_block_003:
+                        blocked_rows.append(
+                            {
+                                "bucket": b["short"],
+                                "side": side,
+                                "reason": "xgb_disagree_shadow",
+                                "mkt_prob": mkt_prob,
+                                "our_prob": our_prob,
+                                "xgb_prob": xgb_prob,
+                            }
                         )
-                else:
-                    xgb_prob = _xgb_bucket_probs.get(b["short"])
-                    if xgb_prob is None:
-                        if v2cfg.INTL_OLS_NO_XGB_FAIL_OPEN:
-                            if not xgb_fail_open_logged:
-                                self._cycle_metrics["guardrail_fail_open"] += 1
-                                xgb_fail_open_logged = True
-                                log.warning(
-                                    "Guard fail-open: %s %s XGB NO confirmation unavailable (prediction missing)",
-                                    city,
-                                    target_date,
-                                )
-                        else:
-                            self._cycle_metrics["guardrail_xgb_disagree_block"] += 1
-                            blocked_rows.append(
-                                {
-                                    "bucket": b["short"],
-                                    "side": side,
-                                    "reason": "guardrail_xgb_disagree_block",
-                                    "mkt_prob": mkt_prob,
-                                    "our_prob": our_prob,
-                                    "xgb_prob": None,
-                                }
-                            )
-                            continue
-                    else:
-                        xgb_edge = xgb_prob - mkt_prob
-                        if xgb_edge >= v2cfg.INTL_OLS_NO_XGB_CONFIRM_EDGE:
-                            self._cycle_metrics["guardrail_xgb_disagree_block"] += 1
-                            blocked_rows.append(
-                                {
-                                    "bucket": b["short"],
-                                    "side": side,
-                                    "reason": "guardrail_xgb_disagree_block",
-                                    "mkt_prob": mkt_prob,
-                                    "our_prob": our_prob,
-                                    "xgb_prob": xgb_prob,
-                                }
-                            )
-                            continue
+                    # NO continue — signal passes through regardless
 
             # Story 17: if morning carried re-eval flagged this combo, block new adds.
             morning_block = self._morning_reval_blocks.get(
@@ -1681,7 +1661,6 @@ class SignalEngine:
 
         # Panel-gap hard block: record blocked signals, skip OMS dispatch
         if panel_gap_hard_blocked and signals:
-            panel_gap_value = panel_mean - float(prediction.get("posterior_mean", 0.0))
             for s in signals:
                 blocked_rows.append(
                     {
@@ -1698,7 +1677,7 @@ class SignalEngine:
                 city,
                 target_date,
                 len(signals),
-                panel_gap_value,
+                panel_gap,
             )
             await self._log_signal_blocks(
                 city,
