@@ -1,7 +1,7 @@
 # Polymarket Weather Trading — TODO
 
 > Updated: 2026-04-18
-> Status: **LIVE** — $2.5K, 10 INTL cities held unchanged on Apr 18. Story 23 restarted and post-fix measurement integrity validated; live TP sells still await the first real SELL fire.
+> Status: **LIVE** — $2.5K, 10 INTL cities held unchanged on Apr 18. Story 23 restarted and post-fix measurement integrity validated; live TP sells still await the first eligible YES-lotto activation.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
 > **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. YES lotto TP live (3x/15%/75%). NO hold-to-binary.
@@ -40,7 +40,8 @@ Items 1-11 sustain PF ≥ 1.5. Items 12-19 are upside, optional protection, or l
 
 | # | Item | When | Status |
 |---|------|------|--------|
-| **1** | **Validate first real live TP SELL lifecycle end-to-end.** 2 live positions have `tp_activated=1` but 0 live SELL orders. Investigate before calling the TP chain clean. | NOW | BLOCKING |
+| **1** | **Validate first real live TP SELL lifecycle end-to-end.** Investigated Apr 18: no bug. 0 sells because (a) big winner (Taipei +$97) resolved at 1.00 before pullback, (b) 3 losers peaked small and crashed fast, (c) 4 `yes_edge_5_plus` positions excluded from segments. Continue monitoring — close after first eligible activation produces order → fill → position update. | MONITOR | NON-BLOCKING |
+| **1b** | **Add `yes_edge_5_plus` to TP execute segments.** Simulation on 49 dry positions: hold +$51 → TP +$255 (+$204 delta, 5x improvement). 13/49 would activate at 3x. Biggest wins from losers that peaked 3-8x then crashed (Dallas +$141, Tel Aviv +$99, Wuhan +$63). Shadow first, then promote. | NEXT | TODO |
 | **2** | **Keep Story 23 post-fix monitoring running daily.** Model accuracy, panel-gap, post-fix P&L. Includes Singapore outlier review. | DAILY | RECURRING |
 | **3** | **Finish split-DB hygiene.** Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`. Stop reading stale monolith for `v2_signal_blocks` / `panel_gap`. | ~Apr 22 | NON-BLOCKING |
 | **4** | **Unify Redis serialization.** `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel so parity check becomes normal behavior, not a safety net. | ~Apr 22 | NON-BLOCKING |
@@ -87,6 +88,7 @@ Items 1-11 sustain PF ≥ 1.5. Items 12-19 are upside, optional protection, or l
 
 ### Immediate (within 1h of V2 restart)
 - [x] Verify exactly 1 V2 PID: `ps aux | grep "v2.main" | grep -v grep | wc -l`
+- [ ] Run post-reset gate: `uv run python -m scripts.post_restart_gate` after `health_check --post-restart` and `validate_v2_execution` / `validate_v2_collectors`
 - [ ] Verify model_biases loaded for all live cities: check V2 startup logs for "Model loaded from Redis" with no parity failures
 - [ ] Verify no PANEL GAP HARD BLOCK in logs: `grep "PANEL GAP HARD BLOCK" logs/v2_error.log | tail -5`
 - [x] Verify no model_biases parity failures: `grep "parity failure" logs/v2_error.log | tail -5`
@@ -113,6 +115,7 @@ Latest follow-up (Apr 18):
 - `uv run python -m scripts.health_check --post-restart` -> GO.
 - `uv run python -m scripts.validate_v2_execution --hours 24` -> PASS.
 - `uv run python -m scripts.validate_v2_collectors --hours 48 --check` -> OK.
+- New post-reset artifacts are on disk: `docs/POST_RESTART_RUNBOOK.md`, `uv run python -m scripts.post_restart_gate`, and `.claude/skills/post-reset/SKILL.md`. Use them after any reboot or service reset in addition to `/health` and `/validate`.
 - Exactly one `v2.main` process running.
 - `uv run python -m scripts.reconcile_live --fills` checked 25 positions and found 0 discrepancies.
 - Confirmed from `db_router.DB_PATHS` and direct SQLite inspection that `data/trading.db` is the authoritative measurement source; ad hoc reads against `data/weather_trading.db` can falsely show zero `v2_signal_blocks` and no `panel_gap` column.
@@ -123,7 +126,7 @@ Latest follow-up (Apr 18):
 - First post-fix live-city accuracy sample for resolved 2026-04-17 markets: latest OLS signal vs `wu_daily` shows MAE 1.72°C across the current live 10. Nine cities are within 0.31-1.85°C; Singapore is the main outlier at 6.03°C.
 - Early post-fix realized P&L remains too small/noisy to call stabilized: closed positions with `market_date >= 2026-04-17` are live +$76.47 on 36 trades (PF 1.49) and dry -$50.36 on 159 trades (PF 0.97). Treat this as directional only until more dates resolve.
 - Current live-city decision: hold the existing 10-city roster through Apr 22. Post-epoch dry evidence still supports the set, while live-only per-city samples are too thin for a defensible re-rank.
-- Live TP SELL chain is now an active yellow item: the temporary validator sees 2 open live positions with `tp_activated=1`, but there are still no live TP SELL orders/fills in the last 48h.
+- Live TP SELL chain interpretation tightened on Apr 18: the current `tp_activated=1` live positions are NO sleeves and do not imply a missing SELL. The actual live TP gating question is whether a TP-eligible YES-lotto position activates and then produces a tracked SELL order/fill.
 
 ---
 
@@ -133,14 +136,14 @@ Latest follow-up (Apr 18):
 |---|------|-----------------|------------------|--------|
 | W1 | **Reconcile live fills** | `python -m scripts.reconcile_live --fills` then `--fix-fills` | Seoul 4/17 positions need share count correction | CLEAN 2026-04-18 |
 | W2 | **Calibration flat count** | `calibration_flat_count` in ops_monitor, or check `bucket_calibration_state` for ratio < 3.0 | Degenerate flat probability distributions (Tokyo, Chengdu, Seoul were affected pre-S22) | MONITOR |
-| W3 | **Live TP SELL fires** | Hourly cron running. Check `v2_orders WHERE order_action='sell' AND mode='live'` | Confirm sell order → fill → position update chain works on live CLOB. YES lotto only. | YELLOW: 2 live positions tp_activated, 0 sells/fills 48h |
+| W3 | **Live TP SELL fires** | Hourly cron running. Check `v2_orders WHERE order_action='sell' AND mode='live'` | Confirm sell order → fill → position update chain works on live CLOB. YES lotto only. | WATCH: no TP-eligible live activation yet; current activated positions are NO and intentionally do not sell |
 | W4 | **Retrain cycle outputs** | `reports/story21_candidate_vs_published_*.md` after each 6h cycle | Track blocked-city movement. Watch for cities stuck on stale models. | MONITOR |
 | W5 | **Istanbul quality** | `/edge-analysis` Istanbul segment, retrain cycle reports | Live sleeve is now PF 0.80 on 9 resolved dates; do not cut yet, but keep it under the Apr 22 governance gate. | WATCH |
 | W6 | **Taipei retained model** | Retrain cycle reports — check if Taipei publishes or stays retained | Still on old model. Constrained selector may be blocking updates. | WATCH |
 | W7 | **Post-S23 model accuracy** | `v2_signals` panel_gap column, `panel_gap_hard_block` / `panel_gap_shadow_warning` metrics | Model error should return to ±0.5°. Any hard block = investigate. | YELLOW: LA-heavy containment, Seoul shadow, Singapore outlier |
 | W8 | **Split-DB measurement-source hygiene** | `db_router.DB_PATHS`, ad hoc scripts, one-off sqlite commands | Any measurement query hitting `data/weather_trading.db` for `v2_signal_blocks` or `panel_gap` is stale and should be corrected. | WATCH |
 | W9 | **Live-city roster hold review** | Apr 22 scorecard | Keep current 10 until per-city evidence clears decision thresholds; no churn on the current sample. | HOLD |
-| W10 | **First live TP SELL fire** | `v2_orders` where `mode='live' AND order_action='SELL'` | Need one real tracked SELL lifecycle before closing M3. Daily validator currently sees 2 tp_activated live positions with no SELL orders/fills. | YELLOW |
+| W10 | **First live TP SELL fire** | `v2_orders` where `mode='live' AND order_action='SELL'` | Need one real tracked SELL lifecycle before closing M3. Interpret warnings only against TP-eligible YES-lotto activations, not NO positions. | WATCH |
 | W11 | **Story 23 temp daily validator** | `uv run python -m scripts.story23_daily_validation` or `logs/story23_validation.log` | Daily PASS/WARN/CRITICAL for model_biases integrity, live panel-gap impact, and TP validation. Explicitly remove after Story 23 sign-off. | WARN 2026-04-18 |
 
 ---
