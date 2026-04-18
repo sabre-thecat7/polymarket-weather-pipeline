@@ -23,9 +23,10 @@
 | 5 | **Story 21: Constrained alpha selector** | HIGH | DONE | Completed Apr 17. Constrained selector + candidate-vs-published cycle reporting shipped. |
 | 6 | **10-agent audit** | HIGH | DONE | 5 critical fixes applied, 115 tests pass, V2+dashboard restarted. |
 | 7 | **Story 22: Fill tracking + calibration guard** | HIGH | DONE | BUY fill cumulative tracking, calibration degeneracy guard, dashboard transparency. 10 new tests. |
-| 8 | **Story 23: model_biases Redis fix** | CRITICAL | DONE | model_biases Redis round-trip, fail-closed validation, panel-gap breaker. 108 tests pass. V2 restart needed. |
+| 8 | **Story 23: model_biases Redis fix** | CRITICAL | DONE | model_biases Redis round-trip, fail-closed validation, panel-gap breaker. 108 tests pass. V2 restarted PID 15804. |
 | 8a | **Post-S23 monitoring (daily)** | HIGH | RECURRING | See monitoring checklist below. Verify model_biases propagation, panel-gap metrics, model accuracy. |
 | 8b | **Reconcile live fills** | HIGH | TODO | `python -m scripts.reconcile_live --fills` then `--fix-fills`. Seoul 4/17 positions need correction. |
+| 8c | **Unify Redis serialization contract** | MEDIUM | ~Apr 22 | Add `to_redis_dict()` / `from_redis_dict()` to `BayesianTempModel`. Replace the 3 hand-built dicts (trainer, hydrator, loader) with one shared contract. Prevents future field omissions — adding a new field changes 1 place, not 4. Parity check is the safety net until this ships. |
 | 9 | **NO price cap investigation** | MEDIUM | ~Apr 22 | NO tokens ≥80¢ are PF 0.87-0.90 (UNDERWATER: 82% WR but need 83%+). Tokens <80¢ are PF 1.12. Hypothesis: cap NO entry at 80¢ cuts 217 underwater trades. Needs empirical validation on forward data before implementing. |
 | 10 | **P5: Alpha decay analysis** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 checkpoint |
 | 8 | **P6a: Region scorecard** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 kill/scale decisions |
@@ -33,7 +34,7 @@
 | 10 | **Apr 22: Governance gates** | MEDIUM | Apr 22 | Mid-tier kill, region decisions, allocation changes |
 
 Immediate sequencing:
-1. **Restart V2 to activate Story 23.** Verify exactly 1 V2 PID after restart.
+1. ~~**Restart V2 to activate Story 23.**~~ DONE. PID 15804, breaker active, trainer cycle running.
 2. **Post-S23 monitoring (first 24h).** See monitoring checklist below.
 3. **Monitor first live TP SELL fires.** Hourly cron check running. Confirm the order→fill→position chain works on live CLOB.
 4. **Monitor Story 21 cycle outputs.** Track 1-2 retrain cycles for blocked-city movement.
