@@ -121,7 +121,11 @@ class TestModelServer:
         """Should handle missing fields with defaults."""
         server = self._make_server()
         data = {"n_samples": "50", "residual_std": "2.0"}
-        assert server.load_from_redis_data(CITY, data) is True
+        # Patch SQLite so parity check finds no data (empty model_biases is fine)
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            assert server.load_from_redis_data(CITY, data) is True
 
     def test_load_from_redis_data_with_per_lead(self):
         """Should load per-lead state when present."""
@@ -250,14 +254,22 @@ class TestModelServer:
         server = self._make_server()
         data = self._make_redis_data()
         data["model_biases"] = "{}"
-        assert server.load_from_redis_data(CITY, data) is True
+        # Patch SQLite so parity check finds no data (empty model_biases is fine)
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            assert server.load_from_redis_data(CITY, data) is True
         assert server._models[CITY].model_biases == {}
 
     def test_load_from_redis_data_missing_model_biases_key(self):
         server = self._make_server()
         data = self._make_redis_data()
         del data["model_biases"]
-        assert server.load_from_redis_data(CITY, data) is True
+        # Patch SQLite so parity check finds no data (empty model_biases is fine)
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            assert server.load_from_redis_data(CITY, data) is True
         assert server._models[CITY].model_biases == {}
 
     def test_load_from_redis_data_rejects_malformed_model_biases(self):
@@ -330,6 +342,103 @@ class TestModelServerValidationFallback:
         # Previous good model must still be installed
         assert server.is_loaded(CITY)
         assert server._models[CITY].model_biases == {"gfs_seamless": {0: -1.5}}
+
+    def test_redis_load_rejected_when_sqlite_has_model_biases_but_redis_doesnt(self):
+        """Redis load with empty model_biases should be rejected if SQLite has non-empty."""
+        from unittest.mock import patch
+
+        server = self._make_server()
+
+        # Set up mock SQLite to return non-empty model_biases
+        mock_conn = MagicMock()
+        mock_row = {"model_biases": '{"gfs_seamless": {"0": -1.5}}'}
+        mock_conn.execute.return_value.fetchone.return_value = mock_row
+
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            data = {
+                "city": CITY,
+                "intercept": "1.5",
+                "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
+                "residual_std": "2.5",
+                "residual_std_by_lead": json.dumps({"0": 1.8, "24": 2.2}),
+                "delta": "0.15",
+                "delta_n": "30",
+                "delta_calibrated": "1",
+                "mean_spread": "3.0",
+                "n_samples": "100",
+                "models_used": json.dumps(["gfs_seamless"]),
+                "rolling_bias": "{}",
+                "rolling_n": "{}",
+                "model_biases": "{}",  # Empty — but SQLite has non-empty
+            }
+            result = server.load_from_redis_data(CITY, data)
+
+        assert result is False, (
+            "Should reject Redis load when SQLite has model_biases but Redis doesn't"
+        )
+        assert server.model_validation_failures.get(CITY, {}).get("redis_parity", 0) > 0
+
+    def test_redis_load_accepted_when_both_have_model_biases(self):
+        """Redis load with model_biases should pass parity check."""
+        from unittest.mock import patch
+
+        server = self._make_server()
+
+        mock_conn = MagicMock()
+        mock_row = {"model_biases": '{"gfs_seamless": {"0": -1.5}}'}
+        mock_conn.execute.return_value.fetchone.return_value = mock_row
+
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            data = {
+                "city": CITY,
+                "intercept": "1.5",
+                "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
+                "residual_std": "2.5",
+                "residual_std_by_lead": json.dumps({"0": 1.8, "24": 2.2}),
+                "delta": "0.15",
+                "delta_n": "30",
+                "delta_calibrated": "1",
+                "mean_spread": "3.0",
+                "n_samples": "100",
+                "models_used": json.dumps(["gfs_seamless"]),
+                "rolling_bias": "{}",
+                "rolling_n": "{}",
+                "model_biases": json.dumps({"gfs_seamless": {"0": -1.5}}),
+            }
+            result = server.load_from_redis_data(CITY, data)
+
+        assert result is True
+
+    def test_redis_load_accepted_when_sqlite_also_empty(self):
+        """Redis load with empty model_biases should pass if SQLite is also empty."""
+        from unittest.mock import patch
+
+        server = self._make_server()
+
+        mock_conn = MagicMock()
+        mock_row = {"model_biases": "{}"}
+        mock_conn.execute.return_value.fetchone.return_value = mock_row
+
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            data = {
+                "city": CITY,
+                "intercept": "1.5",
+                "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
+                "residual_std": "2.5",
+                "residual_std_by_lead": json.dumps({"0": 1.8, "24": 2.2}),
+                "delta": "0.15",
+                "delta_n": "30",
+                "delta_calibrated": "1",
+                "mean_spread": "3.0",
+                "n_samples": "100",
+                "models_used": json.dumps(["gfs_seamless"]),
+                "rolling_bias": "{}",
+                "rolling_n": "{}",
+                "model_biases": "{}",
+            }
+            result = server.load_from_redis_data(CITY, data)
+
+        assert result is True
 
 
 # ------------------------------------------------------------------

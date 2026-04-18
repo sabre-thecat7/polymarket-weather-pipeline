@@ -245,6 +245,11 @@ class ModelServer:
                 )
                 return False
 
+            # SQLite parity check — reject if SQLite has model_biases but Redis didn't carry them
+            if not self._check_model_biases_parity(city, model):
+                self._record_validation_failure(city, "redis_parity")
+                return False
+
             model.is_fitted = True
             self._models[city] = model
             log.info(
@@ -278,8 +283,19 @@ class ModelServer:
         for city_name in config.CITIES:
             if await self.load_from_redis(redis, city_name):
                 count += 1
-            elif self.load_from_sqlite(city_name):
-                count += 1
+            else:
+                if self.load_from_sqlite(city_name):
+                    self._record_validation_failure(city_name, "redis_fallback")
+                    log.error(
+                        "Redis load failed for %s — fell back to SQLite (degraded redundancy)",
+                        city_name,
+                    )
+                    count += 1
+                else:
+                    log.critical(
+                        "Both Redis and SQLite failed for %s — city will not trade",
+                        city_name,
+                    )
         log.info("Loaded %d/%d OLS models (Redis + SQLite fallback)", count, len(config.CITIES))
 
         # Load XGB global model (SQLite only — not stored in Redis)
@@ -548,6 +564,38 @@ class ModelServer:
             return row[0] if row else None
         except Exception:
             return None
+
+    def _check_model_biases_parity(self, city: str, model: BayesianTempModel) -> bool:
+        """Check if model_biases from Redis matches SQLite ground truth.
+
+        Returns False if SQLite has non-empty model_biases but the model doesn't.
+        Used only for Redis-sourced loads (SQLite is the source of truth).
+        """
+        if model.model_biases:
+            return True  # Model has biases, no parity issue
+        try:
+            conn = get_conn("trading")
+            row = conn.execute(
+                "SELECT model_biases FROM calibration_state WHERE city = ?", (city,)
+            ).fetchone()
+            if row is None:
+                return True  # No SQLite state for this city
+            sqlite_mb = row[0] if isinstance(row, (tuple, list)) else row["model_biases"]
+            if not sqlite_mb or sqlite_mb in ("{}", "null"):
+                return True  # SQLite also has empty biases — no parity issue
+            # SQLite has non-empty biases but Redis-loaded model doesn't
+            parsed = json.loads(sqlite_mb)
+            if not parsed or all(not leads for leads in parsed.values()):
+                return True  # Structurally empty
+            log.error(
+                "model_biases parity failure for %s: SQLite has %d model-lead combos but Redis-loaded model has none",
+                city,
+                sum(len(leads) for leads in parsed.values()),
+            )
+            return False
+        except Exception:
+            log.warning("model_biases parity check failed for %s (DB error), allowing load", city)
+            return True  # Fail open on DB errors
 
     def _record_validation_failure(self, city: str, source: str):
         """Record a validation failure for diagnostics."""
