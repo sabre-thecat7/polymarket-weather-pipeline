@@ -78,7 +78,16 @@ EXIT_RULES = {
         0.75,
     ),  # YES + lotto <10¢ — 3x activation (was 8x, 96% hit 3x intraday)
     "no_core": (1.5, 0.15, 0.75),  # NO + core 10-50¢
-    "no_expensive": (1.2, 0.15, 0.75),  # NO + expensive >50¢ (V1 sim: +$2.7K vs hold)
+    "no_mid": (
+        1.05,
+        0.15,
+        0.75,
+    ),  # NO + mid 50-70¢ — 1.05x optimal (sweep: PF 0.94→1.17, +$346 delta on 287 positions)
+    "no_expensive": (
+        1.2,
+        0.15,
+        0.75,
+    ),  # NO + expensive 70-85¢ — TP not beneficial (zero activations above 1.5x)
     # Safety fallback: conservative TP for any position that bypasses primary segments.
     # Should never fire under normal operation (MIN_EDGE=5% prevents the gap case).
     # Dead-man's switch: if it fires, something unexpected happened — still protected.
@@ -127,13 +136,14 @@ def classify_exit_segment(side: str, edge: float, price: float, bucket: str) -> 
     abs_edge = abs(edge) if edge else 0
     is_lotto = price < 0.10
     is_core = 0.10 <= price < 0.50
-    is_expensive = price >= 0.50
+    is_mid = 0.50 <= price < 0.70
+    is_expensive = price >= 0.70
 
     # YES + lotto (<10¢, any bucket) → trail 3x
     if side == "YES" and is_lotto:
         return "yes_lotto"
 
-    # YES + edge ≥5% → trail 3x (V1 sim: +$55K vs hold on 882 orders)
+    # YES + edge ≥5% → trail 2x (sweep: PF 1.04→1.24, +$108 delta)
     if side == "YES" and abs_edge >= 0.05:
         return "yes_edge_5_plus"
 
@@ -141,7 +151,11 @@ def classify_exit_segment(side: str, edge: float, price: float, bucket: str) -> 
     if side == "NO" and is_core:
         return "no_core"
 
-    # NO + expensive (>50¢) → trail 1.2x (V1 sim: +$2.7K vs hold on 502 orders)
+    # NO + mid (50-70¢) → trail 1.05x (sweep: PF 0.94→1.17, +$346 delta on 287 positions)
+    if side == "NO" and is_mid:
+        return "no_mid"
+
+    # NO + expensive (70¢+) → trail 1.2x (TP not beneficial — zero activations in sweep)
     if side == "NO" and is_expensive:
         return "no_expensive"
 

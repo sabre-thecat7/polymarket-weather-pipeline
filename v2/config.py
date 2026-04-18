@@ -136,21 +136,25 @@ TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "true").lower() == "tru
 
 # H19: segment gate for TP exits. Both live and dry modes use this set to
 # restrict which exit strategies are eligible for tracked TP sells.
-# YES only — NO TP hurts (-$862 in shadow). Do NOT add no_* segments.
-# yes_edge_5_plus added Apr 18: sweep shows 2.0x optimal, +$108 delta, PF 1.04→1.24
+# Apr 18 TP sweep results:
+#   yes_lotto 4.0x: +$1,265 delta, PF 2.28→6.65 (already enabled)
+#   yes_edge_5_plus 2.0x: +$108 delta, PF 1.04→1.24 (enabled Apr 18)
+#   no_mid 1.05x: +$346 delta, PF 0.94→1.17, Sharpe -0.50→1.05 (enabled Apr 18)
+#   no_expensive: $0 delta (TP not beneficial — no activations)
+#   no_core: insufficient data (17 positions)
 TP_SHADOW_EXECUTE_ENABLED = os.environ.get("V2_TP_SHADOW_EXECUTE_ENABLED", "true").lower() == "true"
 TP_SHADOW_EXECUTE_SEGMENTS = _env_csv_set(
     "V2_TP_SHADOW_EXECUTE_SEGMENTS",
-    "yes_lotto,yes_lotto_tail,yes_edge_5_plus",
+    "yes_lotto,yes_lotto_tail,yes_edge_5_plus,no_mid",
 )
-# Safety: warn if NO-side segments are configured (they destroy value)
-_NO_SIDE_SEGMENTS = {"no_core", "no_expensive", "safety"}
-if TP_SHADOW_EXECUTE_SEGMENTS & _NO_SIDE_SEGMENTS:
+# Safety: warn if NO expensive/core segments are configured (TP destroys value there)
+_NO_HARMFUL_SEGMENTS = {"no_core", "no_expensive", "safety"}
+if TP_SHADOW_EXECUTE_SEGMENTS & _NO_HARMFUL_SEGMENTS:
     import logging as _log
 
     _log.getLogger(__name__).warning(
-        "TP_SHADOW_EXECUTE_SEGMENTS contains NO-side segments %s — NO TP sells are harmful (-$862 in shadow)",
-        TP_SHADOW_EXECUTE_SEGMENTS & _NO_SIDE_SEGMENTS,
+        "TP_SHADOW_EXECUTE_SEGMENTS contains harmful NO segments %s — no_expensive/no_core TP is not beneficial",
+        TP_SHADOW_EXECUTE_SEGMENTS & _NO_HARMFUL_SEGMENTS,
     )
 
 # ── XGB training toggle ──────────────────────────────────────────────
