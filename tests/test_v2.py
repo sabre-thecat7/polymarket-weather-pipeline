@@ -2634,7 +2634,7 @@ class TestModelServerValidation:
         server = self._make_server()
         redis_mock = AsyncMock()
 
-        # Return valid model data
+        # Return valid model data (includes model_biases to pass parity check)
         redis_mock.hgetall = AsyncMock(
             return_value={
                 "city": CITY,
@@ -2647,6 +2647,7 @@ class TestModelServerValidation:
                 "models_used": json.dumps(["gfs_seamless"]),
                 "rolling_bias": "{}",
                 "rolling_n": "{}",
+                "model_biases": json.dumps({"gfs_seamless": {"0": -1.0}}),
             }
         )
 
