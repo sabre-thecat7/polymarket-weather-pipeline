@@ -210,8 +210,10 @@ class PositionManager:
     def _should_execute_trailing_exit(self, pos: sqlite3.Row) -> bool:
         """Return whether a triggered TP should submit a tracked exit order now.
 
-        Both live and dry modes gate by segment — NO positions are excluded
-        because TP hurts NO (shadow data: -$862). YES lotto only.
+        Live TP execution is limited to INTL cities only. Dry/shadow uses the
+        segment gate across all regions.
+
+        Enabled segments (Apr 18): yes_lotto, yes_lotto_tail, yes_edge_5_plus, no_mid.
         TP_EXECUTE_SELLS is the master kill switch for both modes.
         """
         from v2 import config as v2cfg
@@ -220,10 +222,106 @@ class PositionManager:
             return False
         segment = str(pos["exit_strategy"])
         if self.mode == "live":
+            if not config.is_celsius_city(str(pos["city"] or "")):
+                return False
             return segment in v2cfg.TP_SHADOW_EXECUTE_SEGMENTS
         if not v2cfg.TP_SHADOW_EXECUTE_ENABLED:
             return False
         return segment in v2cfg.TP_SHADOW_EXECUTE_SEGMENTS
+
+    def _resolve_open_tp_segment(self, pos: sqlite3.Row) -> str | None:
+        """Return the current TP segment for an open position, if refreshable."""
+        segment = str(pos["exit_strategy"] or "")
+        if not segment or segment == POST_TP_HOLDBACK_STRATEGY:
+            return None
+
+        side = str(pos["side"] or "").upper()
+        if side == "YES":
+            if segment in {"yes_lotto", "yes_lotto_tail"}:
+                return "yes_lotto"
+            if segment in {"yes_edge_5_plus", "yes_edge_5_10"}:
+                return "yes_edge_5_plus"
+            return segment
+
+        if side == "NO" and segment in {"no_core", "no_mid", "no_expensive"}:
+            return classify_exit_segment(
+                side="NO",
+                edge=0.0,
+                price=float(pos["entry_price"] or 0.0),
+                bucket=str(pos["bucket"] or ""),
+            )
+
+        return segment
+
+    def refresh_open_tp_configs(self) -> int:
+        """Refresh open TP positions to the current segment config for this mode."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT id, city, bucket, side, entry_price, exit_strategy,
+                          tp_activation, tp_pullback, tp_take_pct
+                   FROM v2_positions
+                   WHERE status = 'open' AND mode = ?""",
+                [self.mode],
+            ).fetchall()
+
+            now = datetime.now(timezone.utc).isoformat()
+            updates = []
+            for pos in rows:
+                desired_segment = self._resolve_open_tp_segment(pos)
+                if not desired_segment:
+                    continue
+
+                desired_cfg = get_exit_config(desired_segment)
+                current_segment = str(pos["exit_strategy"] or "")
+                current_activation = pos["tp_activation"]
+                current_pullback = pos["tp_pullback"]
+                current_take_pct = pos["tp_take_pct"]
+
+                if (
+                    current_segment == desired_segment
+                    and current_activation == desired_cfg["tp_activation"]
+                    and current_pullback == desired_cfg["tp_pullback"]
+                    and current_take_pct == desired_cfg["tp_take_pct"]
+                ):
+                    continue
+
+                updates.append(
+                    [
+                        desired_segment,
+                        desired_cfg["tp_activation"],
+                        desired_cfg["tp_pullback"],
+                        desired_cfg["tp_take_pct"],
+                        now,
+                        pos["id"],
+                        self.mode,
+                    ]
+                )
+
+            if not updates:
+                return 0
+
+            conn.executemany(
+                """UPDATE v2_positions
+                   SET exit_strategy = ?,
+                       tp_activation = ?,
+                       tp_pullback = ?,
+                       tp_take_pct = ?,
+                       updated_at = ?
+                   WHERE id = ? AND status = 'open' AND mode = ?""",
+                updates,
+            )
+            conn.commit()
+            log.info("TP config refresh: updated %d open %s positions", len(updates), self.mode)
+            return len(updates)
+        except Exception:
+            log.exception("Failed to refresh open TP configs for mode=%s", self.mode)
+            return 0
+        finally:
+            if conn:
+                conn.close()
 
     def create_position(self, order: dict) -> int | None:
         """Create a position from a filled order.
@@ -883,7 +981,7 @@ class PositionManager:
             )
 
         except Exception:
-            log.debug("RT trailing check failed for position %d", position_id)
+            log.exception("RT trailing check failed for position %d", position_id)
             return None
         finally:
             if conn:
@@ -969,7 +1067,7 @@ class PositionManager:
             }
 
         except Exception:
-            log.debug("RT price resolution check failed for position %d", position_id)
+            log.exception("RT price resolution check failed for position %d", position_id)
             return None
         finally:
             if conn:

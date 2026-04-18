@@ -752,6 +752,19 @@ class OMS:
         rounded_price = round_to_tick(exit_price)
         shares_to_sell = float(position.get("shares", 0.0) or 0.0) * float(take_pct)
         if rounded_price <= 0 or shares_to_sell <= 0:
+            log.error(
+                "SELL rejected: position %d %s %s %s — rounded_price=%.4f shares_to_sell=%.2f"
+                " (raw exit_price=%.4f shares=%.2f take_pct=%.2f)",
+                position_id,
+                position.get("city", ""),
+                position.get("bucket", ""),
+                position.get("side", ""),
+                rounded_price,
+                shares_to_sell,
+                exit_price,
+                float(position.get("shares", 0.0) or 0.0),
+                float(take_pct),
+            )
             return None
 
         min_order_shares = self._resolve_min_order_shares({})
@@ -1715,6 +1728,32 @@ class OMS:
 
     async def _poll_live_fills(self):
         """Check all ACKED/PARTIAL orders for fills via CLOB API."""
+        open_order_ids: set[str] | None = None
+        open_order_snapshot_loaded = False
+
+        async def _load_open_order_ids() -> set[str] | None:
+            nonlocal open_order_ids, open_order_snapshot_loaded
+
+            if open_order_snapshot_loaded:
+                return open_order_ids
+
+            open_order_snapshot_loaded = True
+            open_orders = await self.exchange.get_open_orders() if self.exchange else None
+            if open_orders is None:
+                log.warning(
+                    "Fill monitor: open-order snapshot unavailable; off-book terminalization disabled this cycle"
+                )
+                open_order_ids = None
+                return None
+
+            snapshot_orders = open_orders or []
+            open_order_ids = {
+                str(open_order.get("id") or open_order.get("orderID"))
+                for open_order in snapshot_orders
+                if open_order and (open_order.get("id") or open_order.get("orderID"))
+            }
+            return open_order_ids
+
         conn = None
         try:
             conn = get_conn("trading")
@@ -1749,8 +1788,46 @@ class OMS:
             exit_reason = row["exit_reason"] or "tp_trailing"
 
             try:
+                current_status = OrderState(row["status"])
+            except ValueError:
+                log.warning(
+                    "Fill monitor: order %d has invalid status '%s', skipping",
+                    order_id,
+                    row["status"],
+                )
+                continue
+
+            try:
                 status = await self.exchange.get_order(clob_oid)
                 if not status:
+                    snapshot_ids = await _load_open_order_ids()
+                    if snapshot_ids is None:
+                        continue
+                    if str(clob_oid) in snapshot_ids:
+                        log.warning(
+                            "Fill monitor: order %d missing get_order payload but still present in open-order snapshot",
+                            order_id,
+                        )
+                        continue
+
+                    recorded_cumulative = await asyncio.to_thread(
+                        self._get_recorded_cumulative_fill,
+                        order_id,
+                    )
+                    target_status = (
+                        OrderState.FILLED
+                        if order_shares > 0 and recorded_cumulative >= order_shares - 1e-6
+                        else OrderState.CANCELLED
+                    )
+                    if current_status != target_status:
+                        await asyncio.to_thread(self._update_order_status, order_id, target_status)
+                    log.warning(
+                        "Fill monitor: order %d is off-book on CLOB snapshot -> %s (recorded_fill=%.2f / %.2f)",
+                        order_id,
+                        target_status.value,
+                        recorded_cumulative,
+                        order_shares,
+                    )
                     continue
 
                 size_matched = float(status.get("size_matched", 0))
@@ -1763,16 +1840,6 @@ class OMS:
                             self._update_order_status, order_id, OrderState.CANCELLED
                         )
                         log.info("Fill monitor: order %d cancelled by CLOB", order_id)
-                    continue
-
-                try:
-                    current_status = OrderState(row["status"])
-                except ValueError:
-                    log.warning(
-                        "Fill monitor: order %d has invalid status '%s', skipping",
-                        order_id,
-                        row["status"],
-                    )
                     continue
 
                 # Overfill detection (logging only)
