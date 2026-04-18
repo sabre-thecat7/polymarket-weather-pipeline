@@ -6,6 +6,7 @@ no DB queries, <10ms per call. Hot-reloads when trainer publishes new coefficien
 
 import json
 import logging
+import math
 import os
 import sys
 
@@ -195,6 +196,25 @@ class ModelServer:
             model.rolling_n = {
                 int(k): int(v) for k, v in json.loads(data.get("rolling_n", "{}")).items()
             }
+
+            # Pre-regression model biases
+            _VALID_LEADS = {0, 24, 48, 72}
+            mb_raw = data.get("model_biases", "{}")
+            mb_parsed = json.loads(mb_raw)
+            model.model_biases = {}
+            for m_name, leads in mb_parsed.items():
+                if not isinstance(m_name, str):
+                    raise ValueError(f"model_biases key must be str, got {type(m_name)}")
+                parsed_leads = {}
+                for lh_str, bias_val in leads.items():
+                    lh = int(lh_str)
+                    if lh not in _VALID_LEADS:
+                        raise ValueError(f"model_biases lead {lh} not in {_VALID_LEADS}")
+                    b = float(bias_val)
+                    if not math.isfinite(b):
+                        raise ValueError(f"model_biases bias {b} is not finite")
+                    parsed_leads[lh] = b
+                model.model_biases[m_name] = parsed_leads
 
             # Per-lead state
             pls_raw = data.get("per_lead_state")

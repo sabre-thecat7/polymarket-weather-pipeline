@@ -72,6 +72,12 @@ class TestModelServer:
             "models_used": json.dumps(["gfs_seamless", "ecmwf_ifs025"]),
             "rolling_bias": json.dumps({"0": -0.3, "24": -0.5}),
             "rolling_n": json.dumps({"0": 50, "24": 45}),
+            "model_biases": json.dumps(
+                {
+                    "gfs_seamless": {"0": -1.5, "24": -2.3},
+                    "ecmwf_ifs025": {"0": -0.8},
+                }
+            ),
         }
 
     def test_empty_server(self):
@@ -223,6 +229,54 @@ class TestModelServer:
         assert model.ridge_alpha_selection_reason_by_lead[0] == "best_mse"
         assert model.ridge_alpha_admissible_mse_global == pytest.approx(1.28)
         assert model.ridge_alpha_admissible_mse_by_lead[0] == pytest.approx(1.12)
+
+    def test_load_from_redis_data_restores_model_biases(self):
+        """model_biases must be deserialized with correct types: {str: {int: float}}."""
+        server = self._make_server()
+        data = self._make_redis_data()
+        assert server.load_from_redis_data(CITY, data) is True
+        model = server._models[CITY]
+        assert model.model_biases == {
+            "gfs_seamless": {0: -1.5, 24: -2.3},
+            "ecmwf_ifs025": {0: -0.8},
+        }
+        for model_name, leads in model.model_biases.items():
+            assert isinstance(model_name, str)
+            for lh, bias in leads.items():
+                assert isinstance(lh, int)
+                assert isinstance(bias, float)
+
+    def test_load_from_redis_data_empty_model_biases(self):
+        server = self._make_server()
+        data = self._make_redis_data()
+        data["model_biases"] = "{}"
+        assert server.load_from_redis_data(CITY, data) is True
+        assert server._models[CITY].model_biases == {}
+
+    def test_load_from_redis_data_missing_model_biases_key(self):
+        server = self._make_server()
+        data = self._make_redis_data()
+        del data["model_biases"]
+        assert server.load_from_redis_data(CITY, data) is True
+        assert server._models[CITY].model_biases == {}
+
+    def test_load_from_redis_data_rejects_malformed_model_biases(self):
+        server = self._make_server()
+        data = self._make_redis_data()
+        data["model_biases"] = "not json{"
+        assert server.load_from_redis_data(CITY, data) is False
+
+    def test_load_from_redis_data_rejects_invalid_lead_hours(self):
+        server = self._make_server()
+        data = self._make_redis_data()
+        data["model_biases"] = json.dumps({"gfs_seamless": {"17": -1.5}})
+        assert server.load_from_redis_data(CITY, data) is False
+
+    def test_load_from_redis_data_rejects_non_finite_bias(self):
+        server = self._make_server()
+        data = self._make_redis_data()
+        data["model_biases"] = json.dumps({"gfs_seamless": {"0": None}})
+        assert server.load_from_redis_data(CITY, data) is False
 
 
 # ------------------------------------------------------------------
