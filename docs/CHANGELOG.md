@@ -4,6 +4,33 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-17g] — model_biases Redis Fix + Panel-Gap Breaker (Story 23)
+
+### Critical bug fix — model_biases Redis serialization gap
+- `v2/model_trainer.py`: `model_biases` now serialized into Redis data dict on trainer publish. Was omitted, causing `_debias_forecasts()` to skip pre-regression correction when models loaded from Redis. Always-present contract: emits `"{}"` when empty.
+- `v2/redis_client.py`: `_hydrate_models()` now carries `model_biases` from SQLite into Redis at startup. Defensive read for missing column (→ `"{}"`).
+- `v2/model_server.py`: `load_from_redis_data()` now deserializes `model_biases` with strict type validation (`{str: {int: float}}`). Rejects non-canonical leads, non-finite values, malformed JSON.
+
+### Per-city fail-closed validation
+- `v2/model_server.py`: SQLite parity check — rejects Redis load when SQLite has non-empty `model_biases` but Redis-loaded model has empty. Falls back to SQLite with ERROR log. Both fail → CRITICAL.
+- `v2/model_server.py`: `on_model_refit()` preserves previous model on failed hot-reload. Never replaces a working model with a broken one.
+- `v2/model_server.py`: Internal `model_validation_failures` counter for diagnostics.
+
+### Panel-gap circuit breaker
+- `v2/signal_engine.py`: Independent panel-gap breaker (NOT coupled to `guardrail_mode`). Evaluated once per city/date cycle, before shadow models and INTL guard.
+- A-Hard (>15°F / >8°C): blocks all signals for city-cycle, records in `v2_signal_blocks`.
+- B-Shadow (>10°F / >5°C): logs WARNING, increments metric, no block.
+- `v2/config.py`: `PANEL_GAP_HARD_BLOCK_F/C`, `PANEL_GAP_SHADOW_WARN_F/C` (env-overridable).
+
+### Tests
+- 12 new tests: trainer publish (2), hydration (2), loader+structural validation (6), hot-reload preservation (1), end-to-end parity via real `_fit_city()` path (1), engine-level A-Hard integration (1), SQLite parity check (3), panel-gap threshold (5).
+- 108 total tests pass.
+
+### Root cause
+- OLS model had systematic cold bias (+2-3°) since ~Apr 12 because `model_biases` (pre-regression NWP debiasing) was omitted from all 3 Redis code paths. Worst case: Austin 29°F divergence from NWP consensus. Live impact: ~$126 in dead positions Apr 17.
+
+---
+
 ## [2026-04-17f] — Fill Tracking Fix + Calibration Degeneracy Guard (Story 22)
 
 ### BUY fill tracking fix (real money — critical)

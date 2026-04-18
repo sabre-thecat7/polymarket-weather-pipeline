@@ -1,20 +1,14 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-17
-> Status: **LIVE** — $2.5K, 10 INTL cities, TP sells enabled for YES lotto.
+> Updated: 2026-04-17 (late)
+> Status: **LIVE** — $2.5K, 10 INTL cities, TP sells enabled for YES lotto. Story 23 (model_biases fix) deployed, V2 restart pending.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
 > **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. YES lotto TP live (3x/15%/75%). NO hold-to-binary.
-> **Live set (Apr 17)**: Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7%. Wuhan dropped (PF 1.10). Jakarta/Chongqing/Chengdu added from shadow.
-> **PF >1.5 / toward 2.0 plan**: 7-pillar quant-approved strategy. See `~/.claude/plans/gleaming-hugging-ripple.md`.
-> **Pillar 1 (guard)**: Shadow deployed. +$330 delta, b/c 3.91, 67% active-date stability.
->   Frozen spec: NO >= 60c, floor 12h, margin 0.030. Promotion needs OOS 70%+ stability.
-> **Key data**: XGB <5% on NO = PF 1.78 (only clear XGB signal). Agreement multiplier rejected.
->   D-1 is the engine (+$2,762). D-0 is tactical. D-2 is dead. US YES is -EV at every lead.
-> **Shipped today**: H20 (sigma sizing removed), H2 (tracked TP exits), H19 (live TP sells for YES lotto), 10-city expansion, Story 22 (fill tracking fix + calibration guard).
-> **Next**: Reconcile live fills (`python -m scripts.reconcile_live --fills`). Monitor calibration health. Run Apr 19 guard OOS review. Prepare Apr 22 governance gates.
-> **Ops (Apr 17)**: Live expanded to 10 cities, `TP_EXECUTE_SELLS=true`, V2 restarted with Story 22 fixes. Calibration degeneracy guard active. BUY fill cumulative tracking deployed.
-> **Key finding (Story 22)**: YES lotto PF 2.28 is entire alpha. NO is PF 1.04 break-even. Without lotto, PF 1.01.
+> **Live set (Apr 17)**: Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7%.
+> **Shipped today (late)**: Story 23 — model_biases Redis fix + panel-gap breaker. Fixes systematic OLS cold bias since Apr 12.
+> **Next**: Restart V2 to activate Story 23. Monitor model_biases propagation. Reconcile live fills. Apr 19 guard OOS review.
+> **Key finding (Story 23)**: model_biases omitted from all 3 Redis paths caused OLS to skip pre-regression debiasing. Austin 29°F divergence. Live cost ~$126 on Apr 17.
 
 ---
 
@@ -29,7 +23,9 @@
 | 5 | **Story 21: Constrained alpha selector** | HIGH | DONE | Completed Apr 17. Constrained selector + candidate-vs-published cycle reporting shipped. |
 | 6 | **10-agent audit** | HIGH | DONE | 5 critical fixes applied, 115 tests pass, V2+dashboard restarted. |
 | 7 | **Story 22: Fill tracking + calibration guard** | HIGH | DONE | BUY fill cumulative tracking, calibration degeneracy guard, dashboard transparency. 10 new tests. |
-| 8 | **Reconcile live fills** | HIGH | TODO | `python -m scripts.reconcile_live --fills` then `--fix-fills`. Seoul 4/17 positions need correction. |
+| 8 | **Story 23: model_biases Redis fix** | CRITICAL | DONE | model_biases Redis round-trip, fail-closed validation, panel-gap breaker. 108 tests pass. V2 restart needed. |
+| 8a | **Post-S23 monitoring (daily)** | HIGH | RECURRING | See monitoring checklist below. Verify model_biases propagation, panel-gap metrics, model accuracy. |
+| 8b | **Reconcile live fills** | HIGH | TODO | `python -m scripts.reconcile_live --fills` then `--fix-fills`. Seoul 4/17 positions need correction. |
 | 9 | **NO price cap investigation** | MEDIUM | ~Apr 22 | NO tokens ≥80¢ are PF 0.87-0.90 (UNDERWATER: 82% WR but need 83%+). Tokens <80¢ are PF 1.12. Hypothesis: cap NO entry at 80¢ cuts 217 underwater trades. Needs empirical validation on forward data before implementing. |
 | 10 | **P5: Alpha decay analysis** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 checkpoint |
 | 8 | **P6a: Region scorecard** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 kill/scale decisions |
@@ -37,11 +33,39 @@
 | 10 | **Apr 22: Governance gates** | MEDIUM | Apr 22 | Mid-tier kill, region decisions, allocation changes |
 
 Immediate sequencing:
-1. **Monitor first live TP SELL fires.** Hourly cron check running. Confirm the order→fill→position chain works on live CLOB.
-2. **Monitor Story 21 cycle outputs.** Track 1-2 retrain cycles for blocked-city movement.
-3. **Explicit watch: Istanbul + Taipei.** Istanbul: candidate quality deteriorating. Taipei: still on retained model.
-4. **Apr 19: Running max guard OOS review.** Score resolved shadow fires against 70% active-date gate.
-5. **Apr 22: governance gates.** Mid-tier kill, region decisions, allocation changes.
+1. **Restart V2 to activate Story 23.** Verify exactly 1 V2 PID after restart.
+2. **Post-S23 monitoring (first 24h).** See monitoring checklist below.
+3. **Monitor first live TP SELL fires.** Hourly cron check running. Confirm the order→fill→position chain works on live CLOB.
+4. **Monitor Story 21 cycle outputs.** Track 1-2 retrain cycles for blocked-city movement.
+5. **Explicit watch: Istanbul + Taipei.** Istanbul: candidate quality deteriorating. Taipei: still on retained model.
+6. **Apr 19: Running max guard OOS review.** Score resolved shadow fires against 70% active-date gate.
+7. **Apr 22: governance gates.** Mid-tier kill, region decisions, allocation changes.
+
+---
+
+## Story 23 Post-Fix Monitoring Checklist (RECURRING — daily for first week, then weekly)
+
+### Immediate (within 1h of V2 restart)
+- [ ] Verify exactly 1 V2 PID: `ps aux | grep "v2.main" | grep -v grep | wc -l`
+- [ ] Verify model_biases loaded for all live cities: check V2 startup logs for "Model loaded from Redis" with no parity failures
+- [ ] Verify no PANEL GAP HARD BLOCK in logs: `grep "PANEL GAP HARD BLOCK" logs/v2_error.log | tail -5`
+- [ ] Verify no model_biases parity failures: `grep "parity failure" logs/v2_error.log | tail -5`
+
+### After first autoexec cycle (~30 min)
+- [ ] Check `v2_signals` for today: `posterior_mean` should be within 5° of `panel_mean` for all cities
+- [ ] Check `panel_gap` column in `v2_signals`: no values > 10°F / 5°C
+- [ ] Verify `panel_gap_shadow_warning` metric is 0 in cycle summary log
+
+### Daily (first week post-fix)
+- [ ] Model error trend: compare `posterior_mean` from `v2_signals` vs WU actual from `wu_daily` for resolved dates. Should be ±0.5° (back to Apr 7-11 accuracy).
+- [ ] Live P&L: net daily P&L should stabilize (no more systematic NO losses from cold bias)
+- [ ] `panel_gap_hard_block` and `panel_gap_shadow_warning` counters: should be 0 under normal operation. Any non-zero = investigate.
+- [ ] `model_validation_failures` counter: any increment = serialization regression, investigate immediately.
+
+### Weekly (ongoing)
+- [ ] Run `/edge-analysis` to track PF trend with corrected model
+- [ ] Compare pre-fix (Apr 12-17) vs post-fix model error distributions
+- [ ] Review `v2_signal_blocks` for any `panel_gap_hard_block` reason entries
 
 PF path notes:
 1. **Four levers shipped today.** H20 (sigma sizing, PF +0.16), H19 (lotto TP, PF +1.22 on lotto sleeve), 10-city expansion, S21 (model quality). 10-agent audit cleaned up 5 critical bugs.

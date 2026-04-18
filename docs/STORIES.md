@@ -2,7 +2,7 @@
 Mode: batch
 Started: 2026-04-11
 Last updated: 2026-04-17
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22 done. Story 4 blocked on shadow data. Story 15 in progress (validation pending — constrained selector replaces pure MSE). Story 19 contingent. H20 sizing shipped, H2 tracked TP exit plumbing shipped, H19 live TP sells enabled Apr 17, live city set expanded to 10 (dropped Wuhan, added Jakarta/Chongqing/Chengdu). Story 22: BUY fill fix + calibration guard shipped.
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23 done. Story 4 blocked on shadow data. Story 15 in progress (validation pending — constrained selector replaces pure MSE). Story 19 contingent. Story 23: model_biases Redis fix + panel-gap breaker shipped.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -1091,6 +1091,41 @@ Tests: 3 BUY fill regression + 4 degeneracy guard + 3 E2E = 10 new tests. 99/100
 **Code review audits (2 agents):**
 - Fill tracking: 2 critical fixes (atomic SQL for race condition, augment return value check), 3 important (state machine parity, dead code, delta_filled consistency). All applied.
 - Calibration: 1 critical fix (calibrated flag identity check in model_server OLS + XGB paths), 4 important (Brier strict >, ratio false positive documentation, dual-guard necessity). All applied.
+
+Docs updated: yes
+Status: done
+
+---
+
+## Story 23: model_biases Redis Fix + Panel-Gap Breaker (2026-04-17)
+
+**Root cause**: `model_biases` (pre-regression per-model per-lead NWP debiasing) omitted from all 3 Redis code paths: trainer publish (`model_trainer.py:388`), startup hydration (`redis_client.py:96`), and Redis loader (`model_server.py:120`). When ModelServer loaded from Redis, `_debias_forecasts()` received empty dict → returned raw NWP forecasts. OLS (trained on debiased inputs) produced predictions up to 29°F off from NWP consensus. Systematic cold bias since ~Apr 12 as spring heat amplified NWP model biases.
+
+**Fix — 4 components:**
+
+1. **Redis round-trip repair (3 files)**: `model_biases` always present in Redis (uses `"{}"` when empty). Strict type validation on load: `{str: {int: float}}`, canonical leads only, finite values only.
+
+2. **Per-city fail-closed validation**: SQLite parity check rejects Redis load when SQLite has non-empty biases but Redis doesn't. `load_all_from_redis()` falls back to SQLite (ERROR) or leaves city unloaded (CRITICAL). `on_model_refit()` preserves previous model on failed hot-reload.
+
+3. **5 path-specific regression tests**: trainer publish, hydration, loader+structural, end-to-end parity (real `_fit_city()` path), hot-reload preservation.
+
+4. **Independent panel-gap circuit breaker**: NOT coupled to `guardrail_mode`. A-Hard (>15°F / >8°C) blocks all signals for city-cycle. B-Shadow (>10°F / >5°C) logs WARNING only. Evaluated before shadow models and INTL guard.
+
+**Live impact**: Net equity was -$1.56 (realized +$101, unrealized -$102). 8 dead positions Apr 17 = ~$126 cost from cold bias.
+
+**Tests**: 12 new tests (108 total pass). Engine-level integration test proves A-Hard suppresses dispatch and records blocked rows.
+
+**Design spec**: `docs/superpowers/specs/2026-04-17-model-biases-redis-fix-design.md`
+**Implementation plan**: `docs/superpowers/plans/2026-04-17-model-biases-redis-fix.md`
+
+**Post-fix monitoring:**
+- After V2 restart: verify `model_biases` non-empty in Redis for all cities (`redis-cli HGET pm:model:{city} model_biases`)
+- Check logs for `PANEL GAP HARD BLOCK` or `PANEL GAP SHADOW` — should be zero under normal operation
+- Compare `posterior_mean` vs `panel_mean` gap in `v2_signals` — should be <5° for all cities
+- Monitor `model_validation_failures` counter on ModelServer — any increment = serialization regression
+- Track daily P&L trend: cold bias should disappear, model accuracy should return to ±0.5° (Apr 7-11 levels)
+
+**Write-order invariant**: Trainer persists SQLite first, then Redis, then emits `model_refit` event. This ordering is required for the parity check to work correctly during hot-reload.
 
 Docs updated: yes
 Status: done
