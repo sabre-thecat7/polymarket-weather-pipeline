@@ -48,17 +48,24 @@
 |---|------|----------|------|------|
 | G1 | Running max guard OOS review | HIGH | Apr 18 | Positive walk-forward replay on 12 post-epoch dates. Current params stayed positive; best shadow combo (`floor=13`, `p_hit=0.25`) improved held-out delta modestly. Do not promote yet: runtime shadow evidence is still only 5 unique fires and needs replay/runtime reconciliation. |
 | G1b | Guard param sweep + XGB comparison | HIGH | Apr 18 | Complete. Exceedance-only remains the preferred guard path; XGB adds marginal/no practical value. Shadow-only recalibration was applied and V2 restarted on Apr 18. |
-| G2 | Apr 22 governance package | HIGH | Apr 22 | Joint replay, alpha decay, region scorecard, segment kill/scale |
+| G2 | Apr 22 governance package | HIGH | Apr 22 | Joint replay, alpha decay, region x lead scorecard, segment kill/scale |
 | G3 | Shadow filter review (4 filters) | HIGH | Apr 20 | p < 0.05 to promote, p > 0.10 to drop |
 | G4 | Live-city roster review | HIGH | Apr 22 | No churn unless per-city evidence is decision-grade: 10+ resolved dates, 20+ trades, and a clearly better replacement case |
+| G5 | Lead-horizon governance review | HIGH | Apr 22 | Post-epoch resolved OLS signals on 11 dates say INTL D-1 remains positive, US D-1 is the weakest sleeve and market-dominated, and D-2 is strongest in shadow. Use this to block US directional re-entry and avoid broad D-1 cuts. |
 
-**Tier 3: Running Max Path (gated on G1b results)**
+**Tier 3: Running Max Guard — Shadow Evidence Collection (NO live promotion until evidence gates clear)**
+
+Quant stance: the guard is a promising NO-exit candidate. Current `floor=13`, `p_hit=0.25` settings are for **evidence collection**, not promotion settings. If promoted later, likely promote a stricter version (higher B/C, better stability) unless new shadow evidence changes that.
+
 | # | Item | Priority | When | Notes |
 |---|------|----------|------|-------|
-| R1 | Recalibrate guard in shadow | HIGH | **DONE** Apr 18 | Applied `floor=13`, `p_hit=0.25`, kept `margin=0.03` and `min_entry=0.60`, and restarted `com.polymarket.v2`. Guard remains shadow-only; no live exits. |
-| R2 | Replay/runtime reconciliation | HIGH | NOW | Verify persisted `guard_shadow_events` reproduce under the current path after restart; one Apr 15 shadow fire came from older/staler guard settings. |
-| R3 | Add XGB to guard (if α < 1.0 optimal) | LOW | post-R1/R2 | Current Apr 18 sweep does not justify this; leave as backlog only if later evidence changes. |
-| R4 | Approach C: Fitted guard model | LOW | post-R1/R2 | Full logistic/GBM replacement if parameter tuning insufficient. Backlog. |
+| R1 | Shadow telemetry deployed | DONE | Apr 18 | `GUARD_SHADOW=true`, `floor=13`, `p_hit=0.25`, `margin=0.03`, `min_entry=0.60` in `config.py:192`. Collecting data, not auto-promoting. |
+| R2 | Replay/runtime reconciliation | DONE | Apr 18 | 1/5 shadow events reproduced. Key gap: replay uses METAR (1°C resolution) vs runtime Redis (higher resolution). Replay is directionally useful but not promotion-grade. |
+| R3 | Collect runtime shadow data (~2 weeks) | HIGH | ~May 2 | Need 20+ unique shadow fires under current params before evaluating promotion. `raw guard_checks` is not the right denominator — count unique position evaluations, not repeated checks. |
+| R4 | Promotion decision | BLOCKED | post-R3 | Evaluate on RUNTIME shadow events, not replay. Gates: net delta positive, B/C ≥ 2.0, active-date ≥ 70% on runtime data. If promoted, use stricter params than current telemetry settings. |
+| R5 | Build dedicated live exit path | BLOCKED | post-R4 | Guard triggers actual SELL order via OMS. Only build after promotion decision. |
+| R6 | Add XGB to guard | BACKLOG | — | Apr 18 sweep shows no value. Revisit only if later evidence changes. |
+| R7 | Approach C: Fitted guard model | BACKLOG | — | Full logistic/GBM replacement. Only if parameter tuning proves insufficient. |
 
 **Tier 4: Portfolio Hygiene**
 | # | Item | Priority | When | Notes |
@@ -69,7 +76,7 @@
 | # | Item | Priority | When | Notes |
 |---|------|----------|------|-------|
 | P5 | Alpha decay analysis | MEDIUM | post-G2 | Research; feeds scaling decisions |
-| P6a | Region scorecard automation | MEDIUM | post-G2 | Automated kill/scale pipeline |
+| P6a | Region scorecard automation | MEDIUM | post-G2 | Automated region x lead x side kill/scale pipeline |
 | — | Yesterday-actual feature | LOW | research | Autoregressive signal for XGB |
 | — | Rolling bias correction improvements | LOW | research | Address seasonal regime shifts |
 | — | Conditional sizing by model quality | LOW | research | Size down when model uncertainty is high |
@@ -83,8 +90,23 @@
 ### Key Constraints
 - **Do not expand live book until Apr 22 governance decisions are made.**
 - **Do not redo the live city list before Apr 22 unless a safety issue emerges. Current evidence is monitor-grade, not reshuffle-grade.**
+- **Do not re-enable US directional routing before Apr 22. Post-epoch resolved-signal review shows US D-1 is the weakest lead-region sleeve and the market beats model calibration there.**
+- **Do not react to the US problem by broadly cutting D-1. INTL D-1 remains a positive baseline sleeve.**
+- **Treat D-2 as research-only until it clears execution-path and bankroll-aware replay gates, even though current shadow economics look strongest there.**
 - **Running max guard and XGB disagreement stay out of the baseline PF story until they clear evidence gates.**
 - **PF 2.0 is a separate build wave, not part of the current stabilization queue.**
+
+### Apr 22 Governance Checklist (PF >= 1.5)
+
+1. Keep the current INTL-only live roster unless a safety issue emerges. No US directional re-entry before the governance package is complete.
+2. Do not expand or churn the live book unless M1, M3, M4, and M5 are green enough to trust the measurements and the TP chain.
+3. Keep XGB disagreement out of the baseline PF thesis. The Apr 18 guard review says exceedance-only remains the preferred guard path and XGB adds no practical value.
+4. Keep running max in shadow unless R2 replay/runtime reconciliation is clean and the OOS promotion gates still hold on the new dates.
+5. Extend P6a from region x side to region x lead x side. This topic showed that the real failure mode is US D-1, not D-1 as a whole.
+6. Use US D-1 NO as the primary future suppression candidate if the next review keeps it below breakeven; keep US YES monitor-only until it has decision-grade dates.
+7. Keep INTL D-1 in the baseline PF path. Current resolved-signal review says it remains positive and should not be cut to solve a US problem.
+8. Treat D-2 as a research sleeve, not a live expansion sleeve. Current shadow economics are strong, but D-2 still lacks execution-path evidence.
+9. Fold this lead review into G2, G4, P5, and P6a rather than opening a separate feature lane. The immediate PF path remains integrity first, governance second, new alpha third.
 
 ---
 
@@ -164,8 +186,9 @@ Latest follow-up (Apr 18):
 PF path notes:
 1. **Four levers shipped today.** H20 (sigma sizing, PF +0.16), H19 (lotto TP, PF +1.22 on lotto sleeve), 10-city expansion, S21 (model quality). 10-agent audit cleaned up 5 critical bugs.
 2. **Live sleeve PF 1.87** (108 trades, $2.5K bankroll). Broad dry PF ~1.50. Both above 1.5 target.
-3. **Guard promotion and mid-tier kills remain gated.** Apr 19 / Apr 22 evidence thresholds unchanged.
-4. **NO positions hold to binary.** TP only for YES lotto. Running max guard is the NO exit mechanism (when promoted).
+3. **Lead-horizon review changes the diagnosis, not the immediate live set.** INTL D-1 remains positive, US D-1 is the weak and market-dominated sleeve, and D-2 looks strongest only in shadow. Keep live INTL-only.
+4. **Guard promotion and mid-tier kills remain gated.** Apr 19 / Apr 22 evidence thresholds unchanged.
+5. **NO positions hold to binary.** TP only for YES lotto. Running max guard is the NO exit mechanism (when promoted).
 
 ---
 
@@ -217,7 +240,7 @@ Status:
 | P4a | P4 | **Drawdown throttle** — 5%→0.8x, 10%→0.5x, 15%→0.25x | **DONE** | Apr 12 |
 | P4b | P4 | **City concentration cap** — 25% live, 35% dry | **DONE** | Apr 12 |
 | P5 | P5 | **Alpha decay analysis** — model D-1 edge lifecycle | TODO | ~Apr 22 (research) |
-| P6a | P6 | **Region scorecard** — rolling 14d PF per region×side | TODO | ~Apr 22 |
+| P6a | P6 | **Region scorecard** — rolling 14d PF per region×side, extended to region×lead×side before any US or D-2 routing changes | TODO | ~Apr 22 |
 | P6b | P6 | **Shadow segment governance** — all kills need 10+ dates + stat test | COLLECTING | ~Apr 22 (need 10+ dates) |
 | P7 | P7 | **Joint replay** — bankroll-aware validation, all layers | **DONE** | Apr 12 |
 
