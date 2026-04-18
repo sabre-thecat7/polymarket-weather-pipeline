@@ -452,6 +452,148 @@ class TestModelTrainer:
         assert "ridge_alpha_fold_count_global" in coefs
         assert "ridge_alpha_by_lead" in coefs
 
+    def test_fit_city_includes_model_biases_in_redis_data(self):
+        """model_biases must be serialized into the Redis data dict with string keys."""
+        from v2.model_publish_audit import ModelPublishAuditResult
+        from v2.model_trainer import _fit_city
+
+        mock_model = MagicMock()
+        mock_model.beta = {"gfs_seamless": 0.5}
+        mock_model.gamma = {}
+        mock_model.seasonal_sin = 0.1
+        mock_model.seasonal_cos = -0.2
+        mock_model.intercept = 1.0
+        mock_model.residual_std = 2.5
+        mock_model.residual_std_by_lead = {0: 1.8}
+        mock_model.delta = 0.15
+        mock_model.ensemble_cal_samples = 30
+        mock_model.delta_calibrated = True
+        mock_model.mean_spread = 3.0
+        mock_model.n_samples = 100
+        mock_model.models_used = ["gfs_seamless"]
+        mock_model.rolling_bias = {0: -0.3}
+        mock_model.rolling_n = {0: 50}
+        mock_model.ridge_alpha_global = 3.0
+        mock_model.ridge_alpha_cv_mse_global = 1.25
+        mock_model.ridge_alpha_best_global = 0.3
+        mock_model.ridge_alpha_best_cv_mse_global = 1.21
+        mock_model.ridge_alpha_fold_count_global = 6
+        mock_model.ridge_alpha_by_lead = {0: 2.0}
+        mock_model.ridge_alpha_cv_mse_by_lead = {0: 1.1}
+        mock_model.ridge_alpha_best_by_lead = {0: 0.5}
+        mock_model.ridge_alpha_best_cv_mse_by_lead = {0: 1.05}
+        mock_model.ridge_alpha_fold_count_by_lead = {0: 4}
+        mock_model.ridge_alpha_selection_reason_global = "coef_constrained"
+        mock_model.ridge_alpha_selection_reason_by_lead = {0: "best_mse"}
+        mock_model.ridge_alpha_admissible_mse_global = 1.28
+        mock_model.ridge_alpha_admissible_mse_by_lead = {0: 1.12}
+        mock_model.use_per_lead = False
+        mock_model.model_biases = {
+            "gfs_seamless": {0: -1.5, 24: -2.3},
+            "ecmwf_ifs025": {0: -0.8},
+        }
+
+        audit = ModelPublishAuditResult(
+            city=CITY,
+            passed=True,
+            checks={
+                "coef_worst_weight": True,
+                "coef_negative_weight_count": True,
+                "behavior_panel_gap_p95": True,
+                "behavior_panel_gap_over_block_rate": True,
+            },
+            reasons=[],
+            metrics={"worst_weight": -0.4, "panel_gap_p95": 1.2},
+            thresholds={},
+            audited_at="2026-04-16T00:00:00+00:00",
+        )
+
+        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
+            with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
+                with patch(
+                    "v2.model_trainer._load_published_model_snapshot",
+                    return_value={"available": False},
+                ):
+                    fit_result = _fit_city(CITY)
+
+        assert fit_result is not None
+        assert fit_result["publish_ok"] is True
+        data = fit_result["model_data"]
+
+        assert "model_biases" in data
+        mb = json.loads(data["model_biases"])
+        assert mb["gfs_seamless"]["0"] == -1.5
+        assert mb["gfs_seamless"]["24"] == -2.3
+        assert mb["ecmwf_ifs025"]["0"] == -0.8
+
+    def test_fit_city_includes_empty_model_biases(self):
+        """model_biases must always be present — emit '{}' when empty (always-present contract)."""
+        from v2.model_publish_audit import ModelPublishAuditResult
+        from v2.model_trainer import _fit_city
+
+        mock_model = MagicMock()
+        mock_model.beta = {"gfs_seamless": 0.5}
+        mock_model.gamma = {}
+        mock_model.seasonal_sin = 0.1
+        mock_model.seasonal_cos = -0.2
+        mock_model.intercept = 1.0
+        mock_model.residual_std = 2.5
+        mock_model.residual_std_by_lead = {0: 1.8}
+        mock_model.delta = 0.15
+        mock_model.ensemble_cal_samples = 30
+        mock_model.delta_calibrated = True
+        mock_model.mean_spread = 3.0
+        mock_model.n_samples = 100
+        mock_model.models_used = ["gfs_seamless"]
+        mock_model.rolling_bias = {0: -0.3}
+        mock_model.rolling_n = {0: 50}
+        mock_model.ridge_alpha_global = 3.0
+        mock_model.ridge_alpha_cv_mse_global = 1.25
+        mock_model.ridge_alpha_best_global = 0.3
+        mock_model.ridge_alpha_best_cv_mse_global = 1.21
+        mock_model.ridge_alpha_fold_count_global = 6
+        mock_model.ridge_alpha_by_lead = {0: 2.0}
+        mock_model.ridge_alpha_cv_mse_by_lead = {0: 1.1}
+        mock_model.ridge_alpha_best_by_lead = {0: 0.5}
+        mock_model.ridge_alpha_best_cv_mse_by_lead = {0: 1.05}
+        mock_model.ridge_alpha_fold_count_by_lead = {0: 4}
+        mock_model.ridge_alpha_selection_reason_global = "coef_constrained"
+        mock_model.ridge_alpha_selection_reason_by_lead = {0: "best_mse"}
+        mock_model.ridge_alpha_admissible_mse_global = 1.28
+        mock_model.ridge_alpha_admissible_mse_by_lead = {0: 1.12}
+        mock_model.use_per_lead = False
+        mock_model.model_biases = {}
+
+        audit = ModelPublishAuditResult(
+            city=CITY,
+            passed=True,
+            checks={
+                "coef_worst_weight": True,
+                "coef_negative_weight_count": True,
+                "behavior_panel_gap_p95": True,
+                "behavior_panel_gap_over_block_rate": True,
+            },
+            reasons=[],
+            metrics={"worst_weight": -0.4, "panel_gap_p95": 1.2},
+            thresholds={},
+            audited_at="2026-04-16T00:00:00+00:00",
+        )
+
+        with patch("v2.model_trainer.BayesianTempModel", return_value=mock_model):
+            with patch("v2.model_trainer.run_model_publish_audit", return_value=audit):
+                with patch(
+                    "v2.model_trainer._load_published_model_snapshot",
+                    return_value={"available": False},
+                ):
+                    fit_result = _fit_city(CITY)
+
+        assert fit_result is not None
+        assert fit_result["publish_ok"] is True
+        data = fit_result["model_data"]
+
+        assert "model_biases" in data
+        assert data["model_biases"] == "{}"
+
     def test_fit_city_returns_failure_status_on_fit_error(self):
         """_fit_city should return fit_failed status if fit() raises."""
         from v2.model_trainer import _fit_city

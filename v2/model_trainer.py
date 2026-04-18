@@ -384,6 +384,19 @@ def _fit_city(city: str) -> dict | None:
                 }
             )
 
+        # Pre-regression model biases (always present — "{}" when empty)
+        data["model_biases"] = (
+            json.dumps(
+                {
+                    m: {str(lh): b for lh, b in leads.items()}
+                    for m, leads in model.model_biases.items()
+                    if leads
+                }
+            )
+            if model.model_biases
+            else "{}"
+        )
+
         metrics = audit_dict.get("metrics", {})
         warnings = audit_dict.get("warnings", [])
         if warnings:
