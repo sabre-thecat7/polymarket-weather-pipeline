@@ -204,6 +204,12 @@ async def _collect_model_audit_warning_metrics(redis) -> dict[str, int]:
         if not warnings:
             continue
 
+        # Only count if warnings affect dispatched leads, not shadow-only
+        # Shadow-only warnings are prefixed with "shadow_" and don't affect trading
+        has_dispatched_warning = any(not w.startswith("shadow_") for w in warnings)
+        if not has_dispatched_warning:
+            continue
+
         warning_cities += 1
         if city in v2cfg.V2_LIVE_CITIES:
             warning_live_cities += 1
