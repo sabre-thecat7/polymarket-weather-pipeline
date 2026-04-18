@@ -3,11 +3,12 @@
 Creates positions from filled orders. Assigns hybrid exit strategy based on
 segment classification. Resolves positions at binary outcome.
 
-Exit strategy (expanded 2026-03-26, H19 rollout refreshed 2026-04-17):
-    - yes_lotto: YES + <10¢ any bucket → trailing TP at 3x activation
-  - yes_edge_5_plus: YES + edge ≥5% → trailing TP at 3x activation
+Exit strategy (expanded 2026-03-26, H19 Apr 17, TP sweep Apr 18):
+  - yes_lotto: YES + <10¢ → trailing TP at 3x activation
+  - yes_edge_5_plus: YES + edge ≥5% → trailing TP at 2.0x (sweep: PF 1.04→1.24)
   - no_core: NO + 10-50¢ → trailing TP at 1.5x activation
-  - no_expensive: NO + >50¢ → trailing TP at 1.2x activation (V1 sim +$2.7K)
+  - no_mid: NO + 50-70¢ → trailing TP at 1.05x (sweep: PF 0.94→1.17)
+  - no_expensive: NO + 70¢+ → trailing TP at 1.2x (not beneficial — zero activations)
   - hold: everything else → hold to binary resolution ($1 or $0)
 
 Compounding handled separately (Story 16).

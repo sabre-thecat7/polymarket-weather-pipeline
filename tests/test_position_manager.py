@@ -30,7 +30,7 @@ class TestExitStrategyAssignment:
         assert seg == "yes_edge_5_plus"
         cfg = get_exit_config(seg)
         assert cfg["strategy"] == "trailing_tp"
-        assert cfg["tp_activation"] == 3.0
+        assert cfg["tp_activation"] == 2.0  # Changed from 3.0 → 2.0 (Apr 18 sweep)
 
     def test_yes_high_edge_trails(self):
         """YES edge >10% → yes_edge_5_plus (ceiling removed)."""
@@ -65,17 +65,30 @@ class TestExitStrategyAssignment:
         cfg = get_exit_config(seg)
         assert cfg["tp_activation"] == 1.5
 
-    # NO + expensive (≥50¢) → trail 1.2x
-    def test_no_expensive(self):
-        """NO expensive → no_expensive (gap closed)."""
+    # NO + mid (50-70¢) → trail 1.05x
+    def test_no_mid(self):
+        """NO mid 50-70¢ → no_mid."""
         seg = classify_exit_segment("NO", edge=-0.05, price=0.65, bucket="56-57")
+        assert seg == "no_mid"
+        cfg = get_exit_config(seg)
+        assert cfg["tp_activation"] == 1.05
+
+    def test_no_mid_boundary(self):
+        """NO at exactly 50¢ → no_mid (≥0.50, <0.70)."""
+        seg = classify_exit_segment("NO", edge=-0.05, price=0.50, bucket="42-43")
+        assert seg == "no_mid"
+
+    # NO + expensive (≥70¢) → trail 1.2x
+    def test_no_expensive(self):
+        """NO expensive ≥70¢ → no_expensive."""
+        seg = classify_exit_segment("NO", edge=-0.05, price=0.75, bucket="56-57")
         assert seg == "no_expensive"
         cfg = get_exit_config(seg)
         assert cfg["tp_activation"] == 1.2
 
     def test_no_expensive_boundary(self):
-        """NO at exactly 50¢ → no_expensive (≥0.50)."""
-        seg = classify_exit_segment("NO", edge=-0.05, price=0.50, bucket="42-43")
+        """NO at exactly 70¢ → no_expensive (≥0.70)."""
+        seg = classify_exit_segment("NO", edge=-0.05, price=0.70, bucket="42-43")
         assert seg == "no_expensive"
 
     # Hold: only NO cheap (<10¢) and YES edge <5%
@@ -341,9 +354,10 @@ class TestH19ShadowRollout:
         assert result["exit_order_submitted"] is True
         submitter.assert_called_once()
 
-    def test_dry_non_h19_segment_stays_shadow_only(self, tmp_path):
-        db_path = tmp_path / "h19_non_lotto.db"
-        self._init_trailing_db(db_path, "yes_edge_5_plus")
+    def test_dry_excluded_segment_stays_shadow_only(self, tmp_path):
+        """Segments NOT in TP_SHADOW_EXECUTE_SEGMENTS should not submit exits."""
+        db_path = tmp_path / "h19_excluded.db"
+        self._init_trailing_db(db_path, "no_expensive")  # no_expensive is NOT in execute segments
 
         submitter = MagicMock(return_value={"id": 88})
         with patch(
