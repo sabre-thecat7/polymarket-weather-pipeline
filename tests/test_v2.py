@@ -280,6 +280,59 @@ class TestModelServer:
 
 
 # ------------------------------------------------------------------
+# Model Server Validation Fallback
+# ------------------------------------------------------------------
+
+
+class TestModelServerValidationFallback:
+    """Tests for per-city fail-closed validation with SQLite fallback."""
+
+    def _make_server(self):
+        from v2.model_server import ModelServer
+
+        return ModelServer()
+
+    def test_on_model_refit_keeps_previous_model_on_broken_reload(self):
+        """Hot-reload with broken data must keep the previous good model."""
+        server = self._make_server()
+
+        # Install a good model first
+        good_data = {
+            "city": CITY,
+            "intercept": "1.5",
+            "regression_coefs": json.dumps({"beta": {"gfs_seamless": 0.5}, "gamma": {}}),
+            "residual_std": "2.5",
+            "residual_std_by_lead": json.dumps({"0": 1.8, "24": 2.2}),
+            "delta": "0.15",
+            "delta_n": "30",
+            "delta_calibrated": "1",
+            "mean_spread": "3.0",
+            "n_samples": "100",
+            "models_used": json.dumps(["gfs_seamless"]),
+            "rolling_bias": "{}",
+            "rolling_n": "{}",
+            "model_biases": json.dumps({"gfs_seamless": {"0": -1.5}}),
+        }
+        assert server.load_from_redis_data(CITY, good_data) is True
+        assert server._models[CITY].model_biases == {"gfs_seamless": {0: -1.5}}
+
+        # Attempt hot-reload with broken model_biases
+        bad_data = dict(good_data)
+        bad_data["model_biases"] = "not json{"
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(return_value=bad_data)
+
+        import asyncio
+
+        asyncio.run(server.on_model_refit(redis_mock, CITY))
+
+        # Previous good model must still be installed
+        assert server.is_loaded(CITY)
+        assert server._models[CITY].model_biases == {"gfs_seamless": {0: -1.5}}
+
+
+# ------------------------------------------------------------------
 # Event Bus
 # ------------------------------------------------------------------
 

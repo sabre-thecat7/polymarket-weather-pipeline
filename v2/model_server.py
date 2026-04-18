@@ -28,6 +28,7 @@ class ModelServer:
 
     def __init__(self, registry: ModelRegistry | None = None):
         self._models: dict[str, BayesianTempModel] = {}  # OLS per-city
+        self.model_validation_failures: dict[str, dict[str, int]] = {}  # {city: {source: count}}
         self._xgb: XGBoostTempModel | None = None  # XGB fallback (global)
         self._xgb_us: XGBoostTempModel | None = None  # XGB regional US
         self._xgb_intl: XGBoostTempModel | None = None  # XGB regional INTL
@@ -548,9 +549,32 @@ class ModelServer:
         except Exception:
             return None
 
+    def _record_validation_failure(self, city: str, source: str):
+        """Record a validation failure for diagnostics."""
+        if city not in self.model_validation_failures:
+            self.model_validation_failures[city] = {}
+        self.model_validation_failures[city][source] = (
+            self.model_validation_failures[city].get(source, 0) + 1
+        )
+
     async def on_model_refit(self, redis, city: str):
-        """Called when trainer publishes new coefficients. Hot-reload."""
+        """Called when trainer publishes new coefficients. Hot-reload.
+
+        If the new model fails validation, keep the previous model in place.
+        Never replace a working model with a broken one.
+        """
+        previous = self._models.get(city)
         if await self.load_from_redis(redis, city):
             log.info("Hot-reloaded model for %s", city)
         else:
-            log.warning("Failed to hot-reload model for %s", city)
+            # Restore previous model if reload failed
+            if previous is not None:
+                self._models[city] = previous
+                self._record_validation_failure(city, "redis")
+                log.error(
+                    "Failed to hot-reload model for %s — keeping previous model (N=%d)",
+                    city,
+                    previous.n_samples,
+                )
+            else:
+                log.warning("Failed to hot-reload model for %s (no previous model)", city)
