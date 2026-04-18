@@ -2454,6 +2454,132 @@ class TestSignalEngine:
         assert logged == 0
         assert engine._cycle_metrics["morning_reval_blocked_adds"] >= 1
 
+    def test_panel_gap_hard_block_suppresses_dispatch_and_records(self):
+        """A-Hard panel-gap breaker should suppress all signals and record blocked rows."""
+        import tempfile
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        fixed_now = datetime.now(timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
+
+        bucket_label = "Will the high be between 30-31°C on March 12?"
+        model_names = [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "cma_grapes_global",
+            "metno_seamless",
+        ]
+        # 6 models => panel_mean ~ 29.5°C
+        forecasts = {model: f"{29.0 + idx * 0.2:.2f}" for idx, model in enumerate(model_names)}
+        forecasts["ts"] = fixed_now.isoformat()
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                forecasts,
+                {},
+                {bucket_label: "0.10"},  # market price — low so YES has edge
+                {},
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.xgb_loaded.return_value = False
+        server.registry = MagicMock()
+        server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+        server.registry.get_shadows.return_value = []
+        # posterior_mean=20.0 with panel_mean~29.5 => gap ~9.5°C > 8°C hard threshold
+        # our_prob=0.25 vs mkt_prob=0.10 gives YES edge=0.15 (survives sizing)
+        server.predict.return_value = {
+            "posterior_mean": 20.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: 0.25},
+        }
+
+        target_date = (
+            fixed_now.astimezone(ZoneInfo("Asia/Taipei")).date() + timedelta(days=1)
+        ).isoformat()
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            db_path = f.name
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(db_path),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "Taipei": {
+                            "tz": "Asia/Taipei",
+                            "temperature_unit": "celsius",
+                            "nwp_models": model_names,
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"Taipei": 0.20}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+                    async def go():
+                        await engine._generate_signals("Taipei", target_date, "test")
+
+                    with patch("v2.signal_engine.datetime", fixed_datetime):
+                        with (
+                            patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12),
+                            patch(
+                                "v2.signal_engine.v2cfg.INTL_OLS_NO_DIVERGENCE_BLOCK_C",
+                                3.0,
+                            ),
+                            patch(
+                                "v2.signal_engine.v2cfg.INTL_OLS_NO_DIVERGENCE_MIN_MODELS",
+                                5,
+                            ),
+                            patch(
+                                "v2.signal_engine.v2cfg.INTL_OLS_NO_XGB_CONFIRM_EDGE",
+                                -0.03,
+                            ),
+                            patch(
+                                "v2.signal_engine.v2cfg.INTL_OLS_NO_XGB_FAIL_OPEN",
+                                True,
+                            ),
+                            patch(
+                                "v2.signal_engine.v2cfg.PANEL_GAP_HARD_BLOCK_C",
+                                8.0,
+                            ),
+                            patch(
+                                "v2.signal_engine.v2cfg.PANEL_GAP_SHADOW_WARN_C",
+                                5.0,
+                            ),
+                        ):
+                            _run(go())
+
+            # Check metrics: panel_gap_hard_block should be incremented
+            assert engine._cycle_metrics["panel_gap_hard_block"] >= 1, (
+                f"Expected panel_gap_hard_block >= 1, got "
+                f"{engine._cycle_metrics['panel_gap_hard_block']}"
+            )
+
+            # Check no signals were generated (all blocked)
+            assert engine._cycle_metrics["signals_generated"] == 0, (
+                f"Expected 0 signals generated, got {engine._cycle_metrics['signals_generated']}"
+            )
+
+            # Check blocked rows were recorded in v2_signal_blocks
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            blocks = conn.execute(
+                "SELECT * FROM v2_signal_blocks WHERE reason = 'panel_gap_hard_block'"
+            ).fetchall()
+            conn.close()
+            assert len(blocks) > 0, (
+                "Expected blocked rows in v2_signal_blocks with reason panel_gap_hard_block"
+            )
+
 
 # ------------------------------------------------------------------
 # Model Server — Additional Validation
