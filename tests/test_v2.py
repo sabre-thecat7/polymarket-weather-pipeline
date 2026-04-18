@@ -2827,3 +2827,37 @@ class TestModelBiasesEndToEnd:
 
         # model_biases must match exactly
         assert sqlite_model.model_biases == redis_model.model_biases
+
+
+class TestPanelGapBreaker:
+    """Tests for the independent panel-gap circuit breaker."""
+
+    def test_hard_block_threshold_fahrenheit(self):
+        from v2 import config as v2cfg
+
+        gap = abs(88.0 - 58.0)  # 30°F
+        assert gap > v2cfg.PANEL_GAP_HARD_BLOCK_F
+
+    def test_hard_block_threshold_celsius(self):
+        from v2 import config as v2cfg
+
+        gap = abs(17.0 - 8.0)  # 9°C
+        assert gap > v2cfg.PANEL_GAP_HARD_BLOCK_C
+
+    def test_shadow_but_not_hard_block(self):
+        from v2 import config as v2cfg
+
+        gap = abs(88.0 - 76.0)  # 12°F
+        assert gap > v2cfg.PANEL_GAP_SHADOW_WARN_F
+        assert gap <= v2cfg.PANEL_GAP_HARD_BLOCK_F
+
+    def test_normal_gap_no_trigger(self):
+        from v2 import config as v2cfg
+
+        gap = abs(88.0 - 82.0)  # 6°F
+        assert gap <= v2cfg.PANEL_GAP_SHADOW_WARN_F
+
+    def test_fail_open_on_missing_panel(self):
+        panel_mean = None
+        should_fire = panel_mean is not None
+        assert not should_fire

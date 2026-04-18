@@ -276,6 +276,8 @@ class SignalEngine:
             "morning_reval_flagged": 0,
             "morning_reval_blocked_adds": 0,
             "morning_reval_fail_open": 0,
+            "panel_gap_hard_block": 0,
+            "panel_gap_shadow_warning": 0,
         }
 
     def _ensure_table(self):
@@ -1164,6 +1166,43 @@ class SignalEngine:
         max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
         is_intl = _is_international(city)
 
+        # Panel-gap circuit breaker — independent of guardrail_mode
+        # Evaluated once per city/date cycle, before shadow models and INTL guard
+        panel_gap_hard_blocked = False
+        if panel_mean is not None and prediction:
+            _posterior_mean_raw = float(prediction.get("posterior_mean", 0.0))
+            _panel_gap_abs = abs(panel_mean - _posterior_mean_raw)
+            _gap_hard = v2cfg.PANEL_GAP_HARD_BLOCK_C if is_intl else v2cfg.PANEL_GAP_HARD_BLOCK_F
+            _gap_shadow = (
+                v2cfg.PANEL_GAP_SHADOW_WARN_C if is_intl else v2cfg.PANEL_GAP_SHADOW_WARN_F
+            )
+
+            if _panel_gap_abs > _gap_hard:
+                panel_gap_hard_blocked = True
+                self._cycle_metrics["panel_gap_hard_block"] += 1
+                log.error(
+                    "PANEL GAP HARD BLOCK: %s %s gap=%.1f%s (>%.1f) panel=%.1f posterior=%.1f",
+                    city,
+                    target_date,
+                    _panel_gap_abs,
+                    "°C" if is_intl else "°F",
+                    _gap_hard,
+                    panel_mean,
+                    _posterior_mean_raw,
+                )
+            elif _panel_gap_abs > _gap_shadow:
+                self._cycle_metrics["panel_gap_shadow_warning"] += 1
+                log.warning(
+                    "PANEL GAP SHADOW: %s %s gap=%.1f%s (>%.1f) panel=%.1f posterior=%.1f",
+                    city,
+                    target_date,
+                    _panel_gap_abs,
+                    "°C" if is_intl else "°F",
+                    _gap_shadow,
+                    panel_mean,
+                    _posterior_mean_raw,
+                )
+
         # Story 14: runtime NO guardrails for INTL OLS path
         guardrail_mode = is_intl and signal_source == "ols"
         divergence_block_no = False
@@ -1639,6 +1678,44 @@ class SignalEngine:
         # P6: Sort by absolute edge, limit to top 8 per city-date (match V1)
         signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
         signals = signals[:_MAX_SIGNALS_PER_CITY_DATE]
+
+        # Panel-gap hard block: record blocked signals, skip OMS dispatch
+        if panel_gap_hard_blocked and signals:
+            panel_gap_value = panel_mean - float(prediction.get("posterior_mean", 0.0))
+            for s in signals:
+                blocked_rows.append(
+                    {
+                        "bucket": s["bucket"],
+                        "side": s["side"],
+                        "reason": "panel_gap_hard_block",
+                        "mkt_prob": s.get("mkt_prob", 0),
+                        "our_prob": s.get("our_prob", 0),
+                        "xgb_prob": None,
+                    }
+                )
+            log.error(
+                "PANEL GAP HARD BLOCK: %s %s — %d signals blocked (gap=%.1f)",
+                city,
+                target_date,
+                len(signals),
+                panel_gap_value,
+            )
+            await self._log_signal_blocks(
+                city,
+                target_date,
+                lead_hours,
+                blocked_rows,
+                trigger,
+                local_hour=local_hour,
+                signal_source=signal_source,
+                variant=variant,
+                panel_mean=panel_mean,
+                likelihood_mean=likelihood_mean,
+                posterior_mean=posterior_mean_diag,
+                panel_gap=panel_gap,
+            )
+            self._cycle_metrics["cities_processed"] += 1
+            return
 
         if blocked_rows:
             await self._log_signal_blocks(
