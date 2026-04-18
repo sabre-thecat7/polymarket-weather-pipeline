@@ -2744,3 +2744,86 @@ class TestRedisHydration:
         assert mapping is not None, "hset was not called with a 'mapping' kwarg"
         assert "model_biases" in mapping
         assert mapping["model_biases"] == "{}"
+
+
+# ------------------------------------------------------------------
+# End-to-end parity: Redis-loaded vs SQLite-loaded model_biases
+# ------------------------------------------------------------------
+
+
+class TestModelBiasesEndToEnd:
+    """End-to-end: Redis-loaded and SQLite-loaded models produce matching model_biases."""
+
+    def test_redis_and_sqlite_model_biases_match(self):
+        """model_biases must be identical whether loaded from Redis or SQLite."""
+        from models.bayesian_temp import BayesianTempModel
+        from v2.model_server import ModelServer
+
+        model = BayesianTempModel(city=CITY)
+        model.beta = {"gfs_seamless": 0.5, "ecmwf_ifs025": 0.5}
+        model.gamma = {}
+        model.seasonal_sin = 0.0
+        model.seasonal_cos = 0.0
+        model.intercept = 32.0
+        model.residual_std = 2.5
+        model.residual_std_by_lead = {0: 1.8, 24: 2.2}
+        model.delta = 0.15
+        model.ensemble_cal_samples = 30
+        model.delta_calibrated = True
+        model.mean_spread = 3.0
+        model.n_samples = 100
+        model.models_used = ["gfs_seamless", "ecmwf_ifs025"]
+        model.rolling_bias = {0: -0.3, 24: -0.5}
+        model.rolling_n = {0: 50, 24: 45}
+        model.use_per_lead = False
+        model.per_lead_models = {}
+        model.per_lead_intercept = {}
+        model.per_lead_beta = {}
+        model.per_lead_n = {}
+        model.per_lead_r2 = {}
+        model.is_fitted = True
+        model.model_biases = {
+            "gfs_seamless": {0: -1.5, 24: -2.3},
+            "ecmwf_ifs025": {0: -0.8, 24: -1.1},
+        }
+
+        # Save to SQLite
+        model.save_state()
+
+        # Load from SQLite
+        server_sqlite = ModelServer()
+        assert server_sqlite.load_from_sqlite(CITY)
+        sqlite_model = server_sqlite._models[CITY]
+
+        # Build Redis data dict using the same serialization as trainer
+        redis_data = {
+            "city": CITY,
+            "intercept": str(model.intercept),
+            "regression_coefs": json.dumps({"beta": model.beta, "gamma": model.gamma}),
+            "residual_std": str(model.residual_std),
+            "residual_std_by_lead": json.dumps(
+                {str(k): v for k, v in model.residual_std_by_lead.items()}
+            ),
+            "delta": str(model.delta),
+            "delta_n": str(model.ensemble_cal_samples),
+            "delta_calibrated": "1",
+            "mean_spread": str(model.mean_spread),
+            "n_samples": str(model.n_samples),
+            "models_used": json.dumps(model.models_used),
+            "rolling_bias": json.dumps({str(k): v for k, v in model.rolling_bias.items()}),
+            "rolling_n": json.dumps({str(k): v for k, v in model.rolling_n.items()}),
+            "model_biases": json.dumps(
+                {
+                    m: {str(lh): b for lh, b in leads.items()}
+                    for m, leads in model.model_biases.items()
+                }
+            ),
+        }
+
+        # Load from Redis
+        server_redis = ModelServer()
+        assert server_redis.load_from_redis_data(CITY, redis_data)
+        redis_model = server_redis._models[CITY]
+
+        # model_biases must match exactly
+        assert sqlite_model.model_biases == redis_model.model_biases
