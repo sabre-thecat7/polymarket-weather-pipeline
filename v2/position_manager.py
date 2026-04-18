@@ -67,7 +67,11 @@ def _check_bucket_match(short_label: str, actual_temp: float, is_celsius: bool) 
 
 EXIT_RULES = {
     # segment_name: (activation_mult, pullback_pct, take_pct)
-    "yes_edge_5_plus": (3.0, 0.15, 0.75),  # YES + edge ≥5% (was 5-10%, ceiling removed)
+    "yes_edge_5_plus": (
+        2.0,
+        0.15,
+        0.75,
+    ),  # YES + edge ≥5% — 2.0x optimal (sweep: PF 1.04→1.24, Sharpe 0.22→1.25, +$108 delta on 47 positions)
     "yes_lotto": (
         3.0,
         0.15,

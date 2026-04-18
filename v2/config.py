@@ -136,11 +136,12 @@ TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "true").lower() == "tru
 
 # H19: segment gate for TP exits. Both live and dry modes use this set to
 # restrict which exit strategies are eligible for tracked TP sells.
-# YES lotto only — NO TP hurts (-$862 in shadow). Do NOT add no_* segments.
+# YES only — NO TP hurts (-$862 in shadow). Do NOT add no_* segments.
+# yes_edge_5_plus added Apr 18: sweep shows 2.0x optimal, +$108 delta, PF 1.04→1.24
 TP_SHADOW_EXECUTE_ENABLED = os.environ.get("V2_TP_SHADOW_EXECUTE_ENABLED", "true").lower() == "true"
 TP_SHADOW_EXECUTE_SEGMENTS = _env_csv_set(
     "V2_TP_SHADOW_EXECUTE_SEGMENTS",
-    "yes_lotto,yes_lotto_tail",
+    "yes_lotto,yes_lotto_tail,yes_edge_5_plus",
 )
 # Safety: warn if NO-side segments are configured (they destroy value)
 _NO_SIDE_SEGMENTS = {"no_core", "no_expensive", "safety"}
