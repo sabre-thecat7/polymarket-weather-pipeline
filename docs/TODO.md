@@ -12,89 +12,62 @@
 
 ---
 
-## Current Priority Queue (Apr 18)
+## Completed (Apr 17-18)
 
-| # | Item | Priority | Target | Status / Note |
-|---|------|----------|--------|---------------|
-### Completed (Apr 17-18)
 | # | Item | Status |
 |---|------|--------|
 | H20 | Remove sigma from sizing | DONE — PF 1.32→1.48 |
 | H2 | TP sell order tracking | DONE |
 | H19 | Lotto trailing TP live (3x/15%/75%) | DONE — live Apr 17 |
-| S21 | Constrained alpha selector | DONE |
-| S22 | Fill tracking + calibration guard | DONE — 10 tests |
+| S21 | Constrained alpha selector | DONE — all cities retrained with per-lead alpha |
+| S22 | Fill tracking + calibration guard | DONE |
 | S23 | model_biases Redis fix + panel-gap breaker | DONE — 108 tests, V2 restarted |
-| — | 10-agent audit | DONE — 5 critical fixes |
-| — | Live city expansion to 10 | DONE |
-| M2 | Reconcile live fills | DONE — Apr 18: 25 positions checked, 0 discrepancies |
-| — | Split-DB measurement-source validation | DONE — `data/trading.db` is authoritative; `data/weather_trading.db` lacks `v2_signal_blocks` and `v2_signals.panel_gap` |
-| — | Panel-gap live-impact scoping | DONE — hard blocks are concentrated in non-live Los Angeles; live impact narrowed to Seoul shadow/hard cases |
-| — | First post-fix accuracy and P&L check | DONE — live-city MAE 1.72°C on resolved 2026-04-17; live PF 1.49 on 36 closed trades |
-| M6 | Story 23 daily validation automation | DONE — temporary `scripts.story23_daily_validation` + `com.polymarket.story23-validation.plist`; includes TP validation and remove-after-signoff note |
+| — | 10-city expansion + 15-agent audit + 10 critical fixes | DONE |
+| — | Guard p_hit filter + param sweep + XGB guardrail demoted to shadow | DONE |
+| — | Startup reconcile SELL fill hardening | DONE |
+| — | Dashboard equity curve + TP labels | DONE |
+| — | Split-DB measurement validation + live fill reconcile (0 discrepancies) | DONE |
+| M6 | Story 23 daily validation automation | DONE |
+| G1/G1b | Guard OOS review + param sweep + XGB comparison | DONE |
+| R1-R2 | Guard shadow telemetry + replay/runtime reconciliation | DONE |
 
-### Active Queue — Stabilization (do not expand live book until Apr 22)
+---
 
-**Tier 1: Measurement Integrity (now)**
-| # | Item | Priority | When | Notes |
-|---|------|----------|------|-------|
-| M1 | Post-S23 monitoring | HIGH | RECURRING | Core integrity gates passed Apr 18. Continue daily model accuracy, panel-gap, and post-fix P&L follow-up. |
-| M3 | Verify live TP SELL chain | HIGH | NOW | Story 23 daily validator now shows 2 live positions with `tp_activated=1` but 0 live TP SELL orders/fills in the last 48h. Investigate before calling the TP chain clean. |
-| M4 | Unify Redis serialization | MEDIUM | ~Apr 22 | `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel. Parity check is safety net until then. |
-| M5 | Split-DB source hygiene | MEDIUM | ~Apr 22 | Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`; avoid stale monolith reads for `v2_signal_blocks` / `panel_gap`. |
+## Master Priority List (single ordered queue)
 
-**Tier 2: Governance (evidence-gated)**
-| # | Item | Priority | When | Gate |
-|---|------|----------|------|------|
-| G1 | Running max guard OOS review | HIGH | Apr 18 | Positive walk-forward replay on 12 post-epoch dates. Current params stayed positive; best shadow combo (`floor=13`, `p_hit=0.25`) improved held-out delta modestly. Do not promote yet: runtime shadow evidence is still only 5 unique fires and needs replay/runtime reconciliation. |
-| G1b | Guard param sweep + XGB comparison | HIGH | Apr 18 | Complete. Exceedance-only remains the preferred guard path; XGB adds marginal/no practical value. Shadow-only recalibration was applied and V2 restarted on Apr 18. |
-| G2 | Apr 22 governance package | HIGH | Apr 22 | Joint replay, alpha decay, region x lead scorecard, segment kill/scale |
-| G3 | Shadow filter review (4 filters) | HIGH | Apr 20 | p < 0.05 to promote, p > 0.10 to drop |
-| G4 | Live-city roster review | HIGH | Apr 22 | No churn unless per-city evidence is decision-grade: 10+ resolved dates, 20+ trades, and a clearly better replacement case |
-| G5 | Lead-horizon governance review | HIGH | Apr 22 | Post-epoch resolved OLS signals on 11 dates say INTL D-1 remains positive, US D-1 is the weakest sleeve and market-dominated, and D-2 is strongest in shadow. Use this to block US directional re-entry and avoid broad D-1 cuts. |
+Execution order: 1→3→4→5→6→7→8→9→10→11, with item 2 running daily in parallel.
+Items 1-11 sustain PF ≥ 1.5. Items 12-19 are upside, optional protection, or later PF 2.0 work.
 
-**Tier 3: Running Max Guard — Shadow Evidence Collection (NO live promotion until evidence gates clear)**
-
-Quant stance: the guard is a promising NO-exit candidate. Current `floor=13`, `p_hit=0.25` settings are for **evidence collection**, not promotion settings. If promoted later, likely promote a stricter version (higher B/C, better stability) unless new shadow evidence changes that.
-
-| # | Item | Priority | When | Notes |
-|---|------|----------|------|-------|
-| R1 | Shadow telemetry deployed | DONE | Apr 18 | `GUARD_SHADOW=true`, `floor=13`, `p_hit=0.25`, `margin=0.03`, `min_entry=0.60` in `config.py:192`. Collecting data, not auto-promoting. |
-| R2 | Replay/runtime reconciliation | DONE | Apr 18 | 1/5 shadow events reproduced. Key gap: replay uses METAR (1°C resolution) vs runtime Redis (higher resolution). Replay is directionally useful but not promotion-grade. |
-| R3 | Collect runtime shadow data (~2 weeks) | HIGH | ~May 2 | Need 20+ unique shadow fires under current params before evaluating promotion. `raw guard_checks` is not the right denominator — count unique position evaluations, not repeated checks. |
-| R4 | Promotion decision | BLOCKED | post-R3 | Evaluate on RUNTIME shadow events, not replay. Gates: net delta positive, B/C ≥ 2.0, active-date ≥ 70% on runtime data. If promoted, use stricter params than current telemetry settings. |
-| R5 | Build dedicated live exit path | BLOCKED | post-R4 | Guard triggers actual SELL order via OMS. Only build after promotion decision. |
-| R6 | Add XGB to guard | BACKLOG | — | Apr 18 sweep shows no value. Revisit only if later evidence changes. |
-| R7 | Approach C: Fitted guard model | BACKLOG | — | Full logistic/GBM replacement. Only if parameter tuning proves insufficient. |
-
-**Tier 4: Portfolio Hygiene**
-| # | Item | Priority | When | Notes |
-|---|------|----------|------|-------|
-| H18 | Auto-tier epoch filter + persistence | MEDIUM | ~Apr 22 | Tier assignments should respect DRY_EPOCH_DATE |
-
-**Tier 5: PF 2.0 Build Wave (separate from stabilization)**
-| # | Item | Priority | When | Notes |
-|---|------|----------|------|-------|
-| P5 | Alpha decay analysis | MEDIUM | post-G2 | Research; feeds scaling decisions |
-| P6a | Region scorecard automation | MEDIUM | post-G2 | Automated region x lead x side kill/scale pipeline |
-| — | Yesterday-actual feature | LOW | research | Autoregressive signal for XGB |
-| — | Rolling bias correction improvements | LOW | research | Address seasonal regime shifts |
-| — | Conditional sizing by model quality | LOW | research | Size down when model uncertainty is high |
-
-**Tier 6: Lower-Priority Research**
-| # | Item | Priority | When | Notes |
-|---|------|----------|------|-------|
-| — | NO price cap investigation (≥80¢ PF 0.87) | LOW | post-G2 | Needs forward data validation. Feeds governance, not standalone. |
-| — | XGB disagreement threshold tuning | LOW | post-G2 | Keep in shadow/telemetry lane, not decision lane |
+| # | Item | When | Status |
+|---|------|------|--------|
+| **1** | **Validate first real live TP SELL lifecycle end-to-end.** 2 live positions have `tp_activated=1` but 0 live SELL orders. Investigate before calling the TP chain clean. | NOW | BLOCKING |
+| **2** | **Keep Story 23 post-fix monitoring running daily.** Model accuracy, panel-gap, post-fix P&L. Includes Singapore outlier review. | DAILY | RECURRING |
+| **3** | **Finish split-DB hygiene.** Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`. Stop reading stale monolith for `v2_signal_blocks` / `panel_gap`. | ~Apr 22 | NON-BLOCKING |
+| **4** | **Unify Redis serialization.** `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel so parity check becomes normal behavior, not a safety net. | ~Apr 22 | NON-BLOCKING |
+| **5** | **Build P6a scorecard automation.** Region × lead × side report. One reproducible artifact for Apr 22. Extends P6a from region×side to region×lead×side per lead-horizon finding (US D-1 is the failure mode, not D-1 as a whole). | NEXT BUILD | NON-BLOCKING |
+| **6** | **Turn US D-1 NO into a formal shadow suppression spec + telemetry lane.** Post-epoch resolved-signal review shows US D-1 is the weakest sleeve. Block US directional re-entry, avoid broad D-1 cuts. | ~Apr 22 | NON-BLOCKING |
+| **7** | **Fix H18 auto-tier epoch filter + persistence.** Tier assignments must respect DRY_EPOCH_DATE before governance decisions are made. | ~Apr 22 | NON-BLOCKING |
+| **8** | **Run Apr 20 shadow filter review with real stats.** 4 filters. p < 0.05 to promote, p > 0.10 to drop. No intuition-based decisions. | Apr 20 | NON-BLOCKING |
+| **9** | **Build Apr 22 governance package.** Joint replay, alpha decay, P6a scorecard, segment kill/scale, lead-horizon review — all in one artifact. | Apr 22 | NON-BLOCKING |
+| **10** | **Apr 22 live-city roster review.** Decision-grade evidence only: 10+ resolved dates, 20+ trades, and a clearly better replacement case. No churn otherwise. | Apr 22 | NON-BLOCKING |
+| **11** | **Keep live book INTL-only unless Apr 22 package gives reason to change.** No US re-entry. INTL D-1 stays in baseline PF path. D-2 is research-only. | CONSTRAINT | — |
+| **12** | **Keep running max guard in shadow, collecting runtime evidence.** Need 20+ unique fires under current params (~May 2). Guard is evidence collection, not live promotion. | ~May 2 | TIME-GATED |
+| **13** | **Guard promotion decision from runtime shadow evidence only, not replay.** Gates: net delta positive, B/C ≥ 2.0, active-date ≥ 70% on runtime data. | post-12 | BLOCKED |
+| **14** | **Build dedicated live guard exit path only if promotion gate clears.** Guard triggers actual SELL via OMS. | post-13 | BLOCKED |
+| **15** | **Leave XGB-in-guard and fitted-guard in backlog.** Apr 18 sweep shows no value. Revisit only if later evidence changes. | BACKLOG | — |
+| **16** | **Run P5 alpha decay analysis after governance package.** Research; feeds scaling decisions. | post-9 | NON-BLOCKING |
+| **17** | **H1 automated redemption live test.** Later ops cleanup, not PF-critical. | BACKLOG | — |
+| **18** | **H3 XGB Brier analysis.** Later research, not baseline PF path. | BACKLOG | — |
+| **19** | **Research lane:** NO price cap (≥80¢ PF 0.87), XGB disagreement threshold tuning, yesterday-actual feature, rolling bias correction, conditional sizing by model quality. | BACKLOG | — |
 
 ### Key Constraints
 - **Do not expand live book until Apr 22 governance decisions are made.**
-- **Do not redo the live city list before Apr 22 unless a safety issue emerges. Current evidence is monitor-grade, not reshuffle-grade.**
-- **Do not re-enable US directional routing before Apr 22. Post-epoch resolved-signal review shows US D-1 is the weakest lead-region sleeve and the market beats model calibration there.**
-- **Do not react to the US problem by broadly cutting D-1. INTL D-1 remains a positive baseline sleeve.**
-- **Treat D-2 as research-only until it clears execution-path and bankroll-aware replay gates, even though current shadow economics look strongest there.**
-- **Running max guard and XGB disagreement stay out of the baseline PF story until they clear evidence gates.**
-- **PF 2.0 is a separate build wave, not part of the current stabilization queue.**
+- **Do not redo the live city list before Apr 22 unless a safety issue emerges.**
+- **Do not re-enable US directional routing before Apr 22.** US D-1 is the weakest sleeve.
+- **Do not cut INTL D-1 to solve a US problem.** INTL D-1 remains positive baseline.
+- **D-2 is research-only** until it clears execution-path and bankroll-aware replay gates.
+- **Running max guard stays in shadow** until runtime evidence gates clear (~May 2).
+- **XGB disagreement is shadow-only telemetry**, not a live decision variable.
 
 ### Apr 22 Governance Checklist (PF >= 1.5)
 
