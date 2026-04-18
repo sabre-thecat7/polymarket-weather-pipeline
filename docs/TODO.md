@@ -1,18 +1,18 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-17 (late)
-> Status: **LIVE** — $2.5K, 10 INTL cities, TP sells enabled for YES lotto. Story 23 (model_biases fix) deployed, V2 restart pending.
+> Updated: 2026-04-18
+> Status: **LIVE** — $2.5K, 10 INTL cities held unchanged on Apr 18. Story 23 restarted and post-fix measurement integrity validated; live TP sells still await the first real SELL fire.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
 > **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. YES lotto TP live (3x/15%/75%). NO hold-to-binary.
-> **Live set (Apr 17)**: Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7%.
-> **Shipped today (late)**: Story 23 — model_biases Redis fix + panel-gap breaker. Fixes systematic OLS cold bias since Apr 12.
-> **Next**: Restart V2 to activate Story 23. Monitor model_biases propagation. Reconcile live fills. Apr 19 guard OOS review.
+> **Live set (held Apr 18)**: Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7%.
+> **Validated this session**: post-restart health GO, execution PASS, collectors OK, live-fill reconcile clean, split-DB measurement source confirmed.
+> **Next**: Continue post-S23 monitoring, wait for first live TP SELL fire, Apr 19 guard OOS review, Apr 22 governance package including the formal live-city roster review.
 > **Key finding (Story 23)**: model_biases omitted from all 3 Redis paths caused OLS to skip pre-regression debiasing. Austin 29°F divergence. Live cost ~$126 on Apr 17.
 
 ---
 
-## Current Priority Queue (Apr 17)
+## Current Priority Queue (Apr 18)
 
 | # | Item | Priority | Target | Status / Note |
 |---|------|----------|--------|---------------|
@@ -27,29 +27,36 @@
 | S23 | model_biases Redis fix + panel-gap breaker | DONE — 108 tests, V2 restarted |
 | — | 10-agent audit | DONE — 5 critical fixes |
 | — | Live city expansion to 10 | DONE |
+| M2 | Reconcile live fills | DONE — Apr 18: 25 positions checked, 0 discrepancies |
+| — | Split-DB measurement-source validation | DONE — `data/trading.db` is authoritative; `data/weather_trading.db` lacks `v2_signal_blocks` and `v2_signals.panel_gap` |
+| — | Panel-gap live-impact scoping | DONE — hard blocks are concentrated in non-live Los Angeles; live impact narrowed to Seoul shadow/hard cases |
+| — | First post-fix accuracy and P&L check | DONE — live-city MAE 1.72°C on resolved 2026-04-17; live PF 1.49 on 36 closed trades |
 
 ### Active Queue — Stabilization (do not expand live book until Apr 22)
 
 **Tier 1: Measurement Integrity (now)**
 | # | Item | Priority | When | Notes |
 |---|------|----------|------|-------|
-| M1 | Post-S23 monitoring | HIGH | RECURRING | See checklist below. Verify model_biases propagation, panel-gap metrics, model accuracy. |
-| M2 | Reconcile live fills | HIGH | NOW | `python -m scripts.reconcile_live --fills` then `--fix-fills`. Seoul 4/17 share counts. |
-| M3 | Verify live TP SELL chain | HIGH | NOW | Confirm sell order → fill → position update works on live CLOB. |
+| M1 | Post-S23 monitoring | HIGH | RECURRING | Core integrity gates passed Apr 18. Continue daily model accuracy, panel-gap, and post-fix P&L follow-up. |
+| M3 | Verify live TP SELL chain | HIGH | NEXT LIVE FIRE | No live SELL orders recorded yet; keep this open until one real TP exit completes order → fill → position update on the live CLOB path. |
 | M4 | Unify Redis serialization | MEDIUM | ~Apr 22 | `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel. Parity check is safety net until then. |
+| M5 | Split-DB source hygiene | MEDIUM | ~Apr 22 | Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`; avoid stale monolith reads for `v2_signal_blocks` / `panel_gap`. |
 
 **Tier 2: Governance (evidence-gated)**
 | # | Item | Priority | When | Gate |
 |---|------|----------|------|------|
-| G1 | Running max guard OOS review | HIGH | Apr 19 | Net delta positive, b/c ≥ 2.0, active-date hit ≥ 70% |
+| G1 | Running max guard OOS review | HIGH | ~~Apr 19~~ **FAILED** | 1/3 gates pass (active-date 75% OK, net delta -$46, B/C 0.0). Guard fires on winners, misses losers. Do not promote. |
+| G1b | Guard param sweep + XGB comparison | HIGH | NOW | Spec: `docs/superpowers/specs/2026-04-18-guard-optimization-xgb-comparison-design.md`. Sweep p_hit/margin/floor/entry thresholds, compare XGB vs exceedance model, test composite α blend. |
 | G2 | Apr 22 governance package | HIGH | Apr 22 | Joint replay, alpha decay, region scorecard, segment kill/scale |
 | G3 | Shadow filter review (4 filters) | HIGH | Apr 20 | p < 0.05 to promote, p > 0.10 to drop |
+| G4 | Live-city roster review | HIGH | Apr 22 | No churn unless per-city evidence is decision-grade: 10+ resolved dates, 20+ trades, and a clearly better replacement case |
 
-**Tier 3: Running Max Path (only if G1 passes)**
+**Tier 3: Running Max Path (gated on G1b results)**
 | # | Item | Priority | When | Notes |
 |---|------|----------|------|-------|
-| R1 | P1d: Fitted guard feature (XGB in logistic) | MEDIUM | post-G1 | XGB as feature in guard model, not hand-tuned threshold |
-| R2 | P1e: Dedicated guard exit | MEDIUM | post-R1 | Guard triggers exit, not just shadow |
+| R1 | Recalibrate guard with optimal params | MEDIUM | post-G1b | Apply best p_hit/margin/floor from sweep. Config-only change if exceedance model works. |
+| R2 | Add XGB to guard (if α < 1.0 optimal) | MEDIUM | post-G1b | Blend XGB p_hit into guard if analysis shows improvement. |
+| R3 | Approach C: Fitted guard model | LOW | post-R1/R2 | Full logistic/GBM replacement if parameter tuning insufficient. Backlog. |
 
 **Tier 4: Portfolio Hygiene**
 | # | Item | Priority | When | Notes |
@@ -73,6 +80,7 @@
 
 ### Key Constraints
 - **Do not expand live book until Apr 22 governance decisions are made.**
+- **Do not redo the live city list before Apr 22 unless a safety issue emerges. Current evidence is monitor-grade, not reshuffle-grade.**
 - **Running max guard and XGB disagreement stay out of the baseline PF story until they clear evidence gates.**
 - **PF 2.0 is a separate build wave, not part of the current stabilization queue.**
 
@@ -81,10 +89,10 @@
 ## Story 23 Post-Fix Monitoring Checklist (RECURRING — daily for first week, then weekly)
 
 ### Immediate (within 1h of V2 restart)
-- [ ] Verify exactly 1 V2 PID: `ps aux | grep "v2.main" | grep -v grep | wc -l`
+- [x] Verify exactly 1 V2 PID: `ps aux | grep "v2.main" | grep -v grep | wc -l`
 - [ ] Verify model_biases loaded for all live cities: check V2 startup logs for "Model loaded from Redis" with no parity failures
 - [ ] Verify no PANEL GAP HARD BLOCK in logs: `grep "PANEL GAP HARD BLOCK" logs/v2_error.log | tail -5`
-- [ ] Verify no model_biases parity failures: `grep "parity failure" logs/v2_error.log | tail -5`
+- [x] Verify no model_biases parity failures: `grep "parity failure" logs/v2_error.log | tail -5`
 
 ### After first autoexec cycle (~30 min)
 - [ ] Check `v2_signals` for today: `posterior_mean` should be within 5° of `panel_mean` for all cities
@@ -100,7 +108,21 @@
 ### Weekly (ongoing)
 - [ ] Run `/edge-analysis` to track PF trend with corrected model
 - [ ] Compare pre-fix (Apr 12-17) vs post-fix model error distributions
-- [ ] Review `v2_signal_blocks` for any `panel_gap_hard_block` reason entries
+- [x] Review `v2_signal_blocks` for any `panel_gap_hard_block` reason entries
+
+Latest follow-up (Apr 18):
+- `uv run python -m scripts.health_check --post-restart` -> GO.
+- `uv run python -m scripts.validate_v2_execution --hours 24` -> PASS.
+- `uv run python -m scripts.validate_v2_collectors --hours 48 --check` -> OK.
+- Exactly one `v2.main` process running.
+- `uv run python -m scripts.reconcile_live --fills` checked 25 positions and found 0 discrepancies.
+- Confirmed from `db_router.DB_PATHS` and direct SQLite inspection that `data/trading.db` is the authoritative measurement source; ad hoc reads against `data/weather_trading.db` can falsely show zero `v2_signal_blocks` and no `panel_gap` column.
+- `measurement_integrity_check.py` now uses `db_router.get_conn("trading")` and current V2 schemas instead of stale monolith assumptions; rerun on Apr 18 showed 40 recent live-city signal rows, max live-city `panel_gap` 5.19, and zero live SELL orders/fills in the last 48h.
+- Remaining yellow item: 124 `panel_gap_hard_block` rows on Apr 18 are concentrated in non-live Los Angeles (120); actual live-book impact remains 4 live-city hard blocks.
+- First post-fix live-city accuracy sample for resolved 2026-04-17 markets: latest OLS signal vs `wu_daily` shows MAE 1.72°C across the current live 10. Nine cities are within 0.31-1.85°C; Singapore is the main outlier at 6.03°C.
+- Early post-fix realized P&L remains too small/noisy to call stabilized: closed positions with `market_date >= 2026-04-17` are live +$76.47 on 36 trades (PF 1.49) and dry -$50.36 on 159 trades (PF 0.97). Treat this as directional only until more dates resolve.
+- Current live-city decision: hold the existing 10-city roster through Apr 22. Post-epoch dry evidence still supports the set, while live-only per-city samples are too thin for a defensible re-rank.
+- Live TP SELL chain is still pending real-world validation: there are currently no `mode='live'` SELL rows in `v2_orders`.
 
 ---
 
@@ -108,13 +130,27 @@
 
 | # | Item | Command / Where | What to look for | Status |
 |---|------|-----------------|------------------|--------|
-| W1 | **Reconcile live fills** | `python -m scripts.reconcile_live --fills` then `--fix-fills` | Seoul 4/17 positions need share count correction | TODO |
+| W1 | **Reconcile live fills** | `python -m scripts.reconcile_live --fills` then `--fix-fills` | Seoul 4/17 positions need share count correction | CLEAN 2026-04-18 |
 | W2 | **Calibration flat count** | `calibration_flat_count` in ops_monitor, or check `bucket_calibration_state` for ratio < 3.0 | Degenerate flat probability distributions (Tokyo, Chengdu, Seoul were affected pre-S22) | MONITOR |
 | W3 | **Live TP SELL fires** | Hourly cron running. Check `v2_orders WHERE order_action='sell' AND mode='live'` | Confirm sell order → fill → position update chain works on live CLOB. YES lotto only. | MONITOR |
 | W4 | **Retrain cycle outputs** | `reports/story21_candidate_vs_published_*.md` after each 6h cycle | Track blocked-city movement. Watch for cities stuck on stale models. | MONITOR |
-| W5 | **Istanbul quality** | `/edge-analysis` Istanbul segment, retrain cycle reports | Candidate quality deteriorating. Watch for PF dropping below 1.0. | WATCH |
+| W5 | **Istanbul quality** | `/edge-analysis` Istanbul segment, retrain cycle reports | Live sleeve is now PF 0.80 on 9 resolved dates; do not cut yet, but keep it under the Apr 22 governance gate. | WATCH |
 | W6 | **Taipei retained model** | Retrain cycle reports — check if Taipei publishes or stays retained | Still on old model. Constrained selector may be blocking updates. | WATCH |
-| W7 | **Post-S23 model accuracy** | `v2_signals` panel_gap column, `panel_gap_hard_block` / `panel_gap_shadow_warning` metrics | Model error should return to ±0.5°. Any hard block = investigate. | MONITOR |
+| W7 | **Post-S23 model accuracy** | `v2_signals` panel_gap column, `panel_gap_hard_block` / `panel_gap_shadow_warning` metrics | Model error should return to ±0.5°. Any hard block = investigate. | YELLOW: LA-heavy containment, Seoul shadow, Singapore outlier |
+| W8 | **Split-DB measurement-source hygiene** | `db_router.DB_PATHS`, ad hoc scripts, one-off sqlite commands | Any measurement query hitting `data/weather_trading.db` for `v2_signal_blocks` or `panel_gap` is stale and should be corrected. | WATCH |
+| W9 | **Live-city roster hold review** | Apr 22 scorecard | Keep current 10 until per-city evidence clears decision thresholds; no churn on the current sample. | HOLD |
+| W10 | **First live TP SELL fire** | `v2_orders` where `mode='live' AND order_action='SELL'` | Need one real tracked SELL lifecycle before closing M3. | WAIT |
+
+---
+
+## Ranked Backlog (Apr 18 update)
+
+| # | Item | Why now | Target |
+|---|------|---------|--------|
+| B1 | Split-DB ops / analysis hygiene | Prevent false-zero integrity reads from `data/weather_trading.db`; `measurement_integrity_check.py` is fixed, but remaining ad hoc scripts/queries still need the same cleanup. | ~Apr 22 |
+| B2 | First live TP SELL lifecycle validation | TP plumbing is on, but no live SELL has fired yet. Need one real order → fill → position update trace before calling the chain fully validated. | Next live TP fire |
+| B3 | Singapore post-fix outlier review | 6.03°C miss is the only large error in the first resolved live-city sample. Recheck after more Apr 18-19 markets resolve before taking action. | Daily until stable |
+| B4 | Formal live-city re-rank | Current live-only per-city sample is too thin. Re-rank only inside Apr 22 governance with decision-grade data. | Apr 22 |
 
 ---
 
