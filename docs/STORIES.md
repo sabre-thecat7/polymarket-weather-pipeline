@@ -1,8 +1,8 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: batch
 Started: 2026-04-11
-Last updated: 2026-04-17
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23 done. Story 4 blocked on shadow data. Story 15 in progress (validation pending — constrained selector replaces pure MSE). Story 19 contingent. Story 23: model_biases Redis fix + panel-gap breaker shipped.
+Last updated: 2026-04-18
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Story 23 follow-up: post-restart integrity gates passed Apr 18.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -694,7 +694,7 @@ As the V2 signal engine, I want runtime guardrails on the INTL OLS NO path so th
 Acceptance criteria:
 - [x] Block INTL OLS NO entries when `posterior_mean < panel_mean - 3°C`
 - [x] Panel mean uses the latest forecast snapshot at or before signal time and requires at least 5 usable model forecasts
-- [x] Promote `xgb_disagree` from shadow-only to a real NO block when XGB is available and does not confirm the NO thesis
+- [x] ~~Promote `xgb_disagree` from shadow-only to a real NO block~~ **DEMOTED back to shadow-only** (commit `83f0856`). XGB disagree is now `xgb_disagree_shadow` — logs and records but does not block. The -0.03 threshold was too permissive (184/730 blocks, only +$38 delta).
 - [x] If XGB is unavailable or XGB inference fails, fail open with WARNING and continue evaluating the divergence guardrail
 - [x] Guardrail blocks are observable via explicit logs and per-cycle counters or metrics
 - [x] Unit tests cover: divergence block, divergence pass, <5 models fail-open, XGB unavailable fail-open, XGB disagree block, XGB agree pass
@@ -708,7 +708,7 @@ Error handling:
 ### Chunks:
 - [x] Chunk 1: Add panel-mean helper + configurable divergence threshold in `v2/config.py` / signal path
 - [x] Chunk 2: Add INTL OLS divergence block in `v2/signal_engine.py`
-- [x] Chunk 3: Promote `xgb_disagree` from shadow tag to active NO block in `v2/signal_engine.py`
+- [x] Chunk 3: ~~Promote `xgb_disagree`~~ → demoted back to shadow-only (`xgb_disagree_shadow`) in `v2/signal_engine.py:1458-1488`
 - [x] Chunk 4: Add targeted tests for runtime NO guardrails
 
 Implementation notes (2026-04-15):
@@ -1124,6 +1124,20 @@ Status: done
 - Compare `posterior_mean` vs `panel_mean` gap in `v2_signals` — should be <5° for all cities
 - Monitor `model_validation_failures` counter on ModelServer — any increment = serialization regression
 - Track daily P&L trend: cold bias should disappear, model accuracy should return to ±0.5° (Apr 7-11 levels)
+
+**Apr 18 follow-up:**
+- `uv run python -m scripts.health_check --post-restart` returned GO.
+- `uv run python -m scripts.validate_v2_execution --hours 24` passed and `uv run python -m scripts.validate_v2_collectors --hours 48 --check` returned OK.
+- `uv run python -m scripts.reconcile_live --fills` checked 25 positions with 0 discrepancies.
+- Active split DB (`data/trading.db`) now holds `v2_signal_blocks` and `v2_signals.panel_gap`; the legacy monolith is not the measurement source.
+- `measurement_integrity_check.py` now reads through `db_router.get_conn("trading")` and current V2 schemas. Apr 18 rerun showed 40 recent live-city signal rows, max live-city `panel_gap` 5.19, and no live SELL orders/fills in the last 48 hours.
+- Added temporary automation for this monitoring window: `scripts.story23_daily_validation` plus `com.polymarket.story23-validation.plist`. The validator emits PASS/WARN/CRITICAL daily, includes TP live-exit validation, and is explicitly intended to be removed after Story 23 sign-off.
+- First validator run on Apr 18 returned WARN: Redis model presence is 10/10 live cities, but there are 4 live hard blocks, 1 live-city signal row above the 5°C panel-gap warning threshold, and Singapore remains the 6.03°C outlier.
+- Panel-gap hard blocks remain a watch item, but current concentration is mostly expected containment: 134 hard blocks since 2026-04-17 are 130 Los Angeles (non-live) and 4 live-city hard blocks. Latest live-book check still shows Seoul as the primary live panel-gap watch case.
+- First post-fix live-city accuracy sample on resolved 2026-04-17 markets: MAE 1.72°C across the current live 10 using latest OLS signal vs `wu_daily`; Singapore is the clear outlier (6.03°C), while the other nine cities land between 0.31°C and 1.85°C.
+- Early post-fix realized P&L is still too small to treat as stabilized evidence: `market_date >= 2026-04-17` closed positions are live +$76.47 on 36 trades (PF 1.49) and dry -$50.36 on 159 trades (PF 0.97). Keep using this as directional follow-up, not as a decision gate.
+- Live-city roster decision on Apr 18: hold the current 10-city book through Apr 22 governance. Post-epoch dry evidence still supports the set, while live-only per-city data is still below decision-grade.
+- TP live-exit plumbing is now a concrete warning item, not just a pending first-fire note: the validator sees 2 open live positions with `tp_activated=1`, but no live TP SELL orders/fills in the last 48 hours.
 
 **Write-order invariant**: Trainer persists SQLite first, then Redis, then emits `model_refit` event. This ordering is required for the parity check to work correctly during hot-reload.
 
