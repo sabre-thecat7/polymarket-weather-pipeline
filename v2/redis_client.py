@@ -116,8 +116,15 @@ def _hydrate_models(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
             "n_samples": str(row["n_samples"] or 0),
             "last_updated": row["last_updated"] or "",
         }
-        # Per-lead state if available
+        # Defensively read optional columns
         cols = row.keys()
+
+        # model_biases — always present, "{}" when empty or column missing
+        if "model_biases" in cols:
+            data["model_biases"] = row["model_biases"] or "{}"
+        else:
+            data["model_biases"] = "{}"
+
         if "per_lead_state" in cols and row["per_lead_state"]:
             data["per_lead_state"] = row["per_lead_state"]
         if "trade_enabled" in cols:

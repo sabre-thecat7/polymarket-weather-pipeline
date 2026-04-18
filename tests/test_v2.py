@@ -2560,3 +2560,80 @@ class TestSyncBridgeAdditional:
                 bridge._consecutive_ok = _BACKOFF_RESET_AFTER
 
         assert bridge._consecutive_ok == _BACKOFF_RESET_AFTER
+
+
+# ---------------------------------------------------------------------------
+# Redis hydration — model_biases
+# ---------------------------------------------------------------------------
+
+
+class TestRedisHydration:
+    """Tests for _hydrate_models() carrying model_biases from SQLite to Redis."""
+
+    _CREATE_TABLE = """
+        CREATE TABLE calibration_state (
+            city TEXT PRIMARY KEY,
+            intercept REAL DEFAULT 0,
+            regression_coefs TEXT DEFAULT '{}',
+            residual_std REAL DEFAULT 2.5,
+            residual_std_by_lead TEXT DEFAULT '{}',
+            delta REAL DEFAULT 0.15,
+            delta_n INTEGER DEFAULT 0,
+            delta_calibrated INTEGER DEFAULT 0,
+            mean_spread REAL DEFAULT 0,
+            rolling_bias TEXT DEFAULT '{}',
+            rolling_n TEXT DEFAULT '{}',
+            models_used TEXT DEFAULT '[]',
+            n_samples INTEGER DEFAULT 100,
+            last_updated TEXT DEFAULT '',
+            tier TEXT DEFAULT 'T1',
+            bias_direction TEXT,
+            per_lead_state TEXT,
+            model_biases TEXT
+        )
+    """
+
+    def _make_conn(self, model_biases_value):
+        """Return an in-memory SQLite connection pre-populated with one row."""
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(self._CREATE_TABLE)
+        conn.execute(
+            "INSERT INTO calibration_state (city, model_biases) VALUES (?, ?)",
+            (CITY, model_biases_value),
+        )
+        conn.commit()
+        return conn
+
+    def test_hydrate_models_carries_model_biases(self):
+        """model_biases JSON is passed through to Redis hset mapping."""
+        from v2.redis_client import _hydrate_models
+
+        biases_json = '{"gfs_seamless": {"0": -1.5, "24": -2.3}}'
+        conn = self._make_conn(biases_json)
+        mock_redis = MagicMock()
+
+        _hydrate_models(mock_redis, conn)
+
+        assert mock_redis.hset.called
+        call_args = mock_redis.hset.call_args
+        mapping = call_args.kwargs.get("mapping") or call_args[1].get("mapping")
+        assert mapping is not None, "hset was not called with a 'mapping' kwarg"
+        assert "model_biases" in mapping
+        assert mapping["model_biases"] == biases_json
+
+    def test_hydrate_models_null_model_biases_becomes_empty_json(self):
+        """NULL model_biases in SQLite is stored as '{}' in Redis."""
+        from v2.redis_client import _hydrate_models
+
+        conn = self._make_conn(None)
+        mock_redis = MagicMock()
+
+        _hydrate_models(mock_redis, conn)
+
+        assert mock_redis.hset.called
+        call_args = mock_redis.hset.call_args
+        mapping = call_args.kwargs.get("mapping") or call_args[1].get("mapping")
+        assert mapping is not None, "hset was not called with a 'mapping' kwarg"
+        assert "model_biases" in mapping
+        assert mapping["model_biases"] == "{}"
