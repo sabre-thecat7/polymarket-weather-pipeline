@@ -206,6 +206,14 @@ GUARD_OBS_MAX_AGE_S = 7200  # Skip guard if Redis obs > 2h stale
 # when available. Designed as a live runtime safety layer (no retrain needed).
 INTL_OLS_NO_DIVERGENCE_BLOCK_C = _env_float("V2_INTL_OLS_NO_DIVERGENCE_BLOCK_C", 3.0)
 INTL_OLS_NO_DIVERGENCE_MIN_MODELS = max(1, _env_int("V2_INTL_OLS_NO_DIVERGENCE_MIN_MODELS", 5))
+
+# Panel-gap circuit breaker — independent of guardrail_mode
+# A-Hard: catastrophic model failure, blocks all signals for the city-cycle
+PANEL_GAP_HARD_BLOCK_F = _env_float("V2_PANEL_GAP_HARD_BLOCK_F", 15.0)
+PANEL_GAP_HARD_BLOCK_C = _env_float("V2_PANEL_GAP_HARD_BLOCK_C", 8.0)
+# B-Shadow: elevated disagreement, logs warning but does not block
+PANEL_GAP_SHADOW_WARN_F = _env_float("V2_PANEL_GAP_SHADOW_WARN_F", 10.0)
+PANEL_GAP_SHADOW_WARN_C = _env_float("V2_PANEL_GAP_SHADOW_WARN_C", 5.0)
 INTL_OLS_NO_XGB_CONFIRM_EDGE = _env_float("V2_INTL_OLS_NO_XGB_CONFIRM_EDGE", -0.03)
 INTL_OLS_NO_XGB_FAIL_OPEN = os.environ.get("V2_INTL_OLS_NO_XGB_FAIL_OPEN", "true").lower() == "true"
 
