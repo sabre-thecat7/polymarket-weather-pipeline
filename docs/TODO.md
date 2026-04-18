@@ -31,6 +31,7 @@
 | — | Split-DB measurement-source validation | DONE — `data/trading.db` is authoritative; `data/weather_trading.db` lacks `v2_signal_blocks` and `v2_signals.panel_gap` |
 | — | Panel-gap live-impact scoping | DONE — hard blocks are concentrated in non-live Los Angeles; live impact narrowed to Seoul shadow/hard cases |
 | — | First post-fix accuracy and P&L check | DONE — live-city MAE 1.72°C on resolved 2026-04-17; live PF 1.49 on 36 closed trades |
+| M6 | Story 23 daily validation automation | DONE — temporary `scripts.story23_daily_validation` + `com.polymarket.story23-validation.plist`; includes TP validation and remove-after-signoff note |
 
 ### Active Queue — Stabilization (do not expand live book until Apr 22)
 
@@ -38,15 +39,15 @@
 | # | Item | Priority | When | Notes |
 |---|------|----------|------|-------|
 | M1 | Post-S23 monitoring | HIGH | RECURRING | Core integrity gates passed Apr 18. Continue daily model accuracy, panel-gap, and post-fix P&L follow-up. |
-| M3 | Verify live TP SELL chain | HIGH | NEXT LIVE FIRE | No live SELL orders recorded yet; keep this open until one real TP exit completes order → fill → position update on the live CLOB path. |
+| M3 | Verify live TP SELL chain | HIGH | NOW | Story 23 daily validator now shows 2 live positions with `tp_activated=1` but 0 live TP SELL orders/fills in the last 48h. Investigate before calling the TP chain clean. |
 | M4 | Unify Redis serialization | MEDIUM | ~Apr 22 | `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel. Parity check is safety net until then. |
 | M5 | Split-DB source hygiene | MEDIUM | ~Apr 22 | Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`; avoid stale monolith reads for `v2_signal_blocks` / `panel_gap`. |
 
 **Tier 2: Governance (evidence-gated)**
 | # | Item | Priority | When | Gate |
 |---|------|----------|------|------|
-| G1 | Running max guard OOS review | HIGH | ~~Apr 19~~ **FAILED** | 1/3 gates pass (active-date 75% OK, net delta -$46, B/C 0.0). Guard fires on winners, misses losers. Do not promote. |
-| G1b | Guard param sweep + XGB comparison | HIGH | NOW | Spec: `docs/superpowers/specs/2026-04-18-guard-optimization-xgb-comparison-design.md`. Sweep p_hit/margin/floor/entry thresholds, compare XGB vs exceedance model, test composite α blend. |
+| G1 | Running max guard OOS review | HIGH | Apr 18 | Positive walk-forward replay on 12 post-epoch dates. Current params stayed positive; best shadow combo (`floor=13`, `p_hit=0.25`) improved held-out delta modestly. Do not promote yet: runtime shadow evidence is still only 5 unique fires and needs replay/runtime reconciliation. |
+| G1b | Guard param sweep + XGB comparison | HIGH | Apr 18 | Complete. Exceedance-only remains the preferred guard path; XGB adds marginal/no practical value. Shadow-only recalibration was applied and V2 restarted on Apr 18. |
 | G2 | Apr 22 governance package | HIGH | Apr 22 | Joint replay, alpha decay, region scorecard, segment kill/scale |
 | G3 | Shadow filter review (4 filters) | HIGH | Apr 20 | p < 0.05 to promote, p > 0.10 to drop |
 | G4 | Live-city roster review | HIGH | Apr 22 | No churn unless per-city evidence is decision-grade: 10+ resolved dates, 20+ trades, and a clearly better replacement case |
@@ -54,9 +55,10 @@
 **Tier 3: Running Max Path (gated on G1b results)**
 | # | Item | Priority | When | Notes |
 |---|------|----------|------|-------|
-| R1 | Recalibrate guard with optimal params | MEDIUM | post-G1b | Apply best p_hit/margin/floor from sweep. Config-only change if exceedance model works. |
-| R2 | Add XGB to guard (if α < 1.0 optimal) | MEDIUM | post-G1b | Blend XGB p_hit into guard if analysis shows improvement. |
-| R3 | Approach C: Fitted guard model | LOW | post-R1/R2 | Full logistic/GBM replacement if parameter tuning insufficient. Backlog. |
+| R1 | Recalibrate guard in shadow | HIGH | **DONE** Apr 18 | Applied `floor=13`, `p_hit=0.25`, kept `margin=0.03` and `min_entry=0.60`, and restarted `com.polymarket.v2`. Guard remains shadow-only; no live exits. |
+| R2 | Replay/runtime reconciliation | HIGH | NOW | Verify persisted `guard_shadow_events` reproduce under the current path after restart; one Apr 15 shadow fire came from older/staler guard settings. |
+| R3 | Add XGB to guard (if α < 1.0 optimal) | LOW | post-R1/R2 | Current Apr 18 sweep does not justify this; leave as backlog only if later evidence changes. |
+| R4 | Approach C: Fitted guard model | LOW | post-R1/R2 | Full logistic/GBM replacement if parameter tuning insufficient. Backlog. |
 
 **Tier 4: Portfolio Hygiene**
 | # | Item | Priority | When | Notes |
@@ -100,10 +102,12 @@
 - [ ] Verify `panel_gap_shadow_warning` metric is 0 in cycle summary log
 
 ### Daily (first week post-fix)
+- [ ] Run temporary Story 23 validator: `uv run python -m scripts.story23_daily_validation` and review `logs/story23_validation.log`. Keep this daily until Story 23 sign-off, then unload/remove the temporary job.
 - [ ] Model error trend: compare `posterior_mean` from `v2_signals` vs WU actual from `wu_daily` for resolved dates. Should be ±0.5° (back to Apr 7-11 accuracy).
 - [ ] Live P&L: net daily P&L should stabilize (no more systematic NO losses from cold bias)
 - [ ] `panel_gap_hard_block` and `panel_gap_shadow_warning` counters: should be 0 under normal operation. Any non-zero = investigate.
 - [ ] `model_validation_failures` counter: any increment = serialization regression, investigate immediately.
+- [ ] Remove temporary Story 23 validation automation after sign-off: unload `com.polymarket.story23-validation.plist`, then remove the plist/script once Story 23 monitoring is closed.
 
 ### Weekly (ongoing)
 - [ ] Run `/edge-analysis` to track PF trend with corrected model
@@ -118,11 +122,13 @@ Latest follow-up (Apr 18):
 - `uv run python -m scripts.reconcile_live --fills` checked 25 positions and found 0 discrepancies.
 - Confirmed from `db_router.DB_PATHS` and direct SQLite inspection that `data/trading.db` is the authoritative measurement source; ad hoc reads against `data/weather_trading.db` can falsely show zero `v2_signal_blocks` and no `panel_gap` column.
 - `measurement_integrity_check.py` now uses `db_router.get_conn("trading")` and current V2 schemas instead of stale monolith assumptions; rerun on Apr 18 showed 40 recent live-city signal rows, max live-city `panel_gap` 5.19, and zero live SELL orders/fills in the last 48h.
-- Remaining yellow item: 124 `panel_gap_hard_block` rows on Apr 18 are concentrated in non-live Los Angeles (120); actual live-book impact remains 4 live-city hard blocks.
+- Temporary daily Story 23 automation is now on disk: `uv run python -m scripts.story23_daily_validation` evaluates model-bias integrity, live panel-gap impact, post-fix accuracy, and TP live-exit validation with health-style exit codes. `com.polymarket.story23-validation.plist` is a remove-after-signoff launchd job for daily runs.
+- First Story 23 daily validator run returned WARN: Redis model presence is 10/10 live cities, but there are 4 live hard blocks, 1 live-city signal row above the 5°C panel-gap warning threshold, and Singapore remains a 6.03°C outlier.
+- Remaining yellow item: 134 `panel_gap_hard_block` rows on Apr 18 are concentrated in non-live Los Angeles (130); actual live-book impact remains 4 live-city hard blocks.
 - First post-fix live-city accuracy sample for resolved 2026-04-17 markets: latest OLS signal vs `wu_daily` shows MAE 1.72°C across the current live 10. Nine cities are within 0.31-1.85°C; Singapore is the main outlier at 6.03°C.
 - Early post-fix realized P&L remains too small/noisy to call stabilized: closed positions with `market_date >= 2026-04-17` are live +$76.47 on 36 trades (PF 1.49) and dry -$50.36 on 159 trades (PF 0.97). Treat this as directional only until more dates resolve.
 - Current live-city decision: hold the existing 10-city roster through Apr 22. Post-epoch dry evidence still supports the set, while live-only per-city samples are too thin for a defensible re-rank.
-- Live TP SELL chain is still pending real-world validation: there are currently no `mode='live'` SELL rows in `v2_orders`.
+- Live TP SELL chain is now an active yellow item: the temporary validator sees 2 open live positions with `tp_activated=1`, but there are still no live TP SELL orders/fills in the last 48h.
 
 ---
 
@@ -132,14 +138,15 @@ Latest follow-up (Apr 18):
 |---|------|-----------------|------------------|--------|
 | W1 | **Reconcile live fills** | `python -m scripts.reconcile_live --fills` then `--fix-fills` | Seoul 4/17 positions need share count correction | CLEAN 2026-04-18 |
 | W2 | **Calibration flat count** | `calibration_flat_count` in ops_monitor, or check `bucket_calibration_state` for ratio < 3.0 | Degenerate flat probability distributions (Tokyo, Chengdu, Seoul were affected pre-S22) | MONITOR |
-| W3 | **Live TP SELL fires** | Hourly cron running. Check `v2_orders WHERE order_action='sell' AND mode='live'` | Confirm sell order → fill → position update chain works on live CLOB. YES lotto only. | MONITOR |
+| W3 | **Live TP SELL fires** | Hourly cron running. Check `v2_orders WHERE order_action='sell' AND mode='live'` | Confirm sell order → fill → position update chain works on live CLOB. YES lotto only. | YELLOW: 2 live positions tp_activated, 0 sells/fills 48h |
 | W4 | **Retrain cycle outputs** | `reports/story21_candidate_vs_published_*.md` after each 6h cycle | Track blocked-city movement. Watch for cities stuck on stale models. | MONITOR |
 | W5 | **Istanbul quality** | `/edge-analysis` Istanbul segment, retrain cycle reports | Live sleeve is now PF 0.80 on 9 resolved dates; do not cut yet, but keep it under the Apr 22 governance gate. | WATCH |
 | W6 | **Taipei retained model** | Retrain cycle reports — check if Taipei publishes or stays retained | Still on old model. Constrained selector may be blocking updates. | WATCH |
 | W7 | **Post-S23 model accuracy** | `v2_signals` panel_gap column, `panel_gap_hard_block` / `panel_gap_shadow_warning` metrics | Model error should return to ±0.5°. Any hard block = investigate. | YELLOW: LA-heavy containment, Seoul shadow, Singapore outlier |
 | W8 | **Split-DB measurement-source hygiene** | `db_router.DB_PATHS`, ad hoc scripts, one-off sqlite commands | Any measurement query hitting `data/weather_trading.db` for `v2_signal_blocks` or `panel_gap` is stale and should be corrected. | WATCH |
 | W9 | **Live-city roster hold review** | Apr 22 scorecard | Keep current 10 until per-city evidence clears decision thresholds; no churn on the current sample. | HOLD |
-| W10 | **First live TP SELL fire** | `v2_orders` where `mode='live' AND order_action='SELL'` | Need one real tracked SELL lifecycle before closing M3. | WAIT |
+| W10 | **First live TP SELL fire** | `v2_orders` where `mode='live' AND order_action='SELL'` | Need one real tracked SELL lifecycle before closing M3. Daily validator currently sees 2 tp_activated live positions with no SELL orders/fills. | YELLOW |
+| W11 | **Story 23 temp daily validator** | `uv run python -m scripts.story23_daily_validation` or `logs/story23_validation.log` | Daily PASS/WARN/CRITICAL for model_biases integrity, live panel-gap impact, and TP validation. Explicitly remove after Story 23 sign-off. | WARN 2026-04-18 |
 
 ---
 

@@ -535,14 +535,14 @@ class TestGuardMinPHit:
     """Guard should not fire when p_hit is below GUARD_MIN_P_HIT."""
 
     def test_guard_returns_none_for_low_p_hit(self):
-        """p_hit=0.15 (below 0.30 threshold) → guard returns None."""
+        """p_hit=0.15 (below 0.25 threshold) → guard returns None."""
         from v2 import config as v2cfg
 
         assert hasattr(v2cfg, "GUARD_MIN_P_HIT")
-        assert v2cfg.GUARD_MIN_P_HIT == 0.30
+        assert v2cfg.GUARD_MIN_P_HIT == 0.25
 
-    def test_guard_floor_hour_is_15(self):
-        """GUARD_FLOOR_HOUR should default to 15 (raised from 12)."""
+    def test_guard_floor_hour_is_13(self):
+        """GUARD_FLOOR_HOUR should default to 13 for the current shadow rollout."""
         from v2 import config as v2cfg
 
-        assert v2cfg.GUARD_FLOOR_HOUR == 15
+        assert v2cfg.GUARD_FLOOR_HOUR == 13

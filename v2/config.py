@@ -186,19 +186,20 @@ WS_RECONNECT_MAX = 60  # Max reconnect delay
 WS_HEARTBEAT = 30  # Ping interval
 
 # ── Running Max Guard (Pillar 1) ───────────────────────────────────────
-# Frozen spec from backtest: +$330 delta, b/c 3.91, 67% active-date stability.
-# Shadow mode until OOS sample clears 70% active-date gate.
+# Shadow rollout default (Apr 18): walk-forward replay stayed positive with an
+# earlier floor and slightly lower min p_hit, but runtime evidence is still
+# shadow-only until replay/runtime reconciliation clears.
 GUARD_SHADOW = os.environ.get("V2_GUARD_SHADOW", "true").lower() == "true"
 GUARD_MIN_ENTRY_PRICE = 0.60  # Only guard NO positions >= 60c entry
 GUARD_FLOOR_HOUR = _env_int(
-    "V2_GUARD_FLOOR_HOUR", 15
-)  # Raised from 12→15: per-date stability 64%→89% in param sweep
+    "V2_GUARD_FLOOR_HOUR", 13
+)  # Apr 18 shadow recalibration: modestly higher coverage than 15h on held-out replay
 GUARD_EV_MARGIN = 0.030  # Fitted from replay — exit_ev must exceed hold_ev by this
 GUARD_EXIT_SLIPPAGE = 0.02  # 2% assumed slippage on guard exit sells
-# Minimum p_bucket_hit to fire the guard. Eliminates low-confidence exits.
-# Analysis on 784 post-epoch NO positions: p_hit < 30% = 100% false positive (0 TP, 27 FP).
-# At 0.30: keeps all 20 TP, eliminates 27 FP, precision 32% → 56%, P&L +$22.
-GUARD_MIN_P_HIT = _env_float("V2_GUARD_MIN_P_HIT", 0.30)
+# Minimum p_bucket_hit to fire the guard in shadow mode.
+# Apr 18 walk-forward replay favored 0.25 over 0.30 once floor_hour moved to 13,
+# while keeping the 60c minimum entry gate unchanged.
+GUARD_MIN_P_HIT = _env_float("V2_GUARD_MIN_P_HIT", 0.25)
 GUARD_OBS_MAX_AGE_S = 7200  # Skip guard if Redis obs > 2h stale
 
 # ── Story 14: INTL OLS NO runtime guardrails ─────────────────────────

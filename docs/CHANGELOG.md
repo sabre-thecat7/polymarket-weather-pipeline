@@ -4,6 +4,38 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-18] — Post-S23 Integrity Validation + Live-Roster Hold
+
+### Running max guard shadow recalibration
+- Re-ran the running-max guard review on the full post-epoch NO population and replaced the earlier tiny-sample read with walk-forward replay. Current shadow params remained positive on both train and test; the best held-out combo was `floor_hour=13`, `p_hit=0.25`, `margin=0.03`.
+- XGB comparison / alpha sweep did not make a strong case for blending XGB into the guard. Exceedance-only remains the preferred path.
+- Found a runtime-vs-disk caveat while reconciling shadow evidence: one persisted Apr 15 shadow fire was recorded at local hour 14 with `p_hit=0.1818`, which cannot occur under the current on-disk `floor=15` / `p_hit=0.30` defaults. Treat old shadow counts as mixed-config evidence until the process is restarted and replay/runtime alignment is rechecked.
+- Updated the on-disk running-max shadow defaults to `floor_hour=13` and `GUARD_MIN_P_HIT=0.25`, while keeping `GUARD_MIN_ENTRY_PRICE=0.60` and `GUARD_SHADOW=true`.
+- Restarted `com.polymarket.v2` through launchd so the new shadow guard defaults are live on the running process. Post-restart `python -m scripts.health_check --post-restart` returned **GO**.
+
+### Operational validation
+- `uv run python -m scripts.health_check --post-restart` -> GO.
+- `uv run python -m scripts.validate_v2_execution --hours 24` -> PASS.
+- `uv run python -m scripts.validate_v2_collectors --hours 48 --check` -> OK.
+- `uv run python -m scripts.reconcile_live --fills` checked 25 positions with 0 discrepancies.
+
+### Measurement-source correction
+- Verified `db_router.DB_PATHS['trading']` points to `data/trading.db`, which is the authoritative V2 measurement source.
+- Confirmed `data/trading.db` contains `v2_signal_blocks` and the `v2_signals.panel_gap` column, while `data/weather_trading.db` does not. Ad hoc reads against the legacy monolith can therefore produce false-zero integrity results.
+- `measurement_integrity_check.py` now reads through `db_router.get_conn('trading')` and current V2 schemas instead of direct stale-path assumptions.
+- Added a temporary daily Story 23 validator: `scripts.story23_daily_validation` plus `com.polymarket.story23-validation.plist`. It checks Redis model presence, panel-gap impact, post-fix accuracy, and TP live-exit validation, and is intended to be removed after Story 23 closes.
+
+### Panel-gap, accuracy, and P&L follow-up
+- Log review plus the corrected integrity script showed repeated non-live Los Angeles `PANEL GAP HARD BLOCK` events and live Seoul `PANEL GAP SHADOW` warnings, with no model-bias parity failures observed.
+- First resolved post-fix live-city accuracy sample (2026-04-17 markets) showed MAE 1.72°C across the live 10. Singapore was the only major outlier at 6.03°C.
+- Corrected Apr 18 integrity rerun showed 40 recent live-city signal rows, max live-city `panel_gap` 5.19, 134 hard blocks total (4 live / 130 non-live), and no live TP SELL orders/fills in the last 48h.
+- First temporary Story 23 daily validator run returned WARN: Redis model presence was 10/10 live cities, but the validator still saw 4 live hard blocks, 1 live-city row above the 5°C panel-gap warning threshold, Singapore as the 6.03°C outlier, and 2 `tp_activated` live positions with no TP SELL orders/fills in the last 48h.
+- Early post-fix realized P&L remains directional only: live +$76.47 with PF 1.49 on 36 closed trades; dry -$50.36 with PF 0.97 on 159 closed trades.
+
+### Live-city and TP validation decisions
+- Held the current 10-city live roster unchanged on Apr 18. The post-epoch dry scorecard still supports it, while live-only per-city samples are still too thin for a defensible re-rank.
+- Live TP SELL plumbing remains open as a monitor item: there are no `mode='live'` SELL orders in `v2_orders` yet, so the first real tracked SELL lifecycle is still pending.
+
 ## [2026-04-17g] — model_biases Redis Fix + Panel-Gap Breaker (Story 23)
 
 ### Critical bug fix — model_biases Redis serialization gap
