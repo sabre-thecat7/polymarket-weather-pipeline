@@ -68,6 +68,22 @@ Immediate sequencing:
 - [ ] Compare pre-fix (Apr 12-17) vs post-fix model error distributions
 - [ ] Review `v2_signal_blocks` for any `panel_gap_hard_block` reason entries
 
+---
+
+## Operational Watch List (check daily)
+
+| # | Item | Command / Where | What to look for | Status |
+|---|------|-----------------|------------------|--------|
+| W1 | **Reconcile live fills** | `python -m scripts.reconcile_live --fills` then `--fix-fills` | Seoul 4/17 positions need share count correction | TODO |
+| W2 | **Calibration flat count** | `calibration_flat_count` in ops_monitor, or check `bucket_calibration_state` for ratio < 3.0 | Degenerate flat probability distributions (Tokyo, Chengdu, Seoul were affected pre-S22) | MONITOR |
+| W3 | **Live TP SELL fires** | Hourly cron running. Check `v2_orders WHERE order_action='sell' AND mode='live'` | Confirm sell order → fill → position update chain works on live CLOB. YES lotto only. | MONITOR |
+| W4 | **Retrain cycle outputs** | `reports/story21_candidate_vs_published_*.md` after each 6h cycle | Track blocked-city movement. Watch for cities stuck on stale models. | MONITOR |
+| W5 | **Istanbul quality** | `/edge-analysis` Istanbul segment, retrain cycle reports | Candidate quality deteriorating. Watch for PF dropping below 1.0. | WATCH |
+| W6 | **Taipei retained model** | Retrain cycle reports — check if Taipei publishes or stays retained | Still on old model. Constrained selector may be blocking updates. | WATCH |
+| W7 | **Post-S23 model accuracy** | `v2_signals` panel_gap column, `panel_gap_hard_block` / `panel_gap_shadow_warning` metrics | Model error should return to ±0.5°. Any hard block = investigate. | MONITOR |
+
+---
+
 PF path notes:
 1. **Four levers shipped today.** H20 (sigma sizing, PF +0.16), H19 (lotto TP, PF +1.22 on lotto sleeve), 10-city expansion, S21 (model quality). 10-agent audit cleaned up 5 critical bugs.
 2. **Live sleeve PF 1.87** (108 trades, $2.5K bankroll). Broad dry PF ~1.50. Both above 1.5 target.
