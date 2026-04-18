@@ -16,31 +16,65 @@
 
 | # | Item | Priority | Target | Status / Note |
 |---|------|----------|--------|---------------|
-| 1 | **H20: Remove sigma from sizing** | HIGH | DONE | Shipped Apr 17. Sigma stays in probability, removed from sizing. PF 1.32→1.48 on 758 positions. |
-| 2 | **H2: TP sell order tracking** | HIGH | DONE | Shipped Apr 17. Tracked SELL orders through OMS, fill handling, restart recovery. 83 tests pass. |
-| 3 | **H19: Lotto trailing TP live** | HIGH | DONE | Live Apr 17. `TP_EXECUTE_SELLS=true`. YES lotto only (3x/15%/75%). Shadow-validated +$771 on 82 lottos. |
-| 4 | **Live city expansion to 10** | HIGH | DONE | Apr 17. Dropped Wuhan, added Jakarta/Chongqing/Chengdu. Allocations reweighted by non-lotto PF. |
-| 5 | **Story 21: Constrained alpha selector** | HIGH | DONE | Completed Apr 17. Constrained selector + candidate-vs-published cycle reporting shipped. |
-| 6 | **10-agent audit** | HIGH | DONE | 5 critical fixes applied, 115 tests pass, V2+dashboard restarted. |
-| 7 | **Story 22: Fill tracking + calibration guard** | HIGH | DONE | BUY fill cumulative tracking, calibration degeneracy guard, dashboard transparency. 10 new tests. |
-| 8 | **Story 23: model_biases Redis fix** | CRITICAL | DONE | model_biases Redis round-trip, fail-closed validation, panel-gap breaker. 108 tests pass. V2 restarted PID 15804. |
-| 8a | **Post-S23 monitoring (daily)** | HIGH | RECURRING | See monitoring checklist below. Verify model_biases propagation, panel-gap metrics, model accuracy. |
-| 8b | **Reconcile live fills** | HIGH | TODO | `python -m scripts.reconcile_live --fills` then `--fix-fills`. Seoul 4/17 positions need correction. |
-| 8c | **Unify Redis serialization contract** | MEDIUM | ~Apr 22 | Add `to_redis_dict()` / `from_redis_dict()` to `BayesianTempModel`. Replace the 3 hand-built dicts (trainer, hydrator, loader) with one shared contract. Prevents future field omissions — adding a new field changes 1 place, not 4. Parity check is the safety net until this ships. |
-| 9 | **NO price cap investigation** | MEDIUM | ~Apr 22 | NO tokens ≥80¢ are PF 0.87-0.90 (UNDERWATER: 82% WR but need 83%+). Tokens <80¢ are PF 1.12. Hypothesis: cap NO entry at 80¢ cuts 217 underwater trades. Needs empirical validation on forward data before implementing. |
-| 10 | **P5: Alpha decay analysis** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 checkpoint |
-| 8 | **P6a: Region scorecard** | MEDIUM | ~Apr 22 | Research; feeds Apr 22 kill/scale decisions |
-| 9 | **Apr 19: Guard OOS review** | HIGH | Apr 19 | Score shadow fires against 70% active-date gate |
-| 10 | **Apr 22: Governance gates** | MEDIUM | Apr 22 | Mid-tier kill, region decisions, allocation changes |
+### Completed (Apr 17-18)
+| # | Item | Status |
+|---|------|--------|
+| H20 | Remove sigma from sizing | DONE — PF 1.32→1.48 |
+| H2 | TP sell order tracking | DONE |
+| H19 | Lotto trailing TP live (3x/15%/75%) | DONE — live Apr 17 |
+| S21 | Constrained alpha selector | DONE |
+| S22 | Fill tracking + calibration guard | DONE — 10 tests |
+| S23 | model_biases Redis fix + panel-gap breaker | DONE — 108 tests, V2 restarted |
+| — | 10-agent audit | DONE — 5 critical fixes |
+| — | Live city expansion to 10 | DONE |
 
-Immediate sequencing:
-1. ~~**Restart V2 to activate Story 23.**~~ DONE. PID 15804, breaker active, trainer cycle running.
-2. **Post-S23 monitoring (first 24h).** See monitoring checklist below.
-3. **Monitor first live TP SELL fires.** Hourly cron check running. Confirm the order→fill→position chain works on live CLOB.
-4. **Monitor Story 21 cycle outputs.** Track 1-2 retrain cycles for blocked-city movement.
-5. **Explicit watch: Istanbul + Taipei.** Istanbul: candidate quality deteriorating. Taipei: still on retained model.
-6. **Apr 19: Running max guard OOS review.** Score resolved shadow fires against 70% active-date gate.
-7. **Apr 22: governance gates.** Mid-tier kill, region decisions, allocation changes.
+### Active Queue — Stabilization (do not expand live book until Apr 22)
+
+**Tier 1: Measurement Integrity (now)**
+| # | Item | Priority | When | Notes |
+|---|------|----------|------|-------|
+| M1 | Post-S23 monitoring | HIGH | RECURRING | See checklist below. Verify model_biases propagation, panel-gap metrics, model accuracy. |
+| M2 | Reconcile live fills | HIGH | NOW | `python -m scripts.reconcile_live --fills` then `--fix-fills`. Seoul 4/17 share counts. |
+| M3 | Verify live TP SELL chain | HIGH | NOW | Confirm sell order → fill → position update works on live CLOB. |
+| M4 | Unify Redis serialization | MEDIUM | ~Apr 22 | `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel. Parity check is safety net until then. |
+
+**Tier 2: Governance (evidence-gated)**
+| # | Item | Priority | When | Gate |
+|---|------|----------|------|------|
+| G1 | Running max guard OOS review | HIGH | Apr 19 | Net delta positive, b/c ≥ 2.0, active-date hit ≥ 70% |
+| G2 | Apr 22 governance package | HIGH | Apr 22 | Joint replay, alpha decay, region scorecard, segment kill/scale |
+| G3 | Shadow filter review (4 filters) | HIGH | Apr 20 | p < 0.05 to promote, p > 0.10 to drop |
+
+**Tier 3: Running Max Path (only if G1 passes)**
+| # | Item | Priority | When | Notes |
+|---|------|----------|------|-------|
+| R1 | P1d: Fitted guard feature (XGB in logistic) | MEDIUM | post-G1 | XGB as feature in guard model, not hand-tuned threshold |
+| R2 | P1e: Dedicated guard exit | MEDIUM | post-R1 | Guard triggers exit, not just shadow |
+
+**Tier 4: Portfolio Hygiene**
+| # | Item | Priority | When | Notes |
+|---|------|----------|------|-------|
+| H18 | Auto-tier epoch filter + persistence | MEDIUM | ~Apr 22 | Tier assignments should respect DRY_EPOCH_DATE |
+
+**Tier 5: PF 2.0 Build Wave (separate from stabilization)**
+| # | Item | Priority | When | Notes |
+|---|------|----------|------|-------|
+| P5 | Alpha decay analysis | MEDIUM | post-G2 | Research; feeds scaling decisions |
+| P6a | Region scorecard automation | MEDIUM | post-G2 | Automated kill/scale pipeline |
+| — | Yesterday-actual feature | LOW | research | Autoregressive signal for XGB |
+| — | Rolling bias correction improvements | LOW | research | Address seasonal regime shifts |
+| — | Conditional sizing by model quality | LOW | research | Size down when model uncertainty is high |
+
+**Tier 6: Lower-Priority Research**
+| # | Item | Priority | When | Notes |
+|---|------|----------|------|-------|
+| — | NO price cap investigation (≥80¢ PF 0.87) | LOW | post-G2 | Needs forward data validation. Feeds governance, not standalone. |
+| — | XGB disagreement threshold tuning | LOW | post-G2 | Keep in shadow/telemetry lane, not decision lane |
+
+### Key Constraints
+- **Do not expand live book until Apr 22 governance decisions are made.**
+- **Running max guard and XGB disagreement stay out of the baseline PF story until they clear evidence gates.**
+- **PF 2.0 is a separate build wave, not part of the current stabilization queue.**
 
 ---
 
