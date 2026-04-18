@@ -4,6 +4,26 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-18b] — TP Activation Sweep + yes_edge_5_plus + no_mid Live
+
+### TP activation sweep (all segments)
+- `scripts/analyze_tp_optimization.py`: BBO+snapshot price path replay on 1,045 positions × 12 activation multipliers. Reports hold P&L vs TP P&L with PF and Sharpe for every segment (side × tier, region × lead, edge bucket, city).
+
+### TP config changes (LIVE)
+- `v2/position_manager.py`: `yes_edge_5_plus` activation 3.0x → **2.0x** (sweep: PF 1.04→1.24, +$108 delta on 47 positions)
+- `v2/position_manager.py`: New segment `no_mid` for NO 50-70¢ positions at **1.05x** activation (sweep: PF 0.94→1.17, +$346 delta on 287 positions). Previously lumped into `no_expensive`.
+- `v2/position_manager.py`: `classify_exit_segment()` now splits NO at 70¢ boundary (was 50¢): 50-70¢ → `no_mid`, 70¢+ → `no_expensive`
+- `v2/config.py`: `TP_SHADOW_EXECUTE_SEGMENTS` now includes `yes_edge_5_plus` and `no_mid`
+- NO expensive (70-85¢) and NO very_exp (85¢+): TP NOT enabled (zero benefit in sweep)
+- V2 restarted to activate changes
+
+### Analysis reports
+- `reports/tp_sweep_by_segment.md` — side × tier activation matrix with hold vs TP, PF, Sharpe
+- `reports/tp_sweep_by_region_lead.md` — region × lead × side matrix
+- `reports/tp_optimal_summary.md` — optimal activation per segment with recommendation
+
+---
+
 ## [2026-04-18] — Post-S23 Integrity Validation + Live-Roster Hold
 
 ### Running max guard shadow recalibration
@@ -18,6 +38,7 @@ All notable changes to the Polymarket Weather Trading system.
 - `uv run python -m scripts.validate_v2_execution --hours 24` -> PASS.
 - `uv run python -m scripts.validate_v2_collectors --hours 48 --check` -> OK.
 - `uv run python -m scripts.reconcile_live --fills` checked 25 positions with 0 discrepancies.
+- Fixed V2 order-lifecycle cleanup for off-book partial orders: when a live `acked/partial` order disappears from `get_order()` and is also absent from the CLOB open-order snapshot, OMS/startup reconcile now terminalize it instead of leaving it indefinitely active in DB. This prevents stale `partial` BUY rows from inflating committed cash after the remaining quantity was already cancelled on CLOB.
 
 ### Measurement-source correction
 - Verified `db_router.DB_PATHS['trading']` points to `data/trading.db`, which is the authoritative V2 measurement source.

@@ -41,7 +41,7 @@ Items 1-11 sustain PF ≥ 1.5. Items 12-19 are upside, optional protection, or l
 | # | Item | When | Status |
 |---|------|------|--------|
 | **1** | **Validate first real live TP SELL lifecycle end-to-end.** Investigated Apr 18: no bug. 0 sells because (a) big winner (Taipei +$97) resolved at 1.00 before pullback, (b) 3 losers peaked small and crashed fast, (c) 4 `yes_edge_5_plus` positions excluded from segments. Continue monitoring — close after first eligible activation produces order → fill → position update. | MONITOR | NON-BLOCKING |
-| **1b** | **Add `yes_edge_5_plus` to TP execute segments.** Simulation on 49 dry positions: hold +$51 → TP +$255 (+$204 delta, 5x improvement). 13/49 would activate at 3x. Biggest wins from losers that peaked 3-8x then crashed (Dallas +$141, Tel Aviv +$99, Wuhan +$63). Shadow first, then promote. | NEXT | TODO |
+| **1b** | **TP activation sweep + config changes.** DONE Apr 18. Full sweep on 1,045 positions × 12 activations. Enabled: `yes_edge_5_plus` at 2.0x (+$108, PF 1.04→1.24), `no_mid` at 1.05x (+$346, PF 0.94→1.17). V2 restarted PID 37664. NO expensive/very_exp NOT enabled (zero benefit). | DONE | DONE |
 | **2** | **Keep Story 23 post-fix monitoring running daily.** Model accuracy, panel-gap, post-fix P&L. Includes Singapore outlier review. | DAILY | RECURRING |
 | **3** | **Finish split-DB hygiene.** Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`. Stop reading stale monolith for `v2_signal_blocks` / `panel_gap`. | ~Apr 22 | NON-BLOCKING |
 | **4** | **Unify Redis serialization.** `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel so parity check becomes normal behavior, not a safety net. | ~Apr 22 | NON-BLOCKING |
