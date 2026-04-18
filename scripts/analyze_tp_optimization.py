@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import logging
+import math
 from collections import defaultdict
 from pathlib import Path
 
@@ -304,6 +305,16 @@ def compute_pf(results: list[dict]) -> float:
     return gross_win / max(gross_loss, 0.01)
 
 
+def _compute_sharpe(pnl_list: list[float]) -> float:
+    """Compute annualized Sharpe ratio from a list of per-trade P&Ls."""
+    if len(pnl_list) < 2:
+        return 0.0
+    mean = sum(pnl_list) / len(pnl_list)
+    variance = sum((x - mean) ** 2 for x in pnl_list) / (len(pnl_list) - 1)
+    std = math.sqrt(variance) if variance > 0 else 1e-9
+    return (mean / std) * math.sqrt(365)
+
+
 def aggregate_activation(results: list[dict], activation: float) -> dict:
     """Aggregate results for a specific activation across all positions in a segment."""
     tp_key = f"tp_{activation}"
@@ -319,6 +330,8 @@ def aggregate_activation(results: list[dict], activation: float) -> dict:
             "sold": 0,
             "hold_pf": 0,
             "tp_pf": 0,
+            "hold_sharpe": 0,
+            "tp_sharpe": 0,
         }
 
     hold_pnl = sum(r["pnl"] for r in valid)
@@ -335,6 +348,12 @@ def aggregate_activation(results: list[dict], activation: float) -> dict:
     tp_gl = abs(sum(r[tp_key]["tp_pnl"] for r in valid if r[tp_key]["tp_pnl"] < 0))
     tp_pf = tp_gw / max(tp_gl, 0.01)
 
+    # Compute Sharpe ratios (annualized, per-trade)
+    hold_pnls = [r["pnl"] for r in valid]
+    tp_pnls = [r[tp_key]["tp_pnl"] for r in valid]
+    hold_sharpe = _compute_sharpe(hold_pnls)
+    tp_sharpe = _compute_sharpe(tp_pnls)
+
     return {
         "activation": activation,
         "n": len(valid),
@@ -345,6 +364,8 @@ def aggregate_activation(results: list[dict], activation: float) -> dict:
         "sold": sold,
         "hold_pf": hold_pf,
         "tp_pf": tp_pf,
+        "hold_sharpe": hold_sharpe,
+        "tp_sharpe": tp_sharpe,
     }
 
 
@@ -375,10 +396,10 @@ def write_segment_report(segments: dict, output_dir: Path):
         n = len(results)
         lines.append(f"\n### {seg_key} (N={n})\n")
         lines.append(
-            "| Activation | Hold P&L | TP P&L | Delta | Activated | Sold | Hold PF | TP PF |"
+            "| Activation | Hold P&L | TP P&L | Delta | Activated | Sold | Hold PF | TP PF | Hold Sharpe | TP Sharpe |"
         )
         lines.append(
-            "|------------|----------|--------|-------|-----------|------|---------|-------|"
+            "|------------|----------|--------|-------|-----------|------|---------|-------|-------------|-----------|"
         )
 
         opt = find_optimal(results)
@@ -389,7 +410,8 @@ def write_segment_report(segments: dict, output_dir: Path):
             lines.append(
                 f"| {a['activation']:.2f}x | ${a['hold_pnl']:+,.0f} | "
                 f"${a['tp_pnl']:+,.0f} | ${a['delta']:+,.0f}{marker} | "
-                f"{a['activated']} | {a['sold']} | {a['hold_pf']:.2f} | {a['tp_pf']:.2f} |"
+                f"{a['activated']} | {a['sold']} | {a['hold_pf']:.2f} | {a['tp_pf']:.2f} | "
+                f"{a['hold_sharpe']:.2f} | {a['tp_sharpe']:.2f} |"
             )
 
         if opt["activation"] and opt["delta"] > 0:
@@ -416,10 +438,10 @@ def write_region_lead_report(segments: dict, output_dir: Path):
         n = len(results)
         lines.append(f"\n### {seg_key} (N={n})\n")
         lines.append(
-            "| Activation | Hold P&L | TP P&L | Delta | Activated | Sold | Hold PF | TP PF |"
+            "| Activation | Hold P&L | TP P&L | Delta | Activated | Sold | Hold PF | TP PF | Hold Sharpe | TP Sharpe |"
         )
         lines.append(
-            "|------------|----------|--------|-------|-----------|------|---------|-------|"
+            "|------------|----------|--------|-------|-----------|------|---------|-------|-------------|-----------|"
         )
 
         opt = find_optimal(results)
@@ -430,7 +452,8 @@ def write_region_lead_report(segments: dict, output_dir: Path):
             lines.append(
                 f"| {a['activation']:.2f}x | ${a['hold_pnl']:+,.0f} | "
                 f"${a['tp_pnl']:+,.0f} | ${a['delta']:+,.0f}{marker} | "
-                f"{a['activated']} | {a['sold']} | {a['hold_pf']:.2f} | {a['tp_pf']:.2f} |"
+                f"{a['activated']} | {a['sold']} | {a['hold_pf']:.2f} | {a['tp_pf']:.2f} | "
+                f"{a['hold_sharpe']:.2f} | {a['tp_sharpe']:.2f} |"
             )
 
         if opt["activation"] and opt["delta"] > 0:
@@ -447,8 +470,12 @@ def write_optimal_summary(all_segments: dict, output_dir: Path):
     path = output_dir / "tp_optimal_summary.md"
     lines = ["# TP Optimal Activation Summary\n"]
     lines.append(f"Pullback: {PULLBACK * 100:.0f}%, Take: {TAKE_PCT * 100:.0f}%\n")
-    lines.append("| Segment | N | Optimal Mult | Hold P&L | TP P&L | Delta | Recommendation |")
-    lines.append("|---------|---|-------------|----------|--------|-------|----------------|")
+    lines.append(
+        "| Segment | N | Optimal Mult | Hold P&L | TP P&L | Delta | Hold PF | TP PF | Hold Sharpe | TP Sharpe | Recommendation |"
+    )
+    lines.append(
+        "|---------|---|-------------|----------|--------|-------|---------|-------|-------------|-----------|----------------|"
+    )
 
     for seg_key in sorted(all_segments.keys()):
         results = all_segments[seg_key]
@@ -481,7 +508,8 @@ def write_optimal_summary(all_segments: dict, output_dir: Path):
         lines.append(
             f"| {seg_key} | {n} | {opt['activation']:.2f}x | "
             f"${best_agg['hold_pnl']:+,.0f} | ${best_agg['tp_pnl']:+,.0f} | "
-            f"${opt['delta']:+,.0f} | {rec} |"
+            f"${opt['delta']:+,.0f} | {best_agg['hold_pf']:.2f} | {best_agg['tp_pf']:.2f} | "
+            f"{best_agg['hold_sharpe']:.2f} | {best_agg['tp_sharpe']:.2f} | {rec} |"
         )
 
     path.write_text("\n".join(lines))
