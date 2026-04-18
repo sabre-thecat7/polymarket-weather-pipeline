@@ -1983,7 +1983,7 @@ class TestSignalEngine:
     def test_story14_low_model_count_fail_open(self):
         """Guard should fail open (with metric) when panel model count is below minimum."""
         rows, engine = self._run_story14_case(
-            posterior_mean=20.0,
+            posterior_mean=22.0,
             panel_models=4,
             xgb_loaded=True,
             xgb_prob=0.20,
