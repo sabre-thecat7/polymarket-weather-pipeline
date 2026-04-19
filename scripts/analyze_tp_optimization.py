@@ -89,7 +89,7 @@ def simulate_tp(
 
     Args:
         price_path: list of (timestamp, yes_price) tuples, sorted by time
-        entry_price: original entry cost (YES price for YES, NO cost for NO)
+        entry_price: original entry price from DB (YES token price for both sides)
         side: 'YES' or 'NO'
         activation_mult: e.g., 1.2, 3.0
         pullback: fraction (0.15 = 15%)
@@ -100,9 +100,17 @@ def simulate_tp(
     Returns:
         dict with: activated, sold, sell_price, tp_pnl, hold_pnl, delta
     """
-    activation_price = entry_price * activation_mult
+    # entry_price from DB is always the YES token price.
+    # For YES positions: token cost = entry_price (we bought YES tokens)
+    # For NO positions: token cost = 1 - entry_price (we bought NO tokens)
+    if side == "YES":
+        entry_cost = entry_price
+    else:
+        entry_cost = 1.0 - entry_price
+
+    activation_price = entry_cost * activation_mult
     activated = False
-    trail_peak = entry_price
+    trail_peak = entry_cost
     sell_price = None
 
     for _ts, yes_price in price_path:
@@ -110,7 +118,7 @@ def simulate_tp(
         if side == "YES":
             token_price = yes_price
         else:
-            token_price = 1.0 - yes_price  # NO token cost
+            token_price = 1.0 - yes_price  # NO token value
 
         if not activated:
             if token_price >= activation_price:
@@ -140,7 +148,7 @@ def simulate_tp(
     sell_shares = shares * take_pct
     hold_shares = shares * (1 - take_pct)
 
-    sell_pnl = (sell_price - entry_price) * sell_shares
+    sell_pnl = (sell_price - entry_cost) * sell_shares
     per_share_binary = actual_pnl / shares if shares > 0 else 0
     hold_remainder_pnl = per_share_binary * hold_shares
 
@@ -182,6 +190,7 @@ def load_bbo_price_path(
     next_day = date(year, month, day) + timedelta(days=1)
     ts_hi = f"{next_day.isoformat()}T23:59:59"
 
+    # Try YES-side BBO first
     rows = conn_m.execute(
         """SELECT ts, best_bid, best_ask FROM bbo_history
            WHERE city = ? AND bucket = ? AND side = 'YES'
@@ -189,6 +198,28 @@ def load_bbo_price_path(
            ORDER BY ts""",
         (city, bucket, ts_lo, ts_hi),
     ).fetchall()
+
+    # If no YES-side BBO, try NO-side and convert (yes_price = 1 - no_price)
+    if len(rows) < 5:
+        no_rows = conn_m.execute(
+            """SELECT ts, best_bid, best_ask FROM bbo_history
+               WHERE city = ? AND bucket = ? AND side = 'NO'
+               AND ts >= ? AND ts <= ?
+               ORDER BY ts""",
+            (city, bucket, ts_lo, ts_hi),
+        ).fetchall()
+        if len(no_rows) > len(rows):
+            # Convert NO BBO to YES prices: yes_price = 1 - no_mid
+            path = []
+            for ts, bid, ask in no_rows:
+                if bid is not None and ask is not None:
+                    no_mid = (bid + ask) / 2
+                    path.append((ts, 1.0 - no_mid))
+                elif bid is not None:
+                    path.append((ts, 1.0 - bid))
+                elif ask is not None:
+                    path.append((ts, 1.0 - ask))
+            return path
 
     # Use mid price as the yes_price
     path = []
