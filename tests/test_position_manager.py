@@ -264,6 +264,149 @@ class TestTrackedExitFills:
         )
 
 
+class TestTPConfigRefresh:
+    def test_refresh_open_tp_configs_updates_live_segments(self, tmp_path):
+        db_path = tmp_path / "tp_refresh.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                1,
+                10,
+                "Singapore",
+                "2099-01-01",
+                "31°C",
+                "YES",
+                0.10,
+                100.0,
+                10.0,
+                "yes_edge_5_plus",
+                3.0,
+                0.15,
+                0.75,
+                None,
+                0,
+                "open",
+                None,
+                None,
+                0.0,
+                "live",
+                None,
+                now,
+                now,
+            ),
+            (
+                2,
+                11,
+                "Ankara",
+                "2099-01-01",
+                "12°C",
+                "NO",
+                0.64,
+                100.0,
+                64.0,
+                "no_expensive",
+                1.2,
+                0.15,
+                0.75,
+                None,
+                0,
+                "open",
+                None,
+                None,
+                0.0,
+                "live",
+                None,
+                now,
+                now,
+            ),
+            (
+                3,
+                12,
+                "Seoul",
+                "2099-01-01",
+                "23°C",
+                "NO",
+                0.82,
+                100.0,
+                82.0,
+                "no_expensive",
+                1.2,
+                0.15,
+                0.75,
+                None,
+                0,
+                "open",
+                None,
+                None,
+                0.0,
+                "live",
+                None,
+                now,
+                now,
+            ),
+        ]
+        conn.executemany(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, exit_price, exit_ts, pnl, mode,
+            resolution_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            updated = pm.refresh_open_tp_configs()
+
+        assert updated == 2
+
+        conn = sqlite3.connect(db_path)
+        refreshed = conn.execute(
+            "SELECT id, exit_strategy, tp_activation FROM v2_positions ORDER BY id"
+        ).fetchall()
+        conn.close()
+
+        assert refreshed == [
+            (1, "yes_edge_5_plus", 2.0),
+            (2, "no_mid", 1.05),
+            (3, "no_expensive", 1.2),
+        ]
+
+
 class TestH19ShadowRollout:
     def _init_trailing_db(self, db_path, exit_strategy):
         conn = sqlite3.connect(db_path)
@@ -371,7 +514,19 @@ class TestH19ShadowRollout:
         assert result is None
         submitter.assert_not_called()
 
-    def _init_trailing_db_with_mode(self, db_path, exit_strategy, mode):
+    def _init_trailing_db_with_mode(
+        self,
+        db_path,
+        exit_strategy,
+        mode,
+        *,
+        city="Taipei",
+        bucket="31°C",
+        side="YES",
+        entry_price=0.04,
+        tp_activation=3.0,
+        trail_peak=0.18,
+    ):
         """Like _init_trailing_db but with configurable mode."""
         conn = sqlite3.connect(db_path)
         conn.execute(
@@ -403,18 +558,18 @@ class TestH19ShadowRollout:
             [
                 1,
                 10,
-                "Taipei",
+                city,
                 "2099-01-01",
-                "31°C",
-                "YES",
-                0.04,
+                bucket,
+                side,
+                entry_price,
                 100.0,
-                4.0,
+                round(entry_price * 100.0, 2),
                 exit_strategy,
-                3.0,
+                tp_activation,
                 0.15,
                 0.75,
-                0.18,
+                trail_peak,
                 1,
                 "open",
                 0.0,
@@ -427,9 +582,17 @@ class TestH19ShadowRollout:
         conn.close()
 
     def test_live_no_expensive_does_not_get_tp_sell(self, tmp_path):
-        """Critical: live mode must gate by segment — NO TP hurts (-$862)."""
+        """Critical: harmful NO expensive sleeves stay shadow-only live."""
         db_path = tmp_path / "h19_live_no.db"
-        self._init_trailing_db_with_mode(db_path, "no_expensive", "live")
+        self._init_trailing_db_with_mode(
+            db_path,
+            "no_expensive",
+            "live",
+            side="NO",
+            entry_price=0.75,
+            tp_activation=1.2,
+            trail_peak=0.78,
+        )
 
         submitter = MagicMock(return_value={"id": 99})
         with patch(
@@ -438,10 +601,36 @@ class TestH19ShadowRollout:
         ):
             pm = PositionManager(mode="live")
             pm.set_exit_order_submitter(submitter)
-            result = pm.check_single_trailing(1, 0.15)
+            result = pm.check_single_trailing(1, 0.40)
 
         assert result is None
         submitter.assert_not_called()
+
+    def test_live_intl_no_mid_gets_tp_sell(self, tmp_path):
+        """Live INTL no_mid should submit tracked exit when TP triggers."""
+        db_path = tmp_path / "h19_live_intl_no_mid.db"
+        self._init_trailing_db_with_mode(
+            db_path,
+            "no_mid",
+            "live",
+            side="NO",
+            entry_price=0.64,
+            tp_activation=1.05,
+            trail_peak=0.74,
+        )
+
+        submitter = MagicMock(return_value={"id": 101})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, 0.40)
+
+        assert result is not None
+        assert result["exit_order_submitted"] is True
+        submitter.assert_called_once()
 
     def test_live_yes_lotto_gets_tp_sell(self, tmp_path):
         """Live YES lotto should submit tracked exit when TP triggers."""
@@ -460,6 +649,56 @@ class TestH19ShadowRollout:
         assert result is not None
         assert result["exit_order_submitted"] is True
         submitter.assert_called_once()
+
+    def test_live_us_yes_lotto_stays_shadow_only(self, tmp_path):
+        """US YES TP stays shadow-only until the later rollout."""
+        db_path = tmp_path / "h19_live_us_yes.db"
+        self._init_trailing_db_with_mode(
+            db_path,
+            "yes_lotto",
+            "live",
+            city="Dallas",
+            bucket="86-87",
+        )
+
+        submitter = MagicMock(return_value={"id": 102})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, 0.15)
+
+        assert result is None
+        submitter.assert_not_called()
+
+    def test_live_us_no_mid_stays_shadow_only(self, tmp_path):
+        """US NO TP stays shadow-only until the later rollout."""
+        db_path = tmp_path / "h19_live_us_no_mid.db"
+        self._init_trailing_db_with_mode(
+            db_path,
+            "no_mid",
+            "live",
+            city="Dallas",
+            bucket="86-87",
+            side="NO",
+            entry_price=0.64,
+            tp_activation=1.05,
+            trail_peak=0.74,
+        )
+
+        submitter = MagicMock(return_value={"id": 103})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, 0.40)
+
+        assert result is None
+        submitter.assert_not_called()
 
 
 class TestResolutionSourcePriority:

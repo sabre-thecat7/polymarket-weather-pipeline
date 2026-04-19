@@ -76,8 +76,11 @@ class TestSchema:
         assert "wallet_usdc" in cols
         assert "deployed_live" in cols
         assert "committed_live" in cols
+        assert "committed_live_db" in cols
+        assert "committed_live_gap_usdc" in cols
         assert "wallet_expected_usdc" in cols
         assert "wallet_drift_usdc" in cols
+        assert "wallet_basis_gap_usdc" in cols
         assert "model_audit_shadow_warning_cities" in cols
         assert "model_audit_shadow_warning_live_cities" in cols
         conn.close()
@@ -116,8 +119,11 @@ class TestPersistMetrics:
             "wallet_usdc": 420.0,
             "deployed_live": 50.0,
             "committed_live": 20.0,
+            "committed_live_db": 25.0,
+            "committed_live_gap_usdc": 5.0,
             "wallet_expected_usdc": 430.0,
             "wallet_drift_usdc": -10.0,
+            "wallet_basis_gap_usdc": -10.0,
             "bankroll_live": 500.0,
             "loss_cap_pct": 10.0,
             "model_audit_shadow_warning_cities": 2,
@@ -175,8 +181,8 @@ class TestThresholds:
         breaches = check_thresholds(metrics)
         assert len(breaches) == 0
 
-    def test_wallet_drift_triggers(self):
-        metrics = {"wallet_drift_usdc": 75.0}
+    def test_wallet_drift_triggers_on_deficit(self):
+        metrics = {"wallet_drift_usdc": -75.0}
         breaches = check_thresholds(metrics)
         keys = [b["alert_key"] for b in breaches]
         assert "wallet_drift_high" in keys
@@ -186,6 +192,12 @@ class TestThresholds:
         breaches = check_thresholds(metrics)
         keys = [b["alert_key"] for b in breaches]
         assert "wallet_drift_high" not in keys
+
+    def test_committed_live_gap_triggers(self):
+        metrics = {"committed_live_gap_usdc": 75.0}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "committed_live_gap_high" in keys
 
     def test_multiple_breaches(self):
         metrics = {
@@ -253,8 +265,8 @@ class TestCollectMetrics:
         class RedisStub:
             async def hget(self, key, field):
                 payloads = {
-                    "pm:model_audit:Taipei": '{"warnings": ["shadow_coef_negative_ratio"]}',
-                    "pm:model_audit:Seoul": '{"warnings": ["shadow_coef_worst_weight"]}',
+                    "pm:model_audit:Taipei": '{"warnings": ["coef_negative_ratio"]}',
+                    "pm:model_audit:Seoul": '{"warnings": ["coef_worst_weight"]}',
                     "pm:model_audit:NYC": '{"warnings": []}',
                 }
                 return payloads.get(key)
@@ -276,7 +288,8 @@ class TestCollectMetrics:
         with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
             with patch("v2.bankroll.effective_bankroll", return_value=500.0):
                 with patch("v2.ops_monitor._get_wallet_usdc_cached", return_value=None):
-                    metrics = await collect_metrics(redis=None)
+                    with patch("v2.ops_monitor._get_open_order_metrics_cached", return_value=None):
+                        metrics = await collect_metrics(redis=None)
 
         assert "ts" in metrics
         assert metrics["redis_ok"] == 0
@@ -303,10 +316,52 @@ class TestCollectMetrics:
         with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
             with patch("v2.bankroll.effective_bankroll", return_value=500.0):
                 with patch("v2.ops_monitor._get_wallet_usdc_cached", return_value=430.0):
-                    metrics = await collect_metrics(redis=None)
+                    with patch("v2.ops_monitor._get_open_order_metrics_cached", return_value=None):
+                        metrics = await collect_metrics(redis=None)
 
         assert metrics["wallet_usdc"] == 430.0
         assert metrics["deployed_live"] == 50.0
         assert metrics["committed_live"] == 20.0
+        assert metrics["committed_live_db"] == 20.0
         assert metrics["wallet_expected_usdc"] == 430.0
         assert metrics["wallet_drift_usdc"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_collect_prefers_clob_reconciled_commitment(self, ops_db):
+        """collect_metrics prefers remaining CLOB BUY notional over raw DB in-flight size."""
+        _, make_conn = ops_db
+        conn = make_conn()
+        conn.execute(
+            """INSERT INTO v2_orders
+               (id, created_at, status, mode, city, market_date, bucket, side, price, size_usd, lead_hours, signal_source)
+               VALUES (1, '2026-04-09T12:00:00+00:00', 'partial', 'live', 'Taipei', '2026-04-10', '31°C', 'NO', 0.75, 20.0, 24, 'ols')"""
+        )
+        conn.execute(
+            """INSERT INTO v2_positions
+               (id, order_id, city, market_date, bucket, side, entry_price, shares, cost_basis, status, mode, pnl, exit_ts, created_at, updated_at)
+               VALUES (1, 1, 'Taipei', '2026-04-10', '31°C', 'NO', 0.75, 66.67, 50.0, 'open', 'live', 0.0, NULL, '2026-04-09T12:00:00+00:00', '2026-04-09T12:00:00+00:00')"""
+        )
+        conn.commit()
+        conn.close()
+
+        reconciled = {
+            "orders": [],
+            "open_order_count": 1,
+            "open_buy_order_count": 1,
+            "committed_buy_usdc": 4.5,
+        }
+
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            with patch("v2.bankroll.effective_bankroll", return_value=500.0):
+                with patch("v2.ops_monitor._get_wallet_usdc_cached", return_value=445.5):
+                    with patch(
+                        "v2.ops_monitor._get_open_order_metrics_cached", return_value=reconciled
+                    ):
+                        metrics = await collect_metrics(redis=None)
+
+        assert metrics["committed_live_db"] == 20.0
+        assert metrics["committed_live"] == 4.5
+        assert metrics["committed_live_gap_usdc"] == 15.5
+        assert metrics["wallet_expected_usdc"] == 445.5
+        assert metrics["wallet_drift_usdc"] == 0.0
+        assert metrics["wallet_basis_gap_usdc"] == 0.0

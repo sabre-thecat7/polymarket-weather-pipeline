@@ -682,3 +682,41 @@ def test_filled_order_from_startup_snapshot_is_not_ghost_cancelled(tmp_path):
     assert exchange.get_order_calls == ["0xclob505"]
     # Partial-filled order should NOT be ghost-cancelled — it's still active on CLOB
     assert exchange.cancel_all_calls == [["0xghost999"]]
+
+
+def test_offbook_partial_order_is_terminalized_on_startup(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_offbook_partial.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=606,
+        clob_order_id="0xpartial606",
+        status="partial",
+        order_hash=None,
+    )
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
+        VALUES (?, ?, ?, ?, ?)""",
+        [606, datetime.now(timezone.utc).isoformat(), 10.0, 0.40, 10.0],
+    )
+    conn.commit()
+    conn.close()
+
+    exchange = SequenceExchange(
+        get_order_results=[None],
+        open_orders=[{"id": "0xghost999"}],
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 606)
+    assert status == "cancelled"
+    assert clob_order_id == "0xpartial606"
+    assert order_hash is None
+    assert exchange.cancel_all_calls == [["0xghost999"]]

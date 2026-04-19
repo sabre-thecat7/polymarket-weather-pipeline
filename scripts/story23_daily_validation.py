@@ -39,6 +39,7 @@ CRITICAL = 2
 LIVE_PANEL_GAP_WARN_C = 5.0
 OUTLIER_WARN_C = 5.0
 LOG_TAIL_BYTES = 2_000_000
+TP_ELIGIBLE_SEGMENTS = frozenset(v2cfg.TP_SHADOW_EXECUTE_SEGMENTS)
 
 
 def _run_query(conn, query: str, params: list | tuple | None = None) -> pd.DataFrame:
@@ -199,14 +200,28 @@ def collect_story23_summary(base_date: str | None = None) -> dict:
         summary["tp_sell_fills_48h"] = int(_run_query(conn, tp_fills_query)["count"].iloc[0])
 
         tp_state_query = """
-        SELECT
-            SUM(CASE WHEN mode = 'live' AND status = 'open' AND tp_activation IS NOT NULL THEN 1 ELSE 0 END) AS tp_live_open_armed,
-            SUM(CASE WHEN mode = 'live' AND status = 'open' AND tp_activated = 1 THEN 1 ELSE 0 END) AS tp_live_open_activated
+        SELECT exit_strategy, tp_activated
         FROM v2_positions
+        WHERE mode = 'live'
+          AND status = 'open'
+          AND tp_activation IS NOT NULL
         """
-        tp_state = _run_query(conn, tp_state_query).iloc[0]
-        summary["tp_live_open_armed"] = int(tp_state["tp_live_open_armed"] or 0)
-        summary["tp_live_open_activated"] = int(tp_state["tp_live_open_activated"] or 0)
+        df_tp_state = _run_query(conn, tp_state_query)
+        summary["tp_eligible_segments"] = sorted(TP_ELIGIBLE_SEGMENTS)
+        summary["tp_live_open_armed"] = len(df_tp_state)
+        summary["tp_live_open_activated"] = 0
+        summary["tp_live_open_eligible"] = 0
+        summary["tp_live_open_eligible_activated"] = 0
+        summary["tp_live_open_ineligible_activated"] = 0
+        if not df_tp_state.empty:
+            tp_flags = pd.to_numeric(df_tp_state["tp_activated"], errors="coerce").fillna(0)
+            eligible_mask = df_tp_state["exit_strategy"].isin(TP_ELIGIBLE_SEGMENTS)
+            summary["tp_live_open_activated"] = int(tp_flags.sum())
+            summary["tp_live_open_eligible"] = int(eligible_mask.sum())
+            summary["tp_live_open_eligible_activated"] = int(tp_flags[eligible_mask].sum())
+            summary["tp_live_open_ineligible_activated"] = (
+                summary["tp_live_open_activated"] - summary["tp_live_open_eligible_activated"]
+            )
 
         accuracy_query = f"""
         WITH latest_signals AS (
@@ -318,14 +333,12 @@ def evaluate_story23_summary(summary: dict) -> tuple[int, list[str], list[str]]:
 
     tp_orders = summary.get("tp_sell_orders_48h", 0)
     tp_fills = summary.get("tp_sell_fills_48h", 0)
-    tp_activated = summary.get("tp_live_open_activated", 0)
+    tp_eligible_activated = summary.get("tp_live_open_eligible_activated", 0)
     if tp_orders == 0 and tp_fills == 0:
-        if tp_activated > 0:
+        if tp_eligible_activated > 0:
             warnings.append(
-                f"{tp_activated} live positions have tp_activated=1 but no live TP SELL orders/fills in the last 48h"
+                f"{tp_eligible_activated} live TP-eligible positions have tp_activated=1 but no live TP SELL orders/fills in the last 48h"
             )
-        else:
-            warnings.append("TP validation pending first live TP SELL fire")
     elif tp_orders > 0 and tp_fills == 0:
         warnings.append("Live TP SELL orders exist in the last 48h but none have filled yet")
 
@@ -358,7 +371,9 @@ def print_story23_report(summary: dict, exit_code: int, critical: list[str], war
     print(
         "TP validation: "
         f"orders_48h={summary['tp_sell_orders_48h']} fills_48h={summary['tp_sell_fills_48h']} "
-        f"open_armed={summary['tp_live_open_armed']} open_activated={summary['tp_live_open_activated']}"
+        f"open_armed={summary['tp_live_open_armed']} open_activated={summary['tp_live_open_activated']} "
+        f"eligible_open={summary['tp_live_open_eligible']} eligible_activated={summary['tp_live_open_eligible_activated']} "
+        f"ineligible_activated={summary['tp_live_open_ineligible_activated']}"
     )
     print(
         f"Accuracy rows: {summary['accuracy_rows']} MAE by date={summary['mae_by_date']} largest_outlier={summary['largest_outlier']}"

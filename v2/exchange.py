@@ -272,7 +272,7 @@ class Exchange:
             log.warning("Bulk cancel: %d/%d failed", failed, len(order_ids))
         return cancelled
 
-    async def get_open_orders(self) -> list[dict]:
+    async def get_open_orders(self) -> list[dict] | None:
         """Get all open orders from CLOB (for startup cleanup / shutdown)."""
 
         def _get_open():
@@ -287,4 +287,4 @@ class Exchange:
             return resp.get("orders", resp.get("data", []))
         except Exception:
             log.exception("Failed to get open orders from CLOB")
-            return []
+            return None

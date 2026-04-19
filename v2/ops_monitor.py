@@ -115,13 +115,18 @@ METRICS_INTERVAL_S = 900  # 15 minutes
 RETENTION_DAYS = 30
 _WALLET_CACHE_TTL_S = 60
 _WALLET_CACHE = {"value": None, "ts": 0.0}
+_OPEN_ORDERS_CACHE_TTL_S = 60
+_OPEN_ORDERS_CACHE = {"value": None, "ts": 0.0}
 
 _OPS_METRICS_REQUIRED_COLUMNS = {
     "wallet_usdc": "REAL",
     "deployed_live": "REAL",
     "committed_live": "REAL",
+    "committed_live_db": "REAL",
+    "committed_live_gap_usdc": "REAL",
     "wallet_expected_usdc": "REAL",
     "wallet_drift_usdc": "REAL",
+    "wallet_basis_gap_usdc": "REAL",
     "bankroll_live": "REAL",
     "loss_cap_pct": "REAL",
     "model_audit_shadow_warning_cities": "INTEGER",
@@ -172,6 +177,84 @@ def _get_wallet_usdc_cached(now_ts: float) -> float | None:
 
     _WALLET_CACHE["ts"] = now_ts
     return _WALLET_CACHE["value"]
+
+
+def _coerce_float(value) -> float | None:
+    try:
+        if value in (None, ""):
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _get_open_order_metrics_cached(now_ts: float) -> dict | None:
+    """Fetch open CLOB orders and compute remaining locked BUY collateral."""
+    if now_ts - _OPEN_ORDERS_CACHE["ts"] < _OPEN_ORDERS_CACHE_TTL_S:
+        return _OPEN_ORDERS_CACHE["value"]
+
+    metrics = None
+    try:
+        from trading.executor import _get_clob_client
+
+        client = _get_clob_client()
+        resp = client.get_orders()
+        if isinstance(resp, list):
+            open_orders = resp
+        else:
+            open_orders = resp.get("orders", resp.get("data", []))
+
+        normalized_orders = []
+        buy_remaining_usdc = 0.0
+        buy_order_count = 0
+        for open_order in open_orders or []:
+            order_id = open_order.get("id") or open_order.get("orderID")
+            side = str(open_order.get("side") or open_order.get("side_type") or "").strip().upper()
+            price = _coerce_float(
+                open_order.get("price")
+                or open_order.get("limit_price")
+                or open_order.get("limitPrice")
+            )
+            original_size = _coerce_float(
+                open_order.get("original_size")
+                or open_order.get("originalSize")
+                or open_order.get("size")
+                or open_order.get("quantity")
+            )
+            size_matched = (
+                _coerce_float(open_order.get("size_matched") or open_order.get("sizeMatched"))
+                or 0.0
+            )
+            remaining_shares = max(0.0, (original_size or 0.0) - size_matched)
+            remaining_usdc = remaining_shares * price if price is not None else None
+            normalized_orders.append(
+                {
+                    "id": str(order_id) if order_id else None,
+                    "side": side,
+                    "price": price,
+                    "original_size": original_size,
+                    "size_matched": size_matched,
+                    "remaining_shares": remaining_shares,
+                    "remaining_usdc": remaining_usdc,
+                }
+            )
+            if side in {"BUY", "BID"} and remaining_usdc is not None and remaining_usdc > 1e-9:
+                buy_remaining_usdc += remaining_usdc
+                buy_order_count += 1
+
+        metrics = {
+            "orders": normalized_orders,
+            "open_order_count": len(normalized_orders),
+            "open_buy_order_count": buy_order_count,
+            "committed_buy_usdc": round(buy_remaining_usdc, 2),
+        }
+    except Exception:
+        log.warning("OPS: open-order reconcile fetch failed", exc_info=True)
+        metrics = None
+
+    _OPEN_ORDERS_CACHE["value"] = metrics
+    _OPEN_ORDERS_CACHE["ts"] = now_ts
+    return metrics
 
 
 async def _collect_model_audit_warning_metrics(redis) -> dict[str, int]:
@@ -264,19 +347,33 @@ def _collect_db_metrics(now: datetime) -> dict:
         ).fetchall():
             m[f"open_positions_{mode}"] = count
 
+        order_columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+        order_action_expr = (
+            "COALESCE(order_action, 'BUY')" if "order_action" in order_columns else "'BUY'"
+        )
+
         m["deployed_live"] = float(
             conn.execute(
                 "SELECT COALESCE(SUM(cost_basis), 0) FROM v2_positions WHERE status='open' AND mode='live'"
             ).fetchone()[0]
             or 0.0
         )
-        m["committed_live"] = float(
+        committed_live_db = float(
             conn.execute(
-                """SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
-                   WHERE status IN ('new', 'sent', 'acked', 'partial') AND mode='live'"""
+                f"""SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
+                   WHERE status IN ('new', 'sent', 'acked', 'partial') AND mode='live'
+                     AND {order_action_expr} = 'BUY'"""
             ).fetchone()[0]
             or 0.0
         )
+        m["committed_live_db"] = committed_live_db
+        m["committed_live"] = committed_live_db
+        m["committed_live_gap_usdc"] = None
+
+        open_order_metrics = _get_open_order_metrics_cached(now.timestamp())
+        if open_order_metrics is not None:
+            m["committed_live"] = float(open_order_metrics["committed_buy_usdc"])
+            m["committed_live_gap_usdc"] = round(committed_live_db - m["committed_live"], 2)
 
         # Daily P&L — range comparison instead of DATE() (audit Finding 11)
         for mode in ("dry", "live"):
@@ -341,9 +438,14 @@ def _collect_db_metrics(now: datetime) -> dict:
             )
             m["wallet_expected_usdc"] = expected_wallet
             m["wallet_drift_usdc"] = round(wallet_usdc - expected_wallet, 2)
+            m["wallet_basis_gap_usdc"] = round(
+                wallet_usdc + m["deployed_live"] + m["committed_live"] - m["bankroll_live"],
+                2,
+            )
         else:
             m["wallet_expected_usdc"] = None
             m["wallet_drift_usdc"] = None
+            m["wallet_basis_gap_usdc"] = None
 
         # ── Calibration health: detect flat probability distributions ──
         try:
@@ -479,8 +581,11 @@ async def collect_metrics(redis=None) -> dict:
     m.setdefault("wallet_usdc", None)
     m.setdefault("deployed_live", None)
     m.setdefault("committed_live", None)
+    m.setdefault("committed_live_db", None)
+    m.setdefault("committed_live_gap_usdc", None)
     m.setdefault("wallet_expected_usdc", None)
     m.setdefault("wallet_drift_usdc", None)
+    m.setdefault("wallet_basis_gap_usdc", None)
     m.setdefault("hrrr_coverage_pct", None)
     m.setdefault("task_count", None)
     m.setdefault("model_audit_shadow_warning_cities", None)
@@ -517,8 +622,11 @@ def _persist_metrics(metrics: dict):
         "wallet_usdc",
         "deployed_live",
         "committed_live",
+        "committed_live_db",
+        "committed_live_gap_usdc",
         "wallet_expected_usdc",
         "wallet_drift_usdc",
+        "wallet_basis_gap_usdc",
         "bankroll_live",
         "loss_cap_pct",
         "model_audit_shadow_warning_cities",
@@ -607,8 +715,17 @@ _THRESHOLDS = {
         "severity": "WARNING",
         "field": "wallet_drift_usdc",
         "check": lambda v: (
+            v is not None and v < -50,
+            f"Wallet cash deficit ${abs(v):.2f} vs expected free cash",
+            "",
+        ),
+    },
+    "committed_live_gap_high": {
+        "severity": "WARNING",
+        "field": "committed_live_gap_usdc",
+        "check": lambda v: (
             v is not None and abs(v) > 50,
-            f"Wallet drift ${v:+.2f} vs expected cash",
+            f"DB/CLOB committed cash gap ${v:+.2f}",
             "",
         ),
     },

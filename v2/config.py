@@ -134,8 +134,8 @@ V2_LIVE_MAX_LEAD_HOURS = int(os.environ.get("V2_LIVE_MAX_LEAD_HOURS", "36"))
 # H2 plumbing verified Apr 17 (1 dry tracked SELL filled end-to-end).
 TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "true").lower() == "true"
 
-# H19: segment gate for TP exits. Both live and dry modes use this set to
-# restrict which exit strategies are eligible for tracked TP sells.
+# H19: segment gate for TP exits. Dry mode uses this set directly; live mode
+# also requires the position city to be INTL (celsius) inside PositionManager.
 # Apr 18 TP sweep results:
 #   yes_lotto 4.0x: +$1,265 delta, PF 2.28→6.65 (already enabled)
 #   yes_edge_5_plus 2.0x: +$108 delta, PF 1.04→1.24 (enabled Apr 18)

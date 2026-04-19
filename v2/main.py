@@ -256,10 +256,19 @@ async def _reconcile_clob_on_startup(exchange):
         open_orders_error = False
         normalized_open_orders = []
         try:
-            normalized_open_orders = _normalize_open_orders(await exchange.get_open_orders())
+            open_orders = await exchange.get_open_orders()
+            if open_orders is None:
+                open_orders_error = True
+            else:
+                normalized_open_orders = _normalize_open_orders(open_orders)
         except Exception:
             open_orders_error = True
             log.exception("Startup reconcile: failed to fetch open orders for fingerprint recovery")
+        open_order_ids = {
+            str(open_order.get("id"))
+            for open_order in normalized_open_orders
+            if open_order.get("id")
+        }
 
         # Step 1: Find DB orders that may have CLOB orders we lost track of
         orphans = conn.execute(
@@ -282,6 +291,7 @@ async def _reconcile_clob_on_startup(exchange):
         fills_found = 0
         cancelled_stale = 0
         hash_recovered = 0
+        offbook_finalized = 0
         reserved_open_order_ids: set[str] = set()
 
         for row in orphans:
@@ -434,6 +444,42 @@ async def _reconcile_clob_on_startup(exchange):
                     else await exchange.get_order(clob_oid)
                 )
                 if not status:
+                    if open_orders_error:
+                        continue
+                    if str(clob_oid) in open_order_ids or (
+                        order_hash and str(order_hash) in open_order_ids
+                    ):
+                        log.warning(
+                            "Startup reconcile: order %d missing get_order payload but still present in open-order snapshot under a known identifier — leaving %s",
+                            order_id,
+                            row[14],
+                        )
+                        continue
+
+                    existing_cumulative = conn.execute(
+                        "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
+                        [order_id],
+                    ).fetchone()[0]
+                    order_shares = float(row[8]) if row[8] else 0.0
+                    target_status = (
+                        "filled"
+                        if order_shares > 0
+                        and float(existing_cumulative or 0) >= order_shares - 1e-6
+                        else "cancelled"
+                    )
+                    conn.execute(
+                        "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                        [target_status, datetime.now(timezone.utc).isoformat(), order_id],
+                    )
+                    conn.commit()
+                    offbook_finalized += 1
+                    log.warning(
+                        "Startup reconcile: order %d is off-book on CLOB snapshot -> %s (recorded_fill=%.2f / %.2f)",
+                        order_id,
+                        target_status,
+                        float(existing_cumulative or 0),
+                        order_shares,
+                    )
                     continue
 
                 size_matched = float(status.get("size_matched", 0))
@@ -598,10 +644,11 @@ async def _reconcile_clob_on_startup(exchange):
                 log.exception("Startup reconcile: error checking order %d", order_id)
 
         log.info(
-            "Startup reconcile: %d fills recovered, %d stale cancelled, %d hash recovered",
+            "Startup reconcile: %d fills recovered, %d stale cancelled, %d hash recovered, %d off-book finalized",
             fills_found,
             cancelled_stale,
             hash_recovered,
+            offbook_finalized,
         )
 
         # Step 2: Cancel any CLOB orders we don't know about (ghost prevention)
@@ -877,6 +924,8 @@ async def main(
 
     risk_gate = RiskGate(mode=trade_mode)
     pos_mgr = PositionManager(mode=trade_mode, redis=redis, exchange=exchange)
+    if trade_mode == "live":
+        pos_mgr.refresh_open_tp_configs()
 
     # ExitMonitor: real-time TP/resolution checks driven by WebSocket prices
     from v2.exit_monitor import ExitMonitor
