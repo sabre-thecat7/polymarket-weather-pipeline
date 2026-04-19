@@ -600,12 +600,12 @@ class ModelServer:
         """
         if model.model_biases:
             return True
+        conn = None
         try:
             conn = get_conn("trading")
             row = conn.execute(
                 "SELECT model_biases FROM calibration_state WHERE city = ?", (city,)
             ).fetchone()
-            conn.close()
             if row is None:
                 return True
             sqlite_mb = row[0] if isinstance(row, (tuple, list)) else row["model_biases"]
@@ -622,8 +622,15 @@ class ModelServer:
             )
             return False
         except Exception:
-            log.warning("model_biases parity check failed for %s (DB error), allowing load", city)
+            log.warning(
+                "model_biases parity check failed for %s (DB error), allowing load",
+                city,
+                exc_info=True,
+            )
             return True
+        finally:
+            if conn is not None:
+                conn.close()
 
     def _record_validation_failure(self, city: str, source: str):
         """Record a validation failure for diagnostics."""

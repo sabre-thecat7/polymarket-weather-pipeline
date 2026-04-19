@@ -88,13 +88,13 @@ EXIT_RULES = {
         1.2,
         0.15,
         0.75,
-    ),  # NO + expensive 70-85¢ — TP not beneficial (zero activations above 1.5x)
+    ),  # NO + expensive 70¢+ — TP not beneficial (zero activations in sweep)
     # Safety fallback: conservative TP for any position that bypasses primary segments.
     # Should never fire under normal operation (MIN_EDGE=5% prevents the gap case).
     # Dead-man's switch: if it fires, something unexpected happened — still protected.
     "safety": (2.0, 0.20, 0.75),  # 2x activation, 20% pullback (conservative)
     # Legacy names (positions created before this change still reference them)
-    "yes_edge_5_10": (3.0, 0.15, 0.75),
+    "yes_edge_5_10": (2.0, 0.15, 0.75),  # Legacy: matches yes_edge_5_plus (was 3.0, updated Apr 18)
     "yes_lotto_tail": (3.0, 0.15, 0.75),  # Legacy name, same as yes_lotto
     "hold": (2.0, 0.20, 0.75),  # Backward compat: treat old "hold" as safety
 }
