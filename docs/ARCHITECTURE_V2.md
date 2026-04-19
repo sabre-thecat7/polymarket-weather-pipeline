@@ -1,9 +1,9 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 dry-run ACTIVE. 44 cities. Running max guard in SHADOW (Pillar 1).
-> Brier-optimal sigma (Layer 1) + per-side isotonic (Layer 2) deployed 2026-04-08.
-> Hold-to-binary. PF 1.5 plan: 7 pillars, guard first, XGB as execution feature.
-> **Last updated**: 2026-04-12
+> **Status**: V2 LIVE. 10 INTL cities. D-1 primary, D-0/D-2 shadow. Running max guard remains SHADOW-only (Pillar 1).
+> Brier-optimal sigma (Layer 1) + per-side isotonic (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17.
+> Tracked TP sells are live only for INTL `yes_lotto`, `yes_edge_5_plus`, and `no_mid`; US TP remains shadow-only.
+> **Last updated**: 2026-04-19
 
 ---
 
@@ -1564,11 +1564,14 @@ TP 3x = +$77,850 vs hold +$19,966. PF 1.74 → 8.57, Sharpe 0.87 → 2.27, Max D
 
 | Segment | Condition | Strategy | Activation | Pullback | Action |
 |---------|-----------|----------|------------|----------|--------|
-| `yes_lotto` | YES, <10¢ any bucket | Trailing TP | 8× entry | 15% from peak | Sell 75%, hold 25% |
-| `yes_edge_5_plus` | YES, edge ≥5% | Trailing TP | 3× entry | 15% from peak | Sell 75%, hold 25% |
-| `no_core` | NO, 10-50¢ | Trailing TP | 1.5× entry | 15% from peak | Sell 75%, hold 25% |
-| `no_expensive` | NO, ≥50¢ | Trailing TP | 1.2× entry | 15% from peak | Sell 75%, hold 25% |
+| `yes_lotto` | YES, <10¢ any bucket | Trailing TP | 3× entry | 15% from peak | Sell 75%, hold 25% |
+| `yes_edge_5_plus` | YES, edge ≥5% | Trailing TP | 2× entry | 15% from peak | Sell 75%, hold 25% |
+| `no_core` | NO, 10-50¢ | Trailing TP config | 1.5× entry | 15% from peak | Shadow/hold live |
+| `no_mid` | NO, 50-70¢ | Trailing TP | 1.05× entry | 15% from peak | Sell 75%, hold 25% |
+| `no_expensive` | NO, ≥70¢ | Trailing TP config | 1.2× entry | 15% from peak | Shadow/hold live |
 | Everything else | YES <5% edge non-lotto, NO <10¢ | Hold | — | — | Hold to $1 or $0 |
+
+Live tracked SELLs currently route only for INTL `yes_lotto`, `yes_edge_5_plus`, and `no_mid`. US TP plus NO `no_core` / `no_expensive` remain shadow-only.
 
 Stop-loss: **DISABLED on all segments**. Shallow SL (<50%) kills 82% of winners. Deep SL (80%)
 fires too late at 5-min check frequency (exits at 0¢ not 14¢). No SL variant is positive on

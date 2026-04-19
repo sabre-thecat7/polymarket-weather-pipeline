@@ -4,7 +4,7 @@
 **Status**: Approved
 **Scope**: Walk-forward guard parameter evaluation, XGB vs OLS segmented comparison on guard-eligible evaluations, and composite guard α blend restricted to point-in-time inputs.
 
-**Disambiguation**: This spec covers the **running max guard** (`position_manager.py:1277`, `running_max_model.py`, `guard_shadow.py`). It is NOT the XGB disagree guard (`signal_engine.py:1458`, tracked in the Apr 17 XGB replay plan). These are separate systems with separate data.
+**Disambiguation**: This spec covers the **running max guard** (`PositionManager.check_running_max_guard()`, `v2/running_max_model.py`, `v2/guard_shadow.py`). It is NOT the XGB disagree shadow path in `v2/signal_engine.py` tracked in the Apr 17 XGB replay plan. These are separate systems with separate data.
 
 ## Background
 

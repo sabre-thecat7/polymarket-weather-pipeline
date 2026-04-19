@@ -1,6 +1,6 @@
 # Strategy & Go-Live Playbook
 
-> Last updated: 2026-04-15
+> Last updated: 2026-04-19
 
 ---
 
@@ -249,10 +249,11 @@ V1 simulation (821 orders, 18 dates): TP 3x = +$74,716 vs Hold = +$19,573. TP 3x
 | Win Rate | 51.8% | 72.1% |
 | Without top 5 trades | -$1,501 | +$41,569 |
 
-Implementation plan:
-1. Expand `yes_edge_5_10` to `yes_edge_5_plus` (remove 10% ceiling)
-2. Expand `yes_lotto_tail` to `yes_lotto` (remove tail-only restriction)
-3. Add `no_expensive` segment: NO + entry >50c -> 1.5x activation
+Implementation status:
+1. `yes_edge_5_10` was widened to `yes_edge_5_plus`, now live at 2.0x activation.
+2. `yes_lotto_tail` was widened to `yes_lotto`, now live at 3.0x activation.
+3. `no_mid` was added for NO 50-70¢ at 1.05x; `no_expensive` is now 70¢+ and remains shadow/live-disabled.
+4. Tracked TP sells are INTL-only for `yes_lotto`, `yes_edge_5_plus`, and `no_mid`; US TP remains shadow-only.
 
 ### Entry Timing Gates (live)
 

@@ -2,7 +2,7 @@
 Mode: batch
 Started: 2026-04-11
 Last updated: 2026-04-18
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Story 23 follow-up: post-restart integrity gates passed Apr 18.
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Story 23 follow-up: post-restart integrity gates passed Apr 18 and post-reset runbook/gate artifacts were added.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -16,7 +16,7 @@ Approved planning assumptions (2026-04-15):
 Validated batch follow-through (2026-04-17):
 - H20 shipped: sigma no longer reduces position size in `v2/signal_engine.py`; sigma remains in probability generation.
 - H2 shipped: TP exits now persist tracked SELL metadata, apply incremental SELL fills back onto positions, and recover SELL fills during startup reconcile. 1 dry tracked SELL verified end-to-end before live enablement.
-- H19 live: `TP_EXECUTE_SELLS=true` flipped Apr 17. YES lotto only (3x/15%/75%). GTC limit sells at best_bid. Shadow-validated: 82 lottos, 17 activations, hold PF 2.56 → TP PF 3.78 (+$771). NO excluded (TP hurts NO: -$862).
+- H19 live: `TP_EXECUTE_SELLS=true` flipped Apr 17 for the initial `yes_lotto` rollout, then Apr 18 widened live INTL eligibility to `yes_lotto` (3x/15%/75%), `yes_edge_5_plus` (2x/15%/75%), and `no_mid` (1.05x/15%/75%). US TP remains shadow-only; `no_core` / `no_expensive` do not route live exits.
 - Live city expansion: 10 cities (dropped Wuhan PF 1.10, added Jakarta PF 3.61, Chongqing PF 2.24, Chengdu PF 1.71). All rankings on post-epoch non-lotto data.
 - Dashboard: TP column shows "ACTIVE" (yellow) for live mode, "SHADOW" for dry. KPI shows "TP Live: N".
 - Focused regression passed: 83 tests. V2 + dashboard restarted, API reports PF 1.87, 47 open positions.
@@ -128,7 +128,7 @@ Dedicated guard exit path (first-class order/fill accounting):
 - Creates v2_orders row: side='SELL', algo=LimitWithEscalation
 - Records: exit_reason='guard_exit', guard context (p_hit, exit_ev, hold_ev)
 - Full fill tracking via existing fill_monitor (not fire-and-forget)
-- Does NOT reuse TP sell path (pos_mgr:427 has known tracking gap)
+- Does NOT reuse the TP-specific exit path; guard exits keep a dedicated tracked SELL/accounting lane
 
 Config: GUARD_SHADOW, GUARD_START_HOURS (dict), GUARD_EXIT_SLIPPAGE
 
@@ -697,7 +697,7 @@ Acceptance criteria:
 - [x] ~~Promote `xgb_disagree` from shadow-only to a real NO block~~ **DEMOTED back to shadow-only** (commit `83f0856`). XGB disagree is now `xgb_disagree_shadow` — logs and records but does not block. The -0.03 threshold was too permissive (184/730 blocks, only +$38 delta).
 - [x] If XGB is unavailable or XGB inference fails, fail open with WARNING and continue evaluating the divergence guardrail
 - [x] Guardrail blocks are observable via explicit logs and per-cycle counters or metrics
-- [x] Unit tests cover: divergence block, divergence pass, <5 models fail-open, XGB unavailable fail-open, XGB disagree block, XGB agree pass
+- [x] Unit tests cover: divergence block, divergence pass, <5 models fail-open, XGB unavailable fail-open, XGB disagree shadow telemetry, XGB agree pass
 
 Error handling:
 - Missing or stale forecast snapshot -> WARNING + fail open
@@ -708,7 +708,7 @@ Error handling:
 ### Chunks:
 - [x] Chunk 1: Add panel-mean helper + configurable divergence threshold in `v2/config.py` / signal path
 - [x] Chunk 2: Add INTL OLS divergence block in `v2/signal_engine.py`
-- [x] Chunk 3: ~~Promote `xgb_disagree`~~ → demoted back to shadow-only (`xgb_disagree_shadow`) in `v2/signal_engine.py:1458-1488`
+- [x] Chunk 3: ~~Promote `xgb_disagree`~~ → demoted back to shadow-only (`xgb_disagree_shadow`) in `v2/signal_engine.py`
 - [x] Chunk 4: Add targeted tests for runtime NO guardrails
 
 Implementation notes (2026-04-15):
@@ -1113,14 +1113,14 @@ Status: done
 
 **Live impact**: Net equity was -$1.56 (realized +$101, unrealized -$102). 8 dead positions Apr 17 = ~$126 cost from cold bias.
 
-**Tests**: 12 new tests (108 total pass). Engine-level integration test proves A-Hard suppresses dispatch and records blocked rows.
+**Tests**: 21 focused tests (108 total pass). Engine-level integration test proves A-Hard suppresses dispatch and records blocked rows.
 
 **Design spec**: `docs/superpowers/specs/2026-04-17-model-biases-redis-fix-design.md`
 **Implementation plan**: `docs/superpowers/plans/2026-04-17-model-biases-redis-fix.md`
 
 **Post-fix monitoring:**
 - After V2 restart: verify `model_biases` non-empty in Redis for all cities (`redis-cli HGET pm:model:{city} model_biases`)
-- Check logs for `PANEL GAP HARD BLOCK` or `PANEL GAP SHADOW` — should be zero under normal operation
+- Check logs for `PANEL GAP HARD BLOCK` or `PANEL GAP SHADOW` and confirm any non-zero counts are explainable expected containment rather than unexplained live-city regressions
 - Compare `posterior_mean` vs `panel_mean` gap in `v2_signals` — should be <5° for all cities
 - Monitor `model_validation_failures` counter on ModelServer — any increment = serialization regression
 - Track daily P&L trend: cold bias should disappear, model accuracy should return to ±0.5° (Apr 7-11 levels)

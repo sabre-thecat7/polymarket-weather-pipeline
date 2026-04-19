@@ -16,19 +16,19 @@ Starting around April 12, 2026, the OLS temperature model developed a systematic
 
 ### Fix — 3 locations
 
-| File | Line | Path | Change |
-|------|------|------|--------|
-| `model_trainer.py` | ~385 | After-retrain publish | Serialize `model.model_biases` into `data["model_biases"]` |
-| `redis_client.py` | ~118 | Startup hydration (SQLite→Redis) | Read `row["model_biases"]` into `data["model_biases"]` |
-| `model_server.py` | ~198 | Redis→model deserialization | Parse `data["model_biases"]` into `model.model_biases` |
+| File | Symbol / area | Path | Change |
+|------|---------------|------|--------|
+| `v2/model_trainer.py` | `_fit_city()` publish payload | After-retrain publish | Serialize `model.model_biases` into `data["model_biases"]` |
+| `v2/redis_client.py` | `_hydrate_models()` row hydration | Startup hydration (SQLite→Redis) | Read `row["model_biases"]` into `data["model_biases"]` |
+| `v2/model_server.py` | `load_from_redis_data()` | Redis→model deserialization | Parse `data["model_biases"]` into `model.model_biases` |
 
 ### Contracts
 
 - **Always-present field**: Both producers always write `model_biases`. Use `"{}"` when empty, never omit the key. This makes "key absent" unambiguously a bug, not a legitimate empty state.
-- **Serialization format**: Same JSON structure used in `bayesian_temp.py:1541-1547` for SQLite — `{model_name_str: {lead_hours_str: bias_float}}`.
+- **Serialization format**: Same JSON structure used by `BayesianTempModel.save_state()` for SQLite — `{model_name_str: {lead_hours_str: bias_float}}`.
 - **Strict type normalization on load**: The Redis loader in `model_server.py` deserializes to `{str: {int: float}}` with explicit `int()` on lead keys and `float()` on bias values. Malformed payload rejects the city load.
-- **No clipping**: No magnitude caps on `model_biases` values in this phase. A cap in `_debias_forecasts()` would create train/serve mismatch with the fit-time debiasing at `bayesian_temp.py:869-870` unless symmetrically applied there. Out of scope.
-- **Schema migration**: The `model_biases` column is added to `calibration_state` via `ALTER TABLE` in `bayesian_temp.py:1560-1561` on the first `save_state()` call. The hydrator in `redis_client.py:120` must read `model_biases` defensively (treat missing column as `NULL` → `"{}"`), because startup hydration may run before any save cycle has added the column. This matches the existing pattern for optional columns in the hydrator.
+- **No clipping**: No magnitude caps on `model_biases` values in this phase. A cap in `_debias_forecasts()` would create train/serve mismatch with the fit-time debiasing path unless symmetrically applied there. Out of scope.
+- **Schema migration**: The `model_biases` column is added to `calibration_state` during the first `BayesianTempModel.save_state()` migration path. `v2.redis_client._hydrate_models()` must read `model_biases` defensively (treat missing column as `NULL` → `"{}"`), because startup hydration may run before any save cycle has added the column. This matches the existing pattern for optional columns in the hydrator.
 
 ## Section 2: Per-City Fail-Closed Validation with SQLite Fallback
 
@@ -40,10 +40,10 @@ If `model_biases` or any critical field is missing or corrupt after Redis load, 
 
 One shared `_validate_and_install(city, model, source)` method in `model_server.py` used by all load paths:
 
-- `load_from_redis_data()` (line 118)
-- `load_from_sqlite()` (line 55)
-- `load_all_from_redis()` (line 254)
-- `on_model_refit()` (line 531)
+- `ModelServer.load_from_redis_data()`
+- `ModelServer.load_from_sqlite()`
+- `ModelServer.load_all_from_redis()`
+- `ModelServer.on_model_refit()`
 
 ### Validation — asymmetric by source
 
@@ -59,8 +59,8 @@ One shared `_validate_and_install(city, model, source)` method in `model_server.
 
 ### What is NOT checked
 
-- `model_biases` keys do not need membership in `models_used`. Biases are computed for `all_models_seen` at `bayesian_temp.py:827` before coverage filtering narrows `models_used` at line 881.
-- No `n_samples` threshold for requiring non-empty `model_biases`. Debias eligibility is per model/lead at `MIN_DEBIAS_SAMPLES=10` (line 810), not city-level.
+- `model_biases` keys do not need membership in `models_used`. Biases are computed for `all_models_seen` before coverage filtering narrows `models_used` in the calibration save path.
+- No `n_samples` threshold for requiring non-empty `model_biases`. Debias eligibility is per model/lead at `MIN_DEBIAS_SAMPLES=10`, not city-level.
 - No magnitude caps on bias values.
 
 ### Fallback cascade
@@ -80,7 +80,7 @@ If `on_model_refit()` delivers a model that fails validation, keep the previous 
 
 ### Write-order invariant
 
-The trainer persists SQLite first (`model_trainer.py:305`), then writes the Redis hash (`model_trainer.py:467`), then emits the `model_refit` event (`model_trainer.py:471`). The reload loop consumes that event at `main.py:795`. This ordering ensures SQLite is always up-to-date when the Redis parity check runs during hot-reload. This ordering is a design invariant — reordering publish before SQLite persistence would cause the parity check to race stale SQLite and produce false failures.
+The trainer persists SQLite first inside `v2/model_trainer.py:_fit_city()`, then writes the Redis hash, then emits the `model_refit` event. The reload loop in `v2/main.py:_model_reload_loop()` consumes that event. This ordering ensures SQLite is always up-to-date when the Redis parity check runs during hot-reload. This ordering is a design invariant — reordering publish before SQLite persistence would cause the parity check to race stale SQLite and produce false failures.
 
 ### Severity
 
@@ -100,20 +100,20 @@ Internal counter on `ModelServer`: `model_validation_failures` dict keyed by `{c
 
 ### Test structure — 5 tests
 
-**Test 1: Trainer publish path** — Extend the existing `_fit_city` test seam at `test_v2.py:379`.
+**Test 1: Trainer publish path** — Extend the existing `_fit_city` test seam in `tests/test_v2.py`.
 
 - Assert `model_biases` key is present in the Redis data dict output
 - Assert deserialized value matches the model's `model_biases`
 - Assert key is present as `"{}"` when `model_biases` is empty (always-present contract)
 
-**Test 2: Startup hydration path** — New test for `redis_client._hydrate_models()` (currently untested).
+**Test 2: Startup hydration path** — New test for `v2.redis_client._hydrate_models()` (currently untested).
 
 - Insert a `calibration_state` row with known `model_biases` JSON
 - Call `_hydrate_models()` with a mock Redis
 - Assert `hset` call includes `model_biases` with correct value
 - Test with `model_biases = NULL` in SQLite → should emit `"{}"`
 
-**Test 3: Loader reconstruction + structural validation** — Extend `_make_redis_data()` helper at `test_v2.py:57` and add tests in `TestModelServer`.
+**Test 3: Loader reconstruction + structural validation** — Extend `_make_redis_data()` in `tests/test_v2.py` and add tests in `TestModelServer`.
 
 - Load via `load_from_redis_data()` with valid `model_biases`
 - Assert `model.model_biases == {"gfs_seamless": {0: -1.5, 24: -2.3}}`
@@ -128,7 +128,7 @@ Internal counter on `ModelServer`: `model_validation_failures` dict keyed by `{c
 - Assert `model_biases` are equal
 - Given the same forecast fixture, assert both produce the same `posterior_mean` within float tolerance
 
-**Test 5: Hot-reload preservation** — Extend `on_model_refit` tests at `test_v2.py:2148`.
+**Test 5: Hot-reload preservation** — Extend the `on_model_refit` tests in `tests/test_v2.py`.
 
 - Install a valid model via `load_from_redis_data()`
 - Trigger `on_model_refit` with broken Redis state (missing or corrupt `model_biases`)
@@ -137,13 +137,13 @@ Internal counter on `ModelServer`: `model_validation_failures` dict keyed by `{c
 
 ### Helper update
 
-`_make_redis_data()` at `test_v2.py:57` should include a `model_biases` field with a representative value so all existing tests also exercise the new field.
+`_make_redis_data()` in `tests/test_v2.py` should include a `model_biases` field with a representative value so all existing tests also exercise the new field.
 
 ## Section 4: Independent Panel-Gap Breaker
 
 ### Problem
 
-The OLS produced a 29°F gap from NWP consensus and the system traded on it. The existing divergence guard at `signal_engine.py:1168` only covers INTL NO signals and is coupled to XGB confirmation logic via `guardrail_mode`. A universal catastrophic breaker is needed, independent of that machinery.
+The OLS produced a 29°F gap from NWP consensus and the system traded on it. The existing INTL NO divergence guard in `v2/signal_engine.py` only covers INTL NO signals and is coupled to XGB confirmation logic via `guardrail_mode`. A universal catastrophic breaker is needed, independent of that machinery.
 
 ### Thresholds
 
@@ -156,7 +156,7 @@ These are sanity gates, not weather filters. 15°F / 8°C is the model predictin
 
 ### Independence from `guardrail_mode`
 
-This check does NOT read, set, or depend on `guardrail_mode`. It does not interact with the XGB confirmation logic at `signal_engine.py:1423` or the INTL divergence check at line 1200. It is a separate code block.
+This check does NOT read, set, or depend on `guardrail_mode`. It does not interact with the XGB confirmation logic or the existing INTL divergence check in `v2/signal_engine.py`. It is a separate code block.
 
 ### Placement
 

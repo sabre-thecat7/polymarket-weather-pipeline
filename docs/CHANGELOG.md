@@ -14,7 +14,9 @@ All notable changes to the Polymarket Weather Trading system.
 - `v2/position_manager.py`: New segment `no_mid` for NO 50-70¢ positions at **1.05x** activation (sweep: PF 0.94→1.17, +$346 delta on 287 positions). Previously lumped into `no_expensive`.
 - `v2/position_manager.py`: `classify_exit_segment()` now splits NO at 70¢ boundary (was 50¢): 50-70¢ → `no_mid`, 70¢+ → `no_expensive`
 - `v2/config.py`: `TP_SHADOW_EXECUTE_SEGMENTS` now includes `yes_edge_5_plus` and `no_mid`
-- NO expensive (70-85¢) and NO very_exp (85¢+): TP NOT enabled (zero benefit in sweep)
+- `v2/position_manager.py`: Live TP execution is now explicitly INTL-only; US TP remains shadow-only even if a segment is otherwise eligible.
+- `v2/position_manager.py` + `v2/main.py`: Startup now refreshes open live TP configs so stale positions pick up the current sleeves and activations on restart (for example `no_expensive` 50-70¢ → `no_mid`, `yes_edge_5_plus` 3.0x → 2.0x).
+- `no_expensive` (NO 70-85¢ sleeve) and the analytical 85¢+ NO bucket were not enabled for live TP (zero benefit in sweep)
 - V2 restarted to activate changes
 
 ### Analysis reports
@@ -76,7 +78,7 @@ All notable changes to the Polymarket Weather Trading system.
 - `v2/config.py`: `PANEL_GAP_HARD_BLOCK_F/C`, `PANEL_GAP_SHADOW_WARN_F/C` (env-overridable).
 
 ### Tests
-- 12 new tests: trainer publish (2), hydration (2), loader+structural validation (6), hot-reload preservation (1), end-to-end parity via real `_fit_city()` path (1), engine-level A-Hard integration (1), SQLite parity check (3), panel-gap threshold (5).
+- 21 focused tests: trainer publish (2), hydration (2), loader+structural validation (6), hot-reload preservation (1), end-to-end parity via real `_fit_city()` path (1), engine-level A-Hard integration (1), SQLite parity check (3), panel-gap threshold (5).
 - 108 total tests pass.
 
 ### Root cause

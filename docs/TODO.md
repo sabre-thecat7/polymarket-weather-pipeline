@@ -1,10 +1,10 @@
 # Polymarket Weather Trading — TODO
 
 > Updated: 2026-04-18
-> Status: **LIVE** — $2.5K, 10 INTL cities held unchanged on Apr 18. Story 23 restarted and post-fix measurement integrity validated; live TP sells still await the first eligible YES-lotto activation.
+> Status: **LIVE** — $2.5K, 10 INTL cities held unchanged on Apr 18. Story 23 restarted and post-fix measurement integrity validated; live TP sells now target INTL `yes_lotto`, `yes_edge_5_plus`, and `no_mid`, with US TP still shadow-only.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
-> **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. YES lotto TP live (3x/15%/75%). NO hold-to-binary.
+> **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. INTL-only TP live for `yes_lotto` (3x/15%/75%), `yes_edge_5_plus` (2x/15%/75%), and `no_mid` (1.05x/15%/75%). US TP remains shadow-only.
 > **Live set (held Apr 18)**: Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7%.
 > **Validated this session**: post-restart health GO, execution PASS, collectors OK, live-fill reconcile clean, split-DB measurement source confirmed.
 > **Next**: Continue post-S23 monitoring, wait for first live TP SELL fire, Apr 19 guard OOS review, Apr 22 governance package including the formal live-city roster review.
@@ -18,7 +18,7 @@
 |---|------|--------|
 | H20 | Remove sigma from sizing | DONE — PF 1.32→1.48 |
 | H2 | TP sell order tracking | DONE |
-| H19 | Lotto trailing TP live (3x/15%/75%) | DONE — live Apr 17 |
+| H19 | Tracked trailing TP live (INTL eligible sleeves) | LIVE — Apr 17 initial, Apr 18 widened |
 | S21 | Constrained alpha selector | DONE — all cities retrained with per-lead alpha |
 | S22 | Fill tracking + calibration guard | DONE |
 | S23 | model_biases Redis fix + panel-gap breaker | DONE — 108 tests, V2 restarted |
@@ -40,8 +40,8 @@ Items 1-11 sustain PF ≥ 1.5. Items 12-19 are upside, optional protection, or l
 
 | # | Item | When | Status |
 |---|------|------|--------|
-| **1** | **Validate first real live TP SELL lifecycle end-to-end.** Investigated Apr 18: no bug. 0 sells because (a) big winner (Taipei +$97) resolved at 1.00 before pullback, (b) 3 losers peaked small and crashed fast, (c) 4 `yes_edge_5_plus` positions excluded from segments. Continue monitoring — close after first eligible activation produces order → fill → position update. | MONITOR | NON-BLOCKING |
-| **1b** | **TP activation sweep + config changes.** DONE Apr 18. Full sweep on 1,045 positions × 12 activations. Enabled: `yes_edge_5_plus` at 2.0x (+$108, PF 1.04→1.24), `no_mid` at 1.05x (+$346, PF 0.94→1.17). V2 restarted PID 37664. NO expensive/very_exp NOT enabled (zero benefit). | DONE | DONE |
+| **1** | **Validate first real live TP SELL lifecycle end-to-end.** Current live TP sleeves are INTL-only: `yes_lotto`, `yes_edge_5_plus`, and `no_mid`. Continue monitoring — close after the first eligible activation produces order → fill → position update. | MONITOR | NON-BLOCKING |
+| **1b** | **TP activation sweep + config changes.** DONE Apr 18. Full sweep on 1,045 positions × 12 activations. Enabled: `yes_edge_5_plus` at 2.0x (+$108, PF 1.04→1.24), `no_mid` at 1.05x (+$346, PF 0.94→1.17). V2 restarted PID 37664. `no_expensive` and the analytical 85¢+ NO bucket were not enabled (zero benefit). | DONE | DONE |
 | **2** | **Keep Story 23 post-fix monitoring running daily.** Model accuracy, panel-gap, post-fix P&L. Includes Singapore outlier review. | DAILY | RECURRING |
 | **3** | **Finish split-DB hygiene.** Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`. Stop reading stale monolith for `v2_signal_blocks` / `panel_gap`. | ~Apr 22 | NON-BLOCKING |
 | **4** | **Unify Redis serialization.** `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel so parity check becomes normal behavior, not a safety net. | ~Apr 22 | NON-BLOCKING |
@@ -96,13 +96,13 @@ Items 1-11 sustain PF ≥ 1.5. Items 12-19 are upside, optional protection, or l
 ### After first autoexec cycle (~30 min)
 - [ ] Check `v2_signals` for today: `posterior_mean` should be within 5° of `panel_mean` for all cities
 - [ ] Check `panel_gap` column in `v2_signals`: no values > 10°F / 5°C
-- [ ] Verify `panel_gap_shadow_warning` metric is 0 in cycle summary log
+- [ ] Verify any `panel_gap_shadow_warning` entries in the cycle summary are explainable expected containment; unexplained live-city warnings require investigation
 
 ### Daily (first week post-fix)
 - [ ] Run temporary Story 23 validator: `uv run python -m scripts.story23_daily_validation` and review `logs/story23_validation.log`. Keep this daily until Story 23 sign-off, then unload/remove the temporary job.
 - [ ] Model error trend: compare `posterior_mean` from `v2_signals` vs WU actual from `wu_daily` for resolved dates. Should be ±0.5° (back to Apr 7-11 accuracy).
 - [ ] Live P&L: net daily P&L should stabilize (no more systematic NO losses from cold bias)
-- [ ] `panel_gap_hard_block` and `panel_gap_shadow_warning` counters: should be 0 under normal operation. Any non-zero = investigate.
+- [ ] `panel_gap_hard_block` and `panel_gap_shadow_warning` counters: expected non-live containment can be non-zero (for example Los Angeles). Any unexplained live-city block/warning = investigate.
 - [ ] `model_validation_failures` counter: any increment = serialization regression, investigate immediately.
 - [ ] Remove temporary Story 23 validation automation after sign-off: unload `com.polymarket.story23-validation.plist`, then remove the plist/script once Story 23 monitoring is closed.
 
@@ -126,7 +126,7 @@ Latest follow-up (Apr 18):
 - First post-fix live-city accuracy sample for resolved 2026-04-17 markets: latest OLS signal vs `wu_daily` shows MAE 1.72°C across the current live 10. Nine cities are within 0.31-1.85°C; Singapore is the main outlier at 6.03°C.
 - Early post-fix realized P&L remains too small/noisy to call stabilized: closed positions with `market_date >= 2026-04-17` are live +$76.47 on 36 trades (PF 1.49) and dry -$50.36 on 159 trades (PF 0.97). Treat this as directional only until more dates resolve.
 - Current live-city decision: hold the existing 10-city roster through Apr 22. Post-epoch dry evidence still supports the set, while live-only per-city samples are too thin for a defensible re-rank.
-- Live TP SELL chain interpretation tightened on Apr 18: the current `tp_activated=1` live positions are NO sleeves and do not imply a missing SELL. The actual live TP gating question is whether a TP-eligible YES-lotto position activates and then produces a tracked SELL order/fill.
+- Live TP SELL chain interpretation tightened on Apr 18: `tp_activated=1` does not imply a missing SELL unless the position is in an eligible live TP sleeve. After the INTL-only rollout, monitor `yes_lotto`, `yes_edge_5_plus`, and `no_mid`; US sleeves remain shadow-only.
 
 ---
 
@@ -136,14 +136,14 @@ Latest follow-up (Apr 18):
 |---|------|-----------------|------------------|--------|
 | W1 | **Reconcile live fills** | `python -m scripts.reconcile_live --fills` then `--fix-fills` | Seoul 4/17 positions need share count correction | CLEAN 2026-04-18 |
 | W2 | **Calibration flat count** | `calibration_flat_count` in ops_monitor, or check `bucket_calibration_state` for ratio < 3.0 | Degenerate flat probability distributions (Tokyo, Chengdu, Seoul were affected pre-S22) | MONITOR |
-| W3 | **Live TP SELL fires** | Hourly cron running. Check `v2_orders WHERE order_action='sell' AND mode='live'` | Confirm sell order → fill → position update chain works on live CLOB. YES lotto only. | WATCH: no TP-eligible live activation yet; current activated positions are NO and intentionally do not sell |
+| W3 | **Live TP SELL fires** | Hourly cron running. Check `v2_orders WHERE order_action='sell' AND mode='live'` | Confirm sell order → fill → position update chain works on live CLOB for INTL `yes_lotto`, `yes_edge_5_plus`, or `no_mid`. | WATCH: waiting for first eligible live activation after the INTL-only rollout |
 | W4 | **Retrain cycle outputs** | `reports/story21_candidate_vs_published_*.md` after each 6h cycle | Track blocked-city movement. Watch for cities stuck on stale models. | MONITOR |
 | W5 | **Istanbul quality** | `/edge-analysis` Istanbul segment, retrain cycle reports | Live sleeve is now PF 0.80 on 9 resolved dates; do not cut yet, but keep it under the Apr 22 governance gate. | WATCH |
 | W6 | **Taipei retained model** | Retrain cycle reports — check if Taipei publishes or stays retained | Still on old model. Constrained selector may be blocking updates. | WATCH |
 | W7 | **Post-S23 model accuracy** | `v2_signals` panel_gap column, `panel_gap_hard_block` / `panel_gap_shadow_warning` metrics | Model error should return to ±0.5°. Any hard block = investigate. | YELLOW: LA-heavy containment, Seoul shadow, Singapore outlier |
 | W8 | **Split-DB measurement-source hygiene** | `db_router.DB_PATHS`, ad hoc scripts, one-off sqlite commands | Any measurement query hitting `data/weather_trading.db` for `v2_signal_blocks` or `panel_gap` is stale and should be corrected. | WATCH |
 | W9 | **Live-city roster hold review** | Apr 22 scorecard | Keep current 10 until per-city evidence clears decision thresholds; no churn on the current sample. | HOLD |
-| W10 | **First live TP SELL fire** | `v2_orders` where `mode='live' AND order_action='SELL'` | Need one real tracked SELL lifecycle before closing M3. Interpret warnings only against TP-eligible YES-lotto activations, not NO positions. | WATCH |
+| W10 | **First live TP SELL fire** | `v2_orders` where `mode='live' AND order_action='SELL'` | Need one real tracked SELL lifecycle before closing M3. Interpret warnings only against TP-eligible INTL `yes_lotto`, `yes_edge_5_plus`, or `no_mid` activations. | WATCH |
 | W11 | **Story 23 temp daily validator** | `uv run python -m scripts.story23_daily_validation` or `logs/story23_validation.log` | Daily PASS/WARN/CRITICAL for model_biases integrity, live panel-gap impact, and TP validation. Explicitly remove after Story 23 sign-off. | WARN 2026-04-18 |
 
 ---
@@ -164,7 +164,7 @@ PF path notes:
 2. **Live sleeve PF 1.87** (108 trades, $2.5K bankroll). Broad dry PF ~1.50. Both above 1.5 target.
 3. **Lead-horizon review changes the diagnosis, not the immediate live set.** INTL D-1 remains positive, US D-1 is the weak and market-dominated sleeve, and D-2 looks strongest only in shadow. Keep live INTL-only.
 4. **Guard promotion and mid-tier kills remain gated.** Apr 19 / Apr 22 evidence thresholds unchanged.
-5. **NO positions hold to binary.** TP only for YES lotto. Running max guard is the NO exit mechanism (when promoted).
+5. **Live TP is INTL-only for now.** `yes_lotto`, `yes_edge_5_plus`, and `no_mid` can route tracked SELLs; US TP stays shadow-only and NO `no_core`/`no_expensive` still do not route live exits.
 
 ---
 
@@ -243,7 +243,7 @@ Status:
 |---|------|-----|--------|
 | H17 | **Slippage gate blocks passive limit orders** | Wide-spread orders now route to `PassiveLimit` instead of being rejected, and passive skip reasons reject locally without attempting order creation. | **DONE** |
 | H18 | **Auto-tier epoch filter + persistence** | `scripts/auto_tier` uses 30-day window mixing legacy+Strategy J data — gives wrong signals (Dallas PF 1.24 in 30d vs PF 0.08 post-epoch). Needs `market_date >= DRY_EPOCH_DATE` filter and `city_tier_state`/`tier_audit_log` tables for persistence. | TODO |
-| H19 | **Lotto trailing TP live (3x/15%/75%, YES only)** | Shadow-validated: 82 YES lottos, 17 activations (21%), hold PF 2.56 → TP PF 3.78 (+$771). `TP_EXECUTE_SELLS=true` flipped Apr 17. GTC limit sells at best_bid. 75% take, 25% holdback on binary. NO excluded (-$862). H2 plumbing verified (1 dry SELL filled e2e). | **LIVE** (Apr 17) |
+| H19 | **Tracked trailing TP live (INTL eligible sleeves)** | Apr 17 shipped the initial `yes_lotto` live rollout and verified the tracked SELL path. Apr 18 widened INTL live TP to `yes_lotto`, `yes_edge_5_plus`, and `no_mid`. US TP remains shadow-only, and `no_core` / `no_expensive` still do not route live exits. | **LIVE** (Apr 17 initial, Apr 18 widened) |
 | H20 | **Remove sigma from sizing overlay** | Sigma double-counts uncertainty: once in probability (correct, Brier -2.4%) and again in sizing (redundant, costs +$1,176 P&L). `_sizing_multiplier()` now keeps sigma out of position sizing while preserving sigma in `model_server.predict()` and isotonic calibration. | DONE (validated Apr 17) |
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |
 | H2 | **TP sell order tracking** | TP exits are now persisted as tracked SELL orders with `order_action` / `source_position_id` / `exit_reason`, incremental SELL fill handling, and restart-aware SELL reconcile in `v2/main.py`. Required plumbing for H19 is now in place. | DONE (validated Apr 17) |
