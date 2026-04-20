@@ -136,19 +136,19 @@ TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "true").lower() == "tru
 
 # H19: segment gate for TP exits. Dry mode uses this set directly; live mode
 # also requires the position city to be INTL (celsius) inside PositionManager.
-# Apr 18 TP sweep results:
-#   yes_lotto 4.0x: +$1,265 delta, PF 2.28→6.65 (already enabled)
-#   yes_edge_5_plus 2.0x: +$108 delta, PF 1.04→1.24 (enabled Apr 18)
-#   no_mid 1.05x: +$346 delta, PF 0.94→1.17, Sharpe -0.50→1.05 (enabled Apr 18)
-#   no_expensive: $0 delta (TP not beneficial — no activations)
-#   no_core: insufficient data (17 positions)
+# BBO-corrected sweep Apr 19 (bid/ask fills + entry-time path anchoring):
+#   yes_lotto 4.0x: +$1,273 delta, PF 2.35→6.15 (upgraded from 3x)
+#   yes_edge_5_plus 2.0x: +$108 delta, PF 1.04→1.24 (unchanged)
+#   no_mid 1.05x: -$327 delta on 315 positions — DISABLED (spread at exit consumes gain)
+#   no_expensive 1.2x: -$542 delta on 547 positions — DISABLED
+#   no_core 1.5x: $0 delta (disabled, insufficient edge to justify)
 TP_SHADOW_EXECUTE_ENABLED = os.environ.get("V2_TP_SHADOW_EXECUTE_ENABLED", "true").lower() == "true"
 TP_SHADOW_EXECUTE_SEGMENTS = _env_csv_set(
     "V2_TP_SHADOW_EXECUTE_SEGMENTS",
-    "yes_lotto,yes_lotto_tail,yes_edge_5_plus,no_mid",
+    "yes_lotto,yes_lotto_tail,yes_edge_5_plus",
 )
-# Safety: warn if NO expensive/core segments are configured (TP destroys value there)
-_NO_HARMFUL_SEGMENTS = {"no_core", "no_expensive", "safety"}
+# Safety: warn if any NO segments are configured (TP destroys value on all NO segments)
+_NO_HARMFUL_SEGMENTS = {"no_core", "no_mid", "no_expensive", "safety"}
 if TP_SHADOW_EXECUTE_SEGMENTS & _NO_HARMFUL_SEGMENTS:
     import logging as _log
 

@@ -76,7 +76,7 @@ def get_lead(lead_hours: int | None) -> str:
 
 
 def simulate_tp(
-    price_path: list[tuple[str, float]],
+    price_path: list[tuple[str, float, float]],
     entry_price: float,
     side: str,
     activation_mult: float,
@@ -88,7 +88,9 @@ def simulate_tp(
     """Simulate trailing TP on a price path.
 
     Args:
-        price_path: list of (timestamp, yes_price) tuples, sorted by time
+        price_path: list of (timestamp, yes_bid, yes_ask) tuples, sorted by time.
+                    Snapshots use (ts, mid, mid). Activation tracks mid; exits fill at
+                    yes_bid (for YES) or 1 - yes_ask (for NO).
         entry_price: token-specific cost from DB (YES price for YES, NO cost for NO)
         side: 'YES' or 'NO'
         activation_mult: e.g., 1.2, 3.0
@@ -109,24 +111,27 @@ def simulate_tp(
     trail_peak = entry_price
     sell_price = None
 
-    for _ts, yes_price in price_path:
-        # Token price depends on side
+    for _ts, yes_bid, yes_ask in price_path:
+        yes_mid = (yes_bid + yes_ask) / 2
+        # Activation / peak tracking uses mid (reflects fair value)
         if side == "YES":
-            token_price = yes_price
+            token_mid = yes_mid
+            token_fill = yes_bid  # sell YES → fill at YES bid
         else:
-            token_price = 1.0 - yes_price  # NO token value
+            token_mid = 1.0 - yes_mid  # NO mid
+            token_fill = 1.0 - yes_ask  # sell NO → fill at NO bid = 1 - YES ask
 
         if not activated:
-            if token_price >= activation_price:
+            if token_mid >= activation_price:
                 activated = True
-                trail_peak = token_price
+                trail_peak = token_mid
         else:
-            if token_price > trail_peak:
-                trail_peak = token_price
+            if token_mid > trail_peak:
+                trail_peak = token_mid
 
             pullback_trigger = trail_peak * (1 - pullback)
-            if token_price <= pullback_trigger:
-                sell_price = token_price
+            if token_mid <= pullback_trigger:
+                sell_price = token_fill  # realistic fill at bid
                 break
 
     if not activated or sell_price is None:
@@ -164,25 +169,20 @@ def simulate_tp(
 
 
 def load_bbo_price_path(
-    conn_m, city: str, bucket: str, side: str, market_date: str
-) -> list[tuple[str, float]]:
+    conn_m, city: str, bucket: str, side: str, market_date: str, entry_ts: str = ""
+) -> list[tuple[str, float, float]]:
     """Load BBO price path for a position from bbo_history.
 
-    Returns list of (ts, yes_price) tuples sorted chronologically.
-    BBO stores YES-side and NO-side separately; we load YES-side BBO
-    and derive NO price as 1 - yes_price in the simulation.
+    Returns list of (ts, yes_bid, yes_ask) tuples sorted chronologically.
+    BBO stores YES-side and NO-side separately; we load YES-side BBO.
+    Activation/peak tracking uses mid=(bid+ask)/2; fills use bid (or 1-ask for NO).
+    entry_ts anchors the path start so pre-entry ticks are excluded.
     """
-    # For BBO, we always load YES-side data. The simulation handles
-    # side conversion (NO token = 1 - yes_price).
-    # BBO ts is ISO format with timezone. Market date window:
-    # positions are for a given market_date, BBO data spans the trading day.
-    # We use a wide window: the day before market_date through end of market_date + 1 day
-    # to capture all relevant price action.
-    ts_lo = f"{market_date}T00:00:00"
-    # Add one day for resolution window
-    year, month, day = int(market_date[:4]), int(market_date[5:7]), int(market_date[8:10])
     from datetime import date, timedelta
 
+    # Anchor path start to when position was opened (not midnight)
+    ts_lo = entry_ts if entry_ts else f"{market_date}T00:00:00"
+    year, month, day = int(market_date[:4]), int(market_date[5:7]), int(market_date[8:10])
     next_day = date(year, month, day) + timedelta(days=1)
     ts_hi = f"{next_day.isoformat()}T23:59:59"
 
@@ -195,7 +195,7 @@ def load_bbo_price_path(
         (city, bucket, ts_lo, ts_hi),
     ).fetchall()
 
-    # If no YES-side BBO, try NO-side and convert (yes_price = 1 - no_price)
+    # If no YES-side BBO, try NO-side and convert to YES-equivalent bid/ask
     if len(rows) < 5:
         no_rows = conn_m.execute(
             """SELECT ts, best_bid, best_ask FROM bbo_history
@@ -205,38 +205,37 @@ def load_bbo_price_path(
             (city, bucket, ts_lo, ts_hi),
         ).fetchall()
         if len(no_rows) > len(rows):
-            # Convert NO BBO to YES prices: yes_price = 1 - no_mid
+            # YES bid = 1 - NO ask,  YES ask = 1 - NO bid  (spread preserved)
             path = []
-            for ts, bid, ask in no_rows:
-                if bid is not None and ask is not None:
-                    no_mid = (bid + ask) / 2
-                    path.append((ts, 1.0 - no_mid))
-                elif bid is not None:
-                    path.append((ts, 1.0 - bid))
-                elif ask is not None:
-                    path.append((ts, 1.0 - ask))
+            for ts, no_bid, no_ask in no_rows:
+                if no_bid is not None and no_ask is not None:
+                    path.append((ts, 1.0 - no_ask, 1.0 - no_bid))
+                elif no_bid is not None:
+                    path.append((ts, 1.0 - no_bid, 1.0 - no_bid))
+                elif no_ask is not None:
+                    path.append((ts, 1.0 - no_ask, 1.0 - no_ask))
             return path
 
-    # Use mid price as the yes_price
+    # YES-side BBO: return (ts, bid, ask)
     path = []
     for ts, bid, ask in rows:
         if bid is not None and ask is not None:
-            mid = (bid + ask) / 2
-            path.append((ts, mid))
+            path.append((ts, bid, ask))
         elif bid is not None:
-            path.append((ts, bid))
+            path.append((ts, bid, bid))
         elif ask is not None:
-            path.append((ts, ask))
+            path.append((ts, ask, ask))
 
     return path
 
 
 def load_snapshot_price_path(
     conn_m, city: str, bucket: str, market_date: str
-) -> list[tuple[str, float]]:
+) -> list[tuple[str, float, float]]:
     """Fallback: load price path from market_snapshots.
 
-    Returns list of (ts, yes_price) tuples sorted chronologically.
+    Returns list of (ts, yes_bid, yes_ask) tuples. Snapshots have no spread,
+    so bid == ask == yes_price (no slippage applied on snapshot-sourced exits).
     """
     rows = conn_m.execute(
         """SELECT fetch_ts, yes_price FROM market_snapshots
@@ -245,14 +244,14 @@ def load_snapshot_price_path(
         (city, market_date, f"%{bucket}%"),
     ).fetchall()
 
-    return [(ts, yp) for ts, yp in rows if yp is not None]
+    return [(ts, yp, yp) for ts, yp in rows if yp is not None]
 
 
 def load_price_path(
-    conn_m, city: str, bucket: str, side: str, market_date: str
-) -> list[tuple[str, float]]:
+    conn_m, city: str, bucket: str, side: str, market_date: str, entry_ts: str = ""
+) -> list[tuple[str, float, float]]:
     """Load price path with BBO primary, snapshot fallback."""
-    path = load_bbo_price_path(conn_m, city, bucket, side, market_date)
+    path = load_bbo_price_path(conn_m, city, bucket, side, market_date, entry_ts)
     if len(path) >= 5:
         return path
     # Fallback to snapshots
@@ -271,7 +270,7 @@ def load_positions(conn_t, epoch: str) -> list[dict]:
         """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
                   p.entry_price, p.pnl, p.shares, p.cost_basis,
                   p.exit_strategy, p.clob_token_id, p.tp_activated,
-                  p.trail_peak, p.order_id
+                  p.trail_peak, p.order_id, p.created_at
            FROM v2_positions p
            WHERE p.mode = 'dry' AND p.status = 'closed' AND p.pnl IS NOT NULL
            AND p.market_date >= ?
@@ -298,6 +297,7 @@ def load_positions(conn_t, epoch: str) -> list[dict]:
                 "tp_activated": r[11],
                 "trail_peak": r[12],
                 "order_id": r[13],
+                "created_at": r[14] or "",
             }
         )
     return positions
@@ -578,8 +578,10 @@ def main(epoch: str = DEFAULT_EPOCH, output_dir: str = "reports"):
         if (i + 1) % 100 == 0:
             log.info("  Processing position %d/%d ...", i + 1, len(positions))
 
-        # Load price path
-        price_path = load_price_path(conn_m, p["city"], p["bucket"], p["side"], p["market_date"])
+        # Load price path anchored to position entry time
+        price_path = load_price_path(
+            conn_m, p["city"], p["bucket"], p["side"], p["market_date"], p["created_at"]
+        )
 
         if not price_path:
             n_no_path += 1

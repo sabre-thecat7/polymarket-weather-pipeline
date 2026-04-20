@@ -1,13 +1,13 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-18
-> Status: **LIVE** — $2.5K, 10 INTL cities held unchanged on Apr 18. Story 23 restarted and post-fix measurement integrity validated; live TP sells now target INTL `yes_lotto`, `yes_edge_5_plus`, and `no_mid`, with US TP still shadow-only.
+> Updated: 2026-04-19
+> Status: **LIVE** — $2.5K, 10 INTL cities. BBO-corrected TP sweep complete Apr 19.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
-> **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. INTL-only TP live for `yes_lotto` (3x/15%/75%), `yes_edge_5_plus` (2x/15%/75%), and `no_mid` (1.05x/15%/75%). US TP remains shadow-only.
+> **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. INTL-only TP live for `yes_lotto` (4x/15%/75%) and `yes_edge_5_plus` (2x/15%/75%). NO trailing TP disabled on all segments (BBO-corrected sweep: spread at fill consumes gain at every threshold). US TP shadow-only (US D-1 YES TP at 1.2x shows +$1,069 potential but N=33 — governed Apr 22).
 > **Live set (held Apr 18)**: Singapore 14%, Jakarta 12%, Taipei 12%, Sao Paulo 11%, Chongqing 10%, Seoul 10%, Chengdu 9%, Shenzhen 8%, Ankara 7%, Istanbul 7%.
-> **Validated this session**: post-restart health GO, execution PASS, collectors OK, live-fill reconcile clean, split-DB measurement source confirmed.
-> **Next**: Continue post-S23 monitoring, wait for first live TP SELL fire, Apr 19 guard OOS review, Apr 22 governance package including the formal live-city roster review.
+> **Dry PF baseline (post Apr 7)**: 1.22 on N=1,128. INTL D-1 YES: PF 2.32 (+$2,003). US D-1 YES drag: PF 0.47 (-$379). Path to 1.5 PF = suppress US + let corrected TP run.
+> **Validated this session**: BBO-corrected sweep (bid/ask fills + entry-time anchoring). no_mid TP confirmed harmful (-$327 at 1.05x). NO TP disabled across all segments and DB refreshed (165 dry/live + 60 legacy positions cleared). yes_lotto upgraded 3x→4x (+$369 additional delta).
 > **Key finding (Story 23)**: model_biases omitted from all 3 Redis paths caused OLS to skip pre-regression debiasing. Austin 29°F divergence. Live cost ~$126 on Apr 17.
 
 ---
@@ -40,8 +40,8 @@ Items 1-11 sustain PF ≥ 1.5. Items 12-19 are upside, optional protection, or l
 
 | # | Item | When | Status |
 |---|------|------|--------|
-| **1** | **Validate first real live TP SELL lifecycle end-to-end.** Current live TP sleeves are INTL-only: `yes_lotto`, `yes_edge_5_plus`, and `no_mid`. Continue monitoring — close after the first eligible activation produces order → fill → position update. | MONITOR | NON-BLOCKING |
-| **1b** | **TP activation sweep + config changes.** DONE Apr 18. Full sweep on 1,045 positions × 12 activations. Enabled: `yes_edge_5_plus` at 2.0x (+$108, PF 1.04→1.24), `no_mid` at 1.05x (+$346, PF 0.94→1.17). V2 restarted PID 37664. `no_expensive` and the analytical 85¢+ NO bucket were not enabled (zero benefit). | DONE | DONE |
+| **1** | **Monitor first live TP SELL at new config: yes_lotto 4x, yes_edge_5_plus 2x.** no_mid is disabled. Validate: activation fires → order submitted → fill → position updated to tp_hold. Close after first confirmed end-to-end cycle. | MONITOR | NON-BLOCKING |
+| **1b** | **TP activation sweep + config changes.** BBO-corrected sweep complete Apr 19 (bid/ask fills + entry-time anchoring). Results: yes_lotto upgraded 3x→4x (+$369 delta), no_mid **disabled** (-$327 at 1.05x — spread consumes gain), no_expensive/no_core disabled. 165+60 open NO positions DB-refreshed to NULL tp_activation. | DONE | DONE |
 | **2** | **Keep Story 23 post-fix monitoring running daily.** Model accuracy, panel-gap, post-fix P&L. Includes Singapore outlier review. | DAILY | RECURRING |
 | **3** | **Finish split-DB hygiene.** Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`. Stop reading stale monolith for `v2_signal_blocks` / `panel_gap`. | ~Apr 22 | NON-BLOCKING |
 | **4** | **Unify Redis serialization.** `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel so parity check becomes normal behavior, not a safety net. | ~Apr 22 | NON-BLOCKING |

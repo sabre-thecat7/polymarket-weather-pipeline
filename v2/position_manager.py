@@ -3,12 +3,12 @@
 Creates positions from filled orders. Assigns hybrid exit strategy based on
 segment classification. Resolves positions at binary outcome.
 
-Exit strategy (expanded 2026-03-26, H19 Apr 17, TP sweep Apr 18):
-  - yes_lotto: YES + <10¢ → trailing TP at 3x activation
+Exit strategy (expanded 2026-03-26, H19 Apr 17, TP sweep Apr 18, BBO-corrected Apr 19):
+  - yes_lotto: YES + <10¢ → trailing TP at 4x activation
   - yes_edge_5_plus: YES + edge ≥5% → trailing TP at 2.0x (sweep: PF 1.04→1.24)
-  - no_core: NO + 10-50¢ → trailing TP at 1.5x activation
-  - no_mid: NO + 50-70¢ → trailing TP at 1.05x (sweep: PF 0.94→1.17)
-  - no_expensive: NO + 70¢+ → trailing TP at 1.2x (not beneficial — zero activations)
+  - no_core: NO + 10-50¢ → hold (BBO-corrected sweep: $0 delta, spread consumes gain)
+  - no_mid: NO + 50-70¢ → hold (BBO-corrected sweep: -$327 delta at live 1.05x — disabled)
+  - no_expensive: NO + 70¢+ → hold (BBO-corrected sweep: -$542 delta at 1.2x — disabled)
   - hold: everything else → hold to binary resolution ($1 or $0)
 
 Compounding handled separately (Story 16).
@@ -74,21 +74,19 @@ EXIT_RULES = {
         0.75,
     ),  # YES + edge ≥5% — 2.0x optimal (sweep: PF 1.04→1.24, Sharpe 0.22→1.25, +$108 delta on 47 positions)
     "yes_lotto": (
-        3.0,
+        4.0,
         0.15,
         0.75,
-    ),  # YES + lotto <10¢ — 3x activation (was 8x, 96% hit 3x intraday)
-    "no_core": (1.5, 0.15, 0.75),  # NO + core 10-50¢
-    "no_mid": (
-        1.05,
-        0.15,
-        0.75,
-    ),  # NO + mid 50-70¢ — 1.05x optimal (sweep: PF 0.94→1.17, +$346 delta on 287 positions)
-    "no_expensive": (
-        1.2,
-        0.15,
-        0.75,
-    ),  # NO + expensive 70¢+ — TP not beneficial (zero activations in sweep)
+    ),  # YES + lotto <10¢ — 4x optimal (BBO-corrected sweep: +$1,273 delta, PF 2.35→6.15; 3x gave $904)
+    # NO segments: all held to binary resolution. BBO-corrected sweep (Apr 19) shows spread at
+    # exit consumes the entire theoretical gain at every activation threshold:
+    #   no_core 1.5x: $0 delta (18 positions — neutral, but threshold prevents activation)
+    #   no_mid  1.05x: -$327 delta on 315 positions (was live — disabled Apr 19)
+    #   no_expensive 1.2x: -$542 delta on 547 positions (disabled Apr 19)
+    # Entries kept so existing DB positions keep their exit_strategy label but tp_activation is NULL.
+    "no_core": (None, 0.15, 0.75),
+    "no_mid": (None, 0.15, 0.75),
+    "no_expensive": (None, 0.15, 0.75),
     # Safety fallback: conservative TP for any position that bypasses primary segments.
     # Should never fire under normal operation (MIN_EDGE=5% prevents the gap case).
     # Dead-man's switch: if it fires, something unexpected happened — still protected.
@@ -213,7 +211,8 @@ class PositionManager:
         Live TP execution is limited to INTL cities only. Dry/shadow uses the
         segment gate across all regions.
 
-        Enabled segments (Apr 18): yes_lotto, yes_lotto_tail, yes_edge_5_plus, no_mid.
+        Enabled segments (Apr 19): yes_lotto, yes_lotto_tail, yes_edge_5_plus.
+        NO segments disabled (BBO-corrected sweep shows spread destroys gain).
         TP_EXECUTE_SELLS is the master kill switch for both modes.
         """
         from v2 import config as v2cfg
