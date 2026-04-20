@@ -14,17 +14,23 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
 
     cfg = _reload_v2_config()
 
+    # Apr 19: expanded to 15 cities, reweighted by post-epoch non-lotto Sharpe
     expected = {
-        "Singapore": 0.14,
-        "Jakarta": 0.12,
-        "Taipei": 0.12,
-        "Sao Paulo": 0.11,
-        "Chongqing": 0.10,
-        "Seoul": 0.10,
-        "Chengdu": 0.09,
-        "Shenzhen": 0.08,
-        "Ankara": 0.07,
-        "Istanbul": 0.07,
+        "Chongqing": 0.14,
+        "Sao Paulo": 0.10,
+        "Singapore": 0.09,
+        "Jakarta": 0.09,
+        "Paris": 0.08,
+        "Shanghai": 0.07,
+        "Munich": 0.07,
+        "Seoul": 0.06,
+        "Tel Aviv": 0.06,
+        "Taipei": 0.05,
+        "Milan": 0.05,
+        "Ankara": 0.05,
+        "Chengdu": 0.04,
+        "Istanbul": 0.03,
+        "Shenzhen": 0.02,
     }
     assert cfg.V2_LIVE_CITIES == set(expected)
     assert cfg.V2_LIVE_ALLOCATIONS == expected
