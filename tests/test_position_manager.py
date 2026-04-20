@@ -37,12 +37,12 @@ class TestExitStrategyAssignment:
         seg = classify_exit_segment("YES", edge=0.15, price=0.25, bucket="14°C")
         assert seg == "yes_edge_5_plus"
 
-    # YES + lotto (<10¢, any bucket) → trail 8x
+    # YES + lotto (<10¢, any bucket) → trail 4x
     def test_yes_lotto(self):
         seg = classify_exit_segment("YES", edge=0.15, price=0.04, bucket="≥50")
         assert seg == "yes_lotto"
         cfg = get_exit_config(seg)
-        assert cfg["tp_activation"] == 3.0  # Changed from 8x: 96% hit 3x intraday
+        assert cfg["tp_activation"] == 4.0  # BBO-corrected sweep Apr 19: 4x optimal (+$1,273 delta)
 
     def test_yes_lotto_celsius(self):
         seg = classify_exit_segment("YES", edge=0.20, price=0.03, bucket="≤9°C")
@@ -58,33 +58,33 @@ class TestExitStrategyAssignment:
         seg = classify_exit_segment("YES", edge=0.07, price=0.05, bucket="10°C")
         assert seg == "yes_lotto"
 
-    # NO + core → trail 1.5x
+    # NO + core → hold (tp_activation=None, BBO sweep: $0 delta)
     def test_no_core(self):
         seg = classify_exit_segment("NO", edge=-0.08, price=0.35, bucket="42-43")
         assert seg == "no_core"
         cfg = get_exit_config(seg)
-        assert cfg["tp_activation"] == 1.5
+        assert cfg["tp_activation"] is None  # Disabled Apr 19: BBO spread consumes gain
 
-    # NO + mid (50-70¢) → trail 1.05x
+    # NO + mid (50-70¢) → hold (tp_activation=None, BBO sweep: -$327 delta)
     def test_no_mid(self):
-        """NO mid 50-70¢ → no_mid."""
+        """NO mid 50-70¢ → no_mid (TP disabled)."""
         seg = classify_exit_segment("NO", edge=-0.05, price=0.65, bucket="56-57")
         assert seg == "no_mid"
         cfg = get_exit_config(seg)
-        assert cfg["tp_activation"] == 1.05
+        assert cfg["tp_activation"] is None  # Disabled Apr 19: BBO-corrected sweep negative
 
     def test_no_mid_boundary(self):
         """NO at exactly 50¢ → no_mid (≥0.50, <0.70)."""
         seg = classify_exit_segment("NO", edge=-0.05, price=0.50, bucket="42-43")
         assert seg == "no_mid"
 
-    # NO + expensive (≥70¢) → trail 1.2x
+    # NO + expensive (≥70¢) → hold (tp_activation=None, BBO sweep: -$542 delta)
     def test_no_expensive(self):
-        """NO expensive ≥70¢ → no_expensive."""
+        """NO expensive ≥70¢ → no_expensive (TP disabled)."""
         seg = classify_exit_segment("NO", edge=-0.05, price=0.75, bucket="56-57")
         assert seg == "no_expensive"
         cfg = get_exit_config(seg)
-        assert cfg["tp_activation"] == 1.2
+        assert cfg["tp_activation"] is None  # Disabled Apr 19: BBO-corrected sweep negative
 
     def test_no_expensive_boundary(self):
         """NO at exactly 70¢ → no_expensive (≥0.70)."""
@@ -392,7 +392,7 @@ class TestTPConfigRefresh:
             pm = PositionManager(mode="live")
             updated = pm.refresh_open_tp_configs()
 
-        assert updated == 2
+        assert updated == 3  # All 3 positions get refreshed with new config
 
         conn = sqlite3.connect(db_path)
         refreshed = conn.execute(
@@ -401,9 +401,9 @@ class TestTPConfigRefresh:
         conn.close()
 
         assert refreshed == [
-            (1, "yes_edge_5_plus", 2.0),
-            (2, "no_mid", 1.05),
-            (3, "no_expensive", 1.2),
+            (1, "yes_edge_5_plus", 2.0),  # YES: activation stays 2.0x
+            (2, "no_mid", None),  # NO mid: TP disabled (was 1.05, now None)
+            (3, "no_expensive", None),  # NO expensive: TP disabled (was 1.2, now None)
         ]
 
 
@@ -465,7 +465,7 @@ class TestH19ShadowRollout:
                 100.0,
                 4.0,
                 exit_strategy,
-                3.0,
+                4.0,  # yes_lotto activation (BBO-corrected Apr 19)
                 0.15,
                 0.75,
                 0.18,
@@ -606,8 +606,8 @@ class TestH19ShadowRollout:
         assert result is None
         submitter.assert_not_called()
 
-    def test_live_intl_no_mid_gets_tp_sell(self, tmp_path):
-        """Live INTL no_mid should submit tracked exit when TP triggers."""
+    def test_live_intl_no_mid_stays_shadow_after_disable(self, tmp_path):
+        """Live INTL no_mid should NOT submit exit — TP disabled Apr 19 (BBO sweep negative)."""
         db_path = tmp_path / "h19_live_intl_no_mid.db"
         self._init_trailing_db_with_mode(
             db_path,
@@ -615,7 +615,7 @@ class TestH19ShadowRollout:
             "live",
             side="NO",
             entry_price=0.64,
-            tp_activation=1.05,
+            tp_activation=None,  # Disabled: tp_activation=None
             trail_peak=0.74,
         )
 
@@ -628,9 +628,8 @@ class TestH19ShadowRollout:
             pm.set_exit_order_submitter(submitter)
             result = pm.check_single_trailing(1, 0.40)
 
-        assert result is not None
-        assert result["exit_order_submitted"] is True
-        submitter.assert_called_once()
+        assert result is None  # No activation when tp_activation is None
+        submitter.assert_not_called()
 
     def test_live_yes_lotto_gets_tp_sell(self, tmp_path):
         """Live YES lotto should submit tracked exit when TP triggers."""
