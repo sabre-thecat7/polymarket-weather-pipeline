@@ -97,20 +97,27 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
 # Apr 15 Story 11 follow-through: the default live set is now the post-epoch
-# recommendation, weighted toward the current INTL winners instead of the old
-# equal-weight 10-city book.
+# Apr 19: expanded 10→15 cities. Weights proportional to post-epoch non-lotto
+# Sharpe (12+ dates, non-lotto filter). Fixed floors for lotto-only engines
+# (Taipei, Ankara) and borderline keep (Chengdu). New adds: Paris, Shanghai,
+# Munich, Tel Aviv, Milan — all pass non-lotto PF>1.2 + Sharpe>3.9 gate.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
 _DEFAULT_LIVE_ALLOCATIONS = {
-    "Singapore": 0.14,  # PF 4.42, Sharpe 9.4 — top non-lotto
-    "Jakarta": 0.12,  # PF 3.61, Sharpe 9.5 — added Apr 17
-    "Taipei": 0.12,  # PF 1.99, Sharpe 9.4 — lotto engine
-    "Sao Paulo": 0.11,  # PF 2.18, Sharpe 8.4
-    "Chongqing": 0.10,  # PF 2.24, Sharpe 7.0 — added Apr 17
-    "Seoul": 0.10,  # PF 1.81, Sharpe 6.1
-    "Chengdu": 0.09,  # PF 1.71, Sharpe 6.3 — added Apr 17
-    "Shenzhen": 0.08,  # PF 1.56, Sharpe 3.5
-    "Ankara": 0.07,  # PF 1.34, Sharpe 4.4
-    "Istanbul": 0.07,  # PF 1.29, Sharpe 3.6
+    "Chongqing": 0.14,  # PF 2.27, Sharpe 9.8 — non-lotto #1
+    "Sao Paulo": 0.10,  # PF 1.83, Sharpe 7.4
+    "Singapore": 0.09,  # PF 2.18, Sharpe 6.5
+    "Jakarta": 0.09,  # PF 2.13, Sharpe 6.3
+    "Paris": 0.08,  # PF 2.12, Sharpe 5.7 — added Apr 19
+    "Shanghai": 0.07,  # PF 1.32, Sharpe 5.2 — added Apr 19
+    "Munich": 0.07,  # PF 1.38, Sharpe 4.6 — added Apr 19
+    "Seoul": 0.06,  # PF 1.20, Sharpe 4.5
+    "Tel Aviv": 0.06,  # PF 1.33, Sharpe 3.9 — added Apr 19
+    "Taipei": 0.05,  # PF 1.01, Sharpe 0.2 — lotto engine only
+    "Milan": 0.05,  # PF 1.23, Sharpe 3.9 — added Apr 19
+    "Ankara": 0.05,  # PF 1.01, Sharpe 0.1 — lotto engine only
+    "Istanbul": 0.03,  # PF 1.15, Sharpe 2.0
+    "Chengdu": 0.04,  # PF 0.99, Sharpe -0.3 — borderline keep, minimal weight
+    "Shenzhen": 0.02,  # PF 1.08, Sharpe 0.8 — very low non-lotto Sharpe
 }
 _DEFAULT_LIVE_CITIES = set(_DEFAULT_LIVE_ALLOCATIONS)
 V2_LIVE_CITIES: set[str] = (
