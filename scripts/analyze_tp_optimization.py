@@ -89,7 +89,7 @@ def simulate_tp(
 
     Args:
         price_path: list of (timestamp, yes_price) tuples, sorted by time
-        entry_price: original entry price from DB (YES token price for both sides)
+        entry_price: token-specific cost from DB (YES price for YES, NO cost for NO)
         side: 'YES' or 'NO'
         activation_mult: e.g., 1.2, 3.0
         pullback: fraction (0.15 = 15%)
@@ -100,17 +100,13 @@ def simulate_tp(
     Returns:
         dict with: activated, sold, sell_price, tp_pnl, hold_pnl, delta
     """
-    # entry_price from DB is always the YES token price.
-    # For YES positions: token cost = entry_price (we bought YES tokens)
-    # For NO positions: token cost = 1 - entry_price (we bought NO tokens)
-    if side == "YES":
-        entry_cost = entry_price
-    else:
-        entry_cost = 1.0 - entry_price
-
-    activation_price = entry_cost * activation_mult
+    # entry_price from DB is TOKEN-SPECIFIC cost:
+    #   YES positions: entry_price = YES token price (what we paid)
+    #   NO positions: entry_price = NO token cost = 1 - YES price (what we paid)
+    # No conversion needed — DB already stores the correct cost basis.
+    activation_price = entry_price * activation_mult
     activated = False
-    trail_peak = entry_cost
+    trail_peak = entry_price
     sell_price = None
 
     for _ts, yes_price in price_path:
@@ -148,7 +144,7 @@ def simulate_tp(
     sell_shares = shares * take_pct
     hold_shares = shares * (1 - take_pct)
 
-    sell_pnl = (sell_price - entry_cost) * sell_shares
+    sell_pnl = (sell_price - entry_price) * sell_shares
     per_share_binary = actual_pnl / shares if shares > 0 else 0
     hold_remainder_pnl = per_share_binary * hold_shares
 
