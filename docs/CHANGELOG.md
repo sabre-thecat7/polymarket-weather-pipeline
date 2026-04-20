@@ -4,6 +4,58 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-20] — TP Runtime Cleanup + D-1 Filter Promotion
+
+### TP runtime / state cleanup
+- `v2/position_manager.py`: `refresh_open_tp_configs()` now clears stale `tp_activated` and `trail_peak` state whenever the current segment resolves to `tp_activation=None`. This closes the Apr 20 drift where disabled NO sleeves could stay visually armed after the Apr 19 NO TP disable.
+- `v2/position_manager.py`: newly created disabled NO TP sleeves now start with `trail_peak=NULL` instead of carrying a synthetic trailing state.
+
+### D-1 signal governance
+- `v2/signal_engine.py`: promoted `xgb_disagree` back to an active INTL OLS NO block for the D-1 baseline book at the existing `INTL_OLS_NO_XGB_CONFIRM_EDGE=-0.03` threshold.
+- `v2/signal_engine.py`: promoted `edge_15pct` to an active D-1 block. Signals with `abs(edge) > 15%` are now blocked before OMS dispatch; panel-gap hard block still takes precedence when both would apply.
+- `v2/signal_engine.py`: restored explicit fail-open accounting when XGB confirmation is configured but unavailable for a D-1 NO decision.
+- `no_70_85c` remains dropped and `cqr_caution` remains shadow-only pending more data.
+
+### Ops / docs alignment
+- `docs/TODO.md` and `docs/STORIES.md`: active posture notes now reflect the current 15-city INTL weighted live roster from `v2/config.py`, rather than the older 10-city hold note.
+- Restarted `com.polymarket.v2` through launchd on Apr 20 so the TP runtime cleanup and D-1 filter promotions are live on the running process. The PID rolled from `20142` to `16100` and exactly one `v2.main` process remained.
+- Post-restart validation was green: `uv run python -m scripts.health_check --post-restart` -> GO, `uv run python -m scripts.validate_v2_execution --hours 24` -> PASS, `uv run python -m scripts.validate_v2_collectors --hours 48 --check` -> OK, `uv run python -m scripts.story23_daily_validation` -> PASS, and `/Users/sabre/polymarket/.venv/bin/python -m scripts.reconcile_live --fills` -> PASS.
+- `uv run python -m scripts.post_restart_gate` returned one non-blocking WARN in `ops_metrics_snapshot`: DB committed cash still differs from the CLOB view by `$53.70`. This remains a monitor item for the next cycle.
+
+### Tests
+- Focused regression: `tests/test_position_manager.py` and `tests/test_v2.py` updated and passing (147 tests).
+
+---
+
+## [2026-04-19] — Onboard 6 New International Cities
+
+### New cities added (all °C, 11 buckets, 1°C resolution)
+- **Cape Town** (FACT, ZA) — Southern hemisphere, 20-bucket range, ICAO FACT
+- **Guangzhou** (ZGGG, CN) — China °C, 11 buckets, subtropical
+- **Jeddah** (OEJN, SA) — Saudi Arabia, hot desert, 15 buckets, highly predictable
+- **Karachi** (OPKC, PK) — Pakistan, 7 buckets, hot/arid
+- **Lagos** (DNMM, NG) — Nigeria, tropical, 5 buckets, highest avg volume ($1,684)
+- **Manila** (RPLL, PH) — Philippines, tropical, 5 buckets
+
+### Config changes
+- `config.py`: Added 6 city entries to CITIES (9 global NWP models each)
+- `config.py`: Added to CITY_ALLOCATIONS at T4 (0.01 each), rebalanced from kill candidates (London 0.04→0.02, Paris 0.04→0.02, Miami 0.02→0.01, Chicago 0.02→0.01)
+- `config.py`: Added WU_COUNTRY_CODES for all 6 stations
+- `config.py`: Added to HEMISPHERE (Cape Town → SH, rest → NH)
+- Total cities: 44 → 50, allocations sum = 1.0000
+
+### Backfills triggered
+- ERA5 climatology (65 years, 1960-2024)
+- NWP forecasts (90-day Previous Runs API)
+- WU daily temps (90 days)
+- Atmospheric features (shortwave, sunshine, precip, gusts, ET0)
+
+### WU resolution verified
+- All 6 ICAO stations return valid WU historical observations
+- Cape Town 17°C, Guangzhou 30°C, Jeddah 41°C, Karachi 33°C, Lagos 34°C, Manila 35°C (Apr 18)
+
+---
+
 ## [2026-04-18b] — TP Activation Sweep + yes_edge_5_plus + no_mid Live
 
 ### TP activation sweep (all segments)

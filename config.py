@@ -1080,6 +1080,133 @@ CITIES = {
         "trade_enabled": True,  # onboarded 2026-04-07, T4
         "stations": {},
     },
+    # New cities (2026-04-19)
+    "Cape Town": {
+        "lat": -33.96,
+        "lon": 18.60,
+        "tz": "Africa/Johannesburg",
+        "temperature_unit": "celsius",
+        "primary_station": "FACT",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-19, T4
+        "stations": {},
+    },
+    "Guangzhou": {
+        "lat": 23.39,
+        "lon": 113.30,
+        "tz": "Asia/Shanghai",
+        "temperature_unit": "celsius",
+        "primary_station": "ZGGG",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-19, T4
+        "stations": {},
+    },
+    "Jeddah": {
+        "lat": 21.68,
+        "lon": 39.16,
+        "tz": "Asia/Riyadh",
+        "temperature_unit": "celsius",
+        "primary_station": "OEJN",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-19, T4
+        "stations": {},
+    },
+    "Karachi": {
+        "lat": 24.91,
+        "lon": 67.16,
+        "tz": "Asia/Karachi",
+        "temperature_unit": "celsius",
+        "primary_station": "OPKC",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-19, T4
+        "stations": {},
+    },
+    "Lagos": {
+        "lat": 6.58,
+        "lon": 3.32,
+        "tz": "Africa/Lagos",
+        "temperature_unit": "celsius",
+        "primary_station": "DNMM",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-19, T4
+        "stations": {},
+    },
+    "Manila": {
+        "lat": 14.51,
+        "lon": 121.02,
+        "tz": "Asia/Manila",
+        "temperature_unit": "celsius",
+        "primary_station": "RPLL",
+        "nwp_models": [
+            "gfs_seamless",
+            "ecmwf_ifs025",
+            "icon_seamless",
+            "gem_seamless",
+            "ukmo_seamless",
+            "jma_seamless",
+            "kma_seamless",
+            "cma_grapes_global",
+            "arpege_seamless",
+        ],
+        "bias_direction": "unknown",
+        "trade_enabled": True,  # onboarded 2026-04-19, T4
+        "stations": {},
+    },
 }
 
 # Backward-compatible: KLGA coordinates and flat STATIONS dict
@@ -1188,17 +1315,17 @@ CITY_ALLOCATIONS = {
     # Trimmed losing cities (London, Paris, Miami, Chicago, Munich) and Singapore.
     # T2 — High conviction
     "Shanghai": 0.06,  # PF 5.33, +$423 V2 P&L
-    "London": 0.04,  # PF 0.15 — kill candidate, trimmed from 0.05
-    "Paris": 0.04,  # PF 0.29 — kill candidate, trimmed from 0.05
+    "London": 0.02,  # PF 0.15 — kill candidate, trimmed for new cities
+    "Paris": 0.02,  # PF 0.29 — kill candidate, trimmed for new cities
     "Dallas": 0.05,  # PF 3.13, +$246 V2 P&L
     "NYC": 0.05,  # PF 1.43, +$134 V2 P&L
     # T3 — Standard
     "Hong Kong": 0.04,  # PF 4.48, +$264 V2 P&L
     "Toronto": 0.03,  # PF 2.23, +$142 V2 P&L
-    "Chicago": 0.02,  # PF 0.60, trimmed from 0.03
+    "Chicago": 0.01,  # PF 0.60, trimmed for new cities
     "Munich": 0.02,  # PF 0.54, trimmed from 0.03
     "Tel Aviv": 0.03,  # PF 2.94, +$80 V2 P&L
-    "Miami": 0.02,  # PF 0.18 — kill candidate, trimmed from 0.03
+    "Miami": 0.01,  # PF 0.18 — kill candidate, trimmed for new cities
     "Istanbul": 0.03,  # 100% backtest HR, 12 models, T3
     "Mexico City": 0.03,  # 100% backtest HR, 11 models, T3
     "Moscow": 0.03,  # 100% backtest HR, 12 models, T3 — new 2026-03-30
@@ -1225,8 +1352,8 @@ CITY_ALLOCATIONS = {
     "Chongqing": 0.02,
     "Shenzhen": 0.02,
     "Wuhan": 0.02,
-    "Singapore": 0.005,  # PF -10%, near-kill
-    "Atlanta": 0.005,  # watchlist, near-kill
+    "Singapore": 0.005,  # PF -10%, near-kill — no change
+    "Atlanta": 0.005,  # watchlist, near-kill — no change
     # New cities (2026-04-07)
     "Amsterdam": 0.01,  # new INTL, T4, onboarded 2026-04-07
     "Busan": 0.01,  # new INTL, T4, onboarded 2026-04-07
@@ -1234,6 +1361,13 @@ CITY_ALLOCATIONS = {
     "Jakarta": 0.01,  # new INTL, T4, onboarded 2026-04-07
     "Kuala Lumpur": 0.01,  # new INTL, T4, onboarded 2026-04-07
     "Panama City": 0.01,  # new INTL, T4, onboarded 2026-04-07
+    # New cities (2026-04-19)
+    "Cape Town": 0.01,  # new INTL, T4, onboarded 2026-04-19
+    "Guangzhou": 0.01,  # new INTL, T4, onboarded 2026-04-19
+    "Jeddah": 0.01,  # new INTL, T4, onboarded 2026-04-19
+    "Karachi": 0.01,  # new INTL, T4, onboarded 2026-04-19
+    "Lagos": 0.01,  # new INTL, T4, onboarded 2026-04-19
+    "Manila": 0.01,  # new INTL, T4, onboarded 2026-04-19
 }
 
 # ── Hemisphere classification (seasonal bias correction) ─────────
@@ -1279,8 +1413,13 @@ HEMISPHERE = {
         "Helsinki",
         "Kuala Lumpur",
         "Panama City",
+        "Guangzhou",
+        "Jeddah",
+        "Karachi",
+        "Lagos",
+        "Manila",
     ],
-    "SH": ["Buenos Aires", "Jakarta", "Sao Paulo", "Wellington"],
+    "SH": ["Buenos Aires", "Cape Town", "Jakarta", "Sao Paulo", "Wellington"],
     "EQ": ["Singapore"],
 }
 # Derived lookup: city → hemisphere
@@ -1349,6 +1488,13 @@ WU_COUNTRY_CODES = {
     "WIII": "ID",  # Jakarta Soekarno-Hatta
     "WMKK": "MY",  # Kuala Lumpur KLIA
     "MPTO": "PA",  # Panama City Tocumen
+    # New cities (2026-04-19)
+    "FACT": "ZA",  # Cape Town International
+    "ZGGG": "CN",  # Guangzhou Baiyun
+    "OEJN": "SA",  # Jeddah King Abdulaziz
+    "OPKC": "PK",  # Karachi Jinnah
+    "DNMM": "NG",  # Lagos Murtala Muhammed
+    "RPLL": "PH",  # Manila Ninoy Aquino
 }
 
 
