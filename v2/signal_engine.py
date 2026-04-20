@@ -271,6 +271,7 @@ class SignalEngine:
             "prediction_failures": 0,
             "guardrail_divergence_block": 0,
             "guardrail_xgb_disagree_block": 0,
+            "edge_15pct_block": 0,
             "guardrail_fail_open": 0,
             "morning_reval_positions": 0,
             "morning_reval_flagged": 0,
@@ -438,7 +439,7 @@ class SignalEngine:
                 level,
                 "Signal cycle: city=%s trigger=%s cities=%d/%d signals=%d "
                 "forecast_miss=%d market_miss=%d model_miss=%d budget_cap=%d no_edge=%d "
-                "guard_div_block=%d guard_xgb_block=%d guard_fail_open=%d "
+                "guard_div_block=%d guard_xgb_block=%d edge15_block=%d guard_fail_open=%d "
                 "morning_pos=%d morning_flagged=%d morning_block_add=%d morning_fail_open=%d",
                 city,
                 event_type,
@@ -452,6 +453,7 @@ class SignalEngine:
                 m["no_edge"],
                 m["guardrail_divergence_block"],
                 m["guardrail_xgb_disagree_block"],
+                m["edge_15pct_block"],
                 m["guardrail_fail_open"],
                 m["morning_reval_positions"],
                 m["morning_reval_flagged"],
@@ -1402,6 +1404,8 @@ class SignalEngine:
             our_prob = prediction["bucket_probs"].get(b["label"], 0.0)
             mkt_prob = b["yes_price"]
             edge = our_prob - mkt_prob
+            xgb_confirmed_state = None
+            xgb_disagree_state = None
 
             # P1: Skip resolved/illiquid markets
             if mkt_prob <= _RESOLVED_MKT_FLOOR or mkt_prob >= _RESOLVED_MKT_CEIL:
@@ -1458,26 +1462,47 @@ class SignalEngine:
                 )
                 continue
 
-            # Story 14 P0-b: XGB NO confirmation — DEMOTED to shadow-only (Apr 18).
-            # Analysis on 666 positions showed blocked group P&L = +$40 (p=0.81,
-            # indistinguishable from zero). Divergence guard (P0-a) stays active.
-            # Shadow telemetry: log xgb_edge + candidate thresholds for future review.
+            # Story 14 P0-b: Apr 20 governance restored XGB disagreement as an
+            # active D-1 INTL OLS NO block at the existing confirm threshold.
+            # Keep telemetry for stricter candidate thresholds that are still shadow-only.
             if side == "NO" and guardrail_mode and not xgb_shadow_expected:
                 if not xgb_fail_open_logged:
                     self._cycle_metrics["guardrail_fail_open"] += 1
                     xgb_fail_open_logged = True
             elif side == "NO" and guardrail_mode and xgb_shadow_expected:
                 xgb_prob = _xgb_bucket_probs.get(b["short"])
-                if xgb_prob is not None:
+                if xgb_prob is None:
+                    if v2cfg.INTL_OLS_NO_XGB_FAIL_OPEN and not xgb_fail_open_logged:
+                        self._cycle_metrics["guardrail_fail_open"] += 1
+                        xgb_fail_open_logged = True
+                        log.warning(
+                            "Guard fail-open: %s %s XGB shadow unavailable for current D-1 NO check",
+                            city,
+                            target_date,
+                        )
+                else:
                     xgb_edge = xgb_prob - mkt_prob
+                    xgb_disagree_state = 1 if xgb_edge >= v2cfg.INTL_OLS_NO_XGB_CONFIRM_EDGE else 0
+                    xgb_confirmed_state = 1 - xgb_disagree_state
                     # Shadow telemetry: would-block at current and candidate thresholds
                     would_block_current = xgb_edge >= v2cfg.INTL_OLS_NO_XGB_CONFIRM_EDGE
                     would_block_000 = xgb_edge >= 0.00
                     would_block_003 = xgb_edge >= 0.03
                     if would_block_current:
                         self._cycle_metrics["guardrail_xgb_disagree_block"] += 1
-                    # Log shadow block with telemetry (never hard-block)
-                    if would_block_current or would_block_000 or would_block_003:
+                        blocked_rows.append(
+                            {
+                                "bucket": b["short"],
+                                "side": side,
+                                "reason": "xgb_disagree",
+                                "mkt_prob": mkt_prob,
+                                "our_prob": our_prob,
+                                "xgb_prob": xgb_prob,
+                            }
+                        )
+                        continue
+                    # Keep telemetry for stricter candidate thresholds that are not active.
+                    if would_block_000 or would_block_003:
                         blocked_rows.append(
                             {
                                 "bucket": b["short"],
@@ -1509,6 +1534,21 @@ class SignalEngine:
                         "bucket": b["short"],
                         "side": side,
                         "reason": morning_block.get("reason", "morning_divergence"),
+                        "mkt_prob": mkt_prob,
+                        "our_prob": our_prob,
+                        "xgb_prob": None,
+                    }
+                )
+                continue
+
+            # Apr 20: promote the >15% edge shadow filter for the D-1 baseline book.
+            if not panel_gap_hard_blocked and lead_hours == 24 and abs(edge) > max_edge:
+                self._cycle_metrics["edge_15pct_block"] += 1
+                blocked_rows.append(
+                    {
+                        "bucket": b["short"],
+                        "side": side,
+                        "reason": "edge_15pct",
                         "mkt_prob": mkt_prob,
                         "our_prob": our_prob,
                         "xgb_prob": None,
@@ -1625,22 +1665,8 @@ class SignalEngine:
                     "panel_mean": panel_mean,
                     "likelihood_mean": likelihood_mean,
                     "panel_gap": panel_gap,
-                    "xgb_confirmed": (
-                        1
-                        if side == "NO"
-                        and guardrail_mode
-                        and xgb_shadow_expected
-                        and _xgb_bucket_probs.get(b["short"]) is not None
-                        else None
-                    ),
-                    "xgb_disagree": (
-                        0
-                        if side == "NO"
-                        and guardrail_mode
-                        and xgb_shadow_expected
-                        and _xgb_bucket_probs.get(b["short"]) is not None
-                        else None
-                    ),
+                    "xgb_confirmed": (xgb_confirmed_state if side == "NO" else None),
+                    "xgb_disagree": (xgb_disagree_state if side == "NO" else None),
                     "negative_weight_count": negative_weight_count,
                 }
             )

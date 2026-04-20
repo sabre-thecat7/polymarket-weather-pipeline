@@ -260,7 +260,8 @@ class PositionManager:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """SELECT id, city, bucket, side, entry_price, exit_strategy,
-                          tp_activation, tp_pullback, tp_take_pct
+                          tp_activation, tp_pullback, tp_take_pct,
+                          tp_activated, trail_peak
                    FROM v2_positions
                    WHERE status = 'open' AND mode = ?""",
                 [self.mode],
@@ -278,12 +279,22 @@ class PositionManager:
                 current_activation = pos["tp_activation"]
                 current_pullback = pos["tp_pullback"]
                 current_take_pct = pos["tp_take_pct"]
+                current_tp_activated = int(pos["tp_activated"] or 0)
+                current_trail_peak = pos["trail_peak"]
+                desired_tp_activated = (
+                    0 if desired_cfg["tp_activation"] is None else current_tp_activated
+                )
+                desired_trail_peak = (
+                    None if desired_cfg["tp_activation"] is None else current_trail_peak
+                )
 
                 if (
                     current_segment == desired_segment
                     and current_activation == desired_cfg["tp_activation"]
                     and current_pullback == desired_cfg["tp_pullback"]
                     and current_take_pct == desired_cfg["tp_take_pct"]
+                    and current_tp_activated == desired_tp_activated
+                    and current_trail_peak == desired_trail_peak
                 ):
                     continue
 
@@ -293,6 +304,8 @@ class PositionManager:
                         desired_cfg["tp_activation"],
                         desired_cfg["tp_pullback"],
                         desired_cfg["tp_take_pct"],
+                        desired_trail_peak,
+                        desired_tp_activated,
                         now,
                         pos["id"],
                         self.mode,
@@ -308,6 +321,8 @@ class PositionManager:
                        tp_activation = ?,
                        tp_pullback = ?,
                        tp_take_pct = ?,
+                       trail_peak = ?,
+                       tp_activated = ?,
                        updated_at = ?
                    WHERE id = ? AND status = 'open' AND mode = ?""",
                 updates,
@@ -383,7 +398,7 @@ class PositionManager:
                     exit_cfg["tp_activation"],
                     exit_cfg["tp_pullback"],
                     exit_cfg["tp_take_pct"],
-                    entry_price,  # trail_peak starts at entry
+                    entry_price if exit_cfg["tp_activation"] is not None else None,
                     order.get("mode", "dry"),
                     order.get("clob_token_id", ""),
                     now,
@@ -712,6 +727,12 @@ class PositionManager:
         Returns:
             List of exit events: [{position_id, exit_price, shares_sold, pnl}]
         """
+        if self.mode == "live":
+            # Live TP must only arm/trigger from the executable bid-driven ExitMonitor path.
+            # The batch lifecycle fallback uses snapshot `pm:market` prices, which can exceed
+            # executable bids and falsely arm YES lotto positions.
+            return []
+
         conn = None
         exits = []
         try:

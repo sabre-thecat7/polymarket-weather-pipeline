@@ -9,6 +9,7 @@ All notable changes to the Polymarket Weather Trading system.
 ### TP runtime / state cleanup
 - `v2/position_manager.py`: `refresh_open_tp_configs()` now clears stale `tp_activated` and `trail_peak` state whenever the current segment resolves to `tp_activation=None`. This closes the Apr 20 drift where disabled NO sleeves could stay visually armed after the Apr 19 NO TP disable.
 - `v2/position_manager.py`: newly created disabled NO TP sleeves now start with `trail_peak=NULL` instead of carrying a synthetic trailing state.
+- `v2/position_manager.py`: live batch `check_trailing_exits()` is now disabled. Live TP arming/exits must come from `v2/exit_monitor.py`'s executable `best_bid` path rather than the Redis `pm:market` snapshot feed. This closes the Apr 20 Shenzhen YES case where snapshot `yes_price` reached 4x activation while executable bid never did.
 
 ### D-1 signal governance
 - `v2/signal_engine.py`: promoted `xgb_disagree` back to an active INTL OLS NO block for the D-1 baseline book at the existing `INTL_OLS_NO_XGB_CONFIRM_EDGE=-0.03` threshold.
@@ -21,9 +22,12 @@ All notable changes to the Polymarket Weather Trading system.
 - Restarted `com.polymarket.v2` through launchd on Apr 20 so the TP runtime cleanup and D-1 filter promotions are live on the running process. The PID rolled from `20142` to `16100` and exactly one `v2.main` process remained.
 - Post-restart validation was green: `uv run python -m scripts.health_check --post-restart` -> GO, `uv run python -m scripts.validate_v2_execution --hours 24` -> PASS, `uv run python -m scripts.validate_v2_collectors --hours 48 --check` -> OK, `uv run python -m scripts.story23_daily_validation` -> PASS, and `/Users/sabre/polymarket/.venv/bin/python -m scripts.reconcile_live --fills` -> PASS.
 - `uv run python -m scripts.post_restart_gate` returned one non-blocking WARN in `ops_metrics_snapshot`: DB committed cash still differs from the CLOB view by `$53.70`. This remains a monitor item for the next cycle.
+- TP sell audit follow-through: the five Apr 19 live NO TP SELLs were legitimate pre-disable `no_mid` exits. The Shenzhen YES audit showed the actual bug was the live batch fallback using snapshot `yes_price`, not missing TP parameters on the position row after fill.
+- Restarted `com.polymarket.v2` again after the live TP fallback fix; the PID rolled from `16100` to `23470`. Post-fix validation stayed green: `health_check --post-restart` GO, `story23_daily_validation` PASS, `reconcile_live --fills` PASS, and `post_restart_gate` still showed only the pre-existing `$53.70` committed-cash WARN.
 
 ### Tests
 - Focused regression: `tests/test_position_manager.py` and `tests/test_v2.py` updated and passing (147 tests).
+- TP fallback regression: `tests/test_position_manager.py`, `tests/test_oms.py`, and `tests/test_v2.py` passed after the live batch fallback change (189 tests total).
 
 ---
 

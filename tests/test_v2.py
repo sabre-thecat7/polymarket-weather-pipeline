@@ -41,6 +41,18 @@ def _fixed_datetime_class(fixed_now_utc: datetime):
     return FixedDateTime
 
 
+def _next_d1_runtime(tz_name: str) -> tuple[datetime, str]:
+    from zoneinfo import ZoneInfo
+
+    local_now = datetime.now(ZoneInfo(tz_name))
+    fixed_local = local_now.replace(hour=14, minute=0, second=0, microsecond=0)
+    if fixed_local <= local_now:
+        fixed_local += timedelta(days=1)
+    fixed_now = fixed_local.astimezone(timezone.utc)
+    target_date = (fixed_local.date() + timedelta(days=1)).isoformat()
+    return fixed_now, target_date
+
+
 # ------------------------------------------------------------------
 # Model Server
 # ------------------------------------------------------------------
@@ -1248,7 +1260,7 @@ class TestSignalEngine:
         xgb_loaded: bool = True,
         xgb_prob: float = 0.35,
         market_prob: float = 0.60,
-        ols_prob: float = 0.21,
+        ols_prob: float = 0.48,
         include_xgb_shadow: bool = True,
     ):
         """Run one INTL OLS NO guardrail scenario and return (rows, engine)."""
@@ -1313,6 +1325,31 @@ class TestSignalEngine:
                 "v2.signal_engine.get_conn",
                 side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
             ):
+                conn = sqlite3.connect(f.name)
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS v2_orders (
+                        id INTEGER PRIMARY KEY,
+                        order_id INTEGER,
+                        city TEXT,
+                        market_date TEXT,
+                        bucket TEXT,
+                        side TEXT,
+                        size_usd REAL,
+                        lead_hours INTEGER,
+                        mode TEXT,
+                        status TEXT
+                    )"""
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS v2_positions (
+                        id INTEGER PRIMARY KEY,
+                        order_id INTEGER,
+                        status TEXT,
+                        mode TEXT
+                    )"""
+                )
+                conn.commit()
+                conn.close()
                 with patch("v2.signal_engine.config") as mock_cfg:
                     mock_cfg.CITIES = {
                         "Taipei": {
@@ -1978,15 +2015,14 @@ class TestSignalEngine:
         assert rows[0][3] == "NO"
         assert engine._cycle_metrics["guardrail_fail_open"] >= 1
 
-    def test_story14_xgb_disagree_shadow_only(self):
-        """XGB disagree demoted to shadow (Apr 18). Signal passes, counter still tracks."""
+    def test_story14_xgb_disagree_blocks_no(self):
+        """Apr 20: XGB disagree is promoted back to an active D-1 NO block."""
         rows, engine = self._run_story14_case(
             posterior_mean=28.0,
             xgb_loaded=True,
             xgb_prob=0.62,
         )
-        assert len(rows) == 1  # No longer blocked — shadow only
-        assert rows[0][3] == "NO"
+        assert rows == []
         assert engine._cycle_metrics["guardrail_xgb_disagree_block"] >= 1
 
     def test_story14_xgb_agree_allows_no(self):
@@ -1999,6 +2035,18 @@ class TestSignalEngine:
         assert len(rows) == 1
         assert rows[0][3] == "NO"
         assert engine._cycle_metrics["guardrail_xgb_disagree_block"] == 0
+
+    def test_story14_edge_15pct_blocks_extreme_d1_signal(self):
+        """Apr 20: >15% absolute edge is now blocked in the D-1 baseline book."""
+        rows, engine = self._run_story14_case(
+            posterior_mean=28.0,
+            xgb_loaded=False,
+            include_xgb_shadow=False,
+            market_prob=0.60,
+            ols_prob=0.21,
+        )
+        assert rows == []
+        assert engine._cycle_metrics["edge_15pct_block"] >= 1
 
     def test_story17_carried_position_detection(self):
         """Carried INTL positions should only include prior-local-day open NO rows."""
@@ -2216,12 +2264,11 @@ class TestSignalEngine:
     def test_story17_blocked_combo_skips_new_add_signal(self):
         """When a combo is morning-blocked, _generate_signals should not emit that add."""
         import tempfile
-        from zoneinfo import ZoneInfo
 
         from v2.signal_engine import _short_label
 
-        now_taipei = datetime.now(ZoneInfo("Asia/Taipei"))
-        target_date = (now_taipei.date() + timedelta(days=1)).isoformat()
+        fixed_now, target_date = _next_d1_runtime("Asia/Taipei")
+        fixed_datetime = _fixed_datetime_class(fixed_now)
         bucket_label = "Will the high be between 30-31°C on March 12?"
 
         redis_mock = AsyncMock()
@@ -2312,7 +2359,8 @@ class TestSignalEngine:
                     async def go():
                         await engine._generate_signals("Taipei", target_date, "test")
 
-                    _run(go())
+                    with patch("v2.signal_engine.datetime", fixed_datetime):
+                        _run(go())
 
             conn = sqlite3.connect(f.name)
             logged = conn.execute("SELECT COUNT(*) FROM v2_signals").fetchone()[0]
@@ -2384,6 +2432,31 @@ class TestSignalEngine:
                 "v2.signal_engine.get_conn",
                 side_effect=lambda tier="trading", **kwargs: sqlite3.connect(db_path),
             ):
+                conn = sqlite3.connect(db_path)
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS v2_orders (
+                        id INTEGER PRIMARY KEY,
+                        order_id INTEGER,
+                        city TEXT,
+                        market_date TEXT,
+                        bucket TEXT,
+                        side TEXT,
+                        size_usd REAL,
+                        lead_hours INTEGER,
+                        mode TEXT,
+                        status TEXT
+                    )"""
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS v2_positions (
+                        id INTEGER PRIMARY KEY,
+                        order_id INTEGER,
+                        status TEXT,
+                        mode TEXT
+                    )"""
+                )
+                conn.commit()
+                conn.close()
                 with patch("v2.signal_engine.config") as mock_cfg:
                     mock_cfg.CITIES = {
                         "Taipei": {

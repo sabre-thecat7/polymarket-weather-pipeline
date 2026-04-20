@@ -1,9 +1,9 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 LIVE. 10 INTL cities. D-1 primary, D-0/D-2 shadow. Running max guard remains SHADOW-only (Pillar 1).
+> **Status**: V2 LIVE. 15 INTL cities. D-1 primary, D-0/D-2 shadow. Running max guard remains SHADOW-only (Pillar 1).
 > Brier-optimal sigma (Layer 1) + per-side isotonic (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17.
-> Tracked TP sells are live only for INTL `yes_lotto`, `yes_edge_5_plus`, and `no_mid`; US TP remains shadow-only.
-> **Last updated**: 2026-04-19
+> Tracked TP sells are live only for INTL `yes_lotto` and `yes_edge_5_plus`; NO TP is disabled and US TP remains shadow-only.
+> **Last updated**: 2026-04-20
 
 ---
 

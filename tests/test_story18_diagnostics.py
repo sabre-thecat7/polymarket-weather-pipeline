@@ -13,6 +13,31 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def _fixed_datetime_class(fixed_now: datetime):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+        @classmethod
+        def utcnow(cls):
+            return fixed_now.astimezone(timezone.utc).replace(tzinfo=None)
+
+    return FixedDateTime
+
+
+def _next_d1_runtime(tz: ZoneInfo) -> tuple[datetime, type[datetime], str]:
+    local_now = datetime.now(tz)
+    fixed_local = local_now.replace(hour=14, minute=0, second=0, microsecond=0)
+    if fixed_local <= local_now:
+        fixed_local += timedelta(days=1)
+    fixed_now = fixed_local.astimezone(timezone.utc)
+    target_date = (fixed_local.date() + timedelta(days=1)).isoformat()
+    return fixed_now, _fixed_datetime_class(fixed_now), target_date
+
+
 def _create_budget_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         """CREATE TABLE IF NOT EXISTS v2_orders (
@@ -57,7 +82,7 @@ def test_story18_signal_rows_include_diagnostics_fields():
 
     city = "Taipei"
     tz = ZoneInfo("Asia/Taipei")
-    target_date = (datetime.now(tz).date() + timedelta(days=1)).isoformat()
+    _, fixed_datetime, target_date = _next_d1_runtime(tz)
     bucket_label = "Will the high be between 30-31\u00b0C on March 12?"
 
     redis_mock = AsyncMock()
@@ -88,7 +113,7 @@ def test_story18_signal_rows_include_diagnostics_fields():
     server.predict.return_value = {
         "posterior_mean": 28.0,
         "posterior_std": 2.0,
-        "bucket_probs": {bucket_label: 0.21},
+        "bucket_probs": {bucket_label: 0.48},
         "likelihood": {"mean": 29.2, "std": 2.5},
         "effective_weights": {
             "gfs_seamless": -0.2,
@@ -126,6 +151,7 @@ def test_story18_signal_rows_include_diagnostics_fields():
 
                 engine = SignalEngine(server, redis_mock)
                 with (
+                    patch("v2.signal_engine.datetime", fixed_datetime),
                     patch("v2.bankroll.effective_bankroll", return_value=10000.0),
                     patch("v2.bankroll.drawdown_multiplier", return_value=1.0),
                     patch("scripts.auto_tier.get_allocation", return_value=0.20),
@@ -158,7 +184,7 @@ def test_story18_block_reasons_are_persisted():
 
     city = "Taipei"
     tz = ZoneInfo("Asia/Taipei")
-    target_date = (datetime.now(tz).date() + timedelta(days=1)).isoformat()
+    _, fixed_datetime, target_date = _next_d1_runtime(tz)
     bucket_label = "Will the high be between 30-31\u00b0C on March 12?"
 
     redis_mock = AsyncMock()
@@ -224,6 +250,7 @@ def test_story18_block_reasons_are_persisted():
 
                 engine = SignalEngine(server, redis_mock)
                 with (
+                    patch("v2.signal_engine.datetime", fixed_datetime),
                     patch("v2.bankroll.effective_bankroll", return_value=10000.0),
                     patch("v2.bankroll.drawdown_multiplier", return_value=1.0),
                     patch("scripts.auto_tier.get_allocation", return_value=0.20),

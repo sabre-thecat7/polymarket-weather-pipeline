@@ -1,8 +1,8 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: batch
 Started: 2026-04-11
-Last updated: 2026-04-18
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Story 23 follow-up: post-restart integrity gates passed Apr 18 and post-reset runbook/gate artifacts were added.
+Last updated: 2026-04-20
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Story 23 follow-up: Apr 20 launchd restart rolled V2 cleanly and the full post-reset gate passed with one non-blocking committed-cash warning.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -1138,6 +1138,17 @@ Status: done
 - Early post-fix realized P&L is still too small to treat as stabilized evidence: `market_date >= 2026-04-17` closed positions are live +$76.47 on 36 trades (PF 1.49) and dry -$50.36 on 159 trades (PF 0.97). Keep using this as directional follow-up, not as a decision gate.
 - Live-city roster decision on Apr 18: hold the current 10-city book through Apr 22 governance. Post-epoch dry evidence still supports the set, while live-only per-city data is still below decision-grade.
 - TP live-exit plumbing is now a concrete warning item, not just a pending first-fire note: the validator sees 2 open live positions with `tp_activated=1`, but no live TP SELL orders/fills in the last 48 hours.
+
+**Apr 20 follow-up:**
+- Active live roster is now the 15-city INTL weighted set defined in `v2/config.py`: Chongqing, Sao Paulo, Singapore, Jakarta, Paris, Shanghai, Munich, Seoul, Tel Aviv, Taipei, Milan, Ankara, Chengdu, Istanbul, Shenzhen.
+- `PositionManager.refresh_open_tp_configs()` now clears stale `tp_activated` / `trail_peak` state whenever a sleeve is disabled, so the Apr 19 NO TP-off posture no longer leaves open positions falsely armed after restart/manual refresh.
+- D-1 filter governance updated from the Apr 20 post-epoch review: `xgb_disagree` is promoted back to an active INTL OLS NO block, `edge_15pct` is promoted to an active D-1 block, `no_70_85c` stays dropped, and `cqr_caution` remains shadow-only pending more executed XGB-primary NO rows.
+- `com.polymarket.v2` was restarted through launchd on Apr 20; the PID rolled cleanly from `20142` to `16100` and exactly one `v2.main` process remained.
+- Apr 20 post-reset validation after the restart was green end-to-end: `health_check --post-restart` GO, `validate_v2_execution` PASS, `validate_v2_collectors --check` OK, `story23_daily_validation` PASS, and `scripts.reconcile_live --fills` PASS.
+- `scripts.post_restart_gate` returned one non-blocking WARN: `ops_metrics_snapshot` still shows a `$53.70` committed-cash gap versus the CLOB view. Keep this as the first follow-up check on the next cycle.
+- TP sell audit conclusion: the five Apr 19 live NO TP SELLs were legitimate pre-disable `no_mid` exits. The current source-position `tp_hold` / `tp_activation=NULL` state is expected after tracked SELL fills and is not itself a bug signal.
+- Shenzhen `>=32°C` YES exposed the real TP issue: live batch fallback was still using Redis `pm:market` snapshot `yes_price`, while real-time live TP correctly uses executable YES `best_bid`. Snapshot prices crossed 4x activation; executable bid never did.
+- Fix shipped Apr 20: `PositionManager.check_trailing_exits()` is now dry-only. Live TP arming/exits are owned by `ExitMonitor`'s bid-based path. V2 was restarted again and rolled cleanly from `16100` to `23470`; post-fix `health_check --post-restart` GO, `story23_daily_validation` PASS, `reconcile_live --fills` PASS, and `post_restart_gate` still showed only the pre-existing committed-cash WARN.
 
 **Write-order invariant**: Trainer persists SQLite first, then Redis, then emits `model_refit` event. This ordering is required for the parity check to work correctly during hot-reload.
 

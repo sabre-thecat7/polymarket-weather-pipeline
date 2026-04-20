@@ -195,6 +195,7 @@ class TestTrackedExitFills:
             exit_ts TEXT,
             pnl REAL,
             mode TEXT NOT NULL DEFAULT 'dry',
+            clob_token_id TEXT,
             resolution_source TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -290,6 +291,7 @@ class TestTPConfigRefresh:
             exit_ts TEXT,
             pnl REAL,
             mode TEXT NOT NULL DEFAULT 'dry',
+            clob_token_id TEXT,
             resolution_source TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -336,8 +338,8 @@ class TestTPConfigRefresh:
                 1.2,
                 0.15,
                 0.75,
-                None,
-                0,
+                0.71,
+                1,
                 "open",
                 None,
                 None,
@@ -361,8 +363,8 @@ class TestTPConfigRefresh:
                 1.2,
                 0.15,
                 0.75,
-                None,
-                0,
+                0.88,
+                1,
                 "open",
                 None,
                 None,
@@ -396,15 +398,80 @@ class TestTPConfigRefresh:
 
         conn = sqlite3.connect(db_path)
         refreshed = conn.execute(
-            "SELECT id, exit_strategy, tp_activation FROM v2_positions ORDER BY id"
+            "SELECT id, exit_strategy, tp_activation, trail_peak, tp_activated FROM v2_positions ORDER BY id"
         ).fetchall()
         conn.close()
 
         assert refreshed == [
-            (1, "yes_edge_5_plus", 2.0),  # YES: activation stays 2.0x
-            (2, "no_mid", None),  # NO mid: TP disabled (was 1.05, now None)
-            (3, "no_expensive", None),  # NO expensive: TP disabled (was 1.2, now None)
+            (1, "yes_edge_5_plus", 2.0, None, 0),
+            (2, "no_mid", None, None, 0),
+            (3, "no_expensive", None, None, 0),
         ]
+
+    def test_create_position_keeps_disabled_no_segments_unarmed(self, tmp_path):
+        db_path = tmp_path / "create_position_no_tp.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            clob_token_id TEXT,
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.commit()
+        conn.close()
+
+        order = {
+            "id": 77,
+            "city": "Taipei",
+            "market_date": "2099-01-01",
+            "bucket": "29°C",
+            "side": "NO",
+            "price": 0.77,
+            "shares": 100.0,
+            "edge": -0.12,
+            "mode": "live",
+            "clob_token_id": "token-77",
+        }
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pos_id = pm.create_position(order)
+
+        assert pos_id is not None
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT exit_strategy, tp_activation, trail_peak, tp_activated FROM v2_positions WHERE id = ?",
+            [pos_id],
+        ).fetchone()
+        conn.close()
+
+        assert row == ("no_expensive", None, None, 0)
 
 
 class TestH19ShadowRollout:
@@ -648,6 +715,23 @@ class TestH19ShadowRollout:
         assert result is not None
         assert result["exit_order_submitted"] is True
         submitter.assert_called_once()
+
+    def test_live_batch_trailing_fallback_skips_exit_submission(self, tmp_path):
+        """Live batch fallback must not submit TP exits from snapshot prices."""
+        db_path = tmp_path / "h19_live_batch_skip.db"
+        self._init_trailing_db_with_mode(db_path, "yes_lotto", "live")
+
+        submitter = MagicMock(return_value={"id": 104})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_trailing_exits({("Taipei", "2099-01-01", "31°C"): 0.15})
+
+        assert result == []
+        submitter.assert_not_called()
 
     def test_live_us_yes_lotto_stays_shadow_only(self, tmp_path):
         """US YES TP stays shadow-only until the later rollout."""
