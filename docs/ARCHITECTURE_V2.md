@@ -1,7 +1,7 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
 > **Status**: V2 LIVE. 15 INTL cities. D-1 primary, D-0/D-2 shadow. Running max guard remains SHADOW-only (Pillar 1).
-> Brier-optimal sigma (Layer 1) + per-side isotonic (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17.
+> Brier-optimal sigma (Layer 1) + isotonic calibration (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17. As of 2026-04-21, trainer persistence is side-aware and post-epoch-scoped, but the live apply path intentionally loads pooled isotonic rows only until side-aware application semantics are rebuilt.
 > Tracked TP sells are live only for INTL `yes_lotto` and `yes_edge_5_plus`; NO TP is disabled and US TP remains shadow-only.
 > **Last updated**: 2026-04-20
 
@@ -1265,6 +1265,8 @@ P_calibrated(bucket_i) = isotonic(P_raw(bucket_i))   # per (city, lead, source, 
 
 Maps raw bucket probs → calibrated probs monotonically. Captures per-city residual patterns the global multiplier misses. Supports per-side calibration (NO is monotone → isotonic fits well; YES non-monotone below 10% → use pooled fallback). Stored in `bucket_calibration_state` with PK `(city, lead_hours, signal_source, side)`.
 
+Current live posture: trainer persists pooled + side-specific rows, but `ModelServer` loads pooled `side='all'` rows only. This avoids collapsing NO/YES curves onto the same `(city, lead)` key until the runtime apply path becomes side-aware.
+
 **Full prediction pipeline**:
 ```
 NWP forecasts → OLS/XGB point estimate (μ_reg, σ_reg)
@@ -1272,7 +1274,9 @@ NWP forecasts → OLS/XGB point estimate (μ_reg, σ_reg)
     → Bayesian update (ERA5 prior) → μ_post, σ_post
     → Layer 1: σ_post × brier_multiplier → σ_calibrated
     → norm.cdf(boundaries, μ_post, σ_calibrated) → raw bucket_probs
-    → Layer 2: isotonic(raw_probs, city, lead, side) → calibrated bucket_probs
+    → Layer 2: pooled isotonic(raw_probs, city, lead) in live runtime today;
+           side-specific rows remain persisted for analysis/future side-aware apply
+           → calibrated bucket_probs
     → edge = calibrated_prob - market_prob
     → Kelly(edge, price) → size_usd
 ```
@@ -2832,6 +2836,8 @@ Layer 1: Sigma Calibration (OLS + XGB)
 Layer 2: Isotonic Calibration (OLS + XGB)
   │  Refits: online, each time a market resolves
   │  Produces: monotonic mapping from raw P(bucket) → calibrated P(bucket)
+  │           Trainer persists pooled + per-side rows post-epoch; live runtime
+  │           currently loads pooled rows only until side-aware apply exists.
   │  Effect: corrects systematic probability biases (e.g., model says 30%, actual 40%)
   │
   ▼

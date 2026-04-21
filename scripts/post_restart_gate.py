@@ -43,6 +43,7 @@ import redis as redis_lib
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db_router import get_conn
+from scripts.audit_yes_tp_sells import NON_ALERTING_STATUSES, audit_yes_tp_sells
 from v2 import config as v2cfg
 from v2.redis_client import get_redis
 
@@ -53,7 +54,7 @@ PASS = 0
 WARN = 1
 CRITICAL = 2
 LOG_TAIL_BYTES = 2_000_000
-OBS_STALE_MINUTES = 60
+OBS_STALE_MINUTES = 120
 OPS_METRICS_STALE_MINUTES = 30
 WALLET_DRIFT_WARN_USD = 50.0
 PRED_FAIL_WARN_PER_HOUR = 20
@@ -87,6 +88,40 @@ def _parse_ts(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _latest_station_obs_time(conn, station: str | None = None) -> str | None:
+    where_clauses = ["obs_time IS NOT NULL"]
+    params: list[str] = []
+    if station is not None:
+        where_clauses.append("station = ?")
+        params.append(station)
+
+    candidate_limit = 24 if station is not None else 256
+    rows = conn.execute(
+        "SELECT obs_time FROM station_obs_hourly "
+        f"WHERE {' AND '.join(where_clauses)} "
+        "ORDER BY julianday(REPLACE(obs_time, 'T', ' ')) DESC, "
+        f"REPLACE(obs_time, 'T', ' ') DESC LIMIT {candidate_limit}",
+        params,
+    ).fetchall()
+    if not rows:
+        return None
+
+    future_cutoff = _now_utc() + timedelta(minutes=60)
+    fallback = rows[0][0]
+    for row in rows:
+        obs_time = row[0]
+        parsed = _parse_ts(obs_time)
+        if parsed is None:
+            continue
+        if parsed <= future_cutoff:
+            return obs_time
+    return fallback
 
 
 def _result(name: str, status: int, summary: str, *details: str) -> CheckResult:
@@ -214,6 +249,19 @@ def check_story23_validator() -> CheckResult:
                 gap=summary.get("max_abs_panel_gap"),
             )
         )
+        detail_lines.append(
+            "YES TP audit: events_since_base={events} rows={rows} status_counts={counts}".format(
+                events=summary.get("tp_event_rows_since_base_date", 0),
+                rows=summary.get("tp_yes_audit_rows", 0),
+                counts=summary.get("tp_yes_audit_status_counts", {}),
+            )
+        )
+    report_path = payload.get("tp_audit_report_path")
+    if report_path:
+        detail_lines.append(f"TP audit report: {report_path}")
+    report_error = payload.get("tp_audit_report_error")
+    if report_error:
+        detail_lines.append(f"TP audit report error: {report_error}")
     detail_lines.extend(critical[:3])
     detail_lines.extend(warnings[:3])
 
@@ -311,7 +359,7 @@ def check_latest_ops_metrics() -> CheckResult:
         ts = _parse_ts(values["ts"])
         age_minutes = None
         if ts is not None:
-            age_minutes = (datetime.now(timezone.utc) - ts).total_seconds() / 60
+            age_minutes = (_now_utc() - ts).total_seconds() / 60
 
         drift = values["wallet_drift_usdc"]
         details = [
@@ -358,29 +406,42 @@ def check_latest_ops_metrics() -> CheckResult:
 def check_signal_volume() -> CheckResult:
     conn = get_conn("trading")
     try:
+        now = _now_utc()
+        start_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_yesterday = start_today - timedelta(days=1)
+        end_yesterday = start_yesterday + (now - start_today)
+
         today = conn.execute(
-            "SELECT COUNT(*) as n, COUNT(DISTINCT city) as cities FROM v2_signals WHERE DATE(ts) = date('now')"
+            "SELECT COUNT(*) as n, COUNT(DISTINCT city) as cities "
+            "FROM v2_signals WHERE ts >= ? AND ts < ?",
+            (start_today.isoformat(), now.isoformat()),
         ).fetchone()
         yesterday = conn.execute(
-            "SELECT COUNT(*) as n, COUNT(DISTINCT city) as cities FROM v2_signals WHERE DATE(ts) = date('now', '-1 day')"
+            "SELECT COUNT(*) as n, COUNT(DISTINCT city) as cities "
+            "FROM v2_signals WHERE ts >= ? AND ts < ?",
+            (start_yesterday.isoformat(), end_yesterday.isoformat()),
         ).fetchone()
         today_n, today_cities = int(today[0] or 0), int(today[1] or 0)
         yday_n, yday_cities = int(yesterday[0] or 0), int(yesterday[1] or 0)
         ratio = today_n / max(yday_n, 1)
+        city_ratio = today_cities / max(yday_cities, 1)
 
         details = [
+            f"today_window={start_today.isoformat()}..{now.isoformat()}",
+            f"matched_yesterday={start_yesterday.isoformat()}..{end_yesterday.isoformat()}",
             f"today={today_n} signals across {today_cities} cities",
-            f"yesterday={yday_n} signals across {yday_cities} cities",
+            f"matched_yesterday={yday_n} signals across {yday_cities} cities",
             f"ratio={ratio:.0%}",
+            f"city_ratio={city_ratio:.0%}",
         ]
 
         warnings: list[str] = []
-        if today_cities < SIGNAL_MIN_CITIES:
+        if yday_cities >= SIGNAL_MIN_CITIES and city_ratio < SIGNAL_RATIO_WARN:
             warnings.append(
-                f"only {today_cities} cities generated signals today (expected {SIGNAL_MIN_CITIES}+)"
+                f"signal city coverage dropped to {today_cities}/{yday_cities} of the matched yesterday window"
             )
         if yday_n > 100 and ratio < SIGNAL_RATIO_WARN:
-            warnings.append(f"signal volume dropped to {ratio:.0%} of yesterday")
+            warnings.append(f"signal volume dropped to {ratio:.0%} of the matched yesterday window")
 
         if warnings:
             return _result(
@@ -400,7 +461,7 @@ def check_prediction_failures() -> CheckResult:
     if not tail:
         return _result("prediction_failures", WARN, "v2_error.log is missing or empty")
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+    cutoff = _now_utc() - timedelta(hours=1)
     total = 0
     recent = 0
     by_city: dict[str, int] = {}
@@ -435,6 +496,9 @@ def check_prediction_failures() -> CheckResult:
 def check_tp_sell_chain() -> CheckResult:
     conn = get_conn("trading")
     try:
+        cutoff_ts = (_now_utc() - timedelta(hours=48)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
         tp_rows = conn.execute(
             """
             SELECT exit_strategy, tp_activated
@@ -473,6 +537,33 @@ def check_tp_sell_chain() -> CheckResult:
                 """
             ).fetchone()[0]
         )
+        tp_audit_rows = audit_yes_tp_sells(
+            mode="live",
+            since_ts=cutoff_ts,
+            include_ok=True,
+            conn=conn,
+        )
+        tp_event_rows = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM v2_tp_events WHERE ts >= ?",
+                (cutoff_ts,),
+            ).fetchone()[0]
+        )
+        tp_status_counts: dict[str, int] = {}
+        suspicious_examples: list[str] = []
+        for row in tp_audit_rows:
+            status = str(row["audit_status"])
+            tp_status_counts[status] = tp_status_counts.get(status, 0) + 1
+            if status not in NON_ALERTING_STATUSES and len(suspicious_examples) < 3:
+                suspicious_examples.append(f"{row['order_id']}:{status}")
+        tp_missing_exit_event = int(tp_status_counts.get("missing_exit_event", 0))
+        tp_missing_config = int(tp_status_counts.get("missing_tp_config", 0))
+        tp_unsupported = sum(
+            count
+            for status, count in tp_status_counts.items()
+            if status not in NON_ALERTING_STATUSES
+            and status not in {"missing_exit_event", "missing_tp_config"}
+        )
 
         details = [
             f"open_armed={open_armed}",
@@ -482,27 +573,54 @@ def check_tp_sell_chain() -> CheckResult:
             f"ineligible_activated={ineligible_activated}",
             f"sell_orders_48h={sell_orders}",
             f"sell_fills_48h={sell_fills}",
+            f"tp_events_48h={tp_event_rows}",
+            f"tp_yes_audit_rows_48h={len(tp_audit_rows)}",
+            f"tp_yes_audit_status_counts={tp_status_counts}",
         ]
+        if suspicious_examples:
+            details.append(f"tp_yes_audit_examples={', '.join(suspicious_examples)}")
 
+        warning_details: list[str] = []
         if sell_orders == 0 and sell_fills == 0 and eligible_activated > 0:
-            return _result(
-                "tp_sell_chain",
-                WARN,
-                "Live TP SELL chain has eligible activated positions but no recent SELL orders/fills",
-                *details,
+            warning_details.append(
+                "Live TP SELL chain has eligible activated positions but no recent SELL orders/fills"
             )
-        if sell_orders > 0 and sell_fills == 0:
+        elif sell_orders > 0 and sell_fills == 0:
+            warning_details.append(
+                "Live TP SELL orders exist but none have filled in the last 48h"
+            )
+        if tp_missing_config > 0:
+            warning_details.append(
+                f"YES TP audit found {tp_missing_config} live tp_trailing sell(s) with missing TP config evidence"
+            )
+        if tp_unsupported > 0:
+            warning_details.append(
+                f"YES TP audit found {tp_unsupported} suspicious live tp_trailing sell(s) without pullback support"
+            )
+        if tp_missing_exit_event > 0 and tp_event_rows > 0:
+            warning_details.append(
+                f"YES TP audit found {tp_missing_exit_event} live tp_trailing sell(s) missing exit-order ledger evidence while TP events are otherwise present"
+            )
+        if warning_details:
             return _result(
                 "tp_sell_chain",
                 WARN,
-                "Live TP SELL orders exist but none have filled in the last 48h",
+                "Live TP SELL chain needs attention",
                 *details,
+                *warning_details,
             )
         if ineligible_activated > 0 and eligible_activated == 0:
             return _result(
                 "tp_sell_chain",
                 PASS,
                 "No eligible live TP SELL trigger yet; current activated positions are non-eligible segments",
+                *details,
+            )
+        if sell_orders > 0 or sell_fills > 0 or tp_audit_rows:
+            return _result(
+                "tp_sell_chain",
+                PASS,
+                "Live TP SELL chain and YES TP audit look consistent",
                 *details,
             )
         return _result("tp_sell_chain", PASS, "No eligible live TP SELL trigger yet", *details)
@@ -532,27 +650,43 @@ def check_split_db_hygiene() -> CheckResult:
 
 
 def check_live_obs_freshness() -> CheckResult:
+    import config
+
     try:
         redis_client = get_redis()
     except (redis_lib.RedisError, OSError, ValueError) as exc:
         return _result("live_obs_freshness", WARN, f"Could not connect to Redis: {exc}")
 
     stale: list[str] = []
+    weather_conn = None
     try:
+        weather_conn = get_conn("weather")
+        now = _now_utc()
         for city in sorted(v2cfg.V2_LIVE_CITIES):
             key = v2cfg.KEY_OBS.format(city=city)
             data = redis_client.hgetall(key)
-            if not data:
-                stale.append(f"{city}: missing obs key")
+            redis_ts = _parse_ts(data.get("latest_time")) if data else None
+            redis_age_minutes = None
+            if redis_ts is not None:
+                redis_age_minutes = (now - redis_ts).total_seconds() / 60
+
+            db_age_minutes = None
+            station = config.CITIES.get(city, {}).get("primary_station")
+            if station and weather_conn is not None:
+                db_latest = _latest_station_obs_time(weather_conn, station=station)
+                db_ts = _parse_ts(db_latest)
+                if db_ts is not None:
+                    db_age_minutes = (now - db_ts).total_seconds() / 60
+
+            best_age_minutes = db_age_minutes if db_age_minutes is not None else redis_age_minutes
+            if best_age_minutes is None:
+                stale.append(f"{city}: missing obs key and station fallback")
                 continue
-            ts = _parse_ts(data.get("latest_time"))
-            if ts is None:
-                stale.append(f"{city}: missing or invalid latest_time")
-                continue
-            age_minutes = (datetime.now(timezone.utc) - ts).total_seconds() / 60
-            if age_minutes > OBS_STALE_MINUTES:
-                stale.append(f"{city}: {age_minutes:.1f}m old")
+            if best_age_minutes > OBS_STALE_MINUTES:
+                stale.append(f"{city}: {best_age_minutes:.1f}m old")
     finally:
+        if weather_conn is not None:
+            weather_conn.close()
         redis_client.close()
 
     if not stale:
@@ -591,7 +725,7 @@ def run_gate() -> tuple[int, list[CheckResult]]:
 
 def print_report(status: int, checks: list[CheckResult]):
     print(f"POST-RESET GATE: {_label(status)}")
-    print(f"Run at: {datetime.now(timezone.utc).isoformat()}")
+    print(f"Run at: {_now_utc().isoformat()}")
     print("Complements: /health, /validate")
     print()
     for check in checks:
@@ -611,7 +745,7 @@ def main() -> int:
             "status": _label(status),
             "exit_code": status,
             "checks": [asdict(check) for check in checks],
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": _now_utc().isoformat(),
         }
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:

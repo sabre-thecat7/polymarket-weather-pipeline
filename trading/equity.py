@@ -15,7 +15,7 @@ import sqlite3
 from typing import Optional
 
 import config
-from db_router import get_conn
+from db_router import get_conn, get_path
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
 
     Returns dict with all equity components.
     """
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("trading")
 
     # 1. Wallet balance from CLOB client
     wallet_balance = None

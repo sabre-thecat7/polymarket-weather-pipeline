@@ -1,13 +1,13 @@
 # Polymarket Weather Trading — TODO
 
-> Updated: 2026-04-20
-> Status: **LIVE** — $2.5K, 15 INTL cities. Apr 20 TP/runtime cleanup + D-1 filter promotion applied.
+> Updated: 2026-04-21
+> Status: **LIVE** — $2.5K, 15 INTL cities. Apr 21 governance package built and the targeted Toronto-for-Milan swap is live.
 >
 > **Architecture**: 3-tier split DB. 20 V2 async tasks. Running max exceedance model.
-> **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. INTL-only TP live for `yes_lotto` (4x/15%/75%) and `yes_edge_5_plus` (2x/15%/75%). NO trailing TP disabled on all segments (BBO-corrected sweep: spread at fill consumes gain at every threshold), and startup refresh now clears stale NO TP activation state. Live TP arming/exits now run only through ExitMonitor's executable bid path; the snapshot-based batch fallback is disabled for live mode. US TP shadow-only (US D-1 YES TP at 1.2x shows +$1,069 potential but N=33 — governed Apr 22). D-1 `xgb_disagree` is now an active INTL OLS NO block again, and D-1 `edge_15pct` is now blocked.
-> **Live set (runtime Apr 20)**: Chongqing 14%, Sao Paulo 10%, Singapore 9%, Jakarta 9%, Paris 8%, Shanghai 7%, Munich 7%, Seoul 6%, Tel Aviv 6%, Taipei 5%, Milan 5%, Ankara 5%, Chengdu 4%, Istanbul 3%, Shenzhen 2%.
+> **Strategy**: OLS + isotonic + sigma-calibrated probs (no sigma on sizing), D-1 primary, D-0/D-2 shadow. INTL-only TP live for `yes_lotto` (4x/15%/75%) and `yes_edge_5_plus` (2x/15%/75%). NO trailing TP disabled on all segments (BBO-corrected sweep: spread at fill consumes gain at every threshold), and startup refresh now clears stale NO TP activation state. Live TP arming/exits now run only through ExitMonitor's executable bid path; the snapshot-based batch fallback is disabled for live mode. US TP shadow-only (US D-1 YES TP at 1.2x shows +$1,069 potential but N=33 — governed Apr 22). D-1 `xgb_disagree` remains the active INTL OLS NO runtime block; `edge_15pct` has been removed from runtime per the refreshed Apr 21 review, while `no_70_85c` / `cqr_caution` continue to be governed from that artifact.
+> **Live set (runtime Apr 21)**: Chongqing 14%, Sao Paulo 10%, Singapore 9%, Jakarta 9%, Paris 8%, Shanghai 7%, Munich 7%, Seoul 6%, Tel Aviv 6%, Taipei 5%, Toronto 5%, Ankara 5%, Chengdu 4%, Istanbul 3%, Shenzhen 2%.
 > **Dry PF baseline (post Apr 7)**: 1.22 on N=1,128. INTL D-1 YES: PF 2.32 (+$2,003). US D-1 YES drag: PF 0.47 (-$379). Path to 1.5 PF = suppress US + let corrected TP run.
-> **Validated this session**: BBO-corrected sweep (bid/ask fills + entry-time anchoring). no_mid TP confirmed harmful (-$327 at 1.05x). NO TP disabled across all segments and DB refreshed (165 dry/live + 60 legacy positions cleared). yes_lotto upgraded 3x→4x (+$369 additional delta).
+> **Validated this session**: Canonical Redis model serialization, auto-tier epoch filtering/persistence, the refreshed shadow-filter review, the Apr 22 governance package, and the live-city roster review are all on disk. Calibration hardening is now shipped too: `bucket_calibration_state` auto-migrates to the side-aware PK, bucket/sigma recalibration honor `DRY_EPOCH_DATE`, and live `ModelServer` intentionally loads pooled bucket calibrations only until side-aware apply semantics are rebuilt. Runtime filter posture is now aligned to the Apr 21 review (`edge_15pct` removed, `xgb_disagree` still active), V2 has been restarted on that code, `health_check --post-restart` is GO, `validate_v2_execution` / `validate_v2_collectors` and `story23_daily_validation` pass, and `post_restart_gate` now passes after matched-window signal-volume and weather-DB-backed obs-freshness checks replaced the prior false WARN posture.
 > **Key finding (Story 23)**: model_biases omitted from all 3 Redis paths caused OLS to skip pre-regression debiasing. Austin 29°F divergence. Live cost ~$126 on Apr 17.
 
 ---
@@ -43,20 +43,20 @@ Items 1-11 sustain PF ≥ 1.5. Items 12-19 are upside, optional protection, or l
 | **1** | **Monitor first live TP SELL at new config: yes_lotto 4x, yes_edge_5_plus 2x.** no_mid is disabled. Validate: activation fires → order submitted → fill → position updated to tp_hold. Close after first confirmed end-to-end cycle. | MONITOR | NON-BLOCKING |
 | **1b** | **TP activation sweep + config changes.** BBO-corrected sweep complete Apr 19 (bid/ask fills + entry-time anchoring). Results: yes_lotto upgraded 3x→4x (+$369 delta), no_mid **disabled** (-$327 at 1.05x — spread consumes gain), no_expensive/no_core disabled. 165+60 open NO positions DB-refreshed to NULL tp_activation. | DONE | DONE |
 | **2** | **Keep Story 23 post-fix monitoring running daily.** Model accuracy, panel-gap, post-fix P&L. Includes Singapore outlier review. | DAILY | RECURRING |
-| **3** | **Finish split-DB hygiene.** Update ad hoc scripts/queries to use `db_router.get_conn("trading")` or `data/trading.db`. Stop reading stale monolith for `v2_signal_blocks` / `panel_gap`. | ~Apr 22 | NON-BLOCKING |
-| **4** | **Unify Redis serialization.** `to_redis_dict()` / `from_redis_dict()` on BayesianTempModel so parity check becomes normal behavior, not a safety net. | ~Apr 22 | NON-BLOCKING |
-| **5** | **Build P6a scorecard automation.** Region × lead × side report. One reproducible artifact for Apr 22. Extends P6a from region×side to region×lead×side per lead-horizon finding (US D-1 is the failure mode, not D-1 as a whole). | NEXT BUILD | NON-BLOCKING |
-| **6** | **Turn US D-1 NO into a formal shadow suppression spec + telemetry lane.** Post-epoch resolved-signal review shows US D-1 is the weakest sleeve. Block US directional re-entry, avoid broad D-1 cuts. | ~Apr 22 | NON-BLOCKING |
-| **7** | **Fix H18 auto-tier epoch filter + persistence.** Tier assignments must respect DRY_EPOCH_DATE before governance decisions are made. | ~Apr 22 | NON-BLOCKING |
-| **8** | **Run Apr 20 shadow filter review with real stats.** 4 filters. p < 0.05 to promote, p > 0.10 to drop. No intuition-based decisions. | Apr 20 | NON-BLOCKING |
-| **9** | **Build Apr 22 governance package.** Joint replay, alpha decay, P6a scorecard, segment kill/scale, lead-horizon review — all in one artifact. | Apr 22 | NON-BLOCKING |
-| **10** | **Apr 22 live-city roster review.** Decision-grade evidence only: 10+ resolved dates, 20+ trades, and a clearly better replacement case. No churn otherwise. | Apr 22 | NON-BLOCKING |
+| **3** | **Finish split-DB hygiene.** Current ops/analysis readers now route by explicit tier (`trading` / `weather` / `market`) instead of the stale monolith for `v2_signal_blocks`, `panel_gap`, and related ad hoc reads. Remaining legacy migration/backtest scripts are separate cleanup, not measurement blockers. | Apr 21 | DONE |
+| **4** | **Unify Redis serialization.** Canonical `BayesianTempModel.to_redis_dict()` / `from_redis_dict()` shipped; trainer and model server now share one Redis contract. | Apr 20 | DONE |
+| **5** | **Build P6a scorecard automation.** Shipped `scripts/build_p6a_scorecard.py` plus today's reproducible artifacts: `reports/p6a_region_lead_side_scorecard_20260420.md` and `.csv`. Extends P6a from region×side to region×lead×side per lead-horizon finding (US D-1 is the failure mode, not D-1 as a whole). | Apr 20 | DONE |
+| **6** | **Turn US D-1 NO into a formal shadow suppression spec + telemetry lane.** Shipped `reports/us_d1_suppression_spec_20260420.md` and runtime shadow telemetry via `v2_signal_blocks.reason='us_d1_no_shadow'`. Shadow-only lane is live; no active routing block was added. | Apr 20 | DONE |
+| **7** | **Fix H18 auto-tier epoch filter + persistence.** `scripts/auto_tier` now respects `DRY_EPOCH_DATE` and persists tier state / audit rows before governance review. | Apr 20 | DONE |
+| **8** | **Run Apr 20 shadow filter review with real stats.** Shipped `scripts/build_shadow_filter_review.py`; the refreshed artifact now supersedes the old checkpoint note (`xgb_disagree` `PROMOTE`, `edge_15pct` `DROP`, `no_70_85c` `KEEP_SHADOW`, `cqr_caution` `INSUFFICIENT_DATA`). | Apr 21 | DONE |
+| **9** | **Build Apr 22 governance package.** Shipped `scripts/build_apr22_governance_package.py`; the latest package still marks joint replay `NEEDS_WORK` and alpha decay `KEEP_HOLD_BASELINE`. | Apr 21 | DONE |
+| **10** | **Apr 22 live-city roster review.** Shipped `scripts/build_live_city_roster_review.py`; targeted `Milan -> Toronto` swap at 5% applied, with no broader churn. | Apr 21 | DONE |
 | **11** | **Keep live book INTL-only unless Apr 22 package gives reason to change.** No US re-entry. INTL D-1 stays in baseline PF path. D-2 is research-only. | CONSTRAINT | — |
 | **12** | **Keep running max guard in shadow, collecting runtime evidence.** Need 20+ unique fires under current params (~May 2). Guard is evidence collection, not live promotion. | ~May 2 | TIME-GATED |
 | **13** | **Guard promotion decision from runtime shadow evidence only, not replay.** Gates: net delta positive, B/C ≥ 2.0, active-date ≥ 70% on runtime data. | post-12 | BLOCKED |
 | **14** | **Build dedicated live guard exit path only if promotion gate clears.** Guard triggers actual SELL via OMS. | post-13 | BLOCKED |
 | **15** | **Leave XGB-in-guard and fitted-guard in backlog.** Apr 18 sweep shows no value. Revisit only if later evidence changes. | BACKLOG | — |
-| **16** | **Run P5 alpha decay analysis after governance package.** Research; feeds scaling decisions. | post-9 | NON-BLOCKING |
+| **16** | **P5 alpha decay review is now packaged.** Latest governance read is `KEEP_HOLD_BASELINE`; reopen only if fresh D-1 data flips the hold-vs-decay delta positive. | Apr 21 | DONE |
 | **17** | **H1 automated redemption live test.** Later ops cleanup, not PF-critical. | BACKLOG | — |
 | **18** | **H3 XGB Brier analysis.** Later research, not baseline PF path. | BACKLOG | — |
 | **19** | **Research lane:** NO price cap (≥80¢ PF 0.87), XGB disagreement threshold tuning, yesterday-actual feature, rolling bias correction, conditional sizing by model quality. | BACKLOG | — |
@@ -120,13 +120,12 @@ Latest follow-up (Apr 18):
 - `uv run python -m scripts.reconcile_live --fills` checked 25 positions and found 0 discrepancies.
 - Confirmed from `db_router.DB_PATHS` and direct SQLite inspection that `data/trading.db` is the authoritative measurement source; ad hoc reads against `data/weather_trading.db` can falsely show zero `v2_signal_blocks` and no `panel_gap` column.
 - `measurement_integrity_check.py` now uses `db_router.get_conn("trading")` and current V2 schemas instead of stale monolith assumptions; rerun on Apr 18 showed 40 recent live-city signal rows, max live-city `panel_gap` 5.19, and zero live SELL orders/fills in the last 48h.
+- Apr 21 split-hygiene sweep retargeted the remaining current ops/analysis readers to explicit tiers, including conformal/model comparison scripts, daily summaries, TP helpers, NWS/research collectors, reconciliation, and backtest/dashboard readers that depend on attached `market`/`weather` tables.
 - Temporary daily Story 23 automation is now on disk: `uv run python -m scripts.story23_daily_validation` evaluates model-bias integrity, live panel-gap impact, post-fix accuracy, and TP live-exit validation with health-style exit codes. `com.polymarket.story23-validation.plist` is a remove-after-signoff launchd job for daily runs.
 - First Story 23 daily validator run returned WARN: Redis model presence is 10/10 live cities, but there are 4 live hard blocks, 1 live-city signal row above the 5°C panel-gap warning threshold, and Singapore remains a 6.03°C outlier.
 - Remaining yellow item: 134 `panel_gap_hard_block` rows on Apr 18 are concentrated in non-live Los Angeles (130); actual live-book impact remains 4 live-city hard blocks.
 - First post-fix live-city accuracy sample for resolved 2026-04-17 markets: latest OLS signal vs `wu_daily` shows MAE 1.72°C across the current live 10. Nine cities are within 0.31-1.85°C; Singapore is the main outlier at 6.03°C.
 - Early post-fix realized P&L remains too small/noisy to call stabilized: closed positions with `market_date >= 2026-04-17` are live +$76.47 on 36 trades (PF 1.49) and dry -$50.36 on 159 trades (PF 0.97). Treat this as directional only until more dates resolve.
-- Current live-city decision: hold the existing 15-city weighted roster through Apr 22. Post-epoch dry evidence still supports the set, while live-only per-city samples are too thin for a defensible re-rank.
-- Apr 20 runtime follow-up: the default live book on disk and in runtime is the 15-city INTL weighted set from `v2/config.py`, not the older 10-city hold note above. Treat this line as the superseding posture note.
 - Apr 20 TP/runtime follow-up: `PositionManager.refresh_open_tp_configs()` now clears stale `tp_activated` / `trail_peak` state when a sleeve is disabled, so NO TP-off posture no longer leaves open positions falsely armed after restart/manual refresh.
 - Apr 20 filter follow-up: `xgb_disagree` and `edge_15pct` were promoted for the D-1 baseline book; `no_70_85c` stays dropped and `cqr_caution` remains shadow-only pending more executed XGB-primary NO data.
 - Apr 20 live restart follow-up: `com.polymarket.v2` was restarted through launchd and rolled cleanly from PID `20142` to `16100`; exactly one `v2.main` process remained after restart.
@@ -134,6 +133,15 @@ Latest follow-up (Apr 18):
 - Apr 20 remaining ops warning: `uv run python -m scripts.post_restart_gate` returned WARN only for an `ops_metrics_snapshot` committed-cash gap of `$53.70` versus the CLOB view. Treat this as a monitor item for the next cycle, not a blocker.
 - Apr 20 TP sell audit follow-up: the five Apr 19 live NO TP SELLs were legitimate pre-disable `no_mid` exits. Their current `tp_hold` / `tp_activation=NULL` state is expected post-fill cleanup, not proof of a missing TP threshold.
 - Apr 20 live TP fix follow-up: Shenzhen `>=32°C` YES exposed that the live batch fallback could arm TP from snapshot `pm:market` `yes_price` even when executable YES bid never cleared activation. Live batch trailing is now disabled; live TP arming/exits are ExitMonitor-only. V2 was restarted again after this fix (PID `16100` -> `23470`), and post-restart validators remained green aside from the existing committed-cash WARN.
+- Apr 20 governance-runtime follow-up: V2 was restarted again after the P6a / `us_d1_no_shadow` rollout so runtime matches the new governance posture. PID rolled cleanly from `33280` to `51463`, exactly one `v2.main` process remained, and `health_check --post-restart`, `validate_v2_execution --hours 24`, `validate_v2_collectors --hours 48 --check`, `post_restart_gate`, and `story23_daily_validation` all passed.
+- Apr 21 filter-governance follow-up: refreshed `reports/shadow_filter_review_20260421_003901.{md,csv}` supersedes the Apr 20 checkpoint note: `xgb_disagree` is `PROMOTE`, `edge_15pct` is `DROP`, `no_70_85c` stays `KEEP_SHADOW`, and `cqr_caution` remains `INSUFFICIENT_DATA`.
+- Apr 21 governance package follow-up: `scripts/build_apr22_governance_package.py` produced `reports/apr22_governance_package_20260421_003931.{md,json}`. Joint replay still fails the PF / concentration gates (`PF 1.19`, without-top-10 `-$1179.94`), and alpha decay stays `KEEP_HOLD_BASELINE`.
+- Apr 21 live-city decision: apply a one-for-one `Milan -> Toronto` swap at 5% and keep the other 14 live cities unchanged. Toronto is the only decision-grade post-epoch replacement that materially clears Milan on dry PF and P&L.
+- Active live book on disk and in runtime is now the 15-city INTL weighted roster in `v2/config.py` with Toronto replacing Milan.
+- Apr 21 live restart follow-up: `com.polymarket.v2` rolled cleanly from PID `51463` to `14152`; exactly one `v2.main` process remained.
+- Apr 21 post-reset follow-through: runtime filter posture now matches the refreshed shadow-filter review (`edge_15pct` removed, `xgb_disagree` still active). Launchd rolled `com.polymarket.v2` from PID `14152` to `27980`; after warm-up, `health_check --post-restart` -> GO, `validate_v2_execution --hours 24` -> PASS, `validate_v2_collectors --hours 48 --check` -> PASS, `story23_daily_validation` -> PASS, and `post_restart_gate` -> PASS after matched-window signal-volume and weather-DB-backed obs-freshness checks replaced the prior false WARNs.
+- Apr 21 ops-metrics follow-up: committed cash now uses remaining DB BUY notional instead of original order size, and `OMS._poll_live_fills()` now terminalizes partially filled orders when the CLOB reports `CANCELED`. The four stuck partial BUY rows (`5106`, `5110`, `5121`, `5146`) were marked `cancelled`, `committed_live_gap_usdc` returned to `0.0`, and `check_latest_ops_metrics()` now passes on the live trading DB.
+- Apr 21 Story 23 follow-up: live-city panel-gap / hard-block checks now filter to the active live lead window (`lead_hours <= V2_LIVE_MAX_LEAD_HOURS`). The prior Seoul warning was a D-2 shadow row (`lead_hours=48`), not an active live-book panel-gap issue. Current Story 23 output has `live_rows_panel_gap_over_warn=0` and `hard_blocks_live=0`; the remaining validator warning is only that there are no resolved live-city accuracy rows yet.
 - Live TP SELL chain interpretation tightened on Apr 18: `tp_activated=1` does not imply a missing SELL unless the position is in an eligible live TP sleeve. After the INTL-only rollout, monitor `yes_lotto`, `yes_edge_5_plus`, and `no_mid`; US sleeves remain shadow-only.
 
 ---
@@ -149,11 +157,11 @@ Latest follow-up (Apr 18):
 | W5 | **Istanbul quality** | `/edge-analysis` Istanbul segment, retrain cycle reports | Live sleeve is now PF 0.80 on 9 resolved dates; do not cut yet, but keep it under the Apr 22 governance gate. | WATCH |
 | W6 | **Taipei retained model** | Retrain cycle reports — check if Taipei publishes or stays retained | Still on old model. Constrained selector may be blocking updates. | WATCH |
 | W7 | **Post-S23 model accuracy** | `v2_signals` panel_gap column, `panel_gap_hard_block` / `panel_gap_shadow_warning` metrics | Model error should return to ±0.5°. Any hard block = investigate. | YELLOW: LA-heavy containment, Seoul shadow, Singapore outlier |
-| W8 | **Split-DB measurement-source hygiene** | `db_router.DB_PATHS`, ad hoc scripts, one-off sqlite commands | Any measurement query hitting `data/weather_trading.db` for `v2_signal_blocks` or `panel_gap` is stale and should be corrected. | WATCH |
-| W9 | **Live-city roster hold review** | Apr 22 scorecard | Keep current 15-city weighted INTL book until per-city evidence clears decision thresholds; no churn on the current sample. | HOLD |
+| W8 | **Split-DB measurement-source hygiene** | `db_router.DB_PATHS`, ad hoc scripts, one-off sqlite commands | Ops/analysis measurement reads have been retargeted to explicit tiers. Treat any new query against `data/weather_trading.db` for `v2_signal_blocks` or `panel_gap` as a regression. | DONE 2026-04-21 |
+| W9 | **Live-city roster follow-through** | Apr 21 roster-review artifact + next governance pass | Toronto replaced Milan at 5%; keep the other 14 live cities unchanged unless a broader decision-grade replacement case appears. | ACTIVE 2026-04-21 |
 | W10 | **Live TP executable-path integrity** | `v2_orders` where `mode='live' AND order_action='SELL'`, plus BBO checks | Live TP sells now exist; monitor that future live TP activations are consistent with executable bid path, not snapshot-only price moves. | MONITOR |
 | W11 | **Story 23 temp daily validator** | `uv run python -m scripts.story23_daily_validation` or `logs/story23_validation.log` | Daily PASS/WARN/CRITICAL for model_biases integrity, live panel-gap impact, and TP validation. Explicitly remove after Story 23 sign-off. | PASS 2026-04-20 |
-| W12 | **Committed cash gap monitor** | `uv run python -m scripts.post_restart_gate` or `/api/ops-metrics` | Post-restart gate shows `$53.70` DB vs CLOB committed-cash gap. Recheck after the next cycle; escalate only if it persists or widens. | WARN 2026-04-20 |
+| W12 | **Committed cash gap monitor** | `uv run python -m scripts.post_restart_gate` or `/api/ops-metrics` | `committed_live_gap_usdc` should stay near `0.0`. Positive wallet basis drift can remain informational, but any renewed DB/CLOB committed gap means a partial/canceled order lifecycle regression. | CLEAN 2026-04-21 |
 
 ---
 
@@ -161,10 +169,10 @@ Latest follow-up (Apr 18):
 
 | # | Item | Why now | Target |
 |---|------|---------|--------|
-| B1 | Split-DB ops / analysis hygiene | Prevent false-zero integrity reads from `data/weather_trading.db`; `measurement_integrity_check.py` is fixed, but remaining ad hoc scripts/queries still need the same cleanup. | ~Apr 22 |
+| B1 | Split-DB ops / analysis hygiene | DONE Apr 21. Current ops/analysis readers now use explicit tier routing; only broader legacy migration/backtest scripts remain outside this pass. | CLOSED |
 | B2 | First live TP SELL lifecycle validation | TP plumbing is on, but no live SELL has fired yet. Need one real order → fill → position update trace before calling the chain fully validated. | Next live TP fire |
 | B3 | Singapore post-fix outlier review | 6.03°C miss is the only large error in the first resolved live-city sample. Recheck after more Apr 18-19 markets resolve before taking action. | Daily until stable |
-| B4 | Formal live-city re-rank | Current live-only per-city sample is too thin. Re-rank only inside Apr 22 governance with decision-grade data. | Apr 22 |
+| B4 | Broader live-city re-rank beyond Toronto swap | Apr 21 review already applied the only clear decision-grade replacement. Live-only per-city samples are still too thin for broader churn. | Next governance pass |
 
 ---
 
@@ -224,8 +232,8 @@ Status:
 | P3a | P3 | **NO sizing overlay** — XGB <5% up, 5-10% haircut, calibration | **DONE** | Apr 12 |
 | P4a | P4 | **Drawdown throttle** — 5%→0.8x, 10%→0.5x, 15%→0.25x | **DONE** | Apr 12 |
 | P4b | P4 | **City concentration cap** — 25% live, 35% dry | **DONE** | Apr 12 |
-| P5 | P5 | **Alpha decay analysis** — model D-1 edge lifecycle | TODO | ~Apr 22 (research) |
-| P6a | P6 | **Region scorecard** — rolling 14d PF per region×side, extended to region×lead×side before any US or D-2 routing changes | TODO | ~Apr 22 |
+| P5 | P5 | **Alpha decay analysis** — model D-1 edge lifecycle | DONE | Apr 21 (packaged; `KEEP_HOLD_BASELINE`) |
+| P6a | P6 | **Region scorecard** — rolling 14d PF per region×side, extended to region×lead×side before any US or D-2 routing changes | **DONE** | Apr 20 |
 | P6b | P6 | **Shadow segment governance** — all kills need 10+ dates + stat test | COLLECTING | ~Apr 22 (need 10+ dates) |
 | P7 | P7 | **Joint replay** — bankroll-aware validation, all layers | **DONE** | Apr 12 |
 
@@ -251,7 +259,7 @@ Status:
 | # | Item | Why | Status |
 |---|------|-----|--------|
 | H17 | **Slippage gate blocks passive limit orders** | Wide-spread orders now route to `PassiveLimit` instead of being rejected, and passive skip reasons reject locally without attempting order creation. | **DONE** |
-| H18 | **Auto-tier epoch filter + persistence** | `scripts/auto_tier` uses 30-day window mixing legacy+Strategy J data — gives wrong signals (Dallas PF 1.24 in 30d vs PF 0.08 post-epoch). Needs `market_date >= DRY_EPOCH_DATE` filter and `city_tier_state`/`tier_audit_log` tables for persistence. | TODO |
+| H18 | **Auto-tier epoch filter + persistence** | `scripts/auto_tier` now enforces `market_date >= DRY_EPOCH_DATE`, persists `city_tier_state` / `tier_audit_log`, and feeds the current tier recommendation into governance / roster review artifacts. | DONE (validated Apr 20) |
 | H19 | **Tracked trailing TP live (INTL eligible sleeves)** | Apr 17 shipped the initial `yes_lotto` live rollout and verified the tracked SELL path. Apr 18 widened INTL live TP to `yes_lotto`, `yes_edge_5_plus`, and `no_mid`. US TP remains shadow-only, and `no_core` / `no_expensive` still do not route live exits. | **LIVE** (Apr 17 initial, Apr 18 widened) |
 | H20 | **Remove sigma from sizing overlay** | Sigma double-counts uncertainty: once in probability (correct, Brier -2.4%) and again in sizing (redundant, costs +$1,176 P&L). `_sizing_multiplier()` now keeps sigma out of position sizing while preserving sigma in `model_server.predict()` and isotonic calibration. | DONE (validated Apr 17) |
 | H1 | **Automated redemption live test** | NegRiskAdapter ABI fixed, tested on losers. | WAIT |

@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from db_router import get_conn
 from split_db_reads import load_market_snapshot_winners, load_wu_station_actuals
+from v2.tp_event_log import record_tp_event
 
 log = logging.getLogger(__name__)
 
@@ -204,6 +205,41 @@ class PositionManager:
     def set_exit_order_submitter(self, submitter: Callable[..., dict | None]):
         """Attach a synchronous tracked-exit submitter from the OMS layer."""
         self._exit_order_submitter = submitter
+
+    def _record_tp_event(
+        self,
+        conn: sqlite3.Connection,
+        pos: sqlite3.Row,
+        *,
+        event_type: str,
+        trigger_source: str,
+        current_yes_price: float,
+        current_price: float,
+        peak_price: float | None,
+        activation: float | None,
+        pullback: float | None,
+        take_pct: float | None,
+        order_id: int | None = None,
+        exit_reason: str | None = None,
+        order_status: str | None = None,
+        ts: str | None = None,
+    ):
+        record_tp_event(
+            pos,
+            event_type=event_type,
+            trigger_source=trigger_source,
+            current_price=current_price,
+            current_yes_price=current_yes_price,
+            peak_price=peak_price,
+            activation_multiple=activation,
+            pullback_pct=pullback,
+            take_pct=take_pct,
+            order_id=order_id,
+            order_status=order_status,
+            exit_reason=exit_reason,
+            ts=ts,
+            conn=conn,
+        )
 
     def _should_execute_trailing_exit(self, pos: sqlite3.Row) -> bool:
         """Return whether a triggered TP should submit a tracked exit order now.
@@ -788,6 +824,19 @@ class PositionManager:
                             entry,
                             activation,
                         )
+                        self._record_tp_event(
+                            conn,
+                            pos,
+                            event_type="activation",
+                            trigger_source="batch",
+                            current_yes_price=current_yes,
+                            current_price=current_price,
+                            peak_price=trail_peak,
+                            activation=activation,
+                            pullback=pullback,
+                            take_pct=take_pct,
+                            ts=now,
+                        )
 
                     if tp_activated:
                         # Update peak
@@ -796,6 +845,19 @@ class PositionManager:
                             conn.execute(
                                 "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
                                 [trail_peak, now, pos["id"]],
+                            )
+                            self._record_tp_event(
+                                conn,
+                                pos,
+                                event_type="peak",
+                                trigger_source="batch",
+                                current_yes_price=current_yes,
+                                current_price=current_price,
+                                peak_price=trail_peak,
+                                activation=activation,
+                                pullback=pullback,
+                                take_pct=take_pct,
+                                ts=now,
                             )
 
                         # Check pullback
@@ -828,6 +890,21 @@ class PositionManager:
                                     take_pct,
                                 )
                                 if exit_order:
+                                    self._record_tp_event(
+                                        conn,
+                                        pos,
+                                        event_type="exit_order",
+                                        trigger_source="batch",
+                                        current_yes_price=current_yes,
+                                        current_price=current_price,
+                                        peak_price=trail_peak,
+                                        activation=activation,
+                                        pullback=pullback,
+                                        take_pct=take_pct,
+                                        order_id=exit_order.get("id"),
+                                        exit_reason="tp_trailing",
+                                        order_status=exit_order.get("status"),
+                                    )
                                     exits.append(
                                         {
                                             "position_id": pos["id"],
@@ -941,6 +1018,19 @@ class PositionManager:
                     entry,
                     activation,
                 )
+                self._record_tp_event(
+                    conn,
+                    pos,
+                    event_type="activation",
+                    trigger_source="realtime",
+                    current_yes_price=current_yes_price,
+                    current_price=current_price,
+                    peak_price=trail_peak,
+                    activation=activation,
+                    pullback=pullback,
+                    take_pct=take_pct,
+                    ts=now,
+                )
 
             if tp_activated:
                 # Update peak
@@ -949,6 +1039,19 @@ class PositionManager:
                     conn.execute(
                         "UPDATE v2_positions SET trail_peak = ?, updated_at = ? WHERE id = ? AND status = 'open'",
                         [trail_peak, now, position_id],
+                    )
+                    self._record_tp_event(
+                        conn,
+                        pos,
+                        event_type="peak",
+                        trigger_source="realtime",
+                        current_yes_price=current_yes_price,
+                        current_price=current_price,
+                        peak_price=trail_peak,
+                        activation=activation,
+                        pullback=pullback,
+                        take_pct=take_pct,
+                        ts=now,
                     )
 
                 # Check pullback
@@ -979,6 +1082,21 @@ class PositionManager:
                             take_pct,
                         )
                         if exit_order:
+                            self._record_tp_event(
+                                conn,
+                                pos,
+                                event_type="exit_order",
+                                trigger_source="realtime",
+                                current_yes_price=current_yes_price,
+                                current_price=current_price,
+                                peak_price=trail_peak,
+                                activation=activation,
+                                pullback=pullback,
+                                take_pct=take_pct,
+                                order_id=exit_order.get("id"),
+                                exit_reason="tp_trailing",
+                                order_status=exit_order.get("status"),
+                            )
                             result["exit_order_submitted"] = True
                             log.warning(
                                 "RT TRAILING TP EXIT ORDER: %s %s %s — order=%s sell %.0f%% @ %.3f "

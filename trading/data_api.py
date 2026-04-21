@@ -36,6 +36,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_path
 
 log = logging.getLogger(__name__)
 
@@ -219,7 +220,7 @@ class DataAPIClient:
 
 def init_tp_tracking(db_path: Optional[str] = None):
     """Create tp_tracking table if it doesn't exist."""
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("trading")
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout=5000")
     try:
@@ -244,7 +245,7 @@ def record_tp_tracking(
     db_path: Optional[str] = None,
 ):
     """Record a new position for TP tracking (called on live BUY order)."""
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("trading")
     init_tp_tracking(db_path)
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout=5000")
@@ -265,7 +266,7 @@ def mark_tp_taken(
     db_path: Optional[str] = None,
 ):
     """Mark that TP partial sell has been executed for this position."""
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("trading")
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout=5000")
     try:
@@ -281,7 +282,7 @@ def mark_tp_taken(
 
 def has_tp_been_taken(condition_id: str, db_path: Optional[str] = None) -> bool:
     """Check if TP partial sell has already been taken for this condition."""
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("trading")
     init_tp_tracking(db_path)
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA busy_timeout=5000")
@@ -305,7 +306,7 @@ def _compare_with_db():
 
     print(f"Data API: {len(positions)} open positions\n")
 
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = sqlite3.connect(get_path("trading"))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     try:

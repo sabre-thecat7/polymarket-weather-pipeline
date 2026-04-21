@@ -24,7 +24,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db_router import get_conn
 from v2.bankroll import effective_bankroll
-from v2.ops_monitor import _get_open_order_metrics_cached, _get_wallet_usdc_cached
+from v2.ops_monitor import (
+    _get_db_open_buy_commitment,
+    _get_open_order_metrics_cached,
+    _get_wallet_usdc_cached,
+)
 
 
 @dataclass
@@ -61,7 +65,7 @@ def collect_reconcile_payload() -> dict:
             ORDER BY created_at DESC
             """
         ).fetchall()
-        committed_live_db = round(sum(float(row["size_usd"] or 0.0) for row in db_rows), 2)
+        committed_live_db = round(_get_db_open_buy_commitment(conn), 2)
 
         open_order_metrics = _get_open_order_metrics_cached(now_ts) or {
             "orders": [],

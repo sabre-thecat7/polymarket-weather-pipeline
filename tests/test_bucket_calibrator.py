@@ -1,8 +1,11 @@
 """Tests for BucketCalibrator — per-bucket isotonic probability calibration."""
 
 import math
+import sqlite3
+from unittest.mock import patch
 
 import numpy as np
+from scipy.stats import norm
 
 from v2.bucket_calibrator import (
     MIN_CALIBRATION_PAIRS,
@@ -149,13 +152,10 @@ class TestApply:
 
 class TestPersistence:
     def test_save_load_roundtrip(self, tmp_path):
-        import config as cfg
-
-        original_db = cfg.DB_PATH
         test_db = str(tmp_path / "test.db")
-        cfg.DB_PATH = test_db
+        db_paths = {"trading": test_db, "weather": test_db, "market": test_db}
 
-        try:
+        with patch("db_router.DB_PATHS", db_paths):
             cal = BucketCalibrator()
             probs, hits = TestCalibrate()._make_data(200)
             cal.calibrate("NYC", 24, probs, hits)
@@ -174,8 +174,184 @@ class TestPersistence:
                 orig = cal._calibrations[("NYC", 24)].apply(p)
                 restored = cal2._calibrations[("NYC", 24)].apply(p)
                 assert abs(orig - restored) < 0.01
-        finally:
-            cfg.DB_PATH = original_db
+
+    def test_save_to_db_migrates_legacy_primary_key(self, tmp_path):
+        test_db = str(tmp_path / "legacy_bucket_calibration.db")
+        db_paths = {"trading": test_db, "weather": test_db, "market": test_db}
+
+        conn = sqlite3.connect(test_db)
+        conn.execute(
+            """CREATE TABLE bucket_calibration_state (
+            city TEXT NOT NULL,
+            lead_hours INTEGER NOT NULL,
+            signal_source TEXT NOT NULL DEFAULT 'ols',
+            side TEXT NOT NULL DEFAULT 'all',
+            n_pairs INTEGER,
+            prob_min REAL,
+            prob_max REAL,
+            brier_raw REAL,
+            brier_calibrated REAL,
+            calibrated_at TEXT,
+            isotonic_json TEXT,
+            PRIMARY KEY (city, lead_hours, signal_source)
+        )"""
+        )
+        conn.execute(
+            """INSERT INTO bucket_calibration_state (
+            city, lead_hours, signal_source, side, n_pairs, prob_min, prob_max,
+            brier_raw, brier_calibrated, calibrated_at, isotonic_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                "NYC",
+                24,
+                "ols",
+                "YES",
+                55,
+                0.1,
+                0.9,
+                0.2,
+                0.18,
+                "2026-04-21T00:00:00+00:00",
+                "{}",
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        with patch("db_router.DB_PATHS", db_paths):
+            cal = BucketCalibrator()
+            probs, hits = TestCalibrate()._make_data(200)
+            cal.calibrate("NYC", 24, probs, hits)
+            assert cal.save_to_db(signal_source="ols", side=None) == 1
+
+            conn = sqlite3.connect(test_db)
+            cols = conn.execute("PRAGMA table_info(bucket_calibration_state)").fetchall()
+            pk_cols = [row[1] for row in sorted(cols, key=lambda row: row[5]) if row[5] > 0]
+            side_counts = conn.execute(
+                "SELECT side, COUNT(*) FROM bucket_calibration_state GROUP BY side ORDER BY side"
+            ).fetchall()
+            conn.close()
+
+        assert pk_cols == ["city", "lead_hours", "signal_source", "side"]
+        assert side_counts == [("YES", 1), ("all", 1)]
+
+    def test_load_from_db_defaults_to_pooled_side_only(self, tmp_path):
+        test_db = str(tmp_path / "bucket_calibration_side_filter.db")
+        db_paths = {"trading": test_db, "weather": test_db, "market": test_db}
+
+        with patch("db_router.DB_PATHS", db_paths):
+            cal = BucketCalibrator()
+            probs, hits = TestCalibrate()._make_data(200)
+            cal.calibrate("NYC", 24, probs, hits)
+            assert cal.save_to_db(signal_source="ols", side="YES") == 1
+
+            pooled = BucketCalibrator()
+            assert pooled.load_from_db(signal_source="ols") == 0
+
+            yes_only = BucketCalibrator()
+            assert yes_only.load_from_db(signal_source="ols", side="YES") == 1
+
+    def test_calibrate_from_db_filters_to_post_epoch(self, tmp_path):
+        test_db = str(tmp_path / "bucket_calibration_epoch.db")
+        db_paths = {"trading": test_db, "weather": test_db, "market": test_db}
+
+        conn = sqlite3.connect(test_db)
+        conn.execute(
+            """CREATE TABLE v2_signals (
+            city TEXT,
+            market_date TEXT,
+            lead_hours INTEGER,
+            bucket TEXT,
+            our_prob REAL,
+            signal_source TEXT,
+            variant TEXT,
+            posterior_mean REAL,
+            posterior_std REAL,
+            side TEXT
+        )"""
+        )
+
+        signal_rows = []
+        actuals = {}
+        for idx in range(30):
+            market_date = f"2026-04-{(idx % 6) + 1:02d}"
+            signal_rows.append(
+                ("NYC", market_date, 24, "60-61", 0.55, "ols", None, 61.0, 2.0, "NO")
+            )
+            actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
+        for idx in range(60):
+            market_date = f"2026-04-{(idx % 12) + 8:02d}"
+            signal_rows.append(
+                ("NYC", market_date, 24, "60-61", 0.60, "ols", None, 61.0, 2.0, "NO")
+            )
+            actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
+
+        conn.executemany(
+            """INSERT INTO v2_signals (
+            city, market_date, lead_hours, bucket, our_prob, signal_source,
+            variant, posterior_mean, posterior_std, side
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            signal_rows,
+        )
+        conn.commit()
+        conn.close()
+
+        with patch("db_router.DB_PATHS", db_paths):
+            with patch("v2.bucket_calibrator.load_wu_city_actuals", return_value=actuals):
+                cal = BucketCalibrator()
+                summary = cal.calibrate_from_db(signal_source="ols")
+
+        assert summary["NYC"] == 60
+
+    def test_calibrate_from_db_reconstructs_raw_bucket_probs(self, tmp_path):
+        test_db = str(tmp_path / "bucket_calibration_raw_prob.db")
+        db_paths = {"trading": test_db, "weather": test_db, "market": test_db}
+
+        conn = sqlite3.connect(test_db)
+        conn.execute(
+            """CREATE TABLE v2_signals (
+            city TEXT,
+            market_date TEXT,
+            lead_hours INTEGER,
+            bucket TEXT,
+            our_prob REAL,
+            signal_source TEXT,
+            variant TEXT,
+            posterior_mean REAL,
+            posterior_std REAL,
+            side TEXT
+        )"""
+        )
+
+        signal_rows = []
+        actuals = {}
+        for idx in range(60):
+            market_date = f"2026-04-{(idx % 12) + 8:02d}"
+            signal_rows.append(
+                ("NYC", market_date, 24, "60-61", 0.95, "ols", None, 61.0, 2.0, "NO")
+            )
+            actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
+
+        conn.executemany(
+            """INSERT INTO v2_signals (
+            city, market_date, lead_hours, bucket, our_prob, signal_source,
+            variant, posterior_mean, posterior_std, side
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            signal_rows,
+        )
+        conn.commit()
+        conn.close()
+
+        with patch("db_router.DB_PATHS", db_paths):
+            with patch("v2.bucket_calibrator.load_wu_city_actuals", return_value=actuals):
+                cal = BucketCalibrator()
+                cal.calibrate_from_db(signal_source="ols")
+
+        cal_state = cal._calibrations[("NYC", 24)]
+        expected_raw = float(norm.cdf(62.0, 61.0, 2.0) - norm.cdf(60.0, 61.0, 2.0))
+        assert abs(cal_state.prob_min - expected_raw) < 1e-3
+        assert abs(cal_state.prob_max - expected_raw) < 1e-3
+        assert cal_state.prob_max < 0.5
 
 
 # ── Degeneracy guard ───────────────────────────────────────────────

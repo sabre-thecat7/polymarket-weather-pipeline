@@ -14,6 +14,7 @@ import sys
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0])
 import config
+from db_router import get_conn
 
 US_STATIONS = ["KLGA", "KORD", "KDAL", "KMIA", "KATL", "KSEA"]
 DIFF_THRESHOLD = 10  # °F — flag WU/station disagreements larger than this
@@ -201,8 +202,7 @@ def main():
     )
     args = parser.parse_args()
 
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("weather")
 
     try:
         outliers = find_outliers(conn)

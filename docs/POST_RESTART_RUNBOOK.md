@@ -57,7 +57,7 @@ This runs the standard post-reset sequence in order and returns the worst status
 5. Latest `ops_metrics` snapshot for wallet drift, deployed/committed capital, and stale telemetry.
 6. Signal volume versus yesterday so silent model-input failures are detected.
 7. Prediction failure rate in the last hour from `logs/v2_error.log`.
-8. Live TP SELL chain state: TP-eligible live INTL activations (`yes_lotto`, `yes_edge_5_plus`, `no_mid`) versus recent SELL orders/fills.
+8. Live TP SELL chain state: TP-eligible live INTL YES activations (`yes_lotto`, `yes_edge_5_plus`) versus recent SELL orders/fills, plus the ledger-backed YES TP audit status from `v2_tp_events`.
 9. Split-DB hygiene by checking whether the legacy monolith DB is still open.
 10. Live-city Redis obs freshness via `pm:obs:{city}` keys.
 
@@ -75,6 +75,7 @@ Look for:
 - collectors writing fresh data again
 - panel-gap warnings not increasing
 - live TP state not stuck in TP-eligible `tp_activated=1` with no SELL path activity
+- suspicious YES TP audit rows staying empty in the Story 23 markdown artifact
 
 ## Daily Recovery Checks
 
@@ -91,7 +92,8 @@ What matters during the recovery window:
 - live and dry PF trend after the reset
 - panel-gap hard blocks and shadow warnings
 - any wallet drift or reconcile mismatch
-- first real live TP SELL lifecycle once an eligible INTL TP sleeve actually activates
+- first real live TP SELL lifecycle once an eligible INTL YES TP sleeve actually activates
+- compact TP audit markdown artifacts under `reports/story23_tp_audit_YYYYMMDD.md`
 
 ## Weekly / Governance Checks
 
@@ -108,7 +110,7 @@ Resets should also feed into the normal governance cadence, not only the immedia
 3. `scripts.reconcile_live --fix` remains the fallback for already-filled downtime gaps outside startup open-order recovery scope.
 4. If `/api/bucket_probs` returns 500 while other dashboard endpoints look healthy, restart `com.polymarket.dashboard` and re-smoke the API.
 5. A dashboard warning is not automatically a trading-engine failure, but it should still be investigated after reset.
-6. TP SELL warnings should be interpreted only against TP-eligible live INTL segments (`yes_lotto`, `yes_edge_5_plus`, `no_mid`). Open positions outside those sleeves, including US positions and non-eligible NO sleeves, can show `tp_activated=1` without implying a missing SELL.
+6. TP SELL warnings should be interpreted only against TP-eligible live INTL YES segments (`yes_lotto`, `yes_edge_5_plus`). Open positions outside those sleeves, including US positions and non-eligible NO sleeves, can show `tp_activated=1` without implying a missing SELL.
 
 ## Escalation Guide
 
@@ -121,6 +123,7 @@ Treat these as immediate blockers:
 Treat these as warnings requiring follow-up:
 - dashboard smoke failures with healthy core services
 - live TP SELL chain has a TP-eligible activation but no SELL order/fill follows
+- ledger-backed YES TP audit reports suspicious or missing-config live sells
 - moderate wallet drift
 - stale Redis obs keys for some live cities right after startup
 

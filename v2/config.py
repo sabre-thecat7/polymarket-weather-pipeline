@@ -101,6 +101,10 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # Sharpe (12+ dates, non-lotto filter). Fixed floors for lotto-only engines
 # (Taipei, Ankara) and borderline keep (Chengdu). New adds: Paris, Shanghai,
 # Munich, Tel Aviv, Milan — all pass non-lotto PF>1.2 + Sharpe>3.9 gate.
+# Apr 21 Story F: targeted one-for-one roster swap. Toronto replaces Milan at
+# the same 5% weight after the Apr 22 review package flagged Milan as a
+# decision-grade sub-baseline incumbent and Toronto as the only clear
+# post-epoch replacement candidate.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
 _DEFAULT_LIVE_ALLOCATIONS = {
     "Chongqing": 0.14,  # PF 2.27, Sharpe 9.8 — non-lotto #1
@@ -113,7 +117,7 @@ _DEFAULT_LIVE_ALLOCATIONS = {
     "Seoul": 0.06,  # PF 1.20, Sharpe 4.5
     "Tel Aviv": 0.06,  # PF 1.33, Sharpe 3.9 — added Apr 19
     "Taipei": 0.05,  # PF 1.01, Sharpe 0.2 — lotto engine only
-    "Milan": 0.05,  # PF 1.23, Sharpe 3.9 — added Apr 19
+    "Toronto": 0.05,  # Apr 21 swap-in: PF 1.99 on 11 post-epoch dry dates
     "Ankara": 0.05,  # PF 1.01, Sharpe 0.1 — lotto engine only
     "Istanbul": 0.03,  # PF 1.15, Sharpe 2.0
     "Chengdu": 0.04,  # PF 0.99, Sharpe -0.3 — borderline keep, minimal weight

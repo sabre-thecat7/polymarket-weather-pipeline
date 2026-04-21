@@ -14,11 +14,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import config
+from db_router import get_conn
 
 
 def _get_conn():
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
     return conn
 

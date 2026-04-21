@@ -351,7 +351,7 @@ def test_e2e_pipeline():
 
     try:
         # Patch config.DB_PATH globally so all modules use the temp DB
-        with patch("config.DB_PATH", db_path), patch("collectors.db.DB_PATH", db_path):
+        with patch("config.DB_PATH", db_path), patch("collectors.db.DB_PATH", db_path), patch("db_router.DB_PATHS", {"trading": db_path, "weather": db_path, "market": db_path}):
             # ── Step 1: Create schema ──────────────────────────────────
             _create_db(db_path)
 

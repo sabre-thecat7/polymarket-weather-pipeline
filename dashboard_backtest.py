@@ -26,6 +26,7 @@ import streamlit as st
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config  # noqa: E402
+from db_router import get_conn  # noqa: E402
 
 st.set_page_config(
     page_title="Backtest — Polymarket Weather",
@@ -117,10 +118,9 @@ def load_backtest_results():
 
 @st.cache_data(ttl=3600)
 def load_market_volume():
-    import sqlite3
     from collections import defaultdict
 
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("market")
     conn.row_factory = sqlite3.Row
     try:
         check = conn.execute(
@@ -726,7 +726,7 @@ st.caption(
     "Data accumulates daily — rerun backtest to refresh."
 )
 
-_pp_conn = sqlite3.connect(config.DB_PATH)
+_pp_conn = get_conn("market")
 _pp_conn.row_factory = sqlite3.Row
 
 # Check how many resolved city-dates have snapshot data

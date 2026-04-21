@@ -24,6 +24,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_conn
 from models.bayesian_temp import DEFAULT_BUCKETS, BayesianTempModel
 from models.signals import parse_bucket_boundaries
 
@@ -35,6 +36,37 @@ INTL_CITIES = [
     c for c in ALL_CITIES if config.CITIES.get(c, {}).get("temperature_unit") == "celsius"
 ]
 LEAD_HOURS = [0, 24, 48, 72]
+_LEGACY_MONOLITH_DB_PATH = os.path.expanduser("~/polymarket/data/weather_trading.db")
+
+
+def _open_compat_db(tier: str, db_path: str = None) -> sqlite3.Connection:
+    """Open a DB connection while honoring temp monolith overrides in tests.
+
+    Older tests patch config.DB_PATH to point at a temporary monolith DB and
+    expect all backtester reads/writes to use that file instead of routed split
+    tiers. Keep routed behavior by default, but treat any non-canonical legacy
+    DB path as an explicit runtime override.
+    """
+    if db_path:
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    if config.DB_PATH != _LEGACY_MONOLITH_DB_PATH:
+        conn = sqlite3.connect(config.DB_PATH)
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    return get_conn(tier)
+
+
+def _open_backtest_results_db() -> sqlite3.Connection:
+    """Open the DB used for backtest_results persistence.
+
+    Default to the routed trading tier in split-DB mode, but honor an explicit
+    runtime override when callers patch config.DB_PATH to point at a temp DB.
+    """
+    return _open_compat_db("trading")
 
 
 def _f_to_c(f: float) -> float:
@@ -110,8 +142,7 @@ def _load_real_buckets_map(city: str, db_path: str = None) -> dict[str, list[tup
     Returns {date_str: [(label, lo_f, hi_f), ...]} mapping.
     Falls back to empty dict if no snapshots exist.
     """
-    db_path = db_path or config.DB_PATH
-    conn = sqlite3.connect(db_path)
+    conn = _open_compat_db("market", db_path=db_path)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -181,7 +212,7 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False, model_type="bayes
         model.fit()
 
     station = config.CITIES[city]["primary_station"]
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("weather")
     conn.row_factory = sqlite3.Row
 
     is_celsius = config.CITIES[city].get("temperature_unit") == "celsius"
@@ -306,7 +337,8 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False, model_type="bayes
             continue
 
         # Use real market buckets when available, else fall back to synthetic
-        if date in real_buckets_map and len(real_buckets_map[date]) >= 3:
+        has_real_buckets = date in real_buckets_map and len(real_buckets_map[date]) >= 3
+        if has_real_buckets:
             buckets = real_buckets_map[date]
             n_real_used += 1
         else:
@@ -387,7 +419,7 @@ def run_backtest(city="NYC", walk_forward=False, use_wu=False, model_type="bayes
                 "ensemble_spread": spread,
                 "sigma_scaling": pred.get("sigma_scaling", 1.0),
                 "bias_correction": pred.get("bias_correction", 0.0),
-                "used_real_buckets": date in real_buckets_map,
+                "used_real_buckets": has_real_buckets,
             }
         )
 
@@ -434,7 +466,7 @@ def save_results(results):
         return
 
     run_ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = _open_backtest_results_db()
     try:
         # Add new columns if missing (safe migration for existing DBs)
         for col, dtype in [
@@ -502,7 +534,7 @@ def save_results(results):
 
 def load_results():
     """Load backtest results from DB. Returns list of dicts."""
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = _open_backtest_results_db()
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -527,7 +559,7 @@ def load_results():
 
 def get_last_run_ts():
     """Get timestamp of last backtest run, or None."""
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = _open_backtest_results_db()
     try:
         row = conn.execute("SELECT MAX(run_ts) FROM backtest_results").fetchone()
         return row[0] if row and row[0] else None
@@ -819,7 +851,7 @@ def backtest_price_path_exits(results=None, cities=None, min_edge=0.05):
     if cities:
         results = [r for r in results if r["city"] in cities]
 
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("market")
     conn.row_factory = sqlite3.Row
 
     # Pre-load all snapshot data grouped by (city, market_date, bucket_label)

@@ -1,5 +1,7 @@
 """Tests for v2/model_registry.py — Model Registry routing (#47)."""
 
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 from v2.model_registry import ModelConfig, ModelRegistry, is_us
@@ -325,7 +327,10 @@ class TestModelServerConformalShadows:
             "rolling_bias": json.dumps({"0": -0.3}),
             "rolling_n": json.dumps({"0": 50}),
         }
-        ms.load_from_redis_data("NYC", data)
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            assert ms.load_from_redis_data("NYC", data) is True
 
         result = ms.predict_conformal(
             "NYC",
@@ -373,7 +378,10 @@ class TestModelServerConformalShadows:
             "rolling_bias": json.dumps({}),
             "rolling_n": json.dumps({}),
         }
-        ms.load_from_redis_data("NYC", data)
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        with patch("v2.model_server.get_conn", return_value=mock_conn):
+            assert ms.load_from_redis_data("NYC", data) is True
         # No conformal calibration — should fallback
 
         result = ms.predict_conformal(

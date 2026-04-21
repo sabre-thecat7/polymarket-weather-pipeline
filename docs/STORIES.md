@@ -1,8 +1,8 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: batch
 Started: 2026-04-11
-Last updated: 2026-04-20
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Story 23 follow-up: Apr 20 launchd restart rolled V2 cleanly and the full post-reset gate passed with one non-blocking committed-cash warning.
+Last updated: 2026-04-21
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Apr 20 governance follow-up: P6a scorecard automation shipped and US D-1 NO now has a persisted shadow telemetry lane (`us_d1_no_shadow`) loaded in runtime without changing live routing. Apr 21 governance follow-up: the Apr 22 governance package and live-city roster review are shipped, Toronto replaced Milan at 5%, and the latest V2 restart rolled PID `51463` -> `14152`. `health_check --post-restart` is GO; `post_restart_gate` still warns on ops-metrics drift, low signal volume, and stale Redis live-obs keys.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -1097,6 +1097,32 @@ Status: done
 
 ---
 
+## Story 24: Calibration Persistence + Epoch Hardening (2026-04-21)
+
+As the V2 calibration stack, I want bucket and sigma calibration state to respect the post-epoch governance window and preserve side-aware persistence so that live probabilities do not mix stale pre-epoch evidence or silently collapse per-side rows.
+
+Acceptance criteria:
+- [x] `bucket_calibration_state` migrates to PK `(city, lead_hours, signal_source, side)` when legacy schema is detected.
+- [x] `BucketCalibrator.calibrate_from_db()` and `SigmaCalibrator.calibrate_from_db()` both enforce `DRY_EPOCH_DATE` as the lower bound.
+- [x] Live `ModelServer` loads pooled `side='all'` bucket calibrations only until side-aware apply semantics are rebuilt.
+- [x] Focused regression tests cover schema migration, pooled-safe load, and post-epoch filtering.
+
+Error handling:
+- Legacy bucket-calibration schema on load/save -> migrate table in place with a WARNING log and preserve surviving rows best-effort.
+- No pooled bucket rows available after migration -> load zero bucket calibrations and fall back to raw sigma-calibrated probabilities.
+- Calibration query failure -> log ERROR and keep the previous/no calibration state.
+
+### Chunks:
+- [x] Chunk 1: Legacy `bucket_calibration_state` migration + pooled-safe live load.
+- [x] Chunk 2: `DRY_EPOCH_DATE` floor for bucket + sigma recalibration queries.
+- [x] Chunk 3: Focused regression tests (`tests/test_bucket_calibrator.py`, `tests/test_sigma_calibrator.py`) — verified.
+
+E2e tests: not run
+Docs updated: yes
+Status: done
+
+---
+
 ## Story 23: model_biases Redis Fix + Panel-Gap Breaker (2026-04-17)
 
 **Root cause**: `model_biases` (pre-regression per-model per-lead NWP debiasing) omitted from all 3 Redis code paths: trainer publish (`model_trainer.py:388`), startup hydration (`redis_client.py:96`), and Redis loader (`model_server.py:120`). When ModelServer loaded from Redis, `_debias_forecasts()` received empty dict → returned raw NWP forecasts. OLS (trained on debiased inputs) produced predictions up to 29°F off from NWP consensus. Systematic cold bias since ~Apr 12 as spring heat amplified NWP model biases.
@@ -1140,7 +1166,7 @@ Status: done
 - TP live-exit plumbing is now a concrete warning item, not just a pending first-fire note: the validator sees 2 open live positions with `tp_activated=1`, but no live TP SELL orders/fills in the last 48 hours.
 
 **Apr 20 follow-up:**
-- Active live roster is now the 15-city INTL weighted set defined in `v2/config.py`: Chongqing, Sao Paulo, Singapore, Jakarta, Paris, Shanghai, Munich, Seoul, Tel Aviv, Taipei, Milan, Ankara, Chengdu, Istanbul, Shenzhen.
+- Active live roster is now the 15-city INTL weighted set defined in `v2/config.py`: Chongqing, Sao Paulo, Singapore, Jakarta, Paris, Shanghai, Munich, Seoul, Tel Aviv, Taipei, Toronto, Ankara, Chengdu, Istanbul, Shenzhen.
 - `PositionManager.refresh_open_tp_configs()` now clears stale `tp_activated` / `trail_peak` state whenever a sleeve is disabled, so the Apr 19 NO TP-off posture no longer leaves open positions falsely armed after restart/manual refresh.
 - D-1 filter governance updated from the Apr 20 post-epoch review: `xgb_disagree` is promoted back to an active INTL OLS NO block, `edge_15pct` is promoted to an active D-1 block, `no_70_85c` stays dropped, and `cqr_caution` remains shadow-only pending more executed XGB-primary NO rows.
 - `com.polymarket.v2` was restarted through launchd on Apr 20; the PID rolled cleanly from `20142` to `16100` and exactly one `v2.main` process remained.
@@ -1149,6 +1175,12 @@ Status: done
 - TP sell audit conclusion: the five Apr 19 live NO TP SELLs were legitimate pre-disable `no_mid` exits. The current source-position `tp_hold` / `tp_activation=NULL` state is expected after tracked SELL fills and is not itself a bug signal.
 - Shenzhen `>=32°C` YES exposed the real TP issue: live batch fallback was still using Redis `pm:market` snapshot `yes_price`, while real-time live TP correctly uses executable YES `best_bid`. Snapshot prices crossed 4x activation; executable bid never did.
 - Fix shipped Apr 20: `PositionManager.check_trailing_exits()` is now dry-only. Live TP arming/exits are owned by `ExitMonitor`'s bid-based path. V2 was restarted again and rolled cleanly from `16100` to `23470`; post-fix `health_check --post-restart` GO, `story23_daily_validation` PASS, `reconcile_live --fills` PASS, and `post_restart_gate` still showed only the pre-existing committed-cash WARN.
+- Apr 20 TP audit follow-through: `v2_tp_events` now feeds both `scripts.story23_daily_validation` and `scripts.post_restart_gate`. The daily validator writes a compact markdown artifact to `reports/story23_tp_audit_YYYYMMDD.md`, and the restart gate now surfaces the same YES TP audit counts/details directly instead of relying only on coarse SELL-chain counts.
+- Apr 21 filter-governance follow-up: refreshed `reports/shadow_filter_review_20260421_003901.md` / `.csv` supersedes the Apr 20 checkpoint note. Current review read: `xgb_disagree` -> `PROMOTE`, `edge_15pct` -> `DROP`, `no_70_85c` -> `KEEP_SHADOW`, `cqr_caution` -> `INSUFFICIENT_DATA`.
+- Apr 21 runtime filter follow-through: `v2/signal_engine.py` now matches that refreshed review. `xgb_disagree` stays active, while `edge_15pct` has been removed from live runtime gating.
+- Apr 21 governance package follow-up: `scripts/build_apr22_governance_package.py` generated `reports/apr22_governance_package_20260421_003931.md` / `.json`. Joint replay still needs work (`PF 1.19`, without-top-10 `-$1179.94`) and alpha decay stays `KEEP_HOLD_BASELINE`.
+- Apr 21 live-city review follow-up: `scripts/build_live_city_roster_review.py` generated `reports/live_city_roster_review_20260421_004609.md` / `.json` and recommended a single one-for-one swap: Toronto replaces Milan at 5%. No broader churn cleared the bar.
+- Apr 21 runtime follow-through: V2 restarted again after the filter/runtime alignment; launchd rolled PID `14152` -> `27980`, exactly one `v2.main` process remained, the first immediate health check warmed from WARN to GO on the next pass, the execution / collector / Story 23 validators stayed green, and `post_restart_gate` passed after the matched-window signal-volume and weather-DB-backed obs-freshness fixes removed the prior false WARNs.
 
 **Write-order invariant**: Trainer persists SQLite first, then Redis, then emits `model_refit` event. This ordering is required for the parity check to work correctly during hot-reload.
 

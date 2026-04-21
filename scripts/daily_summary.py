@@ -19,7 +19,7 @@ import sys
 from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config
+from db_router import get_conn
 
 
 def _sign(val: float) -> str:
@@ -81,7 +81,7 @@ def _side_order_stats(orders: list[dict]) -> dict:
 
 def print_summary(target_date: str) -> dict:
     """Print the daily summary and return structured data."""
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     resolved = get_resolved_trades(conn, target_date)

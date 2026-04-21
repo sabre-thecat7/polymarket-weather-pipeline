@@ -20,8 +20,15 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import config
+from db_router import get_conn
 
 RESULTS = []
+
+
+def get_ops_conn() -> sqlite3.Connection:
+    conn = get_conn("trading")
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def _pass(test, detail=""):
@@ -374,9 +381,7 @@ def test_data_api_connectivity():
 def test_live_dry_isolation():
     """Verify live and dry-run orders are properly isolated in order_log."""
     try:
-        conn = sqlite3.connect(config.DB_PATH)
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.row_factory = sqlite3.Row
+        conn = get_ops_conn()
 
         # Check that live orders don't have dry_run status
         leak = conn.execute(
@@ -408,9 +413,7 @@ def test_live_dry_isolation():
 
 def run(as_json=False, verbose=False):
     RESULTS.clear()
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.row_factory = sqlite3.Row
+    conn = get_ops_conn()
     test_db_schema(conn)
     test_celsius_data_flow(conn)
     test_config_consistency()

@@ -25,6 +25,13 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, ".")
 import config
+from db_router import get_conn
+
+
+def connect_trading_db() -> sqlite3.Connection:
+    conn = get_conn("trading")
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def load_v1_signals(conn, date_filter=None):
@@ -144,9 +151,6 @@ def check_redis_consistency():
     except Exception:
         return [{"check": "redis_connection", "status": "FAIL", "detail": "Redis not reachable"}]
 
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.row_factory = sqlite3.Row
-
     # Check model keys exist for all cities
     missing_models = []
     for city in config.CITIES:
@@ -203,7 +207,6 @@ def check_redis_consistency():
         }
     )
 
-    conn.close()
     r.close()
     return checks
 
@@ -225,8 +228,7 @@ def main():
     parser.add_argument("--json", action="store_true", help="JSON output")
     args = parser.parse_args()
 
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.row_factory = sqlite3.Row
+    conn = connect_trading_db()
 
     v1 = load_v1_signals(conn, args.date)
     v2 = load_v2_signals(conn, args.date)

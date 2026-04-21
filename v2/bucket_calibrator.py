@@ -30,12 +30,107 @@ from sklearn.isotonic import IsotonicRegression
 
 from db_router import get_conn
 from split_db_reads import load_wu_city_actuals
+from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
 
 # Minimum calibration pairs per (city, lead) to fit isotonic regression.
 # Below this, raw probs pass through unchanged.
 MIN_CALIBRATION_PAIRS = 50
+
+_BUCKET_CALIBRATION_PK = ("city", "lead_hours", "signal_source", "side")
+
+
+def _prune_city_lead_rows(conn, table_name: str, where_sql: str, where_params: list, keys: list[tuple[str, int]]) -> None:
+    """Delete stale (city, lead) rows for one calibration lane/source."""
+    if keys:
+        placeholders = ", ".join(["(?, ?)"] * len(keys))
+        params = [*where_params]
+        for city, lead_h in keys:
+            params.extend([city, lead_h])
+        conn.execute(
+            f"""DELETE FROM {table_name}
+                   WHERE {where_sql}
+                     AND (city, lead_hours) NOT IN ({placeholders})""",
+            params,
+        )
+        return
+
+    conn.execute(f"DELETE FROM {table_name} WHERE {where_sql}", where_params)
+
+
+def _bucket_calibration_table_sql(table_name: str = "bucket_calibration_state") -> str:
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            city TEXT NOT NULL,
+            lead_hours INTEGER NOT NULL,
+            signal_source TEXT NOT NULL DEFAULT 'ols',
+            side TEXT NOT NULL DEFAULT 'all',
+            n_pairs INTEGER,
+            prob_min REAL,
+            prob_max REAL,
+            brier_raw REAL,
+            brier_calibrated REAL,
+            calibrated_at TEXT,
+            isotonic_json TEXT,
+            PRIMARY KEY (city, lead_hours, signal_source, side)
+        )
+    """
+
+
+def _ensure_bucket_calibration_table(conn) -> None:
+    exists = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='bucket_calibration_state'"
+    ).fetchone()[0]
+    if not exists:
+        conn.execute(_bucket_calibration_table_sql())
+        return
+
+    cols = conn.execute("PRAGMA table_info(bucket_calibration_state)").fetchall()
+    col_names = {row[1] for row in cols}
+    pk_cols = tuple(row[1] for row in sorted(cols, key=lambda row: row[5]) if row[5] > 0)
+    missing_cols = sorted({"signal_source", "side"} - col_names)
+
+    if pk_cols == _BUCKET_CALIBRATION_PK and not missing_cols:
+        return
+
+    row_count = conn.execute("SELECT COUNT(*) FROM bucket_calibration_state").fetchone()[0]
+    log.warning(
+        "BucketCalibrator: migrating bucket_calibration_state schema "
+        "(pk=%s missing=%s rows=%d)",
+        pk_cols,
+        missing_cols,
+        row_count,
+    )
+
+    conn.execute("DROP TABLE IF EXISTS bucket_calibration_state_new")
+    conn.execute(_bucket_calibration_table_sql("bucket_calibration_state_new"))
+
+    signal_source_expr = "COALESCE(signal_source, 'ols')" if "signal_source" in col_names else "'ols'"
+    side_expr = "COALESCE(side, 'all')" if "side" in col_names else "'all'"
+    conn.execute(
+        f"""
+        INSERT OR REPLACE INTO bucket_calibration_state_new
+            (city, lead_hours, signal_source, side, n_pairs, prob_min, prob_max,
+             brier_raw, brier_calibrated, calibrated_at, isotonic_json)
+        SELECT city,
+               lead_hours,
+               {signal_source_expr},
+               {side_expr},
+               n_pairs,
+               prob_min,
+               prob_max,
+               brier_raw,
+               brier_calibrated,
+               calibrated_at,
+               isotonic_json
+        FROM bucket_calibration_state
+        """
+    )
+    conn.execute("DROP TABLE bucket_calibration_state")
+    conn.execute(
+        "ALTER TABLE bucket_calibration_state_new RENAME TO bucket_calibration_state"
+    )
 
 
 def _parse_short_bucket(label: str) -> tuple[float, float]:
@@ -90,6 +185,15 @@ def _actual_in_bucket(actual_temp: float, lo: float, hi: float) -> bool:
     if math.isinf(hi) and hi > 0:
         return actual_temp >= lo
     return lo <= actual_temp < hi
+
+
+def _reconstruct_bucket_prob(
+    posterior_mean: float, posterior_std: float, lo: float, hi: float
+) -> float:
+    """Rebuild the raw bucket probability surface runtime feeds into isotonic."""
+    safe_std = max(float(posterior_std), 0.1)
+    prob = float(norm.cdf(hi, posterior_mean, safe_std) - norm.cdf(lo, posterior_mean, safe_std))
+    return float(np.clip(prob, 0.001, 0.999))
 
 
 @dataclass
@@ -258,10 +362,11 @@ class BucketCalibrator:
         """Load calibration data from v2_signals + wu_daily and fit all cities.
 
         For each resolved (city, date):
-          - Get signal bucket probs for the given source
+                    - Reconstruct the raw bucket prob surface for the given source
+                        from stored posterior_mean/posterior_std
           - Get actual temp from wu_daily
           - Determine which bucket was hit
-          - Build (our_prob, hit) pairs
+                    - Build (raw_prob, hit) pairs
           - Fit IsotonicRegression per (city, lead)
 
         Args:
@@ -281,9 +386,16 @@ class BucketCalibrator:
         try:
             conn = get_conn("trading")
 
+            if city is None:
+                self._calibrations.clear()
+            else:
+                stale_keys = [key for key in self._calibrations if key[0] == city]
+                for key in stale_keys:
+                    self._calibrations.pop(key, None)
+
             city_filter = ""
             side_filter = ""
-            params: list = []
+            params: list = [v2cfg.DRY_EPOCH_DATE]
             if city:
                 city_filter = "AND s.city = ?"
                 params.append(city)
@@ -303,10 +415,15 @@ class BucketCalibrator:
 
             signal_rows = conn.execute(
                 f"""
-                SELECT s.city, s.market_date, s.lead_hours, s.bucket, s.our_prob
+                SELECT s.city, s.market_date, s.lead_hours, s.bucket,
+                       s.posterior_mean, s.posterior_std
                 FROM v2_signals s
                 WHERE {source_filter}
                 AND s.our_prob IS NOT NULL
+                AND s.posterior_mean IS NOT NULL
+                AND s.posterior_std IS NOT NULL
+                AND s.posterior_std > 0
+                AND s.market_date >= ?
                 AND s.market_date <= date('now', '-1 day')
                 AND s.posterior_mean BETWEEN -30 AND 130
                 {city_filter}
@@ -326,8 +443,8 @@ class BucketCalibrator:
                     row[2],
                     row[3],
                     row[4],
+                    row[5],
                     actuals[(row[0], row[1])]["temp"],
-                    actuals[(row[0], row[1])].get("units"),
                 )
                 for row in signal_rows
                 if (row[0], row[1]) in actuals
@@ -341,8 +458,16 @@ class BucketCalibrator:
             pairs_by_key: dict[tuple[str, int], tuple[list[float], list[float]]] = {}
             _warned_labels: set[str] = set()
 
-            for row_city, mdate, lead_h, bucket_label, our_prob, actual_temp, units in rows:
-                if actual_temp is None or our_prob is None:
+            for (
+                row_city,
+                _mdate,
+                lead_h,
+                bucket_label,
+                posterior_mean,
+                posterior_std,
+                actual_temp,
+            ) in rows:
+                if actual_temp is None:
                     continue
 
                 key = (row_city, lead_h)
@@ -359,8 +484,9 @@ class BucketCalibrator:
 
                 # Determine if actual temp hit this bucket
                 hit = 1.0 if _actual_in_bucket(actual_temp, lo, hi) else 0.0
+                raw_prob = _reconstruct_bucket_prob(posterior_mean, posterior_std, lo, hi)
 
-                pairs_by_key[key][0].append(our_prob)
+                pairs_by_key[key][0].append(raw_prob)
                 pairs_by_key[key][1].append(hit)
 
             # Fit calibration for each (city, lead)
@@ -418,44 +544,27 @@ class BucketCalibrator:
         conn = None
         try:
             conn = get_conn("trading")
-            # Schema with signal_source + side in PK
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS bucket_calibration_state (
-                    city TEXT NOT NULL,
-                    lead_hours INTEGER NOT NULL,
-                    signal_source TEXT NOT NULL DEFAULT 'ols',
-                    side TEXT NOT NULL DEFAULT 'all',
-                    n_pairs INTEGER,
-                    prob_min REAL,
-                    prob_max REAL,
-                    brier_raw REAL,
-                    brier_calibrated REAL,
-                    calibrated_at TEXT,
-                    isotonic_json TEXT,
-                    PRIMARY KEY (city, lead_hours, signal_source, side)
-                )
-            """)
-            # Migrate: add side column if missing
-            try:
-                conn.execute(
-                    "ALTER TABLE bucket_calibration_state ADD COLUMN side TEXT NOT NULL DEFAULT 'all'"
-                )
-                log.info("BucketCalibrator: migrated DB schema — added side column")
-            except Exception:
-                pass  # Column already exists
-            # Migrate old rows without signal_source column
-            try:
-                conn.execute(
-                    "ALTER TABLE bucket_calibration_state ADD COLUMN signal_source TEXT NOT NULL DEFAULT 'ols'"
-                )
-                log.info("BucketCalibrator: migrated DB schema — added signal_source column")
-            except Exception:
-                pass  # Column already exists
+            _ensure_bucket_calibration_table(conn)
 
-            saved = 0
+            side_val = side or "all"
+            rows_to_save = []
+            current_keys = []
             for (city, lead_h), cal in self._calibrations.items():
                 if cal.isotonic is None:
                     continue
+                rows_to_save.append((city, lead_h, cal))
+                current_keys.append((city, lead_h))
+
+            _prune_city_lead_rows(
+                conn,
+                "bucket_calibration_state",
+                "signal_source = ? AND COALESCE(side, 'all') = ?",
+                [signal_source, side_val],
+                current_keys,
+            )
+
+            saved = 0
+            for city, lead_h, cal in rows_to_save:
 
                 # Serialize isotonic regression as JSON (X_, y_ arrays)
                 iso_state = {
@@ -468,7 +577,6 @@ class BucketCalibrator:
                     "increasing": bool(cal.isotonic.increasing_),
                 }
 
-                side_val = side or "all"
                 conn.execute(
                     """INSERT OR REPLACE INTO bucket_calibration_state
                        (city, lead_hours, signal_source, side, n_pairs, prob_min, prob_max,
@@ -500,11 +608,13 @@ class BucketCalibrator:
             if conn:
                 conn.close()
 
-    def load_from_db(self, signal_source: str = "ols") -> int:
-        """Restore calibration state from SQLite.
+    def load_from_db(self, signal_source: str = "ols", side: str = "all") -> int:
+        """Restore one side's calibration state from SQLite.
 
         Args:
             signal_source: "ols" or "xgb" — load only calibrations for this source.
+            side: Calibration lane to load. Live runtime should keep using pooled
+                  `all` rows until apply semantics become side-aware.
 
         Returns number of calibrations loaded.
         """
@@ -520,6 +630,9 @@ class BucketCalibrator:
                 log.debug("BucketCalibrator: no calibration table yet")
                 return 0
 
+            _ensure_bucket_calibration_table(conn)
+            self._calibrations.clear()
+
             # Check if signal_source column exists (backward compat)
             cols = {
                 r[1] for r in conn.execute("PRAGMA table_info(bucket_calibration_state)").fetchall()
@@ -531,12 +644,14 @@ class BucketCalibrator:
                 source_filter = ""
                 params = []
 
+            selected_side = side or "all"
             rows = conn.execute(
                 f"""SELECT city, lead_hours, n_pairs, prob_min, prob_max,
                           brier_raw, brier_calibrated, calibrated_at, isotonic_json
                    FROM bucket_calibration_state
-                   WHERE isotonic_json IS NOT NULL {source_filter}""",
-                params,
+                   WHERE isotonic_json IS NOT NULL {source_filter}
+                     AND COALESCE(side, 'all') = ?""",
+                [*params, selected_side],
             ).fetchall()
 
             loaded = 0
@@ -582,7 +697,12 @@ class BucketCalibrator:
                 except Exception:
                     log.warning("Failed to load calibration for %s D-%d", city, lead_h // 24)
 
-            log.info("BucketCalibrator: loaded %d calibrations from DB", loaded)
+            log.info(
+                "BucketCalibrator[%s/%s]: loaded %d calibrations from DB",
+                signal_source,
+                selected_side,
+                loaded,
+            )
             return loaded
         except Exception:
             log.exception("BucketCalibrator: load_from_db failed")
@@ -735,6 +855,11 @@ class SigmaCalibrator:
         conn = None
         try:
             conn = get_conn("trading")
+            params = [v2cfg.DRY_EPOCH_DATE]
+
+            stale_keys = [key for key in self._calibrations if key[2] == signal_source]
+            for key in stale_keys:
+                self._calibrations.pop(key, None)
 
             if signal_source == "xgb":
                 source_filter = (
@@ -755,10 +880,12 @@ class SigmaCalibrator:
                 AND s.posterior_std IS NOT NULL
                 AND s.posterior_std > 0
                 AND s.our_prob IS NOT NULL
+                AND s.market_date >= ?
                 AND s.market_date <= date('now', '-1 day')
                 AND s.posterior_mean BETWEEN -30 AND 130
                 ORDER BY s.city, s.lead_hours, s.market_date
                 """,
+                params,
             ).fetchall()
 
             actuals = load_wu_city_actuals(
@@ -791,14 +918,14 @@ class SigmaCalibrator:
             ] = {}
             for (
                 city,
-                mdate,
+                _mdate,
                 lead_h,
                 bucket_label,
                 post_mean,
                 post_std,
-                our_prob,
+                _our_prob,
                 actual_temp,
-                units,
+                _units,
             ) in rows:
                 if actual_temp is None:
                     continue
@@ -921,10 +1048,24 @@ class SigmaCalibrator:
                 )
             """)
 
-            saved = 0
+            rows_to_save = []
+            current_keys = []
             for (city, lead_h, src), cal in self._calibrations.items():
                 if src != signal_source:
                     continue
+                rows_to_save.append((city, lead_h, cal))
+                current_keys.append((city, lead_h))
+
+            _prune_city_lead_rows(
+                conn,
+                "sigma_calibration_state",
+                "signal_source = ?",
+                [signal_source],
+                current_keys,
+            )
+
+            saved = 0
+            for city, lead_h, cal in rows_to_save:
                 conn.execute(
                     """INSERT OR REPLACE INTO sigma_calibration_state
                        (city, lead_hours, signal_source, multiplier,

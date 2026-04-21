@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import config
+from db_router import get_conn
 
 
 def backtest_by_city(conn):
@@ -304,7 +305,7 @@ def slippage_analysis(conn):
 
 
 def run(as_json=False, city_filter=None):
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
     bt_count = conn.execute("SELECT COUNT(*) FROM backtest_results").fetchone()[0]

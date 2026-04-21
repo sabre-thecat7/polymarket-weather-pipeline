@@ -23,12 +23,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
 
 import config
+from db_router import get_path
 from models.bayesian_temp import LEAD_HOURS, BayesianTempModel
 
 
 def raw_model_bias_report(db_path=None):
     """Compute per-model per-lead bias from raw forecasts vs actuals."""
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("weather")
     conn = sqlite3.connect(db_path)
 
     print("=" * 70)
@@ -85,7 +86,7 @@ def raw_model_bias_report(db_path=None):
 
 def rolling_model_report(db_path=None, window_days=30):
     """Compare all-time vs recent bias for drift detection."""
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("weather")
     conn = sqlite3.connect(db_path)
 
     cutoff = (datetime.now() - __import__("datetime").timedelta(days=window_days)).strftime(

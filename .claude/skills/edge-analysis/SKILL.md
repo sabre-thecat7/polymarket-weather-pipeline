@@ -33,13 +33,15 @@ When running analysis, ALWAYS split and report:
 As of Apr 7, Strategy J has only 2 resolved dates (Apr 7-8). The Apr 13 go-live decision
 requires 6+ dates. Do NOT extrapolate from <6 dates.
 
-**Strategy J** is the active strategy (deployed Apr 7):
+**Strategy J / current V2 posture**:
 - OLS primary for ALL 44 cities, D-0 + D-1 (no XGB in production yet)
 - XGB backtesting in progress (12/38 cities complete as of Apr 7)
-- **Hold-to-binary** for all tiers (TP disabled, `TP_EXECUTE_SELLS=False`)
-  - Backtest: hold $30.6K vs TP $3.9K — TP destroys 87% of P&L on binary markets
-  - ExitMonitor still tracks activations + trail_peak (shadow data)
-  - Shadow TP events: `grep "TP SHADOW" logs/v2_error.log`
+- **Current TP posture**:
+  - Live tracked TP sells are enabled only for INTL YES `yes_lotto` (4x / 15% / 75%) and `yes_edge_5_plus` (2x / 15% / 75%)
+  - NO trailing TP is disabled across all segments
+  - US TP remains shadow-only
+  - Live TP arming / exits are ExitMonitor-only on executable prices; the live batch fallback is disabled
+  - Runtime TP audit path is `v2_tp_events` plus `python -m scripts.audit_yes_tp_sells --mode live`
 - SL disabled (validated — destroys value on binary markets)
 - CQR dropped (zero effect in backtest)
 - US D-0 killed (PF 0.48). INTL D-0 noon-gated only.
@@ -71,6 +73,8 @@ Legacy shadow data may still exist in v2_signals where `variant = 'xgb_cqr'`.
 - Edge sweet spot: 7-15% (PF 2.0-2.66). 15%+ loses.
 
 ## Strategy J Expected PF Scenarios
+
+This PF scenario table is legacy planning context. Do not use it for current TP routing or runtime TP audit decisions without recomputing it from the current Apr 20 posture and current reports.
 
 Track these scenarios on every `/edge-analysis` run. Compare actual vs expected.
 
@@ -120,7 +124,20 @@ If p > 0.10 → drop the filter (remove shadow logging).
 
 ## Trailing TP Analysis
 
-TP is the profit engine. On every run, verify:
+Separate runtime execution integrity from TP economics.
+
+For runtime integrity, on every run verify:
+
+```bash
+python -m scripts.audit_yes_tp_sells --mode live
+```
+
+- Suspicious output should be empty.
+- This audit uses `v2_tp_events` and flags live YES sells below activation unless a recorded prior peak supports a valid pullback exit.
+- When investigating a specific live sell, inspect the ledger directly:
+  `python -c "from db_router import get_conn; conn=get_conn('trading'); [print(r) for r in conn.execute('SELECT ts, event_type, trigger_source, city, market_date, bucket, current_price, activation_price, peak_price, order_id FROM v2_tp_events ORDER BY id DESC LIMIT 20').fetchall()]"`
+
+For TP economics, verify:
 
 ```
 TP activated:     should be 100% WR, positive P&L
@@ -129,14 +146,16 @@ TP not activated: expected ~48% WR, negative P&L
 
 **Key metric**: TP saves = (TP P&L) - (hold P&L for same positions)
 
-By strategy:
-- `no_expensive` (1.2x): TP should save ~$400 vs hold
-- `safety` (2.0x): TP should add ~$200
-- `yes_lotto` (3.0x NEW): watch activation rate (target: >90% hit 3x intraday)
-- `yes_edge_5_plus` (3.0x): TP should save ~$400
+Current live execution segments to analyze separately:
+- INTL `yes_lotto` live at 4x / 15% / 75%
+- INTL `yes_edge_5_plus` live at 2x / 15% / 75%
+- NO TP disabled; evaluate NO only in sweep / counterfactual analysis, not as active live TP routing
+- US TP shadow-only; keep US TP in research / governance analysis, not live-chain validation
 
-**Lotto 3x validation**: Compare 3x activation rate vs old 8x.
-Simulate on new data: did 3x capture more winners?
+When reporting TP execution quality, include:
+- Count of live `activation`, `peak`, and `exit_order` rows from `v2_tp_events`
+- Count of suspicious live YES sells from `scripts.audit_yes_tp_sells`
+- Filled vs unfilled live TP SELL orders from `v2_orders` / `v2_fills`
 
 ## Core Analysis (run every time)
 

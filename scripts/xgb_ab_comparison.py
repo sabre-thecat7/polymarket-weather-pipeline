@@ -8,18 +8,18 @@ Breakdowns: side, region, lead, tier, edge bucket, D-2 analysis.
 
 import math
 import os
-import sqlite3
 import sys
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_conn
 from v2.bucket_calibrator import BucketCalibrator
 
 # ── Load data ────────────────────────────────────────────────────────────
 
-conn = sqlite3.connect(config.DB_PATH)
+conn = get_conn("trading")
 conn.execute("PRAGMA busy_timeout=60000")
 US = set(c for c, cfg in config.CITIES.items() if cfg.get("temperature_unit") != "celsius")
 

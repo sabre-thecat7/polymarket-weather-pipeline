@@ -17,6 +17,7 @@ Usage:
 
 import logging
 import os
+import sqlite3
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -26,12 +27,20 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from collectors.db import log_collection
-from db_router import get_conn
+from db_router import get_conn, get_path
 from trading.fills import FillTracker
 from trading.positions import PositionManager
 from trading.risk import RiskLimits
 
 log = logging.getLogger(__name__)
+
+
+def _connect_for_market(db_path: Optional[str] = None):
+    if db_path:
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+    return get_conn("market")
 
 # Tiered MIN_EDGE by lead day.
 # D-1 raised to 8% (2026-03-15): D-1 lotto was 0% win rate (-$3,206),
@@ -71,7 +80,7 @@ def get_tradeable_dates(city: str = "NYC", db_path: Optional[str] = None) -> lis
         - Date is today (D-0) or tomorrow (D-1)
         - Market is not yet resolved
     """
-    conn = get_conn("market")
+    conn = _connect_for_market(db_path)
     try:
         # Use the city's local timezone to determine "today", not NYC server time.
         # This fixes lead-time mislabeling for international cities:
@@ -614,7 +623,9 @@ def auto_execute(
         city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
         city_budget = tc_bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
         # Subtract what this city already has deployed (DB + this loop)
-        db_city_deployed = _load_city_deployed_capital(config.DB_PATH, city, target_date, mode=mode)
+        db_city_deployed = _load_city_deployed_capital(
+            get_path("trading"), city, target_date, mode=mode
+        )
         loop_city_spent = loop_deployed_by_city_date.get((city, target_date), 0.0)
         city_remaining = max(0.0, city_budget - db_city_deployed - loop_city_spent)
 

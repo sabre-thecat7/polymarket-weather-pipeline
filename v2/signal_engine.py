@@ -272,6 +272,7 @@ class SignalEngine:
             "guardrail_divergence_block": 0,
             "guardrail_xgb_disagree_block": 0,
             "edge_15pct_block": 0,
+            "us_d1_no_shadow": 0,
             "guardrail_fail_open": 0,
             "morning_reval_positions": 0,
             "morning_reval_flagged": 0,
@@ -439,7 +440,7 @@ class SignalEngine:
                 level,
                 "Signal cycle: city=%s trigger=%s cities=%d/%d signals=%d "
                 "forecast_miss=%d market_miss=%d model_miss=%d budget_cap=%d no_edge=%d "
-                "guard_div_block=%d guard_xgb_block=%d edge15_block=%d guard_fail_open=%d "
+                "guard_div_block=%d guard_xgb_block=%d edge15_block=%d us_d1_no_shadow=%d guard_fail_open=%d "
                 "morning_pos=%d morning_flagged=%d morning_block_add=%d morning_fail_open=%d",
                 city,
                 event_type,
@@ -454,6 +455,7 @@ class SignalEngine:
                 m["guardrail_divergence_block"],
                 m["guardrail_xgb_disagree_block"],
                 m["edge_15pct_block"],
+                m["us_d1_no_shadow"],
                 m["guardrail_fail_open"],
                 m["morning_reval_positions"],
                 m["morning_reval_flagged"],
@@ -1377,7 +1379,7 @@ class SignalEngine:
             return
 
         # City budget — also split by lead (30/70 D-0/D-1)
-        # Live mode uses equal-weight allocations (V2_LIVE_ALLOCATIONS)
+        # Live mode uses the reviewed per-city weighted allocations.
         if self.oms and self.oms.mode == "live" and hasattr(v2cfg, "V2_LIVE_ALLOCATIONS"):
             city_alloc = v2cfg.V2_LIVE_ALLOCATIONS.get(city, 0.20)
         else:
@@ -1541,21 +1543,6 @@ class SignalEngine:
                 )
                 continue
 
-            # Apr 20: promote the >15% edge shadow filter for the D-1 baseline book.
-            if not panel_gap_hard_blocked and lead_hours == 24 and abs(edge) > max_edge:
-                self._cycle_metrics["edge_15pct_block"] += 1
-                blocked_rows.append(
-                    {
-                        "bucket": b["short"],
-                        "side": side,
-                        "reason": "edge_15pct",
-                        "mkt_prob": mkt_prob,
-                        "our_prob": our_prob,
-                        "xgb_prob": None,
-                    }
-                )
-                continue
-
             # Apply tier side policy
             if side == "YES":
                 if policy["yes_factor"] == 0.0:
@@ -1593,9 +1580,10 @@ class SignalEngine:
             if side == "NO" and cqr_sizing_mult < 1.0:
                 _shadow_tags.append("cqr_caution")
 
-            # Shadow: Edge > 15% (p=0.686)
-            if abs(edge) > 0.15:
-                _shadow_tags.append("edge_15pct")
+            # Shadow: US D-1 NO suppression candidate. Persist telemetry only
+            # after the signal survives all downstream gates.
+            if side == "NO" and signal_source == "ols" and not is_intl and lead_hours == 24:
+                _shadow_tags.append("us_d1_no")
 
             if _shadow_tags:
                 log.info(
@@ -1668,6 +1656,12 @@ class SignalEngine:
                     "xgb_confirmed": (xgb_confirmed_state if side == "NO" else None),
                     "xgb_disagree": (xgb_disagree_state if side == "NO" else None),
                     "negative_weight_count": negative_weight_count,
+                    "us_d1_no_shadow": (
+                        side == "NO"
+                        and signal_source == "ols"
+                        and not is_intl
+                        and lead_hours == 24
+                    ),
                 }
             )
 
@@ -1684,6 +1678,20 @@ class SignalEngine:
         # P6: Sort by absolute edge, limit to top 8 per city-date (match V1)
         signals.sort(key=lambda s: abs(s["edge"]), reverse=True)
         signals = signals[:_MAX_SIGNALS_PER_CITY_DATE]
+
+        for s in signals:
+            if s.get("us_d1_no_shadow"):
+                self._cycle_metrics["us_d1_no_shadow"] += 1
+                blocked_rows.append(
+                    {
+                        "bucket": s["bucket"],
+                        "side": s["side"],
+                        "reason": "us_d1_no_shadow",
+                        "mkt_prob": s.get("mkt_prob", 0),
+                        "our_prob": s.get("our_prob", 0),
+                        "xgb_prob": None,
+                    }
+                )
 
         # Panel-gap hard block: record blocked signals, skip OMS dispatch
         if panel_gap_hard_blocked and signals:

@@ -124,95 +124,11 @@ class ModelServer:
         The Redis HASH stores the same fields as calibration_state,
         so we reconstruct the model the same way load_state() does.
         """
-        model = BayesianTempModel(city=city)
-
         try:
-            # Validate minimum required fields
             if not data.get("n_samples") or int(data.get("n_samples", 0)) == 0:
                 log.warning("Skipping %s: no samples in Redis state", city)
                 return False
-
-            coefs = json.loads(data.get("regression_coefs", "{}"))
-            model.beta = coefs.get("beta", {})
-            model.gamma = coefs.get("gamma", {})
-            model.seasonal_sin = coefs.get("seasonal_sin", 0.0)
-            model.seasonal_cos = coefs.get("seasonal_cos", 0.0)
-            model.ridge_alpha_global = float(coefs.get("ridge_alpha_global", 0.0) or 0.0)
-            model.ridge_alpha_cv_mse_global = coefs.get("ridge_alpha_cv_mse_global")
-            if model.ridge_alpha_cv_mse_global is not None:
-                model.ridge_alpha_cv_mse_global = float(model.ridge_alpha_cv_mse_global)
-            model.ridge_alpha_best_global = float(coefs.get("ridge_alpha_best_global", 0.0) or 0.0)
-            best_cv_mse = coefs.get("ridge_alpha_best_cv_mse_global")
-            model.ridge_alpha_best_cv_mse_global = (
-                float(best_cv_mse) if best_cv_mse is not None else None
-            )
-            model.ridge_alpha_fold_count_global = int(
-                coefs.get("ridge_alpha_fold_count_global", 0) or 0
-            )
-            model.ridge_alpha_by_lead = {
-                int(k): float(v) for k, v in coefs.get("ridge_alpha_by_lead", {}).items()
-            }
-            model.ridge_alpha_cv_mse_by_lead = {
-                int(k): float(v) for k, v in coefs.get("ridge_alpha_cv_mse_by_lead", {}).items()
-            }
-            model.ridge_alpha_best_by_lead = {
-                int(k): float(v) for k, v in coefs.get("ridge_alpha_best_by_lead", {}).items()
-            }
-            model.ridge_alpha_best_cv_mse_by_lead = {
-                int(k): float(v)
-                for k, v in coefs.get("ridge_alpha_best_cv_mse_by_lead", {}).items()
-            }
-            model.ridge_alpha_fold_count_by_lead = {
-                int(k): int(v) for k, v in coefs.get("ridge_alpha_fold_count_by_lead", {}).items()
-            }
-            model.ridge_alpha_selection_reason_global = coefs.get(
-                "ridge_alpha_selection_reason_global", ""
-            )
-            model.ridge_alpha_selection_reason_by_lead = {
-                int(k): str(v)
-                for k, v in coefs.get("ridge_alpha_selection_reason_by_lead", {}).items()
-            }
-            admissible_global = coefs.get("ridge_alpha_admissible_mse_global")
-            model.ridge_alpha_admissible_mse_global = (
-                float(admissible_global) if admissible_global is not None else None
-            )
-            model.ridge_alpha_admissible_mse_by_lead = {
-                int(k): float(v)
-                for k, v in coefs.get("ridge_alpha_admissible_mse_by_lead", {}).items()
-            }
-            model.intercept = float(data.get("intercept", 0))
-            model.residual_std = float(data.get("residual_std", 0))
-            model.residual_std_by_lead = {
-                int(k): float(v)
-                for k, v in json.loads(data.get("residual_std_by_lead", "{}")).items()
-            }
-            model.delta = float(data.get("delta", 0.15))
-            model.ensemble_cal_samples = int(data.get("delta_n", 0))
-            model.delta_calibrated = data.get("delta_calibrated", "0") == "1"
-            model.mean_spread = float(data.get("mean_spread", 0))
-            model.n_samples = int(data.get("n_samples", 0))
-            model.models_used = json.loads(data.get("models_used", "[]"))
-            model.rolling_bias = {
-                int(k): float(v) for k, v in json.loads(data.get("rolling_bias", "{}")).items()
-            }
-            model.rolling_n = {
-                int(k): int(v) for k, v in json.loads(data.get("rolling_n", "{}")).items()
-            }
-
-            # Pre-regression model biases (type coercion + validation in _normalize_model_biases)
-            model.model_biases = json.loads(data.get("model_biases", "{}"))
-
-            # Per-lead state
-            pls_raw = data.get("per_lead_state")
-            if pls_raw:
-                pls = json.loads(pls_raw)
-                model.per_lead_models = {int(k): v for k, v in pls["models"].items()}
-                model.per_lead_intercept = {int(k): float(v) for k, v in pls["intercept"].items()}
-                model.per_lead_beta = {int(k): v for k, v in pls["beta"].items()}
-                model.per_lead_n = {int(k): int(v) for k, v in pls["n"].items()}
-                model.per_lead_r2 = {int(k): float(v) for k, v in pls["r2"].items()}
-                model.use_per_lead = True
-
+            model = BayesianTempModel.from_redis_dict(city, data)
             return self._validate_and_install(city, model, source="redis")
 
         except (json.JSONDecodeError, ValueError, KeyError, TypeError) as e:
@@ -268,8 +184,8 @@ class ModelServer:
 
         # Load per-bucket isotonic calibration (Layer 2) — OLS + XGB separate
         try:
-            loaded_ols = self._bucket_calibrator.load_from_db(signal_source="ols")
-            loaded_xgb = self._xgb_bucket_calibrator.load_from_db(signal_source="xgb")
+            loaded_ols = self._bucket_calibrator.load_from_db(signal_source="ols", side="all")
+            loaded_xgb = self._xgb_bucket_calibrator.load_from_db(signal_source="xgb", side="all")
             if loaded_ols == 0 and loaded_xgb == 0:
                 log.info("No bucket calibrations in DB — will calibrate on first trainer cycle")
             else:

@@ -21,10 +21,13 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from contextlib import closing, suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from db_router import get_path
 
 log = logging.getLogger("v2_watchdog")
 
@@ -33,7 +36,6 @@ HEARTBEAT_MAX_AGE_S = 120  # Redis heartbeat stale after 2 min
 SIGNAL_MAX_AGE_S = 600  # v2_signals stale after 10 min
 PROCESS_RESTART_COOLDOWN_S = 300  # Don't restart more than once per 5 min
 
-DB_PATH = Path(__file__).resolve().parents[1] / "data" / "weather_trading.db"
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 VENV_PYTHON = PROJECT_DIR / ".venv" / "bin" / "python"
 RESTART_MARKER = PROJECT_DIR / "data" / ".v2_last_restart"
@@ -44,11 +46,18 @@ def _now_utc():
     return datetime.now(timezone.utc)
 
 
+def connect_signal_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(get_path("trading"))
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
 def check_process() -> dict:
     """Check if V2 process is running. Returns {alive, pid, state}."""
     try:
         result = subprocess.run(
             ["pgrep", "-f", "v2.main"],
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -59,13 +68,14 @@ def check_process() -> dict:
             pid = int(pids[0])
             ps = subprocess.run(
                 ["ps", "-o", "state=", "-p", str(pid)],
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
             state = ps.stdout.strip() if ps.returncode == 0 else "unknown"
             return {"alive": True, "pid": pid, "state": state}
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
         log.warning("Process check failed: %s", e)
     return {"alive": False, "pid": None, "state": None}
 
@@ -74,15 +84,23 @@ def check_heartbeat() -> dict:
     """Check Redis heartbeat age. Returns {fresh, age_s, ts}."""
     try:
         import redis
+    except ImportError as e:
+        log.warning("Redis heartbeat check unavailable: %s", e)
+        return {"fresh": False, "age_s": None, "ts": None}
 
+    try:
         r = redis.Redis()
-        hb = r.get("pm:v2:heartbeat")
-        r.close()
+        try:
+            hb = r.get("pm:v2:heartbeat")
+        finally:
+            r.close()
         if hb:
             ts = datetime.fromisoformat(hb.decode())
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
             age = (_now_utc() - ts).total_seconds()
             return {"fresh": age < HEARTBEAT_MAX_AGE_S, "age_s": age, "ts": ts.isoformat()}
-    except Exception as e:
+    except (OSError, ValueError, UnicodeDecodeError, redis.exceptions.RedisError) as e:
         log.warning("Redis heartbeat check failed: %s", e)
     return {"fresh": False, "age_s": None, "ts": None}
 
@@ -90,24 +108,25 @@ def check_heartbeat() -> dict:
 def check_signals() -> dict:
     """Check v2_signals table for recent output. Returns {fresh, age_s, count_1h}."""
     try:
-        conn = sqlite3.connect(str(DB_PATH))
-        row = conn.execute("SELECT max(ts) FROM v2_signals").fetchone()
+        with closing(connect_signal_db()) as conn:
+            row = conn.execute("SELECT max(ts) FROM v2_signals").fetchone()
 
-        if row and row[0]:
-            ts_str = row[0]
-            ts = datetime.fromisoformat(ts_str)
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            age = (_now_utc() - ts).total_seconds()
+            if row and row[0]:
+                now = _now_utc()
+                ts_str = row[0]
+                ts = datetime.fromisoformat(ts_str)
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                age = (now - ts).total_seconds()
 
-            # Count signals in last hour
-            count = conn.execute(
-                "SELECT count(*) FROM v2_signals WHERE ts > datetime('now', '-1 hour')"
-            ).fetchone()[0]
-            conn.close()
-            return {"fresh": age < SIGNAL_MAX_AGE_S, "age_s": age, "count_1h": count}
-        conn.close()
-    except Exception as e:
+                cutoff = (now - timedelta(hours=1)).isoformat()
+                # Compare parsed datetimes so ISO strings with timezone offsets count correctly.
+                count = conn.execute(
+                    "SELECT count(*) FROM v2_signals WHERE ts IS NOT NULL AND julianday(ts) >= julianday(?)",
+                    (cutoff,),
+                ).fetchone()[0]
+                return {"fresh": age < SIGNAL_MAX_AGE_S, "age_s": age, "count_1h": count}
+    except (sqlite3.Error, TypeError, ValueError) as e:
         log.warning("Signal check failed: %s", e)
     return {"fresh": False, "age_s": None, "count_1h": 0}
 
@@ -131,7 +150,7 @@ def kill_v2(pid: int) -> bool:
     except ProcessLookupError:
         log.info("V2 process %d already dead", pid)
         return True
-    except Exception as e:
+    except OSError as e:
         log.error("Failed to kill V2 process %d: %s", pid, e)
         return False
 
@@ -143,8 +162,8 @@ def start_v2() -> int | None:
     # Ensure log directory exists
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    log_out = open(PROJECT_DIR / "logs" / "v2.log", "a")
-    log_err = open(PROJECT_DIR / "logs" / "v2_error.log", "a")
+    log_out = open(PROJECT_DIR / "logs" / "v2.log", "a", encoding="utf-8")
+    log_err = open(PROJECT_DIR / "logs" / "v2_error.log", "a", encoding="utf-8")
 
     proc = subprocess.Popen(
         ["caffeinate", "-ims", python, "-m", "v2.main"],
@@ -166,7 +185,7 @@ def start_v2() -> int | None:
 def _recently_restarted() -> bool:
     """Check if we restarted within the cooldown window."""
     if RESTART_MARKER.exists():
-        try:
+        with suppress(OSError, ValueError):
             ts = datetime.fromisoformat(RESTART_MARKER.read_text().strip())
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
@@ -178,8 +197,6 @@ def _recently_restarted() -> bool:
                     PROCESS_RESTART_COOLDOWN_S,
                 )
                 return True
-        except Exception:
-            pass
     return False
 
 
@@ -265,7 +282,7 @@ def main():
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
         handlers=[
             logging.StreamHandler(),
-            logging.FileHandler(str(LOG_PATH), mode="a")
+            logging.FileHandler(str(LOG_PATH), mode="a", encoding="utf-8")
             if LOG_PATH.parent.exists()
             else logging.StreamHandler(),
         ],

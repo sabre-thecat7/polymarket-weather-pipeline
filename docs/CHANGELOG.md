@@ -4,6 +4,54 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-21] — Apr 22 Governance Package + Live-City Roster Review
+
+### Runtime alignment follow-through
+- `v2/signal_engine.py`: removed the stale `edge_15pct` D-1 runtime gate so live routing now matches the refreshed Apr 21 shadow-filter review. `xgb_disagree` remains the only promoted active INTL OLS NO block from that artifact.
+- `scripts/post_restart_gate.py`: reduced two restart-noise sources by comparing signal volume against the matched elapsed window from yesterday rather than the full prior day, and by checking live-city obs freshness against the weather DB fallback at the same 120-minute standard used by `health_check`.
+- Restarted `com.polymarket.v2` through launchd after the runtime alignment; PID rolled `14152` -> `27980`. After the warm-up cycle, `health_check --post-restart` returned GO, `validate_v2_execution --hours 24` PASS, `validate_v2_collectors --hours 48 --check` OK, `story23_daily_validation` PASS, and `post_restart_gate` PASS.
+- `tests/test_v2.py` and `tests/test_post_restart_gate.py`: added focused regression coverage for the dropped `edge_15pct` runtime block and the matched-window / weather-DB-backed restart checks.
+
+### Governance package
+- `scripts/joint_replay.py`: exposed structured replay helpers so joint replay results can feed other governance tooling without scraping CLI output.
+- `scripts/build_apr22_governance_package.py`: new reproducible builder that composes P6a, the refreshed shadow-filter review, joint replay, alpha-decay summary, and segment kill/scale guidance into markdown + JSON artifacts.
+- Generated `reports/apr22_governance_package_20260421_003931.md` and `reports/apr22_governance_package_20260421_003931.json`. Current governance read: joint replay still `NEEDS_WORK` (`PF 1.19`, without-top-10 `-$1179.94`) and alpha decay remains `KEEP_HOLD_BASELINE`.
+- `tests/test_apr22_governance_package.py`: added focused regression coverage for the governance action helpers.
+
+### Live-city roster review
+- `scripts/build_live_city_roster_review.py`: new reproducible city-review artifact builder that joins post-epoch dry/live metrics with `city_tier_state` and the governance package, then applies conservative replacement rules.
+- Generated `reports/live_city_roster_review_20260421_004609.md` and `reports/live_city_roster_review_20260421_004609.json`. Review outcome: targeted `Milan -> Toronto` swap at the same 5% allocation; no broader churn cleared the bar.
+- `v2/config.py`: default live roster now replaces Milan with Toronto at 5%.
+- `tests/test_live_city_roster_review.py` and `tests/test_v2_config.py`: added coverage for the conservative swap logic and the updated runtime config.
+
+### Runtime rollout
+- Restarted `com.polymarket.v2` through launchd after the roster change; PID rolled `51463` -> `14152` and exactly one `v2.main` process remained.
+- Post-restart validation remained green on the core stack: `health_check --post-restart` GO, `validate_v2_execution --hours 24` PASS, `validate_v2_collectors --hours 48 --check` PASS, and `story23_daily_validation` PASS.
+- `post_restart_gate` remains WARN on the same monitor classes as before the swap: ops-metrics drift (latest committed-cash gap `$135.75`), low signal volume (`148` vs `4307`, 3%), and stale Redis live-obs keys (15 live cities). No new swap-specific regression surfaced.
+
+---
+
+## [2026-04-20b] — P6a Scorecard Automation + US D-1 Shadow Telemetry
+
+### Governance artifacts
+- `scripts/build_p6a_scorecard.py`: new reproducible P6a generator. It builds a post-epoch and legacy region x lead x side scorecard from deduped OLS `v2_signals` joined to `wu_daily`, then adds a routed D-1 dry execution reference from `v2_positions` + `v2_orders`.
+- Generated today's Apr 22 governance artifacts: `reports/p6a_region_lead_side_scorecard_20260420.md` and `reports/p6a_region_lead_side_scorecard_20260420.csv`.
+- Added `reports/us_d1_suppression_spec_20260420.md` to formalize the current posture: US D-1 NO stays shadow-only, remains the primary suppression candidate, and still does not justify a broad D-1 cut.
+
+### Runtime telemetry
+- `v2/signal_engine.py`: added a persisted shadow telemetry lane for US D-1 OLS NO signals. Eligible signals now carry `v2_signal_blocks.reason='us_d1_no_shadow'` while still flowing through the normal live/dry dispatch path.
+- `v2/signal_engine.py`: added a per-cycle `us_d1_no_shadow` counter to the signal-cycle summary log so daily monitoring can see how often the candidate sleeve fires.
+- No active routing block was introduced. This is observability only.
+
+### Runtime rollout
+- Restarted `com.polymarket.v2` through launchd after the P6a / `us_d1_no_shadow` rollout so the new telemetry lane is live in the running process. The PID rolled from `33280` to `51463`, exactly one `v2.main` process remained, and `health_check --post-restart`, `validate_v2_execution --hours 24`, `validate_v2_collectors --hours 48 --check`, `post_restart_gate`, and `story23_daily_validation` all passed.
+
+### Tests and docs
+- `tests/test_v2.py`: added coverage that US D-1 NO signals still emit normally while the new `us_d1_no_shadow` telemetry row is persisted.
+- `docs/TODO.md` and `docs/STORIES.md`: marked P6a automation and the US D-1 suppression spec/telemetry lane as shipped, while keeping the broader INTL-only / no-US-reentry constraint unchanged.
+
+---
+
 ## [2026-04-20] — TP Runtime Cleanup + D-1 Filter Promotion
 
 ### TP runtime / state cleanup

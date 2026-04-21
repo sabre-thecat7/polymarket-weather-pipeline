@@ -16,13 +16,50 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import config
+from db_router import get_path
+
+
+def connect_trading_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(get_path("trading"))
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def find_orphan_orders(conn: sqlite3.Connection, hours: int) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+    """Return orphan entry orders and orphan exit orders for the lookback window.
+
+    Entry orders should create a v2_positions row linked by v2_positions.order_id.
+    Exit orders should reference an existing source position via source_position_id.
+    """
+    lookback = [f"-{hours} hours"]
+    entry_orphans = conn.execute(
+        """SELECT o.id, o.city, o.market_date, o.bucket, o.side, o.status,
+                  o.order_action, o.exit_reason, o.source_position_id
+           FROM v2_orders o
+           LEFT JOIN v2_positions p ON p.order_id = o.id
+           WHERE o.status = 'filled'
+             AND COALESCE(o.order_action, 'BUY') != 'SELL'
+             AND p.id IS NULL
+             AND o.ts > datetime('now', ?)""",
+        lookback,
+    ).fetchall()
+    exit_orphans = conn.execute(
+        """SELECT o.id, o.city, o.market_date, o.bucket, o.side, o.status,
+                  o.order_action, o.exit_reason, o.source_position_id
+           FROM v2_orders o
+           LEFT JOIN v2_positions p ON p.id = o.source_position_id
+           WHERE o.status = 'filled'
+             AND o.order_action = 'SELL'
+             AND (o.source_position_id IS NULL OR p.id IS NULL)
+             AND o.ts > datetime('now', ?)""",
+        lookback,
+    ).fetchall()
+    return entry_orphans, exit_orphans
 
 
 def run_validation(hours: int = 48):
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.row_factory = sqlite3.Row
+    conn = connect_trading_db()
 
     print("=" * 80)
     print(f"  V2 EXECUTION LAYER VALIDATION — last {hours}h")
@@ -143,15 +180,7 @@ def run_validation(hours: int = 48):
     # ── 3. Orphan check ──────────────────────────────────────
     print("\n── 3. ORPHAN CHECK ──")
 
-    # Orders without positions (filled orders should have positions)
-    orphan_orders = conn.execute(
-        """SELECT o.id, o.city, o.market_date, o.bucket, o.side, o.status
-        FROM v2_orders o
-        LEFT JOIN v2_positions p ON p.order_id = o.id
-        WHERE o.status = 'filled' AND p.id IS NULL
-          AND o.ts > datetime('now', ?)""",
-        [f"-{hours} hours"],
-    ).fetchall()
+    entry_orphans, exit_orphans = find_orphan_orders(conn, hours)
 
     # Positions without orders
     orphan_positions = conn.execute(
@@ -163,10 +192,26 @@ def run_validation(hours: int = 48):
         [f"-{hours} hours"],
     ).fetchall()
 
-    print(f"  Filled orders without positions: {len(orphan_orders)}")
-    if orphan_orders:
-        for r in orphan_orders[:5]:
-            print(f"    Order {r['id']}: {r['city']} {r['market_date']} {r['bucket']} {r['side']}")
+    print(f"  Filled entry orders without positions: {len(entry_orphans)}")
+    if entry_orphans:
+        for r in entry_orphans[:5]:
+            print(
+                f"    Entry order {r['id']}: {r['city']} {r['market_date']} {r['bucket']} {r['side']}"
+            )
+
+    print(f"  Filled exit orders without valid source positions: {len(exit_orphans)}")
+    if exit_orphans:
+        for r in exit_orphans[:5]:
+            print(
+                "    Exit order {id}: {city} {market_date} {bucket} {side} source_position_id={source_position_id}".format(
+                    id=r["id"],
+                    city=r["city"],
+                    market_date=r["market_date"],
+                    bucket=r["bucket"],
+                    side=r["side"],
+                    source_position_id=r["source_position_id"],
+                )
+            )
 
     print(f"  Positions without orders: {len(orphan_positions)}")
     if orphan_positions:
@@ -175,7 +220,7 @@ def run_validation(hours: int = 48):
                 f"    Position {r['id']}: {r['city']} {r['market_date']} {r['bucket']} {r['side']}"
             )
 
-    check3_pass = len(orphan_orders) == 0 and len(orphan_positions) == 0
+    check3_pass = len(entry_orphans) == 0 and len(exit_orphans) == 0 and len(orphan_positions) == 0
 
     # ── 4. Position lifecycle status ─────────────────────────
     print("\n── 4. POSITION LIFECYCLE STATUS ──")

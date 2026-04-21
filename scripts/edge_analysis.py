@@ -18,7 +18,7 @@ import sys
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config
+from db_router import get_conn
 
 
 def normalize_market_label(bucket_label: str) -> str | None:
@@ -137,7 +137,7 @@ def load_comparison_data():
         city, date, lead_hours, bucket, market_price, model_prob, clim_prob,
         is_actual (whether the actual outcome falls within this market bucket)
     """
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     # Load market snapshots — use EARLIEST snapshot per (city, market_date,

@@ -214,6 +214,7 @@ class TestModelServer:
             {
                 "beta": {"gfs_seamless": 0.4, "ecmwf_ifs025": 0.6},
                 "gamma": {},
+                "ridge_alpha_mode": "heuristic",
                 "ridge_alpha_global": 3.0,
                 "ridge_alpha_cv_mse_global": 1.25,
                 "ridge_alpha_best_global": 0.3,
@@ -234,6 +235,7 @@ class TestModelServer:
         assert server.load_from_redis_data(CITY, data) is True
 
         model = server._models[CITY]
+        assert model.ridge_alpha_mode == "heuristic"
         assert model.ridge_alpha_global == pytest.approx(3.0)
         assert model.ridge_alpha_best_global == pytest.approx(0.3)
         assert model.ridge_alpha_best_cv_mse_global == pytest.approx(1.21)
@@ -573,6 +575,7 @@ class TestModelTrainer:
         m.gamma = {}
         m.seasonal_sin = 0.1
         m.seasonal_cos = -0.2
+        m.ridge_alpha_mode = "walkforward"
         m.intercept = 1.0
         m.residual_std = 2.5
         m.residual_std_by_lead = {0: 1.8}
@@ -599,6 +602,85 @@ class TestModelTrainer:
         m.ridge_alpha_admissible_mse_global = 1.28
         m.ridge_alpha_admissible_mse_by_lead = {0: 1.12}
         m.use_per_lead = False
+        m.model_biases = {}
+
+        def _to_redis_dict(*, updated_at=None):
+            payload = {
+                "city": CITY,
+                "intercept": str(m.intercept),
+                "regression_coefs": json.dumps(
+                    {
+                        "beta": m.beta,
+                        "gamma": m.gamma,
+                        "seasonal_sin": m.seasonal_sin,
+                        "seasonal_cos": m.seasonal_cos,
+                        "ridge_alpha_mode": m.ridge_alpha_mode,
+                        "ridge_alpha_global": m.ridge_alpha_global,
+                        "ridge_alpha_cv_mse_global": m.ridge_alpha_cv_mse_global,
+                        "ridge_alpha_best_global": m.ridge_alpha_best_global,
+                        "ridge_alpha_best_cv_mse_global": m.ridge_alpha_best_cv_mse_global,
+                        "ridge_alpha_fold_count_global": m.ridge_alpha_fold_count_global,
+                        "ridge_alpha_by_lead": {str(k): v for k, v in m.ridge_alpha_by_lead.items()},
+                        "ridge_alpha_cv_mse_by_lead": {
+                            str(k): v for k, v in m.ridge_alpha_cv_mse_by_lead.items()
+                        },
+                        "ridge_alpha_best_by_lead": {
+                            str(k): v for k, v in m.ridge_alpha_best_by_lead.items()
+                        },
+                        "ridge_alpha_best_cv_mse_by_lead": {
+                            str(k): v for k, v in m.ridge_alpha_best_cv_mse_by_lead.items()
+                        },
+                        "ridge_alpha_fold_count_by_lead": {
+                            str(k): v for k, v in m.ridge_alpha_fold_count_by_lead.items()
+                        },
+                        "ridge_alpha_selection_reason_global": m.ridge_alpha_selection_reason_global,
+                        "ridge_alpha_selection_reason_by_lead": {
+                            str(k): v for k, v in m.ridge_alpha_selection_reason_by_lead.items()
+                        },
+                        "ridge_alpha_admissible_mse_global": m.ridge_alpha_admissible_mse_global,
+                        "ridge_alpha_admissible_mse_by_lead": {
+                            str(k): v for k, v in m.ridge_alpha_admissible_mse_by_lead.items()
+                        },
+                    }
+                ),
+                "residual_std": str(m.residual_std),
+                "residual_std_by_lead": json.dumps(
+                    {str(k): v for k, v in m.residual_std_by_lead.items()}
+                ),
+                "delta": str(m.delta),
+                "delta_n": str(m.ensemble_cal_samples),
+                "delta_calibrated": str(int(m.delta_calibrated)),
+                "mean_spread": str(m.mean_spread),
+                "rolling_bias": json.dumps({str(k): v for k, v in m.rolling_bias.items()}),
+                "rolling_n": json.dumps({str(k): v for k, v in m.rolling_n.items()}),
+                "models_used": json.dumps(m.models_used),
+                "n_samples": str(m.n_samples),
+                "last_updated": updated_at or "2026-04-20T00:00:00+00:00",
+                "model_biases": (
+                    json.dumps(
+                        {
+                            model_name: {str(lead): bias for lead, bias in leads.items()}
+                            for model_name, leads in m.model_biases.items()
+                            if leads
+                        }
+                    )
+                    if m.model_biases
+                    else "{}"
+                ),
+            }
+            if getattr(m, "use_per_lead", False):
+                payload["per_lead_state"] = json.dumps(
+                    {
+                        "models": {str(k): v for k, v in m.per_lead_models.items()},
+                        "intercept": {str(k): v for k, v in m.per_lead_intercept.items()},
+                        "beta": {str(k): v for k, v in m.per_lead_beta.items()},
+                        "n": {str(k): v for k, v in m.per_lead_n.items()},
+                        "r2": {str(k): v for k, v in m.per_lead_r2.items()},
+                    }
+                )
+            return payload
+
+        m.to_redis_dict.side_effect = _to_redis_dict
         for k, v in overrides.items():
             setattr(m, k, v)
         return m
@@ -651,6 +733,7 @@ class TestModelTrainer:
         assert "n_samples" in data
         assert "last_updated" in data
         coefs = json.loads(data["regression_coefs"])
+        assert coefs["ridge_alpha_mode"] == "walkforward"
         assert "ridge_alpha_global" in coefs
         assert "ridge_alpha_best_global" in coefs
         assert "ridge_alpha_fold_count_global" in coefs
@@ -1255,6 +1338,9 @@ class TestSignalEngine:
     def _run_story14_case(
         self,
         *,
+        city: str = "Taipei",
+        tz_name: str = "Asia/Taipei",
+        temperature_unit: str = "celsius",
         posterior_mean: float,
         panel_models: int = 5,
         xgb_loaded: bool = True,
@@ -1262,16 +1348,19 @@ class TestSignalEngine:
         market_prob: float = 0.60,
         ols_prob: float = 0.48,
         include_xgb_shadow: bool = True,
+        return_block_rows: bool = False,
     ):
         """Run one INTL OLS NO guardrail scenario and return (rows, engine)."""
         import tempfile
-        from datetime import timedelta
-        from zoneinfo import ZoneInfo
 
-        fixed_now = datetime.now(timezone.utc)
+        fixed_now, target_date = _next_d1_runtime(tz_name)
         fixed_datetime = _fixed_datetime_class(fixed_now)
 
-        bucket_label = "Will the high be between 30-31°C on March 12?"
+        bucket_label = (
+            "Will the high be between 30-31°C on March 12?"
+            if temperature_unit == "celsius"
+            else "Will the high be between 82-83°F on March 12?"
+        )
         model_names = [
             "gfs_seamless",
             "ecmwf_ifs025",
@@ -1282,7 +1371,10 @@ class TestSignalEngine:
         ]
         city_models = model_names[:panel_models]
 
-        forecasts = {model: f"{29.0 + idx * 0.2:.2f}" for idx, model in enumerate(city_models)}
+        forecast_base = 29.0 if temperature_unit == "celsius" else 80.0
+        forecasts = {
+            model: f"{forecast_base + idx * 0.2:.2f}" for idx, model in enumerate(city_models)
+        }
         forecasts["ts"] = fixed_now.isoformat()
 
         redis_mock = AsyncMock()
@@ -1316,10 +1408,6 @@ class TestSignalEngine:
             "bucket_probs": {bucket_label: xgb_prob},
         }
 
-        target_date = (
-            fixed_now.astimezone(ZoneInfo("Asia/Taipei")).date() + timedelta(days=1)
-        ).isoformat()
-
         with tempfile.NamedTemporaryFile(suffix=".db") as f:
             with patch(
                 "v2.signal_engine.get_conn",
@@ -1352,21 +1440,22 @@ class TestSignalEngine:
                 conn.close()
                 with patch("v2.signal_engine.config") as mock_cfg:
                     mock_cfg.CITIES = {
-                        "Taipei": {
-                            "tz": "Asia/Taipei",
-                            "temperature_unit": "celsius",
+                        city: {
+                            "tz": tz_name,
+                            "temperature_unit": temperature_unit,
                             "nwp_models": city_models,
                         }
                     }
                     mock_cfg.BANKROLL = 10000
-                    mock_cfg.CITY_ALLOCATIONS = {"Taipei": 0.20}
+                    mock_cfg.CITY_ALLOCATIONS = {city: 0.20}
                     mock_cfg.LIVE_AVOID_HOURS_ET = set()
                     mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    mock_cfg.US_MIN_HOURS_TO_PEAK = 0
 
                     engine = self._make_engine(model_server=server, redis_mock=redis_mock)
 
                     async def go():
-                        await engine._generate_signals("Taipei", target_date, "test")
+                        await engine._generate_signals(city, target_date, "test")
 
                     with patch("v2.signal_engine.datetime", fixed_datetime):
                         with (
@@ -1382,7 +1471,12 @@ class TestSignalEngine:
             rows = conn.execute(
                 "SELECT city, market_date, bucket, side FROM v2_signals WHERE signal_source='ols' ORDER BY id"
             ).fetchall()
+            block_rows = conn.execute(
+                "SELECT reason, side FROM v2_signal_blocks ORDER BY id"
+            ).fetchall()
             conn.close()
+            if return_block_rows:
+                return rows, engine, block_rows
             return rows, engine
 
     def test_debounce_prevents_duplicate_signal_generation(self):
@@ -2036,17 +2130,39 @@ class TestSignalEngine:
         assert rows[0][3] == "NO"
         assert engine._cycle_metrics["guardrail_xgb_disagree_block"] == 0
 
-    def test_story14_edge_15pct_blocks_extreme_d1_signal(self):
-        """Apr 20: >15% absolute edge is now blocked in the D-1 baseline book."""
-        rows, engine = self._run_story14_case(
+    def test_story14_edge_15pct_no_longer_blocks_extreme_d1_signal(self):
+        """Apr 21: the refreshed filter review dropped the >15% edge D-1 block."""
+        rows, engine, block_rows = self._run_story14_case(
             posterior_mean=28.0,
             xgb_loaded=False,
             include_xgb_shadow=False,
             market_prob=0.60,
             ols_prob=0.21,
+            return_block_rows=True,
         )
-        assert rows == []
-        assert engine._cycle_metrics["edge_15pct_block"] >= 1
+        assert len(rows) == 1
+        assert rows[0][3] == "NO"
+        assert engine._cycle_metrics["edge_15pct_block"] == 0
+        assert ("edge_15pct", "NO") not in block_rows
+
+    def test_us_d1_no_shadow_telemetry_records_without_blocking(self):
+        """US D-1 NO should still emit while persisting shadow telemetry."""
+        rows, engine, block_rows = self._run_story14_case(
+            city="NYC",
+            tz_name="America/New_York",
+            temperature_unit="fahrenheit",
+            posterior_mean=82.0,
+            xgb_loaded=False,
+            include_xgb_shadow=False,
+            market_prob=0.60,
+            ols_prob=0.48,
+            return_block_rows=True,
+        )
+        assert len(rows) == 1
+        assert rows[0][0] == "NYC"
+        assert rows[0][3] == "NO"
+        assert engine._cycle_metrics["us_d1_no_shadow"] == 1
+        assert ("us_d1_no_shadow", "NO") in block_rows
 
     def test_story17_carried_position_detection(self):
         """Carried INTL positions should only include prior-local-day open NO rows."""
@@ -2940,6 +3056,77 @@ class TestRedisHydration:
 class TestModelBiasesEndToEnd:
     """End-to-end: Redis-loaded and SQLite-loaded models produce matching behavior."""
 
+    def test_round_trip_redis_serialization_preserves_predictions(self):
+        """Canonical Redis serialization should be behavior-preserving for live model loads."""
+        from models.bayesian_temp import BayesianTempModel
+
+        model = BayesianTempModel(city=CITY)
+        model.beta = {"gfs_seamless": 0.5, "ecmwf_ifs025": 0.5}
+        model.gamma = {"gfs_seamless": 0.1, "ecmwf_ifs025": -0.05}
+        model.seasonal_sin = 0.2
+        model.seasonal_cos = -0.1
+        model.ridge_alpha_mode = "heuristic"
+        model.ridge_alpha_global = 3.0
+        model.ridge_alpha_cv_mse_global = 1.25
+        model.ridge_alpha_best_global = 0.3
+        model.ridge_alpha_best_cv_mse_global = 1.21
+        model.ridge_alpha_fold_count_global = 6
+        model.ridge_alpha_by_lead = {24: 2.0}
+        model.ridge_alpha_cv_mse_by_lead = {24: 1.1}
+        model.ridge_alpha_best_by_lead = {24: 0.5}
+        model.ridge_alpha_best_cv_mse_by_lead = {24: 1.05}
+        model.ridge_alpha_fold_count_by_lead = {24: 4}
+        model.ridge_alpha_selection_reason_global = "coef_constrained"
+        model.ridge_alpha_selection_reason_by_lead = {24: "best_mse"}
+        model.ridge_alpha_admissible_mse_global = 1.28
+        model.ridge_alpha_admissible_mse_by_lead = {24: 1.12}
+        model.intercept = 32.0
+        model.residual_std = 2.5
+        model.residual_std_by_lead = {0: 1.8, 24: 2.2}
+        model.delta = 0.15
+        model.ensemble_cal_samples = 30
+        model.delta_calibrated = True
+        model.mean_spread = 3.0
+        model.n_samples = 100
+        model.models_used = ["gfs_seamless", "ecmwf_ifs025"]
+        model.rolling_bias = {24: -0.5}
+        model.rolling_n = {24: 45}
+        model.use_per_lead = False
+        model.per_lead_models = {}
+        model.per_lead_intercept = {}
+        model.per_lead_beta = {}
+        model.per_lead_n = {}
+        model.per_lead_r2 = {}
+        model.model_biases = {
+            "gfs_seamless": {24: -2.3},
+            "ecmwf_ifs025": {24: -1.1},
+        }
+        model.is_fitted = True
+
+        redis_data = model.to_redis_dict(updated_at="2026-04-20T00:00:00+00:00")
+        restored = BayesianTempModel.from_redis_dict(CITY, redis_data)
+
+        assert restored.ridge_alpha_mode == "heuristic"
+        assert restored.model_biases == model.model_biases
+
+        forecasts = {"gfs_seamless": 55.0, "ecmwf_ifs025": 58.0}
+        for candidate in (model, restored):
+            candidate.check_staleness = MagicMock(
+                return_value={"gfs_seamless": 1.0, "ecmwf_ifs025": 1.0}
+            )
+            candidate.climatological_prior = MagicMock(return_value=(60.0, 5.0))
+
+        baseline = model.predict(forecasts, "2026-03-12", 24, ensemble_spread=3.5)
+        round_trip = restored.predict(forecasts, "2026-03-12", 24, ensemble_spread=3.5)
+
+        assert round_trip["posterior_mean"] == pytest.approx(baseline["posterior_mean"])
+        assert round_trip["posterior_std"] == pytest.approx(baseline["posterior_std"])
+        assert round_trip["raw_posterior_std"] == pytest.approx(baseline["raw_posterior_std"])
+        assert round_trip["likelihood"]["mean"] == pytest.approx(baseline["likelihood"]["mean"])
+        assert round_trip["likelihood"]["std"] == pytest.approx(baseline["likelihood"]["std"])
+        assert round_trip["effective_weights"] == baseline["effective_weights"]
+        assert round_trip["bucket_probs"] == pytest.approx(baseline["bucket_probs"])
+
     def test_redis_and_sqlite_model_biases_match(self):
         """model_biases and predictions must match via trainer Redis path and SQLite."""
         from v2.model_publish_audit import ModelPublishAuditResult
@@ -2964,6 +3151,7 @@ class TestModelBiasesEndToEnd:
         mock_model.rolling_bias = {0: -0.3, 24: -0.5}
         mock_model.rolling_n = {0: 50, 24: 45}
         mock_model.use_per_lead = False
+        mock_model.ridge_alpha_mode = "walkforward"
         mock_model.ridge_alpha_global = 1.0
         mock_model.ridge_alpha_cv_mse_global = None
         mock_model.ridge_alpha_best_global = 0.0
@@ -2982,6 +3170,74 @@ class TestModelBiasesEndToEnd:
             "gfs_seamless": {0: -1.5, 24: -2.3},
             "ecmwf_ifs025": {0: -0.8, 24: -1.1},
         }
+
+        def _to_redis_dict(*, updated_at=None):
+            return {
+                "city": CITY,
+                "intercept": str(mock_model.intercept),
+                "regression_coefs": json.dumps(
+                    {
+                        "beta": mock_model.beta,
+                        "gamma": mock_model.gamma,
+                        "seasonal_sin": mock_model.seasonal_sin,
+                        "seasonal_cos": mock_model.seasonal_cos,
+                        "ridge_alpha_mode": mock_model.ridge_alpha_mode,
+                        "ridge_alpha_global": mock_model.ridge_alpha_global,
+                        "ridge_alpha_cv_mse_global": mock_model.ridge_alpha_cv_mse_global,
+                        "ridge_alpha_best_global": mock_model.ridge_alpha_best_global,
+                        "ridge_alpha_best_cv_mse_global": mock_model.ridge_alpha_best_cv_mse_global,
+                        "ridge_alpha_fold_count_global": mock_model.ridge_alpha_fold_count_global,
+                        "ridge_alpha_by_lead": {
+                            str(k): v for k, v in mock_model.ridge_alpha_by_lead.items()
+                        },
+                        "ridge_alpha_cv_mse_by_lead": {
+                            str(k): v for k, v in mock_model.ridge_alpha_cv_mse_by_lead.items()
+                        },
+                        "ridge_alpha_best_by_lead": {
+                            str(k): v for k, v in mock_model.ridge_alpha_best_by_lead.items()
+                        },
+                        "ridge_alpha_best_cv_mse_by_lead": {
+                            str(k): v for k, v in mock_model.ridge_alpha_best_cv_mse_by_lead.items()
+                        },
+                        "ridge_alpha_fold_count_by_lead": {
+                            str(k): v for k, v in mock_model.ridge_alpha_fold_count_by_lead.items()
+                        },
+                        "ridge_alpha_selection_reason_global": mock_model.ridge_alpha_selection_reason_global,
+                        "ridge_alpha_selection_reason_by_lead": {
+                            str(k): v
+                            for k, v in mock_model.ridge_alpha_selection_reason_by_lead.items()
+                        },
+                        "ridge_alpha_admissible_mse_global": mock_model.ridge_alpha_admissible_mse_global,
+                        "ridge_alpha_admissible_mse_by_lead": {
+                            str(k): v
+                            for k, v in mock_model.ridge_alpha_admissible_mse_by_lead.items()
+                        },
+                    }
+                ),
+                "residual_std": str(mock_model.residual_std),
+                "residual_std_by_lead": json.dumps(
+                    {str(k): v for k, v in mock_model.residual_std_by_lead.items()}
+                ),
+                "delta": str(mock_model.delta),
+                "delta_n": str(mock_model.ensemble_cal_samples),
+                "delta_calibrated": str(int(mock_model.delta_calibrated)),
+                "mean_spread": str(mock_model.mean_spread),
+                "rolling_bias": json.dumps(
+                    {str(k): v for k, v in mock_model.rolling_bias.items()}
+                ),
+                "rolling_n": json.dumps({str(k): v for k, v in mock_model.rolling_n.items()}),
+                "models_used": json.dumps(mock_model.models_used),
+                "n_samples": str(mock_model.n_samples),
+                "last_updated": updated_at or "2026-04-17T00:00:00+00:00",
+                "model_biases": json.dumps(
+                    {
+                        model_name: {str(lead): bias for lead, bias in leads.items()}
+                        for model_name, leads in mock_model.model_biases.items()
+                    }
+                ),
+            }
+
+        mock_model.to_redis_dict.side_effect = _to_redis_dict
 
         audit = ModelPublishAuditResult(
             city=CITY,

@@ -2,9 +2,11 @@
 
 import logging
 import os
+import sqlite3
 import time
 from contextlib import contextmanager
 
+import config
 from config import DB_PATH
 from db_router import get_conn
 
@@ -265,7 +267,10 @@ CREATE TABLE IF NOT EXISTS tp_tracking (
 def get_db():
     """Open a new database connection with standard pragmas."""
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = get_conn("trading")
+    if DB_PATH != config.DB_PATH:
+        conn = sqlite3.connect(DB_PATH)
+    else:
+        conn = get_conn("trading")
     conn.execute("PRAGMA journal_mode=WAL")
     # FK enforcement disabled for split DBs (cross-tier FKs can't resolve).
     # get_conn() already sets foreign_keys=OFF when is_split().

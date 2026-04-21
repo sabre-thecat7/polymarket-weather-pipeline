@@ -9,8 +9,9 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, "/Users/sabre/polymarket")
 import config
+from db_router import get_path
 
-DB = config.DB_PATH
+DB = get_path("trading")
 US_CITIES = {"NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"}
 PEAK_HOUR = 15  # local time
 THRESHOLDS = [0, 2, 4, 6, 8, 10, 12, 16, 20, 24]

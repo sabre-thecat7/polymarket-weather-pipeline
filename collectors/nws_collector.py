@@ -29,6 +29,7 @@ import httpx
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -158,8 +159,7 @@ def collect_nws_daily(
     ghcnd_to_icao = {v["ghcnd"]: k for k, v in stations.items()}
     ghcnd_ids = list(ghcnd_to_icao.keys())
 
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("weather")
     _ensure_table(conn)
 
     try:

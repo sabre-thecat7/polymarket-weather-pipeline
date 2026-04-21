@@ -48,7 +48,7 @@ uv run python -m scripts.post_restart_gate --json
 5. wallet drift and latest `ops_metrics` freshness
 6. signal volume versus yesterday
 7. prediction failure rate in the last hour
-8. TP-eligible live TP SELL chain state
+8. TP-eligible live TP SELL chain state plus ledger-backed YES TP audit status
 9. split-DB hygiene (`weather_trading.db` should not still be in active use)
 10. live-city Redis obs freshness
 
@@ -64,7 +64,7 @@ uv run python -m scripts.story23_daily_validation
 Focus on:
 - signal volume normalization
 - panel-gap warnings and hard blocks
-- TP SELL chain state
+- TP SELL chain state and `v2_tp_events` / YES TP audit status
 - Redis obs freshness
 
 ## Daily Recovery Window
@@ -83,7 +83,8 @@ python -m scripts.reconcile_live --fills
 2. `scripts.reconcile_live --fix` is the fallback for already-filled downtime gaps; do not run it blindly.
 3. A dashboard smoke failure is important, but it does not automatically prove the trading engine is down.
 4. If `/api/bucket_probs` returns 500 while other APIs are healthy, restart the dashboard and re-smoke endpoints.
-5. TP SELL warnings only apply to TP-eligible live INTL segments (`yes_lotto`, `yes_edge_5_plus`, `no_mid`). Open positions outside those sleeves can show `tp_activated=1` without implying a missing SELL.
+5. TP SELL warnings only apply to TP-eligible live INTL YES segments (`yes_lotto`, `yes_edge_5_plus`). Open positions outside those sleeves can show `tp_activated=1` without implying a missing SELL.
+6. `scripts.story23_daily_validation` writes a compact markdown TP audit artifact on normal runs; use it for the suspicious YES rows rather than grepping `v2_error.log`.
 
 ## Escalate Immediately When
 

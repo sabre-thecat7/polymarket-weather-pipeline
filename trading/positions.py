@@ -13,13 +13,14 @@ from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_path
 
 log = logging.getLogger(__name__)
 
 
 class PositionManager:
     def __init__(self, db_path: Optional[str] = None):
-        self.db_path = db_path or config.DB_PATH
+        self.db_path = db_path or get_path("trading")
 
     def _conn(self):
         conn = sqlite3.connect(self.db_path)

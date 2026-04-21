@@ -46,6 +46,12 @@ def ops_db(tmp_path):
             status TEXT, mode TEXT, pnl REAL, exit_ts TEXT, created_at TEXT, updated_at TEXT
         )
     """)
+    conn.execute("""
+        CREATE TABLE v2_fills (
+            id INTEGER PRIMARY KEY, order_id INTEGER, fill_ts TEXT,
+            shares_filled REAL, fill_price REAL, cumulative_filled REAL
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -328,13 +334,18 @@ class TestCollectMetrics:
 
     @pytest.mark.asyncio
     async def test_collect_prefers_clob_reconciled_commitment(self, ops_db):
-        """collect_metrics prefers remaining CLOB BUY notional over raw DB in-flight size."""
+        """collect_metrics uses remaining DB BUY notional so CLOB/DB committed cash aligns."""
         _, make_conn = ops_db
         conn = make_conn()
         conn.execute(
             """INSERT INTO v2_orders
                (id, created_at, status, mode, city, market_date, bucket, side, price, size_usd, lead_hours, signal_source)
                VALUES (1, '2026-04-09T12:00:00+00:00', 'partial', 'live', 'Taipei', '2026-04-10', '31°C', 'NO', 0.75, 20.0, 24, 'ols')"""
+        )
+        conn.execute(
+            """INSERT INTO v2_fills
+               (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
+               VALUES (1, '2026-04-09T12:05:00+00:00', 20.6666667, 0.75, 20.6666667)"""
         )
         conn.execute(
             """INSERT INTO v2_positions
@@ -359,9 +370,9 @@ class TestCollectMetrics:
                     ):
                         metrics = await collect_metrics(redis=None)
 
-        assert metrics["committed_live_db"] == 20.0
+        assert metrics["committed_live_db"] == pytest.approx(4.5)
         assert metrics["committed_live"] == 4.5
-        assert metrics["committed_live_gap_usdc"] == 15.5
+        assert metrics["committed_live_gap_usdc"] == pytest.approx(0.0)
         assert metrics["wallet_expected_usdc"] == 445.5
         assert metrics["wallet_drift_usdc"] == 0.0
         assert metrics["wallet_basis_gap_usdc"] == 0.0

@@ -72,7 +72,7 @@ Run validation for the polymarket trading pipeline (V1 + V2).
    - Orphan check: orders without positions, positions without orders
    - Position lifecycle status (open/closed counts by exit strategy)
 6. V2 schema validation (all V2 tables live in trading.db):
-   - Verify tables exist: `v2_orders` (23 cols), `v2_fills` (6 cols), `v2_positions` (21 cols), `v2_signals` (19 cols)
+   - Verify tables exist: `v2_orders` (23 cols), `v2_fills` (6 cols), `v2_positions` (21 cols), `v2_signals` (19 cols), `v2_tp_events`
    - Check for orphan orders: `SELECT id FROM v2_orders WHERE status='filled' AND id NOT IN (SELECT order_id FROM v2_positions WHERE order_id IS NOT NULL)`
    - Check for legacy contamination: `SELECT COUNT(*) FROM v2_positions WHERE status='legacy'` — should not appear in dashboard
 7. V2 data flow tracing:
@@ -87,6 +87,8 @@ Run validation for the polymarket trading pipeline (V1 + V2).
    - Check risk gate logs: `grep "RISK GATE" logs/v2_error.log | tail -10`
 9. V2 position lifecycle:
    - Check trailing TP activations: `SELECT COUNT(*) FROM v2_positions WHERE tp_activated=1`
+   - Run ledger-backed live YES TP audit: `python -m scripts.audit_yes_tp_sells --mode live`
+   - If Story 23 validation is still active, run `python -m scripts.story23_daily_validation --json` and inspect `summary.tp_yes_audit_status_counts`
    - Check resolver: `grep "Position resolver" logs/v2_error.log | tail -5`
    - Check compounding: `python -c "from v2.bankroll import effective_bankroll; print(effective_bankroll())"`
 
@@ -124,7 +126,7 @@ Run validation for the polymarket trading pipeline (V1 + V2).
     - Any cross-system issues (V1 vs V2 discrepancies)
 
 ## Key V2 Tables (tier assignments per db_router.TIER_TABLES)
-- **trading.db**: `v2_signals`, `v2_orders`, `v2_fills`, `v2_positions`, `order_log`, `positions`, `calibration_state`, `bucket_calibration_state`, `backtest_results`, `xgb_backtest_results`, `spread_log`, `live_equity_log`, `redemption_log`
+- **trading.db**: `v2_signals`, `v2_orders`, `v2_fills`, `v2_positions`, `v2_tp_events`, `order_log`, `positions`, `calibration_state`, `bucket_calibration_state`, `backtest_results`, `xgb_backtest_results`, `spread_log`, `live_equity_log`, `redemption_log`
 - **weather.db**: `nwp_forecasts`, `station_daily`, `station_obs_hourly`, `wu_daily`, `nws_daily`, `ensemble_forecasts`, `model_calibration`
 - **market_ts.db**: `market_snapshots`, `bbo_history`, `raw_responses`, `collector_log`
 - Cross-tier JOINs work via `get_conn()` automatic ATTACH (no schema prefix needed).

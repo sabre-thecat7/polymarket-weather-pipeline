@@ -11,6 +11,7 @@ Usage:
 
 Tables:
     tier_overrides  — runtime source of truth for city tier/allocation
+    city_tier_state — latest evaluated state + recommendation context per city
     tier_audit_log  — every tier change with metrics and reason
 """
 
@@ -19,7 +20,7 @@ import json
 import logging
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(
     0,
@@ -29,6 +30,8 @@ sys.path.insert(
 )
 
 import config
+from db_router import get_conn
+from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
 
@@ -71,15 +74,138 @@ CREATE TABLE IF NOT EXISTS tier_audit_log (
     wr REAL,
     trades INTEGER,
     action TEXT NOT NULL,
-    applied_at TEXT NOT NULL
+    applied_at TEXT NOT NULL,
+    market_date_floor TEXT,
+    evaluated_mode TEXT,
+    context_json TEXT
 )
 """
+
+_CREATE_CITY_TIER_STATE = """
+CREATE TABLE IF NOT EXISTS city_tier_state (
+    city TEXT PRIMARY KEY,
+    active_tier TEXT NOT NULL,
+    active_allocation REAL NOT NULL,
+    recommended_tier TEXT NOT NULL,
+    recommended_allocation REAL NOT NULL,
+    recommended_action TEXT NOT NULL,
+    pf REAL,
+    wr REAL,
+    trades INTEGER,
+    wins INTEGER,
+    net_pnl REAL,
+    lookback_days INTEGER NOT NULL,
+    market_date_floor TEXT NOT NULL,
+    evaluated_mode TEXT NOT NULL,
+    context_json TEXT NOT NULL,
+    last_evaluated_at TEXT NOT NULL
+)
+"""
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str):
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _epoch() -> str:
+    return getattr(v2cfg, "DRY_EPOCH_DATE", "2000-01-01")
+
+
+def _evaluation_context(days: int = LOOKBACK_DAYS, mode: str = "dry") -> dict[str, str | int]:
+    now = datetime.now(timezone.utc)
+    market_date_floor = _epoch() if mode == "dry" else "2000-01-01"
+    epoch_floor = datetime.fromisoformat(f"{market_date_floor}T00:00:00+00:00")
+    window_start = max(now - timedelta(days=days), epoch_floor)
+    return {
+        "evaluated_mode": mode,
+        "lookback_days": days,
+        "market_date_floor": market_date_floor,
+        "created_after": window_start.strftime("%Y-%m-%d %H:%M:%S"),
+        "window_end": now.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _context_json(context: dict[str, str | int]) -> str:
+    return json.dumps(
+        {
+            "evaluated_mode": context["evaluated_mode"],
+            "lookback_days": context["lookback_days"],
+            "market_date_floor": context["market_date_floor"],
+            "created_after": context["created_after"],
+            "window_end": context["window_end"],
+            "source_table": "v2_positions",
+        },
+        sort_keys=True,
+    )
+
+
+def _upsert_city_tier_state(
+    conn: sqlite3.Connection,
+    change: dict,
+    *,
+    active_tier: str,
+    active_allocation: float,
+    context: dict[str, str | int],
+    evaluated_at: str,
+):
+    context_json = _context_json(context)
+    conn.execute(
+        """INSERT INTO city_tier_state (
+               city, active_tier, active_allocation,
+               recommended_tier, recommended_allocation, recommended_action,
+               pf, wr, trades, wins, net_pnl,
+               lookback_days, market_date_floor, evaluated_mode,
+               context_json, last_evaluated_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(city) DO UPDATE SET
+               active_tier = excluded.active_tier,
+               active_allocation = excluded.active_allocation,
+               recommended_tier = excluded.recommended_tier,
+               recommended_allocation = excluded.recommended_allocation,
+               recommended_action = excluded.recommended_action,
+               pf = excluded.pf,
+               wr = excluded.wr,
+               trades = excluded.trades,
+               wins = excluded.wins,
+               net_pnl = excluded.net_pnl,
+               lookback_days = excluded.lookback_days,
+               market_date_floor = excluded.market_date_floor,
+               evaluated_mode = excluded.evaluated_mode,
+               context_json = excluded.context_json,
+               last_evaluated_at = excluded.last_evaluated_at
+        """,
+        [
+            change["city"],
+            active_tier,
+            active_allocation,
+            change["new_tier"],
+            change["new_alloc"],
+            change["action"],
+            change["pf"],
+            change["wr"],
+            change["trades"],
+            change["wins"],
+            change["net_pnl"],
+            context["lookback_days"],
+            context["market_date_floor"],
+            context["evaluated_mode"],
+            context_json,
+            evaluated_at,
+        ],
+    )
 
 
 def ensure_tables(conn: sqlite3.Connection):
     """Create tier tables if they don't exist."""
     conn.execute(_CREATE_TIER_OVERRIDES)
     conn.execute(_CREATE_TIER_AUDIT_LOG)
+    conn.execute(_CREATE_CITY_TIER_STATE)
+    _ensure_column(conn, "tier_audit_log", "market_date_floor", "TEXT")
+    _ensure_column(conn, "tier_audit_log", "evaluated_mode", "TEXT")
+    _ensure_column(conn, "tier_audit_log", "context_json", "TEXT")
     conn.commit()
 
 
@@ -103,8 +229,7 @@ def refresh_tier_cache():
     cache = {}
     conn = None
     try:
-        conn = sqlite3.connect(config.DB_PATH)
-        conn.execute("PRAGMA busy_timeout=3000")
+        conn = get_conn("trading")
         rows = conn.execute("SELECT city, tier, allocation FROM tier_overrides").fetchall()
         for city, tier, alloc in rows:
             cache[city] = (tier, alloc)
@@ -147,8 +272,15 @@ def get_allocation(city: str) -> float:
 # ── Metric computation ───────────────────────────────────────────────────────
 
 
-def compute_city_metrics(conn: sqlite3.Connection, days: int = LOOKBACK_DAYS) -> list[dict]:
+def compute_city_metrics(
+    conn: sqlite3.Connection,
+    days: int = LOOKBACK_DAYS,
+    *,
+    mode: str = "dry",
+    context: dict[str, str | int] | None = None,
+) -> list[dict]:
     """Compute rolling PF, WR, trades for each city from v2_positions."""
+    context = context or _evaluation_context(days=days, mode=mode)
     rows = conn.execute(
         """
         SELECT city,
@@ -158,11 +290,18 @@ def compute_city_metrics(conn: sqlite3.Connection, days: int = LOOKBACK_DAYS) ->
                ABS(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END)) as gross_loss,
                SUM(pnl) as net_pnl
         FROM v2_positions
-        WHERE mode = 'dry' AND status = 'closed'
-          AND created_at >= datetime('now', ?)
+                WHERE mode = ? AND status = 'closed'
+                    AND created_at >= ?
+                    AND created_at <= ?
+                    AND market_date >= ?
         GROUP BY city
         """,
-        [f"-{days} days"],
+                [
+                        mode,
+                        context["created_after"],
+                        context["window_end"],
+                        context["market_date_floor"],
+                ],
     ).fetchall()
 
     results = []
@@ -204,13 +343,13 @@ def evaluate(dry_run: bool = False) -> list[dict]:
     Each change dict: {city, old_tier, new_tier, old_alloc, new_alloc, action, metrics}
     Actions: 'demoted', 'emergency_demoted', 'killed', 'suggested' (promotion), 'held'
     """
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     try:
-        conn.execute("PRAGMA busy_timeout=5000")
         conn.row_factory = None
         ensure_tables(conn)
 
-        metrics_list = compute_city_metrics(conn)
+        context = _evaluation_context()
+        metrics_list = compute_city_metrics(conn, context=context)
         now = datetime.now(timezone.utc).isoformat()
 
         # Load current tiers (from tier_overrides, fallback to config)
@@ -223,7 +362,13 @@ def evaluate(dry_run: bool = False) -> list[dict]:
         # Load recent audit log for 2-week promotion check
         recent_suggestions = set()
         for row in conn.execute(
-            "SELECT city FROM tier_audit_log WHERE action = 'suggested' AND applied_at >= datetime('now', '-14 days')"
+            """SELECT city FROM tier_audit_log
+                   WHERE action = 'suggested'
+                     AND applied_at >= datetime('now', '-14 days')
+                     AND market_date_floor = ?
+                     AND COALESCE(evaluated_mode, 'dry') = ?
+            """,
+            [context["market_date_floor"], context["evaluated_mode"]],
         ).fetchall():
             recent_suggestions.add(row[0])
 
@@ -316,7 +461,11 @@ def evaluate(dry_run: bool = False) -> list[dict]:
                 "pf": m["pf"],
                 "wr": m["wr"],
                 "trades": m["trades"],
+                "wins": m["wins"],
                 "net_pnl": m["net_pnl"],
+                "market_date_floor": context["market_date_floor"],
+                "lookback_days": context["lookback_days"],
+                "evaluated_mode": context["evaluated_mode"],
             }
             changes.append(change)
 
@@ -334,8 +483,12 @@ def evaluate(dry_run: bool = False) -> list[dict]:
                     ],
                 )
                 conn.execute(
-                    """INSERT INTO tier_audit_log (city, old_tier, new_tier, old_alloc, new_alloc, pf, wr, trades, action, applied_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    """INSERT INTO tier_audit_log (
+                           city, old_tier, new_tier, old_alloc, new_alloc,
+                           pf, wr, trades, action, applied_at,
+                           market_date_floor, evaluated_mode, context_json
+                       )
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     [
                         city,
                         current_tier,
@@ -347,13 +500,20 @@ def evaluate(dry_run: bool = False) -> list[dict]:
                         m["trades"],
                         action,
                         now,
+                        context["market_date_floor"],
+                        context["evaluated_mode"],
+                        _context_json(context),
                     ],
                 )
             elif not dry_run and action == "suggested":
                 # Log suggestion for 2-week promotion tracking
                 conn.execute(
-                    """INSERT INTO tier_audit_log (city, old_tier, new_tier, old_alloc, new_alloc, pf, wr, trades, action, applied_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    """INSERT INTO tier_audit_log (
+                           city, old_tier, new_tier, old_alloc, new_alloc,
+                           pf, wr, trades, action, applied_at,
+                           market_date_floor, evaluated_mode, context_json
+                       )
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     [
                         city,
                         current_tier,
@@ -365,13 +525,37 @@ def evaluate(dry_run: bool = False) -> list[dict]:
                         m["trades"],
                         "suggested",
                         now,
+                        context["market_date_floor"],
+                        context["evaluated_mode"],
+                        _context_json(context),
                     ],
                 )
 
         # ── Normalize allocations so they sum to 1.00 ──
         if not dry_run:
             _normalize_allocations(conn)
-            conn.commit()
+
+        for change in changes:
+            state_row = conn.execute(
+                "SELECT tier, allocation FROM tier_overrides WHERE city = ?",
+                [change["city"]],
+            ).fetchone()
+            if state_row is not None:
+                active_tier, active_alloc = state_row
+            else:
+                active_tier = change["old_tier"]
+                active_alloc = change["old_alloc"]
+
+            _upsert_city_tier_state(
+                conn,
+                change,
+                active_tier=active_tier,
+                active_allocation=active_alloc,
+                context=context,
+                evaluated_at=now,
+            )
+
+        conn.commit()
     finally:
         conn.close()
 
@@ -463,10 +647,10 @@ def _print_table(changes: list[dict]):
 
 def seed_from_config():
     """Seed tier_overrides from config.CITY_ALLOCATIONS. One-time initialization."""
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
     ensure_tables(conn)
     now = datetime.now(timezone.utc).isoformat()
+    context = _evaluation_context()
 
     count = 0
     for city, alloc in config.CITY_ALLOCATIONS.items():
@@ -475,6 +659,24 @@ def seed_from_config():
             """INSERT OR REPLACE INTO tier_overrides (city, allocation, tier, reason, updated_at)
                VALUES (?, ?, ?, ?, ?)""",
             [city, alloc, tier, "seeded from config.CITY_ALLOCATIONS", now],
+        )
+        _upsert_city_tier_state(
+            conn,
+            {
+                "city": city,
+                "new_tier": tier,
+                "new_alloc": alloc,
+                "action": "seeded",
+                "pf": None,
+                "wr": None,
+                "trades": 0,
+                "wins": 0,
+                "net_pnl": 0.0,
+            },
+            active_tier=tier,
+            active_allocation=alloc,
+            context=context,
+            evaluated_at=now,
         )
         count += 1
 
@@ -503,7 +705,10 @@ def main():
         print(json.dumps(changes, indent=2))
     else:
         mode = "DRY RUN" if args.dry_run else "LIVE"
-        print(f"\n=== Auto-Tier Evaluation ({mode}) — {LOOKBACK_DAYS}-day window ===")
+        print(
+            f"\n=== Auto-Tier Evaluation ({mode}) — {LOOKBACK_DAYS}-day window, "
+            f"market_date >= {_epoch()} ==="
+        )
         _print_table(changes)
         if args.dry_run:
             print("\n(dry run — no changes applied)")

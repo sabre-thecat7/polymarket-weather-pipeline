@@ -21,6 +21,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
@@ -143,8 +144,7 @@ def test_previous_runs(lat, lon, model, days=30, unit="celsius"):
 def backfill_forecasts(city_name, lat, lon, models, days=90, unit="celsius"):
     """Backfill historical NWP forecasts from Open-Meteo previous-runs API."""
     temp_unit = "fahrenheit" if unit == "fahrenheit" else "celsius"
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn = get_conn("weather")
     total_inserted = 0
 
     with httpx.Client(timeout=30) as client:
@@ -276,8 +276,7 @@ def backfill_station_obs(city_name, lat, lon, days=90, unit="celsius"):
         highs = daily.get("temperature_2m_max", [])
         lows = daily.get("temperature_2m_min", [])
 
-        conn = sqlite3.connect(config.DB_PATH)
-        conn.execute("PRAGMA busy_timeout = 5000")
+        conn = get_conn("weather")
         inserted = 0
 
         # Use city's primary station or a placeholder

@@ -21,11 +21,19 @@ from collections import defaultdict
 from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config
+from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
 OUR_OWNER = "76ac8341-300d-058a-6b73-1b1d4fe45258"
+
+
+def _connect_trading(db_path: Optional[str] = None) -> sqlite3.Connection:
+    if db_path is not None:
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+    return get_conn("trading")
 
 
 def _short_label(label: str) -> str:
@@ -104,15 +112,14 @@ def get_clob_positions(client) -> dict:
     return {k: v for k, v in positions.items() if abs(v["shares"]) > 0.01}
 
 
-def _map_asset_to_market(asset_id: str, db_path: str) -> Optional[dict]:
+def _map_asset_to_market(asset_id: str, db_path: Optional[str] = None) -> Optional[dict]:
     """
     Map a CLOB asset_id (token ID) to city/date/bucket/side.
 
     Looks up market_snapshots for the token, returns metadata dict or None.
     """
-    conn = sqlite3.connect(db_path)
+    conn = _connect_trading(db_path)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
     try:
         # Try YES token first
         row = conn.execute(
@@ -181,8 +188,6 @@ def reconcile_positions(
 
     Returns summary dict with n_orphans, n_fixed, n_discrepancies, details.
     """
-    db_path = db_path or config.DB_PATH
-
     # Get CLOB client
     from trading.executor import _get_clob_client
 
@@ -193,9 +198,8 @@ def reconcile_positions(
     print(f"CLOB: {len(clob_positions)} token positions from trade history")
 
     # Get DB positions
-    conn = sqlite3.connect(db_path)
+    conn = _connect_trading(db_path)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
 
     db_positions_by_token = {}
     db_rows = conn.execute("SELECT * FROM positions WHERE status NOT IN ('dry_run')").fetchall()

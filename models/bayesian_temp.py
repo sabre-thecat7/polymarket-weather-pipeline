@@ -14,11 +14,12 @@ Combined with ERA5 climatological prior via normal-normal conjugate
 Bayesian update to produce calibrated bucket probabilities.
 """
 
+import json
 import logging
 import sqlite3
 import sys
-from datetime import datetime, timedelta
-from typing import Any, Callable, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -1480,74 +1481,222 @@ class BayesianTempModel:
         finally:
             conn.close()
 
+    def _regression_coefs_payload(self) -> dict[str, Any]:
+        return {
+            "beta": self.beta,
+            "gamma": self.gamma,
+            "seasonal_sin": self.seasonal_sin,
+            "seasonal_cos": self.seasonal_cos,
+            "ridge_alpha_mode": self.ridge_alpha_mode,
+            "ridge_alpha_global": self.ridge_alpha_global,
+            "ridge_alpha_cv_mse_global": self.ridge_alpha_cv_mse_global,
+            "ridge_alpha_best_global": self.ridge_alpha_best_global,
+            "ridge_alpha_best_cv_mse_global": self.ridge_alpha_best_cv_mse_global,
+            "ridge_alpha_fold_count_global": self.ridge_alpha_fold_count_global,
+            "ridge_alpha_by_lead": {str(k): v for k, v in self.ridge_alpha_by_lead.items()},
+            "ridge_alpha_cv_mse_by_lead": {
+                str(k): v for k, v in self.ridge_alpha_cv_mse_by_lead.items()
+            },
+            "ridge_alpha_best_by_lead": {str(k): v for k, v in self.ridge_alpha_best_by_lead.items()},
+            "ridge_alpha_best_cv_mse_by_lead": {
+                str(k): v for k, v in self.ridge_alpha_best_cv_mse_by_lead.items()
+            },
+            "ridge_alpha_fold_count_by_lead": {
+                str(k): v for k, v in self.ridge_alpha_fold_count_by_lead.items()
+            },
+            "ridge_alpha_selection_reason_global": self.ridge_alpha_selection_reason_global,
+            "ridge_alpha_selection_reason_by_lead": {
+                str(k): v for k, v in self.ridge_alpha_selection_reason_by_lead.items()
+            },
+            "ridge_alpha_admissible_mse_global": self.ridge_alpha_admissible_mse_global,
+            "ridge_alpha_admissible_mse_by_lead": {
+                str(k): v for k, v in self.ridge_alpha_admissible_mse_by_lead.items()
+            },
+        }
+
+    def _per_lead_state_payload(self) -> dict[str, dict[str, Any]] | None:
+        if not self.use_per_lead:
+            return None
+        return {
+            "models": {str(k): v for k, v in self.per_lead_models.items()},
+            "intercept": {str(k): v for k, v in self.per_lead_intercept.items()},
+            "beta": {str(k): v for k, v in self.per_lead_beta.items()},
+            "n": {str(k): v for k, v in self.per_lead_n.items()},
+            "r2": {str(k): v for k, v in self.per_lead_r2.items()},
+        }
+
+    def _model_biases_payload(self) -> dict[str, dict[str, float]]:
+        if not self.model_biases:
+            return {}
+        return {
+            model_name: {str(lead_hours): bias for lead_hours, bias in leads.items()}
+            for model_name, leads in self.model_biases.items()
+            if leads
+        }
+
+    @staticmethod
+    def _decode_json_value(value: Any, default: Any):
+        if value in (None, ""):
+            return default
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
+
+    def to_redis_dict(self, *, updated_at: str | None = None) -> dict[str, str]:
+        """Serialize the fitted model into the canonical Redis HASH payload."""
+        if not self.is_fitted:
+            raise RuntimeError("Cannot serialize an unfitted model")
+
+        data = {
+            "city": self.city,
+            "intercept": str(self.intercept),
+            "regression_coefs": json.dumps(self._regression_coefs_payload()),
+            "residual_std": str(self.residual_std),
+            "residual_std_by_lead": json.dumps(
+                {str(k): v for k, v in self.residual_std_by_lead.items()}
+            ),
+            "delta": str(self.delta),
+            "delta_n": str(self.ensemble_cal_samples),
+            "delta_calibrated": str(int(self.delta_calibrated)),
+            "mean_spread": str(self.mean_spread),
+            "rolling_bias": json.dumps({str(k): v for k, v in self.rolling_bias.items()}),
+            "rolling_n": json.dumps({str(k): v for k, v in self.rolling_n.items()}),
+            "models_used": json.dumps(self.models_used),
+            "n_samples": str(self.n_samples),
+            "last_updated": updated_at or datetime.now(timezone.utc).isoformat(),
+            "model_biases": json.dumps(self._model_biases_payload()) if self.model_biases else "{}",
+        }
+
+        per_lead_state = self._per_lead_state_payload()
+        if per_lead_state is not None:
+            data["per_lead_state"] = json.dumps(per_lead_state)
+
+        return data
+
+    def load_serialized_state(self, data: Mapping[str, Any]) -> None:
+        """Load the canonical serialized model payload into this instance."""
+        coefs = self._decode_json_value(data.get("regression_coefs", "{}"), {})
+        self.beta = coefs.get("beta", {})
+        self.gamma = coefs.get("gamma", {})
+        self.seasonal_sin = float(coefs.get("seasonal_sin", 0.0) or 0.0)
+        self.seasonal_cos = float(coefs.get("seasonal_cos", 0.0) or 0.0)
+        self.ridge_alpha_mode = coefs.get("ridge_alpha_mode", "walkforward")
+        self.ridge_alpha_global = float(coefs.get("ridge_alpha_global", 0.0) or 0.0)
+        ridge_mse_global = coefs.get("ridge_alpha_cv_mse_global")
+        self.ridge_alpha_cv_mse_global = (
+            float(ridge_mse_global) if ridge_mse_global is not None else None
+        )
+        self.ridge_alpha_best_global = float(coefs.get("ridge_alpha_best_global", 0.0) or 0.0)
+        ridge_best_mse_global = coefs.get("ridge_alpha_best_cv_mse_global")
+        self.ridge_alpha_best_cv_mse_global = (
+            float(ridge_best_mse_global) if ridge_best_mse_global is not None else None
+        )
+        self.ridge_alpha_fold_count_global = int(coefs.get("ridge_alpha_fold_count_global", 0) or 0)
+        self.ridge_alpha_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_by_lead", {}).items()
+        }
+        self.ridge_alpha_cv_mse_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_cv_mse_by_lead", {}).items()
+        }
+        self.ridge_alpha_best_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_best_by_lead", {}).items()
+        }
+        self.ridge_alpha_best_cv_mse_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_best_cv_mse_by_lead", {}).items()
+        }
+        self.ridge_alpha_fold_count_by_lead = {
+            int(k): int(v) for k, v in coefs.get("ridge_alpha_fold_count_by_lead", {}).items()
+        }
+        self.ridge_alpha_selection_reason_global = coefs.get(
+            "ridge_alpha_selection_reason_global", ""
+        )
+        self.ridge_alpha_selection_reason_by_lead = {
+            int(k): str(v) for k, v in coefs.get("ridge_alpha_selection_reason_by_lead", {}).items()
+        }
+        admissible_global = coefs.get("ridge_alpha_admissible_mse_global")
+        self.ridge_alpha_admissible_mse_global = (
+            float(admissible_global) if admissible_global is not None else None
+        )
+        self.ridge_alpha_admissible_mse_by_lead = {
+            int(k): float(v) for k, v in coefs.get("ridge_alpha_admissible_mse_by_lead", {}).items()
+        }
+
+        self.intercept = float(data.get("intercept", 0) or 0.0)
+        self.residual_std = float(data.get("residual_std", 0) or 0.0)
+        residual_std_by_lead = self._decode_json_value(data.get("residual_std_by_lead", "{}"), {})
+        self.residual_std_by_lead = {
+            int(k): float(v) for k, v in residual_std_by_lead.items()
+        }
+
+        self.delta = float(data.get("delta", self.DEFAULT_DELTA) or self.DEFAULT_DELTA)
+        self.ensemble_cal_samples = int(data.get("delta_n", 0) or 0)
+        delta_calibrated = str(data.get("delta_calibrated", "0")).lower()
+        self.delta_calibrated = delta_calibrated in {"1", "true", "yes"}
+        self.mean_spread = float(data.get("mean_spread", 0) or 0.0)
+        self.n_samples = int(data.get("n_samples", 0) or 0)
+        self.models_used = list(self._decode_json_value(data.get("models_used", "[]"), []))
+
+        rolling_bias = self._decode_json_value(data.get("rolling_bias", "{}"), {})
+        self.rolling_bias = {int(k): float(v) for k, v in rolling_bias.items()}
+        rolling_n = self._decode_json_value(data.get("rolling_n", "{}"), {})
+        self.rolling_n = {int(k): int(v) for k, v in rolling_n.items()}
+
+        self.per_lead_models = {}
+        self.per_lead_intercept = {}
+        self.per_lead_beta = {}
+        self.per_lead_n = {}
+        self.per_lead_r2 = {}
+        self.use_per_lead = False
+        per_lead_raw = data.get("per_lead_state")
+        if per_lead_raw:
+            pls = self._decode_json_value(per_lead_raw, {})
+            self.per_lead_models = {int(k): v for k, v in pls.get("models", {}).items()}
+            self.per_lead_intercept = {
+                int(k): float(v) for k, v in pls.get("intercept", {}).items()
+            }
+            self.per_lead_beta = {int(k): v for k, v in pls.get("beta", {}).items()}
+            self.per_lead_n = {int(k): int(v) for k, v in pls.get("n", {}).items()}
+            self.per_lead_r2 = {int(k): float(v) for k, v in pls.get("r2", {}).items()}
+            self.use_per_lead = True
+
+        self.model_biases = {}
+        model_biases_raw = data.get("model_biases")
+        if model_biases_raw:
+            mb = self._decode_json_value(model_biases_raw, {})
+            self.model_biases = {
+                model_name: {int(lead_hours): float(bias) for lead_hours, bias in leads.items()}
+                for model_name, leads in mb.items()
+            }
+
+        self.is_fitted = True
+
+    @classmethod
+    def from_redis_dict(
+        cls,
+        city: str,
+        data: Mapping[str, Any],
+        *,
+        use_wu: bool = False,
+        use_nws: bool = False,
+    ) -> "BayesianTempModel":
+        """Construct a model instance from the canonical Redis HASH payload."""
+        model = cls(city=city, use_wu=use_wu, use_nws=use_nws)
+        model.load_serialized_state(data)
+        return model
+
     def save_state(self):
         """Persist fitted model state to calibration_state table."""
         if not self.is_fitted:
             return
 
-        import json
-
-        coefs = json.dumps(
-            {
-                "beta": self.beta,
-                "gamma": self.gamma,
-                "seasonal_sin": self.seasonal_sin,
-                "seasonal_cos": self.seasonal_cos,
-                "ridge_alpha_mode": self.ridge_alpha_mode,
-                "ridge_alpha_global": self.ridge_alpha_global,
-                "ridge_alpha_cv_mse_global": self.ridge_alpha_cv_mse_global,
-                "ridge_alpha_best_global": self.ridge_alpha_best_global,
-                "ridge_alpha_best_cv_mse_global": self.ridge_alpha_best_cv_mse_global,
-                "ridge_alpha_fold_count_global": self.ridge_alpha_fold_count_global,
-                "ridge_alpha_by_lead": {str(k): v for k, v in self.ridge_alpha_by_lead.items()},
-                "ridge_alpha_cv_mse_by_lead": {
-                    str(k): v for k, v in self.ridge_alpha_cv_mse_by_lead.items()
-                },
-                "ridge_alpha_best_by_lead": {
-                    str(k): v for k, v in self.ridge_alpha_best_by_lead.items()
-                },
-                "ridge_alpha_best_cv_mse_by_lead": {
-                    str(k): v for k, v in self.ridge_alpha_best_cv_mse_by_lead.items()
-                },
-                "ridge_alpha_fold_count_by_lead": {
-                    str(k): v for k, v in self.ridge_alpha_fold_count_by_lead.items()
-                },
-                "ridge_alpha_selection_reason_global": self.ridge_alpha_selection_reason_global,
-                "ridge_alpha_selection_reason_by_lead": {
-                    str(k): v for k, v in self.ridge_alpha_selection_reason_by_lead.items()
-                },
-                "ridge_alpha_admissible_mse_global": self.ridge_alpha_admissible_mse_global,
-                "ridge_alpha_admissible_mse_by_lead": {
-                    str(k): v for k, v in self.ridge_alpha_admissible_mse_by_lead.items()
-                },
-            }
-        )
+        coefs = json.dumps(self._regression_coefs_payload())
         std_by_lead = json.dumps({str(k): v for k, v in self.residual_std_by_lead.items()})
         rolling_bias = json.dumps({str(k): v for k, v in self.rolling_bias.items()})
         rolling_n = json.dumps({str(k): v for k, v in self.rolling_n.items()})
-        # Per-lead model state
-        per_lead_state = None
-        if self.use_per_lead:
-            per_lead_state = json.dumps(
-                {
-                    "models": {str(k): v for k, v in self.per_lead_models.items()},
-                    "intercept": {str(k): v for k, v in self.per_lead_intercept.items()},
-                    "beta": {str(k): v for k, v in self.per_lead_beta.items()},
-                    "n": {str(k): v for k, v in self.per_lead_n.items()},
-                    "r2": {str(k): v for k, v in self.per_lead_r2.items()},
-                }
-            )
-        # Pre-regression model biases
-        model_biases_json = None
-        if self.model_biases:
-            # Serialize as {model: {lead_str: bias}}
-            model_biases_json = json.dumps(
-                {
-                    m: {str(lh): b for lh, b in leads.items()}
-                    for m, leads in self.model_biases.items()
-                    if leads
-                }
-            )
+        per_lead_state_payload = self._per_lead_state_payload()
+        per_lead_state = json.dumps(per_lead_state_payload) if per_lead_state_payload else None
+        model_biases_payload = self._model_biases_payload()
+        model_biases_json = json.dumps(model_biases_payload) if model_biases_payload else None
 
         tier = self.detect_features()["tier"]
 
@@ -1609,8 +1758,6 @@ class BayesianTempModel:
         Returns True if state was loaded, False if no state exists.
         Allows predict() without re-fitting from raw data.
         """
-        import json
-
         conn = get_conn("trading")
         conn.row_factory = sqlite3.Row
         try:
@@ -1624,89 +1771,24 @@ class BayesianTempModel:
         if not row:
             return False
 
-        self.models_used = json.loads(row["models_used"])
-        self.intercept = row["intercept"]
-
-        coefs = json.loads(row["regression_coefs"])
-        self.beta = coefs["beta"]
-        self.gamma = coefs["gamma"]
-        self.seasonal_sin = coefs.get("seasonal_sin", 0.0)
-        self.seasonal_cos = coefs.get("seasonal_cos", 0.0)
-        self.ridge_alpha_mode = coefs.get("ridge_alpha_mode", "walkforward")
-        self.ridge_alpha_global = float(coefs.get("ridge_alpha_global", 0.0) or 0.0)
-        ridge_mse_global = coefs.get("ridge_alpha_cv_mse_global")
-        self.ridge_alpha_cv_mse_global = (
-            float(ridge_mse_global) if ridge_mse_global is not None else None
-        )
-        self.ridge_alpha_best_global = float(coefs.get("ridge_alpha_best_global", 0.0) or 0.0)
-        ridge_best_mse_global = coefs.get("ridge_alpha_best_cv_mse_global")
-        self.ridge_alpha_best_cv_mse_global = (
-            float(ridge_best_mse_global) if ridge_best_mse_global is not None else None
-        )
-        self.ridge_alpha_fold_count_global = int(coefs.get("ridge_alpha_fold_count_global", 0) or 0)
-        self.ridge_alpha_by_lead = {
-            int(k): float(v) for k, v in coefs.get("ridge_alpha_by_lead", {}).items()
-        }
-        self.ridge_alpha_cv_mse_by_lead = {
-            int(k): float(v) for k, v in coefs.get("ridge_alpha_cv_mse_by_lead", {}).items()
-        }
-        self.ridge_alpha_best_by_lead = {
-            int(k): float(v) for k, v in coefs.get("ridge_alpha_best_by_lead", {}).items()
-        }
-        self.ridge_alpha_best_cv_mse_by_lead = {
-            int(k): float(v) for k, v in coefs.get("ridge_alpha_best_cv_mse_by_lead", {}).items()
-        }
-        self.ridge_alpha_fold_count_by_lead = {
-            int(k): int(v) for k, v in coefs.get("ridge_alpha_fold_count_by_lead", {}).items()
-        }
-        self.ridge_alpha_selection_reason_global = coefs.get(
-            "ridge_alpha_selection_reason_global", ""
-        )
-        self.ridge_alpha_selection_reason_by_lead = {
-            int(k): str(v) for k, v in coefs.get("ridge_alpha_selection_reason_by_lead", {}).items()
-        }
-        admissible_global = coefs.get("ridge_alpha_admissible_mse_global")
-        self.ridge_alpha_admissible_mse_global = (
-            float(admissible_global) if admissible_global is not None else None
-        )
-        self.ridge_alpha_admissible_mse_by_lead = {
-            int(k): float(v) for k, v in coefs.get("ridge_alpha_admissible_mse_by_lead", {}).items()
-        }
-
-        self.residual_std = row["residual_std"]
-        self.residual_std_by_lead = {
-            int(k): v for k, v in json.loads(row["residual_std_by_lead"]).items()
-        }
-
-        self.delta = row["delta"]
-        self.ensemble_cal_samples = row["delta_n"]
-        self.delta_calibrated = bool(row["delta_calibrated"])
-        self.mean_spread = row["mean_spread"]
-        self.n_samples = row["n_samples"]
-
-        self.rolling_bias = {int(k): v for k, v in json.loads(row["rolling_bias"]).items()}
-        self.rolling_n = {int(k): v for k, v in json.loads(row["rolling_n"]).items()}
-
-        # Per-lead model state
-        per_lead_raw = row["per_lead_state"] if "per_lead_state" in row.keys() else None
-        if per_lead_raw:
-            pls = json.loads(per_lead_raw)
-            self.per_lead_models = {int(k): v for k, v in pls["models"].items()}
-            self.per_lead_intercept = {int(k): v for k, v in pls["intercept"].items()}
-            self.per_lead_beta = {int(k): v for k, v in pls["beta"].items()}
-            self.per_lead_n = {int(k): v for k, v in pls["n"].items()}
-            self.per_lead_r2 = {int(k): v for k, v in pls["r2"].items()}
-            self.use_per_lead = True
-
-        # Pre-regression model biases
-        model_biases_raw = row["model_biases"] if "model_biases" in row.keys() else None
-        if model_biases_raw:
-            mb = json.loads(model_biases_raw)
-            self.model_biases = {
-                m: {int(lh): b for lh, b in leads.items()} for m, leads in mb.items()
+        self.load_serialized_state(
+            {
+                "intercept": row["intercept"],
+                "regression_coefs": row["regression_coefs"],
+                "residual_std": row["residual_std"],
+                "residual_std_by_lead": row["residual_std_by_lead"],
+                "delta": row["delta"],
+                "delta_n": row["delta_n"],
+                "delta_calibrated": row["delta_calibrated"],
+                "mean_spread": row["mean_spread"],
+                "n_samples": row["n_samples"],
+                "models_used": row["models_used"],
+                "rolling_bias": row["rolling_bias"],
+                "rolling_n": row["rolling_n"],
+                "per_lead_state": row["per_lead_state"] if "per_lead_state" in row.keys() else None,
+                "model_biases": row["model_biases"] if "model_biases" in row.keys() else None,
             }
-
-        self.is_fitted = True
+        )
         log.info(
             "Calibration state loaded for %s: %d samples, δ=%.4f%s",
             self.city,
@@ -1791,11 +1873,7 @@ class BayesianTempModel:
                         last_fetch = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
                     # Ensure both sides are UTC-aware for correct comparison
                     if last_fetch.tzinfo is None:
-                        from datetime import timezone
-
                         last_fetch = last_fetch.replace(tzinfo=timezone.utc)
-
-                    from datetime import timezone
 
                     age_hours = (datetime.now(timezone.utc) - last_fetch).total_seconds() / 3600
                     if age_hours > STALE_THRESHOLD_HOURS:

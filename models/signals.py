@@ -27,6 +27,15 @@ from models.bayesian_temp import BayesianTempModel
 log = logging.getLogger(__name__)
 
 
+def _connect_for_read(tier: str, db_path: Optional[str] = None) -> sqlite3.Connection:
+    """Use explicit single-file DB overrides when provided; otherwise route by tier."""
+    if db_path:
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+    return get_conn(tier)
+
+
 def _c_to_f(c: float) -> float:
     """Convert Celsius to Fahrenheit."""
     return c * 9 / 5 + 32
@@ -92,7 +101,7 @@ def load_market_buckets(
     Returns list of dicts with keys:
         label, mid_f, lo, hi, yes_price, volume, condition_id, clob_token_yes
     """
-    conn = get_conn("market")
+    conn = _connect_for_read("market", db_path)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -198,7 +207,7 @@ def _load_deployed_capital(
     mode="dry": count dry-run orders (for dry-run budget tracking).
     mode="live": count only live positions (ignore dry-run orders).
     """
-    conn = get_conn("trading")
+    conn = _connect_for_read("trading", db_path)
     try:
         total = 0.0
 
@@ -278,7 +287,7 @@ def _load_city_deployed_capital(
     db_path: str, city: str, target_date: str, mode: str = "dry"
 ) -> float:
     """Sum capital already deployed for a specific city + market date."""
-    conn = get_conn("trading")
+    conn = _connect_for_read("trading", db_path)
     try:
         total = 0.0
         exists = conn.execute(

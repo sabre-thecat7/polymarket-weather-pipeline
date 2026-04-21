@@ -253,11 +253,9 @@ def save_to_csv(all_rows, path):
 
 def save_to_db(all_rows):
     """Save resolved market data to the market_history table."""
-    import sqlite3
+    from db_router import get_conn
 
-    import config
-
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("market")
     try:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS market_history (

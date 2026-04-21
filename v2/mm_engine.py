@@ -15,6 +15,7 @@ Usage:
 import logging
 import os
 import sys
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,22 @@ import config
 from v2 import mm_config as mmcfg
 
 log = logging.getLogger(__name__)
+
+
+def _round_price_tick(price: float) -> float:
+    """Round to 1-cent ticks using half-up market-style rounding."""
+    return float(Decimal(str(price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _quote_price_from_fv(fair_value: float, spread: float, quote_side: str) -> float:
+    """Convert fair value and spread into a 1-cent quote price."""
+    fair_value_dec = Decimal(str(fair_value))
+    half_spread_dec = Decimal(str(spread)) / Decimal("2")
+    if quote_side == "bid":
+        raw_price = max(fair_value_dec - half_spread_dec, Decimal("0.01"))
+    else:
+        raw_price = min(fair_value_dec + half_spread_dec, Decimal("0.99"))
+    return float(raw_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def compute_fair_value(
@@ -268,8 +285,8 @@ class QuoteEngine:
                     del self._dir_signals[(city, label)]  # expired
             if dir_edge is not None:
                 # Shift fair value toward directional signal
-                fv = fv + dir_edge * 0.3  # 30% of directional edge as lean
-                fv = max(0.01, min(0.99, fv))
+                fv = float(Decimal(str(fv)) + (Decimal(str(dir_edge)) * Decimal("0.3")))
+                fv = round(max(0.01, min(0.99, fv)), 4)
 
             # Quote mode
             effective_edge = dir_edge if dir_edge is not None else model_edge
@@ -280,16 +297,16 @@ class QuoteEngine:
             size = compute_size(fv, spread, mm_bankroll)
 
             # Bid and ask prices
-            bid_price = round(max(fv - spread / 2, 0.01), 2)
-            ask_price = round(min(fv + spread / 2, 0.99), 2)
+            bid_price = _quote_price_from_fv(fv, spread, "bid")
+            ask_price = _quote_price_from_fv(fv, spread, "ask")
 
             # Improve best bid/ask by 1 tick (be top of book)
             # If our bid is below best, raise to best+1tick (only if still below FV)
             if bid_price <= best_bid and best_bid + 0.01 < fv:
-                bid_price = round(best_bid + 0.01, 2)
+                bid_price = _round_price_tick(best_bid + 0.01)
             # If our ask is above best, lower to best-1tick (only if still above FV)
             if ask_price >= best_ask and best_ask - 0.01 > fv:
-                ask_price = round(best_ask - 0.01, 2)
+                ask_price = _round_price_tick(best_ask - 0.01)
 
             if ask_price <= bid_price + 0.01:
                 continue  # Crossed or too tight

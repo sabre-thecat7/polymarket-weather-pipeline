@@ -20,7 +20,7 @@ from scripts.auto_tier import (
 
 
 @pytest.fixture
-def db(tmp_path):
+def db(tmp_path, monkeypatch):
     """In-memory DB with tier tables + sample v2_positions."""
     db_path = str(tmp_path / "test.db")
     conn = sqlite3.connect(db_path)
@@ -37,31 +37,45 @@ def db(tmp_path):
 
     # Patch config.DB_PATH for this test
     import config
+    import scripts.auto_tier as at
 
     original = config.DB_PATH
     config.DB_PATH = db_path
+    monkeypatch.setattr(
+        at,
+        "get_conn",
+        lambda tier="trading", **kwargs: sqlite3.connect(db_path, **kwargs),
+    )
     yield conn, db_path
     config.DB_PATH = original
     conn.close()
 
 
-def _insert_positions(conn, city, wins, losses, avg_win=10.0, avg_loss=-5.0):
+def _insert_positions(
+    conn,
+    city,
+    wins,
+    losses,
+    avg_win=10.0,
+    avg_loss=-5.0,
+    *,
+    market_date="2026-04-08",
+    created_at="datetime('now', '-5 days')",
+):
     """Helper: insert N winning + M losing closed positions."""
     for i in range(wins):
         conn.execute(
             "INSERT INTO v2_positions (city, market_date, bucket, side, entry_price, shares, "
             "cost_basis, status, pnl, mode, created_at, updated_at) "
-            "VALUES (?, '2026-03-30', '70-71', 'NO', 0.7, 10, 7.0, 'closed', ?, 'dry', "
-            "datetime('now', '-5 days'), datetime('now'))",
-            [city, avg_win],
+            f"VALUES (?, ?, '70-71', 'NO', 0.7, 10, 7.0, 'closed', ?, 'dry', {created_at}, datetime('now'))",
+            [city, market_date, avg_win],
         )
     for i in range(losses):
         conn.execute(
             "INSERT INTO v2_positions (city, market_date, bucket, side, entry_price, shares, "
             "cost_basis, status, pnl, mode, created_at, updated_at) "
-            "VALUES (?, '2026-03-30', '72-73', 'YES', 0.05, 100, 5.0, 'closed', ?, 'dry', "
-            "datetime('now', '-5 days'), datetime('now'))",
-            [city, avg_loss],
+            f"VALUES (?, ?, '72-73', 'YES', 0.05, 100, 5.0, 'closed', ?, 'dry', {created_at}, datetime('now'))",
+            [city, market_date, avg_loss],
         )
     conn.commit()
 
@@ -285,9 +299,9 @@ class TestEvaluation:
         # Insert a prior suggestion from last week
         conn.execute(
             "INSERT INTO tier_audit_log (city, old_tier, new_tier, old_alloc, new_alloc, "
-            "pf, wr, trades, action, applied_at) "
+            "pf, wr, trades, action, applied_at, market_date_floor, evaluated_mode, context_json) "
             "VALUES ('GoodCity2', 'T3', 'T2', 0.03, 0.05, 2.0, 70.0, 30, 'suggested', "
-            "datetime('now', '-7 days'))"
+            "datetime('now', '-7 days'), '2026-04-07', 'dry', '{}')"
         )
         _insert_positions(conn, "GoodCity2", wins=24, losses=6, avg_win=10.0, avg_loss=-5.0)
         conn.commit()
@@ -319,3 +333,85 @@ class TestEvaluation:
         changes = evaluate(dry_run=True)
         stable = next(c for c in changes if c["city"] == "StableCity")
         assert stable["action"] == "held"
+
+    def test_epoch_floor_excludes_pre_epoch_positions(self, db, monkeypatch):
+        conn, _ = db
+        import scripts.auto_tier as at
+
+        monkeypatch.setattr(at.v2cfg, "DRY_EPOCH_DATE", "2026-04-07")
+        _insert_positions(
+            conn,
+            "EpochCity",
+            wins=2,
+            losses=2,
+            market_date="2026-04-05",
+        )
+        _insert_positions(
+            conn,
+            "EpochCity",
+            wins=4,
+            losses=1,
+            market_date="2026-04-08",
+        )
+
+        metrics = compute_city_metrics(conn)
+        epoch_city = next(m for m in metrics if m["city"] == "EpochCity")
+
+        assert epoch_city["trades"] == 5
+        assert epoch_city["wins"] == 4
+        assert epoch_city["wr"] == 80.0
+
+    def test_dry_run_persists_city_tier_state_context(self, db, monkeypatch):
+        conn, _ = db
+        import scripts.auto_tier as at
+
+        monkeypatch.setattr(at.v2cfg, "DRY_EPOCH_DATE", "2026-04-07")
+        conn.execute(
+            "INSERT INTO tier_overrides (city, allocation, tier, reason, updated_at) "
+            "VALUES ('AuditCity', 0.03, 'T3', 'test', datetime('now'))"
+        )
+        _insert_positions(conn, "AuditCity", wins=24, losses=6, avg_win=10.0, avg_loss=-5.0)
+        conn.commit()
+
+        changes = evaluate(dry_run=True)
+        audit_change = next(c for c in changes if c["city"] == "AuditCity")
+        assert audit_change["action"] == "suggested"
+
+        row = conn.execute(
+            "SELECT active_tier, active_allocation, recommended_tier, recommended_action, "
+            "market_date_floor, evaluated_mode, context_json "
+            "FROM city_tier_state WHERE city = 'AuditCity'"
+        ).fetchone()
+
+        assert row is not None
+        assert row[0] == "T3"
+        assert row[1] == pytest.approx(0.03)
+        assert row[2] == "T2"
+        assert row[3] == "suggested"
+        assert row[4] == "2026-04-07"
+        assert row[5] == "dry"
+        assert '"market_date_floor": "2026-04-07"' in row[6]
+
+    def test_pre_epoch_suggestion_does_not_trigger_promotion(self, db, monkeypatch):
+        conn, _ = db
+        import scripts.auto_tier as at
+
+        monkeypatch.setattr(at.v2cfg, "DRY_EPOCH_DATE", "2026-04-07")
+        conn.execute(
+            "INSERT INTO tier_overrides (city, allocation, tier, reason, updated_at) "
+            "VALUES ('EpochPromoCity', 0.03, 'T3', 'test', datetime('now'))"
+        )
+        conn.execute(
+            "INSERT INTO tier_audit_log (city, old_tier, new_tier, old_alloc, new_alloc, "
+            "pf, wr, trades, action, applied_at, market_date_floor, evaluated_mode, context_json) "
+            "VALUES ('EpochPromoCity', 'T3', 'T2', 0.03, 0.05, 2.0, 70.0, 30, 'suggested', "
+            "datetime('now', '-7 days'), '2026-03-01', 'dry', '{}')"
+        )
+        _insert_positions(conn, "EpochPromoCity", wins=24, losses=6, avg_win=10.0, avg_loss=-5.0)
+        conn.commit()
+
+        changes = evaluate(dry_run=True)
+        city = next(c for c in changes if c["city"] == "EpochPromoCity")
+
+        assert city["action"] == "suggested"
+        assert city["new_tier"] == "T2"

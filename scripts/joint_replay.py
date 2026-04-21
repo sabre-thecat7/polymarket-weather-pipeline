@@ -29,8 +29,12 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger(__name__)
 
 
-def run_joint_replay(verbose: bool = False):
-    """Run joint replay on all resolved positions."""
+def _pf_from_components(gross_win: float, gross_loss: float) -> float:
+    return gross_win / max(abs(gross_loss), 0.01)
+
+
+def collect_joint_replay() -> dict:
+    """Run the joint replay and return a structured summary."""
     conn = get_conn("trading")
 
     # Get ALL closed dry positions (not just NO)
@@ -45,11 +49,6 @@ def run_joint_replay(verbose: bool = False):
     ).fetchall()
     conn.close()
 
-    print("=" * 70)
-    print("JOINT BANKROLL-AWARE REPLAY — Pillar 7")
-    print("=" * 70)
-    print(f"\nTotal resolved positions: {len(positions)}")
-
     # Categorize positions
     sleeves = defaultdict(list)
     for pos in positions:
@@ -61,7 +60,7 @@ def run_joint_replay(verbose: bool = False):
             side,
             entry,
             pnl,
-            exit_s,
+            _exit_strategy,
             shares,
             cost,
             lead_h,
@@ -105,14 +104,11 @@ def run_joint_replay(verbose: bool = False):
             }
         )
 
-    # Report per-sleeve
-    print(f"\n{'Sleeve':<25} {'N':>5} {'P&L':>10} {'PF':>7} {'WR':>6}")
-    print("-" * 58)
-
     all_pnls = []
     total_pnl = 0
     total_gross_win = 0
     total_gross_loss = 0
+    sleeve_rows = []
 
     for sleeve in sorted(sleeves.keys()):
         items = sleeves[sleeve]
@@ -121,7 +117,7 @@ def run_joint_replay(verbose: bool = False):
         wins = sum(1 for r in items if r["pnl"] > 0)
         gw = sum(r["pnl"] for r in items if r["pnl"] > 0)
         gl = sum(r["pnl"] for r in items if r["pnl"] < 0)
-        pf = gw / max(abs(gl), 0.01)
+        pf = _pf_from_components(gw, gl)
         wr = wins / n * 100 if n else 0
 
         total_pnl += pnl_sum
@@ -129,16 +125,21 @@ def run_joint_replay(verbose: bool = False):
         total_gross_loss += gl
         all_pnls.extend(r["pnl"] for r in items)
 
-        print(f"{sleeve:<25} {n:>5} {'$' + f'{pnl_sum:.0f}':>10} {pf:>7.2f} {wr:>5.1f}%")
+        sleeve_rows.append(
+            {
+                "sleeve": sleeve,
+                "count": n,
+                "pnl": pnl_sum,
+                "pf": pf,
+                "wr": wr,
+            }
+        )
 
-    overall_pf = total_gross_win / max(abs(total_gross_loss), 0.01)
-    print(f"\n{'TOTAL':<25} {len(all_pnls):>5} {'$' + f'{total_pnl:.0f}':>10} {overall_pf:>7.2f}")
+    overall_pf = _pf_from_components(total_gross_win, total_gross_loss)
 
     # Without top N
     all_pnls_sorted = sorted(all_pnls, reverse=True)
-    for n_exclude in [5, 10, 20]:
-        remaining = sum(all_pnls_sorted[n_exclude:])
-        print(f"  Without top {n_exclude:>2}: ${remaining:>+10.0f}")
+    without_top = {n_exclude: sum(all_pnls_sorted[n_exclude:]) for n_exclude in [5, 10, 20]}
 
     # Per-date breakdown
     by_date = defaultdict(lambda: {"pnl": 0, "n": 0})
@@ -147,53 +148,127 @@ def run_joint_replay(verbose: bool = False):
         by_date[pos[2]]["n"] += 1
 
     dates_positive = sum(1 for v in by_date.values() if v["pnl"] > 0)
-    print(
-        f"\n  Dates positive: {dates_positive}/{len(by_date)} ({dates_positive / max(len(by_date), 1) * 100:.0f}%)"
-    )
 
     # Post-epoch slice
     post = {d: v for d, v in by_date.items() if d >= POST_EPOCH_DATE}
+    post_summary = None
     if post:
         post_pnl = sum(v["pnl"] for v in post.values())
         post_n = sum(v["n"] for v in post.values())
         post_pos = sum(1 for v in post.values() if v["pnl"] > 0)
-        print(
-            f"  Post-epoch ({POST_EPOCH_DATE}+): {post_n} positions, ${post_pnl:+.0f}, {post_pos}/{len(post)} dates positive"
-        )
+        post_summary = {
+            "positions": post_n,
+            "pnl": post_pnl,
+            "dates_positive": post_pos,
+            "dates_total": len(post),
+        }
 
-    if verbose:
-        print("\n  Per-date detail:")
-        for d in sorted(by_date.keys()):
-            v = by_date[d]
-            tag = " [post-epoch]" if d >= POST_EPOCH_DATE else ""
-            print(f"    {d}: ${v['pnl']:>+8.2f} ({v['n']} positions){tag}")
-
-    # Summary assessment
-    print(f"\n{'=' * 70}")
-    print("ASSESSMENT")
-    print("=" * 70)
-
-    without_10 = sum(all_pnls_sorted[10:])
+    without_10 = without_top[10]
     g1 = overall_pf >= 1.40
     g2 = without_10 > 0
     g3 = dates_positive / max(len(by_date), 1) >= 0.50
 
-    print(f"  Overall PF >= 1.40:        {overall_pf:.2f}  {'PASS' if g1 else 'FAIL'}")
-    print(f"  Without top 10 positive:   ${without_10:+.0f}  {'PASS' if g2 else 'FAIL'}")
+    all_pass = g1 and g2 and g3
+    return {
+        "total_positions": len(positions),
+        "sleeves": sleeve_rows,
+        "overall": {
+            "pnl": total_pnl,
+            "pf": overall_pf,
+            "dates_positive": dates_positive,
+            "dates_total": len(by_date),
+        },
+        "without_top": without_top,
+        "post_epoch": post_summary,
+        "checks": {
+            "overall_pf_ge_1_40": g1,
+            "without_top_10_positive": g2,
+            "dates_positive_ge_50pct": g3,
+            "all_pass": all_pass,
+        },
+        "per_date": [
+            {
+                "market_date": date,
+                "pnl": values["pnl"],
+                "count": values["n"],
+                "post_epoch": date >= POST_EPOCH_DATE,
+            }
+            for date, values in sorted(by_date.items())
+        ],
+    }
+
+
+def run_joint_replay(verbose: bool = False):
+    """Run joint replay on all resolved positions."""
+    summary = collect_joint_replay()
+
+    print("=" * 70)
+    print("JOINT BANKROLL-AWARE REPLAY — Pillar 7")
+    print("=" * 70)
+    print(f"\nTotal resolved positions: {summary['total_positions']}")
+
+    print(f"\n{'Sleeve':<25} {'N':>5} {'P&L':>10} {'PF':>7} {'WR':>6}")
+    print("-" * 58)
+    for row in summary["sleeves"]:
+        print(
+            f"{row['sleeve']:<25} {row['count']:>5} {'$' + f"{row['pnl']:.0f}":>10} "
+            f"{row['pf']:>7.2f} {row['wr']:>5.1f}%"
+        )
+
+    overall = summary["overall"]
     print(
-        f"  >= 50% dates positive:     {dates_positive}/{len(by_date)}  {'PASS' if g3 else 'FAIL'}"
+        f"\n{'TOTAL':<25} {summary['total_positions']:>5} {'$' + f"{overall['pnl']:.0f}":>10} "
+        f"{overall['pf']:>7.2f}"
     )
 
-    all_pass = g1 and g2 and g3
-    print(f"\n  JOINT REPLAY: {'PASS' if all_pass else 'NEEDS WORK'}")
+    for n_exclude in [5, 10, 20]:
+        remaining = summary["without_top"][n_exclude]
+        print(f"  Without top {n_exclude:>2}: ${remaining:>+10.0f}")
 
-    if not all_pass:
-        if not g1:
-            print(f"    PF {overall_pf:.2f} below 1.40 target")
-        if not g2:
-            print(f"    Without top 10: ${without_10:+.0f} — still lotto-dependent")
-        if not g3:
-            print(f"    Only {dates_positive}/{len(by_date)} dates positive")
+    print(
+        f"\n  Dates positive: {overall['dates_positive']}/{overall['dates_total']} "
+        f"({overall['dates_positive'] / max(overall['dates_total'], 1) * 100:.0f}%)"
+    )
+
+    post_epoch = summary["post_epoch"]
+    if post_epoch:
+        print(
+            f"  Post-epoch ({POST_EPOCH_DATE}+): {post_epoch['positions']} positions, "
+            f"${post_epoch['pnl']:+.0f}, {post_epoch['dates_positive']}/{post_epoch['dates_total']} dates positive"
+        )
+
+    if verbose:
+        print("\n  Per-date detail:")
+        for row in summary["per_date"]:
+            tag = " [post-epoch]" if row["post_epoch"] else ""
+            print(f"    {row['market_date']}: ${row['pnl']:>+8.2f} ({row['count']} positions){tag}")
+
+    print(f"\n{'=' * 70}")
+    print("ASSESSMENT")
+    print("=" * 70)
+    checks = summary["checks"]
+    print(
+        f"  Overall PF >= 1.40:        {overall['pf']:.2f}  "
+        f"{'PASS' if checks['overall_pf_ge_1_40'] else 'FAIL'}"
+    )
+    print(
+        f"  Without top 10 positive:   ${summary['without_top'][10]:+.0f}  "
+        f"{'PASS' if checks['without_top_10_positive'] else 'FAIL'}"
+    )
+    print(
+        f"  >= 50% dates positive:     {overall['dates_positive']}/{overall['dates_total']}  "
+        f"{'PASS' if checks['dates_positive_ge_50pct'] else 'FAIL'}"
+    )
+
+    print(f"\n  JOINT REPLAY: {'PASS' if checks['all_pass'] else 'NEEDS WORK'}")
+
+    if not checks["all_pass"]:
+        if not checks["overall_pf_ge_1_40"]:
+            print(f"    PF {overall['pf']:.2f} below 1.40 target")
+        if not checks["without_top_10_positive"]:
+            print(f"    Without top 10: ${summary['without_top'][10]:+.0f} — still lotto-dependent")
+        if not checks["dates_positive_ge_50pct"]:
+            print(f"    Only {overall['dates_positive']}/{overall['dates_total']} dates positive")
 
 
 if __name__ == "__main__":

@@ -716,6 +716,87 @@ class TestH19ShadowRollout:
         assert result["exit_order_submitted"] is True
         submitter.assert_called_once()
 
+    def test_live_tp_path_persists_activation_peak_and_exit_events(self, tmp_path):
+        db_path = tmp_path / "h19_live_yes_tp_events.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL,
+            city TEXT NOT NULL, market_date TEXT NOT NULL, bucket TEXT NOT NULL,
+            side TEXT NOT NULL, entry_price REAL NOT NULL, shares REAL NOT NULL,
+            cost_basis REAL NOT NULL, exit_strategy TEXT,
+            tp_activation REAL, tp_pullback REAL, tp_take_pct REAL,
+            trail_peak REAL, tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open', exit_price REAL, exit_ts TEXT,
+            pnl REAL, mode TEXT NOT NULL DEFAULT 'dry',
+            resolution_source TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY, source_position_id INTEGER,
+            exit_reason TEXT, order_action TEXT, status TEXT, mode TEXT
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, pnl, mode, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "Taipei",
+                "2099-01-01",
+                "31°C",
+                "YES",
+                0.10,
+                100.0,
+                10.0,
+                "yes_edge_5_plus",
+                2.0,
+                0.15,
+                0.75,
+                0.10,
+                0,
+                "open",
+                0.0,
+                "live",
+                now,
+                now,
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        submitter = MagicMock(return_value={"id": 188, "status": "new"})
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            assert pm.check_single_trailing(1, 0.20) is not None
+            assert pm.check_single_trailing(1, 0.26) is None
+            result = pm.check_single_trailing(1, 0.22)
+
+        assert result is not None
+        assert result["exit_order_submitted"] is True
+
+        conn = sqlite3.connect(db_path)
+        rows = conn.execute(
+            "SELECT event_type, trigger_source, activation_price, peak_price, order_id FROM v2_tp_events ORDER BY id"
+        ).fetchall()
+        conn.close()
+
+        assert rows == [
+            ("activation", "realtime", 0.2, 0.2, None),
+            ("peak", "realtime", 0.2, 0.26, None),
+            ("exit_order", "realtime", 0.2, 0.26, 188),
+        ]
+
     def test_live_batch_trailing_fallback_skips_exit_submission(self, tmp_path):
         """Live batch fallback must not submit TP exits from snapshot prices."""
         db_path = tmp_path / "h19_live_batch_skip.db"

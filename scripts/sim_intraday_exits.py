@@ -18,7 +18,6 @@ Usage:
 """
 
 import os
-import sqlite3
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -28,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from zoneinfo import ZoneInfo
 
 import config
+from db_router import get_conn, get_path
 from models.bayesian_temp import BayesianTempModel, narrow_posterior
 from models.signals import _short_label, load_market_buckets
 
@@ -104,8 +104,7 @@ def simulate_city(city, verbose=False, yes_truncated=True, no_floor=True):
     is_celsius = cfg.get("temperature_unit") == "celsius"
     tz = ZoneInfo(cfg["tz"])
 
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = get_conn("trading")
 
     # Get resolved D-0 dry-run orders for this city
     orders = conn.execute(
@@ -123,7 +122,9 @@ def simulate_city(city, verbose=False, yes_truncated=True, no_floor=True):
 
     # Fit model once (for morning priors)
     try:
-        model = BayesianTempModel(config.DB_PATH, city=city, use_wu=config.WU_TRAIN_ENABLED)
+        model = BayesianTempModel(
+            get_path("weather"), city=city, use_wu=config.WU_TRAIN_ENABLED
+        )
         model.fit()
     except (ValueError, RuntimeError) as e:
         print(f"  {city}: Cannot fit model: {e}")
@@ -141,7 +142,7 @@ def simulate_city(city, verbose=False, yes_truncated=True, no_floor=True):
             continue
 
         # Load market buckets
-        market_buckets = load_market_buckets(market_date, city, config.DB_PATH)
+        market_buckets = load_market_buckets(market_date, city, get_path("market"))
         if not market_buckets:
             continue
 

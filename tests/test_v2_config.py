@@ -14,7 +14,8 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
 
     cfg = _reload_v2_config()
 
-    # Apr 19: expanded to 15 cities, reweighted by post-epoch non-lotto Sharpe
+    # Apr 21: Toronto replaces Milan at the same 5% weight after the
+    # targeted roster review; the rest of the 15-city weighted set is unchanged.
     expected = {
         "Chongqing": 0.14,
         "Sao Paulo": 0.10,
@@ -26,7 +27,7 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
         "Seoul": 0.06,
         "Tel Aviv": 0.06,
         "Taipei": 0.05,
-        "Milan": 0.05,
+        "Toronto": 0.05,
         "Ankara": 0.05,
         "Chengdu": 0.04,
         "Istanbul": 0.03,

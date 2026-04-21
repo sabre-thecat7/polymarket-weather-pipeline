@@ -24,6 +24,7 @@ from scipy.stats import norm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_conn, get_path
 from models.bayesian_temp import BayesianTempModel
 from scripts.backtester import (
     _bucket_for_temp,
@@ -38,7 +39,7 @@ DEFAULT_CITIES = ["NYC", "London", "Paris", "Tokyo", "Munich", "Tel Aviv"]
 def find_overlap_window(city: str) -> tuple:
     """Find the date range where new models overlap with station obs."""
     station = config.CITIES[city]["primary_station"]
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("weather")
     conn.row_factory = sqlite3.Row
     row = conn.execute(
         """
@@ -60,7 +61,7 @@ def find_overlap_window(city: str) -> tuple:
 def run_variant(city, start_date, end_date, coverage_threshold):
     """Run walk-forward backtest for a city with given coverage threshold."""
     station = config.CITIES[city]["primary_station"]
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("weather")
     conn.row_factory = sqlite3.Row
 
     actuals = {}
@@ -108,7 +109,7 @@ def run_variant(city, start_date, end_date, coverage_threshold):
 
     real_buckets_map, _ = _load_real_buckets_map(city)
 
-    model = BayesianTempModel(city=city)
+    model = BayesianTempModel(db_path=get_path("weather"), city=city)
     results = []
     last_fit_date = None
     models_snapshot = []

@@ -121,6 +121,14 @@ Run a health check on the V2 weather trading pipeline.
 
 11. **Trailing TP status**:
     `python -c "from db_router import get_conn; conn=get_conn('trading'); print('Trailing:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE tp_activated=1 AND status=\"open\"').fetchone()[0]); print('Armed:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE tp_activation IS NOT NULL AND tp_activated=0 AND status=\"open\"').fetchone()[0]); print('Hold:', conn.execute('SELECT COUNT(*) FROM v2_positions WHERE exit_strategy=\"hold\" AND status=\"open\"').fetchone()[0])"`
+11b. **Ledger-backed YES TP audit**:
+    `python -m scripts.audit_yes_tp_sells --mode live`
+    - Suspicious output should usually be empty.
+    - This reads `v2_tp_events` and flags live YES `tp_trailing` sells below activation unless there is recorded prior-peak / pullback support.
+    - `scripts.story23_daily_validation` now includes this audit in its PASS/WARN result, so use the script directly for drill-down.
+11c. **Recent TP event chain**:
+    `python -c "from db_router import get_conn; conn=get_conn('trading'); [print(r) for r in conn.execute('SELECT ts, event_type, trigger_source, city, bucket, current_price, activation_price, peak_price, order_id FROM v2_tp_events ORDER BY id DESC LIMIT 10').fetchall()]"`
+    - Healthy live chain for an executed YES TP should look like `activation -> peak` (zero or more) `-> exit_order`.
 12. **ExitMonitor**: `grep "ExitMonitor" logs/v2_error.log | tail -5` — should show stats every 5 min (checks, activations, exits, queue depth).
 13. **Position resolver**: `grep "Position resolver\|price resolved\|TRAILING TP" logs/v2_error.log | tail -10`
 

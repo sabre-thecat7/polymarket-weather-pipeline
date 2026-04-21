@@ -34,6 +34,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_conn
 from models.signals import (
     TIER_SIDE_POLICY,
     _get_city_tier,
@@ -66,7 +67,7 @@ US_CITIES = ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"]
 
 def _load_backtest_results(cities=None):
     """Load backtest results from DB, keyed by (city, date, lead_hours)."""
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
     query = """
         SELECT city, date, lead_hours, bucket_probs, actual, actual_bucket,
@@ -98,7 +99,7 @@ def _load_snapshot_prices(cities=None):
 
     Returns {(city, date, short_label): [(fetch_ts, yes_price), ...]}.
     """
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
     query = """
         SELECT city, market_date, bucket_label, fetch_ts, yes_price
@@ -904,9 +905,8 @@ class PortfolioSimulator:
 
     def save_to_db(self, is_baseline=True):
         """Save simulation results to DB for dashboard consumption."""
-        conn = sqlite3.connect(config.DB_PATH)
+        conn = get_conn("trading")
         conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=WAL")
 
         # Create tables if needed
         conn.execute("""

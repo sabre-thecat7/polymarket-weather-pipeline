@@ -23,9 +23,14 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import config
+from db_router import get_conn
 
 ROOT = Path(__file__).resolve().parents[2]
 FINDINGS = []
+
+
+def get_audit_conn() -> sqlite3.Connection:
+    return get_conn("trading")
 
 
 def _add(severity, file, line, title, detail=""):
@@ -177,7 +182,7 @@ def audit_position_size_alignment():
 
 
 def audit_db_schema():
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_audit_conn()
     expected = {
         "nwp_forecasts": ["high_c", "low_c"],
         "ensemble_forecasts": ["high_mean_c", "high_spread_c", "high_std_c"],

@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from collectors.db import log_collection
+from db_router import get_path
 from models.bayesian_temp import BayesianTempModel
 from models.signals import _short_label, load_market_buckets
 from trading.executor import _get_clob_client, execute_signal
@@ -67,7 +68,7 @@ def _classify_tier(confidence: float) -> tuple[str, dict] | tuple[None, None]:
 
 def _daily_hrrr_exposure(db_path: str = None) -> float:
     """Sum of today's HRRR morning play orders."""
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("trading")
     conn = sqlite3.connect(db_path)
     try:
         today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
@@ -89,7 +90,7 @@ def _daily_hrrr_exposure(db_path: str = None) -> float:
 
 def _city_hrrr_exposure(city: str, db_path: str = None) -> float:
     """Sum of today's HRRR morning orders for a specific city."""
-    db_path = db_path or config.DB_PATH
+    db_path = db_path or get_path("trading")
     conn = sqlite3.connect(db_path)
     try:
         today = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
@@ -295,7 +296,7 @@ def run_hrrr_morning(mode: str = "dry") -> dict:
 
     # Get trade-enabled cities
     trade_cities = []
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = sqlite3.connect(get_path("trading"))
     try:
         rows = conn.execute("SELECT city, trade_enabled FROM calibration_state").fetchall()
         db_overrides = {r[0]: bool(r[1]) for r in rows}

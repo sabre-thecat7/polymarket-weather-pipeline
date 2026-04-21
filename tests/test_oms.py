@@ -1593,3 +1593,92 @@ class TestTrackedExitOrders:
                     assert status == "cancelled"
                     assert fills == [(25.0, 25.0)]
                     exchange.get_open_orders.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_poll_live_fills_terminalizes_canceled_partial_buy(self, tmp_path):
+        """Partial BUY orders should be cancelled when CLOB reports CANCELED with residual unfilled size."""
+        import sqlite3
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        db_path = str(tmp_path / "buy_canceled_partial.db")
+
+        def _conn(*_args, **_kwargs):
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+
+        exchange = MagicMock()
+        exchange.get_order = AsyncMock(
+            return_value={
+                "id": "clob-canceled-buy-1",
+                "status": "CANCELED",
+                "price": 0.60,
+                "size_matched": 25.0,
+            }
+        )
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                with patch("v2.oms.get_bool", return_value=False):
+                    oms = OMS(mode="live", exchange=exchange, position_manager=MagicMock())
+
+                    conn = _conn()
+                    now = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        """INSERT INTO v2_orders (
+                        ts, signal_id, city, market_date, bucket, side, price, size_usd, shares,
+                        edge, signal_source, status, clob_order_id, condition_id, clob_token_id,
+                        lead_hours, local_hour, hours_to_peak, mode, order_action, source_position_id,
+                        exit_reason, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            now,
+                            None,
+                            "Taipei",
+                            "2099-01-01",
+                            "31°C",
+                            "YES",
+                            0.60,
+                            30.0,
+                            50.0,
+                            None,
+                            "ols",
+                            "partial",
+                            "clob-canceled-buy-1",
+                            None,
+                            "token-77",
+                            None,
+                            None,
+                            None,
+                            "live",
+                            "BUY",
+                            None,
+                            None,
+                            now,
+                            now,
+                        ],
+                    )
+                    conn.execute(
+                        """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
+                        VALUES (?, ?, ?, ?, ?)""",
+                        [1, now, 25.0, 0.60, 25.0],
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    await oms._poll_live_fills()
+
+                    conn = _conn()
+                    status = conn.execute(
+                        "SELECT status FROM v2_orders WHERE clob_order_id = 'clob-canceled-buy-1'"
+                    ).fetchone()[0]
+                    fills = conn.execute(
+                        "SELECT shares_filled, cumulative_filled FROM v2_fills WHERE order_id = 1 ORDER BY id"
+                    ).fetchall()
+                    conn.close()
+
+                    assert status == "cancelled"
+                    assert fills == [(25.0, 25.0)]

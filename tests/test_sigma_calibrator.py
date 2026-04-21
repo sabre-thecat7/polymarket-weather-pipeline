@@ -1,6 +1,8 @@
 """Tests for SigmaCalibrator — Brier-optimal sigma multiplier search."""
 
 import math
+import sqlite3
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -162,3 +164,152 @@ class TestPredictIntegration:
         peak_base = max(result_base["bucket_probs"].values())
         peak_wide = max(result_wide["bucket_probs"].values())
         assert peak_wide < peak_base
+
+
+class TestEpochFiltering:
+    def test_sigma_calibrate_from_db_filters_to_post_epoch(self, tmp_path):
+        from v2.bucket_calibrator import SigmaCalibrator
+
+        test_db = str(tmp_path / "sigma_calibration_epoch.db")
+        db_paths = {"trading": test_db, "weather": test_db, "market": test_db}
+
+        conn = sqlite3.connect(test_db)
+        conn.execute(
+            """CREATE TABLE v2_signals (
+            city TEXT,
+            market_date TEXT,
+            lead_hours INTEGER,
+            bucket TEXT,
+            our_prob REAL,
+            signal_source TEXT,
+            variant TEXT,
+            posterior_mean REAL,
+            posterior_std REAL
+        )"""
+        )
+
+        signal_rows = []
+        actuals = {}
+        for idx in range(20):
+            market_date = f"2026-04-{(idx % 6) + 1:02d}"
+            signal_rows.append(
+                ("NYC", market_date, 24, "60-61", 0.40, "ols", None, 61.0, 2.0)
+            )
+            actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
+        for idx in range(40):
+            market_date = f"2026-04-{(idx % 12) + 8:02d}"
+            signal_rows.append(
+                ("NYC", market_date, 24, "60-61", 0.45, "ols", None, 61.0, 2.5)
+            )
+            actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
+
+        conn.executemany(
+            """INSERT INTO v2_signals (
+            city, market_date, lead_hours, bucket, our_prob, signal_source,
+            variant, posterior_mean, posterior_std
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            signal_rows,
+        )
+        conn.commit()
+        conn.close()
+
+        with patch("db_router.DB_PATHS", db_paths):
+            with patch("v2.bucket_calibrator.load_wu_city_actuals", return_value=actuals):
+                sc = SigmaCalibrator()
+                summary = sc.calibrate_from_db(signal_source="ols")
+
+        assert "NYC" in summary
+        assert sc._calibrations[("NYC", 24, "ols")].n_pairs == 40
+
+    def test_sigma_calibrate_from_db_replaces_stale_source_state(self, tmp_path):
+        from v2.bucket_calibrator import SigmaCal, SigmaCalibrator
+
+        test_db = str(tmp_path / "sigma_calibration_replace_state.db")
+        db_paths = {"trading": test_db, "weather": test_db, "market": test_db}
+
+        conn = sqlite3.connect(test_db)
+        conn.execute(
+            """CREATE TABLE v2_signals (
+            city TEXT,
+            market_date TEXT,
+            lead_hours INTEGER,
+            bucket TEXT,
+            our_prob REAL,
+            signal_source TEXT,
+            variant TEXT,
+            posterior_mean REAL,
+            posterior_std REAL
+        )"""
+        )
+
+        signal_rows = []
+        actuals = {}
+        for idx in range(40):
+            market_date = f"2026-04-{(idx % 12) + 8:02d}"
+            signal_rows.append(
+                ("NYC", market_date, 24, "60-61", 0.45, "ols", None, 61.0, 2.5)
+            )
+            actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
+
+        conn.executemany(
+            """INSERT INTO v2_signals (
+            city, market_date, lead_hours, bucket, our_prob, signal_source,
+            variant, posterior_mean, posterior_std
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            signal_rows,
+        )
+        conn.commit()
+        conn.close()
+
+        with patch("db_router.DB_PATHS", db_paths):
+            with patch("v2.bucket_calibrator.load_wu_city_actuals", return_value=actuals):
+                sc = SigmaCalibrator()
+                sc._calibrations[("Los Angeles", 24, "ols")] = SigmaCal(
+                    city="Los Angeles",
+                    lead_hours=24,
+                    signal_source="ols",
+                    multiplier=1.8,
+                )
+                sc.calibrate_from_db(signal_source="ols")
+
+        assert ("Los Angeles", 24, "ols") not in sc._calibrations
+        assert ("NYC", 24, "ols") in sc._calibrations
+
+    def test_sigma_save_to_db_prunes_removed_rows(self, tmp_path):
+        from v2.bucket_calibrator import SigmaCal, SigmaCalibrator
+
+        test_db = str(tmp_path / "sigma_calibration_prune.db")
+        db_paths = {"trading": test_db, "weather": test_db, "market": test_db}
+
+        with patch("db_router.DB_PATHS", db_paths):
+            sc = SigmaCalibrator()
+            sc._calibrations[("Los Angeles", 24, "ols")] = SigmaCal(
+                city="Los Angeles",
+                lead_hours=24,
+                signal_source="ols",
+                multiplier=1.8,
+            )
+            sc._calibrations[("NYC", 24, "ols")] = SigmaCal(
+                city="NYC",
+                lead_hours=24,
+                signal_source="ols",
+                multiplier=1.2,
+            )
+            assert sc.save_to_db(signal_source="ols") == 2
+
+            sc2 = SigmaCalibrator()
+            sc2._calibrations[("NYC", 24, "ols")] = SigmaCal(
+                city="NYC",
+                lead_hours=24,
+                signal_source="ols",
+                multiplier=1.2,
+            )
+            assert sc2.save_to_db(signal_source="ols") == 1
+
+            conn = sqlite3.connect(test_db)
+            rows = conn.execute(
+                "SELECT city, lead_hours FROM sigma_calibration_state WHERE signal_source = 'ols' ORDER BY city"
+            ).fetchall()
+            conn.close()
+
+        assert rows == [("NYC", 24)]

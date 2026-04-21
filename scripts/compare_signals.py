@@ -25,6 +25,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config
+from db_router import get_conn
 from models.signals import (
     TIER_SIDE_POLICY,
     _get_city_tier,
@@ -97,7 +98,7 @@ def load_orders(conn, city_filter=None):
 
 def load_backtest_probs():
     """Load WU-trained model bucket_probs keyed by (city, date, lead)."""
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
         SELECT city, date, lead_hours, bucket_probs,
@@ -265,7 +266,7 @@ def compute_hypothetical_pnl(new_sig, actual_temp, order_bucket):
 
 
 def run_comparison(city_filter=None, summary_only=False):
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
 
     orders = load_orders(conn, city_filter)

@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import config
+from db_router import get_conn
 
 COLLECTOR_THRESHOLDS = {
     "forecast": 90,
@@ -41,6 +42,12 @@ TABLE_MINIMUMS = {
     "spread_log": 0,
     "live_equity_log": 0,
 }
+
+
+def get_ops_conn() -> sqlite3.Connection:
+    conn = get_conn("trading")
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def check_collectors(conn):
@@ -353,9 +360,7 @@ def check_xgb_shadow(conn):
 
 
 def run(resolve=False, as_json=False):
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.row_factory = sqlite3.Row
+    conn = get_ops_conn()
     report = {
         "agent": "health_ops",
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),

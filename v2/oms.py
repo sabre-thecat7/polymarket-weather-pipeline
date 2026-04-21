@@ -28,6 +28,7 @@ from v2.runtime_state import (
     get_bool,
     set_bool,
 )
+from v2.tp_event_log import ensure_tp_event_tables
 
 log = logging.getLogger(__name__)
 
@@ -369,6 +370,7 @@ class OMS:
             conn.execute(_CREATE_V2_FILLS)
             conn.execute(_CREATE_V2_POSITIONS)
             ensure_runtime_state_table(conn)
+            ensure_tp_event_tables(conn)
             for idx in _CREATE_INDEXES:
                 conn.execute(idx)
             # Migration: add latency_ms column if missing
@@ -1895,6 +1897,8 @@ class OMS:
                         OrderState.FILLED
                         if size_matched >= order_shares - 1e-6
                         or clob_status in {"FILLED", "MATCHED", "EXECUTED"}
+                        else OrderState.CANCELLED
+                        if clob_status in {"CANCELED", "CANCELLED"}
                         else OrderState.PARTIAL
                     )
                     if current_status != target_status:
@@ -1995,6 +1999,8 @@ class OMS:
                         OrderState.FILLED
                         if size_matched >= order_shares - 1e-6
                         or clob_status in {"FILLED", "MATCHED", "EXECUTED"}
+                        else OrderState.CANCELLED
+                        if clob_status in {"CANCELED", "CANCELLED"}
                         else OrderState.PARTIAL
                     )
                     if current_status != target_status:

@@ -188,6 +188,59 @@ def _coerce_float(value) -> float | None:
         return None
 
 
+def _get_db_open_buy_commitment(conn) -> float:
+    """Return remaining DB BUY notional for active live orders.
+
+    This mirrors the CLOB-side committed cash calculation by subtracting recorded
+    cumulative fills from each active BUY order before summing remaining notional.
+    """
+    order_columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+    order_action_expr = (
+        "COALESCE(o.order_action, 'BUY')" if "order_action" in order_columns else "'BUY'"
+    )
+    order_shares_expr = (
+        "COALESCE(o.shares, CASE WHEN o.price > 0 THEN o.size_usd / o.price ELSE 0 END)"
+        if "shares" in order_columns
+        else "CASE WHEN o.price > 0 THEN o.size_usd / o.price ELSE 0 END"
+    )
+    fills_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_fills'"
+    ).fetchone()
+
+    if not fills_exists:
+        row = conn.execute(
+            f"""SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders o
+                   WHERE o.status IN ('new', 'sent', 'acked', 'partial') AND o.mode='live'
+                     AND {order_action_expr} = 'BUY'"""
+        ).fetchone()
+        return float(row[0] or 0.0)
+
+    row = conn.execute(
+        f"""
+        WITH filled AS (
+            SELECT order_id, COALESCE(MAX(cumulative_filled), 0) AS cumulative_filled
+            FROM v2_fills
+            GROUP BY order_id
+        )
+        SELECT COALESCE(
+            SUM(
+                CASE
+                    WHEN o.price <= 0 THEN 0
+                    WHEN ({order_shares_expr}) - COALESCE(f.cumulative_filled, 0) <= 1e-9 THEN 0
+                    ELSE (({order_shares_expr}) - COALESCE(f.cumulative_filled, 0)) * o.price
+                END
+            ),
+            0
+        )
+        FROM v2_orders o
+        LEFT JOIN filled f ON f.order_id = o.id
+        WHERE o.status IN ('new', 'sent', 'acked', 'partial') AND o.mode='live'
+          AND {order_action_expr} = 'BUY'
+        """
+    ).fetchone()
+    return float(row[0] or 0.0)
+
+
 def _get_open_order_metrics_cached(now_ts: float) -> dict | None:
     """Fetch open CLOB orders and compute remaining locked BUY collateral."""
     if now_ts - _OPEN_ORDERS_CACHE["ts"] < _OPEN_ORDERS_CACHE_TTL_S:
@@ -347,25 +400,13 @@ def _collect_db_metrics(now: datetime) -> dict:
         ).fetchall():
             m[f"open_positions_{mode}"] = count
 
-        order_columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
-        order_action_expr = (
-            "COALESCE(order_action, 'BUY')" if "order_action" in order_columns else "'BUY'"
-        )
-
         m["deployed_live"] = float(
             conn.execute(
                 "SELECT COALESCE(SUM(cost_basis), 0) FROM v2_positions WHERE status='open' AND mode='live'"
             ).fetchone()[0]
             or 0.0
         )
-        committed_live_db = float(
-            conn.execute(
-                f"""SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
-                   WHERE status IN ('new', 'sent', 'acked', 'partial') AND mode='live'
-                     AND {order_action_expr} = 'BUY'"""
-            ).fetchone()[0]
-            or 0.0
-        )
+        committed_live_db = _get_db_open_buy_commitment(conn)
         m["committed_live_db"] = committed_live_db
         m["committed_live"] = committed_live_db
         m["committed_live_gap_usdc"] = None

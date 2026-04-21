@@ -22,6 +22,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
+from db_router import get_conn
 
 US_CITIES = [c for c in config.CITIES if config.CITIES[c].get("temperature_unit") != "celsius"]
 INTL_CITIES = [c for c in config.CITIES if config.CITIES[c].get("temperature_unit") == "celsius"]
@@ -34,7 +35,7 @@ MAX_EDGE = 0.15
 
 def _load_results(table="backtest_results"):
     """Load backtest results from DB."""
-    conn = sqlite3.connect(config.DB_PATH)
+    conn = get_conn("trading")
     conn.row_factory = sqlite3.Row
     rows = conn.execute(f"SELECT * FROM {table} ORDER BY city, date, lead_hours").fetchall()
     conn.close()
