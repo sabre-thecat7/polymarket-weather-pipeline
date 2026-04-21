@@ -21,7 +21,9 @@ def test_check_story23_validator_surfaces_yes_tp_audit_details(monkeypatch):
                 "sell_below_activation_without_pullback_support": 1,
             },
         },
-        "warnings": ["YES TP audit found 1 suspicious live tp_trailing sell(s) without pullback support"],
+        "warnings": [
+            "YES TP audit found 1 suspicious live tp_trailing sell(s) without pullback support"
+        ],
         "critical": [],
         "tp_audit_report_path": "reports/story23_tp_audit_20260420.md",
         "tp_audit_report_error": None,

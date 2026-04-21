@@ -101,9 +101,7 @@ def record_tp_event(
         ensure_tp_event_tables(conn)
         entry_price = float(_get_value(position, "entry_price", 0.0) or 0.0)
         activation_price = (
-            entry_price * float(activation_multiple)
-            if activation_multiple is not None
-            else None
+            entry_price * float(activation_multiple) if activation_multiple is not None else None
         )
         conn.execute(
             """INSERT INTO v2_tp_events (

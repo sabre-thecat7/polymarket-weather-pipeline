@@ -192,15 +192,11 @@ class TestEpochFiltering:
         actuals = {}
         for idx in range(20):
             market_date = f"2026-04-{(idx % 6) + 1:02d}"
-            signal_rows.append(
-                ("NYC", market_date, 24, "60-61", 0.40, "ols", None, 61.0, 2.0)
-            )
+            signal_rows.append(("NYC", market_date, 24, "60-61", 0.40, "ols", None, 61.0, 2.0))
             actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
         for idx in range(40):
             market_date = f"2026-04-{(idx % 12) + 8:02d}"
-            signal_rows.append(
-                ("NYC", market_date, 24, "60-61", 0.45, "ols", None, 61.0, 2.5)
-            )
+            signal_rows.append(("NYC", market_date, 24, "60-61", 0.45, "ols", None, 61.0, 2.5))
             actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
 
         conn.executemany(
@@ -246,9 +242,7 @@ class TestEpochFiltering:
         actuals = {}
         for idx in range(40):
             market_date = f"2026-04-{(idx % 12) + 8:02d}"
-            signal_rows.append(
-                ("NYC", market_date, 24, "60-61", 0.45, "ols", None, 61.0, 2.5)
-            )
+            signal_rows.append(("NYC", market_date, 24, "60-61", 0.45, "ols", None, 61.0, 2.5))
             actuals[("NYC", market_date)] = {"temp": 61.0, "units": "fahrenheit"}
 
         conn.executemany(

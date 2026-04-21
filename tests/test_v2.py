@@ -620,7 +620,9 @@ class TestModelTrainer:
                         "ridge_alpha_best_global": m.ridge_alpha_best_global,
                         "ridge_alpha_best_cv_mse_global": m.ridge_alpha_best_cv_mse_global,
                         "ridge_alpha_fold_count_global": m.ridge_alpha_fold_count_global,
-                        "ridge_alpha_by_lead": {str(k): v for k, v in m.ridge_alpha_by_lead.items()},
+                        "ridge_alpha_by_lead": {
+                            str(k): v for k, v in m.ridge_alpha_by_lead.items()
+                        },
                         "ridge_alpha_cv_mse_by_lead": {
                             str(k): v for k, v in m.ridge_alpha_cv_mse_by_lead.items()
                         },
@@ -3222,9 +3224,7 @@ class TestModelBiasesEndToEnd:
                 "delta_n": str(mock_model.ensemble_cal_samples),
                 "delta_calibrated": str(int(mock_model.delta_calibrated)),
                 "mean_spread": str(mock_model.mean_spread),
-                "rolling_bias": json.dumps(
-                    {str(k): v for k, v in mock_model.rolling_bias.items()}
-                ),
+                "rolling_bias": json.dumps({str(k): v for k, v in mock_model.rolling_bias.items()}),
                 "rolling_n": json.dumps({str(k): v for k, v in mock_model.rolling_n.items()}),
                 "models_used": json.dumps(mock_model.models_used),
                 "n_samples": str(mock_model.n_samples),

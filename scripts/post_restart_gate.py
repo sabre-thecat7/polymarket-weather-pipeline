@@ -496,9 +496,7 @@ def check_prediction_failures() -> CheckResult:
 def check_tp_sell_chain() -> CheckResult:
     conn = get_conn("trading")
     try:
-        cutoff_ts = (_now_utc() - timedelta(hours=48)).strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
+        cutoff_ts = (_now_utc() - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
         tp_rows = conn.execute(
             """
             SELECT exit_strategy, tp_activated
@@ -586,9 +584,7 @@ def check_tp_sell_chain() -> CheckResult:
                 "Live TP SELL chain has eligible activated positions but no recent SELL orders/fills"
             )
         elif sell_orders > 0 and sell_fills == 0:
-            warning_details.append(
-                "Live TP SELL orders exist but none have filled in the last 48h"
-            )
+            warning_details.append("Live TP SELL orders exist but none have filled in the last 48h")
         if tp_missing_config > 0:
             warning_details.append(
                 f"YES TP audit found {tp_missing_config} live tp_trailing sell(s) with missing TP config evidence"

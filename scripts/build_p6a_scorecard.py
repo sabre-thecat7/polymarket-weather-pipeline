@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from db_router import get_conn
-from models.signals import _is_international
-from trading.dry_pnl import _bucket_contains_temp
-from v2 import config as v2cfg
+from db_router import get_conn  # noqa: E402
+from models.signals import _is_international  # noqa: E402
+from trading.dry_pnl import _bucket_contains_temp  # noqa: E402
+from v2 import config as v2cfg  # noqa: E402
 
 REPORTS_DIR = ROOT / "reports"
 POST_EPOCH_LABEL = "POST_EPOCH"
@@ -114,9 +114,7 @@ def _wilson_interval(wins: int, observations: int, z: float = 1.96) -> tuple[flo
     phat = wins / observations
     denom = 1 + (z * z) / observations
     center = (phat + (z * z) / (2 * observations)) / denom
-    margin = z * sqrt(
-        (phat * (1 - phat) + (z * z) / (4 * observations)) / observations
-    ) / denom
+    margin = z * sqrt((phat * (1 - phat) + (z * z) / (4 * observations)) / observations) / denom
     return center - margin, center + margin
 
 
@@ -282,7 +280,9 @@ def _build_signal_metrics(rows: list[dict]) -> tuple[list[dict], list[dict]]:
         lead = _lead_label(int(row["lead_hours"]))
         hit = _bucket_contains_temp(row["bucket"], row["max_temp"])
         trade_win = hit if row["side"] == "YES" else not hit
-        entry_cost = float(row["mkt_prob"]) if row["side"] == "YES" else 1.0 - float(row["mkt_prob"])
+        entry_cost = (
+            float(row["mkt_prob"]) if row["side"] == "YES" else 1.0 - float(row["mkt_prob"])
+        )
         flat_pnl = (1.0 - entry_cost) if trade_win else -entry_cost
         outcome = 1.0 if hit else 0.0
         detail_key = (row["window"], region, lead, row["side"])
@@ -334,13 +334,16 @@ def _finalize_signal_metrics(aggregates) -> list[dict]:
                 "pf": _pf(agg.gross_profit, agg.gross_loss),
                 "wr": agg.wins / agg.observations if agg.observations else 0.0,
                 "avg_entry": avg_entry,
-                "breakeven_gap": (agg.wins / agg.observations if agg.observations else 0.0) - avg_entry,
+                "breakeven_gap": (agg.wins / agg.observations if agg.observations else 0.0)
+                - avg_entry,
                 "wilson_low": wilson_low,
                 "wilson_high": wilson_high,
                 "model_brier": model_brier,
                 "market_brier": market_brier,
                 "market_minus_model": market_brier - model_brier,
-                "gate": _gate_label(agg.observations, len(agg.dates), agg.flat_pnl, avg_entry, agg.wins),
+                "gate": _gate_label(
+                    agg.observations, len(agg.dates), agg.flat_pnl, avg_entry, agg.wins
+                ),
             }
         )
     rows.sort(key=_row_sort_key)
@@ -534,7 +537,7 @@ def _build_markdown(
         "",
         f"Date: {report_date}",
         f"Clean-slate epoch: {epoch_date}",
-        "Primary source: latest deduped OLS `v2_signals` rows joined to `wu_daily` actuals through `db_router.get_conn(\"trading\")`",
+        'Primary source: latest deduped OLS `v2_signals` rows joined to `wu_daily` actuals through `db_router.get_conn("trading")`',
         "Execution reference: closed dry `v2_positions` joined to `v2_orders` (routed D-1 only)",
         "",
         "Method:",
@@ -581,7 +584,18 @@ def _build_markdown(
     lines.extend(["", "## Post-Epoch Dry Execution Reference", ""])
     lines.extend(
         _markdown_table(
-            ["Region", "Lead", "Side", "Trades", "Dates", "Realized PnL", "PF", "WR", "Avg entry", "ROI"],
+            [
+                "Region",
+                "Lead",
+                "Side",
+                "Trades",
+                "Dates",
+                "Realized PnL",
+                "PF",
+                "WR",
+                "Avg entry",
+                "ROI",
+            ],
             _execution_table_rows(execution_rows),
         )
     )

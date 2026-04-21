@@ -16,7 +16,10 @@ from scripts.build_p6a_scorecard import (
     _load_signal_rows,
     build_scorecard,
 )
-from scripts.build_shadow_filter_review import build_shadow_filter_review, write_shadow_filter_review
+from scripts.build_shadow_filter_review import (
+    build_shadow_filter_review,
+    write_shadow_filter_review,
+)
 from scripts.joint_replay import collect_joint_replay
 from scripts.sim_exit_strategies import compute_stats, load_positions, run_simulation
 from v2 import config as v2cfg
@@ -63,7 +66,11 @@ def alpha_decay_recommendation(delta_pnl: float) -> str:
 
 
 def _alpha_decay_summary(epoch: str) -> dict:
-    positions = [position for position in load_positions(lead_filter="d1") if position["market_date"] >= epoch]
+    positions = [
+        position
+        for position in load_positions(lead_filter="d1")
+        if position["market_date"] >= epoch
+    ]
     if not positions:
         return {
             "position_count": 0,
@@ -102,7 +109,10 @@ def _alpha_decay_summary(epoch: str) -> dict:
             "alpha_decay": decay,
             "delta_pnl": round(decay["pnl"] - hold["pnl"], 2),
             "delta_pf": None
-            if hold["pf"] is None or decay["pf"] is None or hold["pf"] == float("inf") or decay["pf"] == float("inf")
+            if hold["pf"] is None
+            or decay["pf"] is None
+            or hold["pf"] == float("inf")
+            or decay["pf"] == float("inf")
             else round(decay["pf"] - hold["pf"], 3),
         },
         "intl_yes_lotto": {
@@ -191,7 +201,9 @@ def _segment_actions(detail_rows: list[dict], execution_rows: list[dict]) -> lis
     return actions
 
 
-def build_governance_package(report_date: str, output_dir: Path, *, epoch: str) -> tuple[Path, Path, dict]:
+def build_governance_package(
+    report_date: str, output_dir: Path, *, epoch: str
+) -> tuple[Path, Path, dict]:
     signal_rows = _load_signal_rows(epoch)
     summary_rows, detail_rows = _build_signal_metrics(signal_rows)
     execution_rows = _build_execution_metrics(_load_execution_rows(epoch))
@@ -243,13 +255,15 @@ def build_governance_package(report_date: str, output_dir: Path, *, epoch: str) 
             f"`{post_epoch['dates_positive']}/{post_epoch['dates_total']}` dates positive"
         )
 
-    lines.extend([
-        "",
-        "## Alpha Decay",
-        "",
-        f"- D-1 positions replayed: `{alpha_decay['position_count']}`",
-        f"- Recommendation: `{alpha_decay['recommendation']}`",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Alpha Decay",
+            "",
+            f"- D-1 positions replayed: `{alpha_decay['position_count']}`",
+            f"- Recommendation: `{alpha_decay['recommendation']}`",
+        ]
+    )
     if alpha_overall:
         lines.append(
             f"- Hold vs alpha-decay delta: hold `{_format_money(alpha_overall['hold']['pnl'])}` / PF `{_format_pf(alpha_overall['hold']['pf'])}`, "
@@ -267,19 +281,23 @@ def build_governance_package(report_date: str, output_dir: Path, *, epoch: str) 
             f"- D-1 NO expensive delta: `{_format_money(d1_no_expensive['delta_pnl'])}` vs hold baseline"
         )
 
-    lines.extend([
-        "",
-        "## Lead Horizon",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Lead Horizon",
+            "",
+        ]
+    )
     for bullet in lead_horizon:
         lines.append(f"- {bullet}")
 
-    lines.extend([
-        "",
-        "## Shadow Filters",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Shadow Filters",
+            "",
+        ]
+    )
     for review in shadow_reviews:
         p_value = "n/a" if review.p_value is None else f"{review.p_value:.4f}"
         lines.append(
@@ -287,33 +305,47 @@ def build_governance_package(report_date: str, output_dir: Path, *, epoch: str) 
             f"(blocked PF `{_format_pf(review.blocked.pf)}`, passed PF `{_format_pf(review.passed.pf)}`, p=`{p_value}`)"
         )
 
-    lines.extend([
-        "",
-        "## Segment Kill/Scale",
-        "",
-        "| Segment | Action | Gate | Flat PnL | PF | Signals | Dates | Dry Execution PnL | Dry Execution PF |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Segment Kill/Scale",
+            "",
+            "| Segment | Action | Gate | Flat PnL | PF | Signals | Dates | Dry Execution PnL | Dry Execution PF |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
     for row in segment_actions:
         lines.append(
             f"| {row['segment']} | {row['action']} | {row['gate']} | {row['flat_pnl']:+.2f} | {_format_pf(row['pf'])} | "
             f"{row['signals']} | {row['dates']} | "
-            f"{'n/a' if row['execution_pnl'] is None else f'{row['execution_pnl']:+.2f}'} | "
+            f"{'n/a' if row['execution_pnl'] is None else f'{row["execution_pnl"]:+.2f}'} | "
             f"{'n/a' if row['execution_pf'] is None else _format_pf(row['execution_pf'])} |"
         )
 
-    lines.extend([
-        "",
-        "## Governance Call",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Governance Call",
+            "",
+        ]
+    )
     if checks["all_pass"]:
-        lines.append("- Joint replay is not blocking the package; the current stack still clears the PF 1.40 replay gate.")
+        lines.append(
+            "- Joint replay is not blocking the package; the current stack still clears the PF 1.40 replay gate."
+        )
     else:
-        lines.append("- Joint replay still fails at least one core replay gate; treat scale-up as deferred until concentration risk improves.")
-    lines.append("- Alpha decay is not a promotion candidate unless the hold-vs-decay delta turns positive on fresh D-1 data.")
-    lines.append("- Use the P6a kill/scale rows to govern region x lead x side sleeves; do not widen live routing from shadow-only D-2 evidence.")
-    lines.append("- Use the refreshed shadow filter artifact, not the Apr 20 checklist values, for filter governance.")
+        lines.append(
+            "- Joint replay still fails at least one core replay gate; treat scale-up as deferred until concentration risk improves."
+        )
+    lines.append(
+        "- Alpha decay is not a promotion candidate unless the hold-vs-decay delta turns positive on fresh D-1 data."
+    )
+    lines.append(
+        "- Use the P6a kill/scale rows to govern region x lead x side sleeves; do not widen live routing from shadow-only D-2 evidence."
+    )
+    lines.append(
+        "- Use the refreshed shadow filter artifact, not the Apr 20 checklist values, for filter governance."
+    )
 
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

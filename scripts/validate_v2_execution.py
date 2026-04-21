@@ -26,7 +26,9 @@ def connect_trading_db() -> sqlite3.Connection:
     return conn
 
 
-def find_orphan_orders(conn: sqlite3.Connection, hours: int) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+def find_orphan_orders(
+    conn: sqlite3.Connection, hours: int
+) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
     """Return orphan entry orders and orphan exit orders for the lookback window.
 
     Entry orders should create a v2_positions row linked by v2_positions.order_id.

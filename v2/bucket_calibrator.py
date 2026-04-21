@@ -41,7 +41,9 @@ MIN_CALIBRATION_PAIRS = 50
 _BUCKET_CALIBRATION_PK = ("city", "lead_hours", "signal_source", "side")
 
 
-def _prune_city_lead_rows(conn, table_name: str, where_sql: str, where_params: list, keys: list[tuple[str, int]]) -> None:
+def _prune_city_lead_rows(
+    conn, table_name: str, where_sql: str, where_params: list, keys: list[tuple[str, int]]
+) -> None:
     """Delete stale (city, lead) rows for one calibration lane/source."""
     if keys:
         placeholders = ", ".join(["(?, ?)"] * len(keys))
@@ -96,8 +98,7 @@ def _ensure_bucket_calibration_table(conn) -> None:
 
     row_count = conn.execute("SELECT COUNT(*) FROM bucket_calibration_state").fetchone()[0]
     log.warning(
-        "BucketCalibrator: migrating bucket_calibration_state schema "
-        "(pk=%s missing=%s rows=%d)",
+        "BucketCalibrator: migrating bucket_calibration_state schema (pk=%s missing=%s rows=%d)",
         pk_cols,
         missing_cols,
         row_count,
@@ -106,7 +107,9 @@ def _ensure_bucket_calibration_table(conn) -> None:
     conn.execute("DROP TABLE IF EXISTS bucket_calibration_state_new")
     conn.execute(_bucket_calibration_table_sql("bucket_calibration_state_new"))
 
-    signal_source_expr = "COALESCE(signal_source, 'ols')" if "signal_source" in col_names else "'ols'"
+    signal_source_expr = (
+        "COALESCE(signal_source, 'ols')" if "signal_source" in col_names else "'ols'"
+    )
     side_expr = "COALESCE(side, 'all')" if "side" in col_names else "'all'"
     conn.execute(
         f"""
@@ -128,9 +131,7 @@ def _ensure_bucket_calibration_table(conn) -> None:
         """
     )
     conn.execute("DROP TABLE bucket_calibration_state")
-    conn.execute(
-        "ALTER TABLE bucket_calibration_state_new RENAME TO bucket_calibration_state"
-    )
+    conn.execute("ALTER TABLE bucket_calibration_state_new RENAME TO bucket_calibration_state")
 
 
 def _parse_short_bucket(label: str) -> tuple[float, float]:
@@ -565,7 +566,6 @@ class BucketCalibrator:
 
             saved = 0
             for city, lead_h, cal in rows_to_save:
-
                 # Serialize isotonic regression as JSON (X_, y_ arrays)
                 iso_state = {
                     "X_thresholds": cal.isotonic.X_thresholds_.tolist(),

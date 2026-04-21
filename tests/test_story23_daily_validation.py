@@ -1,9 +1,8 @@
 """Story 23 validator TP-audit warning behavior."""
 
 import sqlite3
-from importlib import import_module
 
-story23_daily_validation = import_module("scripts.story23_daily_validation")
+from scripts import story23_daily_validation
 from scripts.story23_daily_validation import (
     PASS,
     WARN,
@@ -125,8 +124,32 @@ def test_collect_story23_summary_ignores_shadow_leads_for_live_panel_checks(tmp_
            (id, ts, city, market_date, lead_hours, bucket, side, posterior_mean, panel_mean, panel_gap, signal_source)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
-            (1, "2026-04-21T05:00:00+00:00", "Seoul", "2026-04-22", 24, "30°C", "YES", 21.0, 20.0, -1.0, "ols"),
-            (2, "2026-04-21T05:30:00+00:00", "Seoul", "2026-04-23", 48, "30°C", "YES", 23.0, 17.0, -6.0, "ols"),
+            (
+                1,
+                "2026-04-21T05:00:00+00:00",
+                "Seoul",
+                "2026-04-22",
+                24,
+                "30°C",
+                "YES",
+                21.0,
+                20.0,
+                -1.0,
+                "ols",
+            ),
+            (
+                2,
+                "2026-04-21T05:30:00+00:00",
+                "Seoul",
+                "2026-04-23",
+                48,
+                "30°C",
+                "YES",
+                23.0,
+                17.0,
+                -6.0,
+                "ols",
+            ),
         ],
     )
     conn.execute(
@@ -140,12 +163,18 @@ def test_collect_story23_summary_ignores_shadow_leads_for_live_panel_checks(tmp_
     conn.commit()
     conn.close()
 
-    monkeypatch.setattr(story23_daily_validation, "get_conn", lambda tier: sqlite3.connect(trading_db))
-    monkeypatch.setattr(story23_daily_validation, "_check_redis_model_biases", lambda cities: {
-        "redis_error": None,
-        "redis_model_keys_missing": [],
-        "redis_model_biases_field_missing": [],
-    })
+    monkeypatch.setattr(
+        story23_daily_validation, "get_conn", lambda tier: sqlite3.connect(trading_db)
+    )
+    monkeypatch.setattr(
+        story23_daily_validation,
+        "_check_redis_model_biases",
+        lambda cities: {
+            "redis_error": None,
+            "redis_model_keys_missing": [],
+            "redis_model_biases_field_missing": [],
+        },
+    )
     monkeypatch.setattr(story23_daily_validation, "_recent_log_matches", lambda *args, **kwargs: [])
     monkeypatch.setattr(story23_daily_validation, "audit_yes_tp_sells", lambda **kwargs: [])
     monkeypatch.setattr(story23_daily_validation.v2cfg, "V2_LIVE_CITIES", {"Seoul"})
@@ -196,8 +225,32 @@ def test_collect_story23_summary_ignores_null_panel_gap_rows(tmp_path, monkeypat
            (id, ts, city, market_date, lead_hours, bucket, side, posterior_mean, panel_mean, panel_gap, signal_source)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
-            (1, "2026-04-21T05:00:00+00:00", "Seoul", "2026-04-22", 24, "30°C", "YES", 21.0, 20.0, -1.0, "ols"),
-            (2, "2026-04-21T05:00:00+00:00", "Tokyo", "2026-04-22", 24, "29°C", "YES", 18.0, 18.0, None, "ols"),
+            (
+                1,
+                "2026-04-21T05:00:00+00:00",
+                "Seoul",
+                "2026-04-22",
+                24,
+                "30°C",
+                "YES",
+                21.0,
+                20.0,
+                -1.0,
+                "ols",
+            ),
+            (
+                2,
+                "2026-04-21T05:00:00+00:00",
+                "Tokyo",
+                "2026-04-22",
+                24,
+                "29°C",
+                "YES",
+                18.0,
+                18.0,
+                None,
+                "ols",
+            ),
         ],
     )
     conn.executemany(
@@ -207,12 +260,18 @@ def test_collect_story23_summary_ignores_null_panel_gap_rows(tmp_path, monkeypat
     conn.commit()
     conn.close()
 
-    monkeypatch.setattr(story23_daily_validation, "get_conn", lambda tier: sqlite3.connect(trading_db))
-    monkeypatch.setattr(story23_daily_validation, "_check_redis_model_biases", lambda cities: {
-        "redis_error": None,
-        "redis_model_keys_missing": [],
-        "redis_model_biases_field_missing": [],
-    })
+    monkeypatch.setattr(
+        story23_daily_validation, "get_conn", lambda tier: sqlite3.connect(trading_db)
+    )
+    monkeypatch.setattr(
+        story23_daily_validation,
+        "_check_redis_model_biases",
+        lambda cities: {
+            "redis_error": None,
+            "redis_model_keys_missing": [],
+            "redis_model_biases_field_missing": [],
+        },
+    )
     monkeypatch.setattr(story23_daily_validation, "_recent_log_matches", lambda *args, **kwargs: [])
     monkeypatch.setattr(story23_daily_validation, "audit_yes_tp_sells", lambda **kwargs: [])
     monkeypatch.setattr(story23_daily_validation.v2cfg, "V2_LIVE_CITIES", {"Seoul", "Tokyo"})

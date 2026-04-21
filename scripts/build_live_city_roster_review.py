@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from db_router import get_conn
-from models.signals import _is_international
-from v2 import config as v2cfg
+from db_router import get_conn  # noqa: E402
+from models.signals import _is_international  # noqa: E402
+from v2 import config as v2cfg  # noqa: E402
 
 MIN_DECISION_DATES = 10
 MIN_DECISION_TRADES = 20
@@ -197,7 +197,14 @@ def _load_city_metrics(epoch: str) -> dict[tuple[str, str], CityMetrics]:
         except sqlite3.OperationalError:
             tier_rows = []
 
-        for city, active_tier, active_alloc, recommended_tier, recommended_alloc, recommended_action in tier_rows:
+        for (
+            city,
+            active_tier,
+            active_alloc,
+            recommended_tier,
+            recommended_alloc,
+            recommended_action,
+        ) in tier_rows:
             metric = metrics.get((city, "dry"))
             if metric is None:
                 continue
@@ -213,7 +220,9 @@ def _load_city_metrics(epoch: str) -> dict[tuple[str, str], CityMetrics]:
     return metrics
 
 
-def _metric_or_stub(metrics: dict[tuple[str, str], CityMetrics], city: str, mode: str) -> CityMetrics:
+def _metric_or_stub(
+    metrics: dict[tuple[str, str], CityMetrics], city: str, mode: str
+) -> CityMetrics:
     metric = metrics.get((city, mode))
     if metric is not None:
         return metric
@@ -309,7 +318,10 @@ def build_live_city_roster_review(
     metrics = _load_city_metrics(epoch)
 
     current_live = [
-        _metric_or_stub(metrics, city, "dry") for city in sorted(v2cfg.V2_LIVE_CITIES, key=lambda item: v2cfg.V2_LIVE_ALLOCATIONS[item], reverse=True)
+        _metric_or_stub(metrics, city, "dry")
+        for city in sorted(
+            v2cfg.V2_LIVE_CITIES, key=lambda item: v2cfg.V2_LIVE_ALLOCATIONS[item], reverse=True
+        )
     ]
     shadow_cities = sorted(
         {
@@ -378,13 +390,15 @@ def build_live_city_roster_review(
             f"YES {_format_money(metric.yes_pnl)} / NO {_format_money(metric.no_pnl)} | {live_metric.trades} | {live_metric.dates} | {_format_pf(live_metric.pf)} | {_format_money(live_metric.pnl)} | {tier_state} |"
         )
 
-    lines.extend([
-        "",
-        "## Best Shadow Candidates",
-        "",
-        "| City | Dry Trades | Dry Dates | Dry PF | Dry P&L | Dry YES / NO P&L | Tier Signal | Decision |",
-        "|---|---:|---:|---:|---:|---|---|---|",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Best Shadow Candidates",
+            "",
+            "| City | Dry Trades | Dry Dates | Dry PF | Dry P&L | Dry YES / NO P&L | Tier Signal | Decision |",
+            "|---|---:|---:|---:|---:|---|---|---|",
+        ]
+    )
     shadow_ranked = sorted(
         shadow_metrics,
         key=lambda metric: (
@@ -399,7 +413,9 @@ def build_live_city_roster_review(
     for metric in shadow_ranked[:8]:
         decision_label = "DEFER"
         if metric.city in swap_targets:
-            decision_label = f"SWAP_FOR_{swap_targets[metric.city].remove_city.upper().replace(' ', '_')}"
+            decision_label = (
+                f"SWAP_FOR_{swap_targets[metric.city].remove_city.upper().replace(' ', '_')}"
+            )
         elif not metric.decision_grade:
             decision_label = "INSUFFICIENT_DATA"
         elif metric.pf is not None and metric.pf < REPLACEMENT_MIN_PF:
@@ -409,12 +425,14 @@ def build_live_city_roster_review(
             f"YES {_format_money(metric.yes_pnl)} / NO {_format_money(metric.no_pnl)} | {metric.recommended_action or metric.recommended_tier or 'n/a'} | {decision_label} |"
         )
 
-    lines.extend([
-        "",
-        "## Decision",
-        "",
-        f"- Review outcome: `{decision}`.",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Decision",
+            "",
+            f"- Review outcome: `{decision}`.",
+        ]
+    )
     if actions:
         for action in actions:
             lines.append(
@@ -423,24 +441,34 @@ def build_live_city_roster_review(
                 f"while {action.add_city} is decision-grade and materially stronger (PF {_format_pf(action.candidate_pf)}, P&L {_format_money(action.candidate_pnl)})."
             )
     else:
-        lines.append("- Hold the current 15-city roster. No shadow city clears the decision-grade replacement bar strongly enough to justify churn.")
-    lines.append("- Keep every other current live city unchanged. The evidence does not support a broader re-rank while joint replay remains below its governance gate.")
-    lines.append("- Do not add US cities and do not promote D-2-driven candidates into the live roster from this review.")
+        lines.append(
+            "- Hold the current 15-city roster. No shadow city clears the decision-grade replacement bar strongly enough to justify churn."
+        )
+    lines.append(
+        "- Keep every other current live city unchanged. The evidence does not support a broader re-rank while joint replay remains below its governance gate."
+    )
+    lines.append(
+        "- Do not add US cities and do not promote D-2-driven candidates into the live roster from this review."
+    )
 
-    lines.extend([
-        "",
-        "## Recommended Live Roster",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Recommended Live Roster",
+            "",
+        ]
+    )
     for city, allocation in recommended_roster.items():
         lines.append(f"- {city}: {allocation:.0%}")
 
     if top_contributors:
-        lines.extend([
-            "",
-            "## Concentration Notes",
-            "",
-        ])
+        lines.extend(
+            [
+                "",
+                "## Concentration Notes",
+                "",
+            ]
+        )
         for row in top_contributors:
             share = "n/a" if row["share"] is None else _format_pct(row["share"])
             lines.append(
@@ -457,9 +485,14 @@ def build_live_city_roster_review(
         "alpha_decay_recommendation": alpha,
         "no_us_reentry": no_us_reentry,
         "d2_shadow_only": d2_shadow_only,
-        "current_live": [asdict(metric) | {"pf": metric.pf, "wr": metric.wr, "decision_grade": metric.decision_grade} for metric in current_live],
+        "current_live": [
+            asdict(metric)
+            | {"pf": metric.pf, "wr": metric.wr, "decision_grade": metric.decision_grade}
+            for metric in current_live
+        ],
         "shadow_candidates": [
-            asdict(metric) | {"pf": metric.pf, "wr": metric.wr, "decision_grade": metric.decision_grade}
+            asdict(metric)
+            | {"pf": metric.pf, "wr": metric.wr, "decision_grade": metric.decision_grade}
             for metric in shadow_ranked[:8]
         ],
         "actions": [asdict(action) for action in actions],
@@ -471,7 +504,9 @@ def build_live_city_roster_review(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build the Apr 22 live-city roster review artifact.")
+    parser = argparse.ArgumentParser(
+        description="Build the Apr 22 live-city roster review artifact."
+    )
     parser.add_argument("--output-dir", default="reports")
     parser.add_argument("--epoch", default=v2cfg.DRY_EPOCH_DATE)
     parser.add_argument("--governance-json", type=Path, default=None)

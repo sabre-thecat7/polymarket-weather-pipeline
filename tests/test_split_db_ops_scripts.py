@@ -56,7 +56,9 @@ def test_analyze_conformal_conn_uses_trading_tier():
 
 def test_validate_v2_execution_connects_to_trading_path(tmp_path):
     db_path = tmp_path / "trading.db"
-    with patch("scripts.validate_v2_execution.get_path", return_value=str(db_path)) as mock_get_path:
+    with patch(
+        "scripts.validate_v2_execution.get_path", return_value=str(db_path)
+    ) as mock_get_path:
         conn = validate_v2_execution.connect_trading_db()
     try:
         conn.execute("CREATE TABLE smoke (id INTEGER)")

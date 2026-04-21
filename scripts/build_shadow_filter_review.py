@@ -87,7 +87,9 @@ def _mann_whitney_pvalue(blocked: list[float], passed: list[float]) -> float | N
         return None
 
 
-def _load_closed_signal_rows(epoch: str, *, signal_source: str, side: str | None = None) -> list[tuple]:
+def _load_closed_signal_rows(
+    epoch: str, *, signal_source: str, side: str | None = None
+) -> list[tuple]:
     conn = get_conn("trading")
     try:
         query = """
@@ -148,8 +150,16 @@ def _review_from_groups(
 
 def build_no_70_85c_review(epoch: str) -> FilterReview:
     rows = _load_closed_signal_rows(epoch, signal_source="ols", side="NO")
-    blocked = [float(pnl) for *_prefix, pnl, mkt_prob, _edge, _lead, _cqr in rows if 0.70 <= (1.0 - float(mkt_prob)) < 0.85]
-    passed = [float(pnl) for *_prefix, pnl, mkt_prob, _edge, _lead, _cqr in rows if not (0.70 <= (1.0 - float(mkt_prob)) < 0.85)]
+    blocked = [
+        float(pnl)
+        for *_prefix, pnl, mkt_prob, _edge, _lead, _cqr in rows
+        if 0.70 <= (1.0 - float(mkt_prob)) < 0.85
+    ]
+    passed = [
+        float(pnl)
+        for *_prefix, pnl, mkt_prob, _edge, _lead, _cqr in rows
+        if not (0.70 <= (1.0 - float(mkt_prob)) < 0.85)
+    ]
     return _review_from_groups(
         filter_name="no_70_85c",
         evidence_type="executed_ols_no",
@@ -163,8 +173,16 @@ def build_no_70_85c_review(epoch: str) -> FilterReview:
 
 def build_edge_15pct_review(epoch: str) -> FilterReview:
     rows = _load_closed_signal_rows(epoch, signal_source="ols")
-    blocked = [float(pnl) for *_prefix, pnl, _mkt_prob, edge, _lead, _cqr in rows if abs(float(edge)) > 0.15]
-    passed = [float(pnl) for *_prefix, pnl, _mkt_prob, edge, _lead, _cqr in rows if EDGE_COMPARATOR_FLOOR <= abs(float(edge)) <= 0.15]
+    blocked = [
+        float(pnl)
+        for *_prefix, pnl, _mkt_prob, edge, _lead, _cqr in rows
+        if abs(float(edge)) > 0.15
+    ]
+    passed = [
+        float(pnl)
+        for *_prefix, pnl, _mkt_prob, edge, _lead, _cqr in rows
+        if EDGE_COMPARATOR_FLOOR <= abs(float(edge)) <= 0.15
+    ]
     return _review_from_groups(
         filter_name="edge_15pct",
         evidence_type="executed_d1_baseline",
@@ -178,8 +196,16 @@ def build_edge_15pct_review(epoch: str) -> FilterReview:
 
 def build_cqr_caution_review(epoch: str) -> FilterReview:
     rows = _load_closed_signal_rows(epoch, signal_source="xgb", side="NO")
-    blocked = [float(pnl) for *_prefix, pnl, _mkt_prob, _edge, _lead, cqr_adj in rows if cqr_adj is not None and float(cqr_adj) < 0.5]
-    passed = [float(pnl) for *_prefix, pnl, _mkt_prob, _edge, _lead, cqr_adj in rows if cqr_adj is not None and float(cqr_adj) >= 0.5]
+    blocked = [
+        float(pnl)
+        for *_prefix, pnl, _mkt_prob, _edge, _lead, cqr_adj in rows
+        if cqr_adj is not None and float(cqr_adj) < 0.5
+    ]
+    passed = [
+        float(pnl)
+        for *_prefix, pnl, _mkt_prob, _edge, _lead, cqr_adj in rows
+        if cqr_adj is not None and float(cqr_adj) >= 0.5
+    ]
     note = "D-1 post-epoch dry XGB-primary NO positions; blocked group is cqr_adjustment < 0.5."
     if not blocked and not passed:
         note = "0 executed XGB-primary NO rows in the current post-epoch D-1 sample."
@@ -254,7 +280,9 @@ def build_xgb_disagree_review(epoch: str) -> FilterReview:
                 continue
 
             try:
-                prediction = ms.predict_xgb(city, forecasts, market_date, lead_hours or 24, buckets=market_buckets)
+                prediction = ms.predict_xgb(
+                    city, forecasts, market_date, lead_hours or 24, buckets=market_buckets
+                )
             except Exception:
                 skipped += 1
                 continue
@@ -312,7 +340,9 @@ def build_shadow_filter_review(epoch: str) -> list[FilterReview]:
     ]
 
 
-def write_shadow_filter_review(reviews: list[FilterReview], output_dir: Path, *, epoch: str) -> tuple[Path, Path]:
+def write_shadow_filter_review(
+    reviews: list[FilterReview], output_dir: Path, *, epoch: str
+) -> tuple[Path, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     md_path = output_dir / f"shadow_filter_review_{timestamp}.md"
@@ -380,13 +410,15 @@ def write_shadow_filter_review(reviews: list[FilterReview], output_dir: Path, *,
             f"- `{review.filter_name}` -> `{review.decision}` "
             f"(`{review.blocked_label}` PF {blocked_pf}, `{review.passed_label}` PF {passed_pf}, p={p_value})"
         )
-    lines.extend([
-        "",
-        "## Detail",
-        "",
-        "| Filter | Decision | Evidence | Blocked N | Blocked P&L | Blocked PF | Passed N | Passed P&L | Passed PF | p-value |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Detail",
+            "",
+            "| Filter | Decision | Evidence | Blocked N | Blocked P&L | Blocked PF | Passed N | Passed P&L | Passed PF | p-value |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
     for review in reviews:
         blocked_pf = "n/a" if review.blocked.pf is None else f"{review.blocked.pf:.3f}"
         passed_pf = "n/a" if review.passed.pf is None else f"{review.passed.pf:.3f}"
@@ -402,8 +434,12 @@ def write_shadow_filter_review(reviews: list[FilterReview], output_dir: Path, *,
         lines.append("")
         lines.append(f"- Decision: `{review.decision}`")
         lines.append(f"- Evidence type: `{review.evidence_type}`")
-        lines.append(f"- Blocked comparator: `{review.blocked_label}` ({review.blocked.count} rows, {review.blocked.pnl:+.2f} P&L)")
-        lines.append(f"- Passed comparator: `{review.passed_label}` ({review.passed.count} rows, {review.passed.pnl:+.2f} P&L)")
+        lines.append(
+            f"- Blocked comparator: `{review.blocked_label}` ({review.blocked.count} rows, {review.blocked.pnl:+.2f} P&L)"
+        )
+        lines.append(
+            f"- Passed comparator: `{review.passed_label}` ({review.passed.count} rows, {review.passed.pnl:+.2f} P&L)"
+        )
         lines.append(f"- Note: {review.note}")
         lines.append("")
 
@@ -413,7 +449,9 @@ def write_shadow_filter_review(reviews: list[FilterReview], output_dir: Path, *,
 
 def main():
     parser = argparse.ArgumentParser(description="Build shadow-filter review artifacts")
-    parser.add_argument("--epoch", default=v2cfg.DRY_EPOCH_DATE, help="Epoch date floor (YYYY-MM-DD)")
+    parser.add_argument(
+        "--epoch", default=v2cfg.DRY_EPOCH_DATE, help="Epoch date floor (YYYY-MM-DD)"
+    )
     parser.add_argument("--output-dir", default="reports", help="Artifact output directory")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args()

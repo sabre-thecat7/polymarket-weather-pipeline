@@ -211,13 +211,13 @@ def run_joint_replay(verbose: bool = False):
     print("-" * 58)
     for row in summary["sleeves"]:
         print(
-            f"{row['sleeve']:<25} {row['count']:>5} {'$' + f"{row['pnl']:.0f}":>10} "
+            f"{row['sleeve']:<25} {row['count']:>5} {'$' + f'{row["pnl"]:.0f}':>10} "
             f"{row['pf']:>7.2f} {row['wr']:>5.1f}%"
         )
 
     overall = summary["overall"]
     print(
-        f"\n{'TOTAL':<25} {summary['total_positions']:>5} {'$' + f"{overall['pnl']:.0f}":>10} "
+        f"\n{'TOTAL':<25} {summary['total_positions']:>5} {'$' + f'{overall["pnl"]:.0f}':>10} "
         f"{overall['pf']:>7.2f}"
     )
 

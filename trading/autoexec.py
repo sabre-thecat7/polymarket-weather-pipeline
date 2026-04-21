@@ -42,6 +42,7 @@ def _connect_for_market(db_path: Optional[str] = None):
         return conn
     return get_conn("market")
 
+
 # Tiered MIN_EDGE by lead day.
 # D-1 raised to 8% (2026-03-15): D-1 lotto was 0% win rate (-$3,206),
 # D-1 core 16% win. Only expensive NOs profitable at D-1.

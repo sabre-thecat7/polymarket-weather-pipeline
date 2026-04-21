@@ -1497,7 +1497,9 @@ class BayesianTempModel:
             "ridge_alpha_cv_mse_by_lead": {
                 str(k): v for k, v in self.ridge_alpha_cv_mse_by_lead.items()
             },
-            "ridge_alpha_best_by_lead": {str(k): v for k, v in self.ridge_alpha_best_by_lead.items()},
+            "ridge_alpha_best_by_lead": {
+                str(k): v for k, v in self.ridge_alpha_best_by_lead.items()
+            },
             "ridge_alpha_best_cv_mse_by_lead": {
                 str(k): v for k, v in self.ridge_alpha_best_cv_mse_by_lead.items()
             },
@@ -1624,9 +1626,7 @@ class BayesianTempModel:
         self.intercept = float(data.get("intercept", 0) or 0.0)
         self.residual_std = float(data.get("residual_std", 0) or 0.0)
         residual_std_by_lead = self._decode_json_value(data.get("residual_std_by_lead", "{}"), {})
-        self.residual_std_by_lead = {
-            int(k): float(v) for k, v in residual_std_by_lead.items()
-        }
+        self.residual_std_by_lead = {int(k): float(v) for k, v in residual_std_by_lead.items()}
 
         self.delta = float(data.get("delta", self.DEFAULT_DELTA) or self.DEFAULT_DELTA)
         self.ensemble_cal_samples = int(data.get("delta_n", 0) or 0)

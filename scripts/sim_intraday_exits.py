@@ -122,9 +122,7 @@ def simulate_city(city, verbose=False, yes_truncated=True, no_floor=True):
 
     # Fit model once (for morning priors)
     try:
-        model = BayesianTempModel(
-            get_path("weather"), city=city, use_wu=config.WU_TRAIN_ENABLED
-        )
+        model = BayesianTempModel(get_path("weather"), city=city, use_wu=config.WU_TRAIN_ENABLED)
         model.fit()
     except (ValueError, RuntimeError) as e:
         print(f"  {city}: Cannot fit model: {e}")

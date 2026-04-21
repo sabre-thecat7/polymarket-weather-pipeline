@@ -1657,10 +1657,7 @@ class SignalEngine:
                     "xgb_disagree": (xgb_disagree_state if side == "NO" else None),
                     "negative_weight_count": negative_weight_count,
                     "us_d1_no_shadow": (
-                        side == "NO"
-                        and signal_source == "ols"
-                        and not is_intl
-                        and lead_hours == 24
+                        side == "NO" and signal_source == "ols" and not is_intl and lead_hours == 24
                     ),
                 }
             )

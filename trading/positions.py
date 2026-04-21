@@ -12,7 +12,6 @@ import sys
 from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config
 from db_router import get_path
 
 log = logging.getLogger(__name__)

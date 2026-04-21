@@ -296,12 +296,12 @@ def compute_city_metrics(
                     AND market_date >= ?
         GROUP BY city
         """,
-                [
-                        mode,
-                        context["created_after"],
-                        context["window_end"],
-                        context["market_date_floor"],
-                ],
+        [
+            mode,
+            context["created_after"],
+            context["window_end"],
+            context["market_date_floor"],
+        ],
     ).fetchall()
 
     results = []

@@ -126,7 +126,7 @@ def audit_yes_tp_sells(
                  CROSS JOIN ledger_bounds b
             LEFT JOIN exit_events x ON x.order_id = o.id
             LEFT JOIN prior_peaks p ON p.order_id = o.id
-            WHERE {' AND '.join(where)}
+            WHERE {" AND ".join(where)}
             ORDER BY o.id DESC
             """,
             params,
@@ -168,9 +168,7 @@ def _print_report(rows: list[dict]) -> None:
         print("No suspicious YES tp_trailing sells found.")
         return
 
-    print(
-        "order_id ts mode city market_date bucket sell activation peak allowed status"
-    )
+    print("order_id ts mode city market_date bucket sell activation peak allowed status")
     for row in rows:
         print(
             "{order_id} {order_ts} {mode} {city} {market_date} {bucket} {sell} {activation} {peak} {allowed} {status}".format(
