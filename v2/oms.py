@@ -213,16 +213,18 @@ class OMS:
         self._hash_validated_count = 0
         self._hash_mismatch_count = 0
         self._hash_recovery_enabled = True
-        self._last_trade_enabled_reason = None
         self._ensure_tables()
         self._hash_recovery_enabled = not get_bool(HASH_RECOVERY_DISABLED_KEY, default=False)
         if not self._hash_recovery_enabled:
             log.warning("Hash recovery remains disabled by persisted mismatch state")
 
-    def _is_trade_enabled(self, city: str) -> bool:
-        """Check if trading is enabled for this city (dashboard toggle)."""
+    def _is_trade_enabled(self, city: str) -> tuple[bool, str | None]:
+        """Check if trading is enabled for this city (dashboard toggle).
+
+        Returns (enabled, reject_reason).  reject_reason is non-None only when
+        enabled is False, and is safe to read without shared-state concerns.
+        """
         conn = None
-        self._last_trade_enabled_reason = None
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -232,13 +234,11 @@ class OMS:
             ).fetchone()
             if row and row[0] == 0:
                 log.debug("OMS: %s trading disabled via dashboard", city)
-                self._last_trade_enabled_reason = "trade_disabled"
-                return False
-            return True
+                return False, "trade_disabled"
+            return True, None
         except Exception:
             log.warning("OMS: trade_enabled check failed for %s — blocking (fail-closed)", city)
-            self._last_trade_enabled_reason = "trade_enabled_check_failed"
-            return False  # fail-closed: block orders when DB unreachable
+            return False, "trade_enabled_check_failed"  # fail-closed
         finally:
             if conn:
                 conn.close()
@@ -549,13 +549,14 @@ class OMS:
                 return None  # Beyond live lead limit
 
         # trade_enabled check — respect dashboard toggle (calibration_state.trade_enabled)
-        if not self._is_trade_enabled(city):
+        trade_ok, trade_reject_reason = self._is_trade_enabled(city)
+        if not trade_ok:
             reject_order = self._build_rejected_order(
                 signal,
                 now=now,
                 size_usd=size,
                 shares=0,
-                reject_reason=getattr(self, "_last_trade_enabled_reason", None) or "trade_disabled",
+                reject_reason=trade_reject_reason or "trade_disabled",
             )
             await asyncio.to_thread(self._insert_order, reject_order)
             return None

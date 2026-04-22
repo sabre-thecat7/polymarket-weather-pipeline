@@ -175,7 +175,7 @@ class TestDryModeSafety:
         async def _run():
             with (
                 patch("v2.execution.select_algo", return_value=DummyPassiveAlgo()),
-                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999),
                 patch.object(oms, "_update_order_status"),
@@ -227,7 +227,7 @@ class TestDryModeSafety:
 
         async def _run():
             with (
-                patch.object(oms, "_is_trade_enabled", return_value=False),
+                patch.object(oms, "_is_trade_enabled", return_value=(False, "trade_disabled")),
                 patch.object(oms, "_insert_order", return_value=111) as mock_insert,
             ):
                 result = await oms.on_signal(signal)
@@ -271,7 +271,7 @@ class TestDryModeSafety:
 
         async def _run():
             with (
-                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=True),
                 patch.object(oms, "_insert_order", return_value=222) as mock_insert,
             ):
@@ -527,7 +527,7 @@ class TestMinimumOrderHandling:
 
         async def _run():
             with (
-                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=321) as mock_insert,
             ):
@@ -577,7 +577,7 @@ class TestMinimumOrderHandling:
 
         async def _run():
             with (
-                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999),
                 patch.object(oms, "_simulate_dry_fill", new_callable=AsyncMock) as mock_fill,
@@ -624,7 +624,7 @@ class TestMinimumOrderHandling:
 
         async def _run():
             with (
-                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=654) as mock_insert,
             ):
@@ -684,7 +684,7 @@ class TestRepriceRaceCondition:
 
         async def _run():
             with (
-                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999) as mock_insert,
                 patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,
@@ -731,7 +731,7 @@ class TestRepriceRaceCondition:
 
         async def _run():
             with (
-                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999) as mock_insert,
                 patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,
@@ -764,7 +764,7 @@ class TestRepriceRaceCondition:
 
         async def _run():
             with (
-                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999) as mock_insert,
                 patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,

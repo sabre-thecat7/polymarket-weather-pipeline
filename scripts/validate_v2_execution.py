@@ -90,9 +90,12 @@ def collect_live_scope_funnel(conn: sqlite3.Connection, hours: int) -> dict[str,
         [lookback, *block_scope_params],
     ).fetchall()
 
+    # Count rejected *orders* (not distinct signals) per reason so that
+    # the totals stay consistent when one signal generates multiple
+    # rejected orders with different reasons.
     reject_reason_rows = conn.execute(
         f"""SELECT COALESCE(NULLIF(o.reject_reason, ''), 'unknown') AS reject_reason,
-                   COUNT(DISTINCT o.signal_id) AS n
+                   COUNT(*) AS n
             FROM v2_orders o
             JOIN v2_signals s ON s.id = o.signal_id
             WHERE COALESCE(o.order_action, 'BUY') != 'SELL'
@@ -588,7 +591,11 @@ def run_validation(hours: int = 48):
     print(f"    Orphan check:     {'PASS' if check3_pass else 'FAIL — orphans found'}")
     print(f"{'=' * 80}")
 
-    print_live_scope_funnel(collect_live_scope_funnel(conn, hours))
+    try:
+        print_live_scope_funnel(collect_live_scope_funnel(conn, hours))
+    except sqlite3.OperationalError as exc:
+        print("\n── 5. LIVE-SCOPE FUNNEL ──")
+        print(f"  Unavailable: {exc}")
 
     try:
         print_lotto_dry_live_gap(collect_lotto_dry_live_gap(conn, hours))
