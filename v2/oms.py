@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     order_action TEXT NOT NULL DEFAULT 'BUY',
     source_position_id INTEGER,
     exit_reason TEXT,
+    reject_reason TEXT,
     latency_ms REAL,
     simulated_fill_price REAL,
     order_hash TEXT,
@@ -212,6 +213,7 @@ class OMS:
         self._hash_validated_count = 0
         self._hash_mismatch_count = 0
         self._hash_recovery_enabled = True
+        self._last_trade_enabled_reason = None
         self._ensure_tables()
         self._hash_recovery_enabled = not get_bool(HASH_RECOVERY_DISABLED_KEY, default=False)
         if not self._hash_recovery_enabled:
@@ -220,6 +222,7 @@ class OMS:
     def _is_trade_enabled(self, city: str) -> bool:
         """Check if trading is enabled for this city (dashboard toggle)."""
         conn = None
+        self._last_trade_enabled_reason = None
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -229,10 +232,12 @@ class OMS:
             ).fetchone()
             if row and row[0] == 0:
                 log.debug("OMS: %s trading disabled via dashboard", city)
+                self._last_trade_enabled_reason = "trade_disabled"
                 return False
             return True
         except Exception:
             log.warning("OMS: trade_enabled check failed for %s — blocking (fail-closed)", city)
+            self._last_trade_enabled_reason = "trade_enabled_check_failed"
             return False  # fail-closed: block orders when DB unreachable
         finally:
             if conn:
@@ -331,6 +336,7 @@ class OMS:
                     [city, mdate, bucket, opposite, self.mode],
                 ).fetchone()
                 if row:
+                    signal["_oms_skip_reason"] = "opposing_order_exists"
                     log.debug(
                         "OMS opposing block: %s %s %s %s blocked (opposing %s order %d exists)",
                         city,
@@ -342,6 +348,7 @@ class OMS:
                     )
                     return True
             if row:
+                signal["_oms_skip_reason"] = "duplicate_order_exists"
                 log.debug(
                     "OMS dedup: skipping %s %s %s %s (order %d exists)",
                     signal.get("city"),
@@ -358,6 +365,40 @@ class OMS:
         finally:
             if conn:
                 conn.close()
+
+    def _build_rejected_order(
+        self,
+        signal: dict,
+        *,
+        now: str,
+        size_usd: float,
+        shares: float,
+        reject_reason: str,
+        price: float | None = None,
+    ) -> dict:
+        """Construct a consistent rejected-order audit payload."""
+        return {
+            "signal_id": signal.get("signal_id"),
+            "city": signal.get("city", ""),
+            "market_date": signal.get("market_date", ""),
+            "bucket": signal.get("bucket", ""),
+            "side": signal.get("side", ""),
+            "price": signal.get("price", 0) if price is None else price,
+            "size_usd": size_usd,
+            "shares": shares,
+            "edge": signal.get("edge"),
+            "signal_source": signal.get("signal_source", "ols"),
+            "status": OrderState.REJECTED.value,
+            "condition_id": signal.get("condition_id"),
+            "clob_token_id": signal.get("clob_token_id"),
+            "lead_hours": signal.get("lead_hours"),
+            "local_hour": signal.get("local_hour"),
+            "hours_to_peak": signal.get("hours_to_peak"),
+            "mode": self.mode,
+            "reject_reason": reject_reason,
+            "created_at": now,
+            "updated_at": now,
+        }
 
     def _ensure_tables(self):
         """Create v2_orders/fills/positions tables if they don't exist."""
@@ -419,6 +460,12 @@ class OMS:
             except sqlite3.OperationalError as e:
                 if "duplicate column" not in str(e).lower():
                     log.error("Failed to add exit_reason column: %s", e)
+                    raise
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN reject_reason TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    log.error("Failed to add reject_reason column: %s", e)
                     raise
             conn.commit()
         except Exception:
@@ -503,10 +550,26 @@ class OMS:
 
         # trade_enabled check — respect dashboard toggle (calibration_state.trade_enabled)
         if not self._is_trade_enabled(city):
+            reject_order = self._build_rejected_order(
+                signal,
+                now=now,
+                size_usd=size,
+                shares=0,
+                reject_reason=getattr(self, "_last_trade_enabled_reason", None) or "trade_disabled",
+            )
+            await asyncio.to_thread(self._insert_order, reject_order)
             return None
 
         # Dedup + opposing position check
         if self._is_duplicate(signal):
+            reject_order = self._build_rejected_order(
+                signal,
+                now=now,
+                size_usd=size,
+                shares=0,
+                reject_reason=signal.get("_oms_skip_reason", "duplicate_or_opposing_order"),
+            )
+            await asyncio.to_thread(self._insert_order, reject_order)
             return None
 
         # Per-position size cap: 8% of bankroll (match V1 executor.py:437)
@@ -533,28 +596,14 @@ class OMS:
                     signal.get("side", ""),
                     reject_reason,
                 )
-                # Log rejected order for audit trail
-                reject_order = {
-                    "signal_id": signal.get("signal_id"),
-                    "city": signal.get("city", ""),
-                    "market_date": signal.get("market_date", ""),
-                    "bucket": signal.get("bucket", ""),
-                    "side": signal.get("side", ""),
-                    "price": entry_price,
-                    "size_usd": size,
-                    "shares": 0,
-                    "edge": signal.get("edge"),
-                    "signal_source": signal.get("signal_source", "ols"),
-                    "status": OrderState.REJECTED.value,
-                    "condition_id": signal.get("condition_id"),
-                    "clob_token_id": signal.get("clob_token_id"),
-                    "lead_hours": signal.get("lead_hours"),
-                    "local_hour": signal.get("local_hour"),
-                    "hours_to_peak": signal.get("hours_to_peak"),
-                    "mode": self.mode,
-                    "created_at": now,
-                    "updated_at": now,
-                }
+                reject_order = self._build_rejected_order(
+                    signal,
+                    now=now,
+                    size_usd=size,
+                    shares=0,
+                    reject_reason=reject_reason or "risk_gate",
+                    price=entry_price,
+                )
                 await asyncio.to_thread(self._insert_order, reject_order)
                 return None
 
@@ -576,27 +625,14 @@ class OMS:
                 signal.get("bucket", ""),
                 signal.get("side", ""),
             )
-            reject_order = {
-                "signal_id": signal.get("signal_id"),
-                "city": signal.get("city", ""),
-                "market_date": signal.get("market_date", ""),
-                "bucket": signal.get("bucket", ""),
-                "side": signal.get("side", ""),
-                "price": entry_price,
-                "size_usd": size,
-                "shares": 0,
-                "edge": signal.get("edge"),
-                "signal_source": signal.get("signal_source", "ols"),
-                "status": OrderState.REJECTED.value,
-                "condition_id": signal.get("condition_id"),
-                "clob_token_id": signal.get("clob_token_id"),
-                "lead_hours": signal.get("lead_hours"),
-                "local_hour": signal.get("local_hour"),
-                "hours_to_peak": signal.get("hours_to_peak"),
-                "mode": self.mode,
-                "created_at": now,
-                "updated_at": now,
-            }
+            reject_order = self._build_rejected_order(
+                signal,
+                now=now,
+                size_usd=size,
+                shares=0,
+                reject_reason="invalid_price",
+                price=entry_price,
+            )
             await asyncio.to_thread(self._insert_order, reject_order)
             return None
 
@@ -612,27 +648,14 @@ class OMS:
                 min_size_usd,
                 rounded_price,
             )
-            reject_order = {
-                "signal_id": signal.get("signal_id"),
-                "city": signal.get("city", ""),
-                "market_date": signal.get("market_date", ""),
-                "bucket": signal.get("bucket", ""),
-                "side": signal.get("side", ""),
-                "price": entry_price,
-                "size_usd": size,
-                "shares": shares,
-                "edge": signal.get("edge"),
-                "signal_source": signal.get("signal_source", "ols"),
-                "status": OrderState.REJECTED.value,
-                "condition_id": signal.get("condition_id"),
-                "clob_token_id": signal.get("clob_token_id"),
-                "lead_hours": signal.get("lead_hours"),
-                "local_hour": signal.get("local_hour"),
-                "hours_to_peak": signal.get("hours_to_peak"),
-                "mode": self.mode,
-                "created_at": now,
-                "updated_at": now,
-            }
+            reject_order = self._build_rejected_order(
+                signal,
+                now=now,
+                size_usd=size,
+                shares=shares,
+                reject_reason="below_min_shares",
+                price=entry_price,
+            )
             await asyncio.to_thread(self._insert_order, reject_order)
             return None
 
@@ -898,8 +921,8 @@ class OMS:
                 (ts, signal_id, city, market_date, bucket, side, price, size_usd,
                  shares, edge, signal_source, status, condition_id, clob_token_id,
                  lead_hours, local_hour, hours_to_peak, mode, order_action,
-                 source_position_id, exit_reason, latency_ms, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 source_position_id, exit_reason, reject_reason, latency_ms, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -922,6 +945,7 @@ class OMS:
                     order.get("order_action", "BUY"),
                     order.get("source_position_id"),
                     order.get("exit_reason"),
+                    order.get("reject_reason"),
                     order.get("latency_ms"),
                     order["created_at"],
                     order["updated_at"],

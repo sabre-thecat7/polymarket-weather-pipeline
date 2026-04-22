@@ -1207,8 +1207,11 @@ class SignalEngine:
 
         max_edge = MAX_EDGE  # Cap edge for Kelly sizing (prevents overconfidence)
 
-        # Story 14: runtime NO guardrails for INTL OLS path
-        guardrail_mode = (not panel_gap_hard_blocked) and is_intl and signal_source == "ols"
+        # Story 14: runtime NO guardrails for INTL OLS D-1 path only.
+        # Calibrated on D-1 data; D-0/D-2 do not have backtest evidence for these thresholds.
+        guardrail_mode = (
+            (not panel_gap_hard_blocked) and is_intl and signal_source == "ols" and lead_hours == 24
+        )
         divergence_block_no = False
         xgb_fail_open_logged = False
         xgb_shadow_expected = False

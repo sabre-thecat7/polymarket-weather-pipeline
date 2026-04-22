@@ -38,6 +38,11 @@ uv run python -m scripts.post_restart_gate
 Interpretation:
 - `health_check --post-restart` is the liveness gate.
 - `validate_v2_execution` and `validate_v2_collectors` confirm basic execution and collector parity.
+- In `validate_v2_execution`, read the `LIVE-SCOPE FUNNEL` section before changing live routing:
+	- `Pre-OMS blocked live events` dominating means model/filter governance is the constraint.
+	- `Silent no-order skips` dominating means OMS still has unattributed drop paths and needs telemetry before policy changes.
+	- `OMS rejected orders` dominating means inspect the printed `Top OMS reject reasons` and fix the highest-count reject path first.
+	- `Cancelled orders` dominating means routing/posting strategy is the likely leak, not signal quality.
 - `post_restart_gate` runs the restart-specific checks that are easy to miss.
 
 Optional one-command helper:
@@ -146,3 +151,14 @@ uv run python -m scripts.story23_daily_validation
 ```
 
 Then re-run `scripts.post_restart_gate` after the next cycle if anything comes back `WARN`.
+
+For daily profit-leak triage after a restart or code rollout, keep the same ordering:
+
+```bash
+uv run python -m scripts.validate_v2_execution --hours 24
+```
+
+Use the funnel output to choose the next investigation lane before touching live policy:
+- Reject-heavy: inspect `reject_reason` counts in `v2_orders` and repair the top OMS gate.
+- Silent-skip-heavy: instrument the remaining silent branch before changing routing.
+- Cancel-heavy: analyze maker timeout/escalation behavior and book quality.

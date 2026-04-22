@@ -9,9 +9,9 @@ from v2.model_registry import ModelConfig, ModelRegistry, is_us
 # ── Fixtures ──────────────────────────────────────────────────────────────
 
 
-@pytest.fixture
-def registry():
-    """Default registry with Strategy G entries."""
+@pytest.fixture(name="registry")
+def registry_fixture():
+    """Default registry with the governed Apr 21 routing entries."""
     return ModelRegistry()
 
 
@@ -19,7 +19,7 @@ def registry():
 
 
 class TestUSRouting:
-    """US cities: OLS primary, XGB shadow for all leads."""
+    """US cities: OLS primary, XGB shadow across D-0/D-1/D-2."""
 
     @pytest.mark.parametrize("city", ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"])
     def test_us_d0_primary_is_ols(self, registry, city):
@@ -50,27 +50,41 @@ class TestUSRouting:
         assert len(shadows) == 1
         assert shadows[0].name == "xgb"
 
+    @pytest.mark.parametrize("city", ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"])
+    def test_us_d2_primary_is_ols(self, registry, city):
+        primary = registry.get_primary(city, 48)
+        assert primary is not None
+        assert primary.name == "ols"
+        assert primary.variant == "ols_base"
+
+    @pytest.mark.parametrize("city", ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"])
+    def test_us_d2_shadow_is_xgb(self, registry, city):
+        shadows = registry.get_shadows(city, 48)
+        assert len(shadows) == 1
+        assert shadows[0].name == "xgb"
+        assert shadows[0].variant == "xgb_base"
+
 
 # ── INTL city routing ────────────────────────────────────────────────────
 
 
 class TestINTLRouting:
-    """INTL cities: XGB primary D-0, OLS primary D-1, XGB disabled D-1."""
+    """INTL cities: OLS primary, XGB shadow across D-0/D-1/D-2."""
 
     @pytest.mark.parametrize("city", ["Tokyo", "London", "Shanghai", "Paris", "Dubai", "Singapore"])
-    def test_intl_d0_primary_is_xgb(self, registry, city):
+    def test_intl_d0_primary_is_ols(self, registry, city):
         primary = registry.get_primary(city, 0)
         assert primary is not None
-        assert primary.name == "xgb"
-        assert primary.variant == "xgb_base"
-        assert primary.predict_fn == "predict_xgb"
+        assert primary.name == "ols"
+        assert primary.variant == "ols_base"
+        assert primary.predict_fn == "predict"
 
     @pytest.mark.parametrize("city", ["Tokyo", "London", "Shanghai", "Paris", "Dubai", "Singapore"])
-    def test_intl_d0_shadow_is_ols(self, registry, city):
+    def test_intl_d0_shadow_is_xgb(self, registry, city):
         shadows = registry.get_shadows(city, 0)
         assert len(shadows) == 1
-        assert shadows[0].name == "ols"
-        assert shadows[0].variant == "ols_base"
+        assert shadows[0].name == "xgb"
+        assert shadows[0].variant == "xgb_base"
 
     @pytest.mark.parametrize("city", ["Tokyo", "London", "Shanghai", "Paris", "Dubai", "Singapore"])
     def test_intl_d1_primary_is_ols(self, registry, city):
@@ -81,8 +95,21 @@ class TestINTLRouting:
 
     @pytest.mark.parametrize("city", ["Tokyo", "London", "Shanghai", "Paris", "Dubai", "Singapore"])
     def test_intl_d1_xgb_shadow(self, registry, city):
-        """XGB D-1 is shadow for INTL (re-enabled Apr 5 to collect post-seasonal data)."""
+        """XGB D-1 is shadow for INTL."""
         shadows = registry.get_shadows(city, 24)
+        xgb_shadows = [s for s in shadows if s.name == "xgb" and s.variant == "xgb_base"]
+        assert len(xgb_shadows) == 1
+
+    @pytest.mark.parametrize("city", ["Tokyo", "London", "Shanghai", "Paris", "Dubai", "Singapore"])
+    def test_intl_d2_primary_is_ols(self, registry, city):
+        primary = registry.get_primary(city, 48)
+        assert primary is not None
+        assert primary.name == "ols"
+        assert primary.variant == "ols_base"
+
+    @pytest.mark.parametrize("city", ["Tokyo", "London", "Shanghai", "Paris", "Dubai", "Singapore"])
+    def test_intl_d2_xgb_shadow(self, registry, city):
+        shadows = registry.get_shadows(city, 48)
         xgb_shadows = [s for s in shadows if s.name == "xgb" and s.variant == "xgb_base"]
         assert len(xgb_shadows) == 1
 
@@ -117,16 +144,15 @@ class TestEdgeCases:
         primary = registry.get_primary("Atlantis", 0)
         # "Atlantis" is not in _US_CITIES, so it matches INTL rules
         if primary is not None:
-            # If config has the city, it'll route. If not, INTL D-0 = XGB
-            assert primary.name in ("ols", "xgb")
+            assert primary.name == "ols"
 
     def test_unsupported_lead_returns_none(self, registry):
-        """Lead hours not in [0, 24] should return no primary."""
-        primary = registry.get_primary("NYC", 48)
+        """Lead hours beyond the governed research sleeve should return no primary."""
+        primary = registry.get_primary("NYC", 72)
         assert primary is None
 
     def test_unsupported_lead_no_shadows(self, registry):
-        shadows = registry.get_shadows("NYC", 48)
+        shadows = registry.get_shadows("NYC", 72)
         assert shadows == []
 
     def test_get_all_includes_primary_and_shadow(self, registry):
@@ -218,21 +244,15 @@ class TestModelConfigMatching:
 
 
 class TestStrategyGParity:
-    """Verify registry produces identical routing to the hardcoded Strategy G logic."""
+    """Verify registry produces the current governed OLS-primary routing."""
 
     def _hardcoded_primary(self, city: str, lead_hours: int) -> str:
-        """Reproduce the hardcoded routing from model_server.py + signal_engine.py."""
-        _US = {"NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"}
-        if city in _US:
-            return "ols"
-        # INTL: XGB primary, but D-1 falls back to OLS
-        signal_source = "xgb"
-        if signal_source == "xgb" and lead_hours >= 24:
-            signal_source = "ols"
-        return signal_source
+        """Current governed routing is OLS-primary across D-0/D-1/D-2."""
+        del city, lead_hours
+        return "ols"
 
     @pytest.mark.parametrize("city", ["NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"])
-    @pytest.mark.parametrize("lead", [0, 24])
+    @pytest.mark.parametrize("lead", [0, 24, 48])
     def test_us_parity(self, registry, city, lead):
         expected = self._hardcoded_primary(city, lead)
         primary = registry.get_primary(city, lead)
@@ -240,7 +260,7 @@ class TestStrategyGParity:
         assert primary.name == expected
 
     @pytest.mark.parametrize("city", ["Tokyo", "London", "Shanghai", "Paris", "Dubai", "Singapore"])
-    @pytest.mark.parametrize("lead", [0, 24])
+    @pytest.mark.parametrize("lead", [0, 24, 48])
     def test_intl_parity(self, registry, city, lead):
         expected = self._hardcoded_primary(city, lead)
         primary = registry.get_primary(city, lead)
@@ -276,14 +296,22 @@ class TestModelServerConformalShadows:
             assert callable(fn), f"{s.predict_fn} not callable"
 
     def test_intl_d1_conformal_shadows_include_xgb_base(self):
-        """INTL D-1: xgb_base is shadow (re-enabled Apr 5), CQR also present."""
+        """INTL D-1: xgb_base is shadow, CQR also present."""
         from v2.model_server import ModelServer
 
         ms = ModelServer()
         shadows = ms.registry.get_shadows("Tokyo", 24)
         variants = {s.variant for s in shadows}
-        assert "xgb_base" in variants  # re-enabled as shadow
+        assert "xgb_base" in variants
         assert "xgb_cqr" in variants
+
+    def test_d2_shadow_includes_xgb_base(self):
+        from v2.model_server import ModelServer
+
+        ms = ModelServer()
+        shadows = ms.registry.get_shadows("Tokyo", 48)
+        variants = {s.variant for s in shadows}
+        assert "xgb_base" in variants
 
     def test_shadow_predict_fn_getattr_matches_signal_engine_pattern(self):
         """Signal engine does getattr(model_server, scfg.predict_fn) — verify it works."""
@@ -291,7 +319,7 @@ class TestModelServerConformalShadows:
 
         ms = ModelServer()
         for city in ["NYC", "Tokyo"]:
-            for lead in [0, 24]:
+            for lead in [0, 24, 48]:
                 shadows = ms.registry.get_shadows(city, lead)
                 for scfg in shadows:
                     fn = getattr(ms, scfg.predict_fn, None)

@@ -7,6 +7,33 @@ from scripts.agents import code_audit, health_ops, integration_test
 from trading import data_api, positions
 
 
+def _create_live_scope_funnel_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE v2_signals (id INTEGER PRIMARY KEY, ts TEXT, city TEXT, market_date TEXT, lead_hours INTEGER, bucket TEXT, side TEXT, signal_source TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE v2_signal_blocks (id INTEGER PRIMARY KEY, ts TEXT, city TEXT, market_date TEXT, lead_hours INTEGER, bucket TEXT, side TEXT, reason TEXT, signal_source TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, signal_id INTEGER, ts TEXT, created_at TEXT, city TEXT, market_date TEXT, bucket TEXT, side TEXT, status TEXT, reject_reason TEXT, order_action TEXT, mode TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE v2_positions (id INTEGER PRIMARY KEY, order_id INTEGER, city TEXT, market_date TEXT, bucket TEXT, side TEXT, status TEXT, created_at TEXT)"
+    )
+
+
+def _create_lotto_gap_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE v2_signals (id INTEGER PRIMARY KEY, ts TEXT, city TEXT, market_date TEXT, lead_hours INTEGER, bucket TEXT, side TEXT, signal_source TEXT, mkt_prob REAL)"
+    )
+    conn.execute(
+        "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, signal_id INTEGER, ts TEXT, created_at TEXT, city TEXT, market_date TEXT, bucket TEXT, side TEXT, price REAL, status TEXT, reject_reason TEXT, order_action TEXT, mode TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE v2_positions (id INTEGER PRIMARY KEY, order_id INTEGER, city TEXT, market_date TEXT, bucket TEXT, side TEXT, status TEXT, created_at TEXT)"
+    )
+
+
 def test_integration_test_ops_conn_uses_trading_tier():
     conn = sqlite3.connect(":memory:")
     try:
@@ -183,6 +210,7 @@ def test_validate_v2_execution_treats_filled_tp_exit_sell_as_non_orphan(tmp_path
     db_path = tmp_path / "trading.db"
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
     try:
         conn.execute(
             "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, ts TEXT, city TEXT, market_date TEXT, bucket TEXT, side TEXT, status TEXT, order_action TEXT, exit_reason TEXT, source_position_id INTEGER)"
@@ -191,10 +219,12 @@ def test_validate_v2_execution_treats_filled_tp_exit_sell_as_non_orphan(tmp_path
             "CREATE TABLE v2_positions (id INTEGER PRIMARY KEY, order_id INTEGER, city TEXT, market_date TEXT, bucket TEXT, side TEXT, created_at TEXT)"
         )
         conn.execute(
-            "INSERT INTO v2_positions (id, order_id, city, market_date, bucket, side, created_at) VALUES (101, 1, 'Singapore', '2026-04-21', '30°C', 'YES', '2026-04-20T10:00:00+00:00')"
+            "INSERT INTO v2_positions (id, order_id, city, market_date, bucket, side, created_at) VALUES (101, 1, 'Singapore', '2026-04-21', '30°C', 'YES', ?) ",
+            (now,),
         )
         conn.execute(
-            "INSERT INTO v2_orders (id, ts, city, market_date, bucket, side, status, order_action, exit_reason, source_position_id) VALUES (2, '2026-04-20T11:16:14+00:00', 'Singapore', '2026-04-21', '30°C', 'YES', 'filled', 'SELL', 'tp_trailing', 101)"
+            "INSERT INTO v2_orders (id, ts, city, market_date, bucket, side, status, order_action, exit_reason, source_position_id) VALUES (2, ?, 'Singapore', '2026-04-21', '30°C', 'YES', 'filled', 'SELL', 'tp_trailing', 101)",
+            (now,),
         )
         conn.commit()
 
@@ -210,6 +240,7 @@ def test_validate_v2_execution_flags_exit_sell_without_source_position(tmp_path)
     db_path = tmp_path / "trading.db"
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
     try:
         conn.execute(
             "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, ts TEXT, city TEXT, market_date TEXT, bucket TEXT, side TEXT, status TEXT, order_action TEXT, exit_reason TEXT, source_position_id INTEGER)"
@@ -218,7 +249,8 @@ def test_validate_v2_execution_flags_exit_sell_without_source_position(tmp_path)
             "CREATE TABLE v2_positions (id INTEGER PRIMARY KEY, order_id INTEGER, city TEXT, market_date TEXT, bucket TEXT, side TEXT, created_at TEXT)"
         )
         conn.execute(
-            "INSERT INTO v2_orders (id, ts, city, market_date, bucket, side, status, order_action, exit_reason, source_position_id) VALUES (2, '2026-04-20T11:16:14+00:00', 'Singapore', '2026-04-21', '30°C', 'YES', 'filled', 'SELL', 'tp_trailing', 999)"
+            "INSERT INTO v2_orders (id, ts, city, market_date, bucket, side, status, order_action, exit_reason, source_position_id) VALUES (2, ?, 'Singapore', '2026-04-21', '30°C', 'YES', 'filled', 'SELL', 'tp_trailing', 999)",
+            (now,),
         )
         conn.commit()
 
@@ -229,3 +261,227 @@ def test_validate_v2_execution_flags_exit_sell_without_source_position(tmp_path)
     assert entry_orphans == []
     assert len(exit_orphans) == 1
     assert exit_orphans[0]["id"] == 2
+
+
+def test_collect_live_scope_funnel_classifies_live_scope_events(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_live_scope_funnel_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signal_blocks (ts, city, market_date, lead_hours, bucket, side, reason, signal_source) VALUES (?, 'Singapore', '2026-04-21', 24, '30°C', 'YES', 'panel_gap_hard_block', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Singapore', '2026-04-21', 24, '31°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (2, ?, 'Singapore', '2026-04-21', 24, '32°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (3, ?, 'Singapore', '2026-04-21', 24, '33°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (4, ?, 'Singapore', '2026-04-21', 24, '34°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (5, ?, 'Tokyo', '2026-04-21', 48, '35°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 2, ?, ?, 'Singapore', '2026-04-21', '32°C', 'YES', 'rejected', 'trade_disabled', NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (11, 3, ?, ?, 'Singapore', '2026-04-21', '33°C', 'YES', 'cancelled', NULL, NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (12, 4, ?, ?, 'Singapore', '2026-04-21', '34°C', 'YES', 'filled', NULL, NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (100, 12, 'Singapore', '2026-04-21', '34°C', 'YES', 'open', ?)",
+            (now,),
+        )
+        conn.commit()
+
+        with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_CITIES", {"Singapore"}):
+            with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36):
+                summary = validate_v2_execution.collect_live_scope_funnel(conn, 24)
+    finally:
+        conn.close()
+
+    assert summary["emitted_total"] == 5
+    assert summary["emitted_live_scope"] == 4
+    assert summary["emitted_outside_live_scope"] == 1
+    assert summary["blocked_live_scope"] == 1
+    assert summary["candidate_live_events"] == 5
+    assert summary["block_reasons"] == [("panel_gap_hard_block", 1)]
+    assert summary["reject_reasons"] == [("trade_disabled", 1)]
+    assert summary["outcomes"] == {
+        "emitted_no_order": 1,
+        "oms_rejected": 1,
+        "order_cancelled": 1,
+        "live_order_active": 0,
+        "filled_no_position": 0,
+        "position_opened": 1,
+    }
+
+
+def test_collect_live_scope_funnel_prefers_position_opened_over_cancelled_history(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_live_scope_funnel_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Singapore', '2026-04-21', 24, '34°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 1, ?, ?, 'Singapore', '2026-04-21', '34°C', 'YES', 'cancelled', NULL, NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (11, 1, ?, ?, 'Singapore', '2026-04-21', '34°C', 'YES', 'filled', NULL, NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (100, 11, 'Singapore', '2026-04-21', '34°C', 'YES', 'open', ?)",
+            (now,),
+        )
+        conn.commit()
+
+        with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_CITIES", {"Singapore"}):
+            with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36):
+                summary = validate_v2_execution.collect_live_scope_funnel(conn, 24)
+    finally:
+        conn.close()
+
+    assert summary["candidate_live_events"] == 1
+    assert summary["blocked_live_scope"] == 0
+    assert summary["reject_reasons"] == []
+    assert summary["outcomes"]["position_opened"] == 1
+    assert summary["outcomes"]["order_cancelled"] == 0
+
+
+def test_collect_live_scope_funnel_groups_reject_reasons(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_live_scope_funnel_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Singapore', '2026-04-21', 24, '31°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (2, ?, 'Singapore', '2026-04-21', 24, '32°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (3, ?, 'Singapore', '2026-04-21', 24, '33°C', 'YES', 'ols')",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 1, ?, ?, 'Singapore', '2026-04-21', '31°C', 'YES', 'rejected', 'trade_disabled', NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (11, 2, ?, ?, 'Singapore', '2026-04-21', '32°C', 'YES', 'rejected', 'duplicate_order_exists', NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (12, 3, ?, ?, 'Singapore', '2026-04-21', '33°C', 'YES', 'rejected', 'trade_disabled', NULL, 'live')",
+            (now, now),
+        )
+        conn.commit()
+
+        with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_CITIES", {"Singapore"}):
+            with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36):
+                summary = validate_v2_execution.collect_live_scope_funnel(conn, 24)
+    finally:
+        conn.close()
+
+    assert summary["outcomes"]["oms_rejected"] == 3
+    assert summary["reject_reasons"] == [
+        ("trade_disabled", 2),
+        ("duplicate_order_exists", 1),
+    ]
+
+
+def test_collect_lotto_dry_live_gap_reports_dry_only_keys(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_lotto_gap_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Singapore', '2026-04-22', 24, '32°C', 'YES', 'ols', 0.05)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (2, ?, 'Singapore', '2026-04-22', 24, '33°C', 'YES', 'xgb', 0.06)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 1, ?, ?, 'Singapore', '2026-04-22', '32°C', 'YES', 0.06, 'filled', NULL, NULL, 'dry')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (11, 2, ?, ?, 'Singapore', '2026-04-22', '33°C', 'YES', 0.07, 'filled', NULL, NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (100, 10, 'Singapore', '2026-04-22', '32°C', 'YES', 'open', ?)",
+            (now,),
+        )
+        conn.commit()
+
+        summary = validate_v2_execution.collect_lotto_dry_live_gap(conn, 24)
+    finally:
+        conn.close()
+
+    assert summary["signals_by_source"] == {"ols": 1, "xgb": 1}
+    assert summary["fired_by_mode"] == {"dry": 1, "live": 1}
+    assert summary["opened_by_mode"] == {"dry": 1, "live": 0}
+    assert summary["dry_live_fire_ratio"] == 1.0
+    assert summary["dry_live_open_ratio"] == 0.0
+    assert summary["dry_only_keys"] == [("Singapore", "2026-04-22", "32°C", "YES", 1)]
+
+
+def test_collect_lotto_dry_live_gap_uses_signal_prob_fallback(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_lotto_gap_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Tokyo', '2026-04-22', 24, '31°C', 'NO', 'ols', 0.95)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 1, ?, ?, 'Tokyo', '2026-04-22', '31°C', 'NO', NULL, 'rejected', 'trade_disabled', NULL, 'live')",
+            (now, now),
+        )
+        conn.commit()
+
+        summary = validate_v2_execution.collect_lotto_dry_live_gap(conn, 24)
+    finally:
+        conn.close()
+
+    assert summary["fired_by_mode"] == {"dry": 0, "live": 1}
+    assert summary["opened_by_mode"] == {"dry": 0, "live": 0}
+    assert summary["dry_live_fire_ratio"] is None
+    assert summary["dry_only_keys"] == []

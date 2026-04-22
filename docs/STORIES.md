@@ -1176,11 +1176,38 @@ Status: done
 - Shenzhen `>=32°C` YES exposed the real TP issue: live batch fallback was still using Redis `pm:market` snapshot `yes_price`, while real-time live TP correctly uses executable YES `best_bid`. Snapshot prices crossed 4x activation; executable bid never did.
 - Fix shipped Apr 20: `PositionManager.check_trailing_exits()` is now dry-only. Live TP arming/exits are owned by `ExitMonitor`'s bid-based path. V2 was restarted again and rolled cleanly from `16100` to `23470`; post-fix `health_check --post-restart` GO, `story23_daily_validation` PASS, `reconcile_live --fills` PASS, and `post_restart_gate` still showed only the pre-existing committed-cash WARN.
 - Apr 20 TP audit follow-through: `v2_tp_events` now feeds both `scripts.story23_daily_validation` and `scripts.post_restart_gate`. The daily validator writes a compact markdown artifact to `reports/story23_tp_audit_YYYYMMDD.md`, and the restart gate now surfaces the same YES TP audit counts/details directly instead of relying only on coarse SELL-chain counts.
-- Apr 21 filter-governance follow-up: refreshed `reports/shadow_filter_review_20260421_003901.md` / `.csv` supersedes the Apr 20 checkpoint note. Current review read: `xgb_disagree` -> `PROMOTE`, `edge_15pct` -> `DROP`, `no_70_85c` -> `KEEP_SHADOW`, `cqr_caution` -> `INSUFFICIENT_DATA`.
+- Apr 21 filter-governance follow-up: refreshed `reports/shadow_filter_review_20260421_211916.md` supersedes the Apr 20 checkpoint note. Current review read: `xgb_disagree` -> `PROMOTE`, `edge_15pct` -> `DROP`, `no_70_85c` -> `KEEP_SHADOW`, `cqr_caution` -> `INSUFFICIENT_DATA`.
 - Apr 21 runtime filter follow-through: `v2/signal_engine.py` now matches that refreshed review. `xgb_disagree` stays active, while `edge_15pct` has been removed from live runtime gating.
-- Apr 21 governance package follow-up: `scripts/build_apr22_governance_package.py` generated `reports/apr22_governance_package_20260421_003931.md` / `.json`. Joint replay still needs work (`PF 1.19`, without-top-10 `-$1179.94`) and alpha decay stays `KEEP_HOLD_BASELINE`.
-- Apr 21 live-city review follow-up: `scripts/build_live_city_roster_review.py` generated `reports/live_city_roster_review_20260421_004609.md` / `.json` and recommended a single one-for-one swap: Toronto replaces Milan at 5%. No broader churn cleared the bar.
+- Apr 21 governance package follow-up: `scripts/build_apr22_governance_package.py` generated `reports/apr22_governance_package_20260421_211939.md` / `.json`. Joint replay still needs work (`PF 1.16`, without-top-10 `-$1360.46`) and alpha decay stays `KEEP_HOLD_BASELINE`.
+- Apr 21 live-city review follow-up: `scripts/build_live_city_roster_review.py` generated `reports/live_city_roster_review_20260421_212001.md` / `.json` and recommends `Seoul -> Wellington` at 6% from the latest dry/live composite evidence.
+- Apr 22 governance follow-up: that `Seoul -> Wellington` recommendation is tracked as pending, not auto-applied. Runtime remains the on-disk `v2/config.py` roster until an explicit live-roster governance cutover is approved.
 - Apr 21 runtime follow-through: V2 restarted again after the filter/runtime alignment; launchd rolled PID `14152` -> `27980`, exactly one `v2.main` process remained, the first immediate health check warmed from WARN to GO on the next pass, the execution / collector / Story 23 validators stayed green, and `post_restart_gate` passed after the matched-window signal-volume and weather-DB-backed obs-freshness fixes removed the prior false WARNs.
+
+---
+
+## Story 25: Live-Scope Funnel Instrumentation
+Status: done
+
+As the live execution team, I want the execution validator to classify live-scope signal events into pre-OMS and post-OMS funnel buckets so that profit leaks can be traced before changing routing policy.
+
+Acceptance criteria:
+- [x] `scripts.validate_v2_execution` reports live-scope emitted signals, outside-live-scope emissions, and pre-OMS blocked live events
+- [x] Live-scope emitted signals are classified into mutually exclusive post-OMS buckets: silent no-order, rejected, cancelled, active, filled-without-position, position-opened
+- [x] Regression tests cover baseline classification and precedence when one signal produces multiple orders
+- [x] Daily operating workflow uses the new funnel section for profit-leak triage
+
+Error handling:
+- Missing live city whitelist data → fall back to lead-only filter rather than crash
+- Mixed ISO timestamp formats (`T`, `Z`, `+00:00`) → normalize before SQLite comparisons
+- Signals with fills but no positions → report explicitly as `filled_no_position`, not as success
+
+### Chunks:
+- [x] Chunk 1: Add live-scope funnel helper + validator section in `scripts/validate_v2_execution.py` — verified
+- [x] Chunk 2: Add focused regression coverage in `tests/test_split_db_ops_scripts.py` — verified
+- [x] Chunk 3: Use live DB output to decide whether the next work item is gating telemetry or routing policy — live output chose gating telemetry first; validator now prints reject-reason breakdowns and the post-restart runbook uses the funnel for daily triage
+
+E2e tests: focused validator pytest passing; live DB smoke run completed; follow-up OMS reject attribution tests passing
+Docs updated: yes
 
 **Write-order invariant**: Trainer persists SQLite first, then Redis, then emits `model_refit` event. This ordering is required for the parity check to work correctly during hot-reload.
 

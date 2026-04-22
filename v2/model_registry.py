@@ -28,7 +28,6 @@ _INTL_CITIES: set[str] = set()
 
 def _init_city_sets():
     """Populate US/INTL city sets from config.CITIES."""
-    global _US_CITIES, _INTL_CITIES
     for city_name, city_cfg in config.CITIES.items():
         if city_cfg.get("temperature_unit") == "celsius":
             _INTL_CITIES.add(city_name)
@@ -70,61 +69,42 @@ class ModelConfig:
         return False
 
 
-# ── Default registry entries (reproduce current Strategy G routing) ──────
+# ── Default registry entries (Apr 21 governed posture) ──────────────────
 
 _DEFAULT_ENTRIES: list[ModelConfig] = [
-    # US: OLS primary for all leads
+    # OLS is the primary signal source across D-0/D-1/D-2.
+    # D-2 remains research-only because signal_engine suppresses OMS dispatch
+    # for lead_hours > 24 even when a primary is available.
     ModelConfig(
         name="ols",
         variant="ols_base",
         region="US",
-        leads=[0, 24],
+        leads=[0, 24, 48],
         role="primary",
         predict_fn="predict",
     ),
-    # US: XGB shadow for all leads
+    # XGB stays shadow-only across the research leads.
     ModelConfig(
         name="xgb",
         variant="xgb_base",
         region="US",
-        leads=[0, 24],
+        leads=[0, 24, 48],
         role="shadow",
         predict_fn="predict_xgb",
     ),
-    # INTL D-0: XGB primary
-    ModelConfig(
-        name="xgb",
-        variant="xgb_base",
-        region="INTL",
-        leads=[0],
-        role="primary",
-        predict_fn="predict_xgb",
-    ),
-    # INTL D-0: OLS shadow
     ModelConfig(
         name="ols",
         variant="ols_base",
         region="INTL",
-        leads=[0],
-        role="shadow",
-        predict_fn="predict",
-    ),
-    # INTL D-1: OLS primary (XGB D-1 PF 0.57 — not trusted)
-    ModelConfig(
-        name="ols",
-        variant="ols_base",
-        region="INTL",
-        leads=[24],
+        leads=[0, 24, 48],
         role="primary",
         predict_fn="predict",
     ),
-    # INTL D-1: XGB shadow (was disabled — PF 0.57 pre-seasonal.
-    # Re-enabled as shadow Apr 5 to collect post-seasonal data. Evaluate Apr 13.)
     ModelConfig(
         name="xgb",
         variant="xgb_base",
         region="INTL",
-        leads=[24],
+        leads=[0, 24, 48],
         role="shadow",
         predict_fn="predict_xgb",
     ),
@@ -133,7 +113,7 @@ _DEFAULT_ENTRIES: list[ModelConfig] = [
         name="ols",
         variant="ols_nws",
         region="US",
-        leads=[0, 24],
+        leads=[0, 24, 48],
         role="disabled",  # Enabled when Kalshi signal engine is built (K4)
         predict_fn="predict",
         exchange="kalshi",
@@ -142,7 +122,7 @@ _DEFAULT_ENTRIES: list[ModelConfig] = [
         name="xgb",
         variant="xgb_nws",
         region="US",
-        leads=[0, 24],
+        leads=[0, 24, 48],
         role="disabled",
         predict_fn="predict_xgb",
         exchange="kalshi",
@@ -157,7 +137,7 @@ class ModelRegistry:
         registry = ModelRegistry()  # loads defaults
         primary = registry.get_primary("NYC", 0)       # → ModelConfig(ols_base)
         shadows = registry.get_shadows("NYC", 0)        # → [ModelConfig(xgb_base)]
-        shadows = registry.get_shadows("Tokyo", 24)      # → [] (xgb disabled)
+        shadows = registry.get_shadows("Tokyo", 24)      # → [ModelConfig(xgb_base)]
     """
 
     def __init__(self, entries: list[ModelConfig] | None = None):
@@ -167,9 +147,9 @@ class ModelRegistry:
     def entries(self) -> list[ModelConfig]:
         return list(self._entries)
 
-    def add(self, config: ModelConfig):
+    def add(self, entry: ModelConfig):
         """Add a model config to the registry."""
-        self._entries.append(config)
+        self._entries.append(entry)
 
     def remove(self, variant: str):
         """Remove all entries with the given variant name."""

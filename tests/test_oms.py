@@ -198,6 +198,94 @@ class TestDryModeSafety:
         # C2: status is 'new' immediately (fire-and-forget hasn't completed yet)
         assert result["mode"] == "live"
 
+    def test_trade_disabled_persists_rejected_order(self):
+        """Live signals blocked by trade_enabled should leave a rejected audit row."""
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 3,
+            "city": "Singapore",
+            "market_date": "2099-01-03",
+            "bucket": f"test_trade_disabled_{uuid.uuid4().hex[:6]}",
+            "side": "YES",
+            "price": 0.08,
+            "size_usd": 5.0,
+            "edge": 0.11,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 9,
+            "hours_to_peak": 6.0,
+            "clob_token_id": "token_trade_disabled",
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=False),
+                patch.object(oms, "_insert_order", return_value=111) as mock_insert,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_insert.assert_called_once()
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == "trade_disabled"
+
+    def test_duplicate_signal_persists_rejected_order(self):
+        """Live signals blocked by dedup should leave a rejected audit row."""
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 4,
+            "city": "Singapore",
+            "market_date": "2099-01-03",
+            "bucket": f"test_duplicate_{uuid.uuid4().hex[:6]}",
+            "side": "YES",
+            "price": 0.08,
+            "size_usd": 5.0,
+            "edge": 0.11,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 9,
+            "hours_to_peak": 6.0,
+            "clob_token_id": "token_duplicate",
+            "_oms_skip_reason": "duplicate_order_exists",
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=True),
+                patch.object(oms, "_is_duplicate", return_value=True),
+                patch.object(oms, "_insert_order", return_value=222) as mock_insert,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_insert.assert_called_once()
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == "duplicate_order_exists"
+
 
 # ── Order Revalidation ─────────────────────────────────────
 
@@ -454,6 +542,7 @@ class TestMinimumOrderHandling:
 
         rejected = mock_insert.call_args.args[0]
         assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == "below_min_shares"
         assert rejected["shares"] == pytest.approx(3.125)
         assert rejected["size_usd"] == pytest.approx(2.50)
 
@@ -549,6 +638,7 @@ class TestMinimumOrderHandling:
 
         rejected = mock_insert.call_args.args[0]
         assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == "below_min_shares"
         assert rejected["shares"] == pytest.approx(9.0)
 
 

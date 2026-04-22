@@ -4,6 +4,22 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-22] — Live Funnel Docs + Report Canonicalization
+
+### Live execution diagnostics
+- `scripts/validate_v2_execution.py`: live-scope funnel output is now documented as the default daily triage lens (emitted/no-order, OMS rejected, cancelled, active, filled-no-position, position-opened), including top reject-reason breakdowns.
+- `v2/oms.py`: reject attribution persistence (`reject_reason`) is now part of the documented runtime behavior for previously silent skips (notably trade-enabled and dedup paths).
+
+### Report assessment and docs cleanup
+- Assessed the latest Apr 22 governance artifacts and normalized docs to the canonical files currently on disk:
+  - `reports/apr22_governance_package_20260421_211939.{md,json}`
+  - `reports/shadow_filter_review_20260421_211916.md`
+  - `reports/live_city_roster_review_20260421_212001.{md,json}`
+- Current assessment call remains unchanged on strategy posture: joint replay is still `NEEDS_WORK`, alpha decay remains `KEEP_HOLD_BASELINE`, `xgb_disagree` remains promoted, and `edge_15pct` remains dropped.
+- The latest roster review artifact recommends `Seoul -> Wellington` at 6%, but this is not auto-applied; runtime remains the on-disk `v2/config.py` roster until an explicit governance cutover.
+
+---
+
 ## [2026-04-21] — Apr 22 Governance Package + Live-City Roster Review
 
 ### Runtime alignment follow-through
@@ -15,13 +31,13 @@ All notable changes to the Polymarket Weather Trading system.
 ### Governance package
 - `scripts/joint_replay.py`: exposed structured replay helpers so joint replay results can feed other governance tooling without scraping CLI output.
 - `scripts/build_apr22_governance_package.py`: new reproducible builder that composes P6a, the refreshed shadow-filter review, joint replay, alpha-decay summary, and segment kill/scale guidance into markdown + JSON artifacts.
-- Generated `reports/apr22_governance_package_20260421_003931.md` and `reports/apr22_governance_package_20260421_003931.json`. Current governance read: joint replay still `NEEDS_WORK` (`PF 1.19`, without-top-10 `-$1179.94`) and alpha decay remains `KEEP_HOLD_BASELINE`.
+- Generated `reports/apr22_governance_package_20260421_211939.md` and `reports/apr22_governance_package_20260421_211939.json`. Current governance read: joint replay still `NEEDS_WORK` (`PF 1.16`, without-top-10 `-$1360.46`) and alpha decay remains `KEEP_HOLD_BASELINE`.
 - `tests/test_apr22_governance_package.py`: added focused regression coverage for the governance action helpers.
 
 ### Live-city roster review
 - `scripts/build_live_city_roster_review.py`: new reproducible city-review artifact builder that joins post-epoch dry/live metrics with `city_tier_state` and the governance package, then applies conservative replacement rules.
-- Generated `reports/live_city_roster_review_20260421_004609.md` and `reports/live_city_roster_review_20260421_004609.json`. Review outcome: targeted `Milan -> Toronto` swap at the same 5% allocation; no broader churn cleared the bar.
-- `v2/config.py`: default live roster now replaces Milan with Toronto at 5%.
+- Generated `reports/live_city_roster_review_20260421_212001.md` and `reports/live_city_roster_review_20260421_212001.json`. Latest review outcome recommends `Seoul -> Wellington` at 6%, with no broader churn.
+- `v2/config.py`: runtime roster remains the approved Toronto-for-Milan cutover until a separate governance decision applies any new swap recommendation.
 - `tests/test_live_city_roster_review.py` and `tests/test_v2_config.py`: added coverage for the conservative swap logic and the updated runtime config.
 
 ### Runtime rollout
