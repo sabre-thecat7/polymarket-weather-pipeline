@@ -34,6 +34,15 @@ def _create_lotto_gap_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+def _create_xgb_shadow_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE v2_signals (id INTEGER PRIMARY KEY, ts TEXT, city TEXT, market_date TEXT, lead_hours INTEGER, bucket TEXT, side TEXT, signal_source TEXT, xgb_confirmed INTEGER, xgb_disagree INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE v2_signal_blocks (id INTEGER PRIMARY KEY, ts TEXT, city TEXT, market_date TEXT, lead_hours INTEGER, bucket TEXT, side TEXT, reason TEXT, signal_source TEXT)"
+    )
+
+
 def test_integration_test_ops_conn_uses_trading_tier():
     conn = sqlite3.connect(":memory:")
     try:
@@ -485,3 +494,214 @@ def test_collect_lotto_dry_live_gap_uses_signal_prob_fallback(tmp_path):
     assert summary["opened_by_mode"] == {"dry": 0, "live": 0}
     assert summary["dry_live_fire_ratio"] is None
     assert summary["dry_only_keys"] == []
+
+
+def test_collect_dry_live_segment_gap_summarizes_signal_level_outcomes(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_lotto_gap_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Singapore', '2026-04-22', 24, '32°C', 'YES', 'ols', 0.08)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (2, ?, 'Singapore', '2026-04-22', 24, '33°C', 'NO', 'ols', 0.55)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (3, ?, 'Singapore', '2026-04-22', 24, '34°C', 'NO', 'ols', 0.20)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 1, ?, ?, 'Singapore', '2026-04-22', '32°C', 'YES', 0.08, 'filled', NULL, NULL, 'dry')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (100, 10, 'Singapore', '2026-04-22', '32°C', 'YES', 'open', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (11, 2, ?, ?, 'Singapore', '2026-04-22', '33°C', 'NO', 0.45, 'filled', NULL, NULL, 'dry')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (101, 11, 'Singapore', '2026-04-22', '33°C', 'NO', 'open', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (12, 2, ?, ?, 'Singapore', '2026-04-22', '33°C', 'NO', 0.46, 'rejected', 'trade_disabled', NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (13, 3, ?, ?, 'Singapore', '2026-04-22', '34°C', 'NO', 0.80, 'filled', NULL, NULL, 'dry')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (102, 13, 'Singapore', '2026-04-22', '34°C', 'NO', 'open', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (14, 3, ?, ?, 'Singapore', '2026-04-22', '34°C', 'NO', 0.81, 'filled', NULL, NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (103, 14, 'Singapore', '2026-04-22', '34°C', 'NO', 'open', ?)",
+            (now,),
+        )
+        conn.commit()
+
+        with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_CITIES", {"Singapore"}):
+            with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36):
+                summary = validate_v2_execution.collect_dry_live_segment_gap(conn, 24)
+    finally:
+        conn.close()
+
+    segments = {(row["lead_hours"], row["side"], row["tier"]): row for row in summary["segments"]}
+
+    yes_lotto = segments[(24, "YES", "lotto")]
+    assert yes_lotto["signal_count"] == 1
+    assert yes_lotto["dry_ordered_signals"] == 1
+    assert yes_lotto["live_ordered_signals"] == 0
+    assert yes_lotto["dry_opened_signals"] == 1
+    assert yes_lotto["live_opened_signals"] == 0
+    assert yes_lotto["dry_only_ordered_signals"] == 1
+    assert yes_lotto["live_dry_order_ratio"] == 0.0
+
+    no_core = segments[(24, "NO", "core")]
+    assert no_core["signal_count"] == 1
+    assert no_core["dry_ordered_signals"] == 1
+    assert no_core["live_ordered_signals"] == 1
+    assert no_core["live_rejected_signals"] == 1
+    assert no_core["live_opened_signals"] == 0
+    assert no_core["live_dry_order_ratio"] == 1.0
+    assert no_core["live_dry_open_ratio"] == 0.0
+    assert no_core["reject_reasons"] == [{"reason": "trade_disabled", "count": 1}]
+
+    no_expensive = segments[(24, "NO", "expensive")]
+    assert no_expensive["signal_count"] == 1
+    assert no_expensive["dry_ordered_signals"] == 1
+    assert no_expensive["live_ordered_signals"] == 1
+    assert no_expensive["live_opened_signals"] == 1
+    assert no_expensive["live_dry_open_ratio"] == 1.0
+    assert no_expensive["reject_reasons"] == []
+
+    assert summary["dry_only_keys"] == [("Singapore", "2026-04-22", "32°C", "YES", 24, "lotto")]
+
+
+def test_collect_dry_live_segment_gap_groups_segment_reject_reasons(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_lotto_gap_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Singapore', '2026-04-22', 24, '33°C', 'NO', 'ols', 0.55)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (2, ?, 'Singapore', '2026-04-22', 24, '34°C', 'NO', 'ols', 0.58)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (3, ?, 'Singapore', '2026-04-22', 24, '35°C', 'NO', 'ols', 0.52)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 1, ?, ?, 'Singapore', '2026-04-22', '33°C', 'NO', 0.45, 'rejected', 'trade_disabled', NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (11, 2, ?, ?, 'Singapore', '2026-04-22', '34°C', 'NO', 0.42, 'rejected', 'duplicate_order_exists', NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (12, 3, ?, ?, 'Singapore', '2026-04-22', '35°C', 'NO', 0.47, 'rejected', 'trade_disabled', NULL, 'live')",
+            (now, now),
+        )
+        conn.commit()
+
+        with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_CITIES", {"Singapore"}):
+            with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36):
+                summary = validate_v2_execution.collect_dry_live_segment_gap(conn, 24)
+    finally:
+        conn.close()
+
+    segments = {(row["lead_hours"], row["side"], row["tier"]): row for row in summary["segments"]}
+
+    no_core = segments[(24, "NO", "core")]
+    assert no_core["live_rejected_signals"] == 3
+    assert no_core["reject_reasons"] == [
+        {"reason": "trade_disabled", "count": 2},
+        {"reason": "duplicate_order_exists", "count": 1},
+    ]
+
+
+def test_collect_xgb_shadow_coverage_summarizes_leads_and_dedupes_block_keys(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_xgb_shadow_tables(conn)
+        conn.executemany(
+            "INSERT INTO v2_signals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, now, "Singapore", "2026-04-22", 0, "32°C", "YES", "ols", None, None),
+                (2, now, "Singapore", "2026-04-22", 24, "33°C", "NO", "ols", 1, 0),
+                (3, now, "Singapore", "2026-04-22", 24, "33°C", "NO", "xgb", None, None),
+                (4, now, "Seoul", "2026-04-22", 24, "34°C", "NO", "ols", 0, 1),
+                (5, now, "Seoul", "2026-04-22", 24, "34°C", "NO", "xgb", None, None),
+                (6, now, "Singapore", "2026-04-23", 48, "35°C", "YES", "ols", None, None),
+                (7, now, "Singapore", "2026-04-23", 48, "35°C", "YES", "xgb", None, None),
+                (8, now, "Singapore", "2026-04-23", 48, "36°C", "NO", "xgb", None, None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO v2_signal_blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, now, "Seoul", "2026-04-22", 24, "34°C", "NO", "xgb_disagree", "ols"),
+                (2, now, "Seoul", "2026-04-22", 24, "34°C", "NO", "xgb_disagree", "ols"),
+                (3, now, "Singapore", "2026-04-22", 24, "33°C", "NO", "xgb_disagree_shadow", "ols"),
+                (4, now, "Singapore", "2026-04-23", 48, "36°C", "NO", "xgb_disagree", "ols"),
+            ],
+        )
+        conn.commit()
+
+        summary = validate_v2_execution.collect_xgb_shadow_coverage(conn, 48)
+    finally:
+        conn.close()
+
+    leads = {row["lead_hours"]: row for row in summary["leads"]}
+
+    d0 = leads[0]
+    assert d0["lead_label"] == "D-0"
+    assert d0["ols_signal_keys"] == 1
+    assert d0["xgb_signal_keys"] == 0
+    assert d0["matched_signal_keys"] == 0
+    assert d0["ols_without_xgb_keys"] == 1
+    assert d0["shadow_coverage_ratio"] == 0.0
+
+    d1 = leads[24]
+    assert d1["ols_signal_keys"] == 2
+    assert d1["xgb_signal_keys"] == 2
+    assert d1["matched_signal_keys"] == 2
+    assert d1["ols_without_xgb_keys"] == 0
+    assert d1["xgb_confirmed_keys"] == 1
+    assert d1["xgb_disagree_state_keys"] == 1
+    assert d1["active_block_keys"] == 1
+    assert d1["mis_scoped_active_block_keys"] == 0
+    assert d1["shadow_candidate_keys"] == 1
+
+    d2 = leads[48]
+    assert d2["ols_signal_keys"] == 1
+    assert d2["xgb_signal_keys"] == 2
+    assert d2["matched_signal_keys"] == 1
+    assert d2["xgb_only_signal_keys"] == 1
+    assert d2["active_block_keys"] == 0
+    assert d2["mis_scoped_active_block_keys"] == 1
+
+    assert summary["missing_shadow_keys"] == [(0, "Singapore", "2026-04-22", "32°C", "YES")]

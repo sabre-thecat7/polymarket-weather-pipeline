@@ -21,6 +21,46 @@ log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 
 
+def _select_recovery_order(conn, condition_id: str):
+    """Pick the safest order record to backfill a missing live position.
+
+    Prefer orders with recorded fill evidence, then terminal filled/partial rows.
+    Ignore newer rejected/cancelled attempts with no fills.
+    """
+    row = conn.execute(
+        """
+        WITH fill_summary AS (
+            SELECT order_id, COALESCE(MAX(cumulative_filled), 0) AS cumulative_filled
+            FROM v2_fills
+            GROUP BY order_id
+        )
+        SELECT o.id, o.city, o.market_date, o.bucket, o.side, o.price, o.shares,
+               o.edge, o.signal_source, o.condition_id, o.clob_token_id,
+               o.lead_hours, o.status, o.created_at,
+               COALESCE(f.cumulative_filled, 0) AS cumulative_filled
+        FROM v2_orders o
+        LEFT JOIN fill_summary f ON f.order_id = o.id
+        WHERE o.mode = 'live' AND o.condition_id = ?
+        ORDER BY
+            CASE
+                WHEN COALESCE(f.cumulative_filled, 0) > 0 THEN 0
+                WHEN o.status = 'filled' THEN 1
+                WHEN o.status = 'partial' THEN 2
+                ELSE 3
+            END,
+            o.created_at DESC
+        LIMIT 1
+        """,
+        [condition_id],
+    ).fetchone()
+    if not row:
+        return None
+
+    if float(row[14] or 0.0) <= 0 and row[12] not in ("filled", "partial"):
+        return None
+    return row
+
+
 def reconcile(fix: bool = False):
     api = DataAPIClient()
     conn = get_conn("trading")
@@ -31,28 +71,48 @@ def reconcile(fix: bool = False):
     pm_open = [p for p in pm_positions if float(p.get("size", 0)) > 0 and not p.get("redeemable")]
 
     # Get all open live positions from our DB
-    db_positions = conn.execute(
-        "SELECT p.order_id, p.city, p.market_date, p.bucket, p.side, o.condition_id "
+    db_rows = conn.execute(
+        "SELECT p.order_id, p.city, p.market_date, p.bucket, p.side, p.status, o.condition_id "
         "FROM v2_positions p JOIN v2_orders o ON o.id = p.order_id "
-        "WHERE p.status = 'open' AND p.mode = 'live'"
+        "WHERE p.mode = 'live'"
     ).fetchall()
+    db_positions = [r for r in db_rows if r["status"] == "open"]
     db_conditions = {r["condition_id"] for r in db_positions if r["condition_id"]}
+    tracked_conditions = {r["condition_id"] for r in db_rows if r["condition_id"]}
 
     # Find mismatches
     missing = []
+    tracked_closed = []
     for p in pm_open:
         cid = p.get("conditionId", "")
-        if cid and cid not in db_conditions:
+        if cid and cid not in db_conditions and cid in tracked_conditions:
+            tracked_closed.append(p)
+        elif cid and cid not in db_conditions:
             missing.append(p)
 
-    matched = len(pm_open) - len(missing)
+    matched = len(pm_open) - len(missing) - len(tracked_closed)
     print(f"Polymarket open positions: {len(pm_open)}")
     print(f"DB live positions: {len(db_positions)}")
     print(f"Matched: {matched}")
+    print(f"Tracked but closed in DB: {len(tracked_closed)}")
     print(f"Missing from DB: {len(missing)}")
 
+    if tracked_closed:
+        print("\nTracked in DB but currently closed locally:")
+        print(f"{'Title':50s} {'Side':4s} {'Size':>6s} {'Value':>8s}")
+        print("-" * 75)
+        for p in tracked_closed:
+            title = p.get("title", "")[:50]
+            outcome = p.get("outcome", "?")
+            size = float(p.get("size", 0))
+            val = float(p.get("currentValue", 0))
+            print(f"{title:50s} {outcome:4s} {size:6.1f} ${val:7.2f}")
+
     if not missing:
-        print("\nAll positions in sync.")
+        if tracked_closed:
+            print("\nNo untracked live positions to create.")
+        else:
+            print("\nAll positions in sync.")
         conn.close()
         return
 
@@ -79,17 +139,10 @@ def reconcile(fix: bool = False):
     for p in missing:
         cid = p.get("conditionId", "")
         # Find matching order in v2_orders
-        order = conn.execute(
-            "SELECT id, city, market_date, bucket, side, price, edge, signal_source, "
-            "condition_id, clob_token_id, lead_hours "
-            "FROM v2_orders WHERE mode = 'live' AND condition_id = ? "
-            "ORDER BY created_at DESC LIMIT 1",
-            [cid],
-        ).fetchone()
+        order = _select_recovery_order(conn, cid)
 
         if not order:
-            # Try matching by title parsing
-            log.warning("No matching order for condition %s — skip", cid[:20])
+            log.warning("No fill-backed order for condition %s — skip", cid[:20])
             continue
 
         avg_price = float(p.get("avgPrice", order["price"]))
@@ -124,12 +177,16 @@ def reconcile(fix: bool = False):
 
         pos_id = pm.create_position(order_dict)
         if pos_id:
-            # Only mark filled AFTER position created successfully
-            conn.execute(
-                "UPDATE v2_orders SET status = 'filled' WHERE id = ? AND status != 'filled'",
-                [order["id"]],
-            )
-            conn.commit()
+            if order["status"] in {"new", "sent", "acked"}:
+                target_status = "filled"
+                order_shares = float(order["shares"] or 0.0)
+                if order_shares > 0 and size < order_shares - 1e-6:
+                    target_status = "partial"
+                conn.execute(
+                    "UPDATE v2_orders SET status = ? WHERE id = ?",
+                    [target_status, order["id"]],
+                )
+                conn.commit()
             print(f"  Created position #{pos_id} for {order['city']} {order['bucket']}")
             created += 1
         else:

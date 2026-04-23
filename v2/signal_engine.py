@@ -2501,6 +2501,26 @@ class SignalEngine:
         if not blocked_rows:
             return
 
+        normalized_rows = []
+        normalized_xgb_disagree = False
+        for blocked_row in blocked_rows:
+            reason = blocked_row.get("reason")
+            if reason == "xgb_disagree" and lead_hours != 24:
+                normalized_row = dict(blocked_row)
+                normalized_row["reason"] = "xgb_disagree_shadow"
+                normalized_rows.append(normalized_row)
+                normalized_xgb_disagree = True
+            else:
+                normalized_rows.append(blocked_row)
+
+        if normalized_xgb_disagree:
+            log.warning(
+                "Normalizing mis-scoped xgb_disagree telemetry to shadow: %s %s lead=%s",
+                city,
+                target_date,
+                lead_hours,
+            )
+
         ts = datetime.now(timezone.utc).isoformat()
         rows = [
             (
@@ -2523,7 +2543,7 @@ class SignalEngine:
                 panel_gap,
                 br.get("xgb_prob"),
             )
-            for br in blocked_rows
+            for br in normalized_rows
         ]
 
         def _write_blocks():

@@ -123,6 +123,62 @@
                     <div id="spark-losscap-val" class="text-white mt-1"></div>
                 </div>
             </div>
+            <div class="mt-4 p-3 rounded border" style="background:#0d1117; border-color:#252547;">
+                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-2">
+                    <div>
+                        <div class="text-slate-300 font-bold text-xs">Dry vs Live Sleeve Gap</div>
+                        <div class="text-[11px] text-slate-500">Live-scope signals with per-segment reject reasons. Default lookback: 48h.</div>
+                    </div>
+                    <div id="ops-segment-meta" class="text-[11px] text-slate-500">Loading...</div>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-xs">
+                        <thead class="text-slate-500">
+                            <tr class="border-b border-dark-700">
+                                <th class="text-left p-2">Segment</th>
+                                <th class="text-right p-2">Signals</th>
+                                <th class="text-right p-2">Orders</th>
+                                <th class="text-right p-2">Opens</th>
+                                <th class="text-right p-2">Rej</th>
+                                <th class="text-left p-2">Top Reject Reasons</th>
+                                <th class="text-right p-2">Dry-only</th>
+                            </tr>
+                        </thead>
+                        <tbody id="ops-segment-body"></tbody>
+                    </table>
+                </div>
+                <div id="ops-segment-empty" class="hidden text-xs text-slate-500 mt-2">No live-scope segment data in the current lookback.</div>
+                <div id="ops-segment-dry-only" class="text-[11px] text-slate-500 mt-3"></div>
+            </div>
+            <div class="mt-4 p-3 rounded border" style="background:#0d1117; border-color:#252547;">
+                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-2">
+                    <div>
+                        <div class="text-slate-300 font-bold text-xs">XGB Shadow Coverage</div>
+                        <div class="text-[11px] text-slate-500">OLS vs XGB shadow coverage by lead, with disagreement telemetry. Default lookback: 7d.</div>
+                    </div>
+                    <div id="ops-xgb-meta" class="text-[11px] text-slate-500">Loading...</div>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-xs">
+                        <thead class="text-slate-500">
+                            <tr class="border-b border-dark-700">
+                                <th class="text-left p-2">Lead</th>
+                                <th class="text-right p-2">OLS</th>
+                                <th class="text-right p-2">XGB</th>
+                                <th class="text-right p-2">Coverage</th>
+                                <th class="text-right p-2">Conf</th>
+                                <th class="text-right p-2">Disag</th>
+                                <th class="text-right p-2">LiveBlk</th>
+                                <th class="text-right p-2">ScopeErr</th>
+                                <th class="text-right p-2">Shadow</th>
+                            </tr>
+                        </thead>
+                        <tbody id="ops-xgb-body"></tbody>
+                    </table>
+                </div>
+                <div id="ops-xgb-empty" class="hidden text-xs text-slate-500 mt-2">No XGB shadow coverage data in the current lookback.</div>
+                <div id="ops-xgb-missing" class="text-[11px] text-slate-500 mt-3"></div>
+            </div>
         </div>
     </div>
 
@@ -539,6 +595,24 @@
 
     function fmtPct(n) { return n !== null ? `${n > 0 ? '+' : ''}${n.toFixed(1)}%` : '—'; }
     function pnlClass(n) { return n > 0 ? 'positive' : n < 0 ? 'negative' : 'neutral'; }
+    function escapeHtml(text) {
+        return String(text ?? '').replace(/[&<>"']/g, ch => ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;'
+        }[ch]));
+    }
+    function ratioClass(n) {
+        if (n === null || n === undefined) return 'text-slate-500';
+        if (n >= 0.8) return 'text-green-400';
+        if (n >= 0.5) return 'text-yellow-300';
+        return 'text-red-400';
+    }
+    function ratioText(n) {
+        return n === null || n === undefined ? '—' : `${(n * 100).toFixed(0)}%`;
+    }
 
     // Sort state
     let tradeSortCol = 'total_pnl';
@@ -1695,7 +1769,7 @@
         }
     }
 
-    function refreshAll() { refresh(); loadHealth(); loadOpsMetrics(); }
+    function refreshAll() { refresh(); loadHealth(); loadOpsMetrics(); loadOpsAlerts(); loadOpsSegmentGap(); loadOpsXgbShadow(); }
 
     // ── Live Health Check ─────────────────────────────────────
     async function loadHealth() {
@@ -1808,15 +1882,138 @@
         } catch(e) { /* ops alerts not yet populated */ }
     }
 
+    async function loadOpsSegmentGap() {
+        const body = document.getElementById('ops-segment-body');
+        const empty = document.getElementById('ops-segment-empty');
+        const meta = document.getElementById('ops-segment-meta');
+        const dryOnly = document.getElementById('ops-segment-dry-only');
+        try {
+            const r = await fetch('/api/ops-segment-gap?hours=48');
+            const payload = await r.json();
+            const segments = payload.segments || [];
+            const dryOnlyKeys = payload.dry_only_keys || [];
+
+            meta.textContent = `${segments.length} segments | ${dryOnlyKeys.length} dry-only keys | ${payload.hours || 48}h`;
+
+            if (!segments.length) {
+                body.innerHTML = '';
+                empty.classList.remove('hidden');
+                dryOnly.textContent = 'No dry-only live-scope keys in lookback.';
+                return;
+            }
+
+            empty.classList.add('hidden');
+            body.innerHTML = segments.slice(0, 8).map(seg => {
+                const rejectReasons = (seg.reject_reasons || []).slice(0, 2).map(reason =>
+                    `${escapeHtml(reason.reason)} x${reason.count}`
+                ).join('<br>') || '<span class="text-slate-600">—</span>';
+                const orderRatio = ratioText(seg.live_dry_order_ratio);
+                const openRatio = ratioText(seg.live_dry_open_ratio);
+                const orderClass = ratioClass(seg.live_dry_order_ratio);
+                const openClass = ratioClass(seg.live_dry_open_ratio);
+                const rowAccent = (seg.dry_only_ordered_signals || 0) > 0 || (seg.dry_only_opened_signals || 0) > 0
+                    ? 'border-l-2 border-red-500'
+                    : '';
+                return `<tr class="table-row border-b border-dark-700 ${rowAccent}">
+                    <td class="p-2 text-left">
+                        <div class="font-medium text-slate-200">${escapeHtml(seg.lead_label)} ${escapeHtml(seg.side)} ${escapeHtml(seg.tier)}</div>
+                    </td>
+                    <td class="p-2 text-right font-mono">${seg.signal_count}</td>
+                    <td class="p-2 text-right font-mono">
+                        <div>${seg.dry_ordered_signals}->${seg.live_ordered_signals}</div>
+                        <div class="${orderClass}">${orderRatio}</div>
+                    </td>
+                    <td class="p-2 text-right font-mono">
+                        <div>${seg.dry_opened_signals}->${seg.live_opened_signals}</div>
+                        <div class="${openClass}">${openRatio}</div>
+                    </td>
+                    <td class="p-2 text-right font-mono text-red-400">${seg.live_rejected_signals || 0}</td>
+                    <td class="p-2 text-left text-slate-300">${rejectReasons}</td>
+                    <td class="p-2 text-right font-mono ${rowAccent ? 'text-red-400' : 'text-slate-400'}">${seg.dry_only_ordered_signals || 0}/${seg.dry_only_opened_signals || 0}</td>
+                </tr>`;
+            }).join('');
+
+            dryOnly.innerHTML = dryOnlyKeys.length
+                ? `Top dry-only keys: ${dryOnlyKeys.slice(0, 3).map(key =>
+                    `${escapeHtml(key.lead_label)} ${escapeHtml(key.side)} ${escapeHtml(key.tier)} ${escapeHtml(key.city)} ${escapeHtml(key.market_date)} ${escapeHtml(key.bucket)}`
+                ).join(' | ')}`
+                : 'No dry-only live-scope keys in lookback.';
+        } catch(e) {
+            body.innerHTML = '';
+            empty.classList.remove('hidden');
+            meta.textContent = 'Segment gap unavailable';
+            dryOnly.textContent = 'Segment gap monitor unavailable.';
+        }
+    }
+
+    async function loadOpsXgbShadow() {
+        const body = document.getElementById('ops-xgb-body');
+        const empty = document.getElementById('ops-xgb-empty');
+        const meta = document.getElementById('ops-xgb-meta');
+        const missing = document.getElementById('ops-xgb-missing');
+        try {
+            const r = await fetch('/api/ops-xgb-shadow?hours=168');
+            const payload = await r.json();
+            const leads = payload.leads || [];
+            const missingKeys = payload.missing_shadow_keys || [];
+            const scopeErrors = leads.reduce((total, lead) => total + (lead.mis_scoped_active_block_keys || 0), 0);
+
+            meta.textContent = `${leads.length} leads | ${missingKeys.length} OLS keys without XGB | ${scopeErrors} scope errors | ${payload.hours || 168}h`;
+
+            if (!leads.length) {
+                body.innerHTML = '';
+                empty.classList.remove('hidden');
+                missing.textContent = 'No missing XGB shadow keys in lookback.';
+                return;
+            }
+
+            empty.classList.add('hidden');
+            body.innerHTML = leads.map(lead => {
+                const coverage = ratioText(lead.shadow_coverage_ratio);
+                const coverageClass = ratioClass(lead.shadow_coverage_ratio);
+                const missingClass = (lead.ols_without_xgb_keys || 0) > 0 ? 'text-red-400' : 'text-slate-400';
+                return `<tr class="table-row border-b border-dark-700">
+                    <td class="p-2 text-left">
+                        <div class="font-medium text-slate-200">${escapeHtml(lead.lead_label)}</div>
+                        <div class="text-[11px] ${missingClass}">missing ${lead.ols_without_xgb_keys || 0}</div>
+                    </td>
+                    <td class="p-2 text-right font-mono">${lead.ols_signal_keys || 0}</td>
+                    <td class="p-2 text-right font-mono">${lead.xgb_signal_keys || 0}</td>
+                    <td class="p-2 text-right font-mono ${coverageClass}">${coverage}</td>
+                    <td class="p-2 text-right font-mono text-green-400">${lead.xgb_confirmed_keys || 0}</td>
+                    <td class="p-2 text-right font-mono text-yellow-300">${lead.xgb_disagree_state_keys || 0}</td>
+                    <td class="p-2 text-right font-mono text-red-400">${lead.active_block_keys || 0}</td>
+                    <td class="p-2 text-right font-mono text-orange-300">${lead.mis_scoped_active_block_keys || 0}</td>
+                    <td class="p-2 text-right font-mono text-sky-300">${lead.shadow_candidate_keys || 0}</td>
+                </tr>`;
+            }).join('');
+
+            missing.innerHTML = missingKeys.length
+                ? `Top OLS keys without XGB shadow: ${missingKeys.slice(0, 3).map(key =>
+                    `${escapeHtml(key.lead_label)} ${escapeHtml(key.side)} ${escapeHtml(key.city)} ${escapeHtml(key.market_date)} ${escapeHtml(key.bucket)}`
+                ).join(' | ')}`
+                : 'No OLS keys missing XGB shadow in lookback.';
+        } catch(e) {
+            body.innerHTML = '';
+            empty.classList.remove('hidden');
+            meta.textContent = 'XGB shadow coverage unavailable';
+            missing.textContent = 'XGB shadow monitor unavailable.';
+        }
+    }
+
     // Initial load + auto-refresh every 30s
     refresh();
     loadHealth();
     loadOpsMetrics();
     loadOpsAlerts();
+    loadOpsSegmentGap();
+    loadOpsXgbShadow();
     setInterval(refresh, 30000);
     setInterval(loadHealth, 30000);
     setInterval(loadOpsMetrics, 60000);  // OPS metrics refresh every 60s
     setInterval(loadOpsAlerts, 30000);
+    setInterval(loadOpsSegmentGap, 60000);
+    setInterval(loadOpsXgbShadow, 60000);
     </script>
 </body>
 </html>

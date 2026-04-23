@@ -22,6 +22,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
 from db_router import get_conn
+from scripts.validate_v2_execution import (
+    collect_dry_live_segment_gap,
+    collect_xgb_shadow_coverage,
+)
 from split_db_reads import get_wu_latest_date
 from v2 import config as v2cfg
 
@@ -80,6 +84,57 @@ def _get_redis():
     import redis
 
     return redis.Redis.from_url(v2cfg.REDIS_URL, decode_responses=True)
+
+
+def _serialize_segment_gap_summary(segment_summary: dict[str, object]) -> dict[str, object]:
+    segments = []
+    for segment in segment_summary.get("segments", []):
+        item = dict(segment)
+        item["reject_reasons"] = [dict(reason) for reason in segment.get("reject_reasons", [])]
+        segments.append(item)
+
+    dry_only_keys = []
+    for city, market_date, bucket, side, lead_hours, tier in segment_summary.get(
+        "dry_only_keys", []
+    ):
+        dry_only_keys.append(
+            {
+                "city": city,
+                "market_date": market_date,
+                "bucket": bucket,
+                "side": side,
+                "lead_hours": lead_hours,
+                "lead_label": f"D-{lead_hours // 24}"
+                if lead_hours in (0, 24, 48)
+                else f"{lead_hours}h",
+                "tier": tier,
+            }
+        )
+
+    return {"segments": segments, "dry_only_keys": dry_only_keys}
+
+
+def _serialize_xgb_shadow_summary(shadow_summary: dict[str, object]) -> dict[str, object]:
+    leads = [dict(lead) for lead in shadow_summary.get("leads", [])]
+
+    missing_shadow_keys = []
+    for lead_hours, city, market_date, bucket, side in shadow_summary.get(
+        "missing_shadow_keys", []
+    ):
+        missing_shadow_keys.append(
+            {
+                "city": city,
+                "market_date": market_date,
+                "bucket": bucket,
+                "side": side,
+                "lead_hours": lead_hours,
+                "lead_label": f"D-{lead_hours // 24}"
+                if lead_hours in (0, 24, 48)
+                else f"{lead_hours}h",
+            }
+        )
+
+    return {"leads": leads, "missing_shadow_keys": missing_shadow_keys}
 
 
 # ── Endpoints ─────────────────────────────────────────────────
@@ -2200,6 +2255,54 @@ async def ops_alerts():
         return [dict(zip(cols, r)) for r in rows]
     except Exception:
         return []
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.get("/api/ops-segment-gap")
+async def ops_segment_gap(hours: int = 48):
+    """Live-scope dry-vs-live sleeve conversion gaps for daily monitoring."""
+    hours = min(max(hours, 1), 168)
+    conn = None
+    try:
+        conn = _get_db()
+        payload = _serialize_segment_gap_summary(collect_dry_live_segment_gap(conn, hours))
+        payload["hours"] = hours
+        payload["generated_at"] = datetime.now(timezone.utc).isoformat()
+        return payload
+    except (sqlite3.Error, TypeError, ValueError):
+        log.exception("ops-segment-gap endpoint failed")
+        return {
+            "hours": hours,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "segments": [],
+            "dry_only_keys": [],
+        }
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.get("/api/ops-xgb-shadow")
+async def ops_xgb_shadow(hours: int = 168):
+    """Recent XGB shadow coverage and disagreement-key visibility by lead."""
+    hours = min(max(hours, 1), 168)
+    conn = None
+    try:
+        conn = _get_db()
+        payload = _serialize_xgb_shadow_summary(collect_xgb_shadow_coverage(conn, hours))
+        payload["hours"] = hours
+        payload["generated_at"] = datetime.now(timezone.utc).isoformat()
+        return payload
+    except (sqlite3.Error, TypeError, ValueError):
+        log.exception("ops-xgb-shadow endpoint failed")
+        return {
+            "hours": hours,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "leads": [],
+            "missing_shadow_keys": [],
+        }
     finally:
         if conn:
             conn.close()

@@ -77,6 +77,83 @@ def _create_budget_tables(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _create_segment_gap_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE v2_signals (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            city TEXT,
+            market_date TEXT,
+            lead_hours INTEGER,
+            bucket TEXT,
+            side TEXT,
+            signal_source TEXT,
+            mkt_prob REAL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            signal_id INTEGER,
+            ts TEXT,
+            created_at TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            status TEXT,
+            reject_reason TEXT,
+            order_action TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            status TEXT,
+            created_at TEXT
+        )"""
+    )
+    conn.commit()
+
+
+def _create_xgb_shadow_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE v2_signals (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            city TEXT,
+            market_date TEXT,
+            lead_hours INTEGER,
+            bucket TEXT,
+            side TEXT,
+            signal_source TEXT,
+            xgb_confirmed INTEGER,
+            xgb_disagree INTEGER
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_signal_blocks (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            city TEXT,
+            market_date TEXT,
+            lead_hours INTEGER,
+            bucket TEXT,
+            side TEXT,
+            reason TEXT,
+            signal_source TEXT
+        )"""
+    )
+    conn.commit()
+
+
 def test_story18_signal_rows_include_diagnostics_fields():
     from v2.signal_engine import SignalEngine
 
@@ -617,3 +694,137 @@ def test_positions_exposes_tp_note_fields_for_open_positions():
     assert row["tp_take_pct"] == pytest.approx(0.75)
     assert row["tp_activation_price"] == pytest.approx(0.12)
     assert row["tp_activated"] is False
+
+
+def test_ops_segment_gap_exposes_segment_reject_reasons_and_dry_only_keys():
+    import dashboard_v2_api
+    from scripts import validate_v2_execution
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    with tempfile.TemporaryDirectory() as d:
+        trading_db = f"{d}/trading.db"
+
+        conn = sqlite3.connect(trading_db)
+        conn.row_factory = sqlite3.Row
+        _create_segment_gap_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Singapore', '2026-04-22', 24, '32°C', 'YES', 'ols', 0.08)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (2, ?, 'Singapore', '2026-04-22', 24, '33°C', 'NO', 'ols', 0.55)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 1, ?, ?, 'Singapore', '2026-04-22', '32°C', 'YES', 0.08, 'filled', NULL, NULL, 'dry')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (100, 10, 'Singapore', '2026-04-22', '32°C', 'YES', 'open', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (11, 2, ?, ?, 'Singapore', '2026-04-22', '33°C', 'NO', 0.45, 'filled', NULL, NULL, 'dry')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_positions VALUES (101, 11, 'Singapore', '2026-04-22', '33°C', 'NO', 'open', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (12, 2, ?, ?, 'Singapore', '2026-04-22', '33°C', 'NO', 0.46, 'rejected', 'trade_disabled', NULL, 'live')",
+            (now, now),
+        )
+        conn.commit()
+        conn.close()
+
+        def _get_trading():
+            test_conn = sqlite3.connect(trading_db)
+            test_conn.row_factory = sqlite3.Row
+            return test_conn
+
+        with (
+            patch("dashboard_v2_api._get_db", side_effect=_get_trading),
+            patch.object(validate_v2_execution.v2cfg, "V2_LIVE_CITIES", {"Singapore"}),
+            patch.object(validate_v2_execution.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36),
+        ):
+            payload = _run(dashboard_v2_api.ops_segment_gap(hours=24))
+
+    assert payload["hours"] == 24
+    segments = {(row["lead_hours"], row["side"], row["tier"]): row for row in payload["segments"]}
+    assert segments[(24, "NO", "core")]["reject_reasons"] == [
+        {"reason": "trade_disabled", "count": 1}
+    ]
+    assert payload["dry_only_keys"] == [
+        {
+            "city": "Singapore",
+            "market_date": "2026-04-22",
+            "bucket": "32°C",
+            "side": "YES",
+            "lead_hours": 24,
+            "lead_label": "D-1",
+            "tier": "lotto",
+        }
+    ]
+
+
+def test_ops_xgb_shadow_exposes_lead_coverage_and_missing_keys():
+    import dashboard_v2_api
+
+    with tempfile.NamedTemporaryFile(suffix=".db") as handle:
+        trading_db = handle.name
+        conn = sqlite3.connect(trading_db)
+        now = datetime.now(timezone.utc).isoformat()
+        _create_xgb_shadow_tables(conn)
+        conn.executemany(
+            "INSERT INTO v2_signals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, now, "Singapore", "2026-04-22", 0, "32°C", "YES", "ols", None, None),
+                (2, now, "Singapore", "2026-04-22", 24, "33°C", "NO", "ols", 1, 0),
+                (3, now, "Singapore", "2026-04-22", 24, "33°C", "NO", "xgb", None, None),
+                (4, now, "Seoul", "2026-04-22", 24, "34°C", "NO", "ols", 0, 1),
+                (5, now, "Seoul", "2026-04-22", 24, "34°C", "NO", "xgb", None, None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO v2_signal_blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, now, "Seoul", "2026-04-22", 24, "34°C", "NO", "xgb_disagree", "ols"),
+                (2, now, "Singapore", "2026-04-22", 24, "33°C", "NO", "xgb_disagree_shadow", "ols"),
+                (3, now, "Singapore", "2026-04-23", 48, "35°C", "YES", "xgb_disagree", "ols"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        def _get_trading():
+            test_conn = sqlite3.connect(trading_db)
+            test_conn.row_factory = sqlite3.Row
+            return test_conn
+
+        with patch("dashboard_v2_api._get_db", side_effect=_get_trading):
+            payload = _run(dashboard_v2_api.ops_xgb_shadow(hours=48))
+
+    assert payload["hours"] == 48
+    leads = {row["lead_hours"]: row for row in payload["leads"]}
+    assert leads[0]["ols_signal_keys"] == 1
+    assert leads[0]["xgb_signal_keys"] == 0
+    assert leads[0]["ols_without_xgb_keys"] == 1
+    assert leads[24]["matched_signal_keys"] == 2
+    assert leads[24]["xgb_confirmed_keys"] == 1
+    assert leads[24]["xgb_disagree_state_keys"] == 1
+    assert leads[24]["active_block_keys"] == 1
+    assert leads[24]["mis_scoped_active_block_keys"] == 0
+    assert leads[24]["shadow_candidate_keys"] == 1
+    assert leads[48]["mis_scoped_active_block_keys"] == 1
+    assert payload["missing_shadow_keys"] == [
+        {
+            "city": "Singapore",
+            "market_date": "2026-04-22",
+            "bucket": "32°C",
+            "side": "YES",
+            "lead_hours": 0,
+            "lead_label": "D-0",
+        }
+    ]

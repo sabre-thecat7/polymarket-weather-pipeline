@@ -1,8 +1,8 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: batch
 Started: 2026-04-11
-Last updated: 2026-04-21
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Apr 20 governance follow-up: P6a scorecard automation shipped and US D-1 NO now has a persisted shadow telemetry lane (`us_d1_no_shadow`) loaded in runtime without changing live routing. Apr 21 governance follow-up: the Apr 22 governance package and live-city roster review are shipped, Toronto replaced Milan at 5%, and the latest V2 restart rolled PID `51463` -> `14152`. `health_check --post-restart` is GO; `post_restart_gate` still warns on ops-metrics drift, low signal volume, and stale Redis live-obs keys.
+Last updated: 2026-04-23
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Apr 20 governance follow-up: P6a scorecard automation shipped and US D-1 NO now has a persisted shadow telemetry lane (`us_d1_no_shadow`) loaded in runtime without changing live routing. Apr 21 governance follow-up: the Apr 22 governance package and live-city roster review are shipped, Toronto replaced Milan at 5%, and the latest V2 restart rolled PID `51463` -> `14152`. Apr 22 Story 23 follow-up: Story 23 is formally signed off. Apr 22 roster follow-up: hold the current 15-city live roster unchanged; `Wellington` remains the first replacement candidate for `Seoul`, but the latest trainer-cycle artifact keeps `Wellington` `audit_failed` (`behavior_panel_gap_p95`) while `Seoul` remains `published`, so the swap stays gated pending audit clearance or an explicit override. Apr 22 observability follow-through: section 7 now includes per-segment reject reasons, section 8 now reports XGB shadow coverage by lead, and the dashboard System Health panel exposes `/api/ops-segment-gap` plus `/api/ops-xgb-shadow` for the daily sleeve-gap and XGB additive-value watch. Apr 23 XGB follow-through: section 8 now splits non-D1 `ScopeErr` anomalies from true D-1 live blocks, `docs/XGB_RECURRING_ANALYTICS.md` defines the recurring governance loop, the refreshed all-lead artifact (`reports/xgb_ols_post_epoch_20260423_043217.md`) adds explicit D-0/D-1/D-2 shadow monitoring to the comparison section, and the V2 service was restarted through launchd (PID `73033` -> `50366`) so fresh post-restart rows are back to D-1-only. `health_check --post-restart` is GO; Apr 23 live-integrity follow-through reduced `committed_live_gap_usdc` to `-0.55`, `post_restart_gate` now passes `ops_metrics_snapshot`, and the remaining WARN is Story 23 daily validation only.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
@@ -577,6 +577,12 @@ Implementation notes (2026-04-15):
 - Current live 10 actual live cohort: 60 resolved trades, -$44.22, PF 0.71. The current live book is therefore a city-set / sizing problem, not evidence that the whole post-epoch strategy is dead.
 - Recommended next live set: Taipei, Istanbul, Shenzhen, Singapore, Wuhan, Sao Paulo, Ankara, Seoul with 15/15/15/12.5/12.5/10/10/10 sizing; Dallas and NYC move out of live and into shadow-only posture.
 - Follow-through code is now on disk in `v2/config.py`, and focused validation passed in `tests/test_v2_config.py`.
+
+Governance follow-up (2026-04-22):
+- The executable live roster remains the current 15-city INTL book from the Apr 21 roster review; no Apr 22 city swap is approved.
+- `Toronto` replacing `Milan` at 5% stands.
+- `Wellington` is still the first replacement candidate for `Seoul` on roster economics, but the latest trainer-cycle report retains `Wellington` as `audit_failed` (`behavior_panel_gap_p95`) while `Seoul` remains `published`.
+- Decision rule: keep `Seoul` live for now; flip `Seoul -> Wellington` only if Wellington clears the trainer-cycle audit or governance explicitly accepts an override plus runtime cutover.
 
 E2e tests: not applicable (analysis / decision story)
 Docs updated: yes
@@ -1178,6 +1184,7 @@ Status: done
 - Apr 20 TP audit follow-through: `v2_tp_events` now feeds both `scripts.story23_daily_validation` and `scripts.post_restart_gate`. The daily validator writes a compact markdown artifact to `reports/story23_tp_audit_YYYYMMDD.md`, and the restart gate now surfaces the same YES TP audit counts/details directly instead of relying only on coarse SELL-chain counts.
 - Apr 21 filter-governance follow-up: refreshed `reports/shadow_filter_review_20260421_211916.md` supersedes the Apr 20 checkpoint note. Current review read: `xgb_disagree` -> `PROMOTE`, `edge_15pct` -> `DROP`, `no_70_85c` -> `KEEP_SHADOW`, `cqr_caution` -> `INSUFFICIENT_DATA`.
 - Apr 21 runtime filter follow-through: `v2/signal_engine.py` now matches that refreshed review. `xgb_disagree` stays active, while `edge_15pct` has been removed from live runtime gating.
+- Apr 22 cleanup follow-through: the temporary `com.polymarket.story23-validation.plist` launchd job has been removed. `scripts.story23_daily_validation` stays available for ad-hoc post-reset and spot-check use.
 - Apr 21 governance package follow-up: `scripts/build_apr22_governance_package.py` generated `reports/apr22_governance_package_20260421_211939.md` / `.json`. Joint replay still needs work (`PF 1.16`, without-top-10 `-$1360.46`) and alpha decay stays `KEEP_HOLD_BASELINE`.
 - Apr 21 live-city review follow-up: `scripts/build_live_city_roster_review.py` generated `reports/live_city_roster_review_20260421_212001.md` / `.json` and recommends `Seoul -> Wellington` at 6% from the latest dry/live composite evidence.
 - Apr 22 governance follow-up: that `Seoul -> Wellington` recommendation is tracked as pending, not auto-applied. Runtime remains the on-disk `v2/config.py` roster until an explicit live-roster governance cutover is approved.

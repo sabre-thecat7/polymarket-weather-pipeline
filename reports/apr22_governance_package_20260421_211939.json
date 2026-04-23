@@ -1,0 +1,516 @@
+{
+  "report_date": "2026-04-21",
+  "epoch": "2026-04-07",
+  "p6a_markdown": "reports/p6a_region_lead_side_scorecard_20260421.md",
+  "p6a_csv": "reports/p6a_region_lead_side_scorecard_20260421.csv",
+  "shadow_markdown": "reports/shadow_filter_review_20260421_211916.md",
+  "shadow_csv": "reports/shadow_filter_review_20260421_211916.csv",
+  "joint_replay": {
+    "total_positions": 2720,
+    "sleeves": [
+      {
+        "sleeve": "D-1 NO cheap-mid",
+        "count": 233,
+        "pnl": 255.08,
+        "pf": 1.1561602742661239,
+        "wr": 65.66523605150213
+      },
+      {
+        "sleeve": "D-1 NO exp(60-70c)",
+        "count": 547,
+        "pnl": -186.3,
+        "pf": 0.9488162908707276,
+        "wr": 65.81352833638026
+      },
+      {
+        "sleeve": "D-1 NO extreme(85c+)",
+        "count": 263,
+        "pnl": 95.47,
+        "pf": 1.2368512454103404,
+        "wr": 92.77566539923954
+      },
+      {
+        "sleeve": "D-1 NO vexp(70-85c)",
+        "count": 1147,
+        "pnl": 305.84000000000003,
+        "pf": 1.05933651900441,
+        "wr": 78.46556233653008
+      },
+      {
+        "sleeve": "D-1 YES cheap",
+        "count": 187,
+        "pnl": 81.77999999999999,
+        "pf": 1.0408869334799888,
+        "wr": 29.411764705882355
+      },
+      {
+        "sleeve": "D-1 YES lotto",
+        "count": 299,
+        "pnl": 2337.91,
+        "pf": 1.7602489602268478,
+        "wr": 10.702341137123746
+      },
+      {
+        "sleeve": "D-1 YES mid+",
+        "count": 44,
+        "pnl": -227.15999999999997,
+        "pf": 0.6270808024427882,
+        "wr": 40.909090909090914
+      }
+    ],
+    "overall": {
+      "pnl": 2662.62,
+      "pf": 1.1612226819342462,
+      "dates_positive": 16,
+      "dates_total": 29
+    },
+    "without_top": {
+      "5": -257.05999999999995,
+      "10": -1360.46,
+      "20": -2814.7799999999997
+    },
+    "post_epoch": {
+      "positions": 1234,
+      "pnl": 2031.4500000000003,
+      "dates_positive": 7,
+      "dates_total": 15
+    },
+    "checks": {
+      "overall_pf_ge_1_40": false,
+      "without_top_10_positive": false,
+      "dates_positive_ge_50pct": true,
+      "all_pass": false
+    },
+    "per_date": [
+      {
+        "market_date": "2026-03-24",
+        "pnl": -39.44,
+        "count": 28,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-03-25",
+        "pnl": 6.910000000000025,
+        "count": 91,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-03-26",
+        "pnl": 89.87999999999998,
+        "count": 121,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-03-27",
+        "pnl": 231.19999999999993,
+        "count": 127,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-03-28",
+        "pnl": -14.160000000000016,
+        "count": 120,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-03-29",
+        "pnl": 208.27,
+        "count": 132,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-03-30",
+        "pnl": 415.0400000000001,
+        "count": 182,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-03-31",
+        "pnl": 72.98,
+        "count": 8,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-04-01",
+        "pnl": 40.84999999999998,
+        "count": 151,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-04-02",
+        "pnl": -498.78000000000014,
+        "count": 110,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-04-03",
+        "pnl": -284.1,
+        "count": 113,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-04-04",
+        "pnl": 335.7999999999999,
+        "count": 96,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-04-05",
+        "pnl": -141.13,
+        "count": 116,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-04-07",
+        "pnl": 207.8499999999999,
+        "count": 91,
+        "post_epoch": false
+      },
+      {
+        "market_date": "2026-04-08",
+        "pnl": 365.3800000000001,
+        "count": 107,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-09",
+        "pnl": -174.46000000000004,
+        "count": 82,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-10",
+        "pnl": -33.03999999999995,
+        "count": 73,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-11",
+        "pnl": 1484.6399999999996,
+        "count": 101,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-12",
+        "pnl": 114.15,
+        "count": 56,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-13",
+        "pnl": -30.169999999999984,
+        "count": 38,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-14",
+        "pnl": -190.39000000000004,
+        "count": 58,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-15",
+        "pnl": -219.92999999999998,
+        "count": 104,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-16",
+        "pnl": -97.86999999999976,
+        "count": 175,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-17",
+        "pnl": -890.0600000000001,
+        "count": 107,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-18",
+        "pnl": -194.97000000000006,
+        "count": 77,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-19",
+        "pnl": 382.02000000000015,
+        "count": 73,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-20",
+        "pnl": 128.2,
+        "count": 106,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-21",
+        "pnl": 1359.0100000000002,
+        "count": 73,
+        "post_epoch": true
+      },
+      {
+        "market_date": "2026-04-22",
+        "pnl": 28.94,
+        "count": 4,
+        "post_epoch": true
+      }
+    ]
+  },
+  "alpha_decay": {
+    "position_count": 1325,
+    "recommendation": "KEEP_HOLD_BASELINE",
+    "overall": {
+      "hold": {
+        "n": 1227,
+        "wins": 829,
+        "wr": 67.56316218418907,
+        "pnl": 1902.98,
+        "avg": 1.550920945395273,
+        "pf": 1.1750674794249851,
+        "triggered": 0,
+        "gross_profit": 12772.96,
+        "gross_loss": -10869.98
+      },
+      "alpha_decay": {
+        "n": 1227,
+        "wins": 797,
+        "wr": 64.95517522412388,
+        "pnl": -262.49738643884865,
+        "avg": -0.21393430027616028,
+        "pf": 0.960240672371557,
+        "triggered": 1225,
+        "gross_profit": 6339.661203664245,
+        "gross_loss": -6602.158590103093
+      },
+      "delta_pnl": -2165.48,
+      "delta_pf": -0.215
+    },
+    "intl_yes_lotto": {
+      "hold": {
+        "n": 86,
+        "wins": 13,
+        "wr": 15.11627906976744,
+        "pnl": 2120.5499999999997,
+        "avg": 24.65755813953488,
+        "pf": 3.119320793939515,
+        "triggered": 0,
+        "gross_profit": 3121.13,
+        "gross_loss": -1000.58
+      },
+      "alpha_decay": {
+        "n": 86,
+        "wins": 16,
+        "wr": 18.6046511627907,
+        "pnl": 884.911526864342,
+        "avg": 10.289668917027234,
+        "pf": 2.167777941818169,
+        "triggered": 86,
+        "gross_profit": 1642.6853254399352,
+        "gross_loss": -757.7737985755933
+      },
+      "delta_pnl": -1235.64
+    },
+    "d1_no_expensive": {
+      "hold": {
+        "n": 1053,
+        "wins": 797,
+        "wr": 75.68850902184235,
+        "pnl": 195.80000000000004,
+        "avg": 0.18594491927825266,
+        "pf": 1.0245376323064623,
+        "triggered": 0,
+        "gross_profit": 8175.38,
+        "gross_loss": -7979.58
+      },
+      "alpha_decay": {
+        "n": 1053,
+        "wins": 762,
+        "wr": 72.36467236467237,
+        "pnl": -628.5294603500374,
+        "avg": -0.5968940744064933,
+        "pf": 0.8624286671068894,
+        "triggered": 1051,
+        "gross_profit": 3940.2236885228363,
+        "gross_loss": -4568.753148872874
+      },
+      "delta_pnl": -824.33
+    }
+  },
+  "lead_horizon": [
+    "INTL D-1 remains baseline-positive: flat PnL +42.50, PF 1.22, WR 63.1%.",
+    "US D-1 remains the weak live-relevant lead: flat PnL -3.68, PF 0.93, WR 56.7%.",
+    "US D-1 NO is still the primary suppression candidate: 220 signals across 14 dates, gate `NEGATIVE / CI OVERLAPS`.",
+    "INTL D-2 NO is still strongest in shadow, but remains research-only: flat PnL +116.94, PF 1.88."
+  ],
+  "segment_actions": [
+    {
+      "segment": "INTL D-0 YES",
+      "action": "SCALE_DOWN_OR_MONITOR",
+      "gate": "NEGATIVE / CI OVERLAPS",
+      "flat_pnl": -4.056500000000005,
+      "pf": 0.8933159756466392,
+      "signals": 354,
+      "dates": 14,
+      "execution_pnl": null,
+      "execution_pf": null
+    },
+    {
+      "segment": "INTL D-2 YES",
+      "action": "SCALE_DOWN_OR_MONITOR",
+      "gate": "NEGATIVE / CI OVERLAPS",
+      "flat_pnl": -6.569500000000005,
+      "pf": 0.7272991428156325,
+      "signals": 340,
+      "dates": 13,
+      "execution_pnl": null,
+      "execution_pf": null
+    },
+    {
+      "segment": "US D-1 NO",
+      "action": "SCALE_DOWN_OR_MONITOR",
+      "gate": "NEGATIVE / CI OVERLAPS",
+      "flat_pnl": -3.709500000000004,
+      "pf": 0.9188444162464309,
+      "signals": 220,
+      "dates": 14,
+      "execution_pnl": -277.09999999999974,
+      "execution_pf": 0.8379295218599212
+    },
+    {
+      "segment": "INTL D-0 NO",
+      "action": "SCALE_CANDIDATE",
+      "gate": "PROMOTE CANDIDATE",
+      "flat_pnl": 44.54450000000007,
+      "pf": 1.338047355240192,
+      "signals": 962,
+      "dates": 14,
+      "execution_pnl": null,
+      "execution_pf": null
+    },
+    {
+      "segment": "INTL D-1 NO",
+      "action": "SCALE_CANDIDATE",
+      "gate": "PROMOTE CANDIDATE",
+      "flat_pnl": 42.0475,
+      "pf": 1.2441229918891776,
+      "signals": 1024,
+      "dates": 14,
+      "execution_pnl": 652.6400000000004,
+      "execution_pf": 1.092829944996721
+    },
+    {
+      "segment": "INTL D-2 NO",
+      "action": "SHADOW_PROMOTE_ONLY",
+      "gate": "PROMOTE CANDIDATE",
+      "flat_pnl": 116.93549999999992,
+      "pf": 1.8765385364976057,
+      "signals": 1220,
+      "dates": 13,
+      "execution_pnl": null,
+      "execution_pf": null
+    },
+    {
+      "segment": "US D-2 NO",
+      "action": "SHADOW_PROMOTE_ONLY",
+      "gate": "PROMOTE CANDIDATE",
+      "flat_pnl": 14.888499999999999,
+      "pf": 1.8899282725642563,
+      "signals": 146,
+      "dates": 13,
+      "execution_pnl": null,
+      "execution_pf": null
+    }
+  ],
+  "shadow_reviews": [
+    {
+      "filter_name": "no_70_85c",
+      "decision": "KEEP_SHADOW",
+      "evidence_type": "executed_ols_no",
+      "blocked_label": "NO entry cost 70-85c",
+      "passed_label": "other executed NO",
+      "blocked": {
+        "count": 604,
+        "pnl": 363.94,
+        "pf": 1.109,
+        "win_rate": 80.8
+      },
+      "passed": {
+        "count": 538,
+        "pnl": 11.6,
+        "pf": 1.002,
+        "win_rate": 69.5
+      },
+      "p_value": 0.03674895058994377,
+      "sample_size": 1142,
+      "note": "D-1 post-epoch dry OLS NO positions; blocked group is 0.70 <= NO entry cost < 0.85."
+    },
+    {
+      "filter_name": "edge_15pct",
+      "decision": "DROP",
+      "evidence_type": "executed_d1_baseline",
+      "blocked_label": "abs(edge) > 15%",
+      "passed_label": "7-15% executed baseline",
+      "blocked": {
+        "count": 668,
+        "pnl": 90.07,
+        "pf": 1.013,
+        "win_rate": 66.8
+      },
+      "passed": {
+        "count": 656,
+        "pnl": 2127.88,
+        "pf": 1.436,
+        "win_rate": 68.4
+      },
+      "p_value": 0.9998176716307033,
+      "sample_size": 1324,
+      "note": "D-1 post-epoch dry baseline book; compares >15% edge against the 7-15% executed sweet spot."
+    },
+    {
+      "filter_name": "cqr_caution",
+      "decision": "INSUFFICIENT_DATA",
+      "evidence_type": "executed_xgb_no",
+      "blocked_label": "cqr_adjustment < 0.5",
+      "passed_label": "cqr_adjustment >= 0.5",
+      "blocked": {
+        "count": 0,
+        "pnl": 0.0,
+        "pf": null,
+        "win_rate": null
+      },
+      "passed": {
+        "count": 0,
+        "pnl": 0.0,
+        "pf": null,
+        "win_rate": null
+      },
+      "p_value": null,
+      "sample_size": 0,
+      "note": "0 executed XGB-primary NO rows in the current post-epoch D-1 sample."
+    },
+    {
+      "filter_name": "xgb_disagree",
+      "decision": "PROMOTE",
+      "evidence_type": "retrospective_replay",
+      "blocked_label": "XGB disagrees with OLS NO",
+      "passed_label": "XGB agrees with OLS NO",
+      "blocked": {
+        "count": 214,
+        "pnl": 9.4,
+        "pf": 1.008,
+        "win_rate": 80.4
+      },
+      "passed": {
+        "count": 716,
+        "pnl": 633.93,
+        "pf": 1.112,
+        "win_rate": 75.6
+      },
+      "p_value": 0.0033616640468520785,
+      "sample_size": 930,
+      "note": "Retrospective INTL OLS NO replay using current XGB models and live market buckets. Skipped 44 rows due to missing XGB, forecasts, or bucket alignment."
+    }
+  ]
+}

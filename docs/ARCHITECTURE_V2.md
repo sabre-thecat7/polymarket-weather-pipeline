@@ -1,9 +1,9 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 LIVE. 15 INTL cities. D-1 primary, D-0/D-2 shadow. Running max guard remains SHADOW-only (Pillar 1).
+> **Status**: V2 LIVE. 15 INTL cities. D-1 primary, D-0/D-2 shadow. XGB remains shadow-only across D-0/D-1/D-2 and is monitored through the execution validator's XGB shadow coverage report plus `/api/ops-xgb-shadow`. Running max guard remains SHADOW-only (Pillar 1).
 > Brier-optimal sigma (Layer 1) + isotonic calibration (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17. As of 2026-04-21, trainer persistence is side-aware and post-epoch-scoped, but the live apply path intentionally loads pooled isotonic rows only until side-aware application semantics are rebuilt.
 > Tracked TP sells are live only for INTL `yes_lotto` and `yes_edge_5_plus`; NO TP is disabled and US TP remains shadow-only.
-> **Last updated**: 2026-04-20
+> **Last updated**: 2026-04-23
 
 ---
 

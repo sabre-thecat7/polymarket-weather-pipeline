@@ -49,6 +49,48 @@ def _live_scope_clause(alias: str) -> tuple[str, list[object]]:
     return " AND ".join(clauses), params
 
 
+def _entry_price_expr(order_alias: str, signal_alias: str) -> str:
+    """Return the side-normalized entry price SQL expression."""
+    return (
+        "COALESCE("  # noqa: ISC003
+        f"{order_alias}.price, "
+        f"CASE WHEN COALESCE({order_alias}.side, {signal_alias}.side) = 'YES' THEN {signal_alias}.mkt_prob "
+        f"ELSE (1.0 - {signal_alias}.mkt_prob) END)"
+    )
+
+
+def _signal_price_expr(signal_alias: str) -> str:
+    """Return the side-normalized signal price proxy."""
+    return (
+        f"CASE WHEN {signal_alias}.side = 'YES' THEN {signal_alias}.mkt_prob "
+        f"ELSE (1.0 - {signal_alias}.mkt_prob) END"
+    )
+
+
+def _entry_tier_expr(price_expr: str) -> str:
+    """Bucket entry prices into execution-relevant tiers."""
+    return (
+        "CASE "
+        f"WHEN {price_expr} IS NULL THEN 'unknown' "
+        f"WHEN {price_expr} < 0.10 THEN 'lotto' "
+        f"WHEN {price_expr} < 0.50 THEN 'core' "
+        f"WHEN {price_expr} < 0.70 THEN 'mid' "
+        f"WHEN {price_expr} < 0.85 THEN 'expensive' "
+        "ELSE 'very_exp' END"
+    )
+
+
+def _lead_label(lead_hours: int) -> str:
+    """Render lead hours as the D-N shorthand used in reports."""
+    if lead_hours == 0:
+        return "D-0"
+    if lead_hours == 24:
+        return "D-1"
+    if lead_hours == 48:
+        return "D-2"
+    return f"{lead_hours}h"
+
+
 def collect_live_scope_funnel(conn: sqlite3.Connection, hours: int) -> dict[str, object]:
     """Classify recent live-scope signal events into pre/post-OMS funnel buckets.
 
@@ -231,9 +273,7 @@ def collect_lotto_dry_live_gap(conn: sqlite3.Connection, hours: int) -> dict[str
     lookback = f"-{hours} hours"
     order_ts = _sqlite_utc_expr("COALESCE(o.created_at, o.ts)")
     signal_ts = _sqlite_utc_expr("s.ts")
-    lotto_price_expr = (
-        "COALESCE(o.price, CASE WHEN o.side = 'YES' THEN s.mkt_prob ELSE (1.0 - s.mkt_prob) END)"
-    )
+    lotto_price_expr = _entry_price_expr("o", "s")
 
     fired_rows = conn.execute(
         f"""SELECT o.mode, COUNT(*) AS n
@@ -333,6 +373,470 @@ def collect_lotto_dry_live_gap(conn: sqlite3.Connection, hours: int) -> dict[str
             for row in dry_only_rows
         ],
     }
+
+
+def collect_dry_live_segment_gap(conn: sqlite3.Connection, hours: int) -> dict[str, object]:
+    """Summarize dry-vs-live conversion gaps for the live-scope signal set.
+
+    This keeps the denominator fixed to recent live-scope signals, then pivots dry/live
+    order and position outcomes by lead x side x entry tier so that sleeve-level gaps
+    are visible without conflating them with out-of-scope dry traffic.
+    """
+
+    lookback = f"-{hours} hours"
+    signal_ts = _sqlite_utc_expr("s.ts")
+    signal_scope_sql, signal_scope_params = _live_scope_clause("s")
+    tier_expr = _entry_tier_expr(_signal_price_expr("s"))
+
+    segment_rows = conn.execute(
+        f"""
+        WITH live_scope_signals AS (
+            SELECT
+                s.id,
+                s.city,
+                s.market_date,
+                s.bucket,
+                s.side,
+                s.lead_hours,
+                {tier_expr} AS tier
+            FROM v2_signals s
+            WHERE {signal_ts} > datetime('now', ?)
+              AND {signal_scope_sql}
+        ),
+        signal_outcomes AS (
+            SELECT
+                s.id AS signal_id,
+                s.city,
+                s.market_date,
+                s.bucket,
+                s.side,
+                s.lead_hours,
+                s.tier,
+                MAX(CASE WHEN o.mode = 'dry' THEN 1 ELSE 0 END) AS dry_has_order,
+                MAX(CASE WHEN o.mode = 'live' THEN 1 ELSE 0 END) AS live_has_order,
+                MAX(CASE WHEN o.mode = 'dry' AND p.id IS NOT NULL THEN 1 ELSE 0 END) AS dry_has_position,
+                MAX(CASE WHEN o.mode = 'live' AND p.id IS NOT NULL THEN 1 ELSE 0 END) AS live_has_position,
+                MAX(CASE WHEN o.mode = 'live' AND o.status = 'rejected' THEN 1 ELSE 0 END) AS live_rejected,
+                MAX(CASE WHEN o.mode = 'live' AND o.status = 'cancelled' THEN 1 ELSE 0 END) AS live_cancelled,
+                MAX(CASE WHEN o.mode = 'live' AND o.status IN ('new', 'sent', 'acked') THEN 1 ELSE 0 END) AS live_active,
+                MAX(CASE
+                        WHEN o.mode = 'live' AND o.status IN ('filled', 'partial') AND p.id IS NULL
+                        THEN 1 ELSE 0 END) AS live_filled_no_position
+            FROM live_scope_signals s
+            LEFT JOIN v2_orders o ON o.signal_id = s.id
+                AND COALESCE(o.order_action, 'BUY') != 'SELL'
+            LEFT JOIN v2_positions p ON p.order_id = o.id
+            GROUP BY s.id, s.city, s.market_date, s.bucket, s.side, s.lead_hours, s.tier
+        )
+        SELECT
+            lead_hours,
+            side,
+            tier,
+            COUNT(*) AS signal_count,
+            SUM(dry_has_order) AS dry_ordered_signals,
+            SUM(live_has_order) AS live_ordered_signals,
+            SUM(dry_has_position) AS dry_opened_signals,
+            SUM(live_has_position) AS live_opened_signals,
+            SUM(CASE WHEN dry_has_order = 1 AND live_has_order = 0 THEN 1 ELSE 0 END) AS dry_only_ordered_signals,
+            SUM(CASE WHEN dry_has_position = 1 AND live_has_position = 0 THEN 1 ELSE 0 END) AS dry_only_opened_signals,
+            SUM(live_rejected) AS live_rejected_signals,
+            SUM(live_cancelled) AS live_cancelled_signals,
+            SUM(live_active) AS live_active_signals,
+            SUM(live_filled_no_position) AS live_filled_no_position_signals
+        FROM signal_outcomes
+        GROUP BY lead_hours, side, tier
+        ORDER BY dry_only_opened_signals DESC, dry_only_ordered_signals DESC, lead_hours ASC, side ASC, tier ASC
+        """,
+        [lookback, *signal_scope_params],
+    ).fetchall()
+
+    reject_reason_rows = conn.execute(
+        f"""
+        WITH live_scope_signals AS (
+            SELECT
+                s.id,
+                s.side,
+                s.lead_hours,
+                {tier_expr} AS tier
+            FROM v2_signals s
+            WHERE {signal_ts} > datetime('now', ?)
+              AND {signal_scope_sql}
+        )
+        SELECT
+            s.lead_hours,
+            s.side,
+            s.tier,
+            COALESCE(NULLIF(o.reject_reason, ''), 'unknown') AS reject_reason,
+            COUNT(*) AS rejected_orders
+        FROM live_scope_signals s
+        JOIN v2_orders o ON o.signal_id = s.id
+            AND COALESCE(o.order_action, 'BUY') != 'SELL'
+            AND o.mode = 'live'
+            AND o.status = 'rejected'
+        GROUP BY s.lead_hours, s.side, s.tier, COALESCE(NULLIF(o.reject_reason, ''), 'unknown')
+        ORDER BY s.lead_hours ASC, s.side ASC, s.tier ASC, rejected_orders DESC, reject_reason ASC
+        """,
+        [lookback, *signal_scope_params],
+    ).fetchall()
+
+    dry_only_rows = conn.execute(
+        f"""
+        WITH live_scope_signals AS (
+            SELECT
+                s.id,
+                s.city,
+                s.market_date,
+                s.bucket,
+                s.side,
+                s.lead_hours,
+                {tier_expr} AS tier
+            FROM v2_signals s
+            WHERE {signal_ts} > datetime('now', ?)
+              AND {signal_scope_sql}
+        ),
+        signal_outcomes AS (
+            SELECT
+                s.city,
+                s.market_date,
+                s.bucket,
+                s.side,
+                s.lead_hours,
+                s.tier,
+                MAX(CASE WHEN o.mode = 'dry' THEN 1 ELSE 0 END) AS dry_has_order,
+                MAX(CASE WHEN o.mode = 'live' THEN 1 ELSE 0 END) AS live_has_order,
+                MAX(CASE WHEN o.mode = 'dry' AND p.id IS NOT NULL THEN 1 ELSE 0 END) AS dry_has_position,
+                MAX(CASE WHEN o.mode = 'live' AND p.id IS NOT NULL THEN 1 ELSE 0 END) AS live_has_position
+            FROM live_scope_signals s
+            LEFT JOIN v2_orders o ON o.signal_id = s.id
+                AND COALESCE(o.order_action, 'BUY') != 'SELL'
+            LEFT JOIN v2_positions p ON p.order_id = o.id
+            GROUP BY s.id, s.city, s.market_date, s.bucket, s.side, s.lead_hours, s.tier
+        )
+        SELECT city, market_date, bucket, side, lead_hours, tier
+        FROM signal_outcomes
+        WHERE dry_has_order = 1 AND live_has_order = 0
+        ORDER BY lead_hours ASC, side ASC, tier ASC, city ASC, market_date ASC, bucket ASC
+        """,
+        [lookback, *signal_scope_params],
+    ).fetchall()
+
+    reject_reasons_by_segment: dict[tuple[int, str, str], list[dict[str, object]]] = {}
+    for row in reject_reason_rows:
+        key = (row["lead_hours"], row["side"], row["tier"])
+        reject_reasons_by_segment.setdefault(key, []).append(
+            {"reason": row["reject_reason"], "count": row["rejected_orders"]}
+        )
+
+    segments: list[dict[str, object]] = []
+    for row in segment_rows:
+        dry_ordered = row["dry_ordered_signals"]
+        dry_opened = row["dry_opened_signals"]
+        segment_key = (row["lead_hours"], row["side"], row["tier"])
+        segments.append(
+            {
+                "lead_hours": row["lead_hours"],
+                "lead_label": _lead_label(row["lead_hours"]),
+                "side": row["side"],
+                "tier": row["tier"],
+                "signal_count": row["signal_count"],
+                "dry_ordered_signals": dry_ordered,
+                "live_ordered_signals": row["live_ordered_signals"],
+                "dry_opened_signals": dry_opened,
+                "live_opened_signals": row["live_opened_signals"],
+                "dry_only_ordered_signals": row["dry_only_ordered_signals"],
+                "dry_only_opened_signals": row["dry_only_opened_signals"],
+                "live_rejected_signals": row["live_rejected_signals"],
+                "live_cancelled_signals": row["live_cancelled_signals"],
+                "live_active_signals": row["live_active_signals"],
+                "live_filled_no_position_signals": row["live_filled_no_position_signals"],
+                "reject_reasons": reject_reasons_by_segment.get(segment_key, []),
+                "live_dry_order_ratio": (
+                    row["live_ordered_signals"] / dry_ordered if dry_ordered > 0 else None
+                ),
+                "live_dry_open_ratio": (
+                    row["live_opened_signals"] / dry_opened if dry_opened > 0 else None
+                ),
+            }
+        )
+
+    return {
+        "segments": segments,
+        "dry_only_keys": [
+            (
+                row["city"],
+                row["market_date"],
+                row["bucket"],
+                row["side"],
+                row["lead_hours"],
+                row["tier"],
+            )
+            for row in dry_only_rows
+        ],
+    }
+
+
+def collect_xgb_shadow_coverage(conn: sqlite3.Connection, hours: int) -> dict[str, object]:
+    """Summarize recent XGB shadow coverage alongside OLS by lead.
+
+    Coverage is deduped to exact signal keys `(city, market_date, bucket, side, lead)` so
+    repeated cycle writes do not overstate either shadow availability or disagreement blocks.
+    """
+
+    lookback = f"-{hours} hours"
+    signal_ts = _sqlite_utc_expr("ts")
+    block_ts = _sqlite_utc_expr("ts")
+
+    signal_columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_signals)").fetchall()}
+    block_table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_signal_blocks'"
+    ).fetchone()
+
+    has_xgb_confirmed = "xgb_confirmed" in signal_columns
+    has_xgb_disagree = "xgb_disagree" in signal_columns
+    select_columns = [
+        "signal_source",
+        "lead_hours",
+        "city",
+        "market_date",
+        "bucket",
+        "side",
+        "ts",
+    ]
+    if has_xgb_confirmed:
+        select_columns.append("xgb_confirmed")
+    if has_xgb_disagree:
+        select_columns.append("xgb_disagree")
+
+    signal_rows = conn.execute(
+        f"""SELECT {", ".join(select_columns)}
+            FROM v2_signals
+            WHERE {signal_ts} > datetime('now', ?)
+              AND lead_hours BETWEEN 0 AND 48""",
+        [lookback],
+    ).fetchall()
+
+    deduped_signals: dict[tuple[object, ...], dict[str, object]] = {}
+    for row in signal_rows:
+        source = (row["signal_source"] or "").lower()
+        if source not in {"ols", "xgb"}:
+            continue
+
+        lead_hours = row["lead_hours"]
+        if lead_hours is None:
+            continue
+
+        signal_key = (
+            source,
+            lead_hours,
+            row["city"],
+            row["market_date"],
+            row["bucket"],
+            row["side"],
+        )
+        record = deduped_signals.setdefault(
+            signal_key,
+            {
+                "ts": row["ts"],
+                "xgb_confirmed": False,
+                "xgb_disagree": False,
+            },
+        )
+        if (row["ts"] or "") > (record["ts"] or ""):
+            record["ts"] = row["ts"]
+        if has_xgb_confirmed and row["xgb_confirmed"]:
+            record["xgb_confirmed"] = True
+        if has_xgb_disagree and row["xgb_disagree"]:
+            record["xgb_disagree"] = True
+
+    lead_rollups: dict[int, dict[str, object]] = {}
+
+    def _lead_metrics(lead_hours: int) -> dict[str, object]:
+        return lead_rollups.setdefault(
+            lead_hours,
+            {
+                "lead_hours": lead_hours,
+                "lead_label": _lead_label(lead_hours),
+                "ols_keys": set(),
+                "xgb_keys": set(),
+                "xgb_confirmed_keys": set(),
+                "xgb_disagree_state_keys": set(),
+                "active_block_keys": set(),
+                "mis_scoped_active_block_keys": set(),
+                "shadow_candidate_keys": set(),
+                "last_ols_ts": None,
+                "last_xgb_ts": None,
+            },
+        )
+
+    for signal_key, record in deduped_signals.items():
+        source, lead_hours, city, market_date, bucket, side = signal_key
+        metrics = _lead_metrics(lead_hours)
+        comparable_key = (lead_hours, city, market_date, bucket, side)
+        ts_value = record["ts"]
+
+        if source == "ols":
+            metrics["ols_keys"].add(comparable_key)
+            if record["xgb_confirmed"]:
+                metrics["xgb_confirmed_keys"].add(comparable_key)
+            if record["xgb_disagree"]:
+                metrics["xgb_disagree_state_keys"].add(comparable_key)
+            if ts_value and (metrics["last_ols_ts"] is None or ts_value > metrics["last_ols_ts"]):
+                metrics["last_ols_ts"] = ts_value
+        elif source == "xgb":
+            metrics["xgb_keys"].add(comparable_key)
+            if ts_value and (metrics["last_xgb_ts"] is None or ts_value > metrics["last_xgb_ts"]):
+                metrics["last_xgb_ts"] = ts_value
+
+    if block_table_exists:
+        block_rows = conn.execute(
+            f"""SELECT lead_hours, city, market_date, bucket, side, reason
+                FROM v2_signal_blocks
+                WHERE {block_ts} > datetime('now', ?)
+                  AND reason IN ('xgb_disagree', 'xgb_disagree_shadow')""",
+            [lookback],
+        ).fetchall()
+
+        for row in block_rows:
+            lead_hours = row["lead_hours"]
+            if lead_hours is None:
+                continue
+
+            metrics = _lead_metrics(lead_hours)
+            comparable_key = (
+                lead_hours,
+                row["city"],
+                row["market_date"],
+                row["bucket"],
+                row["side"],
+            )
+            if row["reason"] == "xgb_disagree":
+                if lead_hours == 24:
+                    metrics["active_block_keys"].add(comparable_key)
+                else:
+                    metrics["mis_scoped_active_block_keys"].add(comparable_key)
+            elif row["reason"] == "xgb_disagree_shadow":
+                metrics["shadow_candidate_keys"].add(comparable_key)
+
+    leads: list[dict[str, object]] = []
+    missing_shadow_keys: list[tuple[object, ...]] = []
+    for lead_hours in sorted(lead_rollups):
+        metrics = lead_rollups[lead_hours]
+        ols_keys = metrics["ols_keys"]
+        xgb_keys = metrics["xgb_keys"]
+        matched_keys = ols_keys & xgb_keys
+        missing_keys = sorted(ols_keys - xgb_keys)
+        xgb_only_keys = xgb_keys - ols_keys
+        missing_shadow_keys.extend(missing_keys)
+        leads.append(
+            {
+                "lead_hours": lead_hours,
+                "lead_label": metrics["lead_label"],
+                "ols_signal_keys": len(ols_keys),
+                "xgb_signal_keys": len(xgb_keys),
+                "matched_signal_keys": len(matched_keys),
+                "ols_without_xgb_keys": len(missing_keys),
+                "xgb_only_signal_keys": len(xgb_only_keys),
+                "shadow_coverage_ratio": (len(matched_keys) / len(ols_keys) if ols_keys else None),
+                "xgb_confirmed_keys": len(metrics["xgb_confirmed_keys"]),
+                "xgb_disagree_state_keys": len(metrics["xgb_disagree_state_keys"]),
+                "active_block_keys": len(metrics["active_block_keys"]),
+                "mis_scoped_active_block_keys": len(metrics["mis_scoped_active_block_keys"]),
+                "shadow_candidate_keys": len(metrics["shadow_candidate_keys"]),
+                "last_ols_ts": metrics["last_ols_ts"],
+                "last_xgb_ts": metrics["last_xgb_ts"],
+            }
+        )
+
+    missing_shadow_keys.sort()
+    return {
+        "leads": leads,
+        "missing_shadow_keys": missing_shadow_keys,
+    }
+
+
+def print_xgb_shadow_coverage(summary: dict[str, object]) -> None:
+    """Render recent XGB shadow coverage by lead."""
+    print("\n── 8. XGB SHADOW COVERAGE ──")
+
+    leads = summary["leads"]
+    if not leads:
+        print("  No OLS/XGB signal rows found in the lookback window")
+        return
+
+    print(
+        "  Lead   OLS   XGB Match  Cov Missing XGBOnly Conf Disag ActBlk ScopeErr Shadow  Last XGB"
+    )
+    print("  " + "-" * 97)
+    for lead in leads:
+        coverage_ratio = lead["shadow_coverage_ratio"]
+        coverage_str = f"{coverage_ratio:.0%}" if coverage_ratio is not None else " n/a"
+        last_xgb_ts = lead["last_xgb_ts"] or "-"
+        print(
+            f"  {lead['lead_label']:5s}"
+            f" {lead['ols_signal_keys']:>5d}"
+            f" {lead['xgb_signal_keys']:>5d}"
+            f" {lead['matched_signal_keys']:>5d}"
+            f" {coverage_str:>5s}"
+            f" {lead['ols_without_xgb_keys']:>7d}"
+            f" {lead['xgb_only_signal_keys']:>7d}"
+            f" {lead['xgb_confirmed_keys']:>4d}"
+            f" {lead['xgb_disagree_state_keys']:>5d}"
+            f" {lead['active_block_keys']:>6d}"
+            f" {lead['mis_scoped_active_block_keys']:>8d}"
+            f" {lead['shadow_candidate_keys']:>6d}"
+            f"  {last_xgb_ts}"
+        )
+
+    if summary["missing_shadow_keys"]:
+        print("\n  Top OLS keys without XGB shadow in lookback:")
+        for lead_hours, city, market_date, bucket, side in summary["missing_shadow_keys"][:10]:
+            print(f"    {_lead_label(lead_hours)} {side}: {city} {market_date} {bucket}")
+
+
+def print_dry_live_segment_gap(summary: dict[str, object]) -> None:
+    """Render sleeve-level dry-vs-live conversion gaps."""
+    print("\n── 7. DRY-vs-LIVE SEGMENT GAP ──")
+
+    segments = summary["segments"]
+    if not segments:
+        print("  No live-scope signals found in the lookback window")
+        return
+
+    print(
+        "  Segment                        Signals DryOrd LiveOrd  O%  DryOpen LiveOpen  P%  Rej Canc Active FNP DryOnly"
+    )
+    print("  " + "-" * 108)
+    for segment in segments[:12]:
+        order_ratio = segment["live_dry_order_ratio"]
+        open_ratio = segment["live_dry_open_ratio"]
+        label = f"{segment['lead_label']} {segment['side']} {segment['tier']}"
+        order_ratio_str = f"{order_ratio:.0%}" if order_ratio is not None else " n/a"
+        open_ratio_str = f"{open_ratio:.0%}" if open_ratio is not None else " n/a"
+        print(
+            f"  {label:28s}"
+            f" {segment['signal_count']:>7d}"
+            f" {segment['dry_ordered_signals']:>6d}"
+            f" {segment['live_ordered_signals']:>7d}"
+            f" {order_ratio_str:>4s}"
+            f" {segment['dry_opened_signals']:>8d}"
+            f" {segment['live_opened_signals']:>8d}"
+            f" {open_ratio_str:>4s}"
+            f" {segment['live_rejected_signals']:>4d}"
+            f" {segment['live_cancelled_signals']:>4d}"
+            f" {segment['live_active_signals']:>6d}"
+            f" {segment['live_filled_no_position_signals']:>4d}"
+            f" {segment['dry_only_ordered_signals']:>7d}"
+        )
+        if segment["reject_reasons"]:
+            reason_str = ", ".join(
+                f"{reason['reason']}={reason['count']}" for reason in segment["reject_reasons"][:3]
+            )
+            print(f"    reject reasons: {reason_str}")
+
+    if summary["dry_only_keys"]:
+        print("\n  Top dry-only live-scope keys (dry ordered, live silent):")
+        for city, market_date, bucket, side, lead_hours, tier in summary["dry_only_keys"][:10]:
+            print(f"    {_lead_label(lead_hours)} {side} {tier}: {city} {market_date} {bucket}")
 
 
 def print_lotto_dry_live_gap(summary: dict[str, object]) -> None:
@@ -601,6 +1105,18 @@ def run_validation(hours: int = 48):
         print_lotto_dry_live_gap(collect_lotto_dry_live_gap(conn, hours))
     except sqlite3.OperationalError as exc:
         print("\n── 6. LOTTO DRY-vs-LIVE FIRE GAP ──")
+        print(f"  Unavailable: {exc}")
+
+    try:
+        print_dry_live_segment_gap(collect_dry_live_segment_gap(conn, hours))
+    except sqlite3.OperationalError as exc:
+        print("\n── 7. DRY-vs-LIVE SEGMENT GAP ──")
+        print(f"  Unavailable: {exc}")
+
+    try:
+        print_xgb_shadow_coverage(collect_xgb_shadow_coverage(conn, hours))
+    except sqlite3.OperationalError as exc:
+        print("\n── 8. XGB SHADOW COVERAGE ──")
         print(f"  Unavailable: {exc}")
 
     conn.close()

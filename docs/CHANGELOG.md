@@ -4,19 +4,63 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
-## [2026-04-22] — Live Funnel Docs + Report Canonicalization
+## [2026-04-23] — XGB Scope Guardrail Follow-Through + Recurring Analytics
 
-### Live execution diagnostics
-- `scripts/validate_v2_execution.py`: live-scope funnel output is now documented as the default daily triage lens (emitted/no-order, OMS rejected, cancelled, active, filled-no-position, position-opened), including top reject-reason breakdowns.
-- `v2/oms.py`: reject attribution persistence (`reject_reason`) is now part of the documented runtime behavior for previously silent skips (notably trade-enabled and dedup paths).
+### XGB scope hardening and observability
+- `v2/signal_engine.py`: `_log_signal_blocks()` now normalizes non-D1 `xgb_disagree` rows to `xgb_disagree_shadow` before persistence, so mis-scoped active-block telemetry cannot masquerade as the intended D-1 live rule after restart.
+- `scripts/validate_v2_execution.py`: section 8 now splits true D-1 `active_block_keys` from non-D1 `mis_scoped_active_block_keys` (`ScopeErr`) so stale-runtime drift is visible immediately in the CLI report.
+- `static/dashboard.html`: the System Health XGB Shadow Coverage table now shows `ScopeErr` and includes the count in the panel meta summary.
+- Validation finding: the running `v2.main` process was started before the latest `v2/signal_engine.py` edit, which explains the fresh 48h `xgb_disagree` rows seen in `v2_signal_blocks`. Restart remains required for the live process to pick up the repo fix.
+- Restart follow-through completed Apr 23: `com.polymarket.v2` was restarted through launchd and rolled PID `73033` -> `50366`. `health_check --post-restart` returned GO, `validate_v2_execution --hours 24` returned PASS, `validate_v2_collectors --hours 48 --check` stayed OK, and `post_restart_gate` WARNed only on the live committed-cash gap monitor (`$110.89`). A fresh 20-minute post-restart query showed only D-1 `xgb_disagree` rows and no new D-2 scope errors; the remaining `ScopeErr` visible in longer lookbacks is historical residue from pre-restart rows.
+
+### Recurring XGB analytics
+- `scripts/analyze_xgb_ols_definitive.py`: extended the post-epoch analysis to all configured leads, added lead-by-lead matched-key vs additive comparisons, added a recent D-0/D-1/D-2 XGB shadow-monitoring snapshot at the top of section F, and added optional stamped markdown artifact output via `--output-dir`.
+- New runbook: `docs/XGB_RECURRING_ANALYTICS.md` defines the recurring ops check, report command, governance gates, and interpretation order.
+- First recurring artifact: `reports/xgb_ols_post_epoch_20260423_021254.md`.
+- Refreshed artifact: `reports/xgb_ols_post_epoch_20260423_043217.md`.
+- Current read from the refreshed artifact: OLS D-2 remains positive (PF 1.42, +$90.4), OLS D-0/D-1 are flat-negative, resolved XGB sample is still D-1 only, D-1 matched-key XGB slightly trails OLS, D-1 XGB additive-only keys are negative, and the 168h shadow snapshot shows D-0 coverage 0%, D-1 coverage 86%, D-2 coverage 7% with D-2 `ScopeErr=46` attributable to pre-restart historical rows.
+
+### Live integrity follow-through
+- `v2/oms.py`: the live BUY fill monitor now leaves a first fill retryable until `create_position()` succeeds, so a transient position-create failure can no longer advance a live order to `partial`/`filled` with no `v2_positions` row.
+- `scripts/reconcile_live.py`: `--fix` now distinguishes true missing positions from holdings that are already tracked as closed local rows, and it prefers fill-backed orders over newer rejected attempts when it does need to backfill a position.
+- Added regressions in `tests/test_oms.py` and `tests/test_reconcile_live.py` for both failure modes.
+- Apr 23 wallet/ops follow-through: `scripts.reconcile_wallet_drift --json` now shows `committed_live_gap_usdc=-0.55` with no off-book DB BUY orders, `scripts.reconcile_live --fills` still reports 0 share mismatches, and `post_restart_gate` now passes `ops_metrics_snapshot`; the remaining WARN is Story 23 daily validation only.
+
+## [2026-04-22] — Story 23 Sign-Off, Live Funnel, OMS Reject Attribution, Registry Unification
+
+### Story 23 signed off
+- 5 resolved market dates (Apr 17–21), D-1 live-city MAE 1.65–2.15°C, 0 model_validation_failures, 0 live hard blocks in last 5 days.
+- Live P&L post-fix: +$77 cumulative (89 trades, PF 1.49). Dry: +$169 (557 trades, PF 1.36).
+- Removed the temp `com.polymarket.story23-validation.plist` launchd job; `scripts.story23_daily_validation` stays for ad-hoc use.
+
+### Live funnel instrumentation (Story 25)
+- `scripts/validate_v2_execution.py`: live-scope funnel (section 5) classifies signals into pre-OMS blocks vs post-OMS outcomes (no-order/rejected/cancelled/active/filled/position) with reject-reason breakdowns.
+- Section 6 — Lotto Dry-vs-Live Fire Gap: tracks lotto signal counts by source, fire/open ratios by mode, and top dry-only keys.
+- Section 7 — Dry-vs-Live Segment Gap: pivots the same live-scope signal set by lead x side x price tier so dry/live order-open ratios, live rejects/cancels, dry-only sleeves, and top reject reasons per segment can be compared directly before expanding alpha.
+- Section 8 — XGB Shadow Coverage: dedupes exact `(city, market_date, bucket, side, lead)` keys to show OLS vs XGB shadow coverage by lead, recent `xgb_confirmed` / `xgb_disagree` state counts, active `xgb_disagree` block keys, and shadow-only disagreement candidates.
+- `dashboard_v2_api.py` + `static/dashboard.html`: added `/api/ops-segment-gap` and a System Health panel table so the same sleeve-gap view is visible daily without running the validator script.
+- `dashboard_v2_api.py` + `static/dashboard.html`: added `/api/ops-xgb-shadow` and a System Health panel table so XGB shadow lead coverage is visible daily when evaluating additive value, not just during ad hoc DB audits.
+- Both sections wrapped in `try/except sqlite3.OperationalError` for graceful degradation.
+
+### OMS reject attribution
+- `v2/oms.py`: new `reject_reason` column + `_build_rejected_order()` helper. Trade-disabled and dedup paths now persist rejected audit rows instead of silently returning None.
+- `_is_trade_enabled()` refactored to return `(bool, reason)` tuple — eliminates shared-state concurrency hazard.
+- Reject-reason query uses `COUNT(*)` (orders) not `COUNT(DISTINCT signal_id)` to avoid overcounting.
+- Live rejection audit: 103 total — 87 below_min_shares (structural), 16 duplicate_order_exists (correct dedup), 0 unexpected.
+
+### Model registry unification
+- `v2/model_registry.py`: simplified from Strategy G split (XGB primary INTL D-0) to OLS-primary + XGB-shadow across US/INTL for D-0/D-1/D-2.
+- `v2/signal_engine.py`: `guardrail_mode` scoped to `lead_hours == 24` (D-1 only) — prevents unvalidated XGB disagreement block from firing at D-0 after the OLS-primary switch.
+
+### P6b segment governance assessment
+- INTL NO clears all gates: dry 1,144 trades / 17 dates / WR 75.1%, live 226 trades / 13 dates / PF 1.34.
+- YES lotto PF 1.74 (dry) but Wilson gate structurally wrong for lotto bets (breakeven is ~10%, not 50%).
+- US NO at 90/100 trades — decision-grade ~Apr 28.
 
 ### Report assessment and docs cleanup
-- Assessed the latest Apr 22 governance artifacts and normalized docs to the canonical files currently on disk:
-  - `reports/apr22_governance_package_20260421_211939.{md,json}`
-  - `reports/shadow_filter_review_20260421_211916.md`
-  - `reports/live_city_roster_review_20260421_212001.{md,json}`
-- Current assessment call remains unchanged on strategy posture: joint replay is still `NEEDS_WORK`, alpha decay remains `KEEP_HOLD_BASELINE`, `xgb_disagree` remains promoted, and `edge_15pct` remains dropped.
-- The latest roster review artifact recommends `Seoul -> Wellington` at 6%, but this is not auto-applied; runtime remains the on-disk `v2/config.py` roster until an explicit governance cutover.
+- Assessed Apr 22 governance artifacts; runtime roster unchanged pending Seoul→Wellington governance call.
+- `reports/apr22_governance_package_20260421_211939.{md,json}`: joint replay still `NEEDS_WORK`, alpha decay `KEEP_HOLD_BASELINE`.
+- `reports/live_city_roster_review_20260421_212001.{md,json}`: recommends Seoul→Wellington at 6%, not auto-applied.
 
 ---
 

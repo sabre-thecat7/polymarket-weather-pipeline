@@ -1513,6 +1513,96 @@ class TestTrackedExitOrders:
                     position_manager.augment_position.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_poll_live_fills_buy_create_position_failure_leaves_order_retryable(
+        self, tmp_path
+    ):
+        """BUY first fill must not persist fill or status if position creation fails."""
+        import sqlite3
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        db_path = str(tmp_path / "buy_create_position_failure.db")
+
+        def _conn(*_args, **_kwargs):
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+
+        exchange = MagicMock()
+        exchange.get_order = AsyncMock(
+            return_value={"size_matched": "44.0", "price": "0.81", "status": "MATCHED"}
+        )
+        position_manager = MagicMock()
+        position_manager.create_position.return_value = None
+        position_manager.augment_position = MagicMock()
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                with patch("v2.oms.get_bool", return_value=False):
+                    oms = OMS(mode="live", exchange=exchange, position_manager=position_manager)
+
+                    conn = _conn()
+                    now = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        """INSERT INTO v2_orders (
+                        ts, signal_id, city, market_date, bucket, side, price, size_usd, shares,
+                        edge, signal_source, status, clob_order_id, condition_id, clob_token_id,
+                        lead_hours, local_hour, hours_to_peak, mode, order_action, source_position_id,
+                        exit_reason, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            now,
+                            None,
+                            "Seoul",
+                            "2099-01-01",
+                            "17°C",
+                            "NO",
+                            0.81,
+                            35.64,
+                            44.0,
+                            0.06,
+                            "ols",
+                            "acked",
+                            "clob-buy-fail-1",
+                            None,
+                            "token-seoul-fail-1",
+                            None,
+                            None,
+                            None,
+                            "live",
+                            "BUY",
+                            None,
+                            None,
+                            now,
+                            now,
+                        ],
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    await oms._poll_live_fills()
+
+                    conn = _conn()
+                    status = conn.execute(
+                        "SELECT status FROM v2_orders WHERE clob_order_id = 'clob-buy-fail-1'"
+                    ).fetchone()[0]
+                    fills = conn.execute(
+                        "SELECT COUNT(*) FROM v2_fills WHERE order_id = 1"
+                    ).fetchone()[0]
+                    positions = conn.execute(
+                        "SELECT COUNT(*) FROM v2_positions WHERE order_id = 1 AND mode = 'live'"
+                    ).fetchone()[0]
+                    conn.close()
+
+                    assert status == "acked"
+                    assert fills == 0
+                    assert positions == 0
+                    position_manager.create_position.assert_called_once()
+                    position_manager.augment_position.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_poll_live_fills_buy_no_duplicate_position(self, tmp_path):
         """BUY path: same size_matched on two polls must not create duplicate fills or positions."""
         import sqlite3

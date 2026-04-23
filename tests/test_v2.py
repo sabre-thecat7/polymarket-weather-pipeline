@@ -2132,6 +2132,53 @@ class TestSignalEngine:
         assert rows[0][3] == "NO"
         assert engine._cycle_metrics["guardrail_xgb_disagree_block"] == 0
 
+    def test_log_signal_blocks_normalizes_xgb_disagree_outside_d1(self):
+        """Mis-scoped active XGB disagreement rows should persist as shadow telemetry."""
+        import tempfile
+
+        from v2.signal_engine import _CREATE_V2_SIGNAL_BLOCKS
+
+        engine = self._make_engine(redis_mock=AsyncMock())
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                conn = sqlite3.connect(f.name)
+                conn.execute(_CREATE_V2_SIGNAL_BLOCKS)
+                conn.commit()
+                conn.close()
+
+                _run(
+                    engine._log_signal_blocks(
+                        "Toronto",
+                        "2026-04-24",
+                        48,
+                        [
+                            {
+                                "bucket": "12°C",
+                                "side": "NO",
+                                "reason": "xgb_disagree",
+                                "mkt_prob": 0.88,
+                                "our_prob": 0.74,
+                                "xgb_prob": 0.91,
+                            }
+                        ],
+                        "test",
+                        signal_source="ols",
+                    )
+                )
+
+                conn = sqlite3.connect(f.name)
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT lead_hours, reason FROM v2_signal_blocks ORDER BY id"
+                ).fetchall()
+                conn.close()
+
+        assert [(row["lead_hours"], row["reason"]) for row in rows] == [(48, "xgb_disagree_shadow")]
+
     def test_story14_edge_15pct_no_longer_blocks_extreme_d1_signal(self):
         """Apr 21: the refreshed filter review dropped the >15% edge D-1 block."""
         rows, engine, block_rows = self._run_story14_case(
