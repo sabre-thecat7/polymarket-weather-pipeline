@@ -102,6 +102,14 @@ _DEFAULT_CANDIDATE_MODELS = config.NWP_MODELS
 # Canonical lead hours we train on.
 LEAD_HOURS = [0, 24, 48, 72]
 
+# Models that can be absent without blocking prediction — HRRR often
+# unavailable (fetched on separate cycle), GraphCast US D-0 only,
+# KMA upstream API has been returning 100% null temps since Apr 8. When
+# any of these are missing, _regression_predict skips their contribution
+# in the per-lead path rather than falling through to the ill-conditioned
+# global interaction model.
+_OPTIONAL_MODELS = {"ncep_hrrr_conus", "gfs_graphcast025", "kma_seamless"}
+
 # Per-model coverage threshold overrides for global regression.
 # Models not listed here use the default coverage_threshold (0.75).
 # HRRR has high quality (MAE 1.4-2.0°F) but only ~65% coverage since
@@ -1983,23 +1991,38 @@ class BayesianTempModel:
         # Debias forecasts to match training-time preprocessing
         db_forecasts = self._debias_forecasts(forecasts, lead_hours)
 
-        # Use per-lead model if available AND all its models have forecasts
+        # Use per-lead model if available. Optional models (KMA/HRRR/GraphCast)
+        # may be missing upstream; substitute the mean of available per-lead
+        # forecasts for the missing one so its coefficient term stays centered.
+        # This prevents the ill-conditioned global interaction model fallback
+        # (which amplified errors into ±20-40°F posteriors when KMA went 100%
+        # null after Apr 8).
         if self.use_per_lead and lh in self.per_lead_beta:
             plm = self.per_lead_models[lh]
-            if all(m in db_forecasts for m in plm):
-                result = self.per_lead_intercept[lh]
-                for m in plm:
-                    result += self.per_lead_beta[lh][m] * db_forecasts[m]
-                return float(result)
+            missing = [m for m in plm if m not in db_forecasts]
+            required_missing = [m for m in missing if m not in _OPTIONAL_MODELS]
+            if not required_missing:
+                present_vals = [db_forecasts[m] for m in plm if m in db_forecasts]
+                if present_vals:
+                    fill_val = sum(present_vals) / len(present_vals)
+                    result = self.per_lead_intercept[lh]
+                    for m in plm:
+                        f = db_forecasts.get(m, fill_val)
+                        result += self.per_lead_beta[lh][m] * f
+                    return float(result)
             # else: fall through to global model
 
-        # Fall back to global interaction model with seasonal terms
+        # Fall back to global interaction model with seasonal terms.
+        # Missing optional models are replaced with the ensemble mean of
+        # available debiased forecasts. The global gamma coefficients are
+        # large at L > 1, so skipping a missing model entirely would leave
+        # its paired coefficient term unbalanced.
         L = lead_hours / 24.0
+        present_vals = [db_forecasts[m] for m in self.models_used if m in db_forecasts]
+        fill_val = sum(present_vals) / len(present_vals) if present_vals else 0.0
         result = self.intercept
         for m in self.models_used:
-            if m not in db_forecasts:
-                continue
-            f = db_forecasts[m]
+            f = db_forecasts.get(m, fill_val)
             result += self.beta[m] * f + self.gamma[m] * f * L
         # Seasonal correction: δ·sin(2π·doy/365) + ε·cos(2π·doy/365)
         sin_doy, cos_doy = _doy_features(target_date)
@@ -2055,11 +2078,6 @@ class BayesianTempModel:
         # _regression_predict tries per-lead first, then global.
         # We accept if EITHER path has all models present.
         lh = self._snap_lead(lead_hours)
-
-        # Models that can be absent without blocking prediction — HRRR often
-        # unavailable (fetched on separate cycle), GraphCast US D-0 only,
-        # KMA upstream API intermittently returns null temps (went 100%→0% Apr 8-13).
-        _OPTIONAL_MODELS = {"ncep_hrrr_conus", "gfs_graphcast025", "kma_seamless"}
 
         if self.use_per_lead and lh in self.per_lead_models:
             per_lead_missing = [m for m in self.per_lead_models[lh] if m not in forecasts]
