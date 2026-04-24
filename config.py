@@ -63,7 +63,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -94,7 +93,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -122,7 +120,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -150,7 +147,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -178,7 +174,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -206,7 +201,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -232,7 +226,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gem_regional",
@@ -255,7 +248,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "icon_eu",
@@ -282,7 +274,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "icon_eu",
@@ -306,7 +297,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "icon_eu",
@@ -330,7 +320,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "kma_ldps",
@@ -356,7 +345,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "jma_msm",
@@ -378,7 +366,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "icon_eu",
@@ -400,7 +387,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "icon_eu",
@@ -422,7 +408,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -443,7 +428,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -464,7 +448,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -485,7 +468,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -506,7 +488,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -527,7 +508,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "jma_msm",
@@ -549,7 +529,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -570,7 +549,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -595,7 +573,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -623,7 +600,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -647,7 +623,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -675,7 +650,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -698,7 +672,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -721,7 +694,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -744,7 +716,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -767,7 +738,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -788,7 +758,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -809,7 +778,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -830,7 +798,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -851,7 +818,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -872,7 +838,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -894,7 +859,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "icon_eu",  # European regional ~7km (best short-range for this region)
@@ -918,7 +882,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "metno_seamless",
@@ -942,7 +905,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
             "gfs_graphcast025",
@@ -967,7 +929,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -988,7 +949,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1009,7 +969,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1030,7 +989,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1051,7 +1009,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1072,7 +1029,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1094,7 +1050,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1115,7 +1070,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1136,7 +1090,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1157,7 +1110,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1178,7 +1130,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1199,7 +1150,6 @@ CITIES = {
             "gem_seamless",
             "ukmo_seamless",
             "jma_seamless",
-            "kma_seamless",
             "cma_grapes_global",
             "arpege_seamless",
         ],
@@ -1264,24 +1214,19 @@ NWP_MODELS = [
     "gem_seamless",
     "ukmo_seamless",
     "jma_seamless",
-    "kma_seamless",
     "cma_grapes_global",
     "arpege_seamless",
 ]
 ENSEMBLE_MODELS = ["gfs_seamless", "ecmwf_ifs025", "icon_seamless"]
 
 
-# Open-Meteo Professional API (€99/month, unlimited calls, commercial license)
-# 3-layer resolution: env var → .env file → macOS Keychain
-def _get_open_meteo_key() -> str:
-    key = os.environ.get("OPEN_METEO_API_KEY", "")
-    if key:
-        return key
+def _get_keychain_secret(service: str, account: str) -> str:
     try:
         import subprocess
 
         result = subprocess.run(
-            ["security", "find-generic-password", "-s", "openmeteo", "-a", "apikey", "-w"],
+            ["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -1291,6 +1236,22 @@ def _get_open_meteo_key() -> str:
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
     return ""
+
+
+# Open-Meteo Professional API (€99/month, unlimited calls, commercial license)
+# 3-layer resolution: env var → .env file → macOS Keychain
+def _get_open_meteo_key() -> str:
+    key = os.environ.get("OPEN_METEO_API_KEY", "")
+    if key:
+        return key
+    return _get_keychain_secret("openmeteo", "apikey")
+
+
+def _get_wu_api_key() -> str:
+    key = os.environ.get("WU_API_KEY", "")
+    if key:
+        return key
+    return _get_keychain_secret("weatherunderground", "apikey")
 
 
 OPEN_METEO_API_KEY = _get_open_meteo_key()
@@ -1435,7 +1396,7 @@ WU_TRAIN_ENABLED = True  # Train model against WU actuals (matches Polymarket re
 
 # ── XGBoost Confidence Filter (V1 — superseded by Strategy G contrarian signal) ──
 XGB_CONFIDENCE_ENABLED = False  # Kept for signals.py backward compat
-WU_API_KEY = "e1f10a1e78da46f5b10a1e78da96f525"
+WU_API_KEY = _get_wu_api_key()
 WU_API_BASE = "https://api.weather.com/v1/location"
 
 # ICAO → WU country code (WU URL format: {ICAO}:9:{COUNTRY})
