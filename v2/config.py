@@ -106,23 +106,26 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # decision-grade sub-baseline incumbent and Toronto as the only clear
 # post-epoch replacement candidate.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
+# Apr 24 rebalance: dropped Paris (PF 0.41 live / 0.73 dry), Seoul (0.80/0.77),
+# Tel Aviv (0.55/0.88), Munich (0.49/0.89). Combined drag: -$280 live / -$353
+# dry post-epoch. Remaining 11 cities redistributed proportionally (scale ×1/0.73).
 _DEFAULT_LIVE_ALLOCATIONS = {
-    "Chongqing": 0.14,  # PF 2.27, Sharpe 9.8 — non-lotto #1
-    "Sao Paulo": 0.10,  # PF 1.83, Sharpe 7.4
-    "Singapore": 0.09,  # PF 2.18, Sharpe 6.5
-    "Jakarta": 0.09,  # PF 2.13, Sharpe 6.3
-    "Paris": 0.08,  # PF 2.12, Sharpe 5.7 — added Apr 19
-    "Shanghai": 0.07,  # PF 1.32, Sharpe 5.2 — added Apr 19
-    "Munich": 0.07,  # PF 1.38, Sharpe 4.6 — added Apr 19
-    "Seoul": 0.06,  # PF 1.20, Sharpe 4.5
-    "Tel Aviv": 0.06,  # PF 1.33, Sharpe 3.9 — added Apr 19
-    "Taipei": 0.05,  # PF 1.01, Sharpe 0.2 — lotto engine only
-    "Toronto": 0.05,  # Apr 21 swap-in: PF 1.99 on 11 post-epoch dry dates
-    "Ankara": 0.05,  # PF 1.01, Sharpe 0.1 — lotto engine only
-    "Istanbul": 0.03,  # PF 1.15, Sharpe 2.0
-    "Chengdu": 0.04,  # PF 0.99, Sharpe -0.3 — borderline keep, minimal weight
-    "Shenzhen": 0.02,  # PF 1.08, Sharpe 0.8 — very low non-lotto Sharpe
+    "Chongqing": 0.19,  # live PF 5.23, dry PF 1.38 — non-lotto #1
+    "Sao Paulo": 0.14,  # live PF 1.57, dry PF 0.98
+    "Singapore": 0.12,  # live PF 1.92, dry PF 1.10
+    "Jakarta": 0.12,  # live PF ∞ (11/11), dry PF 3.48
+    "Shanghai": 0.10,  # live PF 0.35, dry PF 2.27 — execution gap, investigate
+    "Taipei": 0.07,  # live PF 1.78, dry PF 3.33
+    "Toronto": 0.07,  # live PF 1.10, dry PF 1.57
+    "Ankara": 0.07,  # live PF 1.28, dry PF 1.00
+    "Chengdu": 0.05,  # live PF 1.17, dry PF 1.21
+    "Istanbul": 0.04,  # live PF 0.65, dry PF 2.22 — execution gap, investigate
+    "Shenzhen": 0.03,  # live PF 0.41, dry PF 1.77 — execution gap, investigate
 }
+# Sanity: sum must equal 1.0
+assert abs(sum(_DEFAULT_LIVE_ALLOCATIONS.values()) - 1.0) < 1e-9, (
+    f"live allocations must sum to 1.0, got {sum(_DEFAULT_LIVE_ALLOCATIONS.values())}"
+)
 _DEFAULT_LIVE_CITIES = set(_DEFAULT_LIVE_ALLOCATIONS)
 V2_LIVE_CITIES: set[str] = (
     {c.strip() for c in _live_cities_env.split(",") if c.strip()}

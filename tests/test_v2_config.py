@@ -14,24 +14,21 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
 
     cfg = _reload_v2_config()
 
-    # Apr 21: Toronto replaces Milan at the same 5% weight after the
-    # targeted roster review; the rest of the 15-city weighted set is unchanged.
+    # Apr 24: dropped Paris, Seoul, Tel Aviv, Munich (all losing in both live
+    # and dry post-epoch). Remaining 11 cities scaled proportionally ×1/0.73
+    # so allocations still sum to 1.0.
     expected = {
-        "Chongqing": 0.14,
-        "Sao Paulo": 0.10,
-        "Singapore": 0.09,
-        "Jakarta": 0.09,
-        "Paris": 0.08,
-        "Shanghai": 0.07,
-        "Munich": 0.07,
-        "Seoul": 0.06,
-        "Tel Aviv": 0.06,
-        "Taipei": 0.05,
-        "Toronto": 0.05,
-        "Ankara": 0.05,
-        "Chengdu": 0.04,
-        "Istanbul": 0.03,
-        "Shenzhen": 0.02,
+        "Chongqing": 0.19,
+        "Sao Paulo": 0.14,
+        "Singapore": 0.12,
+        "Jakarta": 0.12,
+        "Shanghai": 0.10,
+        "Taipei": 0.07,
+        "Toronto": 0.07,
+        "Ankara": 0.07,
+        "Chengdu": 0.05,
+        "Istanbul": 0.04,
+        "Shenzhen": 0.03,
     }
     assert cfg.V2_LIVE_CITIES == set(expected)
     assert cfg.V2_LIVE_ALLOCATIONS == expected
