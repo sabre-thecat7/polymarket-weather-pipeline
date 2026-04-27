@@ -66,6 +66,51 @@ def _is_stale_for_fallback(last_rt_ts: float | None, now_monotonic: float) -> bo
     return age > SNAPSHOT_FALLBACK_STALE_THRESHOLD_S
 
 
+def _fallback_decide(position: dict, snapshot_price: float) -> dict:
+    """Decide what fallback action to take for a position given a snapshot price.
+
+    Pure function — no DB or network. Returns a dict with:
+      action: 'activate' | 'update_peak' | 'skip'
+      new_peak: float (when action != 'skip')
+      skip_reason: str (when action == 'skip')
+
+    Spec scope: live YES positions only, must have tp_activation set.
+    """
+    import math
+
+    # Scope filters
+    if position.get("side") != "YES":
+        return {"action": "skip", "skip_reason": "side_not_yes"}
+    if position.get("mode") != "live":
+        return {"action": "skip", "skip_reason": "mode_not_live"}
+    if position.get("status") != "open":
+        return {"action": "skip", "skip_reason": "status_not_open"}
+
+    tp_activation = position.get("tp_activation")
+    if tp_activation is None:
+        return {"action": "skip", "skip_reason": "no_tp_activation"}
+
+    entry = position.get("entry_price") or 0.0
+    if entry <= 0:
+        return {"action": "skip", "skip_reason": "invalid_entry_price"}
+
+    # Price sanity
+    if snapshot_price is None or math.isnan(snapshot_price) or snapshot_price <= 0:
+        return {"action": "skip", "skip_reason": "invalid_snapshot_price"}
+
+    activation_price = entry * tp_activation
+    tp_activated = position.get("tp_activated", 0)
+    trail_peak = position.get("trail_peak") or entry
+
+    # State machine
+    if tp_activated == 0 and snapshot_price >= activation_price:
+        return {"action": "activate", "new_peak": snapshot_price}
+    if tp_activated == 1 and snapshot_price > trail_peak:
+        return {"action": "update_peak", "new_peak": snapshot_price}
+
+    return {"action": "skip", "skip_reason": "no_state_change"}
+
+
 @dataclass(frozen=True)
 class PositionSnapshot:
     """Lightweight position metadata for the reverse token lookup index."""
