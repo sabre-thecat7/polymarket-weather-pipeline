@@ -22,6 +22,7 @@ import sys
 from datetime import datetime, timezone
 
 from db_router import get_conn
+from v2.exit_monitor import LAST_RT_TS_REDIS_KEY
 
 
 def routing_audit(hours: int = 24) -> dict:
@@ -210,7 +211,7 @@ def stale_token_snapshot() -> dict:
         import redis
 
         r = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
-        last_rt = r.hgetall("pm:exit:last_rt_ts")
+        last_rt = r.hgetall(LAST_RT_TS_REDIS_KEY)
         if not last_rt:
             return {"stale_count": 0, "max_age_min": 0, "by_city": []}
         now_mono = _time.monotonic()

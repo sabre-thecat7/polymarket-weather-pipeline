@@ -15,6 +15,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 
 from db_router import get_conn
+from v2.exit_monitor import LAST_RT_TS_REDIS_KEY
 
 log = logging.getLogger(__name__)
 
@@ -512,7 +513,7 @@ def _compute_exit_fallback_metrics() -> dict:
         import redis
 
         r = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
-        last_rt = r.hgetall("pm:exit:last_rt_ts")
+        last_rt = r.hgetall(LAST_RT_TS_REDIS_KEY)
         if last_rt:
             now_mono = _time.monotonic()
             ages_min = []

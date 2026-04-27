@@ -252,7 +252,7 @@ class _TradingDB:
 @pytest.fixture
 def fallback_db(tmp_path):
     db_path = tmp_path / "trading.db"
-    raw = sqlite3.connect(db_path)
+    raw = sqlite3.connect(db_path, check_same_thread=False)
     raw.execute("""
         CREATE TABLE v2_positions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -680,3 +680,127 @@ class TestStatCycleWiring:
             log_method()
 
         assert len(sweep_calls) == 1, "_snapshot_fallback_sweep must be called once per stat-cycle"
+
+
+# ── C1: Redis persistence tests ────────────────────────────────────────────────
+
+
+class TestRedisLastRtTsPersistence:
+    """ExitMonitor must persist last_rt_ts to Redis for cross-process observability."""
+
+    @pytest.mark.asyncio
+    async def test_persist_writes_to_redis(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from v2.exit_monitor import LAST_RT_TS_REDIS_KEY, ExitMonitor
+
+        pm = MagicMock()
+        fake_redis = MagicMock()
+        fake_redis.hset = AsyncMock(return_value=1)
+        em = ExitMonitor(position_manager=pm, mode="live", redis=fake_redis)
+
+        await em._persist_last_rt_ts("TOK1", 12345.0)
+
+        fake_redis.hset.assert_called_once_with(LAST_RT_TS_REDIS_KEY, "TOK1", "12345.0")
+
+    @pytest.mark.asyncio
+    async def test_persist_swallows_redis_error(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from v2.exit_monitor import ExitMonitor
+
+        pm = MagicMock()
+        fake_redis = MagicMock()
+        fake_redis.hset = AsyncMock(side_effect=ConnectionError("redis down"))
+        em = ExitMonitor(position_manager=pm, mode="live", redis=fake_redis)
+
+        # Must not raise
+        await em._persist_last_rt_ts("TOK1", 12345.0)
+
+    def test_init_redis_param_optional(self):
+        """Existing constructor calls without redis must still work (backward compat)."""
+        from unittest.mock import MagicMock
+
+        from v2.exit_monitor import ExitMonitor
+
+        pm = MagicMock()
+        em = ExitMonitor(position_manager=pm, mode="live")
+        assert em._redis is None
+
+
+# ── C2: Boundary bucket LIKE pattern tests ─────────────────────────────────────
+
+
+class TestBoundaryBucketPatterns:
+    def test_mid_bucket_single_pattern(self):
+        from v2.exit_monitor import _bucket_like_patterns
+
+        assert _bucket_like_patterns("19°C") == ["%19°C%"]
+
+    def test_le_bucket_with_celsius(self):
+        from v2.exit_monitor import _bucket_like_patterns
+
+        patterns = _bucket_like_patterns("≤19°C")
+        assert "%≤19°C%" in patterns
+        assert "%19°C or below%" in patterns
+
+    def test_ge_bucket_with_celsius(self):
+        from v2.exit_monitor import _bucket_like_patterns
+
+        patterns = _bucket_like_patterns("≥19°C")
+        assert "%≥19°C%" in patterns
+        assert "%19°C or higher%" in patterns
+        assert "%19°C or above%" in patterns
+
+    def test_ge_bucket_no_unit_fahrenheit(self):
+        """US °F buckets like '≥86' have no unit suffix."""
+        from v2.exit_monitor import _bucket_like_patterns
+
+        patterns = _bucket_like_patterns("≥86")
+        assert "%≥86%" in patterns
+        assert "%86 or higher%" in patterns
+        assert "%86 or above%" in patterns
+
+    def test_le_bucket_no_unit_fahrenheit(self):
+        from v2.exit_monitor import _bucket_like_patterns
+
+        patterns = _bucket_like_patterns("≤55")
+        assert "%≤55%" in patterns
+        assert "%55 or below%" in patterns
+
+
+class TestFetchSnapshotPriceBoundaryBuckets:
+    @pytest.mark.asyncio
+    async def test_le_bucket_matches_or_below_text(self, market_db_with_snapshots):
+        """≤19°C should match 'be 19°C or below' in bucket_label."""
+        from unittest.mock import patch
+
+        from v2.exit_monitor import _fetch_latest_snapshot_price
+
+        _seed_snapshot(
+            market_db_with_snapshots,
+            bucket_label="Will the highest temperature in Paris be 19°C or below on April 27?",
+            yes_price=0.42,
+            city="Paris",
+            market_date="2026-04-27",
+        )
+        with patch("v2.exit_monitor.get_conn", return_value=market_db_with_snapshots):
+            price = await _fetch_latest_snapshot_price("Paris", "2026-04-27", "≤19°C")
+        assert price == 0.42
+
+    @pytest.mark.asyncio
+    async def test_ge_bucket_matches_or_higher_text(self, market_db_with_snapshots):
+        from unittest.mock import patch
+
+        from v2.exit_monitor import _fetch_latest_snapshot_price
+
+        _seed_snapshot(
+            market_db_with_snapshots,
+            bucket_label="Will the highest temperature in Paris be 23°C or higher on April 27?",
+            yes_price=0.31,
+            city="Paris",
+            market_date="2026-04-27",
+        )
+        with patch("v2.exit_monitor.get_conn", return_value=market_db_with_snapshots):
+            price = await _fetch_latest_snapshot_price("Paris", "2026-04-27", "≥23°C")
+        assert price == 0.31
