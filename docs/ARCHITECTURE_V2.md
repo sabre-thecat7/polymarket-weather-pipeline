@@ -131,16 +131,16 @@ The fundamental shift from V1 to V2: **the Polymarket CLOB is the source of trut
 
 ### 3.1 State Ownership
 
-| Data | Source of Truth | Redis (Hot Cache) | SQLite (History) |
-|------|----------------|-------------------|------------------|
-| Orders (open) | **CLOB REST** | `pm:orders:{id}` | `order_log` |
-| Fills | **CLOB Notifications** | `pm:fills:{id}` | `order_log` |
-| Token positions | **CLOB Trades API** | `pm:positions:{id}` | `positions` |
-| Wallet balance | **CLOB Balance API** | `pm:wallet:balance` | `live_equity_log` |
-| Market prices | **CLOB WebSocket** | `pm:prices:{token}` | `market_snapshots` |
-| NWP forecasts | Open-Meteo API | `pm:forecasts:{city}` | `nwp_forecasts` |
-| Model coefficients | SQLite `calibration_state` | `pm:model:{city}` | `calibration_state` |
-| Signals | Computed (ephemeral) | `pm:signals:latest` | `v2_signals` |
+| Data               | Source of Truth            | Redis (Hot Cache)     | SQLite (History)    |
+| ------------------ | -------------------------- | --------------------- | ------------------- |
+| Orders (open)      | **CLOB REST**              | `pm:orders:{id}`      | `order_log`         |
+| Fills              | **CLOB Notifications**     | `pm:fills:{id}`       | `order_log`         |
+| Token positions    | **CLOB Trades API**        | `pm:positions:{id}`   | `positions`         |
+| Wallet balance     | **CLOB Balance API**       | `pm:wallet:balance`   | `live_equity_log`   |
+| Market prices      | **CLOB WebSocket**         | `pm:prices:{token}`   | `market_snapshots`  |
+| NWP forecasts      | Open-Meteo API             | `pm:forecasts:{city}` | `nwp_forecasts`     |
+| Model coefficients | SQLite `calibration_state` | `pm:model:{city}`     | `calibration_state` |
+| Signals            | Computed (ephemeral)       | `pm:signals:latest`   | `v2_signals`        |
 
 **Rules:**
 1. DB updated FROM CLOB, never the reverse
@@ -193,16 +193,16 @@ CREATED → PENDING → SENT → ACTIVE → FILLED → RESOLVED
                       └─── → FILLED
 ```
 
-| Transition | Trigger | Side Effects |
-|------------|---------|-------------|
-| CREATED→PENDING | Signal emitted | Assign `trace_id` |
-| PENDING→SENT | Pre-flight pass | `post_order()` to CLOB |
-| PENDING→REJECTED | Pre-flight fail | Log reason |
-| SENT→ACTIVE | CLOB ACK | Store CLOB `order_id` |
-| ACTIVE→PARTIAL | Partial fill notification | Update shares/cost |
-| ACTIVE→FILLED | Complete fill | Create position, compute TP/SL |
-| ACTIVE→CANCELLED | Cancel/expire | Free budget |
-| FILLED→RESOLVED | Market settles (price ≥0.95 or ≤0.05) | Compute P&L, record exit |
+| Transition       | Trigger                               | Side Effects                   |
+| ---------------- | ------------------------------------- | ------------------------------ |
+| CREATED→PENDING  | Signal emitted                        | Assign `trace_id`              |
+| PENDING→SENT     | Pre-flight pass                       | `post_order()` to CLOB         |
+| PENDING→REJECTED | Pre-flight fail                       | Log reason                     |
+| SENT→ACTIVE      | CLOB ACK                              | Store CLOB `order_id`          |
+| ACTIVE→PARTIAL   | Partial fill notification             | Update shares/cost             |
+| ACTIVE→FILLED    | Complete fill                         | Create position, compute TP/SL |
+| ACTIVE→CANCELLED | Cancel/expire                         | Free budget                    |
+| FILLED→RESOLVED  | Market settles (price ≥0.95 or ≤0.05) | Compute P&L, record exit       |
 
 **Trace chain**: `signal_id → order_id → fill_id → position_id` — every order must be traceable to the signal that produced it.
 
@@ -334,30 +334,30 @@ autoexec loop fires (every 30 min)
 
 ### V1 Latency Budget
 
-| Step | Time | Bottleneck |
-|------|------|-----------|
-| Data arrival → DB | 3-60 min | Fixed poll interval |
-| DB → signal generation | 0-30 min | Waiting for next autoexec cycle |
-| Model fit (per city) | 5-10 sec | OLS regression + SQLite queries |
-| Signal → order placed | 3-4 sec | CLOB REST API |
+| Step                          | Time          | Bottleneck                                   |
+| ----------------------------- | ------------- | -------------------------------------------- |
+| Data arrival → DB             | 3-60 min      | Fixed poll interval                          |
+| DB → signal generation        | 0-30 min      | Waiting for next autoexec cycle              |
+| Model fit (per city)          | 5-10 sec      | OLS regression + SQLite queries              |
+| Signal → order placed         | 3-4 sec       | CLOB REST API                                |
 | **Total: data event → order** | **3-60+ min** | **Dominated by poll intervals + cycle wait** |
 
 ### V1 Database: Current Size (as of 2026-03-10)
 
-| Table | Rows | Notes |
-|-------|------|-------|
-| `nwp_forecasts` | 61,063 | Since Dec 2025. ~600/day growing. |
-| `station_daily` | 440,382 | **427k are ERA5** (65 years of climatology). Only ~13k are real obs. |
-| `market_snapshots` | 127,935 | Since Mar 6. **~25k/day** and accelerating. Biggest grower. |
-| `station_obs_hourly` | 15,168 | ~700/day. Manageable. |
-| `raw_responses` | 4,187 | **22 MB of JSON**. Debug-only. |
-| `ensemble_forecasts` | 1,696 | Slow growth (4x/day × cities). |
-| `backtest_results` | 6,200 | Written on manual backtest runs. |
-| `order_log` | 503 | Dry-run orders. Slow growth. |
-| `collector_log` | 817 | Audit trail. |
-| `calibration_state` | 6 | 1 row per fitted city. Overwritten. |
-| `model_calibration` | 48 | Small. |
-| **Total DB size** | | **191 MB** (mostly ERA5 + raw_responses) |
+| Table                | Rows    | Notes                                                                |
+| -------------------- | ------- | -------------------------------------------------------------------- |
+| `nwp_forecasts`      | 61,063  | Since Dec 2025. ~600/day growing.                                    |
+| `station_daily`      | 440,382 | **427k are ERA5** (65 years of climatology). Only ~13k are real obs. |
+| `market_snapshots`   | 127,935 | Since Mar 6. **~25k/day** and accelerating. Biggest grower.          |
+| `station_obs_hourly` | 15,168  | ~700/day. Manageable.                                                |
+| `raw_responses`      | 4,187   | **22 MB of JSON**. Debug-only.                                       |
+| `ensemble_forecasts` | 1,696   | Slow growth (4x/day × cities).                                       |
+| `backtest_results`   | 6,200   | Written on manual backtest runs.                                     |
+| `order_log`          | 503     | Dry-run orders. Slow growth.                                         |
+| `collector_log`      | 817     | Audit trail.                                                         |
+| `calibration_state`  | 6       | 1 row per fitted city. Overwritten.                                  |
+| `model_calibration`  | 48      | Small.                                                               |
+| **Total DB size**    |         | **191 MB** (mostly ERA5 + raw_responses)                             |
 
 ### V1 Strengths (Keep These)
 
@@ -483,31 +483,31 @@ Phase 5: LIVE TRADING
 
 ### What Happens to Each V1 Component
 
-| V1 Component | During Migration | Final State |
-|---|---|---|
-| `scheduler.py` | Runs unchanged through Phase 1-2. Collectors-only in Phase 3. | Shut down in Phase 4. |
-| `collectors/forecast_collector.py` | Runs in V1 through Phase 2. V2 async version runs in parallel. | Replaced by V2 async collector. |
-| `collectors/station_collector.py` | Same as above. | Replaced. |
-| `collectors/market_collector.py` | Same as above. Websocket supplements (not replaces) REST polling in Phase 1. | REST polling kept as fallback. Websocket is primary. |
-| `collectors/ensemble_collector.py` | Same as above. | Replaced by V2 async collector. |
-| `collectors/db.py` | SQLite remains the durable store throughout. Redis added as hot-state cache. | SQLite stays as canonical store. Redis is cache layer. |
-| `models/bayesian_temp.py` | Model math unchanged. `fit()` moves to background trainer. `predict()` served from memory. | Same model, split into trainer + server. |
-| `models/signals.py` | V1 signal generation runs through Phase 2. V2 signal engine runs in parallel. | Replaced by V2 signal engine. |
-| `models/live_tracker.py` | Runs in V1 through Phase 2. V2 event-driven tracker replaces it. | Replaced. Core logic preserved. |
-| `trading/executor.py` | V1 executes through Phase 2. V2 execution layer in Phase 3 (dry-run only). | Replaced by V2 OMS + execution algos. |
-| `trading/autoexec.py` | Runs unchanged through Phase 2. Disabled in Phase 3. | Replaced by V2 event loop. |
-| `trading/positions.py` | V1 PositionManager reads/writes SQLite. V2 reads same tables. | Replaced by V2 real-time position manager (Redis-backed). |
-| `trading/risk.py` | V1 RiskLimits/RiskMonitor run through Phase 2. | Replaced by V2 pre-trade gate + real-time risk. |
-| `trading/fills.py` | V1 fill tracking runs through Phase 2. | Replaced by V2 OMS (websocket fill notifications). |
-| `trading/hrrr_morning.py` | Runs in V1 through Phase 2. Logic absorbed into V2 signal engine. | Absorbed. Separate strategy becomes a signal source. |
-| `scripts/backtester.py` | Untouched. Reads from SQLite. | Same. SQLite is fast enough for analytics at our scale. |
-| `scripts/calibrate.py` | Untouched. | Same. |
-| `dashboard.py` | Untouched. Reads from SQLite. | Live widgets read from Redis. Historical charts read SQLite. |
-| `tests/` | All 226 tests continue passing throughout migration. | Extended with V2 integration tests. |
-| SQLite DB | Primary durable store throughout. | **Stays as canonical store.** Never demoted. |
-| `order_log` table | V1 writes dry-run orders. V2 writes to separate `order_log_v2` during parallel phase. | Merged after validation. |
-| `calibration_state` table | V1 writes fitted model state. V2 model server reads it. | Coefficients cached in Redis for fast reads. SQLite is source of truth. |
-| `backtest_results` table | Read-only by dashboard. | Stays in SQLite. |
+| V1 Component                       | During Migration                                                                           | Final State                                                             |
+| ---------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| `scheduler.py`                     | Runs unchanged through Phase 1-2. Collectors-only in Phase 3.                              | Shut down in Phase 4.                                                   |
+| `collectors/forecast_collector.py` | Runs in V1 through Phase 2. V2 async version runs in parallel.                             | Replaced by V2 async collector.                                         |
+| `collectors/station_collector.py`  | Same as above.                                                                             | Replaced.                                                               |
+| `collectors/market_collector.py`   | Same as above. Websocket supplements (not replaces) REST polling in Phase 1.               | REST polling kept as fallback. Websocket is primary.                    |
+| `collectors/ensemble_collector.py` | Same as above.                                                                             | Replaced by V2 async collector.                                         |
+| `collectors/db.py`                 | SQLite remains the durable store throughout. Redis added as hot-state cache.               | SQLite stays as canonical store. Redis is cache layer.                  |
+| `models/bayesian_temp.py`          | Model math unchanged. `fit()` moves to background trainer. `predict()` served from memory. | Same model, split into trainer + server.                                |
+| `models/signals.py`                | V1 signal generation runs through Phase 2. V2 signal engine runs in parallel.              | Replaced by V2 signal engine.                                           |
+| `models/live_tracker.py`           | Runs in V1 through Phase 2. V2 event-driven tracker replaces it.                           | Replaced. Core logic preserved.                                         |
+| `trading/executor.py`              | V1 executes through Phase 2. V2 execution layer in Phase 3 (dry-run only).                 | Replaced by V2 OMS + execution algos.                                   |
+| `trading/autoexec.py`              | Runs unchanged through Phase 2. Disabled in Phase 3.                                       | Replaced by V2 event loop.                                              |
+| `trading/positions.py`             | V1 PositionManager reads/writes SQLite. V2 reads same tables.                              | Replaced by V2 real-time position manager (Redis-backed).               |
+| `trading/risk.py`                  | V1 RiskLimits/RiskMonitor run through Phase 2.                                             | Replaced by V2 pre-trade gate + real-time risk.                         |
+| `trading/fills.py`                 | V1 fill tracking runs through Phase 2.                                                     | Replaced by V2 OMS (websocket fill notifications).                      |
+| `trading/hrrr_morning.py`          | Runs in V1 through Phase 2. Logic absorbed into V2 signal engine.                          | Absorbed. Separate strategy becomes a signal source.                    |
+| `scripts/backtester.py`            | Untouched. Reads from SQLite.                                                              | Same. SQLite is fast enough for analytics at our scale.                 |
+| `scripts/calibrate.py`             | Untouched.                                                                                 | Same.                                                                   |
+| `dashboard.py`                     | Untouched. Reads from SQLite.                                                              | Live widgets read from Redis. Historical charts read SQLite.            |
+| `tests/`                           | All 226 tests continue passing throughout migration.                                       | Extended with V2 integration tests.                                     |
+| SQLite DB                          | Primary durable store throughout.                                                          | **Stays as canonical store.** Never demoted.                            |
+| `order_log` table                  | V1 writes dry-run orders. V2 writes to separate `order_log_v2` during parallel phase.      | Merged after validation.                                                |
+| `calibration_state` table          | V1 writes fitted model state. V2 model server reads it.                                    | Coefficients cached in Redis for fast reads. SQLite is source of truth. |
+| `backtest_results` table           | Read-only by dashboard.                                                                    | Stays in SQLite.                                                        |
 
 ### Data Continuity Guarantee
 
@@ -804,12 +804,12 @@ V2 collectors are async (httpx), dual-write (SQLite → Redis → event), and co
 
 ### 7.1 Collector Inventory
 
-| Collector | Source | Frequency | V2 File | Redis Key |
-|-----------|--------|-----------|---------|-----------|
-| **Forecast** | Open-Meteo NWP API | 60 min (smart polling in Wave 6) | `v2/collectors/forecast.py` | `pm:forecasts:{city}:{date}` |
-| **Station** | IEM ASOS + NWS + Open-Meteo + METAR | 15 min | `v2/collectors/station.py` | `pm:obs:{city}` |
-| **Ensemble** | Open-Meteo Ensemble API | 6 hours | `v2/collectors/ensemble.py` | `pm:ensemble:{city}:{date}` |
-| **Market** | Gamma REST API (Polymarket) | 3 min | `v2/collectors/market.py` | `pm:market:{city}:{date}` |
+| Collector    | Source                              | Frequency                        | V2 File                     | Redis Key                    |
+| ------------ | ----------------------------------- | -------------------------------- | --------------------------- | ---------------------------- |
+| **Forecast** | Open-Meteo NWP API                  | 60 min (smart polling in Wave 6) | `v2/collectors/forecast.py` | `pm:forecasts:{city}:{date}` |
+| **Station**  | IEM ASOS + NWS + Open-Meteo + METAR | 15 min                           | `v2/collectors/station.py`  | `pm:obs:{city}`              |
+| **Ensemble** | Open-Meteo Ensemble API             | 6 hours                          | `v2/collectors/ensemble.py` | `pm:ensemble:{city}:{date}`  |
+| **Market**   | Gamma REST API (Polymarket)         | 3 min                            | `v2/collectors/market.py`   | `pm:market:{city}:{date}`    |
 
 ### 7.2 Dual-Write Pattern
 
@@ -912,11 +912,11 @@ HOT PATH (Redis, <1ms):                    COLD PATH (SQLite, 1-10ms):
 As of 2026-04-06, the monolithic `weather_trading.db` is replaced by three
 purpose-built databases, each in WAL mode:
 
-| Tier | File | Size | Contents |
-|------|------|------|----------|
-| **trading** | `data/trading.db` | 94 MB | orders, positions, signals, calibration, equity |
-| **weather** | `data/weather.db` | 4.2 GB | nwp_forecasts, station_daily, wu_daily, ensemble |
-| **market** | `data/market_ts.db` | 30 GB | market_snapshots, bbo_history, raw_responses |
+| Tier        | File                | Size   | Contents                                         |
+| ----------- | ------------------- | ------ | ------------------------------------------------ |
+| **trading** | `data/trading.db`   | 94 MB  | orders, positions, signals, calibration, equity  |
+| **weather** | `data/weather.db`   | 4.2 GB | nwp_forecasts, station_daily, wu_daily, ensemble |
+| **market**  | `data/market_ts.db` | 30 GB  | market_snapshots, bbo_history, raw_responses     |
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
@@ -1023,13 +1023,13 @@ Current:     Each DB operation opens a fresh connection. Works but wasteful.
 Risk level:  LOW (WAL handles this) but watch for:
 ```
 
-| Scenario | Risk | Mitigation |
-|----------|------|------------|
-| OMS reads budget while signal engine writes | None — WAL snapshot isolation | Readers see consistent state |
-| Position resolver closes position while trailing TP checks it | LOW — both check `status='open'` before acting | First writer wins, second sees updated status |
-| Model trainer saves state while signal engine predicts | MEDIUM — `model_server._xgb` replaced mid-prediction | Fixed: shallow copy per prediction (v2/model_server.py) |
-| V1 + V2 both write to order_log | None — V2 writes to v2_orders (separate table) | Isolated by design |
-| Compounding reads P&L while resolver writes P&L | LOW — effective_bankroll() is a point-in-time snapshot | At worst, bankroll is 1 cycle stale |
+| Scenario                                                      | Risk                                                   | Mitigation                                              |
+| ------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------- |
+| OMS reads budget while signal engine writes                   | None — WAL snapshot isolation                          | Readers see consistent state                            |
+| Position resolver closes position while trailing TP checks it | LOW — both check `status='open'` before acting         | First writer wins, second sees updated status           |
+| Model trainer saves state while signal engine predicts        | MEDIUM — `model_server._xgb` replaced mid-prediction   | Fixed: shallow copy per prediction (v2/model_server.py) |
+| V1 + V2 both write to order_log                               | None — V2 writes to v2_orders (separate table)         | Isolated by design                                      |
+| Compounding reads P&L while resolver writes P&L               | LOW — effective_bankroll() is a point-in-time snapshot | At worst, bankroll is 1 cycle stale                     |
 
 #### 6. Test Isolation
 
@@ -1072,12 +1072,12 @@ class ModelConfig:
 ```
 
 **Current routing (Strategy G)**:
-| City | Lead | Primary | Shadows |
-|------|------|---------|---------|
-| US | D-0 | ols_base | xgb_base, ols_conformal, xgb_cqr |
-| US | D-1 | ols_base | xgb_base, ols_conformal, xgb_cqr |
-| INTL | D-0 | xgb_base | ols_base, ols_conformal, xgb_cqr |
-| INTL | D-1 | ols_base | ols_conformal, xgb_cqr (xgb_base disabled) |
+| City | Lead | Primary  | Shadows                                    |
+| ---- | ---- | -------- | ------------------------------------------ |
+| US   | D-0  | ols_base | xgb_base, ols_conformal, xgb_cqr           |
+| US   | D-1  | ols_base | xgb_base, ols_conformal, xgb_cqr           |
+| INTL | D-0  | xgb_base | ols_base, ols_conformal, xgb_cqr           |
+| INTL | D-1  | ols_base | ols_conformal, xgb_cqr (xgb_base disabled) |
 
 Signal engine uses `registry.get_primary()` and `registry.get_shadows()` — no hardcoded routing decisions. Adding new variants (Kalshi, per-city XGB, ensembles) requires only registry entries.
 
@@ -1103,13 +1103,13 @@ Both log shadow signals to `v2_signals.variant` column. NOT dispatched to OMS. P
 
 ### City Coverage (38 cities, updated 2026-03-31)
 
-| Region | Cities | Models | Short-Range | Notes |
-|--------|--------|--------|-------------|-------|
-| US (11) | NYC, Chicago, Dallas, Miami, Atlanta, Seattle, Austin, Denver, Houston, LA, SF | 10-12 | HRRR (hourly) + NBM | HrrrWatcher (#68) monitors 11 cities |
-| Europe (9) | London, Paris, Munich, Milan, Warsaw, Ankara, Tel Aviv, Istanbul, **Moscow** | 9-12 | icon_eu (Istanbul, Ankara, Moscow) | Moscow new 2026-03-31 |
-| APAC (11) | Tokyo, Seoul, Hong Kong, Shanghai, Singapore, Taipei, Beijing, Chengdu, Chongqing, Shenzhen, Wuhan | 9 | None | Global models only |
-| Americas (5) | Toronto, Wellington, Buenos Aires, Sao Paulo, Mexico City | 9-11 | None | |
-| Other (2) | Wellington, Lucknow | 9 | None | |
+| Region       | Cities                                                                                             | Models | Short-Range                        | Notes                                |
+| ------------ | -------------------------------------------------------------------------------------------------- | ------ | ---------------------------------- | ------------------------------------ |
+| US (11)      | NYC, Chicago, Dallas, Miami, Atlanta, Seattle, Austin, Denver, Houston, LA, SF                     | 10-12  | HRRR (hourly) + NBM                | HrrrWatcher (#68) monitors 11 cities |
+| Europe (9)   | London, Paris, Munich, Milan, Warsaw, Ankara, Tel Aviv, Istanbul, **Moscow**                       | 9-12   | icon_eu (Istanbul, Ankara, Moscow) | Moscow new 2026-03-31                |
+| APAC (11)    | Tokyo, Seoul, Hong Kong, Shanghai, Singapore, Taipei, Beijing, Chengdu, Chongqing, Shenzhen, Wuhan | 9      | None                               | Global models only                   |
+| Americas (5) | Toronto, Wellington, Buenos Aires, Sao Paulo, Mexico City                                          | 9-11   | None                               |                                      |
+| Other (2)    | Wellington, Lucknow                                                                                | 9      | None                               |                                      |
 
 ### Auto-Tiering System (AT2, built 2026-03-31)
 
@@ -1168,15 +1168,15 @@ The model predicts daily high temperature and converts to bucket probabilities f
 μ = α + Σ_m ( β_m × f_m  +  γ_m × f_m × L )
 ```
 
-| Symbol | Meaning |
-|--------|---------|
-| `μ` | Predicted high temperature |
-| `α` | Intercept (bias correction) |
-| `f_m` | Forecast from NWP model m (°F or °C, native unit) |
-| `β_m` | Base weight for model m (at lead=0) |
-| `γ_m` | Lead-time interaction — how model m's weight changes with lead |
-| `L` | Lead time in days (0, 1, 2, 3) |
-| `m` | Models in the regression (city-specific, 9-12 models) |
+| Symbol | Meaning                                                        |
+| ------ | -------------------------------------------------------------- |
+| `μ`    | Predicted high temperature                                     |
+| `α`    | Intercept (bias correction)                                    |
+| `f_m`  | Forecast from NWP model m (°F or °C, native unit)              |
+| `β_m`  | Base weight for model m (at lead=0)                            |
+| `γ_m`  | Lead-time interaction — how model m's weight changes with lead |
+| `L`    | Lead time in days (0, 1, 2, 3)                                 |
+| `m`    | Models in the regression (city-specific, 9-12 models)          |
 
 At D-0, effective weight = `β_m`. At D-2, effective weight = `β_m + 2×γ_m`. This lets the model learn that e.g. HRRR is dominant at D-0 but irrelevant at D-3.
 
@@ -1190,13 +1190,13 @@ At D-0, effective weight = `β_m`. At D-2, effective weight = `β_m + 2×γ_m`. 
 σ = σ_base(lead) × (1 + δ × spread / mean_spread)
 ```
 
-| Symbol | Meaning |
-|--------|---------|
-| `σ` | Prediction uncertainty (standard deviation) |
+| Symbol         | Meaning                                                                            |
+| -------------- | ---------------------------------------------------------------------------------- |
+| `σ`            | Prediction uncertainty (standard deviation)                                        |
 | `σ_base(lead)` | Per-lead residual std from Stage 1.5 regression (e.g., D-0 ≈ 1.08°F, D-2 ≈ 1.62°F) |
-| `δ` | Ensemble spread scaling factor (calibrated from data) |
-| `spread` | Ensemble spread for this prediction (max - min across GFS/ECMWF/ICON members) |
-| `mean_spread` | Historical average spread (normalizer) |
+| `δ`            | Ensemble spread scaling factor (calibrated from data)                              |
+| `spread`       | Ensemble spread for this prediction (max - min across GFS/ECMWF/ICON members)      |
+| `mean_spread`  | Historical average spread (normalizer)                                             |
 
 **What δ calibration does**: Answers "how much does ensemble disagreement predict model error?"
 
@@ -1285,12 +1285,12 @@ NWP forecasts → OLS/XGB point estimate (μ_reg, σ_reg)
 
 ### Model Serving Architecture (V2)
 
-| Concern | V1 (Current) | V2 (Proposed) |
-|---------|-------------|---------------|
-| **Fit** | Inline — refit every autoexec cycle (~30s) | Background trainer — refit every 6-12h, or on new actuals |
-| **Predict** | From DB (~200ms) | From cached coefficients in memory (<10ms) |
-| **State** | `calibration_state` table (SQLite) | Same + Redis cache for hot-path reads |
-| **Coefficients** | Loaded from DB on every signal generation | Loaded once, hot-reloaded on trainer publish |
+| Concern          | V1 (Current)                               | V2 (Proposed)                                             |
+| ---------------- | ------------------------------------------ | --------------------------------------------------------- |
+| **Fit**          | Inline — refit every autoexec cycle (~30s) | Background trainer — refit every 6-12h, or on new actuals |
+| **Predict**      | From DB (~200ms)                           | From cached coefficients in memory (<10ms)                |
+| **State**        | `calibration_state` table (SQLite)         | Same + Redis cache for hot-path reads                     |
+| **Coefficients** | Loaded from DB on every signal generation  | Loaded once, hot-reloaded on trainer publish              |
 
 Background trainer publishes new coefficients → Redis → model server picks up without restart. Predict path never touches SQLite.
 
@@ -1302,20 +1302,20 @@ Per-lead separate regressions. Higher leads have fewer models (HRRR/GraphCast D-
 
 **US cities (NYC, Dallas, Chicago, etc.):**
 
-| Lead | Models | Key Models | Residual Std (NYC) |
-|------|--------|-----------|-------------------|
-| D-0 | 12 | GFS, ECMWF, NBM, **HRRR**, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege, **GraphCast** | 1.54°F |
-| D-1 | 11 | GFS, ECMWF, NBM, **HRRR**, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege | 2.23°F |
-| D-2 | 10 | GFS, ECMWF, NBM, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege | 3.10°F |
-| D-3 | 10 | Same as D-2 | 3.29°F |
+| Lead | Models | Key Models                                                                       | Residual Std (NYC) |
+| ---- | ------ | -------------------------------------------------------------------------------- | ------------------ |
+| D-0  | 12     | GFS, ECMWF, NBM, **HRRR**, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege, **GraphCast** | 1.54°F             |
+| D-1  | 11     | GFS, ECMWF, NBM, **HRRR**, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege                | 2.23°F             |
+| D-2  | 10     | GFS, ECMWF, NBM, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege                          | 3.10°F             |
+| D-3  | 10     | Same as D-2                                                                      | 3.29°F             |
 
 **INTL cities (Shanghai, Tokyo, etc.):**
 
-| Lead | Models | Residual Std (Shanghai) |
-|------|--------|------------------------|
-| D-0 | 9-10 | GFS, ECMWF, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege (+regional if available) | 0.65°C |
-| D-1 | 9-10 | Same set | 0.93°C |
-| D-2 | 9-10 | Same (minus HRRR/GraphCast) | 1.11°C |
+| Lead | Models | Residual Std (Shanghai)                                                     |
+| ---- | ------ | --------------------------------------------------------------------------- |
+| D-0  | 9-10   | GFS, ECMWF, ICON, GEM, UKMO, JMA, KMA, CMA, Arpege (+regional if available) | 0.65°C |
+| D-1  | 9-10   | Same set                                                                    | 0.93°C |
+| D-2  | 9-10   | Same (minus HRRR/GraphCast)                                                 | 1.11°C |
 
 Regional models by location:
 - icon_eu: Istanbul, Ankara, Moscow, Warsaw, Milan, Munich, Paris, London, Madrid
@@ -1377,21 +1377,21 @@ point predictions). See `docs/STRATEGY_NEXT.md` for full analysis and implementa
 
 ### Signal Types (Priority Order)
 
-| Priority | Signal Type | Lead | Trigger | Edge Source |
-|----------|-------------|------|---------|-------------|
-| 1 | **Live Tracker** | D-0 | Station obs confirms actual high | Confirmed outcome — near-zero model error |
-| 2 | **D-0 High-Confidence Play** | D-0 | Rapid-refresh model update (HRRR, JMA MSM, MET Norway, etc.) | Information speed — model knows before market adjusts |
-| 3 | **Regular D-0** | D-0 | Scheduled autoexec | NWP bias correction + crowd mispricing |
-| 4 | **Regular D-1** | D-1 | Scheduled autoexec | Same, lower model confidence |
-| 5 | **Regular D-2** | D-2 | Scheduled autoexec | Market most mispriced, primary entry point |
+| Priority | Signal Type                  | Lead | Trigger                                                      | Edge Source                                           |
+| -------- | ---------------------------- | ---- | ------------------------------------------------------------ | ----------------------------------------------------- |
+| 1        | **Live Tracker**             | D-0  | Station obs confirms actual high                             | Confirmed outcome — near-zero model error             |
+| 2        | **D-0 High-Confidence Play** | D-0  | Rapid-refresh model update (HRRR, JMA MSM, MET Norway, etc.) | Information speed — model knows before market adjusts |
+| 3        | **Regular D-0**              | D-0  | Scheduled autoexec                                           | NWP bias correction + crowd mispricing                |
+| 4        | **Regular D-1**              | D-1  | Scheduled autoexec                                           | Same, lower model confidence                          |
+| 5        | **Regular D-2**              | D-2  | Scheduled autoexec                                           | Market most mispriced, primary entry point            |
 
 ### Three Edges Exploited
 
-| Edge | Source | How We Exploit It | Leads |
-|------|--------|------------------|-------|
-| **NWP Bias Correction** | Raw models run cold (-2.1°F avg). Bayesian ensemble corrects to -0.19°F | NO trades on cold-biased tail buckets. YES trades on warm-shifted mode | All |
-| **Information Speed** | Rapid-refresh models (HRRR 1h, JMA MSM 3h, MET Norway 1h) update before market adjusts | D-0 high-confidence play: buy winning bucket at 15-30¢ before market adjusts to 60-90¢ | D-0 |
-| **Crowd Mispricing** | Market vol-fav hits 14%. Crowd overbets tails | NO trades on overpriced tails (87% win rate). Systematic edge across all leads | All |
+| Edge                    | Source                                                                                 | How We Exploit It                                                                      | Leads |
+| ----------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ----- |
+| **NWP Bias Correction** | Raw models run cold (-2.1°F avg). Bayesian ensemble corrects to -0.19°F                | NO trades on cold-biased tail buckets. YES trades on warm-shifted mode                 | All   |
+| **Information Speed**   | Rapid-refresh models (HRRR 1h, JMA MSM 3h, MET Norway 1h) update before market adjusts | D-0 high-confidence play: buy winning bucket at 15-30¢ before market adjusts to 60-90¢ | D-0   |
+| **Crowd Mispricing**    | Market vol-fav hits 14%. Crowd overbets tails                                          | NO trades on overpriced tails (87% win rate). Systematic edge across all leads         | All   |
 
 ### D-0 Entry Thresholds
 
@@ -1399,26 +1399,26 @@ point predictions). See `docs/STRATEGY_NEXT.md` for full analysis and implementa
 
 Replaces the V1 `hrrr_morning.py`. Works with **any city's rapid-refresh model**:
 
-| City | Rapid-Refresh Model | Update | Status |
-|------|--------------------| -------|--------|
-| US (all 6) | `ncep_hrrr_conus` | 1h | Active |
-| Seoul | `jma_msm` | 3h | Active (not wired into D-0 play yet) |
-| Tokyo | `jma_msm` | 3h | Active (not wired yet) |
-| London | `metno_nordic` | 1h | Proposed — P1 priority |
-| Paris, Munich | `dmi_harmonie_arome_europe` | 3h | Proposed — P2 |
-| Tel Aviv, Ankara | `dmi_harmonie_arome_europe` | 3h | Proposed — P2, edge coverage |
-| Toronto, Lucknow, Buenos Aires, Sao Paulo, Wellington | — | — | No rapid-refresh available |
+| City                                                  | Rapid-Refresh Model         | Update | Status                               |
+| ----------------------------------------------------- | --------------------------- | ------ | ------------------------------------ |
+| US (all 6)                                            | `ncep_hrrr_conus`           | 1h     | Active                               |
+| Seoul                                                 | `jma_msm`                   | 3h     | Active (not wired into D-0 play yet) |
+| Tokyo                                                 | `jma_msm`                   | 3h     | Active (not wired yet)               |
+| London                                                | `metno_nordic`              | 1h     | Proposed — P1 priority               |
+| Paris, Munich                                         | `dmi_harmonie_arome_europe` | 3h     | Proposed — P2                        |
+| Tel Aviv, Ankara                                      | `dmi_harmonie_arome_europe` | 3h     | Proposed — P2, edge coverage         |
+| Toronto, Lucknow, Buenos Aires, Sao Paulo, Wellington | —                           | —      | No rapid-refresh available           |
 
 **Entry gates:**
 
-| Gate | Threshold | Rationale |
-|------|-----------|-----------|
-| Top-bucket model probability | **≥ 50%** | Model must have a clear winner |
-| Gap to second bucket | **≥ 10%** | No unclear signals — top bucket must dominate |
-| Edge (model prob − market price) | **≥ 5%** | Enough room for fees + spread after half-Kelly |
-| Ensemble spread | **< 2× mean_spread** | Models must broadly agree (δ would flatten probs anyway, but also skip) |
-| Entry price (YES side) | **≤ 50¢** | Never overpay — if market already priced at 50¢+, edge is captured |
-| δ calibrated? | Preferred | If δ on prior (0.15), reduce tier cap by 50% |
+| Gate                             | Threshold            | Rationale                                                               |
+| -------------------------------- | -------------------- | ----------------------------------------------------------------------- |
+| Top-bucket model probability     | **≥ 50%**            | Model must have a clear winner                                          |
+| Gap to second bucket             | **≥ 10%**            | No unclear signals — top bucket must dominate                           |
+| Edge (model prob − market price) | **≥ 5%**             | Enough room for fees + spread after half-Kelly                          |
+| Ensemble spread                  | **< 2× mean_spread** | Models must broadly agree (δ would flatten probs anyway, but also skip) |
+| Entry price (YES side)           | **≤ 50¢**            | Never overpay — if market already priced at 50¢+, edge is captured      |
+| δ calibrated?                    | Preferred            | If δ on prior (0.15), reduce tier cap by 50%                            |
 
 **Trading window per city** (in local time):
 
@@ -1437,18 +1437,18 @@ RAPID_REFRESH_CONFIG = {
 
 #### D-0 Regular Signals (NO-side tail trades)
 
-| Gate | Threshold |
-|------|-----------|
-| Edge | **≥ 8%** — market has mostly adjusted by D-0 |
+| Gate                         | Threshold                                                          |
+| ---------------------------- | ------------------------------------------------------------------ |
+| Edge                         | **≥ 8%** — market has mostly adjusted by D-0                       |
 | Model probability for bucket | **≤ 5%** for NO trades — only sell against near-impossible buckets |
-| Market price (YES side) | **≥ 10¢** — don't sell against penny buckets (no liquidity) |
+| Market price (YES side)      | **≥ 10¢** — don't sell against penny buckets (no liquidity)        |
 
 #### D-1 / D-2 Regular Signals
 
-| Lead | Min Edge | Role |
-|------|----------|------|
-| D-2 | **3%** | Primary entry — markets most mispriced, enter small |
-| D-1 | **5%** | Adjustment — add to winners if edge improved, or let TP/SL manage |
+| Lead | Min Edge | Role                                                              |
+| ---- | -------- | ----------------------------------------------------------------- |
+| D-2  | **3%**   | Primary entry — markets most mispriced, enter small               |
+| D-1  | **5%**   | Adjustment — add to winners if edge improved, or let TP/SL manage |
 
 ### Signal Deduplication and Expiry
 
@@ -1460,10 +1460,10 @@ RAPID_REFRESH_CONFIG = {
 
 Model selection is determined by city region. This was decided based on walk-forward backtest and dry-run P&L analysis (see `docs/STRATEGY_ANALYSIS_2026-03-20.md`).
 
-| Region | Cities | Model | Tiers | Leads | Rationale |
-|--------|--------|-------|-------|-------|-----------|
-| **US** | NYC, Chicago, Dallas, Miami, Atlanta, Seattle | OLS | Lotto + Core only | D-0, D-1 | OLS PF 2.26 in US. XGB std (2.99 F) smears across narrow 2 F buckets. |
-| **International** | 19 other cities | XGBoost | All tiers | D-0, D-1 | XGB PF 2.22 in INTL. 1 C buckets are wide enough for quantile-derived std. |
+| Region            | Cities                                        | Model   | Tiers             | Leads    | Rationale                                                                  |
+| ----------------- | --------------------------------------------- | ------- | ----------------- | -------- | -------------------------------------------------------------------------- |
+| **US**            | NYC, Chicago, Dallas, Miami, Atlanta, Seattle | OLS     | Lotto + Core only | D-0, D-1 | OLS PF 2.26 in US. XGB std (2.99 F) smears across narrow 2 F buckets.      |
+| **International** | 19 other cities                               | XGBoost | All tiers         | D-0, D-1 | XGB PF 2.22 in INTL. 1 C buckets are wide enough for quantile-derived std. |
 
 **Global policy changes:**
 - **D-2 disabled globally** — negative or marginal edge at all leads > D-1.
@@ -1540,22 +1540,22 @@ Signal Engine (v2/signal_engine.py)
 
 ### Execution Modes
 
-| Mode | Behavior |
-|------|----------|
-| `dry` | Full pipeline, skip `post_order()` — same state machine, same logging |
-| `live` | Full pipeline, place real CLOB orders |
+| Mode   | Behavior                                                              |
+| ------ | --------------------------------------------------------------------- |
+| `dry`  | Full pipeline, skip `post_order()` — same state machine, same logging |
+| `live` | Full pipeline, place real CLOB orders                                 |
 
 ### Key Config (Wave 7)
 
-| Parameter | Value | Source |
-|-----------|-------|--------|
-| Strategy G routing | OLS-US + XGB-INTL | `REGION_ROUTING = True` |
-| Max lead | D-0 + D-1 only | `MAX_LEAD_HOURS = 36` |
-| Portfolio cap | 80% of effective equity | `MAX_PORTFOLIO_EXPOSURE = 0.80` |
-| Max positions | 80 | `MAX_OPEN_POSITIONS = 80` |
-| Daily loss cap | -$500 | `DAILY_LOSS_CAP = -500` |
-| Compounding | On | `COMPOUNDING = True` |
-| Exit strategy | Hybrid (hold + selective trail) | `EXIT_RULES` config |
+| Parameter          | Value                           | Source                          |
+| ------------------ | ------------------------------- | ------------------------------- |
+| Strategy G routing | OLS-US + XGB-INTL               | `REGION_ROUTING = True`         |
+| Max lead           | D-0 + D-1 only                  | `MAX_LEAD_HOURS = 36`           |
+| Portfolio cap      | 80% of effective equity         | `MAX_PORTFOLIO_EXPOSURE = 0.80` |
+| Max positions      | 80                              | `MAX_OPEN_POSITIONS = 80`       |
+| Daily loss cap     | -$500                           | `DAILY_LOSS_CAP = -500`         |
+| Compounding        | On                              | `COMPOUNDING = True`            |
+| Exit strategy      | Hybrid (hold + selective trail) | `EXIT_RULES` config             |
 
 ---
 
@@ -1566,14 +1566,14 @@ Signal Engine (v2/signal_engine.py)
 Core design: **trailing TP on nearly all positions**. V1 simulation (882 orders, 18 dates):
 TP 3x = +$77,850 vs hold +$19,966. PF 1.74 → 8.57, Sharpe 0.87 → 2.27, Max DD $4,486 → $547.
 
-| Segment | Condition | Strategy | Activation | Pullback | Action |
-|---------|-----------|----------|------------|----------|--------|
-| `yes_lotto` | YES, <10¢ any bucket | Trailing TP | 3× entry | 15% from peak | Sell 75%, hold 25% |
-| `yes_edge_5_plus` | YES, edge ≥5% | Trailing TP | 2× entry | 15% from peak | Sell 75%, hold 25% |
-| `no_core` | NO, 10-50¢ | Trailing TP config | 1.5× entry | 15% from peak | Shadow/hold live |
-| `no_mid` | NO, 50-70¢ | Trailing TP | 1.05× entry | 15% from peak | Sell 75%, hold 25% |
-| `no_expensive` | NO, ≥70¢ | Trailing TP config | 1.2× entry | 15% from peak | Shadow/hold live |
-| Everything else | YES <5% edge non-lotto, NO <10¢ | Hold | — | — | Hold to $1 or $0 |
+| Segment           | Condition                       | Strategy           | Activation  | Pullback      | Action             |
+| ----------------- | ------------------------------- | ------------------ | ----------- | ------------- | ------------------ |
+| `yes_lotto`       | YES, <10¢ any bucket            | Trailing TP        | 3× entry    | 15% from peak | Sell 75%, hold 25% |
+| `yes_edge_5_plus` | YES, edge ≥5%                   | Trailing TP        | 2× entry    | 15% from peak | Sell 75%, hold 25% |
+| `no_core`         | NO, 10-50¢                      | Trailing TP config | 1.5× entry  | 15% from peak | Shadow/hold live   |
+| `no_mid`          | NO, 50-70¢                      | Trailing TP        | 1.05× entry | 15% from peak | Sell 75%, hold 25% |
+| `no_expensive`    | NO, ≥70¢                        | Trailing TP config | 1.2× entry  | 15% from peak | Shadow/hold live   |
+| Everything else   | YES <5% edge non-lotto, NO <10¢ | Hold               | —           | —             | Hold to $1 or $0   |
 
 Live tracked SELLs currently route only for INTL `yes_lotto`, `yes_edge_5_plus`, and `no_mid`. US TP plus NO `no_core` / `no_expensive` remain shadow-only.
 
@@ -1743,13 +1743,13 @@ OPEN  ────────────────────────�
 
 ### Risk Gate — Pre-Trade Checks (#33)
 
-| Check | Threshold | Action | Scoped to Mode |
-|-------|-----------|--------|----------------|
-| Daily loss cap | -20% of effective bankroll | Hard block | Yes (dry/live independent) |
-| Max open positions | 150 | Hard block | Yes |
-| Bid/ask spread | >10% hard block, 5-10% half size | Continuous | — |
-| Stale data | >300s | Hard block | — |
-| Ensemble spread | 3-15°F sweet spot | Continuous sizing | — |
+| Check              | Threshold                        | Action            | Scoped to Mode             |
+| ------------------ | -------------------------------- | ----------------- | -------------------------- |
+| Daily loss cap     | -20% of effective bankroll       | Hard block        | Yes (dry/live independent) |
+| Max open positions | 150                              | Hard block        | Yes                        |
+| Bid/ask spread     | >10% hard block, 5-10% half size | Continuous        | —                          |
+| Stale data         | >300s                            | Hard block        | —                          |
+| Ensemble spread    | 3-15°F sweet spot                | Continuous sizing | —                          |
 
 All checks run from Redis (<1ms). Rejections logged as WARNING with values.
 Daily loss cap and position count scoped to `mode` — dry and live are independent.
@@ -1773,18 +1773,18 @@ Daily loss cap and position count scoped to `mode` — dry and live are independ
 
 ### Data Sources
 
-| Source | API/Endpoint | What It Provides | Used By | Rate Limit |
-|--------|-------------|------------------|---------|------------|
-| **Open-Meteo Forecast** | `api.open-meteo.com` | NWP model predictions (12 models, daily high temp) | OLS + XGB training features | 5M/month (paid) |
-| **Open-Meteo Archive** | `archive-api.open-meteo.com` | ERA5 reanalysis (1960–2024, daily high temp) | OLS climatological prior | 5M/month (paid) |
-| **Open-Meteo Historical** | `previous-runs-api.open-meteo.com` | Historical NWP forecasts (backfill) | NWP backfill (92-day lookback) | 5M/month (paid) |
-| **Open-Meteo Atmospheric** | `api.open-meteo.com` | Radiation, sunshine, precip, wind, ET0 | XGB atmospheric features | 5M/month (paid) |
-| **Weather Underground** | `api.weather.com/v2` | Daily max temp (actuals, resolution source) | Training target + Polymarket resolution | ~1,500/day |
-| **METAR** | `aviationweather.gov` | Hourly obs, all 38 cities via ICAO | V2 intraday running max (D-0 signals) | Generous |
-| **IEM (Iowa Mesonet)** | `mesonet.agron.iastate.edu` | US ASOS hourly obs (11 US cities) | V2 station collector (US supplement) | Generous |
-| **Open-Meteo Current** | `api.open-meteo.com/v1/forecast` | INTL hourly obs (current weather) | V2 station collector (INTL fallback) | 5M/month (paid) |
-| **NOAA/NCEI** | `ncei.noaa.gov` | NWS daily summaries (GHCND) | Kalshi resolution source (K1) | Free, 5-7 day lag |
-| **Polymarket** | CLOB WebSocket + Gamma API | Market prices, order book, token IDs, resolutions | Signal engine, BBO, trading | No limit |
+| Source                     | API/Endpoint                       | What It Provides                                   | Used By                                 | Rate Limit        |
+| -------------------------- | ---------------------------------- | -------------------------------------------------- | --------------------------------------- | ----------------- |
+| **Open-Meteo Forecast**    | `api.open-meteo.com`               | NWP model predictions (12 models, daily high temp) | OLS + XGB training features             | 5M/month (paid)   |
+| **Open-Meteo Archive**     | `archive-api.open-meteo.com`       | ERA5 reanalysis (1960–2024, daily high temp)       | OLS climatological prior                | 5M/month (paid)   |
+| **Open-Meteo Historical**  | `previous-runs-api.open-meteo.com` | Historical NWP forecasts (backfill)                | NWP backfill (92-day lookback)          | 5M/month (paid)   |
+| **Open-Meteo Atmospheric** | `api.open-meteo.com`               | Radiation, sunshine, precip, wind, ET0             | XGB atmospheric features                | 5M/month (paid)   |
+| **Weather Underground**    | `api.weather.com/v2`               | Daily max temp (actuals, resolution source)        | Training target + Polymarket resolution | ~1,500/day        |
+| **METAR**                  | `aviationweather.gov`              | Hourly obs, all 38 cities via ICAO                 | V2 intraday running max (D-0 signals)   | Generous          |
+| **IEM (Iowa Mesonet)**     | `mesonet.agron.iastate.edu`        | US ASOS hourly obs (11 US cities)                  | V2 station collector (US supplement)    | Generous          |
+| **Open-Meteo Current**     | `api.open-meteo.com/v1/forecast`   | INTL hourly obs (current weather)                  | V2 station collector (INTL fallback)    | 5M/month (paid)   |
+| **NOAA/NCEI**              | `ncei.noaa.gov`                    | NWS daily summaries (GHCND)                        | Kalshi resolution source (K1)           | Free, 5-7 day lag |
+| **Polymarket**             | CLOB WebSocket + Gamma API         | Market prices, order book, token IDs, resolutions  | Signal engine, BBO, trading             | No limit          |
 
 ### What Each Model Trains On
 
@@ -1852,20 +1852,20 @@ OLD (3 bands, removed Apr 3):        NEW (binary, active):
 
 ### Intraday Observation Sources (D-0 running max)
 
-| Source | Cities | Update Freq | Used For |
-|--------|--------|-------------|----------|
-| METAR (aviationweather.gov) | All 38 cities | ~2 min | Running max temp, D-0 signal narrowing |
-| IEM ASOS | 11 US cities | ~5 min | Supplement to METAR (US only) |
-| Open-Meteo Current | 27 INTL cities | ~15 min | Fallback when METAR unavailable |
+| Source                      | Cities         | Update Freq | Used For                               |
+| --------------------------- | -------------- | ----------- | -------------------------------------- |
+| METAR (aviationweather.gov) | All 38 cities  | ~2 min      | Running max temp, D-0 signal narrowing |
+| IEM ASOS                    | 11 US cities   | ~5 min      | Supplement to METAR (US only)          |
+| Open-Meteo Current          | 27 INTL cities | ~15 min     | Fallback when METAR unavailable        |
 
 ### Data Backfill Status (2026-04-03)
 
-| Data | Status | Coverage | Bottleneck |
-|------|--------|----------|------------|
-| NWP forecasts | Backfilling | 14/38 cities have 460 days, 24 cities have ~120 days | Open-Meteo (running now, ~2 hours) |
-| WU daily | Backfilling | 1/38 full year (Shanghai), rest ~100 days | WU API rate limit (~7 days for all) |
-| ERA5 | Complete | 65 years, all cities | — |
-| Atmospheric | ~79% | Some new cities low | Open-Meteo (fast) |
+| Data          | Status      | Coverage                                             | Bottleneck                          |
+| ------------- | ----------- | ---------------------------------------------------- | ----------------------------------- |
+| NWP forecasts | Backfilling | 14/38 cities have 460 days, 24 cities have ~120 days | Open-Meteo (running now, ~2 hours)  |
+| WU daily      | Backfilling | 1/38 full year (Shanghai), rest ~100 days            | WU API rate limit (~7 days for all) |
+| ERA5          | Complete    | 65 years, all cities                                 | —                                   |
+| Atmospheric   | ~79%        | Some new cities low                                  | Open-Meteo (fast)                   |
 
 ---
 
@@ -1877,46 +1877,46 @@ All models served via Open-Meteo unified API. Times in UTC.
 
 #### Global Models (available for all 25 cities)
 
-| Model ID | Provider | Resolution | Range | Update Freq | Run Times (UTC) | Avail Delay |
-|----------|----------|-----------|-------|-------------|-----------------|-------------|
-| `gfs_seamless` | NOAA | 25 km | 16 days | 6h | 00, 06, 12, 18 | +3.5h |
-| `ecmwf_ifs025` | ECMWF | 25 km | 10 days | 6h | 00, 06, 12, 18 | +5h |
-| `icon_seamless` | DWD | 11 km | 7 days | 6h | 00, 06, 12, 18 | +3h |
-| `gem_seamless` | CMC | 25 km | 10 days | 12h | 00, 12 | +5h |
-| `ukmo_seamless` | UK Met | 10 km | 7 days | 6h | 00, 06, 12, 18 | +5h |
-| `jma_seamless` | JMA | 20 km | 11 days | 6h | 00, 06, 12, 18 | +4h |
-| `kma_seamless` | KMA | 12 km | 12 days | 6h | 00, 06, 12, 18 | +5h |
-| `cma_grapes_global` | CMA | 15 km | 10 days | 6h | 00, 06, 12, 18 | +5h |
-| `arpege_seamless` | Meteo-France | 11 km | 4 days | 6h | 00, 06, 12, 18 | +4h |
+| Model ID            | Provider     | Resolution | Range   | Update Freq | Run Times (UTC) | Avail Delay |
+| ------------------- | ------------ | ---------- | ------- | ----------- | --------------- | ----------- |
+| `gfs_seamless`      | NOAA         | 25 km      | 16 days | 6h          | 00, 06, 12, 18  | +3.5h       |
+| `ecmwf_ifs025`      | ECMWF        | 25 km      | 10 days | 6h          | 00, 06, 12, 18  | +5h         |
+| `icon_seamless`     | DWD          | 11 km      | 7 days  | 6h          | 00, 06, 12, 18  | +3h         |
+| `gem_seamless`      | CMC          | 25 km      | 10 days | 12h         | 00, 12          | +5h         |
+| `ukmo_seamless`     | UK Met       | 10 km      | 7 days  | 6h          | 00, 06, 12, 18  | +5h         |
+| `jma_seamless`      | JMA          | 20 km      | 11 days | 6h          | 00, 06, 12, 18  | +4h         |
+| `kma_seamless`      | KMA          | 12 km      | 12 days | 6h          | 00, 06, 12, 18  | +5h         |
+| `cma_grapes_global` | CMA          | 15 km      | 10 days | 6h          | 00, 06, 12, 18  | +5h         |
+| `arpege_seamless`   | Meteo-France | 11 km      | 4 days  | 6h          | 00, 06, 12, 18  | +4h         |
 
 #### US-Only Models (6 US cities: NYC, Chicago, Dallas, Miami, Atlanta, Seattle)
 
-| Model ID | Provider | Resolution | Range | Update Freq | Run Times (UTC) | Avail Delay |
-|----------|----------|-----------|-------|-------------|-----------------|-------------|
-| `ncep_nbm_conus` | NOAA NBM | 2.5 km | 10 days | **1h** | Every hour | +1.5h |
-| `ncep_hrrr_conus` | NOAA HRRR | 3 km | 48h | **1h** | Every hour | +1h |
+| Model ID          | Provider  | Resolution | Range   | Update Freq | Run Times (UTC) | Avail Delay |
+| ----------------- | --------- | ---------- | ------- | ----------- | --------------- | ----------- |
+| `ncep_nbm_conus`  | NOAA NBM  | 2.5 km     | 10 days | **1h**      | Every hour      | +1.5h       |
+| `ncep_hrrr_conus` | NOAA HRRR | 3 km       | 48h     | **1h**      | Every hour      | +1h         |
 
 #### Regional Models (select cities)
 
-| Model ID | Provider | Resolution | Range | Update Freq | Run Times (UTC) | Avail Delay | Cities |
-|----------|----------|-----------|-------|-------------|-----------------|-------------|--------|
-| `gem_regional` | CMC | 10 km | 3 days | 12h | 00, 12 | +4h | Toronto |
-| `gem_hrdps_continental` | CMC | 2.5 km | 48h | 6h | 00, 06, 12, 18 | +3h | Toronto |
-| `ukmo_ukv` | UK Met | 2 km | 5 days | 6h | 03, 09, 15, 21 | +3h | London |
-| `icon_eu` | DWD | 7 km | 5 days | 6h | 00, 06, 12, 18 | +2h | London, Paris, Munich |
-| `icon_d2` | DWD | 2 km | 48h | 6h | 00, 06, 12, 18 | +2h | Munich |
-| `arome_seamless` | Meteo-France | 1.3 km | 48h | 6h | 00, 06, 12, 18 | +3h | Paris |
-| `knmi_harmonie_arome_europe` | KNMI | 2 km | 60h | 6h | 00, 06, 12, 18 | +3h | London, Paris, Munich |
-| `kma_ldps` | KMA | 1.5 km | 36h | 6h | 00, 06, 12, 18 | +3h | Seoul |
-| `jma_msm` | JMA | 5 km | 39h | 6h | 00, 03, 06, 09, 12, 15, 18, 21 | +2h | Seoul, Tokyo |
+| Model ID                     | Provider     | Resolution | Range  | Update Freq | Run Times (UTC)                | Avail Delay | Cities                |
+| ---------------------------- | ------------ | ---------- | ------ | ----------- | ------------------------------ | ----------- | --------------------- |
+| `gem_regional`               | CMC          | 10 km      | 3 days | 12h         | 00, 12                         | +4h         | Toronto               |
+| `gem_hrdps_continental`      | CMC          | 2.5 km     | 48h    | 6h          | 00, 06, 12, 18                 | +3h         | Toronto               |
+| `ukmo_ukv`                   | UK Met       | 2 km       | 5 days | 6h          | 03, 09, 15, 21                 | +3h         | London                |
+| `icon_eu`                    | DWD          | 7 km       | 5 days | 6h          | 00, 06, 12, 18                 | +2h         | London, Paris, Munich |
+| `icon_d2`                    | DWD          | 2 km       | 48h    | 6h          | 00, 06, 12, 18                 | +2h         | Munich                |
+| `arome_seamless`             | Meteo-France | 1.3 km     | 48h    | 6h          | 00, 06, 12, 18                 | +3h         | Paris                 |
+| `knmi_harmonie_arome_europe` | KNMI         | 2 km       | 60h    | 6h          | 00, 06, 12, 18                 | +3h         | London, Paris, Munich |
+| `kma_ldps`                   | KMA          | 1.5 km     | 36h    | 6h          | 00, 06, 12, 18                 | +3h         | Seoul                 |
+| `jma_msm`                    | JMA          | 5 km       | 39h    | 6h          | 00, 03, 06, 09, 12, 15, 18, 21 | +2h         | Seoul, Tokyo          |
 
 #### Ensemble Models (spread/uncertainty)
 
-| Model ID | Members | Resolution | Used For |
-|----------|---------|-----------|----------|
-| `gfs_seamless` | 31 | 25 km | δ (sigma scaling) |
-| `ecmwf_ifs025` | 51 | 25 km | δ (sigma scaling) |
-| `icon_seamless` | 40 | 26 km | δ (sigma scaling) |
+| Model ID        | Members | Resolution | Used For          |
+| --------------- | ------- | ---------- | ----------------- |
+| `gfs_seamless`  | 31      | 25 km      | δ (sigma scaling) |
+| `ecmwf_ifs025`  | 51      | 25 km      | δ (sigma scaling) |
+| `icon_seamless` | 40      | 26 km      | δ (sigma scaling) |
 
 ---
 
@@ -1928,23 +1928,23 @@ Each city table shows: **current models** (V1, actively collecting) and **propos
 
 Station: KLGA | Lat: 40.77 | Lon: -73.87 | TZ: America/New_York
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1 | `gfs_seamless` | G | 25 km | 16d | 6h | **Current** |
-| 2 | `ecmwf_ifs025` | G | 25 km | 10d | 6h | **Current** |
-| 3 | `icon_seamless` | G | 11 km | 7d | 6h | **Current** |
-| 4 | `gem_seamless` | G | 25 km | 10d | 12h | **Current** |
-| 5 | `ukmo_seamless` | G | 10 km | 7d | 6h | **Current** |
-| 6 | `jma_seamless` | G | 20 km | 11d | 6h | **Current** |
-| 7 | `kma_seamless` | G | 12 km | 12d | 6h | **Current** |
-| 8 | `cma_grapes_global` | G | 15 km | 10d | 6h | **Current** |
-| 9 | `arpege_seamless` | G | 11 km | 4d | 6h | **Current** |
-| 10 | `ncep_nbm_conus` | US | 2.5 km | 10d | 1h | **Current** |
-| 11 | `ncep_hrrr_conus` | US | 3 km | 48h | 1h | **Current** |
-| 12 | `ncep_nam_us_conus` | US | 3 km | 60h | 6h | Proposed |
-| 13 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 14 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 15 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID             | Type | Resolution | Range | Update | Status      |
+| --- | -------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1   | `gfs_seamless`       | G    | 25 km      | 16d   | 6h     | **Current** |
+| 2   | `ecmwf_ifs025`       | G    | 25 km      | 10d   | 6h     | **Current** |
+| 3   | `icon_seamless`      | G    | 11 km      | 7d    | 6h     | **Current** |
+| 4   | `gem_seamless`       | G    | 25 km      | 10d   | 12h    | **Current** |
+| 5   | `ukmo_seamless`      | G    | 10 km      | 7d    | 6h     | **Current** |
+| 6   | `jma_seamless`       | G    | 20 km      | 11d   | 6h     | **Current** |
+| 7   | `kma_seamless`       | G    | 12 km      | 12d   | 6h     | **Current** |
+| 8   | `cma_grapes_global`  | G    | 15 km      | 10d   | 6h     | **Current** |
+| 9   | `arpege_seamless`    | G    | 11 km      | 4d    | 6h     | **Current** |
+| 10  | `ncep_nbm_conus`     | US   | 2.5 km     | 10d   | 1h     | **Current** |
+| 11  | `ncep_hrrr_conus`    | US   | 3 km       | 48h   | 1h     | **Current** |
+| 12  | `ncep_nam_us_conus`  | US   | 3 km       | 60h   | 6h     | Proposed    |
+| 13  | `ecmwf_ifs_hres_9km` | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 14  | `ecmwf_aifs_025`     | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 15  | `ncep_gfs_graphcast` | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 11 models** → **V2: 15 models** (+4: NAM, ECMWF 9km, AIFS, GraphCast)
 
@@ -1976,14 +1976,14 @@ Same as NYC (identical model set). **V1: 11** → **V2: 15**
 
 Station: KSEA | Lat: 47.45 | Lon: -122.31 | TZ: America/Los_Angeles
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-11 | *(same as NYC)* | — | — | — | — | **Current** |
-| 12 | `ncep_nam_us_conus` | US | 3 km | 60h | 6h | Proposed |
-| 13 | `gem_hrdps_west` | R | 2.5 km | 48h | 12h | Proposed |
-| 14 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 15 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 16 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #    | Model ID             | Type | Resolution | Range | Update | Status      |
+| ---- | -------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-11 | *(same as NYC)*      | —    | —          | —     | —      | **Current** |
+| 12   | `ncep_nam_us_conus`  | US   | 3 km       | 60h   | 6h     | Proposed    |
+| 13   | `gem_hrdps_west`     | R    | 2.5 km     | 48h   | 12h    | Proposed    |
+| 14   | `ecmwf_ifs_hres_9km` | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 15   | `ecmwf_aifs_025`     | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 16   | `ncep_gfs_graphcast` | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 11** → **V2: 16** (+5: NAM, GEM HRDPS West, ECMWF 9km, AIFS, GraphCast)
 
@@ -1991,16 +1991,16 @@ Station: KSEA | Lat: 47.45 | Lon: -122.31 | TZ: America/Los_Angeles
 
 Station: CYYZ | Lat: 43.68 | Lon: -79.62 | TZ: America/Toronto
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `ncep_nbm_conus` | US | 2.5 km | 10d | 1h | **Current** |
-| 11 | `gem_regional` | R | 10 km | 3d | 12h | **Current** |
-| 12 | `gem_hrdps_continental` | R | 2.5 km | 48h | 6h | **Current** |
-| 13 | `ncep_nam_us_conus` | US | 3 km | 60h | 6h | Proposed |
-| 14 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 15 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 16 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID                | Type | Resolution | Range | Update | Status      |
+| --- | ----------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*     | G    | —          | —     | —      | **Current** |
+| 10  | `ncep_nbm_conus`        | US   | 2.5 km     | 10d   | 1h     | **Current** |
+| 11  | `gem_regional`          | R    | 10 km      | 3d    | 12h    | **Current** |
+| 12  | `gem_hrdps_continental` | R    | 2.5 km     | 48h   | 6h     | **Current** |
+| 13  | `ncep_nam_us_conus`     | US   | 3 km       | 60h   | 6h     | Proposed    |
+| 14  | `ecmwf_ifs_hres_9km`    | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 15  | `ecmwf_aifs_025`        | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 16  | `ncep_gfs_graphcast`    | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 12** → **V2: 16** (+4: NAM, ECMWF 9km, AIFS, GraphCast)
 
@@ -2010,18 +2010,18 @@ Note: Toronto is close enough to the US border to benefit from HRRR spillover bu
 
 Station: EGLL | Lat: 51.47 | Lon: -0.45 | TZ: Europe/London
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `icon_eu` | R | 7 km | 5d | 6h | **Current** |
-| 11 | `ukmo_ukv` | R | 2 km | 5d | 6h | **Current** |
-| 12 | `knmi_harmonie_arome_europe` | R | 2 km | 60h | 6h | **Current** |
-| 13 | `ukmo_uk_2km` | R | 2 km | 5d | 6h | Proposed |
-| 14 | `metno_nordic` | R | 2.5 km | 69h | **1h** | Proposed |
-| 15 | `dmi_harmonie_arome_europe` | R | 2 km | 60h | **3h** | Proposed |
-| 16 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 17 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 18 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID                     | Type | Resolution | Range | Update | Status      |
+| --- | ---------------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*          | G    | —          | —     | —      | **Current** |
+| 10  | `icon_eu`                    | R    | 7 km       | 5d    | 6h     | **Current** |
+| 11  | `ukmo_ukv`                   | R    | 2 km       | 5d    | 6h     | **Current** |
+| 12  | `knmi_harmonie_arome_europe` | R    | 2 km       | 60h   | 6h     | **Current** |
+| 13  | `ukmo_uk_2km`                | R    | 2 km       | 5d    | 6h     | Proposed    |
+| 14  | `metno_nordic`               | R    | 2.5 km     | 69h   | **1h** | Proposed    |
+| 15  | `dmi_harmonie_arome_europe`  | R    | 2 km       | 60h   | **3h** | Proposed    |
+| 16  | `ecmwf_ifs_hres_9km`         | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 17  | `ecmwf_aifs_025`             | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 18  | `ncep_gfs_graphcast`         | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 12** → **V2: 18** (+6). London is the **best-covered European city** — 3 current regional models plus 2 proposed rapid-refresh. MET Norway Nordic updates hourly, making it London's "HRRR equivalent".
 
@@ -2029,18 +2029,18 @@ Station: EGLL | Lat: 51.47 | Lon: -0.45 | TZ: Europe/London
 
 Station: LFPG | Lat: 49.01 | Lon: 2.55 | TZ: Europe/Paris
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `icon_eu` | R | 7 km | 5d | 6h | **Current** |
-| 11 | `arome_seamless` | R | 1.3 km | 48h | 6h | **Current** |
-| 12 | `knmi_harmonie_arome_europe` | R | 2 km | 60h | 6h | **Current** |
-| 13 | `meteofrance_arome_france_hd` | R | 1.3 km | 48h | 6h | Proposed |
-| 14 | `dmi_harmonie_arome_europe` | R | 2 km | 60h | **3h** | Proposed |
-| 15 | `meteoswiss_icon_ch1` | R | **1 km** | 33h | **3h** | Proposed |
-| 16 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 17 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 18 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID                      | Type | Resolution | Range | Update | Status      |
+| --- | ----------------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*           | G    | —          | —     | —      | **Current** |
+| 10  | `icon_eu`                     | R    | 7 km       | 5d    | 6h     | **Current** |
+| 11  | `arome_seamless`              | R    | 1.3 km     | 48h   | 6h     | **Current** |
+| 12  | `knmi_harmonie_arome_europe`  | R    | 2 km       | 60h   | 6h     | **Current** |
+| 13  | `meteofrance_arome_france_hd` | R    | 1.3 km     | 48h   | 6h     | Proposed    |
+| 14  | `dmi_harmonie_arome_europe`   | R    | 2 km       | 60h   | **3h** | Proposed    |
+| 15  | `meteoswiss_icon_ch1`         | R    | **1 km**   | 33h   | **3h** | Proposed    |
+| 16  | `ecmwf_ifs_hres_9km`          | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 17  | `ecmwf_aifs_025`              | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 18  | `ncep_gfs_graphcast`          | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 12** → **V2: 18** (+6). Paris has the finest resolution available: AROME HD and MeteoSwiss ICON-CH at 1-1.3 km.
 
@@ -2048,17 +2048,17 @@ Station: LFPG | Lat: 49.01 | Lon: 2.55 | TZ: Europe/Paris
 
 Station: EDDM | Lat: 48.35 | Lon: 11.78 | TZ: Europe/Berlin
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `icon_eu` | R | 7 km | 5d | 6h | **Current** |
-| 11 | `icon_d2` | R | 2 km | 48h | 6h | **Current** |
-| 12 | `knmi_harmonie_arome_europe` | R | 2 km | 60h | 6h | **Current** |
-| 13 | `dmi_harmonie_arome_europe` | R | 2 km | 60h | **3h** | Proposed |
-| 14 | `meteoswiss_icon_ch1` | R | **1 km** | 33h | **3h** | Proposed |
-| 15 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 16 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 17 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID                     | Type | Resolution | Range | Update | Status      |
+| --- | ---------------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*          | G    | —          | —     | —      | **Current** |
+| 10  | `icon_eu`                    | R    | 7 km       | 5d    | 6h     | **Current** |
+| 11  | `icon_d2`                    | R    | 2 km       | 48h   | 6h     | **Current** |
+| 12  | `knmi_harmonie_arome_europe` | R    | 2 km       | 60h   | 6h     | **Current** |
+| 13  | `dmi_harmonie_arome_europe`  | R    | 2 km       | 60h   | **3h** | Proposed    |
+| 14  | `meteoswiss_icon_ch1`        | R    | **1 km**   | 33h   | **3h** | Proposed    |
+| 15  | `ecmwf_ifs_hres_9km`         | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 16  | `ecmwf_aifs_025`             | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 17  | `ncep_gfs_graphcast`         | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 12** → **V2: 17** (+5). Munich has the best Alpine coverage via MeteoSwiss 1km and ICON-D2 2km.
 
@@ -2066,14 +2066,14 @@ Station: EDDM | Lat: 48.35 | Lon: 11.78 | TZ: Europe/Berlin
 
 Station: RKSS | Lat: 37.56 | Lon: 126.79 | TZ: Asia/Seoul
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `kma_ldps` | R | 1.5 km | 36h | 6h | **Current** |
-| 11 | `jma_msm` | R | 5 km | 39h | 3h | **Current** |
-| 12 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 13 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 14 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID             | Type | Resolution | Range | Update | Status      |
+| --- | -------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*  | G    | —          | —     | —      | **Current** |
+| 10  | `kma_ldps`           | R    | 1.5 km     | 36h   | 6h     | **Current** |
+| 11  | `jma_msm`            | R    | 5 km       | 39h   | 3h     | **Current** |
+| 12  | `ecmwf_ifs_hres_9km` | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 13  | `ecmwf_aifs_025`     | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 14  | `ncep_gfs_graphcast` | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 11** → **V2: 14** (+3). Seoul benefits from both Korean (KMA LDPS 1.5km) and Japanese (JMA MSM 5km, 3h updates) regional models.
 
@@ -2081,13 +2081,13 @@ Station: RKSS | Lat: 37.56 | Lon: 126.79 | TZ: Asia/Seoul
 
 Station: RJTT | Lat: 35.55 | Lon: 139.78 | TZ: Asia/Tokyo
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `jma_msm` | R | 5 km | 39h | 3h | **Current** |
-| 11 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 12 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 13 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID             | Type | Resolution | Range | Update | Status      |
+| --- | -------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*  | G    | —          | —     | —      | **Current** |
+| 10  | `jma_msm`            | R    | 5 km       | 39h   | 3h     | **Current** |
+| 11  | `ecmwf_ifs_hres_9km` | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 12  | `ecmwf_aifs_025`     | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 13  | `ncep_gfs_graphcast` | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 10** → **V2: 13** (+3). Only 1 regional model (JMA MSM). Could benefit from KMA LDPS if coverage extends to Japan.
 
@@ -2095,14 +2095,14 @@ Station: RJTT | Lat: 35.55 | Lon: 139.78 | TZ: Asia/Tokyo
 
 Station: LLBG | Lat: 32.01 | Lon: 34.89 | TZ: Asia/Jerusalem
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `icon_eu` | R | 7 km | 5d | 6h | Proposed |
-| 11 | `dmi_harmonie_arome_europe` | R | 2 km | 60h | **3h** | Proposed |
-| 12 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 13 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 14 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID                    | Type | Resolution | Range | Update | Status      |
+| --- | --------------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*         | G    | —          | —     | —      | **Current** |
+| 10  | `icon_eu`                   | R    | 7 km       | 5d    | 6h     | Proposed    |
+| 11  | `dmi_harmonie_arome_europe` | R    | 2 km       | 60h   | **3h** | Proposed    |
+| 12  | `ecmwf_ifs_hres_9km`        | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 13  | `ecmwf_aifs_025`            | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 14  | `ncep_gfs_graphcast`        | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 9** → **V2: 14** (+5). Currently **zero regional models** — only globals at 10-25km. ICON-EU and DMI AROME would be the first regional coverage. Tel Aviv sits at the eastern edge of European model domains, so coverage may be partial — needs verification.
 
@@ -2116,12 +2116,12 @@ Same proposed additions as Tel Aviv. **V1: 9** → **V2: 14** (+5). Similar geog
 
 Station: VILK | Lat: 26.76 | Lon: 80.89 | TZ: Asia/Kolkata
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 11 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 12 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID             | Type | Resolution | Range | Update | Status      |
+| --- | -------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*  | G    | —          | —     | —      | **Current** |
+| 10  | `ecmwf_ifs_hres_9km` | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 11  | `ecmwf_aifs_025`     | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 12  | `ncep_gfs_graphcast` | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 9** → **V2: 12** (+3). **Zero regional models available.** No high-resolution model covers the Indian subcontinent on Open-Meteo. Lucknow relies entirely on global models (best: ICON 11km). This is a coverage gap — prediction accuracy will be lower than cities with regional models.
 
@@ -2129,13 +2129,13 @@ Station: VILK | Lat: 26.76 | Lon: 80.89 | TZ: Asia/Kolkata
 
 Station: SAEZ | Lat: -34.82 | Lon: -58.54 | TZ: America/Argentina/Buenos_Aires
 
-| # | Model ID | Type | Resolution | Range | Update | Status |
-|---|----------|------|-----------|-------|--------|--------|
-| 1-9 | *(9 global models)* | G | — | — | — | **Current** |
-| 10 | `bom_access_global` | G | 12 km | 10d | 12h | Proposed |
-| 11 | `ecmwf_ifs_hres_9km` | G | 9 km | 10d | 6h | Proposed |
-| 12 | `ecmwf_aifs_025` | AI | 25 km | 10d | 6h | Proposed |
-| 13 | `ncep_gfs_graphcast` | AI | 25 km | 10d | 6h | Proposed |
+| #   | Model ID             | Type | Resolution | Range | Update | Status      |
+| --- | -------------------- | ---- | ---------- | ----- | ------ | ----------- |
+| 1-9 | *(9 global models)*  | G    | —          | —     | —      | **Current** |
+| 10  | `bom_access_global`  | G    | 12 km      | 10d   | 12h    | Proposed    |
+| 11  | `ecmwf_ifs_hres_9km` | G    | 9 km       | 10d   | 6h     | Proposed    |
+| 12  | `ecmwf_aifs_025`     | AI   | 25 km      | 10d   | 6h     | Proposed    |
+| 13  | `ncep_gfs_graphcast` | AI   | 25 km      | 10d   | 6h     | Proposed    |
 
 **V1: 9** → **V2: 13** (+4). **Zero regional models.** BOM ACCESS is the closest to a southern hemisphere upgrade. ECMWF 9km provides the best resolution available.
 
@@ -2155,39 +2155,39 @@ Same as Buenos Aires. **V1: 9** → **V2: 13** (+4). BOM ACCESS has its best cov
 
 ### Summary: Per-City Model Count
 
-| City | Region | V1 Models | V2 Models | Regional (V1) | Regional (V2) | Rapid Refresh |
-|------|--------|-----------|-----------|---------------|---------------|---------------|
-| NYC | US | 11 | 15 | 2 (NBM, HRRR) | 3 (+NAM) | 2 (NBM 1h, HRRR 1h) |
-| Chicago | US | 11 | 15 | 2 | 3 | 2 |
-| Dallas | US | 11 | 15 | 2 | 3 | 2 |
-| Miami | US | 11 | 15 | 2 | 3 | 2 |
-| Atlanta | US | 11 | 15 | 2 | 3 | 2 |
-| Seattle | US | 11 | 16 | 2 | 4 (+NAM, HRDPS-W) | 2 |
-| Toronto | Canada | 12 | 16 | 3 (NBM, GEM-R, HRDPS) | 4 (+NAM) | 1 (NBM 1h) |
-| **London** | **Europe** | **12** | **18** | **3** | **6** | **2 (Nordic 1h, DMI 3h)** |
-| **Paris** | **Europe** | **12** | **18** | **3** | **6** | **2 (DMI 3h, MeteoSwiss 3h)** |
-| **Munich** | **Europe** | **12** | **17** | **3** | **5** | **2 (DMI 3h, MeteoSwiss 3h)** |
-| Seoul | E. Asia | 11 | 14 | 2 (LDPS, MSM) | 2 | 1 (JMA MSM 3h) |
-| Tokyo | E. Asia | 10 | 13 | 1 (MSM) | 1 | 1 (JMA MSM 3h) |
-| Tel Aviv | Middle East | 9 | 14 | **0** | 2 (+ICON-EU, DMI) | 1 (DMI 3h) |
-| Ankara | Middle East | 9 | 14 | **0** | 2 | 1 (DMI 3h) |
-| Lucknow | S. Asia | 9 | 12 | **0** | **0** | **0** |
-| Buenos Aires | S. America | 9 | 13 | **0** | **0** | **0** |
-| Sao Paulo | S. America | 9 | 13 | **0** | **0** | **0** |
-| Wellington | Oceania | 9 | 13 | **0** | **0** | **0** |
+| City         | Region      | V1 Models | V2 Models | Regional (V1)         | Regional (V2)     | Rapid Refresh                 |
+| ------------ | ----------- | --------- | --------- | --------------------- | ----------------- | ----------------------------- |
+| NYC          | US          | 11        | 15        | 2 (NBM, HRRR)         | 3 (+NAM)          | 2 (NBM 1h, HRRR 1h)           |
+| Chicago      | US          | 11        | 15        | 2                     | 3                 | 2                             |
+| Dallas       | US          | 11        | 15        | 2                     | 3                 | 2                             |
+| Miami        | US          | 11        | 15        | 2                     | 3                 | 2                             |
+| Atlanta      | US          | 11        | 15        | 2                     | 3                 | 2                             |
+| Seattle      | US          | 11        | 16        | 2                     | 4 (+NAM, HRDPS-W) | 2                             |
+| Toronto      | Canada      | 12        | 16        | 3 (NBM, GEM-R, HRDPS) | 4 (+NAM)          | 1 (NBM 1h)                    |
+| **London**   | **Europe**  | **12**    | **18**    | **3**                 | **6**             | **2 (Nordic 1h, DMI 3h)**     |
+| **Paris**    | **Europe**  | **12**    | **18**    | **3**                 | **6**             | **2 (DMI 3h, MeteoSwiss 3h)** |
+| **Munich**   | **Europe**  | **12**    | **17**    | **3**                 | **5**             | **2 (DMI 3h, MeteoSwiss 3h)** |
+| Seoul        | E. Asia     | 11        | 14        | 2 (LDPS, MSM)         | 2                 | 1 (JMA MSM 3h)                |
+| Tokyo        | E. Asia     | 10        | 13        | 1 (MSM)               | 1                 | 1 (JMA MSM 3h)                |
+| Tel Aviv     | Middle East | 9         | 14        | **0**                 | 2 (+ICON-EU, DMI) | 1 (DMI 3h)                    |
+| Ankara       | Middle East | 9         | 14        | **0**                 | 2                 | 1 (DMI 3h)                    |
+| Lucknow      | S. Asia     | 9         | 12        | **0**                 | **0**             | **0**                         |
+| Buenos Aires | S. America  | 9         | 13        | **0**                 | **0**             | **0**                         |
+| Sao Paulo    | S. America  | 9         | 13        | **0**                 | **0**             | **0**                         |
+| Wellington   | Oceania     | 9         | 13        | **0**                 | **0**             | **0**                         |
 
 **Key takeaway**: 6 cities (Lucknow, Buenos Aires, Sao Paulo, Wellington, Tel Aviv, Ankara) have **zero** regional models today. Tel Aviv and Ankara can be partially addressed with European regional models. The other 4 have no solution on Open-Meteo — they'll always have higher MAE than cities with regional coverage.
 
 ### Data Volume Impact
 
-| Metric | Current (V1) | Proposed (V2) | Change |
-|--------|-------------|---------------|--------|
-| Total models across all cities | 191 | 271 | +42% |
-| Models per city (avg) | 10.6 | 15.1 | +42% |
-| API calls per hour (estimated) | ~198 | ~280 | +41% |
-| Rapid-refresh models (hourly/3h) | 2 (US only) | 8 (US + Europe + Asia) | +300% |
-| AI models | 0 | 2 | New capability |
-| Southern hemisphere coverage | 0 regional | 1 (BOM ACCESS) | New capability |
+| Metric                           | Current (V1) | Proposed (V2)          | Change         |
+| -------------------------------- | ------------ | ---------------------- | -------------- |
+| Total models across all cities   | 191          | 271                    | +42%           |
+| Models per city (avg)            | 10.6         | 15.1                   | +42%           |
+| API calls per hour (estimated)   | ~198         | ~280                   | +41%           |
+| Rapid-refresh models (hourly/3h) | 2 (US only)  | 8 (US + Europe + Asia) | +300%          |
+| AI models                        | 0            | 2                      | New capability |
+| Southern hemisphere coverage     | 0 regional   | 1 (BOM ACCESS)         | New capability |
 
 The Bayesian model's 75% coverage filter automatically drops models that don't have enough training data yet. Adding new models has **zero risk** — they sit unused until data accumulates, then automatically enter the regression.
 
@@ -2198,77 +2198,77 @@ The Bayesian model's 75% coverage filter automatically drops models that don't h
 
 #### US Cities (°F, 2°F buckets)
 
-| City | ICAO | Station | TZ | NWP Models | Alloc | Status | Added |
-|------|------|---------|----|------------|-------|--------|-------|
-| NYC | KLGA | LaGuardia Airport | ET | 11 (global + HRRR + NBM + GraphCast) | 3% T4 | Active | Launch |
-| Chicago | KORD | O'Hare Intl | CT | 11 (global + HRRR + NBM + GraphCast) | 6% T2 | Active | Launch |
-| Dallas | KDAL | Dallas Love Field | CT | 11 (global + HRRR + NBM + GraphCast) | 7% T1 | Active | Launch |
-| Miami | KMIA | Miami Intl | ET | 11 (global + HRRR + NBM + GraphCast) | 5% T2 | Active | Launch |
-| Atlanta | KATL | Hartsfield-Jackson | ET | 11 (global + HRRR + NBM + GraphCast) | 1% T4 | Active | Launch |
-| Seattle | KSEA | Seattle-Tacoma Intl | PT | 11 (global + HRRR + NBM + GraphCast) | 2% T4 | Active | Launch |
-| Austin | KAUS | Austin-Bergstrom | CT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
-| Denver | KDEN | Denver Intl | MT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
-| Houston | KIAH | George Bush Intercont. | CT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
-| Los Angeles | KLAX | LAX Airport | PT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
-| San Francisco | KSFO | SFO Airport | PT | 11 (global + HRRR + NBM) | 0% | Collecting | 2026-03-23 |
+| City          | ICAO | Station                | TZ  | NWP Models                           | Alloc | Status     | Added      |
+| ------------- | ---- | ---------------------- | --- | ------------------------------------ | ----- | ---------- | ---------- |
+| NYC           | KLGA | LaGuardia Airport      | ET  | 11 (global + HRRR + NBM + GraphCast) | 3% T4 | Active     | Launch     |
+| Chicago       | KORD | O'Hare Intl            | CT  | 11 (global + HRRR + NBM + GraphCast) | 6% T2 | Active     | Launch     |
+| Dallas        | KDAL | Dallas Love Field      | CT  | 11 (global + HRRR + NBM + GraphCast) | 7% T1 | Active     | Launch     |
+| Miami         | KMIA | Miami Intl             | ET  | 11 (global + HRRR + NBM + GraphCast) | 5% T2 | Active     | Launch     |
+| Atlanta       | KATL | Hartsfield-Jackson     | ET  | 11 (global + HRRR + NBM + GraphCast) | 1% T4 | Active     | Launch     |
+| Seattle       | KSEA | Seattle-Tacoma Intl    | PT  | 11 (global + HRRR + NBM + GraphCast) | 2% T4 | Active     | Launch     |
+| Austin        | KAUS | Austin-Bergstrom       | CT  | 11 (global + HRRR + NBM)             | 0%    | Collecting | 2026-03-23 |
+| Denver        | KDEN | Denver Intl            | MT  | 11 (global + HRRR + NBM)             | 0%    | Collecting | 2026-03-23 |
+| Houston       | KIAH | George Bush Intercont. | CT  | 11 (global + HRRR + NBM)             | 0%    | Collecting | 2026-03-23 |
+| Los Angeles   | KLAX | LAX Airport            | PT  | 11 (global + HRRR + NBM)             | 0%    | Collecting | 2026-03-23 |
+| San Francisco | KSFO | SFO Airport            | PT  | 11 (global + HRRR + NBM)             | 0%    | Collecting | 2026-03-23 |
 
 #### Europe Cities (°C, 1°C buckets)
 
-| City | ICAO | Station | TZ | NWP Models | Alloc | Status | Added |
-|------|------|---------|----|------------|-------|--------|-------|
-| London | EGLC | London City Airport | GMT/BST | 13 (global + icon_eu + knmi + metno) | 8% T1 | Active | Launch |
-| Paris | LFPG | Charles de Gaulle | CET | 13 (global + icon_eu + knmi + metno + arome) | 8% T1 | Active | Launch |
-| Munich | EDDM | Munich Airport | CET | 13 (global + icon_eu + icon_d2 + knmi + metno) | 6% T2 | Active | Launch |
-| Madrid | LEMD | Barajas Airport | CET | 13 (global + icon_eu + knmi + metno) | 2% T4 | Active | 2026-01-18 |
-| Milan | LIMC | Malpensa Airport | CET | 16 (global + icon_eu + icon_d2 + knmi + ukmo_2km + arome + metno) | 2% T4 | Active | 2026-01-18 |
-| Warsaw | EPWA | Chopin Airport | CET | 13 (global + icon_eu + knmi + metno) | 2% T4 | Active | 2026-01-18 |
-| Ankara | LTAC | Esenboğa Intl | TRT | 9 (global) | 3% T3 | Active | Launch |
-| Tel Aviv | LLBG | Ben Gurion Intl | IST | 9 (global) | 6% T2 | Active | Launch |
+| City     | ICAO | Station             | TZ      | NWP Models                                                        | Alloc | Status | Added      |
+| -------- | ---- | ------------------- | ------- | ----------------------------------------------------------------- | ----- | ------ | ---------- |
+| London   | EGLC | London City Airport | GMT/BST | 13 (global + icon_eu + knmi + metno)                              | 8% T1 | Active | Launch     |
+| Paris    | LFPG | Charles de Gaulle   | CET     | 13 (global + icon_eu + knmi + metno + arome)                      | 8% T1 | Active | Launch     |
+| Munich   | EDDM | Munich Airport      | CET     | 13 (global + icon_eu + icon_d2 + knmi + metno)                    | 6% T2 | Active | Launch     |
+| Madrid   | LEMD | Barajas Airport     | CET     | 13 (global + icon_eu + knmi + metno)                              | 2% T4 | Active | 2026-01-18 |
+| Milan    | LIMC | Malpensa Airport    | CET     | 16 (global + icon_eu + icon_d2 + knmi + ukmo_2km + arome + metno) | 2% T4 | Active | 2026-01-18 |
+| Warsaw   | EPWA | Chopin Airport      | CET     | 13 (global + icon_eu + knmi + metno)                              | 2% T4 | Active | 2026-01-18 |
+| Ankara   | LTAC | Esenboğa Intl       | TRT     | 9 (global)                                                        | 3% T3 | Active | Launch     |
+| Tel Aviv | LLBG | Ben Gurion Intl     | IST     | 9 (global)                                                        | 6% T2 | Active | Launch     |
 
 #### Asia-Pacific Cities (°C, 1°C buckets)
 
-| City | ICAO | Station | TZ | NWP Models | Alloc | Status | Added |
-|------|------|---------|----|------------|-------|--------|-------|
-| Tokyo | RJTT | Haneda Airport | JST | 9 (global + jma_msm) | 3% T3 | Active | Launch |
-| Seoul | RKSI | Incheon Intl | KST | 9 (global + kma_ldps) | 3% T3 | Active | Launch |
-| Shanghai | ZSPD | Pudong Intl | CST | 9 (global) | 8% T1 | Active | Launch |
-| Hong Kong | VHHH | HK Intl Airport | HKT | 9 (global) | 5% T2 | Active | Launch |
-| Singapore | WSSS | Changi Airport | SGT | 9 (global) | 2% T4 | Active | Launch |
-| Taipei | RCTP | Taoyuan Intl | CST | 12 (global + jma_msm) | 2% T4 | Active | 2026-01-18 |
-| Lucknow | VILK | Chaudhary Charan Singh | IST | 9 (global) | 3% T3 | Active | Launch |
-| Wellington | NZWN | Wellington Intl | NZST | 9 (global) | 3% T3 | Active | Launch |
-| Beijing | ZBAA | Beijing Capital Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
-| Chengdu | ZUUU | Shuangliu Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
-| Chongqing | ZUCK | Jiangbei Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
-| Shenzhen | ZGSZ | Bao'an Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
-| Wuhan | ZHHH | Tianhe Intl | CST | 9 (global) | 0% | Collecting | 2026-03-23 |
+| City       | ICAO | Station                | TZ   | NWP Models            | Alloc | Status     | Added      |
+| ---------- | ---- | ---------------------- | ---- | --------------------- | ----- | ---------- | ---------- |
+| Tokyo      | RJTT | Haneda Airport         | JST  | 9 (global + jma_msm)  | 3% T3 | Active     | Launch     |
+| Seoul      | RKSI | Incheon Intl           | KST  | 9 (global + kma_ldps) | 3% T3 | Active     | Launch     |
+| Shanghai   | ZSPD | Pudong Intl            | CST  | 9 (global)            | 8% T1 | Active     | Launch     |
+| Hong Kong  | VHHH | HK Intl Airport        | HKT  | 9 (global)            | 5% T2 | Active     | Launch     |
+| Singapore  | WSSS | Changi Airport         | SGT  | 9 (global)            | 2% T4 | Active     | Launch     |
+| Taipei     | RCTP | Taoyuan Intl           | CST  | 12 (global + jma_msm) | 2% T4 | Active     | 2026-01-18 |
+| Lucknow    | VILK | Chaudhary Charan Singh | IST  | 9 (global)            | 3% T3 | Active     | Launch     |
+| Wellington | NZWN | Wellington Intl        | NZST | 9 (global)            | 3% T3 | Active     | Launch     |
+| Beijing    | ZBAA | Beijing Capital Intl   | CST  | 9 (global)            | 0%    | Collecting | 2026-03-23 |
+| Chengdu    | ZUUU | Shuangliu Intl         | CST  | 9 (global)            | 0%    | Collecting | 2026-03-23 |
+| Chongqing  | ZUCK | Jiangbei Intl          | CST  | 9 (global)            | 0%    | Collecting | 2026-03-23 |
+| Shenzhen   | ZGSZ | Bao'an Intl            | CST  | 9 (global)            | 0%    | Collecting | 2026-03-23 |
+| Wuhan      | ZHHH | Tianhe Intl            | CST  | 9 (global)            | 0%    | Collecting | 2026-03-23 |
 
 #### Americas Cities (°C, 1°C buckets)
 
-| City | ICAO | Station | TZ | NWP Models | Alloc | Status | Added |
-|------|------|---------|----|------------|-------|--------|-------|
-| Toronto | CYYZ | Pearson Intl | ET | 9 (global + gem_hrdps) | 5% T2 | Active | Launch |
-| Buenos Aires | SAEZ | Ezeiza Intl | ART | 9 (global) | 2% T4 | Active | Launch |
-| Sao Paulo | SBGR | Guarulhos Intl | BRT | 9 (global) | 3% T3 | Active | Launch |
+| City         | ICAO | Station        | TZ  | NWP Models             | Alloc | Status | Added  |
+| ------------ | ---- | -------------- | --- | ---------------------- | ----- | ------ | ------ |
+| Toronto      | CYYZ | Pearson Intl   | ET  | 9 (global + gem_hrdps) | 5% T2 | Active | Launch |
+| Buenos Aires | SAEZ | Ezeiza Intl    | ART | 9 (global)             | 2% T4 | Active | Launch |
+| Sao Paulo    | SBGR | Guarulhos Intl | BRT | 9 (global)             | 3% T3 | Active | Launch |
 
 #### Resolution Source
 
-| Field | Detail |
-|-------|--------|
-| **Source** | Weather Underground (wunderground.com) |
-| **URL pattern** | `https://www.wunderground.com/history/daily/{country}/{city}/{ICAO}` |
-| **Metric** | Highest temperature recorded for all times on the calendar day |
-| **Precision** | Whole degrees (°F for US, °C for international) |
-| **Timing** | Full 24h local time |
-| **Finality** | "Once information is finalized" — WU may update within hours of day end |
+| Field           | Detail                                                                  |
+| --------------- | ----------------------------------------------------------------------- |
+| **Source**      | Weather Underground (wunderground.com)                                  |
+| **URL pattern** | `https://www.wunderground.com/history/daily/{country}/{city}/{ICAO}`    |
+| **Metric**      | Highest temperature recorded for all times on the calendar day          |
+| **Precision**   | Whole degrees (°F for US, °C for international)                         |
+| **Timing**      | Full 24h local time                                                     |
+| **Finality**    | "Once information is finalized" — WU may update within hours of day end |
 
 #### Historical Station Corrections
 
-| City | Was | Corrected To | Date | Impact |
-|------|-----|-------------|------|--------|
-| Dallas | KDFW (DFW Airport) | KDAL (Love Field) | 2026-03-14 | 1-2°F difference |
-| London | EGLL (Heathrow) | EGLC (London City) | 2026-03-14 | Urban vs suburban microclimate |
-| Seoul | RKSS (Gimpo) | RKSI (Incheon) | 2026-03-14 | Coastal vs inland, 1-3°C |
+| City   | Was                | Corrected To       | Date       | Impact                         |
+| ------ | ------------------ | ------------------ | ---------- | ------------------------------ |
+| Dallas | KDFW (DFW Airport) | KDAL (Love Field)  | 2026-03-14 | 1-2°F difference               |
+| London | EGLL (Heathrow)    | EGLC (London City) | 2026-03-14 | Urban vs suburban microclimate |
+| Seoul  | RKSS (Gimpo)       | RKSI (Incheon)     | 2026-03-14 | Coastal vs inland, 1-3°C       |
 
 ---
 
@@ -2279,11 +2279,11 @@ The Bayesian model's 75% coverage filter automatically drops models that don't h
 Data is split across 3 tier databases (see Section 8). Each tier has independent
 retention, archive, backup, and VACUUM schedules managed by `db_maintenance.py`.
 
-| Tier | DB File | Size | Growth Rate | Archive Policy |
-|------|---------|------|-------------|----------------|
-| **trading** | `data/trading.db` | 94 MB | ~1 MB/day | None needed (small, permanent) |
-| **weather** | `data/weather.db` | 4.2 GB | ~5 MB/day | Dedup old forecasts (7d) |
-| **market** | `data/market_ts.db` | 30 GB | ~200 MB/day | Snapshots 14d, raw 7d, BBO 30d |
+| Tier        | DB File             | Size   | Growth Rate | Archive Policy                 |
+| ----------- | ------------------- | ------ | ----------- | ------------------------------ |
+| **trading** | `data/trading.db`   | 94 MB  | ~1 MB/day   | None needed (small, permanent) |
+| **weather** | `data/weather.db`   | 4.2 GB | ~5 MB/day   | Dedup old forecasts (7d)       |
+| **market**  | `data/market_ts.db` | 30 GB  | ~200 MB/day | Snapshots 14d, raw 7d, BBO 30d |
 
 **Archive pipeline**: `db_maintenance.py` exports expired rows to gzip CSV in
 `data/archive/`, verifies row counts match, then DELETEs. VACUUM runs per-tier
@@ -2297,23 +2297,23 @@ slightly stale backups).
 
 Each tier has its own retention policy:
 
-| Data | Needed For | Retention |
-|------|-----------|-----------|
-| `nwp_forecasts` (latest per date/model) | Model fitting, backtesting | **Forever** (deduplicated) |
-| `nwp_forecasts` (duplicate fetch_ts rows) | Nothing after model picks best | **7 days**, then keep only latest per (valid_date, model, city) |
-| `station_daily` (era5 source) | Climatological prior | **Forever** (static, 427k rows, doesn't grow) |
-| `station_daily` (iem/obs_rollup/open_meteo) | Model fitting, backtesting | **Forever** (slow growth, ~11k/year) |
-| `station_obs_hourly` | Live tracker (D-0 only) | **7 days** live, then delete. Daily rollup preserves the max. |
-| `market_snapshots` (latest per market_date) | Signal generation, edge analysis | **Forever** (deduplicated) |
-| `market_snapshots` (intraday history) | Market speed analysis, intraday patterns | **30 days**, then keep only latest per (market_date, city, bucket) |
-| `ensemble_forecasts` (latest per date) | Model fitting (delta calibration) | **Forever** (deduplicated) |
-| `ensemble_forecasts` (older fetch_ts) | Nothing | **7 days** |
-| `raw_responses` | Debugging only | **3 days**, then delete |
-| `collector_log` | Audit/debugging | **30 days** |
-| `order_log` | Performance tracking, dry-run validation | **Forever** (small, ~500 rows/month) |
-| `positions` / `exits` | P&L tracking | **Forever** (small) |
-| `backtest_results` | Dashboard | **Keep last 3 runs** per city |
-| `calibration_state` | Model serving | **Current only** (overwritten per city) |
+| Data                                        | Needed For                               | Retention                                                          |
+| ------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------ |
+| `nwp_forecasts` (latest per date/model)     | Model fitting, backtesting               | **Forever** (deduplicated)                                         |
+| `nwp_forecasts` (duplicate fetch_ts rows)   | Nothing after model picks best           | **7 days**, then keep only latest per (valid_date, model, city)    |
+| `station_daily` (era5 source)               | Climatological prior                     | **Forever** (static, 427k rows, doesn't grow)                      |
+| `station_daily` (iem/obs_rollup/open_meteo) | Model fitting, backtesting               | **Forever** (slow growth, ~11k/year)                               |
+| `station_obs_hourly`                        | Live tracker (D-0 only)                  | **7 days** live, then delete. Daily rollup preserves the max.      |
+| `market_snapshots` (latest per market_date) | Signal generation, edge analysis         | **Forever** (deduplicated)                                         |
+| `market_snapshots` (intraday history)       | Market speed analysis, intraday patterns | **30 days**, then keep only latest per (market_date, city, bucket) |
+| `ensemble_forecasts` (latest per date)      | Model fitting (delta calibration)        | **Forever** (deduplicated)                                         |
+| `ensemble_forecasts` (older fetch_ts)       | Nothing                                  | **7 days**                                                         |
+| `raw_responses`                             | Debugging only                           | **3 days**, then delete                                            |
+| `collector_log`                             | Audit/debugging                          | **30 days**                                                        |
+| `order_log`                                 | Performance tracking, dry-run validation | **Forever** (small, ~500 rows/month)                               |
+| `positions` / `exits`                       | P&L tracking                             | **Forever** (small)                                                |
+| `backtest_results`                          | Dashboard                                | **Keep last 3 runs** per city                                      |
+| `calibration_state`                         | Model serving                            | **Current only** (overwritten per city)                            |
 
 ### Cleanup Strategy (implemented via `db_maintenance.py`)
 
@@ -2340,12 +2340,12 @@ trading.db (no cleanup needed — small, permanent data):
 
 ### Projected Size Per Tier (steady state with cleanup)
 
-| Tier | Without Cleanup (1yr) | With Cleanup (1yr) |
-|------|----------------------|-------------------|
-| **trading.db** | ~200 MB | ~200 MB (no cleanup needed) |
-| **weather.db** | ~8 GB | ~5 GB (dedup saves ~40%) |
-| **market_ts.db** | ~70 GB | ~5-10 GB (archive + VACUUM) |
-| **Total** | ~78 GB | **~10-15 GB** (bounded) |
+| Tier             | Without Cleanup (1yr) | With Cleanup (1yr)          |
+| ---------------- | --------------------- | --------------------------- |
+| **trading.db**   | ~200 MB               | ~200 MB (no cleanup needed) |
+| **weather.db**   | ~8 GB                 | ~5 GB (dedup saves ~40%)    |
+| **market_ts.db** | ~70 GB                | ~5-10 GB (archive + VACUUM) |
+| **Total**        | ~78 GB                | **~10-15 GB** (bounded)     |
 
 Backup: 3 daily + 2 weekly per tier, gzip compressed.
 
@@ -2445,33 +2445,33 @@ This prevents:
 
 #### API Call Budget
 
-| Scenario | Calls/Hour | Daily |
-|----------|-----------|-------|
-| V1 (flat 3-min poll) | ~198 | ~4,752 |
-| V2 (flat, more models) | ~280 | ~6,720 |
-| V2 (smart polling) | **~80** | **~1,920** |
+| Scenario               | Calls/Hour | Daily      |
+| ---------------------- | ---------- | ---------- |
+| V1 (flat 3-min poll)   | ~198       | ~4,752     |
+| V2 (flat, more models) | ~280       | ~6,720     |
+| V2 (smart polling)     | **~80**    | **~1,920** |
 
 Smart polling **reduces** API calls even with more models, because we skip dead periods entirely.
 
 #### Polling Schedule Per Model (UTC)
 
-| Model | Update Schedule | Availability Windows (UTC) | Poll Tier |
-|-------|----------------|---------------------------|-----------|
-| `ncep_hrrr_conus` | Every hour | +1h after each run | RAPID |
-| `ncep_nbm_conus` | Every hour | +1.5h after each run | RAPID |
-| `jma_msm` | Every 3h | +2h after each run | RAPID |
-| `gfs_seamless` | 00, 06, 12, 18 | 03:30-04:30, 09:30-10:30, 15:30-16:30, 21:30-22:30 | STANDARD |
-| `ecmwf_ifs025` | 00, 06, 12, 18 | 05-06, 11-12, 17-18, 23-00 | STANDARD |
-| `icon_seamless` | 00, 06, 12, 18 | 03-04, 09-10, 15-16, 21-22 | STANDARD |
-| `ukmo_seamless` | 00, 06, 12, 18 | 05-06, 11-12, 17-18, 23-00 | STANDARD |
-| `arpege_seamless` | 00, 06, 12, 18 | 04-05, 10-11, 16-17, 22-23 | STANDARD |
-| `jma_seamless` | 00, 06, 12, 18 | 04-05, 10-11, 16-17, 22-23 | STANDARD |
-| `kma_seamless` | 00, 06, 12, 18 | 05-06, 11-12, 17-18, 23-00 | STANDARD |
-| `cma_grapes_global` | 00, 06, 12, 18 | 05-06, 11-12, 17-18, 23-00 | STANDARD |
-| `gem_seamless` | 00, 12 | 05-06, 17-18 | SLOW |
-| `bom_access_global`* | 00, 12 | 05-06, 17-18 | SLOW |
-| `ecmwf_aifs_025`* | 00, 06, 12, 18 | 05-06, 11-12, 17-18, 23-00 | BACKGROUND |
-| `ncep_gfs_graphcast`* | 00, 06, 12, 18 | 04-05, 10-11, 16-17, 22-23 | BACKGROUND |
+| Model                 | Update Schedule | Availability Windows (UTC)                         | Poll Tier  |
+| --------------------- | --------------- | -------------------------------------------------- | ---------- |
+| `ncep_hrrr_conus`     | Every hour      | +1h after each run                                 | RAPID      |
+| `ncep_nbm_conus`      | Every hour      | +1.5h after each run                               | RAPID      |
+| `jma_msm`             | Every 3h        | +2h after each run                                 | RAPID      |
+| `gfs_seamless`        | 00, 06, 12, 18  | 03:30-04:30, 09:30-10:30, 15:30-16:30, 21:30-22:30 | STANDARD   |
+| `ecmwf_ifs025`        | 00, 06, 12, 18  | 05-06, 11-12, 17-18, 23-00                         | STANDARD   |
+| `icon_seamless`       | 00, 06, 12, 18  | 03-04, 09-10, 15-16, 21-22                         | STANDARD   |
+| `ukmo_seamless`       | 00, 06, 12, 18  | 05-06, 11-12, 17-18, 23-00                         | STANDARD   |
+| `arpege_seamless`     | 00, 06, 12, 18  | 04-05, 10-11, 16-17, 22-23                         | STANDARD   |
+| `jma_seamless`        | 00, 06, 12, 18  | 04-05, 10-11, 16-17, 22-23                         | STANDARD   |
+| `kma_seamless`        | 00, 06, 12, 18  | 05-06, 11-12, 17-18, 23-00                         | STANDARD   |
+| `cma_grapes_global`   | 00, 06, 12, 18  | 05-06, 11-12, 17-18, 23-00                         | STANDARD   |
+| `gem_seamless`        | 00, 12          | 05-06, 17-18                                       | SLOW       |
+| `bom_access_global`*  | 00, 12          | 05-06, 17-18                                       | SLOW       |
+| `ecmwf_aifs_025`*     | 00, 06, 12, 18  | 05-06, 11-12, 17-18, 23-00                         | BACKGROUND |
+| `ncep_gfs_graphcast`* | 00, 06, 12, 18  | 04-05, 10-11, 16-17, 22-23                         | BACKGROUND |
 
 Regional models follow the same pattern as their parent organization (e.g., ICON-D2 follows DWD schedule, AROME follows Meteo-France schedule).
 
@@ -2558,29 +2558,29 @@ All 6 US cities: `"fahrenheit"`. All 12 international cities: `"celsius"`.
 
 **Day 0 — Execute all steps:**
 
-| Step | Action | Risk |
-|------|--------|------|
-| 1 | Update `config.py`: add `temperature_unit` per city | None |
-| 2 | Update collectors to use city's `temperature_unit` in API requests | Low — param change only |
-| 3 | Backfill NWP forecasts in °C via Previous Runs API (92-day window) | Low — covers all intl data |
-| 4 | Backfill ERA5 climatology in °C (65-year archive) | None — full history available |
-| 5 | Backfill station actuals in °C for international cities | Low |
-| 6 | Convert old DB rows: `high_c = (high_f - 32) * 5/9` for rows outside 92-day window | ~0.05°C rounding |
-| 7 | Update `bayesian_temp.py`: bucket definitions per unit system | Medium — needs testing |
-| 8 | Update `signals.py`: remove `_c_to_f()` in `parse_bucket_boundaries()` | Low — simplification |
-| 9 | Update `dry_pnl.py`: remove `_f_to_c()` — compare in native unit | Low |
-| 10 | Refit models for all international cities | None — automated |
-| 11 | Run snapshot tests to verify NYC unchanged | Safety check |
+| Step | Action                                                                             | Risk                          |
+| ---- | ---------------------------------------------------------------------------------- | ----------------------------- |
+| 1    | Update `config.py`: add `temperature_unit` per city                                | None                          |
+| 2    | Update collectors to use city's `temperature_unit` in API requests                 | Low — param change only       |
+| 3    | Backfill NWP forecasts in °C via Previous Runs API (92-day window)                 | Low — covers all intl data    |
+| 4    | Backfill ERA5 climatology in °C (65-year archive)                                  | None — full history available |
+| 5    | Backfill station actuals in °C for international cities                            | Low                           |
+| 6    | Convert old DB rows: `high_c = (high_f - 32) * 5/9` for rows outside 92-day window | ~0.05°C rounding              |
+| 7    | Update `bayesian_temp.py`: bucket definitions per unit system                      | Medium — needs testing        |
+| 8    | Update `signals.py`: remove `_c_to_f()` in `parse_bucket_boundaries()`             | Low — simplification          |
+| 9    | Update `dry_pnl.py`: remove `_f_to_c()` — compare in native unit                   | Low                           |
+| 10   | Refit models for all international cities                                          | None — automated              |
+| 11   | Run snapshot tests to verify NYC unchanged                                         | Safety check                  |
 
 ### Backfill Availability
 
-| Data Source | API | History Available | °C Available? |
-|-------------|-----|-------------------|---------------|
-| ERA5 climatology | Archive API | 1960–2024 (65 years) | Yes |
-| NWP forecasts (all 11 models) | Previous Runs API | **92 days** | Yes |
-| Ensemble spreads | Ensemble API | **92 days** | Yes |
-| Station actuals (international) | Open-Meteo Forecast API | ~7 days recent | Yes |
-| Station actuals (US/IEM) | IEM API | 2025+ | N/A — stays °F |
+| Data Source                     | API                     | History Available    | °C Available?  |
+| ------------------------------- | ----------------------- | -------------------- | -------------- |
+| ERA5 climatology                | Archive API             | 1960–2024 (65 years) | Yes            |
+| NWP forecasts (all 11 models)   | Previous Runs API       | **92 days**          | Yes            |
+| Ensemble spreads                | Ensemble API            | **92 days**          | Yes            |
+| Station actuals (international) | Open-Meteo Forecast API | ~7 days recent       | Yes            |
+| Station actuals (US/IEM)        | IEM API                 | 2025+                | N/A — stays °F |
 
 **Timing constraint**: International cities have been collecting since late Jan 2026 (~45 days). All historical data is within the 92-day Previous Runs API window. If we wait past ~late April, data starts falling off the window and can only be recovered via °F→°C conversion.
 
@@ -2606,12 +2606,12 @@ Rounding error: ≤0.05°C per value. Negligible compared to model MAE of 1–2�
 
 **Option chosen**: Add parallel columns rather than rename.
 
-| Table | Current | V2 |
-|-------|---------|-----|
-| `nwp_forecasts` | `high_f`, `low_f` | Add `high_c`, `low_c` |
-| `ensemble_forecasts` | `high_mean_f`, `high_spread_f`, `high_std_f` | Add `_c` variants |
-| `station_daily` | `max_temp_f`, `min_temp_f` | Add `max_temp_c`, `min_temp_c` |
-| `station_obs_hourly` | `temp_f` | Add `temp_c` |
+| Table                | Current                                      | V2                             |
+| -------------------- | -------------------------------------------- | ------------------------------ |
+| `nwp_forecasts`      | `high_f`, `low_f`                            | Add `high_c`, `low_c`          |
+| `ensemble_forecasts` | `high_mean_f`, `high_spread_f`, `high_std_f` | Add `_c` variants              |
+| `station_daily`      | `max_temp_f`, `min_temp_f`                   | Add `max_temp_c`, `min_temp_c` |
+| `station_obs_hourly` | `temp_f`                                     | Add `temp_c`                   |
 
 US cities continue using `_f` columns. International cities use `_c` columns. Model reads the appropriate column based on `config.CITIES[city]["temperature_unit"]`.
 
@@ -2681,21 +2681,21 @@ def kelly_fraction(our_prob: float, market_prob: float) -> float:
 
 **YES trade: our_prob=0.30, market_price=0.15**
 
-| | V1 (Full, no fee) | V2 (Half, fee-adjusted) |
-|--|-------------------|------------------------|
-| Odds `b` | 6.67 | 5.55 |
-| Full Kelly | 17.6% | 17.4% |
-| Applied fraction | **17.6%** | 17.4% × 0.5 = **8.7%** |
-| Size ($10k) | **$1,760** | **$870** |
-| Size ($50k dry) | **$8,800** | **$4,350** |
+|                  | V1 (Full, no fee) | V2 (Half, fee-adjusted) |
+| ---------------- | ----------------- | ----------------------- |
+| Odds `b`         | 6.67              | 5.55                    |
+| Full Kelly       | 17.6%             | 17.4%                   |
+| Applied fraction | **17.6%**         | 17.4% × 0.5 = **8.7%**  |
+| Size ($10k)      | **$1,760**        | **$870**                |
+| Size ($50k dry)  | **$8,800**        | **$4,350**              |
 
 **NO trade: our_prob=0.05, market_price=0.15**
 
-| | V1 (Full, no fee) | V2 (Half, fee-adjusted) |
-|--|-------------------|------------------------|
-| Kelly fraction | -14.8% | -14.8% × 0.5 = **-7.4%** |
-| Size ($10k) | **$1,480** | **$740** |
-| Size ($50k dry) | **$7,400** | **$3,700** |
+|                 | V1 (Full, no fee) | V2 (Half, fee-adjusted)  |
+| --------------- | ----------------- | ------------------------ |
+| Kelly fraction  | -14.8%            | -14.8% × 0.5 = **-7.4%** |
+| Size ($10k)     | **$1,480**        | **$740**                 |
+| Size ($50k dry) | **$7,400**        | **$3,700**               |
 
 ### Dual Bankroll: Dry-Run vs Live
 
@@ -2703,31 +2703,31 @@ def kelly_fraction(our_prob: float, market_prob: float) -> float:
 
 The dry-run bankroll is hypothetical — no cost to making it larger. Bigger bankroll means more trades pass minimum thresholds, more P&L variance, faster statistical validation.
 
-| Parameter | Dry Run (validation) | Live (real money) |
-|-----------|---------------------|-------------------|
-| **Bankroll** | **$50,000** | $10,000 |
-| **Max exposure** | **60% ($30,000)** | 40% ($4,000) |
-| **Per-cycle budget** | **40% ($20,000)** | 25% ($2,500) |
-| **Max open positions** | **40** | 20 |
-| **Daily loss cap** | **-$2,500** | -$500 |
-| **Purpose** | Fast validation, stress test | Capital preservation |
+| Parameter              | Dry Run (validation)         | Live (real money)    |
+| ---------------------- | ---------------------------- | -------------------- |
+| **Bankroll**           | **$50,000**                  | $10,000              |
+| **Max exposure**       | **60% ($30,000)**            | 40% ($4,000)         |
+| **Per-cycle budget**   | **40% ($20,000)**            | 25% ($2,500)         |
+| **Max open positions** | **40**                       | 20                   |
+| **Daily loss cap**     | **-$2,500**                  | -$500                |
+| **Purpose**            | Fast validation, stress test | Capital preservation |
 
 ### Tier Caps: Aggressive (Dry Run) vs Conservative (Live)
 
 With half-Kelly doing proper sizing, tier caps become a safety net rather than the primary limiter. Dry run loosens caps to generate more trade data.
 
-| Tier | Entry Cost | Dry Run Cap | Live Cap |
-|------|-----------|-------------|----------|
-| **Lotto** | < $0.10 | **5% ($2,500)** | 3% ($300) |
-| **Core** | $0.10–$0.50 | **12% ($6,000)** | 8% ($800) |
-| **Expensive** | > $0.50 | **10% ($5,000)** | 6% ($600) |
+| Tier          | Entry Cost  | Dry Run Cap      | Live Cap  |
+| ------------- | ----------- | ---------------- | --------- |
+| **Lotto**     | < $0.10     | **5% ($2,500)**  | 3% ($300) |
+| **Core**      | $0.10–$0.50 | **12% ($6,000)** | 8% ($800) |
+| **Expensive** | > $0.50     | **10% ($5,000)** | 6% ($600) |
 
-| Limit | Dry Run | Live |
-|-------|---------|------|
-| **Max signals/city-date** | **8** | 5 |
-| **Min edge (D-0)** | **5%** | 8% |
-| **Min edge (D-1)** | **3%** | 5% |
-| **Min edge (D-2)** | **2%** | 3% |
+| Limit                       | Dry Run        | Live       |
+| --------------------------- | -------------- | ---------- |
+| **Max signals/city-date**   | **8**          | 5          |
+| **Min edge (D-0)**          | **5%**         | 8%         |
+| **Min edge (D-1)**          | **3%**         | 5%         |
+| **Min edge (D-2)**          | **2%**         | 3%         |
 | **Consecutive SL cooldown** | **5 SLs → 1h** | 3 SLs → 1h |
 
 ### Config-Driven Mode Switching
@@ -2768,21 +2768,21 @@ $10,000 across 25 cities is thin. Not all cities have equal edge. Concentrate ca
 
 #### Live Allocation ($10,000 bankroll)
 
-| Tier | Cities | % of Bankroll | Max Exposure | Why |
-|------|--------|---------------|-------------|-----|
-| **Heavy** | NYC, Dallas, Seattle, Chicago | **60% ($6,000)** | $2,400 | Best coverage: HRRR + NBM + 11 models. Proven backtest edge. |
-| **Standard** | Atlanta, Miami, Toronto, London | **25% ($2,500)** | $1,000 | Good coverage. Atlanta/Miami have HRRR. Toronto/London have regional models. |
-| **Light** | Seoul, Tokyo, Paris, Munich | **10% ($1,000)** | $400 | Regional models exist but less data history. |
-| **Minimal** | Tel Aviv, Ankara, Lucknow, Buenos Aires, Sao Paulo, Wellington | **5% ($500)** | $200 | Global-only models (9-12 models, zero regional). Higher MAE expected. |
+| Tier         | Cities                                                         | % of Bankroll    | Max Exposure | Why                                                                          |
+| ------------ | -------------------------------------------------------------- | ---------------- | ------------ | ---------------------------------------------------------------------------- |
+| **Heavy**    | NYC, Dallas, Seattle, Chicago                                  | **60% ($6,000)** | $2,400       | Best coverage: HRRR + NBM + 11 models. Proven backtest edge.                 |
+| **Standard** | Atlanta, Miami, Toronto, London                                | **25% ($2,500)** | $1,000       | Good coverage. Atlanta/Miami have HRRR. Toronto/London have regional models. |
+| **Light**    | Seoul, Tokyo, Paris, Munich                                    | **10% ($1,000)** | $400         | Regional models exist but less data history.                                 |
+| **Minimal**  | Tel Aviv, Ankara, Lucknow, Buenos Aires, Sao Paulo, Wellington | **5% ($500)**    | $200         | Global-only models (9-12 models, zero regional). Higher MAE expected.        |
 
 #### Dry Run Allocation ($50,000 bankroll)
 
-| Tier | Cities | % of Bankroll | Max Exposure |
-|------|--------|---------------|-------------|
-| **Heavy** | NYC, Dallas, Seattle, Chicago | **40% ($20,000)** | $12,000 |
-| **Standard** | Atlanta, Miami, Toronto, London | **25% ($12,500)** | $7,500 |
-| **Light** | Seoul, Tokyo, Paris, Munich | **20% ($10,000)** | $6,000 |
-| **Minimal** | Tel Aviv, Ankara, Lucknow, Buenos Aires, Sao Paulo, Wellington | **15% ($7,500)** | $4,500 |
+| Tier         | Cities                                                         | % of Bankroll     | Max Exposure |
+| ------------ | -------------------------------------------------------------- | ----------------- | ------------ |
+| **Heavy**    | NYC, Dallas, Seattle, Chicago                                  | **40% ($20,000)** | $12,000      |
+| **Standard** | Atlanta, Miami, Toronto, London                                | **25% ($12,500)** | $7,500       |
+| **Light**    | Seoul, Tokyo, Paris, Munich                                    | **20% ($10,000)** | $6,000       |
+| **Minimal**  | Tel Aviv, Ankara, Lucknow, Buenos Aires, Sao Paulo, Wellington | **15% ($7,500)**  | $4,500       |
 
 Dry run allocates more evenly — the goal is to generate trade data for every city, even weak ones. We need to know *how bad* the global-only cities are, not just avoid them.
 
@@ -2805,13 +2805,13 @@ This adds a two-level budget: **per-city cap** nested inside the **portfolio cap
 
 ### Scaling Path
 
-| Milestone | Bankroll | Action |
-|-----------|----------|--------|
-| Dry run validation | $10,000 (hypothetical) | Aggressive caps, all 21 cities |
-| **V1 Live Pilot (2026-03-15)** | **$3,000** | **Compounding, D-0+D-1, 80% exposure, 8% daily loss cap** |
-| +30 days live P&L positive | $5,000-10,000 | Raise bankroll, evaluate city performance |
-| +60 days, >10% ROI | $15,000-25,000 | Full city coverage, raise exposure |
-| V2 live + 90 days | $50,000+ | Event-driven architecture, dedicated infra |
+| Milestone                      | Bankroll               | Action                                                    |
+| ------------------------------ | ---------------------- | --------------------------------------------------------- |
+| Dry run validation             | $10,000 (hypothetical) | Aggressive caps, all 21 cities                            |
+| **V1 Live Pilot (2026-03-15)** | **$3,000**             | **Compounding, D-0+D-1, 80% exposure, 8% daily loss cap** |
+| +30 days live P&L positive     | $5,000-10,000          | Raise bankroll, evaluate city performance                 |
+| +60 days, >10% ROI             | $15,000-25,000         | Full city coverage, raise exposure                        |
+| V2 live + 90 days              | $50,000+               | Event-driven architecture, dedicated infra                |
 
 ### Calibration Architecture & Refit Rules
 
@@ -2862,13 +2862,13 @@ Sizing: Kelly Fraction
 
 **Refit cadence:**
 
-| Component | Trigger | Frequency | Blocking? |
-|-----------|---------|-----------|-----------|
-| OLS model | trainer_loop | Every 6h | No (async) |
-| XGB model | trainer_loop (Sunday) | Weekly | No (async) |
-| Sigma calibration | Market resolution (WU data) | Daily (~08:15 UTC) | No |
-| Isotonic calibration | Market resolution (WU data) | Daily (~08:15 UTC) | No |
-| Tier/allocation | Auto-tier script | Weekly (Sunday) | Manual review |
+| Component            | Trigger                     | Frequency          | Blocking?     |
+| -------------------- | --------------------------- | ------------------ | ------------- |
+| OLS model            | trainer_loop                | Every 6h           | No (async)    |
+| XGB model            | trainer_loop (Sunday)       | Weekly             | No (async)    |
+| Sigma calibration    | Market resolution (WU data) | Daily (~08:15 UTC) | No            |
+| Isotonic calibration | Market resolution (WU data) | Daily (~08:15 UTC) | No            |
+| Tier/allocation      | Auto-tier script            | Weekly (Sunday)    | Manual review |
 
 **Key invariant:** Calibration layers are strictly monotonic transformations of model
 output. They cannot introduce edge where none exists — they can only correct the
@@ -2905,12 +2905,12 @@ Role:   PRIMARY ENTRY      Role: ADD / HOLD          Role: ALPHA              Ro
 
 V1 blocks duplicate entries entirely. V2 allows **add-ons** when edge improves:
 
-| Action | Size | Condition |
-|--------|------|-----------|
-| D-2 initial entry | Half-Kelly on effective bankroll | Edge ≥ 3% |
-| D-1 add-on | **25% of initial size** | Edge improved ≥ 50% vs entry |
-| D-0 high-confidence add-on | **50% of initial size** | Top-bucket prob ≥ 50%, spread tight |
-| D-0 new entry (no prior position) | Full half-Kelly | Meets D-0 thresholds (Section 9) |
+| Action                            | Size                             | Condition                           |
+| --------------------------------- | -------------------------------- | ----------------------------------- |
+| D-2 initial entry                 | Half-Kelly on effective bankroll | Edge ≥ 3%                           |
+| D-1 add-on                        | **25% of initial size**          | Edge improved ≥ 50% vs entry        |
+| D-0 high-confidence add-on        | **50% of initial size**          | Top-bucket prob ≥ 50%, spread tight |
+| D-0 new entry (no prior position) | Full half-Kelly                  | Meets D-0 thresholds (Section 9)    |
 
 Add-ons are intentionally smaller than new entries — you're adding to a position already carrying risk. The initial entry was sized by Kelly; adding more is a conviction boost, not doubling down.
 
@@ -2937,11 +2937,11 @@ if existing:
 
 Most positions exit before resolution via TP/SL. Only these reach expiry:
 
-| What | Why |
-|------|-----|
+| What                                  | Why                                                                                                               |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | **Cheap NO positions** (entry 85-95¢) | Expected to resolve at $1. TP doesn't trigger because price barely moves. Hold for the near-certain 5-15¢ profit. |
-| **Runners** (25% of TP'd positions) | After 75% exit at TP, the 25% runner trails with a breakeven SL. If it keeps running, it resolves. |
-| **Late D-0 entries** | Entered close to resolution, no time for TP/SL to trigger. |
+| **Runners** (25% of TP'd positions)   | After 75% exit at TP, the 25% runner trails with a breakeven SL. If it keeps running, it resolves.                |
+| **Late D-0 entries**                  | Entered close to resolution, no time for TP/SL to trigger.                                                        |
 
 ### Capital Sharing Across All Trades
 
@@ -3121,12 +3121,12 @@ if abs(recent_bias - extended_bias) > 1.5:  # °F
 
 Additional risk gates that modulate position size based on model agreement and forecast stability. These complement the existing Kelly sizing and correlation discount.
 
-| Gate | Condition | Action |
-|------|-----------|--------|
-| **Ensemble spread sweet spot** | Spread 6-10 F = full size | Outside range: reduce size by 50% |
-| **Forecast drift gate** | abs(D-1 to D-0 drift) > 3 F | Prefer D-0 signals only; skip D-1 entries for that city-date |
-| **NWS alert gate** | Active heat/freeze advisory for city county | Skip expensive tier (high-cost bets too risky under advisory) |
-| **NWP model range gate** | Max - min NWP prediction > 15 F | Skip expensive tier (models disagree too much for high-cost bet) |
+| Gate                           | Condition                                   | Action                                                           |
+| ------------------------------ | ------------------------------------------- | ---------------------------------------------------------------- |
+| **Ensemble spread sweet spot** | Spread 6-10 F = full size                   | Outside range: reduce size by 50%                                |
+| **Forecast drift gate**        | abs(D-1 to D-0 drift) > 3 F                 | Prefer D-0 signals only; skip D-1 entries for that city-date     |
+| **NWS alert gate**             | Active heat/freeze advisory for city county | Skip expensive tier (high-cost bets too risky under advisory)    |
+| **NWP model range gate**       | Max - min NWP prediction > 15 F             | Skip expensive tier (models disagree too much for high-cost bet) |
 
 **Rationale**: The ensemble spread sweet spot (6-10 F) was identified from dry-run P&L analysis — trades placed when models broadly agree but not unanimously have the best profit factor. Outside that range, either the outcome is too obvious (tight spread, low edge) or too uncertain (wide spread, model disagreement). The forecast drift gate catches regime shifts where D-1 forecasts become stale.
 
@@ -3175,141 +3175,141 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 
 ### Signals (B001-B012)
 
-| ID | Behavior |
-|----|----------|
-| B001 | New NWP forecast → recompute signals within 30s |
-| B002 | Price ticks do NOT trigger signal recompute (30s debounce) |
-| B003 | International posteriors in native °C (London ~10°C, not 50°F) |
+| ID   | Behavior                                                                   |
+| ---- | -------------------------------------------------------------------------- |
+| B001 | New NWP forecast → recompute signals within 30s                            |
+| B002 | Price ticks do NOT trigger signal recompute (30s debounce)                 |
+| B003 | International posteriors in native °C (London ~10°C, not 50°F)             |
 | B004 | NO side: `mkt_prob = yes_price`, `entry_cost = 1 - yes_price` (same as V1) |
-| B005 | Edge capped at MAX_EDGE (0.10) for Kelly sizing |
-| B006 | T4 cities: NO only (YES suppressed — 0% backtest win rate) |
-| B007 | T3 cities: YES at 50% size, 5% min edge |
-| B008 | International lotto NO blocked (0/7 win rate, structurally -EV) |
-| B009 | International D-0 min edge 12%, US D-0 5% |
-| B010 | D-1 min edge 8%, D-2 5% |
-| B011 | Max 8 signals per city-date |
-| B012 | 30s debounce per city+date |
+| B005 | Edge capped at MAX_EDGE (0.10) for Kelly sizing                            |
+| B006 | T4 cities: NO only (YES suppressed — 0% backtest win rate)                 |
+| B007 | T3 cities: YES at 50% size, 5% min edge                                    |
+| B008 | International lotto NO blocked (0/7 win rate, structurally -EV)            |
+| B009 | International D-0 min edge 12%, US D-0 5%                                  |
+| B010 | D-1 min edge 8%, D-2 5%                                                    |
+| B011 | Max 8 signals per city-date                                                |
+| B012 | 30s debounce per city+date                                                 |
 
 ### Orders (B013-B022)
 
-| ID | Behavior |
-|----|----------|
+| ID   | Behavior                                                |
+| ---- | ------------------------------------------------------- |
 | B013 | Every order has `trace_id` (signal→order→fill→position) |
-| B014 | Dedup: one order per (city, date, bucket, side) |
-| B015 | No YES+NO on same bucket |
-| B016 | Minimum 5 shares per order (Polymarket minimum) |
-| B017 | Per-position cap: 8% of bankroll |
-| B018 | 2% slippage tolerance on limits |
-| B019 | Tick rounding per condition_id |
-| B020 | Spread check before every live order |
-| B021 | Loop budget: 80% of bankroll per run |
+| B014 | Dedup: one order per (city, date, bucket, side)         |
+| B015 | No YES+NO on same bucket                                |
+| B016 | Minimum 5 shares per order (Polymarket minimum)         |
+| B017 | Per-position cap: 8% of bankroll                        |
+| B018 | 2% slippage tolerance on limits                         |
+| B019 | Tick rounding per condition_id                          |
+| B020 | Spread check before every live order                    |
+| B021 | Loop budget: 80% of bankroll per run                    |
 | B022 | Per-city budget: `allocation × bankroll × max_exposure` |
 
 ### Positions (B023-B026)
 
-| ID | Behavior |
-|----|----------|
-| B023 | Reconcile with CLOB on startup + every 5 min |
-| B024 | DB updated FROM CLOB, not the reverse |
-| B025 | Partial fills update shares/cost proportionally |
+| ID   | Behavior                                                         |
+| ---- | ---------------------------------------------------------------- |
+| B023 | Reconcile with CLOB on startup + every 5 min                     |
+| B024 | DB updated FROM CLOB, not the reverse                            |
+| B025 | Partial fills update shares/cost proportionally                  |
 | B026 | Fill detection via notifications (primary), REST poll (fallback) |
 
 ### Risk (B027-B036)
 
-| ID | Behavior |
-|----|----------|
-| B027 | Lotto (<10¢): no TP, no SL, hold to resolution |
-| B028 | Core (10-50¢): SL 30% of entry, TP 60% edge |
-| B029 | Expensive (>50¢): SL 50% of entry, TP 60% edge |
-| B030 | TP sells 75%, keeps 25% as runners |
-| B031 | Trailing stop at breakeven after 5¢ profit |
-| B032 | Daily loss: $500 dry, 8% equity live |
-| B033 | Max 20 positions |
-| B034 | 3 consecutive SL → 1h cooldown |
-| B035 | Max exposure: 80% bankroll |
+| ID   | Behavior                                         |
+| ---- | ------------------------------------------------ |
+| B027 | Lotto (<10¢): no TP, no SL, hold to resolution   |
+| B028 | Core (10-50¢): SL 30% of entry, TP 60% edge      |
+| B029 | Expensive (>50¢): SL 50% of entry, TP 60% edge   |
+| B030 | TP sells 75%, keeps 25% as runners               |
+| B031 | Trailing stop at breakeven after 5¢ profit       |
+| B032 | Daily loss: $500 dry, 8% equity live             |
+| B033 | Max 20 positions                                 |
+| B034 | 3 consecutive SL → 1h cooldown                   |
+| B035 | Max exposure: 80% bankroll                       |
 | B036 | TP/SL on price ticks (event-driven, not polling) |
 
 ### Equity (B037-B040)
 
-| ID | Behavior |
-|----|----------|
-| B037 | Live bankroll = start + realized P&L (compounding) |
-| B038 | Effective bankroll = min(wallet, realized_equity) |
+| ID   | Behavior                                                                   |
+| ---- | -------------------------------------------------------------------------- |
+| B037 | Live bankroll = start + realized P&L (compounding)                         |
+| B038 | Effective bankroll = min(wallet, realized_equity)                          |
 | B039 | Total equity = wallet_balance + position_market_value (no double-counting) |
-| B040 | Dry bankroll fixed $10K |
+| B040 | Dry bankroll fixed $10K                                                    |
 
 ### Collectors (B041-B047)
 
-| ID | Behavior |
-|----|----------|
-| B041 | NWP forecasts every 60 min |
-| B042 | Ensemble every 6h |
-| B043 | Station obs every 15 min |
-| B044 | Market snapshots every 3 min |
-| B045 | METAR intraday every 2 min |
-| B046 | WU daily at 08:00 UTC |
+| ID   | Behavior                                  |
+| ---- | ----------------------------------------- |
+| B041 | NWP forecasts every 60 min                |
+| B042 | Ensemble every 6h                         |
+| B043 | Station obs every 15 min                  |
+| B044 | Market snapshots every 3 min              |
+| B045 | METAR intraday every 2 min                |
+| B046 | WU daily at 08:00 UTC                     |
 | B047 | Dual-write: SQLite + Redis + Stream event |
 
 ### Intraday (B048-B050)
 
-| ID | Behavior |
-|----|----------|
-| B048 | YES exit on bucket truncation |
-| B049 | NO floor exit DISABLED (-EV) |
+| ID   | Behavior                          |
+| ---- | --------------------------------- |
+| B048 | YES exit on bucket truncation     |
+| B049 | NO floor exit DISABLED (-EV)      |
 | B050 | Cooldown per (city, date, bucket) |
 
 ### Resolution (B051-B054)
 
-| ID | Behavior |
-|----|----------|
-| B051 | Resolved when price ≥0.95 or ≤0.05 |
+| ID   | Behavior                                     |
+| ---- | -------------------------------------------- |
+| B051 | Resolved when price ≥0.95 or ≤0.05           |
 | B052 | Force-resolve after 2+ days past market date |
-| B053 | CTF redemption via Polymarket Relayer |
-| B054 | Logged to `redemption_log` |
+| B053 | CTF redemption via Polymarket Relayer        |
+| B054 | Logged to `redemption_log`                   |
 
 ### Frontend (B055-B060)
 
-| ID | Behavior |
-|----|----------|
-| B055 | Positions from CLOB (reconciled), not just DB |
-| B056 | Equity curve real-time via SSE |
-| B057 | Signal table with edge, kelly, size |
-| B058 | Order book visualization |
-| B059 | City heatmap with P&L |
+| ID   | Behavior                                                     |
+| ---- | ------------------------------------------------------------ |
+| B055 | Positions from CLOB (reconciled), not just DB                |
+| B056 | Equity curve real-time via SSE                               |
+| B057 | Signal table with edge, kelly, size                          |
+| B058 | Order book visualization                                     |
+| B059 | City heatmap with P&L                                        |
 | B060 | Alert banner for heartbeat stale, collector fail, risk limit |
 
 ### Observability (B061-B064)
 
-| ID | Behavior |
-|----|----------|
-| B061 | Structured logging (structlog, JSON) |
+| ID   | Behavior                                                     |
+| ---- | ------------------------------------------------------------ |
+| B061 | Structured logging (structlog, JSON)                         |
 | B062 | Metrics: `signal_latency_ms`, `fill_latency_ms`, `daily_pnl` |
-| B063 | Heartbeat every 30s |
-| B064 | Alert on heartbeat stale >120s |
+| B063 | Heartbeat every 30s                                          |
+| B064 | Alert on heartbeat stale >120s                               |
 
 ---
 
 ## 22. Validation Gates
 
-| Gate | Criteria | Duration |
-|------|----------|----------|
-| **G1: Signal Parity** | >90% signals match V1 within 5% edge, zero °C/°F bugs, zero NO mkt_prob bugs | 72h parallel run |
-| **G2: OMS Shadow** | V2 shadow orders match V1 orders (same bucket, side, size within 10%) | 48h shadow |
-| **G3: Reconciliation** | Zero orphans, zero discrepancies >1 share, wallet matches within $1 | 48h read-only |
-| **G4: Risk Parity** | TP/SL at same levels as V1, daily loss cap identical | 48h shadow |
-| **G5: Frontend Accuracy** | Every number matches V1 dashboard within $0.01 | Manual QA |
+| Gate                      | Criteria                                                                     | Duration         |
+| ------------------------- | ---------------------------------------------------------------------------- | ---------------- |
+| **G1: Signal Parity**     | >90% signals match V1 within 5% edge, zero °C/°F bugs, zero NO mkt_prob bugs | 72h parallel run |
+| **G2: OMS Shadow**        | V2 shadow orders match V1 orders (same bucket, side, size within 10%)        | 48h shadow       |
+| **G3: Reconciliation**    | Zero orphans, zero discrepancies >1 share, wallet matches within $1          | 48h read-only    |
+| **G4: Risk Parity**       | TP/SL at same levels as V1, daily loss cap identical                         | 48h shadow       |
+| **G5: Frontend Accuracy** | Every number matches V1 dashboard within $0.01                               | Manual QA        |
 
 ### Test Coverage per Behavior
 
-| Behaviors | Test File | Type |
-|-----------|-----------|------|
-| B001-B012 | `tests/test_signal_engine.py` | Unit + regression |
-| B003 (°C) | Regression: London posterior < 20 | Must-pass |
-| B013-B022 | `tests/test_oms.py` | Unit + E2E |
-| B023-B026 | `tests/test_reconciliation.py` | Integration |
-| B027-B036 | `tests/test_risk_engine.py` | Unit |
-| B037-B040 | `tests/test_equity.py` | Unit |
-| B055-B060 | Frontend E2E (Playwright) | E2E |
+| Behaviors | Test File                         | Type              |
+| --------- | --------------------------------- | ----------------- |
+| B001-B012 | `tests/test_signal_engine.py`     | Unit + regression |
+| B003 (°C) | Regression: London posterior < 20 | Must-pass         |
+| B013-B022 | `tests/test_oms.py`               | Unit + E2E        |
+| B023-B026 | `tests/test_reconciliation.py`    | Integration       |
+| B027-B036 | `tests/test_risk_engine.py`       | Unit              |
+| B037-B040 | `tests/test_equity.py`            | Unit              |
+| B055-B060 | Frontend E2E (Playwright)         | E2E               |
 
 ---
 
@@ -3431,19 +3431,19 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 
 ### A.2 Key V1 Numbers (as of 2026-03-13)
 
-| Metric | Value |
-|--------|-------|
-| Cities | 21 (6 US °F, 15 international °C) |
-| NWP models | 11 global + 7 regional per-city |
-| DB size | 407 MB |
-| Table: nwp_forecasts | 102,607 rows |
-| Table: market_snapshots | 394,218 rows |
-| Table: station_daily | 512,987 rows (incl ERA5 climatology) |
-| Table: order_log | 182 orders (81 resolved, 101 pending) |
-| Tests | 355 passing, 51% coverage |
-| Walk-forward predictions | 7,113 across 21 cities |
-| D-0 hit rate | 70.1%, MAE 0.80°F |
-| Dry-run P&L | +$21,818 (+199.3% ROI) |
+| Metric                   | Value                                 |
+| ------------------------ | ------------------------------------- |
+| Cities                   | 21 (6 US °F, 15 international °C)     |
+| NWP models               | 11 global + 7 regional per-city       |
+| DB size                  | 407 MB                                |
+| Table: nwp_forecasts     | 102,607 rows                          |
+| Table: market_snapshots  | 394,218 rows                          |
+| Table: station_daily     | 512,987 rows (incl ERA5 climatology)  |
+| Table: order_log         | 182 orders (81 resolved, 101 pending) |
+| Tests                    | 355 passing, 51% coverage             |
+| Walk-forward predictions | 7,113 across 21 cities                |
+| D-0 hit rate             | 70.1%, MAE 0.80°F                     |
+| Dry-run P&L              | +$21,818 (+199.3% ROI)                |
 
 ### A.3 V1 Architecture Decisions (ADRs)
 
@@ -3489,18 +3489,18 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 
 ### A.4 Bugs Found and Fixed (Audit Trail)
 
-| ID | Bug | Impact | Fix Date |
-|----|-----|--------|----------|
-| #38 | NO P&L double-inversion in dry_pnl.py | Hid +$11K in real P&L | 2026-03-12 |
-| #39 | model_fair_value for NO positions passed YES prob | TP never triggered on NO | 2026-03-12 |
-| #40 | Kelly NO oversizing (3-9x) | Cheap NO positions massively oversized | 2026-03-12 |
-| #41 | fills.py Method 3 premature resolution | Could wrongly settle live positions | 2026-03-12 |
-| #42 | Bucket boundary ≤N off-by-one | Could flip win/loss for fractional temps | 2026-03-12 |
-| #43 | SL applied to all tiers uniformly | Killed asymmetric lotto winners | 2026-03-12 |
-| — | Lotto P&L calc 100x error | Winners at <1¢ showed wrong payout | 2026-03-13 |
-| — | Per-lead residual index misalignment | Corrupted δ calibration | 2026-03-13 |
-| — | Sync bridge missing stream publish | V2 got 0 real signals for 12h | 2026-03-13 |
-| — | 2 intl orders resolved with °F temps | Buenos Aires, Sao Paulo losses were wins | 2026-03-13 |
+| ID  | Bug                                               | Impact                                   | Fix Date   |
+| --- | ------------------------------------------------- | ---------------------------------------- | ---------- |
+| #38 | NO P&L double-inversion in dry_pnl.py             | Hid +$11K in real P&L                    | 2026-03-12 |
+| #39 | model_fair_value for NO positions passed YES prob | TP never triggered on NO                 | 2026-03-12 |
+| #40 | Kelly NO oversizing (3-9x)                        | Cheap NO positions massively oversized   | 2026-03-12 |
+| #41 | fills.py Method 3 premature resolution            | Could wrongly settle live positions      | 2026-03-12 |
+| #42 | Bucket boundary ≤N off-by-one                     | Could flip win/loss for fractional temps | 2026-03-12 |
+| #43 | SL applied to all tiers uniformly                 | Killed asymmetric lotto winners          | 2026-03-12 |
+| —   | Lotto P&L calc 100x error                         | Winners at <1¢ showed wrong payout       | 2026-03-13 |
+| —   | Per-lead residual index misalignment              | Corrupted δ calibration                  | 2026-03-13 |
+| —   | Sync bridge missing stream publish                | V2 got 0 real signals for 12h            | 2026-03-13 |
+| —   | 2 intl orders resolved with °F temps              | Buenos Aires, Sao Paulo losses were wins | 2026-03-13 |
 
 ---
 
@@ -3510,26 +3510,26 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 
 ### B.1 What Was Built
 
-| Task | Component | File(s) | Status |
-|------|-----------|---------|--------|
-| #20 | Redis instance + hydration | `v2/redis_client.py` | COMPLETE |
-| #21 | Async event loop + Redis Streams | `v2/event_bus.py`, `v2/main.py` | COMPLETE |
-| #22 | CLOB websocket price feed | `v2/clob_ws.py` | COMPLETE |
-| #23 | Model server (trainer + server) | `v2/model_server.py`, `v2/model_trainer.py` | COMPLETE |
-| #24 | Event-driven signal engine | `v2/signal_engine.py` | COMPLETE |
-| — | SQLite→Redis sync bridge | `v2/sync_bridge.py` | COMPLETE |
-| — | V1 vs V2 comparison script | `scripts/validate_v1_v2.py` | COMPLETE |
+| Task | Component                        | File(s)                                     | Status   |
+| ---- | -------------------------------- | ------------------------------------------- | -------- |
+| #20  | Redis instance + hydration       | `v2/redis_client.py`                        | COMPLETE |
+| #21  | Async event loop + Redis Streams | `v2/event_bus.py`, `v2/main.py`             | COMPLETE |
+| #22  | CLOB websocket price feed        | `v2/clob_ws.py`                             | COMPLETE |
+| #23  | Model server (trainer + server)  | `v2/model_server.py`, `v2/model_trainer.py` | COMPLETE |
+| #24  | Event-driven signal engine       | `v2/signal_engine.py`                       | COMPLETE |
+| —    | SQLite→Redis sync bridge         | `v2/sync_bridge.py`                         | COMPLETE |
+| —    | V1 vs V2 comparison script       | `scripts/validate_v1_v2.py`                 | COMPLETE |
 
 ### B.2 Divergences from Design
 
-| Design Spec | What Actually Happened | Decision |
-|-------------|----------------------|----------|
-| "V2 reads from same SQLite" | V2 reads from Redis (hydrated from SQLite by sync bridge every 60s) | Redis as hot cache is faster; sync bridge bridges the gap until Phase 2 async collectors |
-| Signal engine subscribes to streams | Streams were empty — sync bridge hydrated keys but never published events | Fixed 2026-03-13: added `_publish_sync_events()` to sync bridge |
-| "V2 does NOT write orders" | V2 writes to `v2_signals` table (separate from `order_log`) for comparison | Correct — separate table avoids contaminating V1 data |
-| Websocket for price feed only | Websocket also used for token discovery (refresh loop every 5min) | Natural extension, not in original spec |
-| Model server loads from Redis | Falls back to SQLite via `BayesianTempModel.fit()` if Redis miss | Defensive — ensures model always available even if Redis empty |
-| "Compare V2 signals vs V1" | Built `scripts/validate_v1_v2.py` with per-city-date matching, edge diff, Redis consistency checks | More thorough than spec required |
+| Design Spec                         | What Actually Happened                                                                             | Decision                                                                                 |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| "V2 reads from same SQLite"         | V2 reads from Redis (hydrated from SQLite by sync bridge every 60s)                                | Redis as hot cache is faster; sync bridge bridges the gap until Phase 2 async collectors |
+| Signal engine subscribes to streams | Streams were empty — sync bridge hydrated keys but never published events                          | Fixed 2026-03-13: added `_publish_sync_events()` to sync bridge                          |
+| "V2 does NOT write orders"          | V2 writes to `v2_signals` table (separate from `order_log`) for comparison                         | Correct — separate table avoids contaminating V1 data                                    |
+| Websocket for price feed only       | Websocket also used for token discovery (refresh loop every 5min)                                  | Natural extension, not in original spec                                                  |
+| Model server loads from Redis       | Falls back to SQLite via `BayesianTempModel.fit()` if Redis miss                                   | Defensive — ensures model always available even if Redis empty                           |
+| "Compare V2 signals vs V1"          | Built `scripts/validate_v1_v2.py` with per-city-date matching, edge diff, Redis consistency checks | More thorough than spec required                                                         |
 
 ### B.3 Phase 1 Architecture (As-Built)
 
@@ -3559,17 +3559,17 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 
 ### B.4 Key Metrics
 
-| Metric | Value |
-|--------|-------|
-| Redis keys | 448 (21 models, 63 forecasts, 75 ensemble, 60 market, 540 tokens) |
-| Redis memory | 3.83 MB |
-| Hydration time | 0.15s for 531 keys |
-| Model predict latency | <10ms (pure math, no DB) |
-| Websocket tokens subscribed | 540 |
-| Signal debounce | 30s per city+date |
-| Sync bridge interval | 60s |
-| V2 signals generated | 135+ per sync cycle (21 cities × forecast + station) |
-| Test cases | 11 (websocket) + 26 (model server) + 14 (signal engine) = 51 V2 tests |
+| Metric                      | Value                                                                 |
+| --------------------------- | --------------------------------------------------------------------- |
+| Redis keys                  | 448 (21 models, 63 forecasts, 75 ensemble, 60 market, 540 tokens)     |
+| Redis memory                | 3.83 MB                                                               |
+| Hydration time              | 0.15s for 531 keys                                                    |
+| Model predict latency       | <10ms (pure math, no DB)                                              |
+| Websocket tokens subscribed | 540                                                                   |
+| Signal debounce             | 30s per city+date                                                     |
+| Sync bridge interval        | 60s                                                                   |
+| V2 signals generated        | 135+ per sync cycle (21 cities × forecast + station)                  |
+| Test cases                  | 11 (websocket) + 26 (model server) + 14 (signal engine) = 51 V2 tests |
 
 ### B.5 Validation Status (#25)
 
@@ -3588,11 +3588,11 @@ Check: python -m scripts.validate_v1_v2
 
 ### B.6 Open Questions Resolved
 
-| Question (from §20) | Resolution |
-|---------------------|-----------|
-| Redis deployment | Local Redis on Mac Mini. No cloud needed at this scale. |
+| Question (from §20)     | Resolution                                                                                                                                            |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Redis deployment        | Local Redis on Mac Mini. No cloud needed at this scale.                                                                                               |
 | Websocket API specifics | Confirmed: `wss://ws-subscriptions-clob.polymarket.com/ws/market`. JSON subscription with `assets_ids`. Events: `book` (snapshot) and `price_change`. |
-| Model refit trigger | Timer-based: every 6h via ModelTrainer. Event-based considered but adds complexity for minimal gain at current scale. |
+| Model refit trigger     | Timer-based: every 6h via ModelTrainer. Event-based considered but adds complexity for minimal gain at current scale.                                 |
 
 ---
 
@@ -3600,22 +3600,22 @@ Check: python -m scripts.validate_v1_v2
 
 ### C.1 Shadow Run Summary
 
-| Metric | Value |
-|--------|-------|
-| Cities | 25 (expanded from 21) |
-| Shadow signals generated | 79K |
-| Resolved signals | 699 across 4 dates |
-| Shadow logging | `autoexec.py:_run_xgb_shadow()` to `xgb_signal_log` table |
-| Resolution | `dry_pnl.resolve_xgb_shadow()` |
+| Metric                   | Value                                                     |
+| ------------------------ | --------------------------------------------------------- |
+| Cities                   | 25 (expanded from 21)                                     |
+| Shadow signals generated | 79K                                                       |
+| Resolved signals         | 699 across 4 dates                                        |
+| Shadow logging           | `autoexec.py:_run_xgb_shadow()` to `xgb_signal_log` table |
+| Resolution               | `dry_pnl.resolve_xgb_shadow()`                            |
 
 ### C.2 Region Routing Decision (Strategy G)
 
 Walk-forward backtest and dry-run P&L analysis showed that neither model dominates globally. The optimal strategy routes by region:
 
-| Region | Model | Profit Factor | Rationale |
-|--------|-------|---------------|-----------|
-| **US** (6 cities) | OLS | 2.26 | OLS handles narrow 2 F buckets well. XGB quantile-derived std (2.99 F) smears probability across adjacent buckets, degrading edge. |
-| **INTL** (19 cities) | XGBoost | 2.22 | International 1 C buckets (~1.8 F) are wide enough for XGB's quantile-derived std. XGB captures atmospheric features and forecast drift that OLS cannot see. |
+| Region               | Model   | Profit Factor | Rationale                                                                                                                                                    |
+| -------------------- | ------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **US** (6 cities)    | OLS     | 2.26          | OLS handles narrow 2 F buckets well. XGB quantile-derived std (2.99 F) smears probability across adjacent buckets, degrading edge.                           |
+| **INTL** (19 cities) | XGBoost | 2.22          | International 1 C buckets (~1.8 F) are wide enough for XGB's quantile-derived std. XGB captures atmospheric features and forecast drift that OLS cannot see. |
 
 ### C.3 Known Issues
 

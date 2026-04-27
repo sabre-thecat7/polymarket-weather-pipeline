@@ -1,12 +1,14 @@
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: batch
 Started: 2026-04-11
-Last updated: 2026-04-23
-Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Apr 20 governance follow-up: P6a scorecard automation shipped and US D-1 NO now has a persisted shadow telemetry lane (`us_d1_no_shadow`) loaded in runtime without changing live routing. Apr 21 governance follow-up: the Apr 22 governance package and live-city roster review are shipped, Toronto replaced Milan at 5%, and the latest V2 restart rolled PID `51463` -> `14152`. Apr 22 Story 23 follow-up: Story 23 is formally signed off. Apr 22 roster follow-up: hold the current 15-city live roster unchanged; `Wellington` remains the first replacement candidate for `Seoul`, but the latest trainer-cycle artifact keeps `Wellington` `audit_failed` (`behavior_panel_gap_p95`) while `Seoul` remains `published`, so the swap stays gated pending audit clearance or an explicit override. Apr 22 observability follow-through: section 7 now includes per-segment reject reasons, section 8 now reports XGB shadow coverage by lead, and the dashboard System Health panel exposes `/api/ops-segment-gap` plus `/api/ops-xgb-shadow` for the daily sleeve-gap and XGB additive-value watch. Apr 23 XGB follow-through: section 8 now splits non-D1 `ScopeErr` anomalies from true D-1 live blocks, `docs/XGB_RECURRING_ANALYTICS.md` defines the recurring governance loop, the refreshed all-lead artifact (`reports/xgb_ols_post_epoch_20260423_043217.md`) adds explicit D-0/D-1/D-2 shadow monitoring to the comparison section, and the V2 service was restarted through launchd (PID `73033` -> `50366`) so fresh post-restart rows are back to D-1-only. `health_check --post-restart` is GO; Apr 23 live-integrity follow-through reduced `committed_live_gap_usdc` to `-0.55`, `post_restart_gate` now passes `ops_metrics_snapshot`, and the remaining WARN is Story 23 daily validation only.
+Last updated: 2026-04-26
+Status: Stories 1-3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25, 26 done. Story 4 blocked on shadow data. Story 15 closed as superseded by Story 21's constrained selector. Story 19 contingent. Apr 20 governance follow-up: P6a scorecard automation shipped and US D-1 NO now has a persisted shadow telemetry lane (`us_d1_no_shadow`) loaded in runtime without changing live routing. Apr 21 governance follow-up: the Apr 22 governance package and live-city roster review are shipped, Toronto replaced Milan at 5%, and the latest V2 restart rolled PID `51463` -> `14152`. Apr 22 Story 23 follow-up: Story 23 is formally signed off. Apr 22 roster follow-up: hold the current 15-city live roster unchanged; `Wellington` remains the first replacement candidate for `Seoul`, but the latest trainer-cycle artifact keeps `Wellington` `audit_failed` (`behavior_panel_gap_p95`) while `Seoul` remains `published`, so the swap stays gated pending audit clearance or an explicit override. Apr 22 observability follow-through: section 7 now includes per-segment reject reasons, section 8 now reports XGB shadow coverage by lead, and the dashboard System Health panel exposes `/api/ops-segment-gap` plus `/api/ops-xgb-shadow` for the daily sleeve-gap and XGB additive-value watch. Apr 23 XGB follow-through: section 8 now splits non-D1 `ScopeErr` anomalies from true D-1 live blocks, `docs/XGB_RECURRING_ANALYTICS.md` defines the recurring governance loop, the refreshed all-lead artifact (`reports/xgb_ols_post_epoch_20260423_043217.md`) adds explicit D-0/D-1/D-2 shadow monitoring to the comparison section, and the V2 service was restarted through launchd (PID `73033` -> `50366`) so fresh post-restart rows are back to D-1-only. `health_check --post-restart` is GO; Apr 23 live-integrity follow-through reduced `committed_live_gap_usdc` to `-0.55`, `post_restart_gate` now passes `ops_metrics_snapshot`, and the remaining WARN is Story 23 daily validation only. Apr 26 YES follow-through: section 9 now reports live/dry YES performance, live-city and segment slices, and matched live-vs-dry closed keys before any sizing/routing change.
 
 Plan: ~/.claude/plans/gleaming-hugging-ripple.md
 Previous phase (Limit Order Lifecycle) archived — all 3 stories done.
 Branch: Story 15 started on `feat/story14-intl-no-guardrails`
+
+Wave 10 overlay (2026-04-27): model-lineage registry work is running in story mode after user direction to continue autonomously until done. Stories 27-31 are complete through schema, OLS/Ridge baseline snapshot, same-key evaluation ledger, trainer metadata hook, and prediction lineage identifiers. Reference: `docs/WAVE10_DESIGN.md`.
 
 Approved planning assumptions (2026-04-15):
 - XGB unavailable during NO confirmation -> fail open with WARNING
@@ -396,15 +398,15 @@ unrecoverable gaps.
 
 ## Test Evaluation
 
-| Function/Path | Discovery | Cost | Decision | Reason |
-|---|---|---|---|---|
-| p_bucket_hit() | Days | Money | UNIT TEST | Core math, wrong = bad exits |
-| exit_ev vs hold_ev | Days | Money | UNIT TEST | Wrong EV = exits winners |
-| guard_start_hour | Hours | Medium | UNIT TEST | Wrong hour = high FP rate |
-| execute_guard_exit() | Hours | Money | UNIT TEST | Wrong sell = lost money |
-| ExitMonitor guard slot | Immediate | Low | Log + manual | Crashes visibly, shadow safe |
-| Backtest replay | Immediate | Low | No test | One-time script, output verified |
-| Redis obs read | Immediate | Low | No test (log) | Missing obs logged, skips |
+| Function/Path          | Discovery | Cost   | Decision      | Reason                           |
+| ---------------------- | --------- | ------ | ------------- | -------------------------------- |
+| p_bucket_hit()         | Days      | Money  | UNIT TEST     | Core math, wrong = bad exits     |
+| exit_ev vs hold_ev     | Days      | Money  | UNIT TEST     | Wrong EV = exits winners         |
+| guard_start_hour       | Hours     | Medium | UNIT TEST     | Wrong hour = high FP rate        |
+| execute_guard_exit()   | Hours     | Money  | UNIT TEST     | Wrong sell = lost money          |
+| ExitMonitor guard slot | Immediate | Low    | Log + manual  | Crashes visibly, shadow safe     |
+| Backtest replay        | Immediate | Low    | No test       | One-time script, output verified |
+| Redis obs read         | Immediate | Low    | No test (log) | Missing obs logged, skips        |
 
 ---
 
@@ -468,16 +470,16 @@ Implementation notes (2026-04-14):
 - Story 9 closed on Apr 14 with a decisive negative result: a fresh live validation proved the CLOB server assigns its own order ID, so `order_hash` remains diagnostic-only and cannot back startup recovery.
 
 ### Test evaluation:
-| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
-|---|---|---|---|---|---|
-| create_signed_order() | Immediate | Money | Rarely | UNIT TEST | Wrong order = wrong CLOB state |
-| order_hash computation | Days | Money | Never | UNIT TEST | Wrong hash = silent reconciliation failure |
-| startup reconciliation w/ hash | Days | Money | Rarely | UNIT TEST | Core bug fix path |
-| hash recovery backfills clob_order_id | Days | Money | Rarely | UNIT TEST | Incomplete recovery = re-cancel next restart |
-| ghost sweep hash matching | Days | Money | Rarely | UNIT TEST | Second cancellation path |
-| mismatch disables recovery | Immediate | Low | Never | UNIT TEST | Safety gate must work |
-| schema migration | Immediate | None | Never | Manual verify | One-time |
-| live order hash persistence | Days | Money | Rarely | Manual verify | End-to-end confirmation |
+| Function/Path                         | Discovery | Cost  | Changes? | Decision      | Reason                                       |
+| ------------------------------------- | --------- | ----- | -------- | ------------- | -------------------------------------------- |
+| create_signed_order()                 | Immediate | Money | Rarely   | UNIT TEST     | Wrong order = wrong CLOB state               |
+| order_hash computation                | Days      | Money | Never    | UNIT TEST     | Wrong hash = silent reconciliation failure   |
+| startup reconciliation w/ hash        | Days      | Money | Rarely   | UNIT TEST     | Core bug fix path                            |
+| hash recovery backfills clob_order_id | Days      | Money | Rarely   | UNIT TEST     | Incomplete recovery = re-cancel next restart |
+| ghost sweep hash matching             | Days      | Money | Rarely   | UNIT TEST     | Second cancellation path                     |
+| mismatch disables recovery            | Immediate | Low   | Never    | UNIT TEST     | Safety gate must work                        |
+| schema migration                      | Immediate | None  | Never    | Manual verify | One-time                                     |
+| live order hash persistence           | Days      | Money | Rarely   | Manual verify | End-to-end confirmation                      |
 
 E2e tests: restart-path tests passing; live validation produced decisive mismatch evidence
 Docs updated: yes
@@ -525,13 +527,13 @@ Implementation notes (2026-04-14):
 - Final audit reviewed the completed U12 diff; no remaining blocking findings were accepted after verifying CLOB BUY-side semantics for YES/NO token entry orders and adding explicit NO-side regression coverage.
 
 ### Test evaluation:
-| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
-|---|---|---|---|---|---|
-| OMS fingerprint persistence | Days | Money | Rarely | UNIT TEST | Wrong fingerprint breaks restart recovery silently |
-| Startup open-order matcher | Days | Money | Rarely | UNIT TEST | Wrong match can cancel or mis-attach live orders |
-| Ambiguous/no-match handling | Days | Money | Rarely | UNIT TEST | Silent fallback here recreates the original blind-cancel bug |
-| Ghost sweep reservation | Days | Money | Rarely | UNIT TEST | Second false-cancel path must stay closed |
-| `reconcile_live --fix` fallback docs | Immediate | Low | Rarely | Manual verify | Documentation-only operational guidance |
+| Function/Path                        | Discovery | Cost  | Changes? | Decision      | Reason                                                       |
+| ------------------------------------ | --------- | ----- | -------- | ------------- | ------------------------------------------------------------ |
+| OMS fingerprint persistence          | Days      | Money | Rarely   | UNIT TEST     | Wrong fingerprint breaks restart recovery silently           |
+| Startup open-order matcher           | Days      | Money | Rarely   | UNIT TEST     | Wrong match can cancel or mis-attach live orders             |
+| Ambiguous/no-match handling          | Days      | Money | Rarely   | UNIT TEST     | Silent fallback here recreates the original blind-cancel bug |
+| Ghost sweep reservation              | Days      | Money | Rarely   | UNIT TEST     | Second false-cancel path must stay closed                    |
+| `reconcile_live --fix` fallback docs | Immediate | Low   | Rarely   | Manual verify | Documentation-only operational guidance                      |
 
 E2e tests: not run (unit + targeted integration regression only)
 Docs updated: yes
@@ -968,14 +970,14 @@ Error handling:
 - [x] Chunk 7: Deploy — merge, restart V2, observe next trainer cycle
 
 ### Risks:
-| Risk | Severity | Mitigation |
-|---|---|---|
-| Threshold too loose — bad model publishes | HIGH | worst_eff + panel_gap unchanged; validate on candidate book; Story 14 is partial backstop only |
-| Threshold too tight — still blocks healthy cities | MEDIUM | Comparison artifact required before deploy; thresholds config-driven |
-| Shadow-lead pathology signals broader fit instability | MEDIUM | WARNING persisted prominently in audit + ops, not log-only |
-| Audit scope mismatch with runtime dispatch | MEDIUM | Policy locked in Chunk 1; story does not change OMS dispatch |
-| RidgeCV retrain shifts coefficient distribution | MEDIUM | Revalidate thresholds after Story 15 sign-off |
-| Restart omission | MEDIUM | Explicit restart in definition of done |
+| Risk                                                  | Severity | Mitigation                                                                                     |
+| ----------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| Threshold too loose — bad model publishes             | HIGH     | worst_eff + panel_gap unchanged; validate on candidate book; Story 14 is partial backstop only |
+| Threshold too tight — still blocks healthy cities     | MEDIUM   | Comparison artifact required before deploy; thresholds config-driven                           |
+| Shadow-lead pathology signals broader fit instability | MEDIUM   | WARNING persisted prominently in audit + ops, not log-only                                     |
+| Audit scope mismatch with runtime dispatch            | MEDIUM   | Policy locked in Chunk 1; story does not change OMS dispatch                                   |
+| RidgeCV retrain shifts coefficient distribution       | MEDIUM   | Revalidate thresholds after Story 15 sign-off                                                  |
+| Restart omission                                      | MEDIUM   | Explicit restart in definition of done                                                         |
 
 Implementation notes (2026-04-16):
 - Reworked `v2/model_publish_audit.py` so the hard block now evaluates the D-0/D-1 dispatched scope only, keeps the existing worst-weight and panel-gap protections, replaces the old count gate with aggregate negative-ratio + negative-mass checks, and emits shadow-only D-2+ warnings instead of blocking publish.
@@ -1220,3 +1222,29 @@ Docs updated: yes
 
 Docs updated: yes
 Status: done
+
+---
+
+## Story 26: Live YES Watch Report
+Status: done
+
+As the live execution team, I want a read-only YES watch in the daily execution validator so that YES-side risk can be measured before changing live sizing or routing.
+
+Acceptance criteria:
+- [x] `scripts.validate_v2_execution` reports current-live-city YES performance for live and dry positions since the dry epoch
+- [x] The report breaks live YES down by city and by lead x tier x source
+- [x] Matched live/dry closed keys show whether live underperformance is execution-specific or shared with dry selection quality
+- [x] Focused regression coverage protects aggregation, live-city filtering, segment summaries, and matched-key deltas
+
+Error handling:
+- Missing V2 position/order tables -> skip the YES watch section without breaking the validator
+- Empty live/dry samples -> render `n/a` metrics rather than throwing or implying a zero rate
+- Live-city config drift -> scope to `V2_LIVE_CITIES` at runtime
+
+### Chunks:
+- [x] Chunk 1: Add YES aggregation helper + validator section in `scripts/validate_v2_execution.py` - verified
+- [x] Chunk 2: Add focused regression coverage in `tests/test_split_db_ops_scripts.py` - verified
+- [x] Chunk 3: Run live DB smoke check - verified `validate_v2_execution --hours 48` PASS with Section 9 output
+
+E2e tests: focused pytest passing with coverage disabled for the single-file run; live DB validator smoke run passed
+Docs updated: yes
