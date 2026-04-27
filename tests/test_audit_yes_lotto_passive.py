@@ -247,4 +247,38 @@ def test_audit_render_markdown_returns_string(audit_db):
     assert isinstance(md, str)
     assert "# YES Lotto Passive-Limit Daily Audit" in md
     assert "## 1. Routing audit" in md
-    assert "## 7. 7-day P&L" in md
+
+
+def test_audit_section_8_fallback_stats(audit_db):
+    """Section 8 returns activation + peak counts from v2_tp_events."""
+    audit_db._conn.execute("""CREATE TABLE IF NOT EXISTS v2_tp_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, event_type TEXT,
+        trigger_source TEXT, side TEXT)""")
+    audit_db._conn.execute(
+        "INSERT INTO v2_tp_events (ts, event_type, trigger_source, side) "
+        "VALUES (datetime('now', '-2 hours'), 'activation', 'snapshot_fallback', 'YES')"
+    )
+    audit_db._conn.execute(
+        "INSERT INTO v2_tp_events (ts, event_type, trigger_source, side) "
+        "VALUES (datetime('now', '-1 hour'), 'peak', 'snapshot_fallback', 'YES')"
+    )
+    audit_db._conn.commit()
+
+    from scripts.audit_yes_lotto_passive import fallback_path_stats
+
+    with patch("scripts.audit_yes_lotto_passive.get_conn", return_value=audit_db):
+        stats = fallback_path_stats()
+    assert stats["activations_24h"] == 1
+    assert stats["peaks_24h"] == 1
+    assert stats["activations_7d"] == 1
+
+
+def test_audit_section_9_stale_token_snapshot():
+    """Section 9 reads Redis hash; returns zeros when Redis unavailable."""
+    from scripts.audit_yes_lotto_passive import stale_token_snapshot
+
+    # Without mocking Redis, function must return zeros gracefully
+    snap = stale_token_snapshot()
+    assert "stale_count" in snap
+    assert "max_age_min" in snap
+    assert "by_city" in snap

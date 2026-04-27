@@ -174,8 +174,65 @@ def adverse_selection_check(hours: int = 168) -> dict:
             conn.close()
 
 
+def fallback_path_stats() -> dict:
+    """Snapshot-fallback activation + peak counts for last 24h and 7d."""
+    conn = None
+    try:
+        conn = get_conn("trading")
+        out = {}
+        for window, hours in (("24h", 24), ("7d", 168)):
+            for evt in ("activation", "peak"):
+                try:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM v2_tp_events "
+                        "WHERE trigger_source='snapshot_fallback' AND event_type=? "
+                        f"AND ts > datetime('now', '-{hours} hours')",
+                        (evt,),
+                    ).fetchone()
+                    out[f"{evt}s_{window}"] = int(row[0]) if row else 0
+                except Exception:
+                    out[f"{evt}s_{window}"] = 0
+        return out
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def stale_token_snapshot() -> dict:
+    """Current stale-token state from Redis pm:exit:last_rt_ts hash.
+
+    Returns {stale_count, max_age_min, by_city: list of (city, age_min)}.
+    Gracefully returns zeros if Redis is unavailable.
+    """
+    try:
+        import time as _time
+
+        import redis
+
+        r = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
+        last_rt = r.hgetall("pm:exit:last_rt_ts")
+        if not last_rt:
+            return {"stale_count": 0, "max_age_min": 0, "by_city": []}
+        now_mono = _time.monotonic()
+        stale = []
+        for token, ts_str in last_rt.items():
+            try:
+                age_s = now_mono - float(ts_str)
+                if age_s > 600:
+                    stale.append((token, int(age_s / 60)))
+            except (ValueError, TypeError):
+                continue
+        return {
+            "stale_count": len(stale),
+            "max_age_min": max((m for _, m in stale), default=0),
+            "by_city": sorted(stale, key=lambda x: -x[1])[:10],
+        }
+    except Exception:
+        return {"stale_count": 0, "max_age_min": 0, "by_city": []}
+
+
 def build_report() -> dict:
-    """Assemble all 7 audit sections."""
+    """Assemble all 9 audit sections."""
     return {
         "as_of": datetime.now(timezone.utc).isoformat(),
         "section_1_routing": routing_audit(),
@@ -185,6 +242,8 @@ def build_report() -> dict:
         "section_5_adverse_selection_7d": adverse_selection_check(),
         "section_6_cap_fire_events_24h": cap_fire_events(),
         "section_7_pnl_7d": pnl_7d(),
+        "section_8_fallback_path": fallback_path_stats(),
+        "section_9_stale_token_snapshot": stale_token_snapshot(),
     }
 
 
@@ -222,7 +281,21 @@ def render_markdown(report: dict) -> str:
         "",
         f"## 7. 7-day P&L: ${report['section_7_pnl_7d']:.2f}",
         "Alert threshold: < -$100",
+        "",
+        "## 8. Fallback path stats",
+        f"- snapshot_fallback activations (24h): {report['section_8_fallback_path']['activations_24h']}",
+        f"- snapshot_fallback peaks (24h): {report['section_8_fallback_path']['peaks_24h']}",
+        f"- snapshot_fallback activations (7d): {report['section_8_fallback_path']['activations_7d']}",
+        "Healthy: realtime activations >> fallback activations (most fires from primary path).",
+        "",
+        "## 9. Stale token snapshot",
+        f"- stale count: {report['section_9_stale_token_snapshot']['stale_count']}",
+        f"- max age: {report['section_9_stale_token_snapshot']['max_age_min']} min",
     ]
+    if report["section_9_stale_token_snapshot"]["by_city"]:
+        lines.append("- top stale tokens:")
+        for tok, age in report["section_9_stale_token_snapshot"]["by_city"]:
+            lines.append(f"    - {tok[:24]}... {age}min")
     return "\n".join(lines)
 
 
