@@ -135,7 +135,42 @@ Run a health check on the V2 weather trading pipeline.
 ## Collectors + API
 
 14. **Forecast cycle time**: `grep "forecast.*cycle complete" logs/v2_error.log | tail -3` — should be 50-80s with API key, 37/37 cities. If >200s, API key may not be loading.
-15. **API key active**: `python -c "from config import OPEN_METEO_API_KEY, OPEN_METEO_BASE; print(f'Key loaded: {bool(OPEN_METEO_API_KEY)}'); print(f'URL: {OPEN_METEO_BASE}')"` — should show `customer-api.open-meteo.com`.
+
+## Credentials Health (added 2026-04-26)
+
+Run:
+```
+python -c "from config.credentials import print_credentials_report; print_credentials_report('always')"
+```
+Expected: every required credential shows `PRESENT=YES`. If any shows `NO`, a silent failure is waiting.
+
+To check all scopes:
+```
+python -c "from config.credentials import print_credentials_report; print_credentials_report('scheduler')"
+python -c "from config.credentials import print_credentials_report; print_credentials_report('v2_runtime')"
+python -c "from config.credentials import print_credentials_report; print_credentials_report('live')"
+```
+
+To get a structured dict for scripting:
+```
+python -c "from config.credentials import validate_required_credentials; import json; print(json.dumps(validate_required_credentials('v2_runtime'), indent=2))"
+```
+
+Credentials registered:
+- `OPEN_METEO_API_KEY` — scope=always — forecast/ensemble/archive collectors
+- `WU_API_KEY` — scope=scheduler — WU daily resolution (08:00 UTC cron)
+- `POLY_BUILDER_API_KEY` — scope=live — Relayer redemptions
+- `POLY_BUILDER_SECRET` — scope=live — Relayer redemptions
+- `POLY_BUILDER_PASSPHRASE` — scope=live — Relayer redemptions
+- `POLY_PRIVATE_KEY` — scope=live — CLOB order signing
+
+How to fix WU_API_KEY incident (root cause of 2026-04-26 outage):
+```
+security add-generic-password -s weatherunderground -a apikey -w '<your_wu_key>'
+```
+Then restart scheduler: `launchctl stop com.polymarket.weather` (KeepAlive restarts it).
+
+15b. **API key active (legacy check)**: `python -c "from config import OPEN_METEO_API_KEY, OPEN_METEO_BASE; print(f'Key loaded: {bool(OPEN_METEO_API_KEY)}'); print(f'URL: {OPEN_METEO_BASE}')"` — should show `customer-api.open-meteo.com`.
 16. **429 errors**: `grep -c "HTTP 429" logs/v2_error.log` — should be 0 with Professional API key.
 17. **All collectors**: `grep "cycle complete" logs/v2_error.log | tail -5` — forecast (37/37), station (37/37), ensemble, market should all show recent completions.
 

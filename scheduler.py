@@ -672,6 +672,30 @@ def run_all_once(include_forecasts: bool = False):
 
 def main():
     setup_logging()
+
+    # Credentials gate — fail fast before starting any jobs.
+    try:
+        from config.credentials import (  # noqa: PLC0415
+            print_credentials_report,
+            validate_required_credentials,
+        )
+
+        print_credentials_report("scheduler")
+        result = validate_required_credentials("scheduler")
+        if not result["ok"]:
+            log.error(
+                "SCHEDULER STARTUP ABORT: missing required credentials: %s", result["missing"]
+            )
+            sys.exit(1)
+        if result["warnings"]:
+            log.warning(
+                "SCHEDULER STARTUP: missing soft-required credentials: %s", result["warnings"]
+            )
+    except SystemExit:
+        raise
+    except Exception:
+        log.exception("Credentials gate raised unexpectedly — proceeding (non-fatal)")
+
     init_db()
 
     include_forecasts = "--with-forecasts" in sys.argv

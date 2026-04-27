@@ -143,6 +143,9 @@ _OPS_METRICS_REQUIRED_COLUMNS = {
     "yes_lotto_cap_skips_1h": "INTEGER",
     "yes_lotto_pnl_7d": "REAL",
     "yes_lotto_kill_active": "INTEGER",
+    # Credentials health (spec 2026-04-26)
+    "credentials_missing_count": "INTEGER",
+    "credentials_missing_names": "TEXT",
 }
 
 
@@ -522,6 +525,28 @@ def _yes_lotto_kill_active_metric() -> int:
         return 0
 
 
+def _compute_credentials_metrics() -> dict:
+    """Return credentials health metrics for ops_metrics INSERT.
+
+    Never raises — returns safe defaults on failure so ops collection keeps running.
+    """
+    try:
+        from config.credentials import validate_required_credentials  # noqa: PLC0415
+
+        result = validate_required_credentials("v2_runtime")
+        all_missing = sorted(result["missing"] + result["warnings"])
+        return {
+            "credentials_missing_count": len(all_missing),
+            "credentials_missing_names": ",".join(all_missing) if all_missing else "",
+        }
+    except Exception:
+        log.debug("OPS: credentials metrics collection failed", exc_info=True)
+        return {
+            "credentials_missing_count": None,
+            "credentials_missing_names": None,
+        }
+
+
 def _collect_db_metrics(now: datetime) -> dict:
     """Sync helper: collect all DB-sourced metrics. Runs in thread pool."""
     m: dict = {}
@@ -683,6 +708,12 @@ def _collect_db_metrics(now: datetime) -> dict:
             _check_yes_lotto_warnings(yes_lotto)  # Task 10 — soft warnings on YES lotto thresholds
         except Exception:
             log.debug("OPS: yes_lotto metrics collection skipped", exc_info=True)
+
+        # ── Credentials health (spec 2026-04-26) ──
+        try:
+            m.update(_compute_credentials_metrics())
+        except Exception:
+            log.debug("OPS: credentials metrics collection skipped", exc_info=True)
 
     except Exception:
         log.exception("OPS: DB metrics collection error")

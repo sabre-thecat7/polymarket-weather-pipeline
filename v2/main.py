@@ -865,6 +865,43 @@ async def main(
     config.setup_logging()
     log.info("V2 process starting...")
 
+    # -1. Credentials gate — fail fast before touching Redis, DB, or CLOB.
+    try:
+        from config.credentials import (  # noqa: PLC0415
+            CREDENTIALS,
+            print_credentials_report,
+            validate_required_credentials,
+        )
+
+        print_credentials_report("v2_runtime")
+        result = validate_required_credentials("v2_runtime")
+        if not result["ok"]:
+            log.error("V2 STARTUP ABORT: missing required credentials: %s", result["missing"])
+            for name in result["missing"]:
+                cred = next((c for c in CREDENTIALS if c.name == name), None)
+                if cred:
+                    log.error("  Fix [%s]: %s", name, cred.how_to_set)
+            sys.exit(1)
+        if result["warnings"]:
+            log.warning("V2 STARTUP: missing soft-required credentials: %s", result["warnings"])
+
+        if os.environ.get("LIVE_MODE", "").lower() == "true":
+            live_result = validate_required_credentials("live")
+            if not live_result["ok"]:
+                log.error(
+                    "V2 LIVE STARTUP ABORT: missing live credentials: %s",
+                    live_result["missing"],
+                )
+                for name in live_result["missing"]:
+                    cred = next((c for c in CREDENTIALS if c.name == name), None)
+                    if cred:
+                        log.error("  Fix [%s]: %s", name, cred.how_to_set)
+                sys.exit(1)
+    except SystemExit:
+        raise
+    except Exception:
+        log.exception("Credentials gate raised unexpectedly — proceeding (non-fatal)")
+
     # 0. Clean up stale orders from previous run (#5 Gate 3).
     # On restart, any orders left in 'new', 'sent', or 'acked' status are orphaned —
     # the CLOB state is gone but our DB still thinks they're active. Cancel them so
