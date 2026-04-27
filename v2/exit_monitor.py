@@ -105,6 +105,9 @@ class ExitMonitor:
             "spread_skips": 0,
         }
         self._guard_shadow_frozen_positions: set[int] = set()
+        # Snapshot fallback (spec 2026-04-27): tracks last WS-fed price update per
+        # token so the fallback sweep can detect stale tokens. monotonic seconds.
+        self._last_realtime_update_ts: dict[str, float] = {}
 
     # ── Public: called from WebSocket handler ──────────────────────
 
@@ -124,6 +127,9 @@ class ExitMonitor:
         # Only process tokens that have open positions
         if token_id not in self._token_index:
             return
+
+        # Snapshot fallback: record realtime update time for staleness check
+        self._last_realtime_update_ts[token_id] = monotonic()
 
         mid = (best_bid + best_ask) / 2.0
 
