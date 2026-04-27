@@ -71,17 +71,24 @@ def _is_yes_lotto(order: dict) -> bool:
 def _yes_lotto_open_count_for_city(city: str, mode: str) -> int:
     """Count open YES lotto orders (price < $0.10) in city + mode.
 
-    Open = status in ('placed', 'partial'). Used by per-city cap pre-check.
+    Open = status in ('new', 'sent', 'acked', 'partial') — V2 OrderState
+    values for orders that are in the book but not yet resolved. Used by
+    per-city cap pre-check.
     """
-    conn = get_conn("trading")
-    row = conn.execute(
-        "SELECT COUNT(*) FROM v2_orders "
-        "WHERE city = ? AND mode = ? AND side = 'YES' "
-        "AND price > 0 AND price < 0.10 "
-        "AND status IN ('placed', 'partial')",
-        (city, mode),
-    ).fetchone()
-    return int(row[0]) if row else 0
+    conn = None
+    try:
+        conn = get_conn("trading")
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders "
+            "WHERE city = ? AND mode = ? AND side = 'YES' "
+            "AND price > 0 AND price < 0.10 "
+            "AND status IN ('new', 'sent', 'acked', 'partial')",
+            (city, mode),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        if conn:
+            conn.close()
 
 
 DEFAULT_TICK = 0.01

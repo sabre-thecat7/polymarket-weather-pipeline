@@ -87,23 +87,39 @@ class TestConstants:
 
 
 class _TradingDB:
-    """Thin wrapper around an in-memory SQLite connection with an insert helper."""
+    """Minimal proxy around a sqlite3.Connection for test setup.
+
+    .close() is intentionally a no-op — the fixture owns the underlying
+    connection lifecycle and closes it during teardown. The helper under
+    test calls .close() on every invocation, but the same in-memory DB
+    must survive across multiple helper calls within a single test.
+    """
 
     def __init__(self, conn):
         self._conn = conn
 
-    # Proxy the interface that get_conn consumers use
     def execute(self, *args, **kwargs):
         return self._conn.execute(*args, **kwargs)
 
     def close(self):
-        return self._conn.close()
+        pass  # see docstring
 
-    def insert(self, city, side, price, status, mode, size_usd=10.0, reject_reason=None):
+    def insert(
+        self,
+        city,
+        side,
+        price,
+        status,
+        mode,
+        size_usd=10.0,
+        reject_reason=None,
+        market_date="2026-04-28",
+        bucket="X",
+    ):
         self._conn.execute(
             "INSERT INTO v2_orders (city, market_date, bucket, side, price, size_usd, status, mode, created_at, reject_reason) "
-            "VALUES (?, '2026-04-28', 'X', ?, ?, ?, ?, ?, '2026-04-27T12:00:00', ?)",
-            (city, side, price, size_usd, status, mode, reject_reason),
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '2026-04-27T12:00:00', ?)",
+            (city, market_date, bucket, side, price, size_usd, status, mode, reject_reason),
         )
         self._conn.commit()
 
@@ -129,7 +145,7 @@ def in_memory_trading_db():
     """)
     db = _TradingDB(raw)
     yield db
-    raw.close()
+    db._conn.close()  # close the underlying connection directly; db.close() is a no-op
 
 
 class TestYesLottoOpenCountForCity:
@@ -141,11 +157,11 @@ class TestYesLottoOpenCountForCity:
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
 
-    def test_counts_yes_lotto_placed_in_city(self, in_memory_trading_db):
+    def test_counts_yes_lotto_open_in_city(self, in_memory_trading_db):
         from v2.execution import _yes_lotto_open_count_for_city
 
-        in_memory_trading_db.insert("Toronto", "YES", 0.04, "placed", "live")
-        in_memory_trading_db.insert("Toronto", "YES", 0.06, "placed", "live")
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "acked", "live")
+        in_memory_trading_db.insert("Toronto", "YES", 0.06, "acked", "live")
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_open_count_for_city("Toronto", "live") == 2
 
@@ -166,7 +182,7 @@ class TestYesLottoOpenCountForCity:
     def test_excludes_other_cities(self, in_memory_trading_db):
         from v2.execution import _yes_lotto_open_count_for_city
 
-        in_memory_trading_db.insert("Buenos Aires", "YES", 0.04, "placed", "live")
+        in_memory_trading_db.insert("Buenos Aires", "YES", 0.04, "acked", "live")
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
 
@@ -174,21 +190,21 @@ class TestYesLottoOpenCountForCity:
         """Dry orders don't count toward live cap."""
         from v2.execution import _yes_lotto_open_count_for_city
 
-        in_memory_trading_db.insert("Toronto", "YES", 0.04, "placed", "dry")
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "acked", "dry")
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
 
     def test_excludes_no_side(self, in_memory_trading_db):
         from v2.execution import _yes_lotto_open_count_for_city
 
-        in_memory_trading_db.insert("Toronto", "NO", 0.04, "placed", "live")
+        in_memory_trading_db.insert("Toronto", "NO", 0.04, "acked", "live")
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
 
     def test_excludes_yes_above_10c(self, in_memory_trading_db):
         from v2.execution import _yes_lotto_open_count_for_city
 
-        in_memory_trading_db.insert("Toronto", "YES", 0.30, "placed", "live")
+        in_memory_trading_db.insert("Toronto", "YES", 0.30, "acked", "live")
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
 
@@ -199,3 +215,35 @@ class TestYesLottoOpenCountForCity:
         in_memory_trading_db.insert("Toronto", "YES", 0.04, "partial", "live")
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_open_count_for_city("Toronto", "live") == 1
+
+    def test_counts_new_status(self, in_memory_trading_db):
+        """status='new' (just-inserted, pre-send) counts as open."""
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "new", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 1
+
+    def test_counts_sent_status(self, in_memory_trading_db):
+        """status='sent' (sent to exchange, pre-ack) counts as open."""
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "sent", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 1
+
+    def test_excludes_yes_at_exactly_10c(self, in_memory_trading_db):
+        """Price exactly 0.10 → excluded (boundary, < not <=)."""
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.10, "acked", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+    def test_excludes_yes_at_zero_price(self, in_memory_trading_db):
+        """Price exactly 0 → excluded (helper requires price > 0)."""
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.0, "acked", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
