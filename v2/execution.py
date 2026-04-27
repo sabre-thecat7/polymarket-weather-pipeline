@@ -332,10 +332,15 @@ class LimitWithEscalation(ExecutionAlgo):
 class PassiveLimit(ExecutionAlgo):
     """Place limit at bid+1 tick, cancel after timeout if not filled."""
 
-    name = "passive_limit"
+    _DEFAULT_NAME = "passive_limit"
 
-    def __init__(self, timeout_s: int = PASSIVE_LIMIT_TIMEOUT_S):
+    def __init__(
+        self,
+        timeout_s: int = PASSIVE_LIMIT_TIMEOUT_S,
+        name_override: str | None = None,
+    ):
         self.timeout_s = timeout_s
+        self.name = name_override or self._DEFAULT_NAME
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
         # Check bid-side queue depth — if too deep, fill probability is too low

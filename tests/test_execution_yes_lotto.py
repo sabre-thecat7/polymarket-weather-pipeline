@@ -340,3 +340,46 @@ class TestYesLottoKillActive:
         # 10 × $30 = $300 exactly, count == 10 well under 30 → both checks fail
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_kill_active(mode="live") is False
+
+
+class TestPassiveLimitNameOverride:
+    """PassiveLimit accepts an optional name override so YES lotto orders are tagged distinctly."""
+
+    def test_default_name_unchanged(self):
+        from v2.execution import PassiveLimit
+
+        algo = PassiveLimit()
+        assert algo.name == "passive_limit"
+
+    def test_name_override_applies(self):
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit
+
+        algo = PassiveLimit(name_override=YES_LOTTO_PASSIVE_ALGO_NAME)
+        assert algo.name == "passive_limit_yes_lotto"
+
+    def test_name_override_with_custom_timeout(self):
+        from v2.execution import PassiveLimit
+
+        algo = PassiveLimit(timeout_s=900, name_override="custom_name")
+        assert algo.name == "custom_name"
+        assert algo.timeout_s == 900
+
+    def test_name_override_none_uses_default(self):
+        from v2.execution import PassiveLimit
+
+        algo = PassiveLimit(name_override=None)
+        assert algo.name == "passive_limit"
+
+    def test_name_override_empty_string_uses_default(self):
+        """Empty string falsy → default applies (consistent with truthy check)."""
+        from v2.execution import PassiveLimit
+
+        algo = PassiveLimit(name_override="")
+        assert algo.name == "passive_limit"
+
+    def test_default_timeout_unchanged(self):
+        """Existing default timeout still applies when not overridden."""
+        from v2.execution import PASSIVE_LIMIT_TIMEOUT_S, PassiveLimit
+
+        algo = PassiveLimit()
+        assert algo.timeout_s == PASSIVE_LIMIT_TIMEOUT_S
