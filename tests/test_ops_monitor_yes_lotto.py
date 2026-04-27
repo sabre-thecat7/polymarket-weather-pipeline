@@ -405,3 +405,72 @@ def test_no_warnings_when_under_thresholds(caplog):
     with caplog.at_level(logging.WARNING):
         _check_yes_lotto_warnings(metrics)
     assert not any("YES_LOTTO_WARN" in msg for msg in caplog.messages)
+
+
+# ── Task 8: exit_fallback_* metrics ──────────────────────────────────
+
+
+@pytest.fixture
+def trading_db_with_fallback_events(tmp_path):
+    """Trading DB seeded with mixed-source v2_tp_events for fallback metrics."""
+    db_path = tmp_path / "trading.db"
+    raw = sqlite3.connect(db_path)
+    raw.execute("""CREATE TABLE v2_tp_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT, position_id INTEGER, event_type TEXT, trigger_source TEXT,
+        side TEXT
+    )""")
+    raw.execute("""CREATE TABLE v2_positions (
+        id INTEGER PRIMARY KEY, city TEXT, side TEXT, entry_price REAL,
+        cost_basis REAL, status TEXT, mode TEXT, pnl REAL, exit_ts TEXT,
+        clob_token_id TEXT, market_date TEXT
+    )""")
+    # 3 fallback activations in last hour, 1 peak, mixed with realtime + outside-window
+    for _ in range(3):
+        raw.execute(
+            "INSERT INTO v2_tp_events (ts, event_type, trigger_source, side) "
+            "VALUES (datetime('now', '-30 minutes'), 'activation', 'snapshot_fallback', 'YES')"
+        )
+    raw.execute(
+        "INSERT INTO v2_tp_events (ts, event_type, trigger_source, side) "
+        "VALUES (datetime('now', '-15 minutes'), 'peak', 'snapshot_fallback', 'YES')"
+    )
+    raw.execute(
+        "INSERT INTO v2_tp_events (ts, event_type, trigger_source, side) "
+        "VALUES (datetime('now', '-30 minutes'), 'activation', 'realtime', 'YES')"  # NOT counted
+    )
+    raw.execute(
+        "INSERT INTO v2_tp_events (ts, event_type, trigger_source, side) "
+        "VALUES (datetime('now', '-2 hours'), 'activation', 'snapshot_fallback', 'YES')"  # outside 1h window
+    )
+    raw.commit()
+    yield _TradingDB(raw)
+    raw.close()
+
+
+def test_exit_fallback_activations_1h_metric(trading_db_with_fallback_events):
+    from v2.ops_monitor import _compute_exit_fallback_metrics
+
+    with patch("v2.ops_monitor.get_conn", return_value=trading_db_with_fallback_events):
+        metrics = _compute_exit_fallback_metrics()
+    assert metrics["exit_fallback_activations_1h"] == 3
+    assert metrics["exit_fallback_peaks_1h"] == 1
+
+
+def test_exit_stale_token_metrics_zero_when_no_positions(tmp_path):
+    """No open YES positions / no Redis hash → both stale metrics are 0."""
+    from v2.ops_monitor import _compute_exit_fallback_metrics
+
+    db = tmp_path / "trading.db"
+    raw = sqlite3.connect(db)
+    raw.execute("""CREATE TABLE v2_tp_events (id INTEGER PRIMARY KEY, ts TEXT,
+        event_type TEXT, trigger_source TEXT, side TEXT)""")
+    raw.execute("""CREATE TABLE v2_positions (id INTEGER PRIMARY KEY, city TEXT,
+        side TEXT, entry_price REAL, cost_basis REAL, status TEXT, mode TEXT,
+        pnl REAL, exit_ts TEXT, clob_token_id TEXT, market_date TEXT)""")
+    raw.commit()
+    with patch("v2.ops_monitor.get_conn", return_value=_TradingDB(raw)):
+        metrics = _compute_exit_fallback_metrics()
+    assert metrics["exit_stale_token_count"] == 0
+    assert metrics["exit_stale_token_max_age_min"] == 0
+    raw.close()
