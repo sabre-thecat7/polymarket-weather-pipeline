@@ -736,33 +736,46 @@ class ExitMonitor:
                 log.exception("ExitMonitor refresh error")
             await asyncio.sleep(INDEX_REFRESH_INTERVAL)
 
+    async def _log_stats(self):
+        """Emit one stats log line, including snapshot-fallback sweep counts."""
+        try:
+            sweep = await self._snapshot_fallback_sweep()
+        except Exception:
+            log.exception("ExitMonitor snapshot fallback sweep error in stats cycle")
+            sweep = {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+        s = self._stats
+        n_tokens = len(self._token_index)
+        n_positions = sum(len(v) for v in self._token_index.values())
+        qsize = self._price_queue.qsize()
+        log.info(
+            "ExitMonitor: %d checks, %d TP activations, %d TP exits, "
+            "%d price resolutions, guard=%d/%d/%d (checks/fires/exits), "
+            "%d debounced, %d spread skips, "
+            "%d queue drops, queue=%d, tokens=%d, positions=%d"
+            " | fallback=%d/%d/%d (act/peak/stale)",
+            s["checks"],
+            s["tp_activations"],
+            s["tp_exits"],
+            s["price_resolutions"],
+            s["guard_checks"],
+            s["guard_fires"],
+            s["guard_exits"],
+            s["debounced"],
+            s["spread_skips"],
+            s["queue_drops"],
+            qsize,
+            n_tokens,
+            n_positions,
+            sweep["activated"],
+            sweep["peaks"],
+            sweep["stale_count"],
+        )
+
     async def _stats_loop(self):
         """Log stats every 5 min."""
         while self._running:
             await asyncio.sleep(STATS_LOG_INTERVAL)
-            s = self._stats
-            n_tokens = len(self._token_index)
-            n_positions = sum(len(v) for v in self._token_index.values())
-            qsize = self._price_queue.qsize()
-            log.info(
-                "ExitMonitor: %d checks, %d TP activations, %d TP exits, "
-                "%d price resolutions, guard=%d/%d/%d (checks/fires/exits), "
-                "%d debounced, %d spread skips, "
-                "%d queue drops, queue=%d, tokens=%d, positions=%d",
-                s["checks"],
-                s["tp_activations"],
-                s["tp_exits"],
-                s["price_resolutions"],
-                s["guard_checks"],
-                s["guard_fires"],
-                s["guard_exits"],
-                s["debounced"],
-                s["spread_skips"],
-                s["queue_drops"],
-                qsize,
-                n_tokens,
-                n_positions,
-            )
+            await self._log_stats()
 
     async def _guard_counter_loop(self):
         """Persist guard counters periodically so restarts keep the evidence totals."""

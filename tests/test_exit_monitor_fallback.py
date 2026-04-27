@@ -649,3 +649,34 @@ class TestExitMonitorSweepWiring:
             result = await em._snapshot_fallback_sweep()
         assert result["activated"] == 0
         assert result["peaks"] == 0
+
+
+class TestStatCycleWiring:
+    """The sweep is invoked once per stat-cycle."""
+
+    @pytest.mark.asyncio
+    async def test_sweep_called_during_stat_log(self):
+        """Verify the stats logger calls _snapshot_fallback_sweep."""
+        em = _make_exit_monitor()
+
+        sweep_calls = []
+
+        async def fake_sweep():
+            sweep_calls.append(1)
+            return {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+
+        em._snapshot_fallback_sweep = fake_sweep
+
+        # Find the stats-logging method by name. It's typically _log_stats.
+        # If the project uses a different name, adapt this test.
+        import inspect
+
+        log_method = getattr(em, "_log_stats", None)
+        assert log_method is not None, "ExitMonitor must have a _log_stats method"
+
+        if inspect.iscoroutinefunction(log_method):
+            await log_method()
+        else:
+            log_method()
+
+        assert len(sweep_calls) == 1, "_snapshot_fallback_sweep must be called once per stat-cycle"
