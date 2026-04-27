@@ -452,10 +452,10 @@
 
 <script>
 /* ═══════════════════════════════════════════════════
-   CONFIG — set your wallet address here
-   or pass ?wallet=0x... as a URL param
+  CONFIG — optionally set a default wallet here,
+  or pass ?wallet=0x... as a URL param
    ═══════════════════════════════════════════════════ */
-const WALLET_ADDRESS = '0x3972638ddbde0C2dA58dC0F880ca85accE5Fa677';
+const WALLET_ADDRESS = '';
 
 /* ═══════════════════════════════════════════════════
    API CONFIG
@@ -525,7 +525,7 @@ function wallet() {
    ═══════════════════════════════════════════════════ */
 async function fetchPositions(addr) {
   /* Use local proxy to avoid CORS, fall back to direct Data API */
-  const proxyUrl = '/api/positions';
+  const proxyUrl = `/api/positions?wallet=${encodeURIComponent(addr)}`;
   const directUrl = `${CORS_PROXY}${DATA_API}/positions?user=${addr}&limit=500&sizeThreshold=0.01`;
   try {
     const r = await fetch(proxyUrl);
@@ -537,7 +537,7 @@ async function fetchPositions(addr) {
 }
 
 async function fetchClosedPositions(addr) {
-  const proxyUrl = '/api/closed-positions';
+  const proxyUrl = `/api/closed-positions?wallet=${encodeURIComponent(addr)}`;
   const directUrl = `${CORS_PROXY}${DATA_API}/closed-positions?user=${addr}&limit=500`;
   try {
     const r = await fetch(proxyUrl);
