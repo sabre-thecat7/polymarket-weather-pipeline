@@ -118,18 +118,22 @@ class ExitMonitor:
         Uses mid for trigger detection; worker reads best_bid separately
         for P&L valuation if needed.
         """
-        # Spread guard: skip unreliable prices
+        # 1. Only process tokens that have open positions (fast O(1) check; bounds dict size)
+        if token_id not in self._token_index:
+            return
+
+        # 2. Record realtime update time — proves WS is alive for this tracked token.
+        # Must fire before the spread guard so consistently wide-spread tokens (e.g.
+        # thin lotto markets early in the day) still refresh the staleness timestamp
+        # even when their spread is too wide to action.
+        # Snapshot fallback (spec 2026-04-27): records realtime update time for staleness check
+        self._last_realtime_update_ts[token_id] = monotonic()
+
+        # 3. Spread guard: skip unreliable prices for downstream queue-puts and TP fires
         spread = best_ask - best_bid
         if spread > SPREAD_GUARD or best_bid <= 0 or best_ask <= 0:
             self._stats["spread_skips"] += 1
             return
-
-        # Only process tokens that have open positions
-        if token_id not in self._token_index:
-            return
-
-        # Snapshot fallback: record realtime update time for staleness check
-        self._last_realtime_update_ts[token_id] = monotonic()
 
         mid = (best_bid + best_ask) / 2.0
 
