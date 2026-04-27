@@ -383,3 +383,27 @@ class TestPassiveLimitNameOverride:
 
         algo = PassiveLimit()
         assert algo.timeout_s == PASSIVE_LIMIT_TIMEOUT_S
+
+    def test_yes_lotto_override_is_still_passive_limit_instance(self):
+        """OMS uses isinstance(algo, PassiveLimit) for single-order routing.
+
+        The override-named instance must still pass that check so YES lotto
+        orders get Story 9 hash tracking + reconciliation (v2/oms.py:1226).
+        """
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit
+
+        algo = PassiveLimit(name_override=YES_LOTTO_PASSIVE_ALGO_NAME)
+        assert isinstance(algo, PassiveLimit)
+        assert algo.name == "passive_limit_yes_lotto"
+
+    def test_class_attribute_name_falls_back_to_default(self):
+        """PassiveLimit.name (class access) returns default for introspection.
+
+        Restored after the _DEFAULT_NAME refactor accidentally regressed this
+        by removing the class-level attribute (would have inherited 'base'
+        from ExecutionAlgo). Other algos still set name as a class attribute,
+        so this preserves consistency.
+        """
+        from v2.execution import PassiveLimit
+
+        assert PassiveLimit.name == "passive_limit"

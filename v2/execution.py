@@ -333,6 +333,10 @@ class PassiveLimit(ExecutionAlgo):
     """Place limit at bid+1 tick, cancel after timeout if not filled."""
 
     _DEFAULT_NAME = "passive_limit"
+    # Class-level fallback so PassiveLimit.name (without instantiation) still returns
+    # "passive_limit" for introspection. Instance __init__ shadows this with the
+    # override-aware value.
+    name = _DEFAULT_NAME
 
     def __init__(
         self,
