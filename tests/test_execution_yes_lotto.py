@@ -4,7 +4,6 @@ Covers: helper, per-city cap, kill switch, select_algo branch, regressions.
 Spec: docs/superpowers/specs/2026-04-27-yes-lotto-passive-limits-design.md
 """
 
-import asyncio  # noqa: F401 — used implicitly by pytest-asyncio
 import os
 import sqlite3
 import sys
@@ -479,8 +478,11 @@ class TestPassiveLimitYesLottoCap:
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             result = await algo.execute(exchange=None, order=order, bid=0.04, ask=0.06)
 
-        # Not blocked by cap; falls through to existing PassiveLimit path
+        # Not blocked by cap; falls through to existing PassiveLimit path.
+        # Positive check: the normal passive path computes a target price and chunks=1.
         assert result.get("skip_reason") != "yes_lotto_per_city_cap"
+        assert result.get("chunks") == 1
+        assert result.get("target_price", 0) > 0
 
     @pytest.mark.asyncio
     async def test_cap_per_city_isolated(self, in_memory_trading_db):

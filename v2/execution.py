@@ -366,6 +366,7 @@ class PassiveLimit(ExecutionAlgo):
                     "algo": self.name,
                     "target_price": 0,
                     "chunks": 0,
+                    "cancelled": False,
                     "skipped": True,
                     "skip_reason": "yes_lotto_per_city_cap",
                     "clob_response": None,
