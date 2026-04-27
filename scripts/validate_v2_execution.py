@@ -80,6 +80,48 @@ def _entry_tier_expr(price_expr: str) -> str:
     )
 
 
+def _profit_factor(gross_profit: float, gross_loss: float) -> float | None:
+    """Return profit factor with explicit no-loss/no-profit handling."""
+    if gross_loss > 0:
+        return gross_profit / gross_loss
+    if gross_profit > 0:
+        return float("inf")
+    return None
+
+
+def _format_pf(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    if value == float("inf"):
+        return "inf"
+    return f"{value:.2f}"
+
+
+def _summarize_yes_rows(rows: list[dict[str, object]]) -> dict[str, object]:
+    closed_rows = [row for row in rows if row["is_closed"]]
+    gross_profit = sum(row["pnl"] for row in closed_rows if row["pnl"] > 0)
+    gross_loss = sum(abs(row["pnl"]) for row in closed_rows if row["pnl"] < 0)
+    total_pnl = sum(row["pnl"] for row in closed_rows)
+    closed_count = len(closed_rows)
+    cost_basis_closed = sum(row["cost_basis"] for row in closed_rows)
+    wins = sum(1 for row in closed_rows if row["pnl"] > 0)
+
+    return {
+        "opened_count": len(rows),
+        "closed_count": closed_count,
+        "open_count": len(rows) - closed_count,
+        "resolved_dates": len({row["market_date"] for row in closed_rows}),
+        "wins": wins,
+        "win_rate": wins / closed_count if closed_count else None,
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "pnl": total_pnl,
+        "cost_basis_closed": cost_basis_closed,
+        "roi": total_pnl / cost_basis_closed if cost_basis_closed else None,
+        "profit_factor": _profit_factor(gross_profit, gross_loss),
+    }
+
+
 def _lead_label(lead_hours: int) -> str:
     """Render lead hours as the D-N shorthand used in reports."""
     if lead_hours == 0:
@@ -754,6 +796,254 @@ def collect_xgb_shadow_coverage(conn: sqlite3.Connection, hours: int) -> dict[st
     }
 
 
+def collect_yes_watch_summary(
+    conn: sqlite3.Connection,
+    *,
+    min_market_date: str | None = None,
+    live_cities: set[str] | None = None,
+) -> dict[str, object]:
+    """Summarize live/dry YES performance for the current live-city roster.
+
+    The report is position-based so it reflects what actually opened. Matched
+    keys compare live and dry positions on the same city/date/bucket/lead tuple.
+    """
+
+    start_date = min_market_date or v2cfg.DRY_EPOCH_DATE
+    scoped_cities = sorted(v2cfg.V2_LIVE_CITIES if live_cities is None else live_cities)
+    city_clause = ""
+    city_params: list[object] = []
+    if scoped_cities:
+        city_clause = " AND p.city IN ({})".format(", ".join("?" for _ in scoped_cities))
+        city_params = list(scoped_cities)
+
+    tier_expr = _entry_tier_expr("p.entry_price")
+    position_rows = conn.execute(
+        f"""
+        SELECT
+            p.mode,
+            p.city,
+            p.market_date,
+            p.bucket,
+            p.side,
+            p.entry_price,
+            p.shares,
+            COALESCE(p.cost_basis, p.entry_price * p.shares, 0.0) AS cost_basis,
+            p.status,
+            p.pnl,
+            COALESCE(o.lead_hours, 0) AS lead_hours,
+            COALESCE(NULLIF(o.signal_source, ''), 'unknown') AS signal_source,
+            {tier_expr} AS tier
+        FROM v2_positions p
+        JOIN v2_orders o ON o.id = p.order_id
+        WHERE p.mode IN ('live', 'dry')
+          AND p.side = 'YES'
+          AND COALESCE(o.order_action, 'BUY') != 'SELL'
+          AND p.market_date >= ?
+          {city_clause}
+        ORDER BY p.mode ASC, p.city ASC, p.market_date ASC, p.bucket ASC
+        """,
+        [start_date, *city_params],
+    ).fetchall()
+
+    normalized_rows: list[dict[str, object]] = []
+    for row in position_rows:
+        is_closed = row["status"] == "closed" and row["pnl"] is not None
+        normalized_rows.append(
+            {
+                "mode": row["mode"],
+                "city": row["city"],
+                "market_date": row["market_date"],
+                "bucket": row["bucket"],
+                "side": row["side"],
+                "entry_price": float(row["entry_price"] or 0.0),
+                "shares": float(row["shares"] or 0.0),
+                "cost_basis": float(row["cost_basis"] or 0.0),
+                "status": row["status"],
+                "pnl": float(row["pnl"] or 0.0) if is_closed else 0.0,
+                "is_closed": is_closed,
+                "lead_hours": int(row["lead_hours"] or 0),
+                "lead_label": _lead_label(int(row["lead_hours"] or 0)),
+                "signal_source": row["signal_source"],
+                "tier": row["tier"],
+            }
+        )
+
+    overall = []
+    for mode in ("live", "dry"):
+        stats = _summarize_yes_rows([row for row in normalized_rows if row["mode"] == mode])
+        overall.append({"mode": mode, **stats})
+
+    by_city: list[dict[str, object]] = []
+    for mode in ("live", "dry"):
+        cities = sorted({row["city"] for row in normalized_rows if row["mode"] == mode})
+        for city in cities:
+            stats = _summarize_yes_rows(
+                [row for row in normalized_rows if row["mode"] == mode and row["city"] == city]
+            )
+            by_city.append({"mode": mode, "city": city, **stats})
+
+    by_segment: list[dict[str, object]] = []
+    segment_keys = sorted(
+        {
+            (row["mode"], row["lead_hours"], row["tier"], row["signal_source"])
+            for row in normalized_rows
+        },
+        key=lambda key: (key[0], key[1], str(key[2]), str(key[3])),
+    )
+    for mode, lead_hours, tier, signal_source in segment_keys:
+        stats = _summarize_yes_rows(
+            [
+                row
+                for row in normalized_rows
+                if row["mode"] == mode
+                and row["lead_hours"] == lead_hours
+                and row["tier"] == tier
+                and row["signal_source"] == signal_source
+            ]
+        )
+        by_segment.append(
+            {
+                "mode": mode,
+                "lead_hours": lead_hours,
+                "lead_label": _lead_label(lead_hours),
+                "tier": tier,
+                "signal_source": signal_source,
+                **stats,
+            }
+        )
+
+    key_rollup: dict[tuple[object, ...], dict[str, dict[str, object]]] = {}
+    for row in normalized_rows:
+        if not row["is_closed"]:
+            continue
+        key = (
+            row["city"],
+            row["market_date"],
+            row["bucket"],
+            row["side"],
+            row["lead_hours"],
+        )
+        mode_stats = key_rollup.setdefault(key, {})
+        current = mode_stats.setdefault(
+            row["mode"],
+            {
+                "pnl": 0.0,
+                "cost_basis": 0.0,
+                "positions": 0,
+                "wins": 0,
+                "lead_label": row["lead_label"],
+            },
+        )
+        current["pnl"] += row["pnl"]
+        current["cost_basis"] += row["cost_basis"]
+        current["positions"] += 1
+        if row["pnl"] > 0:
+            current["wins"] += 1
+
+    matched_keys: list[dict[str, object]] = []
+    for key, modes in key_rollup.items():
+        if "live" not in modes or "dry" not in modes:
+            continue
+        city, market_date, bucket, side, lead_hours = key
+        live_stats = modes["live"]
+        dry_stats = modes["dry"]
+        matched_keys.append(
+            {
+                "city": city,
+                "market_date": market_date,
+                "bucket": bucket,
+                "side": side,
+                "lead_hours": lead_hours,
+                "lead_label": _lead_label(lead_hours),
+                "live_pnl": live_stats["pnl"],
+                "dry_pnl": dry_stats["pnl"],
+                "live_minus_dry_pnl": live_stats["pnl"] - dry_stats["pnl"],
+                "live_positions": live_stats["positions"],
+                "dry_positions": dry_stats["positions"],
+            }
+        )
+
+    matched_keys.sort(key=lambda row: (row["live_minus_dry_pnl"], row["city"], row["market_date"]))
+    matched_live_pnl = sum(row["live_pnl"] for row in matched_keys)
+    matched_dry_pnl = sum(row["dry_pnl"] for row in matched_keys)
+    matched = {
+        "matched_key_count": len(matched_keys),
+        "live_pnl": matched_live_pnl,
+        "dry_pnl": matched_dry_pnl,
+        "live_minus_dry_pnl": matched_live_pnl - matched_dry_pnl,
+        "live_worse_key_count": sum(1 for row in matched_keys if row["live_minus_dry_pnl"] < 0),
+        "keys": matched_keys,
+    }
+
+    by_city.sort(key=lambda row: (row["mode"] != "live", row["pnl"]))
+    by_segment.sort(key=lambda row: (row["mode"] != "live", row["pnl"]))
+    return {
+        "min_market_date": start_date,
+        "live_cities": scoped_cities,
+        "overall": overall,
+        "by_city": by_city,
+        "by_segment": by_segment,
+        "matched": matched,
+    }
+
+
+def print_yes_watch_summary(summary: dict[str, object]) -> None:
+    """Render live/dry YES watch metrics for current live cities."""
+    print("\n── 9. LIVE YES WATCH ──")
+    print(f"  Market-date floor: {summary['min_market_date']}")
+    print(f"  Live-city scope:   {len(summary['live_cities'])} cities")
+
+    def _render_row(label: str, stats: dict[str, object]) -> str:
+        win_rate = stats["win_rate"]
+        win_rate_str = f"{win_rate:.0%}" if win_rate is not None else " n/a"
+        roi = stats["roi"]
+        roi_str = f"{roi:.1%}" if roi is not None else " n/a"
+        return (
+            f"  {label:24s}"
+            f" {stats['opened_count']:>5d}"
+            f" {stats['closed_count']:>5d}"
+            f" {stats['resolved_dates']:>5d}"
+            f" {win_rate_str:>5s}"
+            f" {_format_pf(stats['profit_factor']):>5s}"
+            f" {roi_str:>7s}"
+            f" ${stats['pnl']:>+9.2f}"
+        )
+
+    print("\n  Scope                    Open Closed Dates   WR    PF     ROI        P&L")
+    print("  " + "-" * 78)
+    for row in summary["overall"]:
+        print(_render_row(f"{row['mode']} YES", row))
+
+    live_city_rows = [row for row in summary["by_city"] if row["mode"] == "live"]
+    if live_city_rows:
+        print("\n  Live YES by city:")
+        for row in live_city_rows[:10]:
+            print(_render_row(row["city"], row))
+
+    live_segment_rows = [row for row in summary["by_segment"] if row["mode"] == "live"]
+    if live_segment_rows:
+        print("\n  Live YES by lead x tier x source:")
+        for row in live_segment_rows[:8]:
+            label = f"{row['lead_label']} {row['tier']} {row['signal_source']}"
+            print(_render_row(label, row))
+
+    matched = summary["matched"]
+    print("\n  Matched live/dry YES closed keys:")
+    print(f"    Keys:          {matched['matched_key_count']}")
+    print(f"    Live P&L:      ${matched['live_pnl']:+.2f}")
+    print(f"    Dry P&L:       ${matched['dry_pnl']:+.2f}")
+    print(f"    Live - Dry:    ${matched['live_minus_dry_pnl']:+.2f}")
+    print(f"    Live worse:    {matched['live_worse_key_count']} keys")
+    if matched["keys"]:
+        print("\n  Worst matched live-vs-dry YES keys:")
+        for row in matched["keys"][:8]:
+            print(
+                f"    {row['lead_label']} {row['city']} {row['market_date']} {row['bucket']}: "
+                f"live ${row['live_pnl']:+.2f}, dry ${row['dry_pnl']:+.2f}, "
+                f"delta ${row['live_minus_dry_pnl']:+.2f}"
+            )
+
+
 def print_xgb_shadow_coverage(summary: dict[str, object]) -> None:
     """Render recent XGB shadow coverage by lead."""
     print("\n── 8. XGB SHADOW COVERAGE ──")
@@ -1117,6 +1407,12 @@ def run_validation(hours: int = 48):
         print_xgb_shadow_coverage(collect_xgb_shadow_coverage(conn, hours))
     except sqlite3.OperationalError as exc:
         print("\n── 8. XGB SHADOW COVERAGE ──")
+        print(f"  Unavailable: {exc}")
+
+    try:
+        print_yes_watch_summary(collect_yes_watch_summary(conn))
+    except sqlite3.OperationalError as exc:
+        print("\n── 9. LIVE YES WATCH ──")
         print(f"  Unavailable: {exc}")
 
     conn.close()
