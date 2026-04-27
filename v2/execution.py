@@ -347,6 +347,30 @@ class PassiveLimit(ExecutionAlgo):
         self.name = name_override or self._DEFAULT_NAME
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
+        # YES lotto per-city cap pre-check (spec 2026-04-27).
+        # Only fires when this PassiveLimit was instantiated with the YES lotto
+        # name override — default-named instances bypass the check entirely.
+        if self.name == YES_LOTTO_PASSIVE_ALGO_NAME:
+            city = order.get("city", "")
+            mode = order.get("mode", "live")
+            open_count = _yes_lotto_open_count_for_city(city, mode)
+            if open_count >= YES_LOTTO_PER_CITY_CAP:
+                log.info(
+                    "ALGO %s: skipping %s — %d open YES lotto already (cap=%d)",
+                    self.name,
+                    city,
+                    open_count,
+                    YES_LOTTO_PER_CITY_CAP,
+                )
+                return {
+                    "algo": self.name,
+                    "target_price": 0,
+                    "chunks": 0,
+                    "skipped": True,
+                    "skip_reason": "yes_lotto_per_city_cap",
+                    "clob_response": None,
+                }
+
         # Check bid-side queue depth — if too deep, fill probability is too low
         bid_depth = order.get("bid_depth", 0)
         if bid_depth > PASSIVE_MAX_QUEUE_USD:

@@ -4,6 +4,7 @@ Covers: helper, per-city cap, kill switch, select_algo branch, regressions.
 Spec: docs/superpowers/specs/2026-04-27-yes-lotto-passive-limits-design.md
 """
 
+import asyncio  # noqa: F401 — used implicitly by pytest-asyncio
 import os
 import sqlite3
 import sys
@@ -426,3 +427,134 @@ class TestPassiveLimitNameOverride:
         from v2.execution import PassiveLimit
 
         assert PassiveLimit.name == "passive_limit"
+
+
+class TestPassiveLimitYesLottoCap:
+    """Per-city cap fires only for YES lotto algo instances, only at count >= 3."""
+
+    @pytest.mark.asyncio
+    async def test_cap_blocks_at_3_existing(self, in_memory_trading_db):
+        """3 already open in city → 4th post returns skipped."""
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit
+
+        for _ in range(3):
+            in_memory_trading_db.insert("Toronto", "YES", 0.04, "acked", "live")
+
+        algo = PassiveLimit(timeout_s=900, name_override=YES_LOTTO_PASSIVE_ALGO_NAME)
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.05,
+            "size_usd": 10.0,
+            "mode": "live",
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+        }
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            result = await algo.execute(exchange=None, order=order, bid=0.04, ask=0.06)
+
+        assert result.get("skipped") is True
+        assert result.get("skip_reason") == "yes_lotto_per_city_cap"
+
+    @pytest.mark.asyncio
+    async def test_cap_allows_at_2_existing(self, in_memory_trading_db):
+        """2 already open in city → 3rd post is NOT blocked by the cap (cap is on count >= 3)."""
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit
+
+        for _ in range(2):
+            in_memory_trading_db.insert("Toronto", "YES", 0.04, "acked", "live")
+
+        algo = PassiveLimit(timeout_s=900, name_override=YES_LOTTO_PASSIVE_ALGO_NAME)
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.05,
+            "size_usd": 10.0,
+            "mode": "live",
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+        }
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            result = await algo.execute(exchange=None, order=order, bid=0.04, ask=0.06)
+
+        # Not blocked by cap; falls through to existing PassiveLimit path
+        assert result.get("skip_reason") != "yes_lotto_per_city_cap"
+
+    @pytest.mark.asyncio
+    async def test_cap_per_city_isolated(self, in_memory_trading_db):
+        """3 in Toronto does not block Buenos Aires."""
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit
+
+        for _ in range(3):
+            in_memory_trading_db.insert("Toronto", "YES", 0.04, "acked", "live")
+
+        algo = PassiveLimit(timeout_s=900, name_override=YES_LOTTO_PASSIVE_ALGO_NAME)
+        order = {
+            "city": "Buenos Aires",
+            "side": "YES",
+            "price": 0.05,
+            "size_usd": 10.0,
+            "mode": "live",
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+        }
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            result = await algo.execute(exchange=None, order=order, bid=0.04, ask=0.06)
+
+        assert result.get("skip_reason") != "yes_lotto_per_city_cap"
+
+    @pytest.mark.asyncio
+    async def test_cap_only_counts_live(self, in_memory_trading_db):
+        """3 dry orders open, 0 live → live post not blocked."""
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit
+
+        for _ in range(3):
+            in_memory_trading_db.insert("Toronto", "YES", 0.04, "acked", "dry")
+
+        algo = PassiveLimit(timeout_s=900, name_override=YES_LOTTO_PASSIVE_ALGO_NAME)
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.05,
+            "size_usd": 10.0,
+            "mode": "live",
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+        }
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            result = await algo.execute(exchange=None, order=order, bid=0.04, ask=0.06)
+
+        assert result.get("skip_reason") != "yes_lotto_per_city_cap"
+
+    @pytest.mark.asyncio
+    async def test_non_lotto_passive_no_cap_check(self, in_memory_trading_db):
+        """A default-named PassiveLimit instance never hits the cap pre-check.
+
+        Even if 10 YES lotto limits are open in Toronto, a default PassiveLimit
+        (used for non-lotto signals) ignores the cap.
+        """
+        from v2.execution import PassiveLimit
+
+        for _ in range(10):
+            in_memory_trading_db.insert("Toronto", "YES", 0.04, "acked", "live")
+
+        # Default name (passive_limit) — not the YES lotto override
+        algo = PassiveLimit()
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.30,
+            "size_usd": 50.0,
+            "mode": "live",
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+        }
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            result = await algo.execute(exchange=None, order=order, bid=0.25, ask=0.32)
+
+        assert result.get("skip_reason") != "yes_lotto_per_city_cap"
