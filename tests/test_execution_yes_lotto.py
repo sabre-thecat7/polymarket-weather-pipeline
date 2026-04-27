@@ -247,3 +247,79 @@ class TestYesLottoOpenCountForCity:
         in_memory_trading_db.insert("Toronto", "YES", 0.0, "acked", "live")
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+
+class TestYesLottoKillActive:
+    """Hard kill switch — fires when live open count or USD exceeds threshold."""
+
+    def test_inactive_below_thresholds(self, in_memory_trading_db):
+        from v2.execution import _yes_lotto_kill_active
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_kill_active(mode="live") is False
+
+    def test_triggers_at_count_threshold(self, in_memory_trading_db):
+        """31 open YES lotto > 30 threshold → kill active."""
+        from v2.execution import _yes_lotto_kill_active
+
+        for i in range(31):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=5)
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_kill_active(mode="live") is True
+
+    def test_does_not_trigger_at_count_30(self, in_memory_trading_db):
+        """Exactly 30 (the threshold value) → still inactive."""
+        from v2.execution import _yes_lotto_kill_active
+
+        for i in range(30):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=5)
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            # 30 open × $5 = $150, well under $300, and count == threshold (not >)
+            assert _yes_lotto_kill_active(mode="live") is False
+
+    def test_triggers_at_usd_threshold(self, in_memory_trading_db):
+        """Total open USD > $300 → kill active even with low count."""
+        from v2.execution import _yes_lotto_kill_active
+
+        for i in range(10):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=35)
+        # 10 × $35 = $350 > $300
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_kill_active(mode="live") is True
+
+    def test_kill_only_counts_live(self, in_memory_trading_db):
+        """100 dry orders open, 0 live → kill stays inactive."""
+        from v2.execution import _yes_lotto_kill_active
+
+        for i in range(100):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "dry", size_usd=10)
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_kill_active(mode="live") is False
+
+    def test_kill_for_dry_mode_returns_false(self, in_memory_trading_db):
+        """Kill switch is live-only; dry mode never kills, even if live thresholds blown."""
+        from v2.execution import _yes_lotto_kill_active
+
+        for i in range(31):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=20)
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            # Even though live thresholds are exceeded, asking about dry returns False
+            assert _yes_lotto_kill_active(mode="dry") is False
+
+    def test_kill_excludes_filled_and_rejected(self, in_memory_trading_db):
+        """Only open orders count toward kill thresholds."""
+        from v2.execution import _yes_lotto_kill_active
+
+        for i in range(31):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "filled", "live", size_usd=20)
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_kill_active(mode="live") is False
+
+    def test_kill_default_mode_is_live(self, in_memory_trading_db):
+        """Calling without explicit mode argument defaults to 'live'."""
+        from v2.execution import _yes_lotto_kill_active
+
+        for i in range(31):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=5)
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_kill_active() is True

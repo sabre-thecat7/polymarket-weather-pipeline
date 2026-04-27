@@ -91,6 +91,37 @@ def _yes_lotto_open_count_for_city(city: str, mode: str) -> int:
             conn.close()
 
 
+def _yes_lotto_kill_active(mode: str = "live") -> bool:
+    """True if YES lotto open positions in live mode exceed kill thresholds.
+
+    Live-only by design — dry mode always returns False so the dry baseline
+    remains comparable even if live trips the kill. Reads fresh metrics on
+    every call (no cached state) so kill auto-clears as TTL cancels reduce
+    open count.
+
+    Open = status in ('new', 'sent', 'acked', 'partial') — V2 OrderState
+    open set, matches v2/oms.py:173 dedup index.
+    """
+    if mode != "live":
+        return False
+
+    conn = None
+    try:
+        conn = get_conn("trading")
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(size_usd), 0) FROM v2_orders "
+            "WHERE mode = 'live' AND side = 'YES' "
+            "AND price > 0 AND price < 0.10 "
+            "AND status IN ('new', 'sent', 'acked', 'partial')"
+        ).fetchone()
+        count = int(row[0]) if row else 0
+        total_usd = float(row[1]) if row else 0.0
+        return count > YES_LOTTO_KILL_OPEN_COUNT or total_usd > YES_LOTTO_KILL_OPEN_USD
+    finally:
+        if conn:
+            conn.close()
+
+
 DEFAULT_TICK = 0.01
 
 
