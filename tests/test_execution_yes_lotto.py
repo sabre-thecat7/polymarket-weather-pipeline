@@ -699,3 +699,154 @@ class TestSelectAlgoYesLottoRouting:
             )
         assert isinstance(algo, PassiveLimit)
         assert algo.name == YES_LOTTO_PASSIVE_ALGO_NAME
+
+
+class TestSelectAlgoRegressionSweep:
+    """Verify existing routing for non-YES-lotto signals is unchanged after Task 6."""
+
+    def test_no_lotto_unchanged(self, in_memory_trading_db):
+        """NO at lotto price ($0.04): existing routing applies (edge 0.08 → LimitWithEscalation)."""
+        from v2.execution import LimitWithEscalation, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "NO",
+                    "price": 0.04,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, LimitWithEscalation)
+
+    def test_yes_core_unchanged(self, in_memory_trading_db):
+        """YES at $0.30 (core): edge 0.08 → LimitWithEscalation (existing routing, NOT YES lotto branch)."""
+        from v2.execution import LimitWithEscalation, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.30,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, LimitWithEscalation)
+
+    def test_yes_at_10c_boundary_is_not_lotto(self, in_memory_trading_db):
+        """Exactly $0.10 → not lotto, existing routing applies."""
+        from v2.execution import LimitWithEscalation, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.10,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, LimitWithEscalation)
+
+    def test_yes_mid_unchanged(self, in_memory_trading_db):
+        """YES at $0.55 (mid tier): edge 0.08 → LimitWithEscalation."""
+        from v2.execution import LimitWithEscalation, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.55,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, LimitWithEscalation)
+
+    def test_yes_expensive_unchanged(self, in_memory_trading_db):
+        """YES at $0.78 (expensive tier): existing routing."""
+        from v2.execution import LimitWithEscalation, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.78,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, LimitWithEscalation)
+
+    def test_no_at_low_price_low_edge_passive(self, in_memory_trading_db):
+        """NO at any price with low edge: PassiveLimit (existing default route).
+        Importantly: NOT the YES lotto override — verify by checking the name.
+        """
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "NO",
+                    "price": 0.04,
+                    "size_usd": 10,
+                    "edge": 0.04,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, PassiveLimit)
+        # NOT the YES lotto override
+        assert algo.name != YES_LOTTO_PASSIVE_ALGO_NAME
+        assert algo.name == "passive_limit"
+
+    def test_existing_iceberg_path_for_large_no(self, in_memory_trading_db):
+        """Large NO order ($500): still IcebergOrder."""
+        from v2.execution import IcebergOrder, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "NO",
+                    "price": 0.04,
+                    "size_usd": 500,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, IcebergOrder)
+
+    def test_slippage_routing_unchanged_for_non_yes_lotto(self, in_memory_trading_db):
+        """High book_slippage on a NO order still goes to PassiveLimit (existing routing).
+        Importantly: NOT the YES lotto override.
+        """
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "NO",
+                    "price": 0.30,
+                    "size_usd": 10,
+                    "edge": 0.04,
+                    "mode": "live",
+                    "city": "Toronto",
+                },
+                book_slippage=0.12,
+            )
+        assert isinstance(algo, PassiveLimit)
+        # NOT the YES lotto override
+        assert algo.name != YES_LOTTO_PASSIVE_ALGO_NAME
+        assert algo.name == "passive_limit"
