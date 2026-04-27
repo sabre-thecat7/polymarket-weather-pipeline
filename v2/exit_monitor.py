@@ -532,6 +532,29 @@ class ExitMonitor:
         if not ok:
             log.error("ExitMonitor: failed to checkpoint guard shadow counters")
 
+    async def _snapshot_fallback_sweep(self) -> dict:
+        """Run one snapshot-fallback sweep cycle.
+
+        Returns counts dict for stat-cycle logging. Safe to call without WS
+        connectivity. Spec: docs/superpowers/specs/2026-04-27-yes-tp-snapshot-fallback-design.md
+        """
+        if not SNAPSHOT_FALLBACK_ENABLED:
+            return {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+
+        now_mono = monotonic()
+        conn = None
+        try:
+            conn = get_conn("trading")
+            return await _snapshot_fallback_sweep_impl(
+                trading_conn=conn,
+                last_rt_ts=self._last_realtime_update_ts,
+                now_monotonic=now_mono,
+                get_snapshot_price=_fetch_latest_snapshot_price,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+
     # ── Worker: drains queue, dispatches exit checks ───────────────
 
     async def _exit_worker(self):

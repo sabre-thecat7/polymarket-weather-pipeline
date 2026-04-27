@@ -618,3 +618,34 @@ class TestFetchSnapshotPrice:
         with patch("v2.exit_monitor.get_conn", return_value=market_db_with_snapshots):
             price = await _fetch_latest_snapshot_price("Toronto", "2026-04-27", "19°C")
         assert price is None
+
+
+class TestExitMonitorSweepWiring:
+    """ExitMonitor._snapshot_fallback_sweep returns the impl result without exceptions."""
+
+    @pytest.mark.asyncio
+    async def test_sweep_returns_dict_with_counts(self):
+        from unittest.mock import patch
+
+        em = _make_exit_monitor()
+
+        async def fake_impl(*args, **kwargs):
+            return {"activated": 2, "peaks": 1, "stale_count": 5, "errors": 0}
+
+        with patch("v2.exit_monitor._snapshot_fallback_sweep_impl", new=fake_impl):
+            with patch("v2.exit_monitor.get_conn") as mock_gc:
+                mock_gc.return_value.close = lambda: None
+                result = await em._snapshot_fallback_sweep()
+        assert result == {"activated": 2, "peaks": 1, "stale_count": 5, "errors": 0}
+
+    @pytest.mark.asyncio
+    async def test_sweep_kill_switch_disables(self):
+        """When SNAPSHOT_FALLBACK_ENABLED=False, sweep returns zeros without DB call."""
+        from unittest.mock import patch
+
+        em = _make_exit_monitor()
+
+        with patch("v2.exit_monitor.SNAPSHOT_FALLBACK_ENABLED", False):
+            result = await em._snapshot_fallback_sweep()
+        assert result["activated"] == 0
+        assert result["peaks"] == 0
