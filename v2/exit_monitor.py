@@ -112,16 +112,26 @@ def _fallback_decide(position: dict, snapshot_price: float) -> dict:
     return {"action": "skip", "skip_reason": "no_state_change"}
 
 
-def _query_open_yes_live_positions(trading_conn):
-    """Sync SELECT of open YES live positions with tp_activation set. Run via asyncio.to_thread."""
-    return trading_conn.execute(
-        """SELECT id, city, market_date, bucket, side, entry_price,
-                  tp_activation, tp_pullback, tp_take_pct, trail_peak,
-                  tp_activated, status, mode, exit_strategy, clob_token_id
-           FROM v2_positions
-           WHERE status='open' AND mode='live' AND side='YES'
-             AND tp_activation IS NOT NULL"""
-    ).fetchall()
+def _query_open_yes_live_positions() -> list:
+    """Sync SELECT of open YES live positions with tp_activation set.
+
+    Acquires its own DB connection (must run inside the thread that uses it
+    to satisfy SQLite's default check_same_thread=True). Run via asyncio.to_thread.
+    """
+    conn = None
+    try:
+        conn = get_conn("trading")
+        return conn.execute(
+            """SELECT id, city, market_date, bucket, side, entry_price,
+                      tp_activation, tp_pullback, tp_take_pct, trail_peak,
+                      tp_activated, status, mode, exit_strategy, clob_token_id
+               FROM v2_positions
+               WHERE status='open' AND mode='live' AND side='YES'
+                 AND tp_activation IS NOT NULL"""
+        ).fetchall()
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _row_to_position_dict(row) -> dict:
@@ -145,63 +155,66 @@ def _row_to_position_dict(row) -> dict:
     }
 
 
-def _apply_decision_sync(
-    trading_conn, pos: dict, decision: dict, snapshot_price: float, new_peak: float
-) -> str:
-    """Sync UPDATE+INSERT+COMMIT — run via asyncio.to_thread to avoid event-loop blocking.
+def _apply_decision_sync(pos: dict, decision: dict, snapshot_price: float, new_peak: float) -> str:
+    """Sync UPDATE+INSERT+COMMIT.
+
+    Acquires its own DB connection (must run inside the thread that uses it
+    to satisfy SQLite's default check_same_thread=True). Run via asyncio.to_thread.
 
     Returns: 'activated' | 'peak_updated' | 'noop' (raced with another writer).
     """
     now_iso = _now_iso()
+    conn = None
+    try:
+        conn = get_conn("trading")
+        if decision["action"] == "activate":
+            cursor = conn.execute(
+                "UPDATE v2_positions SET tp_activated=1, trail_peak=?, updated_at=? "
+                "WHERE id=? AND status='open' AND tp_activated=0",
+                (new_peak, now_iso, pos["id"]),
+            )
+            if cursor.rowcount == 0:
+                return "noop"
+            _insert_fallback_tp_event_with_ts(
+                conn, pos, snapshot_price, new_peak, "activation", now_iso
+            )
+            conn.commit()
+            return "activated"
 
-    if decision["action"] == "activate":
-        cursor = trading_conn.execute(
-            "UPDATE v2_positions SET tp_activated=1, trail_peak=?, updated_at=? "
-            "WHERE id=? AND status='open' AND tp_activated=0",
-            (new_peak, now_iso, pos["id"]),
-        )
-        if cursor.rowcount == 0:
-            return "noop"
-        _insert_fallback_tp_event_with_ts(
-            trading_conn, pos, snapshot_price, new_peak, "activation", now_iso
-        )
-        trading_conn.commit()
-        return "activated"
+        if decision["action"] == "update_peak":
+            cursor = conn.execute(
+                "UPDATE v2_positions SET trail_peak=?, updated_at=? "
+                "WHERE id=? AND status='open' AND tp_activated=1 AND trail_peak < ?",
+                (new_peak, now_iso, pos["id"], new_peak),
+            )
+            if cursor.rowcount == 0:
+                return "noop"
+            _insert_fallback_tp_event_with_ts(conn, pos, snapshot_price, new_peak, "peak", now_iso)
+            conn.commit()
+            return "peak_updated"
 
-    if decision["action"] == "update_peak":
-        cursor = trading_conn.execute(
-            "UPDATE v2_positions SET trail_peak=?, updated_at=? "
-            "WHERE id=? AND status='open' AND tp_activated=1 AND trail_peak < ?",
-            (new_peak, now_iso, pos["id"], new_peak),
-        )
-        if cursor.rowcount == 0:
-            return "noop"
-        _insert_fallback_tp_event_with_ts(
-            trading_conn, pos, snapshot_price, new_peak, "peak", now_iso
-        )
-        trading_conn.commit()
-        return "peak_updated"
-
-    return "noop"
+        return "noop"
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 async def _snapshot_fallback_sweep_impl(
-    trading_conn,
     last_rt_ts: dict[str, float],
     now_monotonic: float,
     get_snapshot_price,
 ) -> dict:
-    """Pure-ish sweep implementation — DB calls off-threaded to avoid blocking
-    the asyncio event loop under write contention (busy_timeout=10s).
+    """Pure-ish sweep implementation — DB calls off-threaded with their own connections.
 
     Returns dict with counts: activated, peaks, stale_count, errors.
     Does NOT call any external services. The real ExitMonitor wires this to
-    db_router.get_conn('trading') and a market_snapshots query.
+    a market_snapshots query. Each sync helper acquires its own connection so
+    SQLite's default check_same_thread=True is satisfied.
     """
     import asyncio as _asyncio
 
-    # Initial position query — off-thread (blocking SELECT)
-    rows = await _asyncio.to_thread(_query_open_yes_live_positions, trading_conn)
+    # Initial position query — off-thread (blocking SELECT, opens own conn)
+    rows = await _asyncio.to_thread(_query_open_yes_live_positions)
     counts = {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
 
     for row in rows:
@@ -235,14 +248,9 @@ async def _snapshot_fallback_sweep_impl(
 
             new_peak = decision["new_peak"]
 
-            # Off-thread the UPDATE+INSERT+COMMIT block
+            # Off-thread the UPDATE+INSERT+COMMIT block (opens own conn)
             outcome = await _asyncio.to_thread(
-                _apply_decision_sync,
-                trading_conn,
-                pos,
-                decision,
-                snapshot_price,
-                new_peak,
+                _apply_decision_sync, pos, decision, snapshot_price, new_peak
             )
             if outcome == "activated":
                 counts["activated"] += 1
@@ -446,7 +454,7 @@ class ExitMonitor:
 
             try:
                 # Schedule async write — don't await (on_price_update is sync, called from WS callback)
-                _asyncio.get_event_loop().create_task(
+                _asyncio.get_running_loop().create_task(
                     self._persist_last_rt_ts(token_id, self._last_realtime_update_ts[token_id])
                 )
             except RuntimeError:
@@ -653,19 +661,15 @@ class ExitMonitor:
         if not SNAPSHOT_FALLBACK_ENABLED:
             return {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
 
-        now_mono = monotonic()
-        conn = None
-        try:
-            conn = get_conn("trading")
-            return await _snapshot_fallback_sweep_impl(
-                trading_conn=conn,
-                last_rt_ts=self._last_realtime_update_ts,
-                now_monotonic=now_mono,
-                get_snapshot_price=_fetch_latest_snapshot_price,
-            )
-        finally:
-            if conn is not None:
-                conn.close()
+        from time import monotonic as _monotonic
+
+        now_mono = _monotonic()
+
+        return await _snapshot_fallback_sweep_impl(
+            last_rt_ts=self._last_realtime_update_ts,
+            now_monotonic=now_mono,
+            get_snapshot_price=_fetch_latest_snapshot_price,
+        )
 
     # ── Worker: drains queue, dispatches exit checks ───────────────
 

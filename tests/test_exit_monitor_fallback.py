@@ -7,7 +7,7 @@ import os
 import sqlite3
 import sys
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -348,12 +348,12 @@ class TestSweepActivation:
             return 0.20
 
         last_rt_ts = {"TOK_TORONTO_19C": 0.0}
-        result = await _snapshot_fallback_sweep_impl(
-            trading_conn=fallback_db,
-            last_rt_ts=last_rt_ts,
-            now_monotonic=1000.0,
-            get_snapshot_price=fake_get_snapshot,
-        )
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts=last_rt_ts,
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+            )
 
         assert result["activated"] == 1
         assert result["peaks"] == 0
@@ -385,12 +385,12 @@ class TestSweepActivation:
             return 0.20
 
         last_rt_ts = {"TOK_TORONTO_19C": 970.0}
-        result = await _snapshot_fallback_sweep_impl(
-            trading_conn=fallback_db,
-            last_rt_ts=last_rt_ts,
-            now_monotonic=1000.0,
-            get_snapshot_price=fake_get_snapshot,
-        )
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts=last_rt_ts,
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+            )
 
         assert result["activated"] == 0
         assert result["stale_count"] == 0
@@ -405,12 +405,12 @@ class TestSweepActivation:
             return 0.30
 
         last_rt_ts = {"TOK_TORONTO_19C": 0.0}
-        result = await _snapshot_fallback_sweep_impl(
-            trading_conn=fallback_db,
-            last_rt_ts=last_rt_ts,
-            now_monotonic=1000.0,
-            get_snapshot_price=fake_get_snapshot,
-        )
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts=last_rt_ts,
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+            )
 
         assert result["activated"] == 0
         assert result["peaks"] == 1
@@ -436,12 +436,12 @@ class TestSweepActivation:
             return 0.20  # below peak — would normally trigger pullback exit
 
         last_rt_ts = {"TOK_TORONTO_19C": 0.0}
-        await _snapshot_fallback_sweep_impl(
-            trading_conn=fallback_db,
-            last_rt_ts=last_rt_ts,
-            now_monotonic=1000.0,
-            get_snapshot_price=fake_get_snapshot,
-        )
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            await _snapshot_fallback_sweep_impl(
+                last_rt_ts=last_rt_ts,
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+            )
 
         n_orders = fallback_db._conn.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0]
         assert n_orders == 0  # NO SELL ORDERS PLACED
@@ -458,12 +458,12 @@ class TestSweepActivation:
             return 0.30
 
         last_rt_ts = {"TOK_TORONTO_19C": 0.0}
-        result = await _snapshot_fallback_sweep_impl(
-            trading_conn=fallback_db,
-            last_rt_ts=last_rt_ts,
-            now_monotonic=1000.0,
-            get_snapshot_price=fake_get_snapshot,
-        )
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts=last_rt_ts,
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+            )
         assert result["activated"] == 0
 
     @pytest.mark.asyncio
@@ -476,12 +476,12 @@ class TestSweepActivation:
             return 0.30
 
         last_rt_ts = {"TOK_TORONTO_19C": 0.0}
-        result = await _snapshot_fallback_sweep_impl(
-            trading_conn=fallback_db,
-            last_rt_ts=last_rt_ts,
-            now_monotonic=1000.0,
-            get_snapshot_price=fake_get_snapshot,
-        )
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts=last_rt_ts,
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+            )
         assert result["activated"] == 0
 
     @pytest.mark.asyncio
@@ -495,12 +495,12 @@ class TestSweepActivation:
             return None
 
         last_rt_ts = {"TOK_TORONTO_19C": 0.0}
-        result = await _snapshot_fallback_sweep_impl(
-            trading_conn=fallback_db,
-            last_rt_ts=last_rt_ts,
-            now_monotonic=1000.0,
-            get_snapshot_price=fake_get_snapshot,
-        )
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts=last_rt_ts,
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+            )
         assert result["activated"] == 0
 
     @pytest.mark.asyncio
@@ -519,12 +519,12 @@ class TestSweepActivation:
             return 0.30
 
         last_rt_ts = {"BAD": 0.0, "TOK_2": 0.0}
-        result = await _snapshot_fallback_sweep_impl(
-            trading_conn=fallback_db,
-            last_rt_ts=last_rt_ts,
-            now_monotonic=1000.0,
-            get_snapshot_price=fake_get_snapshot,
-        )
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts=last_rt_ts,
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+            )
         assert result["activated"] == 1
         assert result["errors"] == 1
 
@@ -633,9 +633,7 @@ class TestExitMonitorSweepWiring:
             return {"activated": 2, "peaks": 1, "stale_count": 5, "errors": 0}
 
         with patch("v2.exit_monitor._snapshot_fallback_sweep_impl", new=fake_impl):
-            with patch("v2.exit_monitor.get_conn") as mock_gc:
-                mock_gc.return_value.close = lambda: None
-                result = await em._snapshot_fallback_sweep()
+            result = await em._snapshot_fallback_sweep()
         assert result == {"activated": 2, "peaks": 1, "stale_count": 5, "errors": 0}
 
     @pytest.mark.asyncio
@@ -804,3 +802,37 @@ class TestFetchSnapshotPriceBoundaryBuckets:
         with patch("v2.exit_monitor.get_conn", return_value=market_db_with_snapshots):
             price = await _fetch_latest_snapshot_price("Paris", "2026-04-27", "≥23°C")
         assert price == 0.31
+
+
+class TestOnPriceUpdateRedisIntegration:
+    """on_price_update must schedule a Redis HSET task in async context."""
+
+    @pytest.mark.asyncio
+    async def test_on_price_update_schedules_redis_write(self):
+        """When called inside a running loop, on_price_update creates a task that writes to Redis."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        from v2.exit_monitor import LAST_RT_TS_REDIS_KEY, ExitMonitor
+
+        pm = MagicMock()
+        fake_redis = MagicMock()
+        fake_redis.hset = AsyncMock(return_value=1)
+        em = ExitMonitor(position_manager=pm, mode="live", redis=fake_redis)
+        em._token_index["TOK_INTEGRATION"] = []  # mark as tracked
+
+        em.on_price_update("TOK_INTEGRATION", best_bid=0.04, best_ask=0.05)
+
+        # Yield to the event loop so the scheduled task runs
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # second yield in case the task is multi-step
+
+        # Verify hset was called with the correct key + token_id
+        fake_redis.hset.assert_called_once()
+        call_args = fake_redis.hset.call_args
+        assert call_args.args[0] == LAST_RT_TS_REDIS_KEY
+        assert call_args.args[1] == "TOK_INTEGRATION"
+        # ts is a string of a float
+        ts_str = call_args.args[2]
+        assert isinstance(ts_str, str)
+        assert float(ts_str) > 0

@@ -7,6 +7,7 @@ Spec: docs/superpowers/specs/2026-04-27-yes-tp-snapshot-fallback-design.md
 import os
 import sqlite3
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -72,12 +73,12 @@ async def test_fallback_then_realtime_takeover(trading_db):
         return 0.20
 
     last_rt_ts = {"TOK_T19": 0.0}
-    result = await _snapshot_fallback_sweep_impl(
-        trading_conn=trading_db,
-        last_rt_ts=last_rt_ts,
-        now_monotonic=1000.0,
-        get_snapshot_price=snapshot_at_020,
-    )
+    with patch("v2.exit_monitor.get_conn", return_value=trading_db):
+        result = await _snapshot_fallback_sweep_impl(
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=snapshot_at_020,
+        )
     assert result["activated"] == 1
 
     # DB now reflects activated state
@@ -89,12 +90,12 @@ async def test_fallback_then_realtime_takeover(trading_db):
 
     # Phase 2: WS recovers. last_rt_ts updates → next sweep skips this token.
     last_rt_ts["TOK_T19"] = 999.0  # 1s ago
-    result2 = await _snapshot_fallback_sweep_impl(
-        trading_conn=trading_db,
-        last_rt_ts=last_rt_ts,
-        now_monotonic=1000.0,
-        get_snapshot_price=snapshot_at_020,
-    )
+    with patch("v2.exit_monitor.get_conn", return_value=trading_db):
+        result2 = await _snapshot_fallback_sweep_impl(
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=snapshot_at_020,
+        )
     assert result2["activated"] == 0  # already activated; not stale anymore
     assert result2["stale_count"] == 0
 
@@ -125,12 +126,12 @@ async def test_no_double_emit_when_realtime_already_activated(trading_db):
         return 0.20
 
     last_rt_ts = {"TOK_T19": 0.0}
-    result = await _snapshot_fallback_sweep_impl(
-        trading_conn=trading_db,
-        last_rt_ts=last_rt_ts,
-        now_monotonic=1000.0,
-        get_snapshot_price=snapshot,
-    )
+    with patch("v2.exit_monitor.get_conn", return_value=trading_db):
+        result = await _snapshot_fallback_sweep_impl(
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=snapshot,
+        )
 
     assert result["activated"] == 0  # already activated; no double-emit
     assert result["peaks"] == 0  # peak not improved
