@@ -384,17 +384,36 @@ class TestPassiveLimitNameOverride:
         algo = PassiveLimit()
         assert algo.timeout_s == PASSIVE_LIMIT_TIMEOUT_S
 
-    def test_yes_lotto_override_is_still_passive_limit_instance(self):
-        """OMS uses isinstance(algo, PassiveLimit) for single-order routing.
+    def test_yes_lotto_name_in_oms_single_order_tuple(self):
+        """Catch drift between PassiveLimit overrides and the OMS single-order guard.
 
-        The override-named instance must still pass that check so YES lotto
-        orders get Story 9 hash tracking + reconciliation (v2/oms.py:1226).
+        v2/oms.py:~1226 has a tuple `("passive_limit", "passive_limit_yes_lotto")`
+        that gates Story 9 hash tracking + reconciliation. If a new PassiveLimit
+        name override is added in v2/execution.py without updating that tuple,
+        the new variant silently loses Story 9 protection. This test re-reads
+        the OMS source line and asserts our YES lotto name is present.
         """
-        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit
+        import re
+        from pathlib import Path
 
-        algo = PassiveLimit(name_override=YES_LOTTO_PASSIVE_ALGO_NAME)
-        assert isinstance(algo, PassiveLimit)
-        assert algo.name == "passive_limit_yes_lotto"
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME
+
+        oms_src = Path(__file__).parent.parent.joinpath("v2", "oms.py").read_text()
+        # Find the is_single_order_algo assignment line (anchored to the variable name)
+        match = re.search(
+            r"is_single_order_algo\s*=\s*algo\.name\s+in\s+\(([^)]+)\)",
+            oms_src,
+        )
+        assert match, "could not find is_single_order_algo tuple in v2/oms.py"
+        tuple_contents = match.group(1)
+        assert YES_LOTTO_PASSIVE_ALGO_NAME in tuple_contents, (
+            f"v2/oms.py is_single_order_algo tuple missing {YES_LOTTO_PASSIVE_ALGO_NAME!r}: "
+            f"{tuple_contents}"
+        )
+        # Defense check: default PassiveLimit name must also still be there
+        assert "passive_limit" in tuple_contents, (
+            "v2/oms.py is_single_order_algo tuple missing default 'passive_limit'"
+        )
 
     def test_class_attribute_name_falls_back_to_default(self):
         """PassiveLimit.name (class access) returns default for introspection.

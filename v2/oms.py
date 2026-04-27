@@ -1223,7 +1223,11 @@ class OMS:
             # Multi-step algos (IcebergOrder, LimitWithEscalation) fall back to
             # the wrapper path via algo.execute(exchange=self.exchange) — hash
             # tracking is out of scope for those (Story 9 note).
-            is_single_order_algo = algo.name in ("passive_limit",)
+            # Both default PassiveLimit and YES lotto override (Task 4) are single-order algos.
+            # Tuple must be kept in sync with PassiveLimit name overrides defined in v2/execution.py
+            # (e.g., YES_LOTTO_PASSIVE_ALGO_NAME). Drift is caught by the regression test in
+            # tests/test_execution_yes_lotto.py::test_yes_lotto_name_in_oms_single_order_tuple.
+            is_single_order_algo = algo.name in ("passive_limit", "passive_limit_yes_lotto")
 
             if is_single_order_algo:
                 # Step 1: algo computes target price (no CLOB call)
