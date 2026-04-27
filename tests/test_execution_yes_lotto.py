@@ -677,3 +677,25 @@ class TestSelectAlgoYesLottoRouting:
                 }
             )
         assert isinstance(algo, IcebergOrder)
+
+    def test_yes_lotto_mode_defaults_to_live_when_absent(self, in_memory_trading_db):
+        """When `mode` key is absent from the order dict, select_algo defaults it to 'live'.
+
+        Verified via behavior: with no live YES lotto open (kill inactive in live),
+        a YES lotto order with no `mode` key still routes to the YES lotto branch.
+        """
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.04,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    # no "mode" key — should default to "live"
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, PassiveLimit)
+        assert algo.name == YES_LOTTO_PASSIVE_ALGO_NAME

@@ -10,8 +10,15 @@ Selection (post-fee update 2026-03-31):
   AggressiveTaker DISABLED — never cross the spread (fee destroys edge).
   LimitWithEscalation still available but escalation capped at mid (not ask).
 
-  size > $200            → IcebergOrder (passive chunks, not aggressive)
-  all other              → PassiveLimit (post at signal price, wait for fill)
+Routing priority (first match wins):
+  size > $200                                     → IcebergOrder
+  YES + price < $0.10 (kill inactive)             → PassiveLimit (900s, "passive_limit_yes_lotto") — spec 2026-04-27
+  book_slippage > 10%                             → PassiveLimit (passive-wide)
+  book_slippage 4-10%                             → PassiveLimit
+  book_slippage 2-4%                              → LimitWithEscalation
+  book_slippage <= 2%                             → LimitWithEscalation
+  no book data + edge > 5%                        → LimitWithEscalation
+  no book data + edge <= 5%                       → PassiveLimit (default)
 
 All prices rounded to tick size before submission.
 """
@@ -580,10 +587,20 @@ def walk_book(ask_levels: dict[float, float], size_usd: float, side: str = "BUY"
 
 
 def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlgo:
-    """Select execution algorithm based on book slippage first, then edge.
+    """Select execution algorithm: iceberg by size, YES lotto by side+price, then slippage, then edge.
 
     Slippage determines HOW to execute (market microstructure).
     Edge determines WHAT to trade (signal quality).
+
+    Priority (first match wins):
+      size > $200                                 → IcebergOrder
+      YES + price < $0.10 (kill inactive)         → PassiveLimit (900s, "passive_limit_yes_lotto")
+      book_slippage > 10%                         → PassiveLimit (passive-wide)
+      book_slippage 4-10%                         → PassiveLimit
+      book_slippage 2-4%                          → LimitWithEscalation
+      book_slippage <= 2%                         → LimitWithEscalation
+      no book data + edge > 5%                    → LimitWithEscalation
+      no book data + edge <= 5%                   → PassiveLimit (default)
 
     Args:
         order: dict with edge, size_usd, bid, ask
@@ -625,10 +642,10 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
             # maker opportunities (H17).
             log.info(
                 "ALGO passive-wide (slippage %.1f%% > %.0f%%): %s %s",
-                order.get("city"),
-                order.get("bucket"),
                 book_slippage * 100,
                 SLIPPAGE_PASSIVE * 100,
+                order.get("city"),
+                order.get("bucket"),
             )
             return PassiveLimit()
 
