@@ -594,9 +594,28 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
     """
     size = order.get("size_usd", 0)
 
-    # Size-triggered: large orders use iceberg regardless
+    # Size-triggered: large orders use iceberg regardless (preserves existing behavior)
     if size > ICEBERG_TRIGGER_USD:
         return IcebergOrder()
+
+    # YES lotto branch (spec 2026-04-27): YES + price < $0.10 routes to PassiveLimit
+    # so the empty-book fallback (signal price) lets the order land in the book
+    # instead of skipping. Hard kill auto-disables this branch in live mode if
+    # open count > 30 or open USD > $300; dry mode is unaffected by the kill.
+    mode = order.get("mode", "live")
+    if _is_yes_lotto(order) and not _yes_lotto_kill_active(mode=mode):
+        log.info(
+            "ALGO yes_lotto_passive: %s %s @ %.3f edge=%.3f mode=%s",
+            order.get("city"),
+            order.get("bucket"),
+            order.get("price"),
+            order.get("edge", 0),
+            mode,
+        )
+        return PassiveLimit(
+            timeout_s=YES_LOTTO_PASSIVE_TIMEOUT_S,
+            name_override=YES_LOTTO_PASSIVE_ALGO_NAME,
+        )
 
     # Slippage-first routing: check book slippage before edge
     if book_slippage is not None and book_slippage > 0:

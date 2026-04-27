@@ -560,3 +560,120 @@ class TestPassiveLimitYesLottoCap:
             result = await algo.execute(exchange=None, order=order, bid=0.25, ask=0.32)
 
         assert result.get("skip_reason") != "yes_lotto_per_city_cap"
+
+
+class TestSelectAlgoYesLottoRouting:
+    """select_algo routes YES lotto to PassiveLimit with override + 900s timeout."""
+
+    def test_yes_lotto_low_price_routes_passive(self, in_memory_trading_db):
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.04,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, PassiveLimit)
+        assert algo.name == YES_LOTTO_PASSIVE_ALGO_NAME
+        assert algo.timeout_s == 900
+
+    def test_yes_lotto_high_edge_still_passive(self, in_memory_trading_db):
+        """Edge 20% — would normally be LimitWithEscalation (edge>5%), but YES lotto branch wins first."""
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.04,
+                    "size_usd": 10,
+                    "edge": 0.20,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, PassiveLimit)
+        assert algo.name == YES_LOTTO_PASSIVE_ALGO_NAME
+
+    def test_yes_lotto_with_book_slippage_still_routes_yes_lotto(self, in_memory_trading_db):
+        """Even when book_slippage is provided, YES lotto branch fires first."""
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.04,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                },
+                book_slippage=0.05,
+            )
+        assert isinstance(algo, PassiveLimit)
+        assert algo.name == YES_LOTTO_PASSIVE_ALGO_NAME
+
+    def test_yes_lotto_kill_active_falls_through(self, in_memory_trading_db):
+        """Kill switch active → routing falls through to existing rules (LimitWithEscalation for edge>5%)."""
+        from v2.execution import LimitWithEscalation, select_algo
+
+        # Seed 31 open live YES lotto → kill triggers
+        for i in range(31):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=5)
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.04,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        # Falls back to existing routing — edge 0.08 > 0.05 → LimitWithEscalation
+        assert isinstance(algo, LimitWithEscalation)
+
+    def test_yes_lotto_dry_unaffected_by_live_kill(self, in_memory_trading_db):
+        """Even when live kill is active, dry mode still routes YES lotto to PassiveLimit."""
+        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
+
+        for i in range(31):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=5)
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.04,
+                    "size_usd": 10,
+                    "edge": 0.08,
+                    "mode": "dry",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, PassiveLimit)
+        assert algo.name == YES_LOTTO_PASSIVE_ALGO_NAME
+
+    def test_iceberg_still_fires_for_large_yes_lotto(self, in_memory_trading_db):
+        """Size > $200 → IcebergOrder takes precedence over YES lotto branch."""
+        from v2.execution import IcebergOrder, select_algo
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            algo = select_algo(
+                {
+                    "side": "YES",
+                    "price": 0.04,
+                    "size_usd": 300,
+                    "edge": 0.08,
+                    "mode": "live",
+                    "city": "Toronto",
+                }
+            )
+        assert isinstance(algo, IcebergOrder)
