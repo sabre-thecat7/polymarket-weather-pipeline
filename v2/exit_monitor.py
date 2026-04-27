@@ -41,6 +41,30 @@ SPREAD_GUARD = 0.20  # Skip prices with bid-ask spread > 20¢
 STATS_LOG_INTERVAL = 300  # Log stats every 5 min
 GUARD_COUNTER_FLUSH_INTERVAL = 60  # Persist guard counters every minute
 
+# ── Snapshot fallback (spec 2026-04-27) ───────────────────────────
+# When a position's realtime WS update is stale > 10 min, run a parallel
+# activation path using market_snapshots mid price. Activation only — the
+# fallback never places SELL orders. When WS recovers, realtime takes over.
+SNAPSHOT_FALLBACK_STALE_THRESHOLD_S = 600  # 10 min
+SNAPSHOT_FALLBACK_ENABLED = True  # kill switch for emergencies
+SNAPSHOT_FALLBACK_TRIGGER_SOURCE = "snapshot_fallback"
+SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S = 600  # don't use snapshots older than 10 min
+
+
+def _is_stale_for_fallback(last_rt_ts: float | None, now_monotonic: float) -> bool:
+    """True if the last realtime update for this token is stale beyond threshold.
+
+    Defensive: missing timestamp (never seen) is treated as stale so a fresh
+    position on a quiet token gets fallback coverage immediately. Clock skew
+    (last_rt_ts > now) is treated as not stale to avoid spurious fallbacks.
+    """
+    if last_rt_ts is None:
+        return True
+    age = now_monotonic - last_rt_ts
+    if age < 0:
+        return False
+    return age > SNAPSHOT_FALLBACK_STALE_THRESHOLD_S
+
 
 @dataclass(frozen=True)
 class PositionSnapshot:
