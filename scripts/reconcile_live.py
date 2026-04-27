@@ -289,13 +289,115 @@ def reconcile_fills(fix: bool = False):
         print("\nRun with --fix-fills to apply corrections.")
 
 
+def reconcile_api_shares(fix: bool = False):
+    """Cross-reference v2_positions.shares against Data API position.size.
+
+    The CLOB order endpoint returns "empty" for consumed orders, so --fills
+    can miss share-count mismatches.  The Data API reports actual on-chain
+    holdings and is always authoritative.
+
+    When multiple DB positions share one condition_id, the comparison is
+    aggregate (SUM of DB shares vs API size).  Fixes are applied by scaling
+    each position proportionally so the total matches the API.
+
+    Bug pattern (Toronto 18C, Apr 22): fill monitor recorded 68.7 shares
+    from CLOB size_matched, but actual on-chain position was 8.7 shares.
+    """
+    api = DataAPIClient()
+    conn = get_conn("trading")
+    conn.row_factory = __import__("sqlite3").Row
+
+    db_rows = conn.execute("""
+        SELECT p.id AS pos_id, p.shares AS db_shares, p.cost_basis, p.entry_price,
+               p.city, p.bucket, p.side, o.condition_id, o.id AS order_id
+        FROM v2_positions p
+        JOIN v2_orders o ON o.id = p.order_id
+        WHERE p.mode = 'live' AND p.status = 'open' AND o.condition_id IS NOT NULL
+    """).fetchall()
+
+    api_positions = api.get_positions()
+    api_by_cid: dict[str, dict] = {}
+    for p in api_positions:
+        cid = p.get("conditionId", "")
+        if cid and float(p.get("size", 0)) > 0:
+            api_by_cid[cid] = p
+
+    # Group DB positions by condition_id
+    from collections import defaultdict
+
+    cid_groups: dict[str, list[dict]] = defaultdict(list)
+    for row in db_rows:
+        cid = row["condition_id"]
+        if cid in api_by_cid:
+            cid_groups[cid].append(dict(row))
+
+    discrepancies = []
+
+    for cid, positions in sorted(cid_groups.items()):
+        api_size = float(api_by_cid[cid].get("size", 0))
+        db_total = sum(p["db_shares"] for p in positions)
+        label = f"{positions[0]['city']} {positions[0]['bucket']} {positions[0]['side']}"
+
+        if abs(api_size - db_total) > 0.5:
+            discrepancies.append(
+                {
+                    "condition_id": cid,
+                    "positions": positions,
+                    "db_total": db_total,
+                    "api_size": api_size,
+                    "label": label,
+                }
+            )
+            print(
+                f"MISMATCH: {label} "
+                f"DB={db_total:.1f} ({len(positions)} pos) API={api_size:.1f} "
+                f"(Δ={api_size - db_total:+.1f})"
+            )
+        else:
+            print(f"  OK: {label} DB={db_total:.1f} API={api_size:.1f}")
+
+    print(
+        f"\nChecked: {len(cid_groups)} condition_ids ({sum(len(v) for v in cid_groups.values())} positions)"
+    )
+    print(f"Discrepancies: {len(discrepancies)}")
+
+    if fix and discrepancies:
+        for d in discrepancies:
+            scale = d["api_size"] / d["db_total"] if d["db_total"] > 0 else 0
+            for p in d["positions"]:
+                new_shares = p["db_shares"] * scale
+                new_cost = new_shares * p["entry_price"]
+                conn.execute(
+                    "UPDATE v2_positions SET shares = ?, cost_basis = ? WHERE id = ?",
+                    [new_shares, new_cost, p["pos_id"]],
+                )
+                conn.execute(
+                    "UPDATE v2_orders SET shares = ?, size_usd = ? WHERE id = ?",
+                    [new_shares, new_cost, p["order_id"]],
+                )
+            print(
+                f"FIXED: {d['label']} → {d['api_size']:.1f} shares "
+                f"(scale {scale:.3f} across {len(d['positions'])} positions)"
+            )
+        conn.commit()
+        print(f"\n{len(discrepancies)} condition_ids corrected.")
+    elif discrepancies:
+        print("\nRun with --fix-api to apply corrections.")
+
+    conn.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--fix", action="store_true", help="Create missing positions")
     parser.add_argument("--fills", action="store_true", help="Check share counts vs CLOB")
     parser.add_argument("--fix-fills", action="store_true", help="Fix wrong share counts")
+    parser.add_argument("--api-check", action="store_true", help="Check shares vs Data API")
+    parser.add_argument("--fix-api", action="store_true", help="Fix shares from Data API")
     args = parser.parse_args()
-    if args.fills or args.fix_fills:
+    if args.api_check or args.fix_api:
+        reconcile_api_shares(fix=args.fix_api)
+    elif args.fills or args.fix_fills:
         reconcile_fills(fix=args.fix_fills)
     else:
         reconcile(fix=args.fix)
