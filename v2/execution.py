@@ -144,6 +144,29 @@ class LimitWithEscalation(ExecutionAlgo):
         self.timeout_s = timeout_s
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
+        # Empty book in LIVE mode — no live quotes means no counterparty,
+        # CLOB will reject. Skip rather than burn latency on a guaranteed-
+        # failure order. Dry mode still simulates via walk_book using the
+        # signal price, so this check is live-only.
+        if exchange is not None and bid <= 0 and ask <= 0:
+            log.info(
+                "ALGO %s: skipping %s %s — empty book (bid=%.3f ask=%.3f)",
+                self.name,
+                order.get("city"),
+                order.get("bucket"),
+                bid,
+                ask,
+            )
+            return {
+                "algo": self.name,
+                "target_price": 0,
+                "chunks": 0,
+                "skipped": True,
+                "skip_reason": "empty_book",
+                "clob_response": None,
+                "clob_responses": [],
+            }
+
         if bid > 0 and ask > 0:
             mid = round_to_tick((bid + ask) / 2)
         else:

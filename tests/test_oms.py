@@ -958,13 +958,19 @@ class TestLiveOrderSkipHandling:
         }
 
         with patch("v2.execution.select_algo", return_value=DummyPassiveAlgo()):
-            with patch.object(oms, "_update_order_status") as mock_update_status:
+            with (
+                patch.object(oms, "_update_order_status") as mock_update_status,
+                patch.object(oms, "_mark_order_rejected") as mock_mark_rejected,
+            ):
                 await oms._place_live_order(order)
 
         exchange.create_signed_order.assert_not_called()
         exchange.post_signed_order.assert_not_called()
         mock_update_status.assert_any_call(order["id"], OrderState.SENT)
-        mock_update_status.assert_any_call(order["id"], OrderState.REJECTED)
+        mock_mark_rejected.assert_called_once()
+        rejected_id, rejected_reason = mock_mark_rejected.call_args[0]
+        assert rejected_id == order["id"]
+        assert "algo_skip" in rejected_reason
         assert order["status"] == OrderState.REJECTED.value
 
 
@@ -1133,6 +1139,7 @@ class TestPrePostOrderIdentity:
                     return_value=False,
                 ) as mock_persist,
                 patch.object(oms, "_update_order_status") as mock_update_status,
+                patch.object(oms, "_mark_order_rejected") as mock_mark_rejected,
                 patch.object(oms, "_update_order_acked"),
                 patch.object(oms, "_validate_order_hash"),
             ):
@@ -1141,7 +1148,7 @@ class TestPrePostOrderIdentity:
         mock_persist.assert_called_once_with(903, "0xprepost124", 0.41, 24.3902439024)
         exchange.post_signed_order.assert_not_awaited()
         mock_update_status.assert_any_call(903, OrderState.SENT)
-        mock_update_status.assert_any_call(903, OrderState.REJECTED)
+        mock_mark_rejected.assert_called_once_with(903, "persist_identity_failed")
         assert order["status"] == OrderState.REJECTED.value
         assert "order_hash" not in order
         assert "posted_price" not in order

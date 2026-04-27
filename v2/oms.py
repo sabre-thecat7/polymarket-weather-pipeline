@@ -993,6 +993,7 @@ class OMS:
 
         if algo is None:
             # Slippage too high (>10%) — skip this trade
+            reason = f"slippage_too_high: {(book_slippage or 0) * 100:.1f}%"
             log.info(
                 "Dry order skipped (slippage %.1f%%): %s %s %s",
                 (book_slippage or 0) * 100,
@@ -1001,7 +1002,7 @@ class OMS:
                 order["side"],
             )
             order["status"] = OrderState.REJECTED.value
-            await asyncio.to_thread(self._update_order_status, order_id, OrderState.REJECTED)
+            await asyncio.to_thread(self._mark_order_rejected, order_id, reason)
             return
 
         # Run algo in dry mode (exchange=None → no CLOB call, just compute price)
@@ -1016,15 +1017,18 @@ class OMS:
 
         # Check if algo skipped (e.g., PassiveLimit queue too deep)
         if exec_result.get("skipped"):
+            skip_reason = exec_result.get("skip_reason", "algo_skip")
             log.info(
                 "Dry order skipped by algo: %s %s %s — %s",
                 order["city"],
                 order["bucket"],
                 algo.name,
-                exec_result.get("skip_reason", "unknown"),
+                skip_reason,
             )
             order["status"] = OrderState.REJECTED.value
-            await asyncio.to_thread(self._update_order_status, order_id, OrderState.REJECTED)
+            await asyncio.to_thread(
+                self._mark_order_rejected, order_id, f"algo_skip: {skip_reason}"
+            )
             return
 
         # Use algo's target price for the fill
@@ -1172,7 +1176,7 @@ class OMS:
 
         if self.exchange is None:
             log.error("Live mode but no Exchange adapter — order %d rejected", order["id"])
-            await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+            await asyncio.to_thread(self._mark_order_rejected, order["id"], "no_exchange_adapter")
             order["status"] = OrderState.REJECTED.value
             return
 
@@ -1193,7 +1197,8 @@ class OMS:
             if algo is None:
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
-                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                reason = f"slippage_too_high: {(book_slippage or 0) * 100:.1f}%"
+                await asyncio.to_thread(self._mark_order_rejected, order["id"], reason)
                 log.warning(
                     "Live order skipped (slippage %.1f%%): %s %s",
                     (book_slippage or 0) * 100,
@@ -1230,14 +1235,15 @@ class OMS:
                     book_depth=book_depth,
                 )
                 if exec_result.get("skipped"):
+                    skip_reason = exec_result.get("skip_reason", "algo_skip")
                     transition(OrderState.SENT, OrderState.REJECTED)
                     order["status"] = OrderState.REJECTED.value
                     await asyncio.to_thread(
-                        self._update_order_status, order["id"], OrderState.REJECTED
+                        self._mark_order_rejected, order["id"], f"algo_skip: {skip_reason}"
                     )
                     log.warning(
                         "Live order skipped (%s): %s %s",
-                        exec_result.get("skip_reason", "algo_skip"),
+                        skip_reason,
                         order["city"],
                         order["bucket"],
                     )
@@ -1256,7 +1262,7 @@ class OMS:
                     transition(OrderState.SENT, OrderState.REJECTED)
                     order["status"] = OrderState.REJECTED.value
                     await asyncio.to_thread(
-                        self._update_order_status, order["id"], OrderState.REJECTED
+                        self._mark_order_rejected, order["id"], "create_signed_order_failed"
                     )
                     log.warning("Live order create failed: %s %s", order["city"], order["bucket"])
                     return
@@ -1273,7 +1279,7 @@ class OMS:
                     transition(OrderState.SENT, OrderState.REJECTED)
                     order["status"] = OrderState.REJECTED.value
                     await asyncio.to_thread(
-                        self._update_order_status, order["id"], OrderState.REJECTED
+                        self._mark_order_rejected, order["id"], "persist_identity_failed"
                     )
                     log.error(
                         "Live order rejected before post: failed to persist pre-post identity for %s %s",
@@ -1303,6 +1309,22 @@ class OMS:
                     ask=ask,
                     book_depth=book_depth,
                 )
+                # Pre-exchange skip (e.g., empty book) — propagates skip_reason
+                if exec_result.get("skipped"):
+                    skip_reason = exec_result.get("skip_reason", "algo_skip")
+                    transition(OrderState.SENT, OrderState.REJECTED)
+                    order["status"] = OrderState.REJECTED.value
+                    await asyncio.to_thread(
+                        self._mark_order_rejected, order["id"], f"algo_skip: {skip_reason}"
+                    )
+                    log.warning(
+                        "Live order skipped (%s): %s %s algo=%s",
+                        skip_reason,
+                        order["city"],
+                        order["bucket"],
+                        algo.name,
+                    )
+                    return
                 clob_response = exec_result.get("clob_response")
                 # M8: IcebergOrder partial success
                 responses = exec_result.get("clob_responses", [])
@@ -1351,7 +1373,7 @@ class OMS:
             else:
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
-                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                await asyncio.to_thread(self._mark_order_rejected, order["id"], "clob_no_response")
                 log.warning("Live order rejected: algo=%s resp=%s", algo.name, clob_response)
 
         except Exception:
@@ -1366,13 +1388,15 @@ class OMS:
                 log.exception("Failed to place live order %d", order["id"])
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
-                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                await asyncio.to_thread(
+                    self._mark_order_rejected, order["id"], "place_order_exception"
+                )
 
     async def _place_live_exit_order(self, order: dict):
         """Place a tracked SELL order for a live position exit."""
         if self.exchange is None:
             log.error("Live exit but no Exchange adapter — order %d rejected", order["id"])
-            await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+            await asyncio.to_thread(self._mark_order_rejected, order["id"], "no_exchange_adapter")
             order["status"] = OrderState.REJECTED.value
             return
 
@@ -1390,7 +1414,9 @@ class OMS:
             if created is None:
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
-                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                await asyncio.to_thread(
+                    self._mark_order_rejected, order["id"], "create_signed_order_failed"
+                )
                 log.warning(
                     "Live exit order create failed: pos=%s %s %s",
                     order.get("source_position_id"),
@@ -1409,7 +1435,9 @@ class OMS:
             if not persisted_identity:
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
-                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                await asyncio.to_thread(
+                    self._mark_order_rejected, order["id"], "persist_identity_failed"
+                )
                 log.error(
                     "Live exit order rejected before post: failed to persist identity for pos=%s",
                     order.get("source_position_id"),
@@ -1459,7 +1487,7 @@ class OMS:
             else:
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
-                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                await asyncio.to_thread(self._mark_order_rejected, order["id"], "clob_no_response")
                 log.warning(
                     "Live exit order rejected: pos=%s resp=%s",
                     order.get("source_position_id"),
@@ -1476,7 +1504,9 @@ class OMS:
                 log.exception("Failed to place live exit order %d", order["id"])
                 transition(OrderState.SENT, OrderState.REJECTED)
                 order["status"] = OrderState.REJECTED.value
-                await asyncio.to_thread(self._update_order_status, order["id"], OrderState.REJECTED)
+                await asyncio.to_thread(
+                    self._mark_order_rejected, order["id"], "place_order_exception"
+                )
 
     def _validate_order_hash(self, order_hash: str, clob_order_id: str, order_id: int):
         """Story 9: compare pre-computed hash against CLOB response orderID.
@@ -1597,6 +1627,23 @@ class OMS:
             conn.commit()
         except Exception:
             log.exception("Failed to update order %d status to %s", order_id, new_status.value)
+        finally:
+            if conn:
+                conn.close()
+
+    def _mark_order_rejected(self, order_id: int, reason: str):
+        """Update order to rejected with reason. Fire-and-forget."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "UPDATE v2_orders SET status = 'rejected', reject_reason = ?, updated_at = ? WHERE id = ?",
+                [reason, datetime.now(timezone.utc).isoformat(), order_id],
+            )
+            conn.commit()
+        except Exception:
+            log.exception("Failed to mark order %d rejected (reason=%s)", order_id, reason)
         finally:
             if conn:
                 conn.close()
