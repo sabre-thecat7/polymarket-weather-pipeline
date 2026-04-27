@@ -581,6 +581,26 @@ def _check_yes_lotto_warnings(metrics: dict) -> None:
         )
 
 
+def _check_exit_fallback_warnings(metrics: dict) -> None:
+    """Emit EXIT_FALLBACK_WARN log lines for tripped fallback thresholds.
+
+    Two checks:
+      - stale_yes_positions: count > 5 (WS health degraded)
+      - persistent_stale: any single token stale > 60 min (real outage)
+    """
+    if metrics.get("exit_stale_token_count", 0) > 5:
+        log.warning(
+            "EXIT_FALLBACK_WARN: stale_yes_positions count=%d max_age=%dmin",
+            metrics["exit_stale_token_count"],
+            metrics.get("exit_stale_token_max_age_min", 0),
+        )
+    if metrics.get("exit_stale_token_max_age_min", 0) > 60:
+        log.warning(
+            "EXIT_FALLBACK_WARN: persistent_stale max_age=%dmin (likely real WS outage)",
+            metrics["exit_stale_token_max_age_min"],
+        )
+
+
 def _yes_lotto_kill_active_metric() -> int:
     """Compute kill switch state as 0/1 — separate to defer the import."""
     try:
@@ -778,7 +798,11 @@ def _collect_db_metrics(now: datetime) -> dict:
 
         # ── Exit fallback telemetry (spec 2026-04-26 — Task 8) ──
         try:
-            m.update(_compute_exit_fallback_metrics())
+            exit_fallback = _compute_exit_fallback_metrics()
+            m.update(exit_fallback)
+            _check_exit_fallback_warnings(
+                exit_fallback
+            )  # Task 9 — soft warnings on fallback thresholds
         except Exception:
             log.debug("OPS: exit_fallback metrics collection skipped", exc_info=True)
 

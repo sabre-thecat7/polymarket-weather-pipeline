@@ -474,3 +474,47 @@ def test_exit_stale_token_metrics_zero_when_no_positions(tmp_path):
     assert metrics["exit_stale_token_count"] == 0
     assert metrics["exit_stale_token_max_age_min"] == 0
     raw.close()
+
+
+def test_warn_stale_yes_positions_fires_above_5(caplog):
+    """exit_stale_token_count > 5 → log warning."""
+    from v2.ops_monitor import _check_exit_fallback_warnings
+
+    metrics = {
+        "exit_stale_token_count": 6,
+        "exit_stale_token_max_age_min": 30,
+        "exit_fallback_activations_1h": 0,
+        "exit_fallback_peaks_1h": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_exit_fallback_warnings(metrics)
+    assert any("EXIT_FALLBACK_WARN" in m and "stale_yes_positions" in m for m in caplog.messages)
+
+
+def test_warn_persistent_stale_fires_above_60min(caplog):
+    """max_age_min > 60 → persistent_stale warning."""
+    from v2.ops_monitor import _check_exit_fallback_warnings
+
+    metrics = {
+        "exit_stale_token_count": 1,
+        "exit_stale_token_max_age_min": 90,
+        "exit_fallback_activations_1h": 0,
+        "exit_fallback_peaks_1h": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_exit_fallback_warnings(metrics)
+    assert any("EXIT_FALLBACK_WARN" in m and "persistent_stale" in m for m in caplog.messages)
+
+
+def test_no_exit_fallback_warnings_when_healthy(caplog):
+    from v2.ops_monitor import _check_exit_fallback_warnings
+
+    metrics = {
+        "exit_stale_token_count": 2,
+        "exit_stale_token_max_age_min": 15,
+        "exit_fallback_activations_1h": 1,
+        "exit_fallback_peaks_1h": 3,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_exit_fallback_warnings(metrics)
+    assert not any("EXIT_FALLBACK_WARN" in m for m in caplog.messages)
