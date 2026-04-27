@@ -1,5 +1,6 @@
 """ops_monitor YES lotto metrics tests."""
 
+import logging
 import os
 import sqlite3
 import sys
@@ -208,3 +209,164 @@ def test_yes_lotto_pnl_7d_aggregates_closed(tmp_path):
         metrics = _compute_yes_lotto_metrics()
     assert metrics["yes_lotto_pnl_7d"] == 30.0
     raw.close()
+
+
+# ── Task 10: YES_LOTTO_WARN soft-warning tests ────────────────────
+
+
+def test_warn_count_high_fires_above_20(caplog):
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 21,
+        "yes_lotto_open_usd": 0,
+        "yes_lotto_per_city_max": 0,
+        "yes_lotto_cap_skips_1h": 0,
+        "yes_lotto_posts_1h": 0,
+        "yes_lotto_cancels_1h": 0,
+        "yes_lotto_pnl_7d": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert any("YES_LOTTO_WARN" in msg and "lotto_count_high" in msg for msg in caplog.messages)
+
+
+def test_warn_count_does_not_fire_at_20(caplog):
+    """Boundary: count == 20 (the threshold value) → no warning (strict >)."""
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 20,
+        "yes_lotto_open_usd": 0,
+        "yes_lotto_per_city_max": 0,
+        "yes_lotto_cap_skips_1h": 0,
+        "yes_lotto_posts_1h": 0,
+        "yes_lotto_cancels_1h": 0,
+        "yes_lotto_pnl_7d": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert not any("lotto_count_high" in msg for msg in caplog.messages)
+
+
+def test_warn_exposure_high_fires_above_150(caplog):
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 0,
+        "yes_lotto_open_usd": 200.0,
+        "yes_lotto_per_city_max": 0,
+        "yes_lotto_cap_skips_1h": 0,
+        "yes_lotto_posts_1h": 0,
+        "yes_lotto_cancels_1h": 0,
+        "yes_lotto_pnl_7d": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert any("YES_LOTTO_WARN" in msg and "lotto_exposure_high" in msg for msg in caplog.messages)
+
+
+def test_warn_per_city_high_fires_at_3(caplog):
+    """Per-city >= 3 (cap value) — fire warning since cap is being hit."""
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 0,
+        "yes_lotto_open_usd": 0,
+        "yes_lotto_per_city_max": 3,
+        "yes_lotto_cap_skips_1h": 0,
+        "yes_lotto_posts_1h": 0,
+        "yes_lotto_cancels_1h": 0,
+        "yes_lotto_pnl_7d": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert any("lotto_per_city_high" in msg for msg in caplog.messages)
+
+
+def test_warn_cap_skips_burst_above_5(caplog):
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 0,
+        "yes_lotto_open_usd": 0,
+        "yes_lotto_per_city_max": 0,
+        "yes_lotto_cap_skips_1h": 6,
+        "yes_lotto_posts_1h": 0,
+        "yes_lotto_cancels_1h": 0,
+        "yes_lotto_pnl_7d": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert any("lotto_cap_skips_burst" in msg for msg in caplog.messages)
+
+
+def test_warn_cancel_rate_above_80pct(caplog):
+    """9 cancels / 10 posts = 90% > 80% → warn."""
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 0,
+        "yes_lotto_open_usd": 0,
+        "yes_lotto_per_city_max": 0,
+        "yes_lotto_cap_skips_1h": 0,
+        "yes_lotto_posts_1h": 10,
+        "yes_lotto_cancels_1h": 9,
+        "yes_lotto_pnl_7d": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert any("lotto_cancel_rate_high" in msg for msg in caplog.messages)
+
+
+def test_warn_cancel_rate_no_division_by_zero_when_posts_is_zero(caplog):
+    """0 posts, 5 cancels → no division attempt, no warn."""
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 0,
+        "yes_lotto_open_usd": 0,
+        "yes_lotto_per_city_max": 0,
+        "yes_lotto_cap_skips_1h": 0,
+        "yes_lotto_posts_1h": 0,
+        "yes_lotto_cancels_1h": 5,
+        "yes_lotto_pnl_7d": 0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert not any("lotto_cancel_rate_high" in msg for msg in caplog.messages)
+
+
+def test_warn_pnl_drag_below_neg100(caplog):
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 0,
+        "yes_lotto_open_usd": 0,
+        "yes_lotto_per_city_max": 0,
+        "yes_lotto_cap_skips_1h": 0,
+        "yes_lotto_posts_1h": 0,
+        "yes_lotto_cancels_1h": 0,
+        "yes_lotto_pnl_7d": -150.0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert any("lotto_pnl_drag" in msg for msg in caplog.messages)
+
+
+def test_no_warnings_when_under_thresholds(caplog):
+    """Healthy metrics → no warnings."""
+    from v2.ops_monitor import _check_yes_lotto_warnings
+
+    metrics = {
+        "yes_lotto_open_count": 5,
+        "yes_lotto_open_usd": 50.0,
+        "yes_lotto_per_city_max": 1,
+        "yes_lotto_cap_skips_1h": 0,
+        "yes_lotto_posts_1h": 10,
+        "yes_lotto_cancels_1h": 1,
+        "yes_lotto_pnl_7d": 25.0,
+    }
+    with caplog.at_level(logging.WARNING):
+        _check_yes_lotto_warnings(metrics)
+    assert not any("YES_LOTTO_WARN" in msg for msg in caplog.messages)

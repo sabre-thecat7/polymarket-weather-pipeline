@@ -461,6 +461,56 @@ def _compute_yes_lotto_metrics() -> dict:
             conn.close()
 
 
+def _check_yes_lotto_warnings(metrics: dict) -> None:
+    """Emit YES_LOTTO_WARN log lines for any tripped soft thresholds.
+
+    Six warnings (spec 2026-04-27 — Task 10):
+      - lotto_count_high: open count > 20
+      - lotto_exposure_high: open USD > $150
+      - lotto_per_city_high: any city has >= 3 open
+      - lotto_cap_skips_burst: > 5 cap skips in last hour
+      - lotto_cancel_rate_high: cancels / posts > 80% in last hour (only if posts > 0)
+      - lotto_pnl_drag: 7-day P&L < -$100
+
+    Takes the already-computed metrics dict to avoid re-querying.
+    """
+    if metrics.get("yes_lotto_open_count", 0) > 20:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_count_high open=%d",
+            metrics["yes_lotto_open_count"],
+        )
+    if metrics.get("yes_lotto_open_usd", 0) > 150:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_exposure_high usd=%.2f",
+            metrics["yes_lotto_open_usd"],
+        )
+    if metrics.get("yes_lotto_per_city_max", 0) >= 3:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_per_city_high max_per_city=%d",
+            metrics["yes_lotto_per_city_max"],
+        )
+    if metrics.get("yes_lotto_cap_skips_1h", 0) > 5:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_cap_skips_burst skips_1h=%d",
+            metrics["yes_lotto_cap_skips_1h"],
+        )
+    posts = metrics.get("yes_lotto_posts_1h", 0)
+    if posts > 0:
+        cancel_rate = metrics.get("yes_lotto_cancels_1h", 0) / posts
+        if cancel_rate > 0.80:
+            log.warning(
+                "YES_LOTTO_WARN: lotto_cancel_rate_high rate=%.1f%% (cancels=%d posts=%d)",
+                cancel_rate * 100,
+                metrics["yes_lotto_cancels_1h"],
+                posts,
+            )
+    if metrics.get("yes_lotto_pnl_7d", 0) < -100:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_pnl_drag pnl_7d=%.2f",
+            metrics["yes_lotto_pnl_7d"],
+        )
+
+
 def _yes_lotto_kill_active_metric() -> int:
     """Compute kill switch state as 0/1 — separate to defer the import."""
     try:
@@ -630,6 +680,7 @@ def _collect_db_metrics(now: datetime) -> dict:
             yes_lotto = _compute_yes_lotto_metrics()
             yes_lotto["yes_lotto_kill_active"] = _yes_lotto_kill_active_metric()
             m.update(yes_lotto)
+            _check_yes_lotto_warnings(yes_lotto)  # Task 10 — soft warnings on YES lotto thresholds
         except Exception:
             log.debug("OPS: yes_lotto metrics collection skipped", exc_info=True)
 
