@@ -10,19 +10,32 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from v2.exit_monitor import (
     SNAPSHOT_FALLBACK_ENABLED,
+    SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S,
     SNAPSHOT_FALLBACK_STALE_THRESHOLD_S,
+    SNAPSHOT_FALLBACK_TRIGGER_SOURCE,
     _is_stale_for_fallback,
 )
 
 
 class TestStaleConstants:
-    def test_threshold_is_600s(self):
+    def test_threshold_value_is_600(self):
         """10 min — matches design spec."""
         assert SNAPSHOT_FALLBACK_STALE_THRESHOLD_S == 600
+
+    def test_threshold_is_integer_type(self):
+        """Must be int, not float — used in arithmetic with time.monotonic() output."""
         assert isinstance(SNAPSHOT_FALLBACK_STALE_THRESHOLD_S, int)
 
     def test_enabled_default_true(self):
         assert SNAPSHOT_FALLBACK_ENABLED is True
+
+    def test_trigger_source_literal(self):
+        """String identity used in DB writes and audit queries (T8, T10)."""
+        assert SNAPSHOT_FALLBACK_TRIGGER_SOURCE == "snapshot_fallback"
+
+    def test_max_snapshot_age_is_600s(self):
+        """Snapshots older than 10 min are discarded by the sweep (T5)."""
+        assert SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S == 600
 
 
 class TestIsStaleForFallback:
