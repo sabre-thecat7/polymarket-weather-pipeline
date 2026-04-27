@@ -247,6 +247,44 @@ def _insert_fallback_tp_event(conn, pos, current_price, peak_price, event_type):
     )
 
 
+async def _fetch_latest_snapshot_price(city: str, market_date: str, bucket: str) -> float | None:
+    """Fetch the latest market_snapshots.yes_price for (city, market_date, bucket).
+
+    Returns None if no snapshot exists or the latest snapshot is older than
+    SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S.
+
+    bucket_label in market_snapshots is the full question text (e.g. "Will the
+    highest temperature in Toronto be 19°C on April 27?"). We match by LIKE on
+    the short bucket fragment (e.g. "19°C") since that uniquely identifies a row
+    within (city, market_date).
+    """
+    import asyncio as _asyncio
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(seconds=SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S)
+    ).isoformat()
+    bucket_pattern = f"%{bucket}%"
+
+    def _query():
+        conn = None
+        try:
+            conn = get_conn("market")
+            row = conn.execute(
+                "SELECT yes_price FROM market_snapshots "
+                "WHERE city=? AND market_date=? AND bucket_label LIKE ? "
+                "AND fetch_ts > ? "
+                "ORDER BY fetch_ts DESC LIMIT 1",
+                (city, market_date, bucket_pattern, cutoff),
+            ).fetchone()
+            return row[0] if row else None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    return await _asyncio.to_thread(_query)
+
+
 @dataclass(frozen=True)
 class PositionSnapshot:
     """Lightweight position metadata for the reverse token lookup index."""

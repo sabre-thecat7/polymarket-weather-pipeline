@@ -527,3 +527,94 @@ class TestSweepActivation:
         )
         assert result["activated"] == 1
         assert result["errors"] == 1
+
+
+@pytest.fixture
+def market_db_with_snapshots(tmp_path):
+    """In-memory market_ts.db with market_snapshots populated."""
+    db_path = tmp_path / "market_ts.db"
+    raw = sqlite3.connect(db_path, check_same_thread=False)
+    raw.execute("""
+        CREATE TABLE market_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT,
+            yes_price REAL, no_price REAL
+        )
+    """)
+    raw.commit()
+    yield _TradingDB(raw)  # same wrapper works
+    raw.close()
+
+
+def _seed_snapshot(
+    conn,
+    *,
+    city="Toronto",
+    market_date="2026-04-27",
+    bucket_label="Will the highest temperature in Toronto be 19°C on April 27?",
+    yes_price=0.32,
+    fetch_ts=None,
+):
+    if fetch_ts is None:
+        from datetime import datetime, timezone
+
+        fetch_ts = datetime.now(timezone.utc).isoformat()
+    conn._conn.execute(
+        "INSERT INTO market_snapshots (fetch_ts, city, market_date, bucket_label, yes_price, no_price) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (fetch_ts, city, market_date, bucket_label, yes_price, 1.0 - yes_price),
+    )
+    conn._conn.commit()
+
+
+class TestFetchSnapshotPrice:
+    @pytest.mark.asyncio
+    async def test_returns_yes_price_for_matching_bucket(self, market_db_with_snapshots):
+        from unittest.mock import patch
+
+        from v2.exit_monitor import _fetch_latest_snapshot_price
+
+        _seed_snapshot(market_db_with_snapshots, yes_price=0.32)
+        with patch("v2.exit_monitor.get_conn", return_value=market_db_with_snapshots):
+            price = await _fetch_latest_snapshot_price("Toronto", "2026-04-27", "19°C")
+        assert price == 0.32
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_no_snapshot(self, market_db_with_snapshots):
+        from unittest.mock import patch
+
+        from v2.exit_monitor import _fetch_latest_snapshot_price
+
+        with patch("v2.exit_monitor.get_conn", return_value=market_db_with_snapshots):
+            price = await _fetch_latest_snapshot_price("Toronto", "2026-04-27", "19°C")
+        assert price is None
+
+    @pytest.mark.asyncio
+    async def test_returns_latest_when_multiple(self, market_db_with_snapshots):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        from v2.exit_monitor import _fetch_latest_snapshot_price
+
+        now = datetime.now(timezone.utc)
+        old_ts = (now - timedelta(minutes=2)).isoformat()
+        new_ts = now.isoformat()
+        _seed_snapshot(market_db_with_snapshots, yes_price=0.20, fetch_ts=old_ts)
+        _seed_snapshot(market_db_with_snapshots, yes_price=0.32, fetch_ts=new_ts)
+        with patch("v2.exit_monitor.get_conn", return_value=market_db_with_snapshots):
+            price = await _fetch_latest_snapshot_price("Toronto", "2026-04-27", "19°C")
+        assert price == 0.32
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_snapshot_too_old(self, market_db_with_snapshots):
+        """Snapshot older than SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S → None."""
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        from v2.exit_monitor import _fetch_latest_snapshot_price
+
+        old_ts = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+        _seed_snapshot(market_db_with_snapshots, yes_price=0.32, fetch_ts=old_ts)
+        with patch("v2.exit_monitor.get_conn", return_value=market_db_with_snapshots):
+            price = await _fetch_latest_snapshot_price("Toronto", "2026-04-27", "19°C")
+        assert price is None
