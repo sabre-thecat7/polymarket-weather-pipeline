@@ -307,11 +307,18 @@ class TestYesLottoKillActive:
             assert _yes_lotto_kill_active(mode="dry") is False
 
     def test_kill_excludes_filled_and_rejected(self, in_memory_trading_db):
-        """Only open orders count toward kill thresholds."""
+        """Only open orders count toward kill thresholds — terminal states excluded."""
         from v2.execution import _yes_lotto_kill_active
 
-        for i in range(31):
-            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "filled", "live", size_usd=20)
+        for i in range(20):
+            in_memory_trading_db.insert(
+                f"FilledCity{i}", "YES", 0.04, "filled", "live", size_usd=20
+            )
+        for i in range(20):
+            in_memory_trading_db.insert(
+                f"RejectedCity{i}", "YES", 0.04, "rejected", "live", size_usd=20
+            )
+        # 40 rows total, $800 total — but all terminal states, none counted
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_kill_active(mode="live") is False
 
@@ -323,3 +330,13 @@ class TestYesLottoKillActive:
             in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=5)
         with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
             assert _yes_lotto_kill_active() is True
+
+    def test_does_not_trigger_at_usd_300(self, in_memory_trading_db):
+        """Total open USD == 300 (the threshold value) → still inactive (strict >)."""
+        from v2.execution import _yes_lotto_kill_active
+
+        for i in range(10):
+            in_memory_trading_db.insert(f"City{i}", "YES", 0.04, "acked", "live", size_usd=30)
+        # 10 × $30 = $300 exactly, count == 10 well under 30 → both checks fail
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_kill_active(mode="live") is False

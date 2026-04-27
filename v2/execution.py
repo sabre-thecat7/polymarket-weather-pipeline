@@ -108,6 +108,7 @@ def _yes_lotto_kill_active(mode: str = "live") -> bool:
     conn = None
     try:
         conn = get_conn("trading")
+        # mode='live' hardcoded in SQL is defense-in-depth — Python short-circuit above already returned False for non-live
         row = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(size_usd), 0) FROM v2_orders "
             "WHERE mode = 'live' AND side = 'YES' "
