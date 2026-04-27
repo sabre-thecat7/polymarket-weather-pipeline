@@ -20,7 +20,7 @@ from v2.execution import (
 
 
 class TestIsYesLotto:
-    """Helper that classifies a signal as YES lotto."""
+    """Verify YES side + price classification for the _is_yes_lotto helper."""
 
     def test_yes_under_10c_is_lotto(self):
         assert _is_yes_lotto({"side": "YES", "price": 0.04}) is True
@@ -28,8 +28,9 @@ class TestIsYesLotto:
     def test_yes_at_5c_is_lotto(self):
         assert _is_yes_lotto({"side": "YES", "price": 0.05}) is True
 
-    def test_yes_just_under_10c_is_lotto(self):
-        assert _is_yes_lotto({"side": "YES", "price": 0.099}) is True
+    def test_yes_at_9c_is_lotto(self):
+        """$0.09 is the highest realistic tick below the 10¢ lotto threshold."""
+        assert _is_yes_lotto({"side": "YES", "price": 0.09}) is True
 
     def test_yes_at_10c_is_not_lotto(self):
         """Exactly $0.10 is core, not lotto."""
@@ -62,15 +63,20 @@ class TestConstants:
     def test_passive_timeout_is_900s(self):
         """15 minutes — matches signal cycle."""
         assert YES_LOTTO_PASSIVE_TIMEOUT_S == 900
+        assert isinstance(YES_LOTTO_PASSIVE_TIMEOUT_S, int)
 
     def test_per_city_cap_is_3(self):
         assert YES_LOTTO_PER_CITY_CAP == 3
+        assert isinstance(YES_LOTTO_PER_CITY_CAP, int)
 
     def test_kill_count_is_30(self):
         assert YES_LOTTO_KILL_OPEN_COUNT == 30
+        assert isinstance(YES_LOTTO_KILL_OPEN_COUNT, int)
 
     def test_kill_usd_is_300(self):
         assert YES_LOTTO_KILL_OPEN_USD == 300
+        assert isinstance(YES_LOTTO_KILL_OPEN_USD, (int, float))
 
     def test_algo_name_constant(self):
         assert YES_LOTTO_PASSIVE_ALGO_NAME == "passive_limit_yes_lotto"
+        assert isinstance(YES_LOTTO_PASSIVE_ALGO_NAME, str)
