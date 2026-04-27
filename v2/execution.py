@@ -24,6 +24,7 @@ from abc import ABC, abstractmethod
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from db_router import get_conn
 from v2.exchange import round_to_tick
 
 log = logging.getLogger(__name__)
@@ -65,6 +66,22 @@ def _is_yes_lotto(order: dict) -> bool:
     side = order.get("side")
     price = order.get("price", 0)
     return side == "YES" and 0 < price < 0.10
+
+
+def _yes_lotto_open_count_for_city(city: str, mode: str) -> int:
+    """Count open YES lotto orders (price < $0.10) in city + mode.
+
+    Open = status in ('placed', 'partial'). Used by per-city cap pre-check.
+    """
+    conn = get_conn("trading")
+    row = conn.execute(
+        "SELECT COUNT(*) FROM v2_orders "
+        "WHERE city = ? AND mode = ? AND side = 'YES' "
+        "AND price > 0 AND price < 0.10 "
+        "AND status IN ('placed', 'partial')",
+        (city, mode),
+    ).fetchone()
+    return int(row[0]) if row else 0
 
 
 DEFAULT_TICK = 0.01

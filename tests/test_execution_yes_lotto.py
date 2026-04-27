@@ -5,7 +5,11 @@ Spec: docs/superpowers/specs/2026-04-27-yes-lotto-passive-limits-design.md
 """
 
 import os
+import sqlite3
 import sys
+from unittest.mock import patch
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -80,3 +84,118 @@ class TestConstants:
     def test_algo_name_constant(self):
         assert YES_LOTTO_PASSIVE_ALGO_NAME == "passive_limit_yes_lotto"
         assert isinstance(YES_LOTTO_PASSIVE_ALGO_NAME, str)
+
+
+class _TradingDB:
+    """Thin wrapper around an in-memory SQLite connection with an insert helper."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    # Proxy the interface that get_conn consumers use
+    def execute(self, *args, **kwargs):
+        return self._conn.execute(*args, **kwargs)
+
+    def close(self):
+        return self._conn.close()
+
+    def insert(self, city, side, price, status, mode, size_usd=10.0, reject_reason=None):
+        self._conn.execute(
+            "INSERT INTO v2_orders (city, market_date, bucket, side, price, size_usd, status, mode, created_at, reject_reason) "
+            "VALUES (?, '2026-04-28', 'X', ?, ?, ?, ?, ?, '2026-04-27T12:00:00', ?)",
+            (city, side, price, size_usd, status, mode, reject_reason),
+        )
+        self._conn.commit()
+
+
+@pytest.fixture
+def in_memory_trading_db():
+    """In-memory SQLite with v2_orders table populated."""
+    raw = sqlite3.connect(":memory:")
+    raw.execute("""
+        CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            status TEXT,
+            mode TEXT,
+            created_at TEXT,
+            reject_reason TEXT
+        )
+    """)
+    db = _TradingDB(raw)
+    yield db
+    raw.close()
+
+
+class TestYesLottoOpenCountForCity:
+    """Query for open YES lotto limits in a city + mode."""
+
+    def test_no_open_returns_zero(self, in_memory_trading_db):
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+    def test_counts_yes_lotto_placed_in_city(self, in_memory_trading_db):
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "placed", "live")
+        in_memory_trading_db.insert("Toronto", "YES", 0.06, "placed", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 2
+
+    def test_excludes_filled(self, in_memory_trading_db):
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "filled", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+    def test_excludes_rejected(self, in_memory_trading_db):
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "rejected", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+    def test_excludes_other_cities(self, in_memory_trading_db):
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Buenos Aires", "YES", 0.04, "placed", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+    def test_excludes_other_mode(self, in_memory_trading_db):
+        """Dry orders don't count toward live cap."""
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "placed", "dry")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+    def test_excludes_no_side(self, in_memory_trading_db):
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "NO", 0.04, "placed", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+    def test_excludes_yes_above_10c(self, in_memory_trading_db):
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.30, "placed", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 0
+
+    def test_includes_partial_fills(self, in_memory_trading_db):
+        """Partial fills are still in the book, count toward cap."""
+        from v2.execution import _yes_lotto_open_count_for_city
+
+        in_memory_trading_db.insert("Toronto", "YES", 0.04, "partial", "live")
+        with patch("v2.execution.get_conn", return_value=in_memory_trading_db):
+            assert _yes_lotto_open_count_for_city("Toronto", "live") == 1
