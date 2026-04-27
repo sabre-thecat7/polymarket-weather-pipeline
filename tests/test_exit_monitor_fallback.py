@@ -4,9 +4,12 @@ Spec: docs/superpowers/specs/2026-04-27-yes-tp-snapshot-fallback-design.md
 """
 
 import os
+import sqlite3
 import sys
 import time
 from unittest.mock import MagicMock
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -228,3 +231,299 @@ class TestFallbackDecide:
         decision = _fallback_decide(pos, snapshot_price=0.32)
         assert decision["action"] == "skip"
         assert decision["skip_reason"] == "invalid_entry_price"
+
+
+class _TradingDB:
+    """Test wrapper matching the pattern used by other YES lotto test files."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, *args, **kwargs):
+        return self._conn.execute(*args, **kwargs)
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        pass  # fixture owns lifecycle
+
+
+@pytest.fixture
+def fallback_db(tmp_path):
+    db_path = tmp_path / "trading.db"
+    raw = sqlite3.connect(db_path)
+    raw.execute("""
+        CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            city TEXT, market_date TEXT, bucket TEXT, side TEXT,
+            entry_price REAL, shares REAL, cost_basis REAL,
+            exit_strategy TEXT, tp_activation REAL, tp_pullback REAL,
+            tp_take_pct REAL, trail_peak REAL, tp_activated INTEGER,
+            status TEXT, exit_price REAL, exit_ts TEXT, pnl REAL,
+            created_at TEXT, updated_at TEXT, mode TEXT,
+            resolution_source TEXT, clob_token_id TEXT
+        )
+    """)
+    raw.execute("""
+        CREATE TABLE v2_tp_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT, position_id INTEGER, order_id INTEGER,
+            event_type TEXT, trigger_source TEXT,
+            city TEXT, market_date TEXT, bucket TEXT, side TEXT, mode TEXT,
+            exit_strategy TEXT, entry_price REAL, current_price REAL,
+            current_yes_price REAL, activation_multiple REAL, activation_price REAL,
+            pullback_pct REAL, take_pct REAL, peak_price REAL,
+            order_status TEXT, exit_reason TEXT
+        )
+    """)
+    raw.commit()
+    yield _TradingDB(raw)
+    raw.close()
+
+
+def _seed_position(conn, **overrides):
+    """Insert a YES live position with sensible defaults; returns its id."""
+    defaults = dict(
+        city="Toronto",
+        market_date="2026-04-27",
+        bucket="19°C",
+        side="YES",
+        entry_price=0.04,
+        shares=180,
+        cost_basis=7.20,
+        exit_strategy="yes_lotto",
+        tp_activation=4.0,
+        tp_pullback=0.15,
+        tp_take_pct=0.75,
+        trail_peak=0.04,
+        tp_activated=0,
+        status="open",
+        created_at="2026-04-26T08:14:23+00:00",
+        updated_at=None,
+        mode="live",
+        clob_token_id="TOK_TORONTO_19C",
+    )
+    defaults.update(overrides)
+    cur = conn._conn.execute(
+        "INSERT INTO v2_positions (city, market_date, bucket, side, entry_price, "
+        "shares, cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct, "
+        "trail_peak, tp_activated, status, created_at, updated_at, mode, clob_token_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            defaults["city"],
+            defaults["market_date"],
+            defaults["bucket"],
+            defaults["side"],
+            defaults["entry_price"],
+            defaults["shares"],
+            defaults["cost_basis"],
+            defaults["exit_strategy"],
+            defaults["tp_activation"],
+            defaults["tp_pullback"],
+            defaults["tp_take_pct"],
+            defaults["trail_peak"],
+            defaults["tp_activated"],
+            defaults["status"],
+            defaults["created_at"],
+            defaults["updated_at"],
+            defaults["mode"],
+            defaults["clob_token_id"],
+        ),
+    )
+    conn._conn.commit()
+    return cur.lastrowid
+
+
+class TestSweepActivation:
+    """Sweep activates positions when fallback decision says 'activate'."""
+
+    @pytest.mark.asyncio
+    async def test_sweep_activates_stale_position(self, fallback_db):
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        pos_id = _seed_position(fallback_db, tp_activated=0, trail_peak=0.04)
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return 0.20
+
+        last_rt_ts = {"TOK_TORONTO_19C": 0.0}
+        result = await _snapshot_fallback_sweep_impl(
+            trading_conn=fallback_db,
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=fake_get_snapshot,
+        )
+
+        assert result["activated"] == 1
+        assert result["peaks"] == 0
+
+        row = fallback_db._conn.execute(
+            "SELECT tp_activated, trail_peak FROM v2_positions WHERE id=?", (pos_id,)
+        ).fetchone()
+        assert row[0] == 1
+        assert abs(row[1] - 0.20) < 1e-9
+
+        ev = fallback_db._conn.execute(
+            "SELECT event_type, trigger_source, position_id, current_price, peak_price "
+            "FROM v2_tp_events WHERE position_id=?",
+            (pos_id,),
+        ).fetchone()
+        assert ev[0] == "activation"
+        assert ev[1] == "snapshot_fallback"
+        assert ev[2] == pos_id
+        assert abs(ev[3] - 0.20) < 1e-9
+        assert abs(ev[4] - 0.20) < 1e-9
+
+    @pytest.mark.asyncio
+    async def test_sweep_skips_fresh_token(self, fallback_db):
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        _seed_position(fallback_db)
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return 0.20
+
+        last_rt_ts = {"TOK_TORONTO_19C": 970.0}
+        result = await _snapshot_fallback_sweep_impl(
+            trading_conn=fallback_db,
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=fake_get_snapshot,
+        )
+
+        assert result["activated"] == 0
+        assert result["stale_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_sweep_updates_peak_when_already_activated(self, fallback_db):
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        pos_id = _seed_position(fallback_db, tp_activated=1, trail_peak=0.20)
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return 0.30
+
+        last_rt_ts = {"TOK_TORONTO_19C": 0.0}
+        result = await _snapshot_fallback_sweep_impl(
+            trading_conn=fallback_db,
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=fake_get_snapshot,
+        )
+
+        assert result["activated"] == 0
+        assert result["peaks"] == 1
+
+        row = fallback_db._conn.execute(
+            "SELECT trail_peak FROM v2_positions WHERE id=?", (pos_id,)
+        ).fetchone()
+        assert abs(row[0] - 0.30) < 1e-9
+
+    @pytest.mark.asyncio
+    async def test_sweep_never_inserts_v2_orders_row(self, fallback_db):
+        """Critical safety: fallback NEVER places a SELL order."""
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        fallback_db._conn.execute(
+            "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, side TEXT, status TEXT, mode TEXT)"
+        )
+        fallback_db._conn.commit()
+
+        _seed_position(fallback_db, tp_activated=1, trail_peak=0.30)
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return 0.20  # below peak — would normally trigger pullback exit
+
+        last_rt_ts = {"TOK_TORONTO_19C": 0.0}
+        await _snapshot_fallback_sweep_impl(
+            trading_conn=fallback_db,
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=fake_get_snapshot,
+        )
+
+        n_orders = fallback_db._conn.execute("SELECT COUNT(*) FROM v2_orders").fetchone()[0]
+        assert n_orders == 0  # NO SELL ORDERS PLACED
+
+    @pytest.mark.asyncio
+    async def test_sweep_skips_no_side(self, fallback_db):
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        # Note: SQL filter side='YES' means the NO position never reaches the decide step
+        # — so the sweep just doesn't see it. result["activated"] should be 0.
+        _seed_position(fallback_db, side="NO")
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return 0.30
+
+        last_rt_ts = {"TOK_TORONTO_19C": 0.0}
+        result = await _snapshot_fallback_sweep_impl(
+            trading_conn=fallback_db,
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=fake_get_snapshot,
+        )
+        assert result["activated"] == 0
+
+    @pytest.mark.asyncio
+    async def test_sweep_skips_dry_mode(self, fallback_db):
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        _seed_position(fallback_db, mode="dry")
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return 0.30
+
+        last_rt_ts = {"TOK_TORONTO_19C": 0.0}
+        result = await _snapshot_fallback_sweep_impl(
+            trading_conn=fallback_db,
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=fake_get_snapshot,
+        )
+        assert result["activated"] == 0
+
+    @pytest.mark.asyncio
+    async def test_sweep_handles_missing_snapshot(self, fallback_db):
+        """If snapshot getter returns None, skip the position gracefully."""
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        _seed_position(fallback_db)
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return None
+
+        last_rt_ts = {"TOK_TORONTO_19C": 0.0}
+        result = await _snapshot_fallback_sweep_impl(
+            trading_conn=fallback_db,
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=fake_get_snapshot,
+        )
+        assert result["activated"] == 0
+
+    @pytest.mark.asyncio
+    async def test_sweep_handles_per_position_exception(self, fallback_db):
+        """Exception on one position doesn't kill the whole sweep."""
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        # Two positions — first will raise via the snapshot getter, second should still process
+        _seed_position(fallback_db, clob_token_id="BAD")
+        _seed_position(fallback_db, clob_token_id="TOK_2")
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            fake_get_snapshot.calls = getattr(fake_get_snapshot, "calls", 0) + 1
+            if fake_get_snapshot.calls == 1:
+                raise RuntimeError("simulated failure")
+            return 0.30
+
+        last_rt_ts = {"BAD": 0.0, "TOK_2": 0.0}
+        result = await _snapshot_fallback_sweep_impl(
+            trading_conn=fallback_db,
+            last_rt_ts=last_rt_ts,
+            now_monotonic=1000.0,
+            get_snapshot_price=fake_get_snapshot,
+        )
+        assert result["activated"] == 1
+        assert result["errors"] == 1

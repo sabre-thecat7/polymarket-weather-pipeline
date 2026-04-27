@@ -111,6 +111,142 @@ def _fallback_decide(position: dict, snapshot_price: float) -> dict:
     return {"action": "skip", "skip_reason": "no_state_change"}
 
 
+async def _snapshot_fallback_sweep_impl(
+    trading_conn,
+    last_rt_ts: dict[str, float],
+    now_monotonic: float,
+    get_snapshot_price,
+) -> dict:
+    """Pure-ish sweep implementation — accepts injected DB conn + snapshot getter.
+
+    Returns dict with counts: activated, peaks, stale_count, errors.
+    Does NOT call any external services. The real ExitMonitor wires this to
+    db_router.get_conn('trading') and a market_snapshots query.
+    """
+    rows = trading_conn.execute(
+        """SELECT id, city, market_date, bucket, side, entry_price,
+                  tp_activation, tp_pullback, tp_take_pct, trail_peak,
+                  tp_activated, status, mode, exit_strategy, clob_token_id
+           FROM v2_positions
+           WHERE status='open' AND mode='live' AND side='YES'
+             AND tp_activation IS NOT NULL"""
+    ).fetchall()
+
+    counts = {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+
+    for row in rows:
+        try:
+            pos = {
+                "id": row[0],
+                "city": row[1],
+                "market_date": row[2],
+                "bucket": row[3],
+                "side": row[4],
+                "entry_price": row[5],
+                "tp_activation": row[6],
+                "tp_pullback": row[7],
+                "tp_take_pct": row[8],
+                "trail_peak": row[9],
+                "tp_activated": row[10],
+                "status": row[11],
+                "mode": row[12],
+                "exit_strategy": row[13],
+                "clob_token_id": row[14],
+            }
+            token = pos["clob_token_id"]
+            if not _is_stale_for_fallback(last_rt_ts.get(token), now_monotonic):
+                continue
+            counts["stale_count"] += 1
+
+            snapshot_price = await get_snapshot_price(
+                pos["city"], pos["market_date"], pos["bucket"]
+            )
+            if snapshot_price is None:
+                continue
+
+            decision = _fallback_decide(pos, float(snapshot_price))
+            if decision["action"] == "skip":
+                continue
+
+            new_peak = decision["new_peak"]
+            now_iso = _now_iso()
+
+            if decision["action"] == "activate":
+                cursor = trading_conn.execute(
+                    "UPDATE v2_positions SET tp_activated=1, trail_peak=?, updated_at=? "
+                    "WHERE id=? AND status='open' AND tp_activated=0",
+                    (new_peak, now_iso, pos["id"]),
+                )
+                if cursor.rowcount == 0:
+                    continue
+                _insert_fallback_tp_event(trading_conn, pos, snapshot_price, new_peak, "activation")
+                trading_conn.commit()
+                counts["activated"] += 1
+
+            elif decision["action"] == "update_peak":
+                cursor = trading_conn.execute(
+                    "UPDATE v2_positions SET trail_peak=?, updated_at=? "
+                    "WHERE id=? AND status='open' AND tp_activated=1 AND trail_peak < ?",
+                    (new_peak, now_iso, pos["id"], new_peak),
+                )
+                if cursor.rowcount == 0:
+                    continue
+                _insert_fallback_tp_event(trading_conn, pos, snapshot_price, new_peak, "peak")
+                trading_conn.commit()
+                counts["peaks"] += 1
+
+        except Exception as exc:
+            log.warning(
+                "snapshot fallback sweep: error on position %s: %s",
+                row[0] if row else "?",
+                exc,
+            )
+            counts["errors"] += 1
+
+    return counts
+
+
+def _now_iso() -> str:
+    """UTC ISO-8601 timestamp string for DB writes."""
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _insert_fallback_tp_event(conn, pos, current_price, peak_price, event_type):
+    """Insert a v2_tp_events row tagged with trigger_source='snapshot_fallback'."""
+    activation_price = pos["entry_price"] * pos["tp_activation"]
+    conn.execute(
+        """INSERT INTO v2_tp_events (
+            ts, position_id, event_type, trigger_source,
+            city, market_date, bucket, side, mode, exit_strategy,
+            entry_price, current_price, current_yes_price,
+            activation_multiple, activation_price,
+            pullback_pct, take_pct, peak_price
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            _now_iso(),
+            pos["id"],
+            event_type,
+            SNAPSHOT_FALLBACK_TRIGGER_SOURCE,
+            pos["city"],
+            pos["market_date"],
+            pos["bucket"],
+            pos["side"],
+            pos["mode"],
+            pos["exit_strategy"],
+            pos["entry_price"],
+            current_price,
+            current_price,
+            pos["tp_activation"],
+            activation_price,
+            pos["tp_pullback"],
+            pos["tp_take_pct"],
+            peak_price,
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class PositionSnapshot:
     """Lightweight position metadata for the reverse token lookup index."""
