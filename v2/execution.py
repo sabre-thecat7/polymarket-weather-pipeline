@@ -48,6 +48,25 @@ LIMIT_ESCALATION_TIMEOUT_S = 300  # Escalate from mid to bid+1tick after 5min
 PASSIVE_LIMIT_TIMEOUT_S = 1800  # Cancel passive limit after 30 min (weather markets are thin)
 PASSIVE_MAX_QUEUE_USD = 500  # Skip if bid-side queue deeper than this (low fill probability)
 
+# ── YES Lotto Passive Limits (spec 2026-04-27) ────────────────
+# YES signals with entry price < $0.10 route to PassiveLimit instead of
+# LimitWithEscalation. PassiveLimit handles empty L2 book correctly by
+# falling back to the signal price. Fixes the empty_book reject path that
+# costs ~$1,500/resolved-date in dry P&L not captured live.
+YES_LOTTO_PASSIVE_TIMEOUT_S = 900  # 15 min — matches signal cycle
+YES_LOTTO_PER_CITY_CAP = 3  # max open YES lotto live limits per city
+YES_LOTTO_KILL_OPEN_COUNT = 30  # hard kill: total live open count
+YES_LOTTO_KILL_OPEN_USD = 300  # hard kill: total live open USD
+YES_LOTTO_PASSIVE_ALGO_NAME = "passive_limit_yes_lotto"
+
+
+def _is_yes_lotto(order: dict) -> bool:
+    """True if order is a YES side signal at lotto entry price (< $0.10)."""
+    side = order.get("side")
+    price = order.get("price", 0)
+    return side == "YES" and 0 < price < 0.10
+
+
 DEFAULT_TICK = 0.01
 
 
