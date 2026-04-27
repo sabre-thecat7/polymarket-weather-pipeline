@@ -266,14 +266,14 @@ def test_warn_exposure_high_fires_above_150(caplog):
     assert any("YES_LOTTO_WARN" in msg and "lotto_exposure_high" in msg for msg in caplog.messages)
 
 
-def test_warn_per_city_high_fires_at_3(caplog):
-    """Per-city >= 3 (cap value) — fire warning since cap is being hit."""
+def test_warn_per_city_high_fires_at_2(caplog):
+    """Per-city >= 2 fires warning one order before the hard cap at 3."""
     from v2.ops_monitor import _check_yes_lotto_warnings
 
     metrics = {
         "yes_lotto_open_count": 0,
         "yes_lotto_open_usd": 0,
-        "yes_lotto_per_city_max": 3,
+        "yes_lotto_per_city_max": 2,
         "yes_lotto_cap_skips_1h": 0,
         "yes_lotto_posts_1h": 0,
         "yes_lotto_cancels_1h": 0,
@@ -352,6 +352,41 @@ def test_warn_pnl_drag_below_neg100(caplog):
     with caplog.at_level(logging.WARNING):
         _check_yes_lotto_warnings(metrics)
     assert any("lotto_pnl_drag" in msg for msg in caplog.messages)
+
+
+def test_yes_lotto_cap_skips_1h_counts_prefixed_reject_reason(tmp_path):
+    """Regression test: OMS stores reject_reason with 'algo_skip: ' prefix.
+
+    Spec 2026-04-27 — Code review caught this on the metrics + audit queries.
+    """
+    from unittest.mock import patch
+
+    from v2.ops_monitor import _compute_yes_lotto_metrics
+
+    db = tmp_path / "trading.db"
+    raw = sqlite3.connect(db)
+    raw.execute(
+        "CREATE TABLE v2_orders (city TEXT, side TEXT, price REAL, size_usd REAL, "
+        "status TEXT, mode TEXT, created_at TEXT, reject_reason TEXT)"
+    )
+    raw.execute(
+        "CREATE TABLE v2_positions (city TEXT, side TEXT, entry_price REAL, "
+        "cost_basis REAL, status TEXT, mode TEXT, pnl REAL, exit_ts TEXT)"
+    )
+    # Insert a row with the EXACT format OMS uses
+    raw.execute(
+        "INSERT INTO v2_orders (city, side, price, size_usd, status, mode, created_at, reject_reason) "
+        "VALUES ('Toronto', 'YES', 0.04, 10, 'rejected', 'live', datetime('now'), "
+        "'algo_skip: yes_lotto_per_city_cap')"
+    )
+    raw.commit()
+    wrapped = _TradingDB(raw)
+    with patch("v2.ops_monitor.get_conn", return_value=wrapped):
+        metrics = _compute_yes_lotto_metrics()
+    assert metrics["yes_lotto_cap_skips_1h"] == 1, (
+        "Metric must count rows with the OMS-prefixed reject_reason"
+    )
+    raw.close()
 
 
 def test_no_warnings_when_under_thresholds(caplog):

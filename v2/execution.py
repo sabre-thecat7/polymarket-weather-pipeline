@@ -362,7 +362,7 @@ class PassiveLimit(ExecutionAlgo):
             mode = order.get("mode", "live")
             open_count = _yes_lotto_open_count_for_city(city, mode)
             if open_count >= YES_LOTTO_PER_CITY_CAP:
-                log.info(
+                log.warning(
                     "ALGO %s: skipping %s — %d open YES lotto already (cap=%d)",
                     self.name,
                     city,

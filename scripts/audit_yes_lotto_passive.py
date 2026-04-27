@@ -94,7 +94,7 @@ def cap_fire_events(hours: int = 24) -> list:
         rows = conn.execute(
             "SELECT city, created_at FROM v2_orders "
             "WHERE mode='live' AND side='YES' AND price>0 AND price<0.10 "
-            "AND reject_reason='yes_lotto_per_city_cap' "
+            "AND reject_reason='algo_skip: yes_lotto_per_city_cap' "
             f"AND created_at > datetime('now', '-{hours} hours') "
             "ORDER BY created_at DESC"
         ).fetchall()

@@ -126,10 +126,29 @@ def test_audit_cap_fire_log(audit_db):
     """Lists cap-fire reject events."""
     audit_db._conn.execute(
         "INSERT INTO v2_orders (city, side, price, size_usd, status, mode, created_at, reject_reason) "
-        "VALUES ('Toronto', 'YES', 0.05, 10, 'rejected', 'live', datetime('now'), 'yes_lotto_per_city_cap')"
+        "VALUES ('Toronto', 'YES', 0.05, 10, 'rejected', 'live', datetime('now'), 'algo_skip: yes_lotto_per_city_cap')"
     )
     audit_db._conn.commit()
 
+    from scripts.audit_yes_lotto_passive import cap_fire_events
+
+    with patch("scripts.audit_yes_lotto_passive.get_conn", return_value=audit_db):
+        events = cap_fire_events()
+    assert len(events) == 1
+    assert events[0]["city"] == "Toronto"
+
+
+def test_audit_cap_fire_log_counts_prefixed_reject_reason(audit_db):
+    """Regression test: OMS stores reject_reason with 'algo_skip: ' prefix.
+
+    Spec 2026-04-27 — Code review caught this; audit must match what OMS writes.
+    """
+    audit_db._conn.execute(
+        "INSERT INTO v2_orders (city, side, price, size_usd, status, mode, created_at, reject_reason) "
+        "VALUES ('Toronto', 'YES', 0.05, 10, 'rejected', 'live', datetime('now'), "
+        "'algo_skip: yes_lotto_per_city_cap')"
+    )
+    audit_db._conn.commit()
     from scripts.audit_yes_lotto_passive import cap_fire_events
 
     with patch("scripts.audit_yes_lotto_passive.get_conn", return_value=audit_db):

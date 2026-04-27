@@ -441,7 +441,7 @@ def _compute_yes_lotto_metrics() -> dict:
         row = conn.execute(
             "SELECT COUNT(*) FROM v2_orders "
             "WHERE mode='live' AND side='YES' AND price>0 AND price<0.10 "
-            "AND reject_reason='yes_lotto_per_city_cap' "
+            "AND reject_reason='algo_skip: yes_lotto_per_city_cap' "
             "AND created_at > datetime('now', '-1 hour')"
         ).fetchone()
         out["yes_lotto_cap_skips_1h"] = int(row[0]) if row else 0
@@ -467,7 +467,7 @@ def _check_yes_lotto_warnings(metrics: dict) -> None:
     Six warnings (spec 2026-04-27 — Task 10):
       - lotto_count_high: open count > 20
       - lotto_exposure_high: open USD > $150
-      - lotto_per_city_high: any city has >= 3 open
+      - lotto_per_city_high: any city has >= 2 open (one before the cap fires at 3)
       - lotto_cap_skips_burst: > 5 cap skips in last hour
       - lotto_cancel_rate_high: cancels / posts > 80% in last hour (only if posts > 0)
       - lotto_pnl_drag: 7-day P&L < -$100
@@ -484,7 +484,7 @@ def _check_yes_lotto_warnings(metrics: dict) -> None:
             "YES_LOTTO_WARN: lotto_exposure_high usd=%.2f",
             metrics["yes_lotto_open_usd"],
         )
-    if metrics.get("yes_lotto_per_city_max", 0) >= 3:
+    if metrics.get("yes_lotto_per_city_max", 0) >= 2:
         log.warning(
             "YES_LOTTO_WARN: lotto_per_city_high max_per_city=%d",
             metrics["yes_lotto_per_city_max"],
