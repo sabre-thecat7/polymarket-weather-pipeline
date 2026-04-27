@@ -106,21 +106,25 @@ V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # T
 # decision-grade sub-baseline incumbent and Toronto as the only clear
 # post-epoch replacement candidate.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
-# Apr 24 rebalance: dropped Paris (PF 0.41 live / 0.73 dry), Seoul (0.80/0.77),
-# Tel Aviv (0.55/0.88), Munich (0.49/0.89). Combined drag: -$280 live / -$353
-# dry post-epoch. Remaining 11 cities redistributed proportionally (scale ×1/0.73).
+# Apr 26 rebalance (post-epoch review, dry-D-1-NO P&L lens since live is mostly
+# NO-driven and the YES lotto fire gap means dry total P&L overstates live edge
+# for YES-heavy cities like Taipei/Shanghai/Istanbul/Shenzhen). Added Buenos
+# Aires (44 trades / 15 dates / NO P&L +$48). Trimmed Sao Paulo (flat NO P&L
+# despite 14% allocation), Ankara (flat NO), Taipei (NO flat), Shenzhen (slight
+# neg NO). Boosted top NO performers Jakarta/Singapore/Shanghai/Istanbul.
 _DEFAULT_LIVE_ALLOCATIONS = {
-    "Chongqing": 0.19,  # live PF 5.23, dry PF 1.38 — non-lotto #1
-    "Sao Paulo": 0.14,  # live PF 1.57, dry PF 0.98
-    "Singapore": 0.12,  # live PF 1.92, dry PF 1.10
-    "Jakarta": 0.12,  # live PF ∞ (11/11), dry PF 3.48
-    "Shanghai": 0.10,  # live PF 0.35, dry PF 2.27 — execution gap, investigate
-    "Taipei": 0.07,  # live PF 1.78, dry PF 3.33
-    "Toronto": 0.07,  # live PF 1.10, dry PF 1.57
-    "Ankara": 0.07,  # live PF 1.28, dry PF 1.00
-    "Chengdu": 0.05,  # live PF 1.17, dry PF 1.21
-    "Istanbul": 0.04,  # live PF 0.65, dry PF 2.22 — execution gap, investigate
-    "Shenzhen": 0.03,  # live PF 0.41, dry PF 1.77 — execution gap, investigate
+    "Chongqing": 0.17,  # dry NO #4 (+$125), live PF 3.62 — top-tier, slight trim
+    "Jakarta": 0.16,  # dry NO #1 (+$237), live PF ∞ — boost
+    "Singapore": 0.14,  # dry NO #2 (+$173), live PF 2.33 — boost
+    "Shanghai": 0.12,  # dry NO #6 (+$98) — boost; live -$127 small sample
+    "Toronto": 0.09,  # dry NO #8 (+$92), live PF 1.17 — solid NO + some YES
+    "Istanbul": 0.07,  # dry NO #10 (+$65) — boost; live -$41 partly YES gap
+    "Sao Paulo": 0.06,  # dry NO flat (-$7), live +$116 small sample — trim
+    "Chengdu": 0.05,  # dry NO +$46, live -$5 — mid-pack, hold
+    "Buenos Aires": 0.05,  # NEW — dry NO +$48, 44 trades / 15 dates
+    "Taipei": 0.04,  # dry NO -$2 (YES wins don't transfer to live) — trim
+    "Ankara": 0.03,  # dry NO flat (+$1), live +$21 — trim
+    "Shenzhen": 0.02,  # dry NO -$11, live -$69 — slight neg, optional drop
 }
 # Sanity: sum must equal 1.0
 assert abs(sum(_DEFAULT_LIVE_ALLOCATIONS.values()) - 1.0) < 1e-9, (

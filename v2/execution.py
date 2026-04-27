@@ -10,8 +10,15 @@ Selection (post-fee update 2026-03-31):
   AggressiveTaker DISABLED — never cross the spread (fee destroys edge).
   LimitWithEscalation still available but escalation capped at mid (not ask).
 
-  size > $200            → IcebergOrder (passive chunks, not aggressive)
-  all other              → PassiveLimit (post at signal price, wait for fill)
+Routing priority (first match wins):
+  size > $200                                     → IcebergOrder
+  YES + price < $0.10 (kill inactive)             → PassiveLimit (900s, "passive_limit_yes_lotto") — spec 2026-04-27
+  book_slippage > 10%                             → PassiveLimit (passive-wide)
+  book_slippage 4-10%                             → PassiveLimit
+  book_slippage 2-4%                              → LimitWithEscalation
+  book_slippage <= 2%                             → LimitWithEscalation
+  no book data + edge > 5%                        → LimitWithEscalation
+  no book data + edge <= 5%                       → PassiveLimit (default)
 
 All prices rounded to tick size before submission.
 """
@@ -24,6 +31,7 @@ from abc import ABC, abstractmethod
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from db_router import get_conn
 from v2.exchange import round_to_tick
 
 log = logging.getLogger(__name__)
@@ -47,6 +55,80 @@ SLIPPAGE_PASSIVE = 0.10  # >4% → PassiveLimit; no upper cap because it posts p
 LIMIT_ESCALATION_TIMEOUT_S = 300  # Escalate from mid to bid+1tick after 5min
 PASSIVE_LIMIT_TIMEOUT_S = 1800  # Cancel passive limit after 30 min (weather markets are thin)
 PASSIVE_MAX_QUEUE_USD = 500  # Skip if bid-side queue deeper than this (low fill probability)
+
+# ── YES Lotto Passive Limits (spec 2026-04-27) ────────────────
+# YES signals with entry price < $0.10 route to PassiveLimit instead of
+# LimitWithEscalation. PassiveLimit handles empty L2 book correctly by
+# falling back to the signal price. Fixes the empty_book reject path that
+# costs ~$1,500/resolved-date in dry P&L not captured live.
+YES_LOTTO_PASSIVE_TIMEOUT_S = 900  # 15 min — matches signal cycle
+YES_LOTTO_PER_CITY_CAP = 3  # max open YES lotto live limits per city
+YES_LOTTO_KILL_OPEN_COUNT = 30  # hard kill: total live open count
+YES_LOTTO_KILL_OPEN_USD = 300  # hard kill: total live open USD
+YES_LOTTO_PASSIVE_ALGO_NAME = "passive_limit_yes_lotto"
+
+
+def _is_yes_lotto(order: dict) -> bool:
+    """True if order is a YES side signal at lotto entry price (< $0.10)."""
+    side = order.get("side")
+    price = order.get("price", 0)
+    return side == "YES" and 0 < price < 0.10
+
+
+def _yes_lotto_open_count_for_city(city: str, mode: str) -> int:
+    """Count open YES lotto orders (price < $0.10) in city + mode.
+
+    Open = status in ('new', 'sent', 'acked', 'partial') — V2 OrderState
+    values for orders that are in the book but not yet resolved. Used by
+    per-city cap pre-check.
+    """
+    conn = None
+    try:
+        conn = get_conn("trading")
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders "
+            "WHERE city = ? AND mode = ? AND side = 'YES' "
+            "AND price > 0 AND price < 0.10 "
+            "AND status IN ('new', 'sent', 'acked', 'partial')",
+            (city, mode),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        if conn:
+            conn.close()
+
+
+def _yes_lotto_kill_active(mode: str = "live") -> bool:
+    """True if YES lotto open positions in live mode exceed kill thresholds.
+
+    Live-only by design — dry mode always returns False so the dry baseline
+    remains comparable even if live trips the kill. Reads fresh metrics on
+    every call (no cached state) so kill auto-clears as TTL cancels reduce
+    open count.
+
+    Open = status in ('new', 'sent', 'acked', 'partial') — V2 OrderState
+    open set, matches v2/oms.py:173 dedup index.
+    """
+    if mode != "live":
+        return False
+
+    conn = None
+    try:
+        conn = get_conn("trading")
+        # mode='live' hardcoded in SQL is defense-in-depth — Python short-circuit above already returned False for non-live
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(size_usd), 0) FROM v2_orders "
+            "WHERE mode = 'live' AND side = 'YES' "
+            "AND price > 0 AND price < 0.10 "
+            "AND status IN ('new', 'sent', 'acked', 'partial')"
+        ).fetchone()
+        count = int(row[0]) if row else 0
+        total_usd = float(row[1]) if row else 0.0
+        return count > YES_LOTTO_KILL_OPEN_COUNT or total_usd > YES_LOTTO_KILL_OPEN_USD
+    finally:
+        if conn:
+            conn.close()
+
 
 DEFAULT_TICK = 0.01
 
@@ -144,6 +226,29 @@ class LimitWithEscalation(ExecutionAlgo):
         self.timeout_s = timeout_s
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
+        # Empty book in LIVE mode — no live quotes means no counterparty,
+        # CLOB will reject. Skip rather than burn latency on a guaranteed-
+        # failure order. Dry mode still simulates via walk_book using the
+        # signal price, so this check is live-only.
+        if exchange is not None and bid <= 0 and ask <= 0:
+            log.info(
+                "ALGO %s: skipping %s %s — empty book (bid=%.3f ask=%.3f)",
+                self.name,
+                order.get("city"),
+                order.get("bucket"),
+                bid,
+                ask,
+            )
+            return {
+                "algo": self.name,
+                "target_price": 0,
+                "chunks": 0,
+                "skipped": True,
+                "skip_reason": "empty_book",
+                "clob_response": None,
+                "clob_responses": [],
+            }
+
         if bid > 0 and ask > 0:
             mid = round_to_tick((bid + ask) / 2)
         else:
@@ -234,12 +339,46 @@ class LimitWithEscalation(ExecutionAlgo):
 class PassiveLimit(ExecutionAlgo):
     """Place limit at bid+1 tick, cancel after timeout if not filled."""
 
-    name = "passive_limit"
+    _DEFAULT_NAME = "passive_limit"
+    # Class-level fallback so PassiveLimit.name (without instantiation) still returns
+    # "passive_limit" for introspection. Instance __init__ shadows this with the
+    # override-aware value.
+    name = _DEFAULT_NAME
 
-    def __init__(self, timeout_s: int = PASSIVE_LIMIT_TIMEOUT_S):
+    def __init__(
+        self,
+        timeout_s: int = PASSIVE_LIMIT_TIMEOUT_S,
+        name_override: str | None = None,
+    ):
         self.timeout_s = timeout_s
+        self.name = name_override or self._DEFAULT_NAME
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
+        # YES lotto per-city cap pre-check (spec 2026-04-27).
+        # Only fires when this PassiveLimit was instantiated with the YES lotto
+        # name override — default-named instances bypass the check entirely.
+        if self.name == YES_LOTTO_PASSIVE_ALGO_NAME:
+            city = order.get("city", "")
+            mode = order.get("mode", "live")
+            open_count = _yes_lotto_open_count_for_city(city, mode)
+            if open_count >= YES_LOTTO_PER_CITY_CAP:
+                log.warning(
+                    "ALGO %s: skipping %s — %d open YES lotto already (cap=%d)",
+                    self.name,
+                    city,
+                    open_count,
+                    YES_LOTTO_PER_CITY_CAP,
+                )
+                return {
+                    "algo": self.name,
+                    "target_price": 0,
+                    "chunks": 0,
+                    "cancelled": False,
+                    "skipped": True,
+                    "skip_reason": "yes_lotto_per_city_cap",
+                    "clob_response": None,
+                }
+
         # Check bid-side queue depth — if too deep, fill probability is too low
         bid_depth = order.get("bid_depth", 0)
         if bid_depth > PASSIVE_MAX_QUEUE_USD:
@@ -448,10 +587,20 @@ def walk_book(ask_levels: dict[float, float], size_usd: float, side: str = "BUY"
 
 
 def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlgo:
-    """Select execution algorithm based on book slippage first, then edge.
+    """Select execution algorithm: iceberg by size, YES lotto by side+price, then slippage, then edge.
 
     Slippage determines HOW to execute (market microstructure).
     Edge determines WHAT to trade (signal quality).
+
+    Priority (first match wins):
+      size > $200                                 → IcebergOrder
+      YES + price < $0.10 (kill inactive)         → PassiveLimit (900s, "passive_limit_yes_lotto")
+      book_slippage > 10%                         → PassiveLimit (passive-wide)
+      book_slippage 4-10%                         → PassiveLimit
+      book_slippage 2-4%                          → LimitWithEscalation
+      book_slippage <= 2%                         → LimitWithEscalation
+      no book data + edge > 5%                    → LimitWithEscalation
+      no book data + edge <= 5%                   → PassiveLimit (default)
 
     Args:
         order: dict with edge, size_usd, bid, ask
@@ -462,9 +611,28 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
     """
     size = order.get("size_usd", 0)
 
-    # Size-triggered: large orders use iceberg regardless
+    # Size-triggered: large orders use iceberg regardless (preserves existing behavior)
     if size > ICEBERG_TRIGGER_USD:
         return IcebergOrder()
+
+    # YES lotto branch (spec 2026-04-27): YES + price < $0.10 routes to PassiveLimit
+    # so the empty-book fallback (signal price) lets the order land in the book
+    # instead of skipping. Hard kill auto-disables this branch in live mode if
+    # open count > 30 or open USD > $300; dry mode is unaffected by the kill.
+    mode = order.get("mode", "live")
+    if _is_yes_lotto(order) and not _yes_lotto_kill_active(mode=mode):
+        log.info(
+            "ALGO yes_lotto_passive: %s %s @ %.3f edge=%.3f mode=%s",
+            order.get("city"),
+            order.get("bucket"),
+            order.get("price"),
+            order.get("edge", 0),
+            mode,
+        )
+        return PassiveLimit(
+            timeout_s=YES_LOTTO_PASSIVE_TIMEOUT_S,
+            name_override=YES_LOTTO_PASSIVE_ALGO_NAME,
+        )
 
     # Slippage-first routing: check book slippage before edge
     if book_slippage is not None and book_slippage > 0:
@@ -474,10 +642,10 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
             # maker opportunities (H17).
             log.info(
                 "ALGO passive-wide (slippage %.1f%% > %.0f%%): %s %s",
-                order.get("city"),
-                order.get("bucket"),
                 book_slippage * 100,
                 SLIPPAGE_PASSIVE * 100,
+                order.get("city"),
+                order.get("bucket"),
             )
             return PassiveLimit()
 

@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -290,7 +291,7 @@ def _fit_city(city: str) -> dict | None:
                 metrics.get("negative_sum_abs_dispatched"),
                 metrics.get("panel_gap_p95"),
             )
-            return {
+            fit_result = {
                 "city": city,
                 "status": "audit_failed",
                 "publish_ok": False,
@@ -300,6 +301,8 @@ def _fit_city(city: str) -> dict | None:
                 "previous_model": previous_model,
                 "candidate_model": candidate_model,
             }
+            _record_ols_lineage_safe(city, fit_result, model)
+            return fit_result
 
         # Audit passed — publish candidate is allowed to replace current state.
         model.save_state()  # Write to SQLite (canonical)
@@ -327,7 +330,7 @@ def _fit_city(city: str) -> dict | None:
             metrics.get("panel_gap_p95"),
             len(warnings),
         )
-        return {
+        fit_result = {
             "city": city,
             "status": "published",
             "publish_ok": True,
@@ -337,10 +340,12 @@ def _fit_city(city: str) -> dict | None:
             "previous_model": previous_model,
             "candidate_model": candidate_model,
         }
+        _record_ols_lineage_safe(city, fit_result, model)
+        return fit_result
 
     except RidgeAlphaSelectionUnavailable as exc:
         log.warning("Selector unavailable for %s: %s", city, exc)
-        return {
+        fit_result = {
             "city": city,
             "status": "selector_unavailable",
             "publish_ok": False,
@@ -350,9 +355,11 @@ def _fit_city(city: str) -> dict | None:
             "previous_model": previous_model,
             "candidate_model": None,
         }
+        _record_ols_lineage_safe(city, fit_result, locals().get("model"))
+        return fit_result
     except Exception:
         log.exception("Fit failed for %s", city)
-        return {
+        fit_result = {
             "city": city,
             "status": "fit_failed",
             "publish_ok": False,
@@ -362,6 +369,35 @@ def _fit_city(city: str) -> dict | None:
             "previous_model": previous_model,
             "candidate_model": None,
         }
+        _record_ols_lineage_safe(city, fit_result, locals().get("model"))
+        return fit_result
+
+
+def _record_ols_lineage_safe(city: str, fit_result: dict, model: BayesianTempModel | None) -> None:
+    """Best-effort trainer lineage hook; never changes publish decisions."""
+    try:
+        from v2.model_lineage_trainer import record_ols_trainer_lineage
+
+        result = record_ols_trainer_lineage(city=city, fit_result=fit_result, model=model)
+        if result.status == "registered":
+            log.info(
+                "OLS trainer lineage recorded for %s: run_id=%s model_version_id=%s",
+                city,
+                result.run_id,
+                result.model_version_id,
+            )
+        else:
+            log.warning(
+                "OLS trainer lineage skipped for %s: %s",
+                city,
+                result.reason or result.status,
+            )
+    except (ImportError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+        log.warning(
+            "OLS trainer lineage write failed for %s; preserving existing publish behavior",
+            city,
+            exc_info=True,
+        )
 
 
 async def _train_city_with_result(redis, bus, city: str) -> dict | None:

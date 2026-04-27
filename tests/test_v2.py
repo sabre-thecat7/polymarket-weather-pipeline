@@ -2022,8 +2022,6 @@ class TestSignalEngine:
 
     def test_log_signals_handles_db_connect_failure(self):
         """_log_signals should not crash if sqlite3.connect() fails."""
-        engine = self._make_engine()
-
         signals = [
             {
                 "bucket": "54-55",
@@ -2039,8 +2037,10 @@ class TestSignalEngine:
         prediction = {"posterior_mean": 55.0, "posterior_std": 2.5}
 
         async def go():
-            with patch("v2.signal_engine.sqlite3") as mock_sqlite:
-                mock_sqlite.connect.side_effect = OSError("disk full")
+            with patch(
+                "v2.signal_engine.get_conn", side_effect=sqlite3.OperationalError("disk full")
+            ):
+                engine = self._make_engine()
                 # Should not raise — exception is caught and logged
                 await engine._log_signals("NYC", "2026-03-12", 0, signals, prediction, "test")
 

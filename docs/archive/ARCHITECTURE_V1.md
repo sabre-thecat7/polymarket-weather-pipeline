@@ -171,7 +171,7 @@ wu_daily ────────────┘    │  Per-lead OLS regression
 ### 1. Data API (https://data-api.polymarket.com)
 
 **Auth**: None (wallet address in query string)
-**Wallet**: `0x3972638ddbde0C2dA58dC0F880ca85accE5Fa677`
+**Wallet**: configured at runtime via query string or environment
 
 | Endpoint | Method | Purpose | Used In |
 |----------|--------|---------|---------|

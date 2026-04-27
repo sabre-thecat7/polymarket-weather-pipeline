@@ -131,6 +131,18 @@ _OPS_METRICS_REQUIRED_COLUMNS = {
     "loss_cap_pct": "REAL",
     "model_audit_shadow_warning_cities": "INTEGER",
     "model_audit_shadow_warning_live_cities": "INTEGER",
+    # YES lotto telemetry (spec 2026-04-27 — Task 9)
+    "yes_lotto_open_count": "INTEGER",
+    "yes_lotto_open_usd": "REAL",
+    "yes_lotto_open_positions": "INTEGER",
+    "yes_lotto_open_positions_usd": "REAL",
+    "yes_lotto_per_city_max": "INTEGER",
+    "yes_lotto_posts_1h": "INTEGER",
+    "yes_lotto_fills_1h": "INTEGER",
+    "yes_lotto_cancels_1h": "INTEGER",
+    "yes_lotto_cap_skips_1h": "INTEGER",
+    "yes_lotto_pnl_7d": "REAL",
+    "yes_lotto_kill_active": "INTEGER",
 }
 
 
@@ -359,6 +371,157 @@ async def _collect_model_audit_warning_metrics(redis) -> dict[str, int]:
 # ── Metrics Collection ────────────────────────────────────────────
 
 
+def _compute_yes_lotto_metrics() -> dict:
+    """Compute the 11 yes_lotto_* metrics for the ops_metrics row.
+
+    All queries scope to mode='live' (YES lotto telemetry tracks live trading).
+    Open = status in ('new','sent','acked','partial') — V2 OrderState open set,
+    matches v2/oms.py:173 dedup index.
+
+    Returns flat dict ready to merge into the ops_metrics insert payload.
+    """
+    conn = None
+    try:
+        conn = get_conn("trading")
+        out = {}
+
+        # Open orders count + USD
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(size_usd), 0) FROM v2_orders "
+            "WHERE mode='live' AND side='YES' AND price>0 AND price<0.10 "
+            "AND status IN ('new', 'sent', 'acked', 'partial')"
+        ).fetchone()
+        out["yes_lotto_open_count"] = int(row[0]) if row else 0
+        out["yes_lotto_open_usd"] = float(row[1]) if row else 0.0
+
+        # Open positions (filled & still open) — uses v2_positions
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(cost_basis), 0) FROM v2_positions "
+            "WHERE mode='live' AND side='YES' AND entry_price>0 AND entry_price<0.10 "
+            "AND status='open'"
+        ).fetchone()
+        out["yes_lotto_open_positions"] = int(row[0]) if row else 0
+        out["yes_lotto_open_positions_usd"] = float(row[1]) if row else 0.0
+
+        # Per-city max (highest concentration)
+        row = conn.execute(
+            "SELECT COALESCE(MAX(c), 0) FROM ("
+            "  SELECT COUNT(*) AS c FROM v2_orders "
+            "  WHERE mode='live' AND side='YES' AND price>0 AND price<0.10 "
+            "  AND status IN ('new', 'sent', 'acked', 'partial') "
+            "  GROUP BY city"
+            ")"
+        ).fetchone()
+        out["yes_lotto_per_city_max"] = int(row[0]) if row else 0
+
+        # 1-hour throughput
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders "
+            "WHERE mode='live' AND side='YES' AND price>0 AND price<0.10 "
+            "AND created_at > datetime('now', '-1 hour')"
+        ).fetchone()
+        out["yes_lotto_posts_1h"] = int(row[0]) if row else 0
+
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders "
+            "WHERE mode='live' AND side='YES' AND price>0 AND price<0.10 "
+            "AND status='filled' "
+            "AND created_at > datetime('now', '-1 hour')"
+        ).fetchone()
+        out["yes_lotto_fills_1h"] = int(row[0]) if row else 0
+
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders "
+            "WHERE mode='live' AND side='YES' AND price>0 AND price<0.10 "
+            "AND status='cancelled' "
+            "AND created_at > datetime('now', '-1 hour')"
+        ).fetchone()
+        out["yes_lotto_cancels_1h"] = int(row[0]) if row else 0
+
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_orders "
+            "WHERE mode='live' AND side='YES' AND price>0 AND price<0.10 "
+            "AND reject_reason='algo_skip: yes_lotto_per_city_cap' "
+            "AND created_at > datetime('now', '-1 hour')"
+        ).fetchone()
+        out["yes_lotto_cap_skips_1h"] = int(row[0]) if row else 0
+
+        # 7-day rolling P&L from closed positions
+        row = conn.execute(
+            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions "
+            "WHERE mode='live' AND side='YES' AND entry_price>0 AND entry_price<0.10 "
+            "AND status='closed' "
+            "AND exit_ts > datetime('now', '-7 days')"
+        ).fetchone()
+        out["yes_lotto_pnl_7d"] = float(row[0]) if row else 0.0
+
+        return out
+    finally:
+        if conn:
+            conn.close()
+
+
+def _check_yes_lotto_warnings(metrics: dict) -> None:
+    """Emit YES_LOTTO_WARN log lines for any tripped soft thresholds.
+
+    Six warnings (spec 2026-04-27 — Task 10):
+      - lotto_count_high: open count > 20
+      - lotto_exposure_high: open USD > $150
+      - lotto_per_city_high: any city has >= 2 open (one before the cap fires at 3)
+      - lotto_cap_skips_burst: > 5 cap skips in last hour
+      - lotto_cancel_rate_high: cancels / posts > 80% in last hour (only if posts > 0)
+      - lotto_pnl_drag: 7-day P&L < -$100
+
+    Takes the already-computed metrics dict to avoid re-querying.
+    """
+    if metrics.get("yes_lotto_open_count", 0) > 20:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_count_high open=%d",
+            metrics["yes_lotto_open_count"],
+        )
+    if metrics.get("yes_lotto_open_usd", 0) > 150:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_exposure_high usd=%.2f",
+            metrics["yes_lotto_open_usd"],
+        )
+    if metrics.get("yes_lotto_per_city_max", 0) >= 2:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_per_city_high max_per_city=%d",
+            metrics["yes_lotto_per_city_max"],
+        )
+    if metrics.get("yes_lotto_cap_skips_1h", 0) > 5:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_cap_skips_burst skips_1h=%d",
+            metrics["yes_lotto_cap_skips_1h"],
+        )
+    posts = metrics.get("yes_lotto_posts_1h", 0)
+    if posts > 0:
+        cancel_rate = metrics.get("yes_lotto_cancels_1h", 0) / posts
+        if cancel_rate > 0.80:
+            log.warning(
+                "YES_LOTTO_WARN: lotto_cancel_rate_high rate=%.1f%% (cancels=%d posts=%d)",
+                cancel_rate * 100,
+                metrics["yes_lotto_cancels_1h"],
+                posts,
+            )
+    if metrics.get("yes_lotto_pnl_7d", 0) < -100:
+        log.warning(
+            "YES_LOTTO_WARN: lotto_pnl_drag pnl_7d=%.2f",
+            metrics["yes_lotto_pnl_7d"],
+        )
+
+
+def _yes_lotto_kill_active_metric() -> int:
+    """Compute kill switch state as 0/1 — separate to defer the import."""
+    try:
+        from v2.execution import _yes_lotto_kill_active
+
+        return 1 if _yes_lotto_kill_active(mode="live") else 0
+    except Exception:
+        log.debug("OPS: yes_lotto_kill_active probe failed", exc_info=True)
+        return 0
+
+
 def _collect_db_metrics(now: datetime) -> dict:
     """Sync helper: collect all DB-sourced metrics. Runs in thread pool."""
     m: dict = {}
@@ -512,6 +675,15 @@ def _collect_db_metrics(now: datetime) -> dict:
         except Exception:
             log.debug("OPS: calibration health check skipped")
 
+        # ── YES lotto telemetry (spec 2026-04-27 — Task 9) ──
+        try:
+            yes_lotto = _compute_yes_lotto_metrics()
+            yes_lotto["yes_lotto_kill_active"] = _yes_lotto_kill_active_metric()
+            m.update(yes_lotto)
+            _check_yes_lotto_warnings(yes_lotto)  # Task 10 — soft warnings on YES lotto thresholds
+        except Exception:
+            log.debug("OPS: yes_lotto metrics collection skipped", exc_info=True)
+
     except Exception:
         log.exception("OPS: DB metrics collection error")
     finally:
@@ -631,6 +803,18 @@ async def collect_metrics(redis=None) -> dict:
     m.setdefault("task_count", None)
     m.setdefault("model_audit_shadow_warning_cities", None)
     m.setdefault("model_audit_shadow_warning_live_cities", None)
+    # YES lotto telemetry (spec 2026-04-27 — Task 9)
+    m.setdefault("yes_lotto_open_count", None)
+    m.setdefault("yes_lotto_open_usd", None)
+    m.setdefault("yes_lotto_open_positions", None)
+    m.setdefault("yes_lotto_open_positions_usd", None)
+    m.setdefault("yes_lotto_per_city_max", None)
+    m.setdefault("yes_lotto_posts_1h", None)
+    m.setdefault("yes_lotto_fills_1h", None)
+    m.setdefault("yes_lotto_cancels_1h", None)
+    m.setdefault("yes_lotto_cap_skips_1h", None)
+    m.setdefault("yes_lotto_pnl_7d", None)
+    m.setdefault("yes_lotto_kill_active", None)
 
     return m
 
@@ -672,6 +856,18 @@ def _persist_metrics(metrics: dict):
         "loss_cap_pct",
         "model_audit_shadow_warning_cities",
         "model_audit_shadow_warning_live_cities",
+        # YES lotto telemetry (spec 2026-04-27 — Task 9)
+        "yes_lotto_open_count",
+        "yes_lotto_open_usd",
+        "yes_lotto_open_positions",
+        "yes_lotto_open_positions_usd",
+        "yes_lotto_per_city_max",
+        "yes_lotto_posts_1h",
+        "yes_lotto_fills_1h",
+        "yes_lotto_cancels_1h",
+        "yes_lotto_cap_skips_1h",
+        "yes_lotto_pnl_7d",
+        "yes_lotto_kill_active",
     ]
     try:
         conn = get_conn("trading")

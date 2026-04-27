@@ -43,6 +43,44 @@ def _create_xgb_shadow_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+def _create_yes_watch_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            signal_id INTEGER,
+            ts TEXT,
+            created_at TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            status TEXT,
+            order_action TEXT,
+            mode TEXT,
+            lead_hours INTEGER,
+            signal_source TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            status TEXT,
+            pnl REAL,
+            mode TEXT,
+            created_at TEXT
+        )"""
+    )
+
+
 def test_integration_test_ops_conn_uses_trading_tier():
     conn = sqlite3.connect(":memory:")
     try:
@@ -705,3 +743,189 @@ def test_collect_xgb_shadow_coverage_summarizes_leads_and_dedupes_block_keys(tmp
     assert d2["mis_scoped_active_block_keys"] == 1
 
     assert summary["missing_shadow_keys"] == [(0, "Singapore", "2026-04-22", "32°C", "YES")]
+
+
+def test_collect_yes_watch_summary_reports_live_dry_and_matched_keys(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_yes_watch_tables(conn)
+        conn.executemany(
+            """INSERT INTO v2_orders (
+                id, signal_id, ts, created_at, city, market_date, bucket, side,
+                price, status, order_action, mode, lead_hours, signal_source
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, 'YES', ?, ?, 'BUY', ?, ?, ?)""",
+            [
+                (1, now, now, "Singapore", "2026-04-22", "32°C", 0.08, "filled", "live", 24, "ols"),
+                (2, now, now, "Singapore", "2026-04-23", "33°C", 0.25, "filled", "live", 24, "ols"),
+                (3, now, now, "Singapore", "2026-04-24", "34°C", 0.07, "filled", "live", 0, "xgb"),
+                (4, now, now, "Singapore", "2026-04-22", "32°C", 0.08, "filled", "dry", 24, "ols"),
+                (5, now, now, "Singapore", "2026-04-23", "33°C", 0.25, "filled", "dry", 24, "ols"),
+                (6, now, now, "Shanghai", "2026-04-23", "25°C", 0.05, "filled", "live", 24, "ols"),
+                (7, now, now, "Singapore", "2026-04-25", "35°C", 0.05, "filled", "live", 24, "ols"),
+            ],
+        )
+        conn.executemany(
+            """INSERT INTO v2_positions (
+                id, order_id, city, market_date, bucket, side, entry_price, shares,
+                cost_basis, status, pnl, mode, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'YES', ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    101,
+                    1,
+                    "Singapore",
+                    "2026-04-22",
+                    "32°C",
+                    0.08,
+                    125.0,
+                    10.0,
+                    "closed",
+                    -10.0,
+                    "live",
+                    now,
+                ),
+                (
+                    102,
+                    2,
+                    "Singapore",
+                    "2026-04-23",
+                    "33°C",
+                    0.25,
+                    80.0,
+                    20.0,
+                    "closed",
+                    20.0,
+                    "live",
+                    now,
+                ),
+                (
+                    103,
+                    3,
+                    "Singapore",
+                    "2026-04-24",
+                    "34°C",
+                    0.07,
+                    100.0,
+                    7.0,
+                    "open",
+                    None,
+                    "live",
+                    now,
+                ),
+                (
+                    104,
+                    4,
+                    "Singapore",
+                    "2026-04-22",
+                    "32°C",
+                    0.08,
+                    125.0,
+                    10.0,
+                    "closed",
+                    15.0,
+                    "dry",
+                    now,
+                ),
+                (
+                    105,
+                    5,
+                    "Singapore",
+                    "2026-04-23",
+                    "33°C",
+                    0.25,
+                    80.0,
+                    20.0,
+                    "closed",
+                    -20.0,
+                    "dry",
+                    now,
+                ),
+                (
+                    106,
+                    6,
+                    "Shanghai",
+                    "2026-04-23",
+                    "25°C",
+                    0.05,
+                    100.0,
+                    5.0,
+                    "closed",
+                    95.0,
+                    "live",
+                    now,
+                ),
+                (
+                    107,
+                    7,
+                    "Singapore",
+                    "2026-04-25",
+                    "35°C",
+                    0.05,
+                    100.0,
+                    5.0,
+                    "closed",
+                    95.0,
+                    "live",
+                    now,
+                ),
+            ],
+        )
+        conn.commit()
+
+        summary = validate_v2_execution.collect_yes_watch_summary(
+            conn,
+            min_market_date="2026-04-22",
+            live_cities={"Singapore"},
+        )
+    finally:
+        conn.close()
+
+    overall = {row["mode"]: row for row in summary["overall"]}
+    live = overall["live"]
+    assert live["opened_count"] == 4
+    assert live["closed_count"] == 3
+    assert live["open_count"] == 1
+    assert live["resolved_dates"] == 3
+    assert live["pnl"] == 105.0
+    assert live["profit_factor"] == 11.5
+    assert live["win_rate"] == 2 / 3
+    assert live["roi"] == 105.0 / 35.0
+
+    dry = overall["dry"]
+    assert dry["opened_count"] == 2
+    assert dry["closed_count"] == 2
+    assert dry["pnl"] == -5.0
+
+    live_cities = [row for row in summary["by_city"] if row["mode"] == "live"]
+    assert [row["city"] for row in live_cities] == ["Singapore"]
+
+    segments = {
+        (row["mode"], row["lead_hours"], row["tier"], row["signal_source"]): row
+        for row in summary["by_segment"]
+    }
+    assert segments[("live", 0, "lotto", "xgb")]["opened_count"] == 1
+    assert segments[("live", 24, "core", "ols")]["pnl"] == 20.0
+    assert segments[("live", 24, "lotto", "ols")]["pnl"] == 85.0
+
+    matched = summary["matched"]
+    assert matched["matched_key_count"] == 2
+    assert matched["live_pnl"] == 10.0
+    assert matched["dry_pnl"] == -5.0
+    assert matched["live_minus_dry_pnl"] == 15.0
+    assert matched["live_worse_key_count"] == 1
+    assert matched["keys"][0] == {
+        "city": "Singapore",
+        "market_date": "2026-04-22",
+        "bucket": "32°C",
+        "side": "YES",
+        "lead_hours": 24,
+        "lead_label": "D-1",
+        "live_pnl": -10.0,
+        "dry_pnl": 15.0,
+        "live_minus_dry_pnl": -25.0,
+        "live_positions": 1,
+        "dry_positions": 1,
+    }

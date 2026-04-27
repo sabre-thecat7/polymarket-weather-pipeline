@@ -178,7 +178,10 @@ CREATE TABLE IF NOT EXISTS v2_signals (
     base_posterior_std REAL,
     xgb_q10 REAL,
     xgb_q50 REAL,
-    xgb_q90 REAL
+    xgb_q90 REAL,
+    model_version_id TEXT,
+    calibration_version_id TEXT,
+    lineage_lookup_status TEXT
 )
 """
 
@@ -226,6 +229,9 @@ _MIGRATE_V2_SIGNALS = [
     "ALTER TABLE v2_signals ADD COLUMN xgb_confirmed INTEGER",
     "ALTER TABLE v2_signals ADD COLUMN xgb_disagree INTEGER",
     "ALTER TABLE v2_signals ADD COLUMN negative_weight_count INTEGER",
+    "ALTER TABLE v2_signals ADD COLUMN model_version_id TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN calibration_version_id TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN lineage_lookup_status TEXT",
 ]
 
 # Peak hour for hours_to_peak computation (match V1: config.DEFAULT_PEAK_HOUR_LOCAL)
@@ -2457,6 +2463,28 @@ class SignalEngine:
             ids = []
             try:
                 conn = get_conn("trading")
+                try:
+                    from v2.model_prediction_lineage import (
+                        ensure_signal_lineage_columns,
+                        lookup_prediction_lineage,
+                    )
+
+                    ensure_signal_lineage_columns(conn)
+                    lineage = lookup_prediction_lineage(
+                        conn,
+                        city=city,
+                        signal_source=signal_source,
+                        variant=variant,
+                    )
+                except (ImportError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                    log.warning(
+                        "Prediction lineage lookup failed for %s %s source=%s; signal insert will continue",
+                        city,
+                        target_date,
+                        signal_source,
+                        exc_info=True,
+                    )
+                    lineage = None
                 for row in rows:
                     cur = conn.execute(
                         "INSERT INTO v2_signals "
@@ -2465,9 +2493,15 @@ class SignalEngine:
                         "xgb_confirmed, xgb_disagree, negative_weight_count, posterior_std, trigger_event, "
                         "local_hour, hours_to_peak, local_lead, signal_source, variant, "
                         "conformal_width, cqr_adjustment, base_posterior_std, "
-                        "xgb_q10, xgb_q50, xgb_q90, sigma_multiplier) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        row,
+                        "xgb_q10, xgb_q50, xgb_q90, sigma_multiplier, "
+                        "model_version_id, calibration_version_id, lineage_lookup_status) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        row
+                        + (
+                            lineage.model_version_id if lineage else None,
+                            lineage.calibration_version_id if lineage else None,
+                            lineage.status if lineage else "lookup_error",
+                        ),
                     )
                     ids.append(cur.lastrowid)
                 conn.commit()
