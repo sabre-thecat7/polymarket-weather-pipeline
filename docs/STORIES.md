@@ -10,6 +10,10 @@ Branch: Story 15 started on `feat/story14-intl-no-guardrails`
 
 Wave 10 overlay (2026-04-27): model-lineage registry work is running in story mode after user direction to continue autonomously until done. Stories 27-31 are complete through schema, OLS/Ridge baseline snapshot, same-key evaluation ledger, trainer metadata hook, and prediction lineage identifiers. Reference: `docs/WAVE10_DESIGN.md`.
 
+WU baseline_v2 follow-up (2026-04-27): added report-only `scripts.evaluate_baseline_v2_gates` and focused tests to evaluate raw + calibrated WU OLS-vs-NWP CSV artifacts before any baseline_v2 promotion call. Latest generated review: `reports/baseline_v2_gate_review_20260427_224520.md` from evidence stem `ols_nwp_wu_benchmark_20260427_183409`; 2/2 candidate gates pass (D-2 shared OLS/NWP agreement, NWP-only NO incremental sleeve), while broad all-lead NWP, D-0, D-1, YES-only NWP, and OLS/NWP conflicts remain excluded. Scope stayed analytics/report-only: no model training, live routing, sizing, OMS, or publish changes.
+
+PF 1.5 model-onboarding source of truth (2026-04-27): added `docs/PF_1_5_MODEL_ONBOARDING.md` as the concise working reference for the current OLS INTL D-1 product, D-2 OLS/NWP canary path, GBM shadow onboarding, same-key evaluation, and PF >= 1.5 promotion gates. No runtime behavior changed.
+
 Approved planning assumptions (2026-04-15):
 - XGB unavailable during NO confirmation -> fail open with WARNING
 - Divergence guardrail uses the latest forecast snapshot at or before signal time with a minimum of 5 models

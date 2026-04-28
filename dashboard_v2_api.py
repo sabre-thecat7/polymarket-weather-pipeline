@@ -14,7 +14,7 @@ import sys
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -28,6 +28,11 @@ from scripts.validate_v2_execution import (
 )
 from split_db_reads import get_wu_latest_date
 from v2 import config as v2cfg
+from wallet_analytics.service import (
+    DEFAULT_WALLET,
+    WalletAnalyticsError,
+    build_wallet_analytics_payload,
+)
 
 log = logging.getLogger(__name__)
 
@@ -143,6 +148,33 @@ def _serialize_xgb_shadow_summary(shadow_summary: dict[str, object]) -> dict[str
 @app.get("/")
 async def index():
     return FileResponse(os.path.join(STATIC_DIR, "dashboard.html"))
+
+
+@app.get("/wallet")
+def wallet_analytics_page():
+    return FileResponse(os.path.join(STATIC_DIR, "wallet_analytics.html"))
+
+
+@app.get("/api/wallet-analytics")
+async def wallet_analytics(
+    wallet: str = DEFAULT_WALLET,
+    refresh: bool = False,
+    max_trades: int = 1000,
+    max_activity: int = 500,
+    max_positions: int = 1000,
+    max_closed: int = 500,
+):
+    try:
+        return build_wallet_analytics_payload(
+            wallet=wallet,
+            refresh=refresh,
+            max_trades=max_trades,
+            max_activity=max_activity,
+            max_positions=max_positions,
+            max_closed=max_closed,
+        )
+    except WalletAnalyticsError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 def _execution_quality(conn, mode: str) -> dict:
