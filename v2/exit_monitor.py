@@ -41,6 +41,349 @@ SPREAD_GUARD = 0.20  # Skip prices with bid-ask spread > 20¢
 STATS_LOG_INTERVAL = 300  # Log stats every 5 min
 GUARD_COUNTER_FLUSH_INTERVAL = 60  # Persist guard counters every minute
 
+# ── Snapshot fallback (spec 2026-04-27) ───────────────────────────
+# When a position's realtime WS update is stale > 10 min, run a parallel
+# activation path using market_snapshots mid price. Activation only — the
+# fallback never places SELL orders. When WS recovers, realtime takes over.
+SNAPSHOT_FALLBACK_STALE_THRESHOLD_S = 600  # 10 min
+SNAPSHOT_FALLBACK_ENABLED = True  # kill switch for emergencies
+SNAPSHOT_FALLBACK_TRIGGER_SOURCE = "snapshot_fallback"
+SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S = 600  # don't use snapshots older than 10 min
+LAST_RT_TS_REDIS_KEY = "pm:exit:last_rt_ts"  # Redis hash: token_id → monotonic ts str
+
+
+def _is_stale_for_fallback(last_rt_ts: float | None, now_monotonic: float) -> bool:
+    """True if the last realtime update for this token is stale beyond threshold.
+
+    Defensive: missing timestamp (never seen) is treated as stale so a fresh
+    position on a quiet token gets fallback coverage immediately. Clock skew
+    (last_rt_ts > now) is treated as not stale to avoid spurious fallbacks.
+    """
+    if last_rt_ts is None:
+        return True
+    age = now_monotonic - last_rt_ts
+    if age < 0:
+        return False
+    return age > SNAPSHOT_FALLBACK_STALE_THRESHOLD_S
+
+
+def _fallback_decide(position: dict, snapshot_price: float) -> dict:
+    """Decide what fallback action to take for a position given a snapshot price.
+
+    Pure function — no DB or network. Returns a dict with:
+      action: 'activate' | 'update_peak' | 'skip'
+      new_peak: float (when action != 'skip')
+      skip_reason: str (when action == 'skip')
+
+    Spec scope: live YES positions only, must have tp_activation set.
+    """
+    import math
+
+    # Scope filters
+    if position.get("side") != "YES":
+        return {"action": "skip", "skip_reason": "side_not_yes"}
+    if position.get("mode") != "live":
+        return {"action": "skip", "skip_reason": "mode_not_live"}
+    if position.get("status") != "open":
+        return {"action": "skip", "skip_reason": "status_not_open"}
+
+    tp_activation = position.get("tp_activation")
+    if tp_activation is None:
+        return {"action": "skip", "skip_reason": "no_tp_activation"}
+
+    entry = position.get("entry_price") or 0.0
+    if entry <= 0:
+        return {"action": "skip", "skip_reason": "invalid_entry_price"}
+
+    # Price sanity
+    if snapshot_price is None or math.isnan(snapshot_price) or snapshot_price <= 0:
+        return {"action": "skip", "skip_reason": "invalid_snapshot_price"}
+
+    activation_price = entry * tp_activation
+    tp_activated = position.get("tp_activated", 0)
+    trail_peak = position.get("trail_peak") or entry
+
+    # State machine
+    if tp_activated == 0 and snapshot_price >= activation_price:
+        return {"action": "activate", "new_peak": snapshot_price}
+    if tp_activated == 1 and snapshot_price > trail_peak:
+        return {"action": "update_peak", "new_peak": snapshot_price}
+
+    return {"action": "skip", "skip_reason": "no_state_change"}
+
+
+def _query_open_yes_live_positions() -> list:
+    """Sync SELECT of open YES live positions with tp_activation set.
+
+    Acquires its own DB connection (must run inside the thread that uses it
+    to satisfy SQLite's default check_same_thread=True). Run via asyncio.to_thread.
+    """
+    conn = None
+    try:
+        conn = get_conn("trading")
+        return conn.execute(
+            """SELECT id, city, market_date, bucket, side, entry_price,
+                      tp_activation, tp_pullback, tp_take_pct, trail_peak,
+                      tp_activated, status, mode, exit_strategy, clob_token_id
+               FROM v2_positions
+               WHERE status='open' AND mode='live' AND side='YES'
+                 AND tp_activation IS NOT NULL"""
+        ).fetchall()
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _row_to_position_dict(row) -> dict:
+    """Convert a v2_positions tuple row to the position dict shape used by _fallback_decide."""
+    return {
+        "id": row[0],
+        "city": row[1],
+        "market_date": row[2],
+        "bucket": row[3],
+        "side": row[4],
+        "entry_price": row[5],
+        "tp_activation": row[6],
+        "tp_pullback": row[7],
+        "tp_take_pct": row[8],
+        "trail_peak": row[9],
+        "tp_activated": row[10],
+        "status": row[11],
+        "mode": row[12],
+        "exit_strategy": row[13],
+        "clob_token_id": row[14],
+    }
+
+
+def _apply_decision_sync(pos: dict, decision: dict, snapshot_price: float, new_peak: float) -> str:
+    """Sync UPDATE+INSERT+COMMIT.
+
+    Acquires its own DB connection (must run inside the thread that uses it
+    to satisfy SQLite's default check_same_thread=True). Run via asyncio.to_thread.
+
+    Returns: 'activated' | 'peak_updated' | 'noop' (raced with another writer).
+    """
+    now_iso = _now_iso()
+    conn = None
+    try:
+        conn = get_conn("trading")
+        if decision["action"] == "activate":
+            cursor = conn.execute(
+                "UPDATE v2_positions SET tp_activated=1, trail_peak=?, updated_at=? "
+                "WHERE id=? AND status='open' AND tp_activated=0",
+                (new_peak, now_iso, pos["id"]),
+            )
+            if cursor.rowcount == 0:
+                return "noop"
+            _insert_fallback_tp_event_with_ts(
+                conn, pos, snapshot_price, new_peak, "activation", now_iso
+            )
+            conn.commit()
+            return "activated"
+
+        if decision["action"] == "update_peak":
+            cursor = conn.execute(
+                "UPDATE v2_positions SET trail_peak=?, updated_at=? "
+                "WHERE id=? AND status='open' AND tp_activated=1 AND trail_peak < ?",
+                (new_peak, now_iso, pos["id"], new_peak),
+            )
+            if cursor.rowcount == 0:
+                return "noop"
+            _insert_fallback_tp_event_with_ts(conn, pos, snapshot_price, new_peak, "peak", now_iso)
+            conn.commit()
+            return "peak_updated"
+
+        return "noop"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+async def _snapshot_fallback_sweep_impl(
+    last_rt_ts: dict[str, float],
+    now_monotonic: float,
+    get_snapshot_price,
+) -> dict:
+    """Pure-ish sweep implementation — DB calls off-threaded with their own connections.
+
+    Returns dict with counts: activated, peaks, stale_count, errors.
+    Does NOT call any external services. The real ExitMonitor wires this to
+    a market_snapshots query. Each sync helper acquires its own connection so
+    SQLite's default check_same_thread=True is satisfied.
+    """
+    import asyncio as _asyncio
+
+    # Initial position query — off-thread (blocking SELECT, opens own conn)
+    rows = await _asyncio.to_thread(_query_open_yes_live_positions)
+    counts = {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+
+    for row in rows:
+        try:
+            pos = _row_to_position_dict(row)
+            token = pos["clob_token_id"]
+            if not _is_stale_for_fallback(last_rt_ts.get(token), now_monotonic):
+                continue
+            counts["stale_count"] += 1
+
+            snapshot_price = await get_snapshot_price(
+                pos["city"], pos["market_date"], pos["bucket"]
+            )
+            if snapshot_price is None:
+                log.debug(
+                    "snapshot fallback: no snapshot for pos=%d city=%s bucket=%s",
+                    pos["id"],
+                    pos["city"],
+                    pos["bucket"],
+                )
+                continue
+
+            decision = _fallback_decide(pos, float(snapshot_price))
+            if decision["action"] == "skip":
+                log.debug(
+                    "snapshot fallback skip: pos=%d reason=%s",
+                    pos["id"],
+                    decision["skip_reason"],
+                )
+                continue
+
+            new_peak = decision["new_peak"]
+
+            # Off-thread the UPDATE+INSERT+COMMIT block (opens own conn)
+            outcome = await _asyncio.to_thread(
+                _apply_decision_sync, pos, decision, snapshot_price, new_peak
+            )
+            if outcome == "activated":
+                counts["activated"] += 1
+            elif outcome == "peak_updated":
+                counts["peaks"] += 1
+
+        except Exception as exc:
+            log.warning(
+                "snapshot fallback sweep: error on position %s: %s",
+                row[0] if row else "?",
+                exc,
+            )
+            counts["errors"] += 1
+
+    return counts
+
+
+def _now_iso() -> str:
+    """UTC ISO-8601 timestamp string for DB writes."""
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _insert_fallback_tp_event(conn, pos, current_price, peak_price, event_type):
+    """Insert a v2_tp_events row tagged with trigger_source='snapshot_fallback'."""
+    _insert_fallback_tp_event_with_ts(conn, pos, current_price, peak_price, event_type, _now_iso())
+
+
+def _insert_fallback_tp_event_with_ts(
+    conn, pos: dict, current_price: float, peak_price: float, event_type: str, ts: str
+) -> None:
+    """Insert a v2_tp_events row with an explicit ts (avoids _now_iso drift between updated_at and ts)."""
+    activation_price = pos["entry_price"] * pos["tp_activation"]
+    conn.execute(
+        """INSERT INTO v2_tp_events (
+            ts, position_id, event_type, trigger_source,
+            city, market_date, bucket, side, mode, exit_strategy,
+            entry_price, current_price, current_yes_price,
+            activation_multiple, activation_price,
+            pullback_pct, take_pct, peak_price
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            ts,
+            pos["id"],
+            event_type,
+            SNAPSHOT_FALLBACK_TRIGGER_SOURCE,
+            pos["city"],
+            pos["market_date"],
+            pos["bucket"],
+            pos["side"],
+            pos["mode"],
+            pos["exit_strategy"],
+            pos["entry_price"],
+            current_price,
+            current_price,
+            pos["tp_activation"],
+            activation_price,
+            pos["tp_pullback"],
+            pos["tp_take_pct"],
+            peak_price,
+        ),
+    )
+
+
+def _bucket_like_patterns(bucket: str) -> list[str]:
+    """Generate candidate LIKE patterns for a short bucket label.
+
+    Examples:
+      "19°C"   → ["%19°C%"]
+      "≤19°C"  → ["%≤19°C%", "%19°C or below%"]
+      "≥19°C"  → ["%≥19°C%", "%19°C or higher%", "%19°C or above%"]
+      "≥86"    → ["%≥86%", "%86 or higher%", "%86 or above%"]
+      "≤55"    → ["%≤55%", "%55 or below%"]
+
+    The first pattern is the literal short label; subsequent patterns cover
+    the canonical boundary text used in market_snapshots.bucket_label.
+    """
+    import re
+
+    patterns = [f"%{bucket}%"]
+    m = re.match(r"≤(-?\d+)(°[CF])?", bucket)
+    if m:
+        num, unit = m.group(1), m.group(2) or ""
+        patterns.append(f"%{num}{unit} or below%")
+    m = re.match(r"≥(-?\d+)(°[CF])?", bucket)
+    if m:
+        num, unit = m.group(1), m.group(2) or ""
+        patterns.append(f"%{num}{unit} or higher%")
+        patterns.append(f"%{num}{unit} or above%")
+    return patterns
+
+
+async def _fetch_latest_snapshot_price(city: str, market_date: str, bucket: str) -> float | None:
+    """Fetch the latest market_snapshots.yes_price for (city, market_date, bucket).
+
+    Returns None if no snapshot exists or the latest snapshot is older than
+    SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S.
+
+    bucket_label in market_snapshots is the full question text. Boundary buckets
+    use "or below"/"or higher"/"or above" text instead of ≤/≥ chars. We try all
+    candidate patterns so e.g. "≤19°C" matches "be 19°C or below" and
+    "≥19°C" matches "be 19°C or higher".
+    """
+    import asyncio as _asyncio
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(seconds=SNAPSHOT_FALLBACK_MAX_SNAPSHOT_AGE_S)
+    ).isoformat()
+    patterns = _bucket_like_patterns(bucket)
+
+    def _query():
+        conn = None
+        try:
+            conn = get_conn("market")
+            for pattern in patterns:
+                row = conn.execute(
+                    "SELECT yes_price FROM market_snapshots "
+                    "WHERE city=? AND market_date=? AND bucket_label LIKE ? "
+                    "AND fetch_ts > ? "
+                    "ORDER BY fetch_ts DESC LIMIT 1",
+                    (city, market_date, pattern, cutoff),
+                ).fetchone()
+                if row is not None:
+                    return row[0]
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    return await _asyncio.to_thread(_query)
+
 
 @dataclass(frozen=True)
 class PositionSnapshot:
@@ -60,10 +403,11 @@ class PositionSnapshot:
 class ExitMonitor:
     """Real-time exit checking driven by WebSocket price updates."""
 
-    def __init__(self, position_manager, mode: str = "dry", exceedance_model=None):
+    def __init__(self, position_manager, mode: str = "dry", exceedance_model=None, redis=None):
         self.pos_mgr = position_manager
         self.mode = mode
         self._exceedance_model = exceedance_model
+        self._redis = redis  # optional async redis client for last_rt_ts persistence
         self._price_queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX_SIZE)
         self._token_index: dict[str, list[PositionSnapshot]] = {}
         self._last_check: dict[int, float] = {}  # position_id → last check timestamp
@@ -81,6 +425,9 @@ class ExitMonitor:
             "spread_skips": 0,
         }
         self._guard_shadow_frozen_positions: set[int] = set()
+        # Snapshot fallback (spec 2026-04-27): tracks last WS-fed price update per
+        # token so the fallback sweep can detect stale tokens. monotonic seconds.
+        self._last_realtime_update_ts: dict[str, float] = {}
 
     # ── Public: called from WebSocket handler ──────────────────────
 
@@ -91,14 +438,33 @@ class ExitMonitor:
         Uses mid for trigger detection; worker reads best_bid separately
         for P&L valuation if needed.
         """
-        # Spread guard: skip unreliable prices
+        # 1. Only process tokens that have open positions (fast O(1) check; bounds dict size)
+        if token_id not in self._token_index:
+            return
+
+        # 2. Record realtime update time — proves WS is alive for this tracked token.
+        # Must fire before the spread guard so consistently wide-spread tokens (e.g.
+        # thin lotto markets early in the day) still refresh the staleness timestamp
+        # even when their spread is too wide to action.
+        # Snapshot fallback (spec 2026-04-27): records realtime update time for staleness check
+        self._last_realtime_update_ts[token_id] = monotonic()
+        # Persist to Redis for cross-process observability (ops_monitor, audit script)
+        if self._redis is not None:
+            import asyncio as _asyncio
+
+            try:
+                # Schedule async write — don't await (on_price_update is sync, called from WS callback)
+                _asyncio.get_running_loop().create_task(
+                    self._persist_last_rt_ts(token_id, self._last_realtime_update_ts[token_id])
+                )
+            except RuntimeError:
+                # No running event loop (test context) — skip persistence
+                pass
+
+        # 3. Spread guard: skip unreliable prices for downstream queue-puts and TP fires
         spread = best_ask - best_bid
         if spread > SPREAD_GUARD or best_bid <= 0 or best_ask <= 0:
             self._stats["spread_skips"] += 1
-            return
-
-        # Only process tokens that have open positions
-        if token_id not in self._token_index:
             return
 
         mid = (best_bid + best_ask) / 2.0
@@ -122,6 +488,13 @@ class ExitMonitor:
                     self._price_queue.qsize(),
                     QUEUE_MAX_SIZE,
                 )
+
+    async def _persist_last_rt_ts(self, token_id: str, ts: float) -> None:
+        """Fire-and-forget Redis write — failures don't propagate."""
+        try:
+            await self._redis.hset(LAST_RT_TS_REDIS_KEY, token_id, str(ts))
+        except Exception:
+            pass  # Redis unavailable; in-process dict still authoritative for the sweep
 
     # ── Index: token_id → positions ────────────────────────────────
 
@@ -278,6 +651,25 @@ class ExitMonitor:
         )
         if not ok:
             log.error("ExitMonitor: failed to checkpoint guard shadow counters")
+
+    async def _snapshot_fallback_sweep(self) -> dict:
+        """Run one snapshot-fallback sweep cycle.
+
+        Returns counts dict for stat-cycle logging. Safe to call without WS
+        connectivity. Spec: docs/superpowers/specs/2026-04-27-yes-tp-snapshot-fallback-design.md
+        """
+        if not SNAPSHOT_FALLBACK_ENABLED:
+            return {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+
+        from time import monotonic as _monotonic
+
+        now_mono = _monotonic()
+
+        return await _snapshot_fallback_sweep_impl(
+            last_rt_ts=self._last_realtime_update_ts,
+            now_monotonic=now_mono,
+            get_snapshot_price=_fetch_latest_snapshot_price,
+        )
 
     # ── Worker: drains queue, dispatches exit checks ───────────────
 
@@ -460,33 +852,46 @@ class ExitMonitor:
                 log.exception("ExitMonitor refresh error")
             await asyncio.sleep(INDEX_REFRESH_INTERVAL)
 
+    async def _log_stats(self):
+        """Emit one stats log line, including snapshot-fallback sweep counts."""
+        try:
+            sweep = await self._snapshot_fallback_sweep()
+        except Exception:
+            log.exception("ExitMonitor snapshot fallback sweep error in stats cycle")
+            sweep = {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+        s = self._stats
+        n_tokens = len(self._token_index)
+        n_positions = sum(len(v) for v in self._token_index.values())
+        qsize = self._price_queue.qsize()
+        log.info(
+            "ExitMonitor: %d checks, %d TP activations, %d TP exits, "
+            "%d price resolutions, guard=%d/%d/%d (checks/fires/exits), "
+            "%d debounced, %d spread skips, "
+            "%d queue drops, queue=%d, tokens=%d, positions=%d"
+            " | fallback=%d/%d/%d (act/peak/stale)",
+            s["checks"],
+            s["tp_activations"],
+            s["tp_exits"],
+            s["price_resolutions"],
+            s["guard_checks"],
+            s["guard_fires"],
+            s["guard_exits"],
+            s["debounced"],
+            s["spread_skips"],
+            s["queue_drops"],
+            qsize,
+            n_tokens,
+            n_positions,
+            sweep["activated"],
+            sweep["peaks"],
+            sweep["stale_count"],
+        )
+
     async def _stats_loop(self):
         """Log stats every 5 min."""
         while self._running:
             await asyncio.sleep(STATS_LOG_INTERVAL)
-            s = self._stats
-            n_tokens = len(self._token_index)
-            n_positions = sum(len(v) for v in self._token_index.values())
-            qsize = self._price_queue.qsize()
-            log.info(
-                "ExitMonitor: %d checks, %d TP activations, %d TP exits, "
-                "%d price resolutions, guard=%d/%d/%d (checks/fires/exits), "
-                "%d debounced, %d spread skips, "
-                "%d queue drops, queue=%d, tokens=%d, positions=%d",
-                s["checks"],
-                s["tp_activations"],
-                s["tp_exits"],
-                s["price_resolutions"],
-                s["guard_checks"],
-                s["guard_fires"],
-                s["guard_exits"],
-                s["debounced"],
-                s["spread_skips"],
-                s["queue_drops"],
-                qsize,
-                n_tokens,
-                n_positions,
-            )
+            await self._log_stats()
 
     async def _guard_counter_loop(self):
         """Persist guard counters periodically so restarts keep the evidence totals."""

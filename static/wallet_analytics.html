@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Wallet Analytics</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        ink: { 950: '#06070a', 900: '#101216', 800: '#171b21', 700: '#252b33' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body { background:#06070a; color:#e5e7eb; }
+        .panel { background:#101216; border:1px solid #252b33; border-radius:8px; }
+        .metric { background:#171b21; border:1px solid #252b33; border-radius:8px; }
+        .positive { color:#4ade80; }
+        .negative { color:#f87171; }
+        .neutral { color:#cbd5e1; }
+        .muted { color:#94a3b8; }
+        .input { background:#101216; border:1px solid #374151; border-radius:6px; color:#e5e7eb; }
+        th { color:#94a3b8; font-weight:600; }
+        td, th { border-bottom:1px solid rgba(37,43,51,.85); }
+    </style>
+</head>
+<body>
+    <main class="max-w-7xl mx-auto px-4 py-5">
+        <div class="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4 mb-5">
+            <div>
+                <div class="text-xs uppercase tracking-wide text-slate-500 font-semibold">Polymarket public wallet</div>
+                <h1 class="text-2xl font-semibold mt-1">Wallet Analytics</h1>
+                <div id="profile-line" class="text-sm muted mt-1">Loading...</div>
+            </div>
+            <div class="flex flex-col sm:flex-row gap-2 sm:items-center w-full lg:w-auto">
+                <input id="wallet-input" class="input px-3 py-2 text-sm w-full sm:w-[28rem]" value="0x5f211a24da4c005d9438a1ea269673b85ed0b376">
+                <select id="scope-select" class="input px-3 py-2 text-sm">
+                    <option value="all">All markets</option>
+                    <option value="temperature">Temperature only</option>
+                </select>
+                <button id="load-btn" class="px-3 py-2 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-semibold">Load</button>
+                <button id="refresh-btn" class="px-3 py-2 rounded bg-ink-700 hover:bg-slate-600 text-slate-100 text-sm font-semibold">Refresh</button>
+            </div>
+        </div>
+
+        <div id="status" class="panel px-3 py-2 text-sm muted mb-4">Waiting for data...</div>
+        <section class="grid grid-cols-2 lg:grid-cols-7 gap-3 mb-5" id="metrics"></section>
+
+        <section class="grid grid-cols-1 xl:grid-cols-3 gap-4 mb-5">
+            <div class="panel p-4 xl:col-span-2">
+                <div class="flex items-center justify-between mb-3 gap-3">
+                    <h2 class="font-semibold">City Notional</h2>
+                    <span id="city-count" class="text-xs muted"></span>
+                </div>
+                <canvas id="city-chart" height="120"></canvas>
+            </div>
+            <div class="panel p-4">
+                <h2 class="font-semibold mb-3">Price Bands</h2>
+                <canvas id="price-chart" height="190"></canvas>
+            </div>
+        </section>
+
+        <section class="grid grid-cols-1 xl:grid-cols-2 gap-4 mb-5">
+            <div class="panel p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="font-semibold">Recent Trades</h2>
+                    <span id="trade-count" class="text-xs muted"></span>
+                </div>
+                <div class="overflow-auto max-h-[30rem]">
+                    <table class="w-full text-xs min-w-[780px]">
+                        <thead class="sticky top-0 bg-ink-800">
+                            <tr>
+                                <th class="text-left p-2">Time</th>
+                                <th class="text-left p-2">Market</th>
+                                <th class="text-left p-2">City</th>
+                                <th class="text-center p-2">Side</th>
+                                <th class="text-right p-2">Price</th>
+                                <th class="text-right p-2">Size</th>
+                                <th class="text-right p-2">USDC</th>
+                            </tr>
+                        </thead>
+                        <tbody id="trades-body"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="panel p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="font-semibold">Open Positions</h2>
+                    <span id="position-count" class="text-xs muted"></span>
+                </div>
+                <div class="overflow-auto max-h-[30rem]">
+                    <table class="w-full text-xs min-w-[760px]">
+                        <thead class="sticky top-0 bg-ink-800">
+                            <tr>
+                                <th class="text-left p-2">Market</th>
+                                <th class="text-left p-2">City</th>
+                                <th class="text-center p-2">Outcome</th>
+                                <th class="text-right p-2">Avg</th>
+                                <th class="text-right p-2">Now</th>
+                                <th class="text-right p-2">Value</th>
+                                <th class="text-right p-2">P&amp;L</th>
+                            </tr>
+                        </thead>
+                        <tbody id="positions-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <section class="panel p-4 mb-5">
+            <div class="flex items-center justify-between mb-3">
+                <h2 class="font-semibold">Top Events</h2>
+                <span id="event-count" class="text-xs muted"></span>
+            </div>
+            <div class="overflow-auto max-h-80">
+                <table class="w-full text-xs min-w-[720px]">
+                    <thead class="sticky top-0 bg-ink-800">
+                        <tr>
+                            <th class="text-left p-2">Event</th>
+                            <th class="text-right p-2">Trades</th>
+                            <th class="text-right p-2">USDC</th>
+                        </tr>
+                    </thead>
+                    <tbody id="events-body"></tbody>
+                </table>
+            </div>
+        </section>
+
+        <div class="text-xs muted pb-4" id="notes"></div>
+    </main>
+
+    <script>
+        let payload = null;
+        let cityChart = null;
+        let priceChart = null;
+
+        const hasValue = n => n !== null && n !== undefined && n !== '' && Number.isFinite(Number(n));
+        const fmtUsd = n => `$${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        const fmtUsdMaybe = n => hasValue(n) ? fmtUsd(n) : '-';
+        const fmtNum = n => Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 });
+        const fmtPct = n => `${(Number(n || 0) * 100).toFixed(1)}%`;
+        const pnlClass = n => !hasValue(n) ? 'neutral' : Number(n) > 0 ? 'positive' : Number(n) < 0 ? 'negative' : 'neutral';
+        const esc = text => String(text ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]));
+
+        function scopedTrades() {
+            const trades = payload?.recent_trades || [];
+            return document.getElementById('scope-select').value === 'temperature'
+                ? trades.filter(t => t.is_temperature)
+                : trades;
+        }
+
+        function scopedPositions() {
+            const positions = payload?.positions || [];
+            return document.getElementById('scope-select').value === 'temperature'
+                ? positions.filter(p => p.is_temperature)
+                : positions;
+        }
+
+        function metric(label, value, cls = 'neutral', sub = '') {
+            return `<div class="metric p-3 min-h-[5.5rem]"><div class="text-xs muted">${label}</div><div class="text-xl font-semibold mt-1 ${cls}">${value}</div><div class="text-xs muted mt-1">${sub}</div></div>`;
+        }
+
+        function render() {
+            if (!payload) return;
+            const trades = scopedTrades();
+            const positions = scopedPositions();
+            const notional = trades.reduce((sum, t) => sum + Number(t.notional || 0), 0);
+            const currentValue = positions.reduce((sum, p) => sum + Number(p.current_value || 0), 0);
+            const pnl = positions.reduce((sum, p) => sum + Number(p.cash_pnl || 0), 0);
+            const buys = trades.filter(t => t.side === 'BUY').length;
+            const sells = trades.filter(t => t.side === 'SELL').length;
+            const tempTrades = trades.filter(t => t.is_temperature).length;
+            const summary = payload.summary || {};
+            const profitSub = summary.profit_points
+                ? `${summary.profit_points} user-pnl samples`
+                : esc(summary.pnl_api_error || 'unavailable');
+
+            document.getElementById('metrics').innerHTML = [
+                metric('Trades', fmtNum(trades.length), 'neutral', `${buys} buy / ${sells} sell`),
+                metric('USDC Volume', fmtUsd(notional), 'neutral', `Avg ${fmtUsd(trades.length ? notional / trades.length : 0)}`),
+                metric('Open Value', fmtUsd(currentValue), 'neutral', `${positions.length} positions`),
+                metric('Open P&L', fmtUsd(pnl), pnlClass(pnl), 'cash P&L'),
+                metric('All-Time Profit', fmtUsdMaybe(summary.all_time_profit), pnlClass(summary.all_time_profit), profitSub),
+                metric('Temperature Share', fmtPct(summary.temperature_trade_share), 'neutral', `${tempTrades} visible trades`),
+                metric('Snapshot', esc(payload.snapshot?.cache_status || '-'), 'neutral', esc((payload.snapshot?.fetched_at || '').slice(0, 19)))
+            ].join('');
+
+            renderProfile();
+            renderCharts(trades, positions);
+            renderTrades(trades);
+            renderPositions(positions);
+            renderEvents(trades);
+            document.getElementById('notes').textContent = (payload.notes || []).join(' ');
+        }
+
+        function renderProfile() {
+            const profile = payload.profile || {};
+            const display = [profile.name, profile.pseudonym].filter(Boolean).join(' / ') || payload.wallet;
+            document.getElementById('profile-line').textContent = `${display}${profile.bio ? ' - ' + profile.bio : ''}`;
+        }
+
+        function renderCharts(trades, positions) {
+            const city = new Map();
+            for (const trade of trades) {
+                const key = trade.city || 'Other';
+                city.set(key, (city.get(key) || 0) + Number(trade.notional || 0));
+            }
+            for (const position of positions) {
+                const key = position.city || 'Other';
+                city.set(key, (city.get(key) || 0) + Number(position.current_value || 0));
+            }
+            const cityRows = [...city.entries()].sort((a, b) => b[1] - a[1]).slice(0, 15);
+            document.getElementById('city-count').textContent = `${cityRows.length} shown`;
+            if (cityChart) cityChart.destroy();
+            cityChart = new Chart(document.getElementById('city-chart'), {
+                type: 'bar',
+                data: { labels: cityRows.map(r => r[0]), datasets: [{ data: cityRows.map(r => r[1]), backgroundColor: '#22d3ee', borderRadius: 4 }] },
+                options: { plugins:{ legend:{ display:false } }, scales:{ x:{ ticks:{ color:'#94a3b8' }, grid:{ display:false } }, y:{ ticks:{ color:'#94a3b8' }, grid:{ color:'rgba(148,163,184,.12)' } } } }
+            });
+
+            const bands = ['<1c','1-5c','5-10c','10-25c','25-50c','>=50c'];
+            const counts = Object.fromEntries(bands.map(b => [b, 0]));
+            for (const trade of trades) {
+                const price = Number(trade.price || 0);
+                const band = price < .01 ? '<1c' : price < .05 ? '1-5c' : price < .10 ? '5-10c' : price < .25 ? '10-25c' : price < .50 ? '25-50c' : '>=50c';
+                counts[band] += 1;
+            }
+            if (priceChart) priceChart.destroy();
+            priceChart = new Chart(document.getElementById('price-chart'), {
+                type: 'doughnut',
+                data: { labels: bands, datasets: [{ data: bands.map(b => counts[b]), backgroundColor: ['#22d3ee','#4ade80','#facc15','#fb7185','#a78bfa','#f472b6'], borderColor:'#101216' }] },
+                options: { plugins:{ legend:{ labels:{ color:'#cbd5e1', boxWidth:10 } } } }
+            });
+        }
+
+        function renderTrades(trades) {
+            document.getElementById('trade-count').textContent = `${trades.length} shown`;
+            document.getElementById('trades-body').innerHTML = trades.slice(0, 120).map(t => `
+                <tr>
+                    <td class="p-2 muted whitespace-nowrap">${esc((t.time || '').slice(5, 16).replace('T', ' '))}</td>
+                    <td class="p-2 max-w-[22rem] truncate" title="${esc(t.title)}">${esc(t.title || '-')}</td>
+                    <td class="p-2 whitespace-nowrap">${esc(t.city || '-')}</td>
+                    <td class="p-2 text-center ${t.side === 'BUY' ? 'positive' : 'negative'}">${esc(t.side || '-')}</td>
+                    <td class="p-2 text-right">${Number(t.price || 0).toFixed(3)}</td>
+                    <td class="p-2 text-right">${fmtNum(t.size)}</td>
+                    <td class="p-2 text-right">${fmtUsd(t.notional)}</td>
+                </tr>`).join('');
+        }
+
+        function renderPositions(positions) {
+            document.getElementById('position-count').textContent = `${positions.length} shown`;
+            document.getElementById('positions-body').innerHTML = positions.slice(0, 120).map(p => `
+                <tr>
+                    <td class="p-2 max-w-[22rem] truncate" title="${esc(p.title)}">${esc(p.title || '-')}</td>
+                    <td class="p-2 whitespace-nowrap">${esc(p.city || '-')}</td>
+                    <td class="p-2 text-center">${esc(p.outcome || '-')}</td>
+                    <td class="p-2 text-right">${Number(p.avg_price || 0).toFixed(3)}</td>
+                    <td class="p-2 text-right">${Number(p.cur_price || 0).toFixed(3)}</td>
+                    <td class="p-2 text-right">${fmtUsd(p.current_value)}</td>
+                    <td class="p-2 text-right ${pnlClass(p.cash_pnl)}">${fmtUsd(p.cash_pnl)}</td>
+                </tr>`).join('');
+        }
+
+        function renderEvents(trades) {
+            const events = new Map();
+            for (const trade of trades) {
+                const key = trade.event_slug || 'Other';
+                const row = events.get(key) || { trades:0, notional:0 };
+                row.trades += 1;
+                row.notional += Number(trade.notional || 0);
+                events.set(key, row);
+            }
+            const rows = [...events.entries()].sort((a, b) => b[1].notional - a[1].notional).slice(0, 40);
+            document.getElementById('event-count').textContent = `${rows.length} shown`;
+            document.getElementById('events-body').innerHTML = rows.map(([event, row]) => `
+                <tr>
+                    <td class="p-2">${esc(event)}</td>
+                    <td class="p-2 text-right">${fmtNum(row.trades)}</td>
+                    <td class="p-2 text-right">${fmtUsd(row.notional)}</td>
+                </tr>`).join('');
+        }
+
+        async function load(refresh = false) {
+            const wallet = document.getElementById('wallet-input').value.trim();
+            const status = document.getElementById('status');
+            status.textContent = refresh ? 'Refreshing snapshot...' : 'Loading snapshot...';
+            status.classList.remove('text-red-300');
+            try {
+                const response = await fetch(`/api/wallet-analytics?wallet=${encodeURIComponent(wallet)}&refresh=${refresh ? 'true' : 'false'}&max_trades=1000&max_activity=500&max_positions=1000&max_closed=500`);
+                if (!response.ok) {
+                    const err = await response.json().catch(() => ({}));
+                    throw new Error(err.detail || `HTTP ${response.status}`);
+                }
+                payload = await response.json();
+                status.textContent = `${payload.snapshot.cache_status} | ${payload.snapshot.source} | ${payload.snapshot.fetched_at}`;
+                render();
+            } catch (err) {
+                status.textContent = `Error: ${err.message}`;
+                status.classList.add('text-red-300');
+            }
+        }
+
+        document.getElementById('load-btn').addEventListener('click', () => load(false));
+        document.getElementById('refresh-btn').addEventListener('click', () => load(true));
+        document.getElementById('scope-select').addEventListener('change', render);
+        load(false);
+    </script>
+</body>
+</html>

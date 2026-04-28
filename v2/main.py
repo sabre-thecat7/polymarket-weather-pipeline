@@ -983,6 +983,7 @@ async def main(
         position_manager=pos_mgr,
         mode=trade_mode,
         exceedance_model=_exceedance_model,
+        redis=redis,
     )
     ws_client._exit_monitor = exit_monitor  # Wire WebSocket → ExitMonitor callback
 

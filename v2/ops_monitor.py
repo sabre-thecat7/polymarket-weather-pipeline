@@ -15,6 +15,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 
 from db_router import get_conn
+from v2.exit_monitor import LAST_RT_TS_REDIS_KEY
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +147,11 @@ _OPS_METRICS_REQUIRED_COLUMNS = {
     # Credentials health (spec 2026-04-26)
     "credentials_missing_count": "INTEGER",
     "credentials_missing_names": "TEXT",
+    # Exit fallback telemetry (spec 2026-04-26 — Task 8)
+    "exit_fallback_activations_1h": "INTEGER",
+    "exit_fallback_peaks_1h": "INTEGER",
+    "exit_stale_token_count": "INTEGER",
+    "exit_stale_token_max_age_min": "INTEGER",
 }
 
 
@@ -464,6 +470,68 @@ def _compute_yes_lotto_metrics() -> dict:
             conn.close()
 
 
+def _compute_exit_fallback_metrics() -> dict:
+    """Compute the 4 exit_fallback_* metrics for the ops_metrics row.
+
+    activations_1h / peaks_1h: count v2_tp_events rows with
+        trigger_source='snapshot_fallback' in the last hour, broken by event_type.
+    stale_token_count: number of open live YES positions whose token's last
+        realtime update is > 10 min stale. Read from Redis hash pm:exit:last_rt_ts.
+    stale_token_max_age_min: max staleness across those positions, in minutes.
+    """
+    out = {
+        "exit_fallback_activations_1h": 0,
+        "exit_fallback_peaks_1h": 0,
+        "exit_stale_token_count": 0,
+        "exit_stale_token_max_age_min": 0,
+    }
+
+    conn = None
+    try:
+        conn = get_conn("trading")
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_tp_events "
+            "WHERE trigger_source='snapshot_fallback' AND event_type='activation' "
+            "AND ts > datetime('now', '-1 hour')"
+        ).fetchone()
+        out["exit_fallback_activations_1h"] = int(row[0]) if row else 0
+
+        row = conn.execute(
+            "SELECT COUNT(*) FROM v2_tp_events "
+            "WHERE trigger_source='snapshot_fallback' AND event_type='peak' "
+            "AND ts > datetime('now', '-1 hour')"
+        ).fetchone()
+        out["exit_fallback_peaks_1h"] = int(row[0]) if row else 0
+    finally:
+        if conn is not None:
+            conn.close()
+
+    # Stale token metrics — read from Redis hash if available; default to 0
+    try:
+        import time as _time
+
+        import redis
+
+        r = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
+        last_rt = r.hgetall(LAST_RT_TS_REDIS_KEY)
+        if last_rt:
+            now_mono = _time.monotonic()
+            ages_min = []
+            for token, ts_str in last_rt.items():
+                try:
+                    age_s = now_mono - float(ts_str)
+                    if age_s > 600:
+                        ages_min.append(int(age_s / 60))
+                except (ValueError, TypeError):
+                    continue
+            out["exit_stale_token_count"] = len(ages_min)
+            out["exit_stale_token_max_age_min"] = max(ages_min) if ages_min else 0
+    except Exception:
+        pass  # Redis unavailable → leave zeros
+
+    return out
+
+
 def _check_yes_lotto_warnings(metrics: dict) -> None:
     """Emit YES_LOTTO_WARN log lines for any tripped soft thresholds.
 
@@ -511,6 +579,26 @@ def _check_yes_lotto_warnings(metrics: dict) -> None:
         log.warning(
             "YES_LOTTO_WARN: lotto_pnl_drag pnl_7d=%.2f",
             metrics["yes_lotto_pnl_7d"],
+        )
+
+
+def _check_exit_fallback_warnings(metrics: dict) -> None:
+    """Emit EXIT_FALLBACK_WARN log lines for tripped fallback thresholds.
+
+    Two checks:
+      - stale_yes_positions: count > 5 (WS health degraded)
+      - persistent_stale: any single token stale > 60 min (real outage)
+    """
+    if metrics.get("exit_stale_token_count", 0) > 5:
+        log.warning(
+            "EXIT_FALLBACK_WARN: stale_yes_positions count=%d max_age=%dmin",
+            metrics["exit_stale_token_count"],
+            metrics.get("exit_stale_token_max_age_min", 0),
+        )
+    if metrics.get("exit_stale_token_max_age_min", 0) > 60:
+        log.warning(
+            "EXIT_FALLBACK_WARN: persistent_stale max_age=%dmin (likely real WS outage)",
+            metrics["exit_stale_token_max_age_min"],
         )
 
 
@@ -708,6 +796,16 @@ def _collect_db_metrics(now: datetime) -> dict:
             _check_yes_lotto_warnings(yes_lotto)  # Task 10 — soft warnings on YES lotto thresholds
         except Exception:
             log.debug("OPS: yes_lotto metrics collection skipped", exc_info=True)
+
+        # ── Exit fallback telemetry (spec 2026-04-26 — Task 8) ──
+        try:
+            exit_fallback = _compute_exit_fallback_metrics()
+            m.update(exit_fallback)
+            _check_exit_fallback_warnings(
+                exit_fallback
+            )  # Task 9 — soft warnings on fallback thresholds
+        except Exception:
+            log.debug("OPS: exit_fallback metrics collection skipped", exc_info=True)
 
         # ── Credentials health (spec 2026-04-26) ──
         try:
