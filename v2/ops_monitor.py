@@ -269,14 +269,10 @@ def _get_open_order_metrics_cached(now_ts: float) -> dict | None:
 
     metrics = None
     try:
-        from trading.executor import _get_clob_client
+        from v2.clob_client import create_clob_client, get_open_orders
 
-        client = _get_clob_client()
-        resp = client.get_orders()
-        if isinstance(resp, list):
-            open_orders = resp
-        else:
-            open_orders = resp.get("orders", resp.get("data", []))
+        client = create_clob_client()
+        open_orders = get_open_orders(client)
 
         normalized_orders = []
         buy_remaining_usdc = 0.0

@@ -1466,6 +1466,11 @@ class TestSignalEngine:
                             patch("v2.signal_engine.v2cfg.INTL_OLS_NO_DIVERGENCE_MIN_MODELS", 5),
                             patch("v2.signal_engine.v2cfg.INTL_OLS_NO_XGB_CONFIRM_EDGE", -0.03),
                             patch("v2.signal_engine.v2cfg.INTL_OLS_NO_XGB_FAIL_OPEN", True),
+                            patch(
+                                "scripts.auto_tier.get_allocation",
+                                side_effect=lambda c: mock_cfg.CITY_ALLOCATIONS.get(c, 0.02),
+                            ),
+                            patch("scripts.auto_tier.get_tier", return_value="T2"),
                         ):
                             _run(go())
 

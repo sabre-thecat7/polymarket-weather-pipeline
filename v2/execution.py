@@ -211,6 +211,7 @@ class AggressiveTaker(ExecutionAlgo):
                 side=order.get("side"),
                 price=target_price,
                 size=size,
+                condition_id=order.get("condition_id"),
             )
             result["clob_response"] = resp
 
@@ -295,6 +296,7 @@ class LimitWithEscalation(ExecutionAlgo):
                 side=order.get("side"),
                 price=mid,
                 size=size,
+                condition_id=order.get("condition_id"),
             )
             result["clob_response"] = resp
             if resp:
@@ -319,6 +321,7 @@ class LimitWithEscalation(ExecutionAlgo):
                             side=order.get("side"),
                             price=escalated_price,
                             size=remaining,
+                            condition_id=order.get("condition_id"),
                         )
                         result["escalated_to"] = escalated_price
                         result["clob_response"] = resp2
@@ -434,6 +437,7 @@ class PassiveLimit(ExecutionAlgo):
                 side=order.get("side"),
                 price=target_price,
                 size=size,
+                condition_id=order.get("condition_id"),
             )
             result["clob_response"] = resp
 
@@ -520,6 +524,7 @@ class IcebergOrder(ExecutionAlgo):
                     side=order.get("side"),
                     price=target_price,
                     size=this_chunk,
+                    condition_id=order.get("condition_id"),
                 )
                 # Audit fix: only track successful chunks
                 if resp and resp.get("orderID"):

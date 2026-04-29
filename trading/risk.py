@@ -382,8 +382,8 @@ class RiskMonitor:
             sell_price = max(sell_price, round(round((avg_price * 1.5) / tick_size) * tick_size, 4))
             sell_price = min(sell_price, 0.99)
 
-            from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
-            from py_clob_client.order_builder.constants import SELL
+            from py_clob_client_v2.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
+            from py_clob_client_v2.order_builder.constants import SELL
 
             order_args = OrderArgs(
                 token_id=token_id,

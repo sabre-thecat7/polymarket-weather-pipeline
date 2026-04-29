@@ -98,8 +98,8 @@ class TestFeatureEngineering:
         month_idx = n_nwp + 4 + 2 + 1  # ens(4) + lead(2) + city(1)
         assert features[month_idx] == 6.0  # June
 
-    def test_is_celsius_flag(self):
-        """is_celsius feature is set correctly."""
+    def test_is_celsius_not_in_global_feature_set(self):
+        """is_celsius was removed because it is constant inside regional models."""
         model = XGBoostTempModel(city="Tokyo")
         row = {
             "date": "2026-03-15",
@@ -108,10 +108,8 @@ class TestFeatureEngineering:
             "is_celsius": True,
         }
         features = model._build_feature_vector(row)
-        n_nwp = len(NWP_FEATURE_MODELS)
-        # is_celsius is after ens(4) + lead(2) + city(1) + month(1) + doy(1)
-        is_c_idx = n_nwp + 4 + 2 + 1 + 2  # = n_nwp + 9
-        assert features[is_c_idx] == 1.0
+        assert "is_celsius" not in FEATURE_NAMES
+        assert len(features) == len(FEATURE_NAMES)
 
 
 class TestModelInterface:
@@ -278,8 +276,9 @@ class TestStatePersistence:
 
 
 @pytest.mark.skipif(
-    not os.path.exists(os.path.expanduser("~/polymarket/data/weather_trading.db")),
-    reason="No production DB",
+    os.environ.get("RUN_PROD_DB_TESTS") != "1"
+    or not os.path.exists(os.path.expanduser("~/polymarket/data/weather_trading.db")),
+    reason="requires RUN_PROD_DB_TESTS=1 and production DB",
 )
 class TestIntegration:
     def test_fit_with_real_data(self):

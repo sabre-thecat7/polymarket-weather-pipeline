@@ -4,6 +4,23 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-29] — Production Audit, DB-Isolation Hardening, Wallet Edge Review
+
+### Audit fixes
+- `models/bayesian_temp.py` and `models/xgboost_temp.py`: explicit `db_path=` now uses that exact SQLite file for model reads and state persistence instead of silently routing through split production DB connections. This keeps tests, backtests, and local model checks isolated from live database state.
+- `models/xgboost_temp.py`: `predict_from_db()` now fails cleanly when no forecasts exist before optional atmospheric-column queries, and older/minimal `nwp_forecasts` schemas are handled by treating missing optional feature columns as `NULL`.
+- `trading/equity.py` and `trading/redeem.py`: explicit DB path helpers now honor caller-provided temp databases for equity and redemption paths.
+- `wallet_analytics/service.py` and `wallet_analytics/edge_lab.py`: wallet analytics URL handling is restricted to absolute HTTPS API bases and dynamic signal queries were rewritten to avoid SQL string assembly.
+- Test suite updates: refreshed stale production expectations for the Apr 26 live-city allocation set, US D-1 NO shadow telemetry, V2 scheduler ownership, redemption calldata shape, snapshot availability, and XGBoost feature/state behavior.
+
+### Verification
+- Full test suite: `1703 passed, 5 skipped` with one known websocket deprecation warning.
+- Regression slice: CLOB V2, exchange safety/adapters, OMS, startup reconcile, wallet analytics, weather quant contracts, and pipeline tests passed.
+- E2E slice: calibration, exit-monitor fallback, and YES-lotto passive e2e tests passed.
+- Static checks: `ruff check .`, `git diff --check`, Bandit high-severity scan, and wallet analytics medium-severity scan passed.
+- Ops validation: `health_check --post-restart` returned `GO`, `validate_v2_execution --hours 24` returned `PASS`, `validate_v2_collectors --hours 48 --check` returned `OK`, and `post_restart_gate` returned `PASS`.
+- No database files, schema migrations, or production DB data were modified by the audit fixes.
+
 ## [2026-04-23] — XGB Scope Guardrail Follow-Through + Recurring Analytics
 
 ### XGB scope hardening and observability
@@ -297,7 +314,7 @@ All notable changes to the Polymarket Weather Trading system.
 - `tests/test_startup_reconcile.py`: v2_fills fixture schema matches real OMS schema.
 
 ### Stale documentation cleaned up
-- `docs/STRATEGY_AND_GO_LIVE.md`: 6 updates — 10-city set, TP live, sigma removed from sizing, known limitations.
+- `docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md`: 6 updates — 10-city set, TP live, sigma removed from sizing, known limitations.
 - `docs/STORIES.md`: Story 15 marked "done (superseded by Story 21)".
 - `docs/TODO.md`: Historical snapshot notes on stale sections.
 
@@ -595,7 +612,7 @@ All notable changes to the Polymarket Weather Trading system.
 ### FD Limit Hardening
 - `resource.setrlimit(RLIMIT_NOFILE, 4096)` at V2 startup (was launchd default 256).
 - `_log_fd_count()` every 60s at INFO level (WARNING at ≥80%). Post-fix: 40-48 / 4096 (1%).
-- Deployment note added to `docs/STRATEGY_AND_GO_LIVE.md` for launchd plist `NumberOfFiles`.
+- Deployment note added to `docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md` for launchd plist `NumberOfFiles`.
 
 ### Impact
 - Apr 7–13: 149 live orders ACKED on CLOB ($1,776), 0 fills (crash-loop cancelled before fill).
@@ -945,7 +962,7 @@ All notable changes to the Polymarket Weather Trading system.
 
 ### Doc Sync (deep audit)
 - `MARKET_MAKING_DESIGN.md`: 17 edits — isotonic FV, 3 quote modes, correct rebate formula, separate mm_* tables, actual class signatures, fee structure
-- `STRATEGY_AND_GO_LIVE.md`: updated stats (44 cities, 15 dates, PF 1.21), flagged expensive NO risk
+- `docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md`: updated stats (44 cities, 15 dates, PF 1.21), flagged expensive NO risk
 - `STORIES.md`: all 83 acceptance criteria checked
 - `ARCHITECTURE_V2.md`: clarified pull vs cancel state
 - All docs now match actual implementation
@@ -1043,7 +1060,7 @@ All notable changes to the Polymarket Weather Trading system.
 
 ### Doc Cleanup
 - Archived 9 docs (70KB): WAVE7_DESIGN, SESSION, ISSUES, FUTURE_ARCHITECTURE, FUTURE_VERTICALS, GO_LIVE_PLAYBOOK, STRATEGY_NEXT, STATIONS, ISSUE_D0_TIMING
-- Merged: STRATEGY_NEXT + GO_LIVE_PLAYBOOK → `STRATEGY_AND_GO_LIVE.md` (13KB, was 72KB)
+- Merged: STRATEGY_NEXT + GO_LIVE_PLAYBOOK -> `docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md` (13KB, was 72KB)
 - Merged: STATIONS → ARCHITECTURE_V2.md (station reference in NWP section)
 - Condensed: ISSUE_D0_TIMING → TODO.md backlog item
 - Active docs: 18 → 8

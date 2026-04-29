@@ -213,10 +213,56 @@ class OMS:
         self._hash_validated_count = 0
         self._hash_mismatch_count = 0
         self._hash_recovery_enabled = True
+        self._tiny_live_started_at = datetime.now(timezone.utc).isoformat()
         self._ensure_tables()
         self._hash_recovery_enabled = not get_bool(HASH_RECOVERY_DISABLED_KEY, default=False)
         if not self._hash_recovery_enabled:
             log.warning("Hash recovery remains disabled by persisted mismatch state")
+
+    def _live_order_placement_enabled(self) -> bool:
+        """Return whether this OMS instance may post new live CLOB orders."""
+        return self.mode != "live" or bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED)
+
+    def _tiny_live_cap_enabled(self) -> bool:
+        """Return whether the opt-in tiny-live process caps are active."""
+        return (
+            self.mode == "live"
+            and bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED)
+            and (v2cfg.V2_TINY_LIVE_MAX_ORDERS > 0 or v2cfg.V2_TINY_LIVE_MAX_NOTIONAL_USD > 0)
+        )
+
+    def _tiny_live_usage(self) -> tuple[int, float]:
+        """Count non-terminal live CLOB placement attempts in this process window."""
+        if not self._tiny_live_cap_enabled():
+            return 0, 0.0
+
+        conn = get_conn("trading")
+        try:
+            row = conn.execute(
+                """SELECT COUNT(*), COALESCE(SUM(size_usd), 0)
+                FROM v2_orders
+                WHERE mode = 'live'
+                  AND created_at >= ?
+                  AND status IN ('new', 'sent', 'acked', 'partial', 'filled', 'cancelled')""",
+                [self._tiny_live_started_at],
+            ).fetchone()
+            return int(row[0] or 0), float(row[1] or 0.0)
+        finally:
+            conn.close()
+
+    def _tiny_live_cap_allows(self, next_size_usd: float) -> tuple[bool, str | None]:
+        """Check whether the next live order fits the opt-in tiny-live caps."""
+        if not self._tiny_live_cap_enabled():
+            return True, None
+
+        used_orders, used_notional = self._tiny_live_usage()
+        max_orders = v2cfg.V2_TINY_LIVE_MAX_ORDERS
+        max_notional = v2cfg.V2_TINY_LIVE_MAX_NOTIONAL_USD
+        if max_orders > 0 and used_orders >= max_orders:
+            return False, f"{v2cfg.V2_TINY_LIVE_REJECT_REASON}:orders"
+        if max_notional > 0 and used_notional + float(next_size_usd or 0.0) > max_notional:
+            return False, f"{v2cfg.V2_TINY_LIVE_REJECT_REASON}:notional"
+        return True, None
 
     def _is_trade_enabled(self, city: str) -> tuple[bool, str | None]:
         """Check if trading is enabled for this city (dashboard toggle).
@@ -547,6 +593,25 @@ class OMS:
                 return None  # Not in live whitelist — skip silently (dry mode still processes)
             if lead_hours > v2cfg.V2_LIVE_MAX_LEAD_HOURS:
                 return None  # Beyond live lead limit
+            if not self._live_order_placement_enabled():
+                reject_reason = v2cfg.V2_LIVE_ORDER_PLACEMENT_REJECT_REASON
+                log.warning(
+                    "OMS live order placement frozen: rejecting %s %s %s (%s)",
+                    signal.get("city", ""),
+                    signal.get("bucket", ""),
+                    signal.get("side", ""),
+                    reject_reason,
+                )
+                reject_order = self._build_rejected_order(
+                    signal,
+                    now=now,
+                    size_usd=size,
+                    shares=0,
+                    reject_reason=reject_reason,
+                    price=entry_price,
+                )
+                await asyncio.to_thread(self._insert_order, reject_order)
+                return None
 
         # trade_enabled check — respect dashboard toggle (calibration_state.trade_enabled)
         trade_ok, trade_reject_reason = self._is_trade_enabled(city)
@@ -659,6 +724,31 @@ class OMS:
             )
             await asyncio.to_thread(self._insert_order, reject_order)
             return None
+
+        if self.mode == "live":
+            tiny_allowed, tiny_reject_reason = await asyncio.to_thread(
+                self._tiny_live_cap_allows,
+                size,
+            )
+            if not tiny_allowed:
+                log.warning(
+                    "OMS tiny-live cap blocked %s %s %s $%.2f (%s)",
+                    signal.get("city", ""),
+                    signal.get("bucket", ""),
+                    signal.get("side", ""),
+                    size,
+                    tiny_reject_reason,
+                )
+                reject_order = self._build_rejected_order(
+                    signal,
+                    now=now,
+                    size_usd=size,
+                    shares=shares,
+                    reject_reason=tiny_reject_reason or v2cfg.V2_TINY_LIVE_REJECT_REASON,
+                    price=entry_price,
+                )
+                await asyncio.to_thread(self._insert_order, reject_order)
+                return None
 
         # Create order in NEW state
         order = {
@@ -775,6 +865,16 @@ class OMS:
         if existing is not None:
             return existing
 
+        if not self._live_order_placement_enabled():
+            log.warning(
+                "Live exit order placement frozen: rejecting pos=%s %s %s (%s)",
+                position_id,
+                position.get("city", ""),
+                position.get("bucket", ""),
+                v2cfg.V2_LIVE_ORDER_PLACEMENT_REJECT_REASON,
+            )
+            return None
+
         rounded_price = round_to_tick(exit_price)
         shares_to_sell = float(position.get("shares", 0.0) or 0.0) * float(take_pct)
         if rounded_price <= 0 or shares_to_sell <= 0:
@@ -807,6 +907,22 @@ class OMS:
 
         now = datetime.now(timezone.utc).isoformat()
         size_usd = rounded_price * shares_to_sell
+        if self.mode == "live":
+            tiny_allowed, tiny_reject_reason = await asyncio.to_thread(
+                self._tiny_live_cap_allows,
+                size_usd,
+            )
+            if not tiny_allowed:
+                log.warning(
+                    "SELL tiny-live cap blocked pos=%s %s %s $%.2f (%s)",
+                    position_id,
+                    position.get("city", ""),
+                    position.get("bucket", ""),
+                    size_usd,
+                    tiny_reject_reason,
+                )
+                return None
+
         order = {
             "signal_id": position.get("signal_id"),
             "city": position.get("city", ""),
@@ -1174,6 +1290,21 @@ class OMS:
         """Place a real order via execution algo + Exchange adapter."""
         from v2.execution import select_algo
 
+        if not self._live_order_placement_enabled():
+            log.warning(
+                "Live order task blocked by placement gate: order=%s %s %s",
+                order.get("id"),
+                order.get("city", ""),
+                order.get("bucket", ""),
+            )
+            await asyncio.to_thread(
+                self._mark_order_rejected,
+                order["id"],
+                v2cfg.V2_LIVE_ORDER_PLACEMENT_REJECT_REASON,
+            )
+            order["status"] = OrderState.REJECTED.value
+            return
+
         if self.exchange is None:
             log.error("Live mode but no Exchange adapter — order %d rejected", order["id"])
             await asyncio.to_thread(self._mark_order_rejected, order["id"], "no_exchange_adapter")
@@ -1261,6 +1392,7 @@ class OMS:
                     order.get("side"),
                     algo_price,
                     order["size_usd"],
+                    condition_id=order.get("condition_id"),
                 )
                 if created is None:
                     transition(OrderState.SENT, OrderState.REJECTED)
@@ -1398,6 +1530,21 @@ class OMS:
 
     async def _place_live_exit_order(self, order: dict):
         """Place a tracked SELL order for a live position exit."""
+        if not self._live_order_placement_enabled():
+            log.warning(
+                "Live exit order task blocked by placement gate: order=%s pos=%s %s",
+                order.get("id"),
+                order.get("source_position_id"),
+                order.get("bucket", ""),
+            )
+            await asyncio.to_thread(
+                self._mark_order_rejected,
+                order["id"],
+                v2cfg.V2_LIVE_ORDER_PLACEMENT_REJECT_REASON,
+            )
+            order["status"] = OrderState.REJECTED.value
+            return
+
         if self.exchange is None:
             log.error("Live exit but no Exchange adapter — order %d rejected", order["id"])
             await asyncio.to_thread(self._mark_order_rejected, order["id"], "no_exchange_adapter")
@@ -1414,6 +1561,7 @@ class OMS:
                 "SELL",
                 order.get("price", 0),
                 order["size_usd"],
+                condition_id=order.get("condition_id"),
             )
             if created is None:
                 transition(OrderState.SENT, OrderState.REJECTED)

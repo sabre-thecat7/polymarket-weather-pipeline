@@ -35,7 +35,19 @@ def _make_in_memory_db():
     return conn
 
 
-US_CITIES = {"NYC", "Chicago", "Dallas", "Miami", "Atlanta", "Seattle"}
+US_CITIES = {
+    "Atlanta",
+    "Austin",
+    "Chicago",
+    "Dallas",
+    "Denver",
+    "Houston",
+    "Los Angeles",
+    "Miami",
+    "NYC",
+    "San Francisco",
+    "Seattle",
+}
 INTL_CITIES = set(config.CITIES.keys()) - US_CITIES
 
 REQUIRED_KEYS = {"lat", "lon", "tz", "primary_station", "nwp_models", "trade_enabled"}
@@ -50,35 +62,60 @@ class TestConfigIntegrity:
     """Verify CITIES config is complete and consistent."""
 
     def test_all_cities_present(self):
-        assert len(config.CITIES) == 25
+        assert len(config.CITIES) == 50
 
     def test_expected_city_names(self):
         expected = {
-            "NYC",
-            "Chicago",
-            "Dallas",
-            "Miami",
-            "Atlanta",
-            "Seattle",
-            "Toronto",
-            "London",
-            "Paris",
-            "Munich",
-            "Seoul",
-            "Tokyo",
-            "Tel Aviv",
+            "Amsterdam",
             "Ankara",
-            "Lucknow",
+            "Atlanta",
+            "Austin",
+            "Beijing",
             "Buenos Aires",
-            "Sao Paulo",
-            "Wellington",
-            "Singapore",
-            "Shanghai",
+            "Busan",
+            "Cape Town",
+            "Chengdu",
+            "Chicago",
+            "Chongqing",
+            "Dallas",
+            "Denver",
+            "Guangzhou",
+            "Helsinki",
             "Hong Kong",
+            "Houston",
+            "Istanbul",
+            "Jakarta",
+            "Jeddah",
+            "Karachi",
+            "Kuala Lumpur",
+            "Lagos",
+            "London",
+            "Los Angeles",
+            "Lucknow",
             "Madrid",
+            "Manila",
+            "Mexico City",
+            "Miami",
             "Milan",
+            "Moscow",
+            "Munich",
+            "NYC",
+            "Panama City",
+            "Paris",
+            "San Francisco",
+            "Sao Paulo",
+            "Seattle",
+            "Seoul",
+            "Shanghai",
+            "Shenzhen",
+            "Singapore",
             "Taipei",
+            "Tel Aviv",
+            "Tokyo",
+            "Toronto",
             "Warsaw",
+            "Wellington",
+            "Wuhan",
         }
         assert set(config.CITIES.keys()) == expected
 
@@ -461,9 +498,11 @@ class TestSchedulerConfig:
         src = self._get_scheduler_source()
         assert 'id="markets"' in src
 
-    def test_autoexec_job_exists(self):
+    def test_v1_autoexec_replaced_by_v2_contract(self):
         src = self._get_scheduler_source()
-        assert 'id="autoexec"' in src
+        assert 'id="autoexec"' not in src
+        assert 'id="autoexec_unified"' in src
+        assert "DISABLED (V2 handles)" in src
 
     def test_d0_fast_job_exists(self):
         src = self._get_scheduler_source()

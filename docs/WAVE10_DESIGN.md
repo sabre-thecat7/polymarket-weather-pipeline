@@ -10,6 +10,8 @@
 
 Current model state is good enough to serve predictions, but not good enough to answer historical model-governance questions cleanly.
 
+V3 keeps the internal registry as the market-lineage source of truth and adds MLflow as the lightweight experiment/artifact tracker where useful. MLflow should not become the live serving source or the domain authority for market keys, bucket schema, resolver, cutoff policy, payoff vectors, or promotion gates. See `docs/V3_MODEL_GOVERNANCE.md`.
+
 | What | Why | How |
 |---|---|---|
 | `calibration_state` stores current ordinary least squares / Ridge serving state | It is overwritten per city, so it does not preserve the exact model, features, calibration, code, or data window that produced older signals | Keep `calibration_state` as serving state and add a separate lineage registry that records immutable metadata for each model version |

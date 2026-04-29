@@ -14,7 +14,7 @@ import sys
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -28,6 +28,7 @@ from scripts.validate_v2_execution import (
 )
 from split_db_reads import get_wu_latest_date
 from v2 import config as v2cfg
+from wallet_analytics.edge_lab import build_wallet_edge_payload
 from wallet_analytics.service import (
     DEFAULT_WALLET,
     WalletAnalyticsError,
@@ -155,6 +156,16 @@ def wallet_analytics_page():
     return FileResponse(os.path.join(STATIC_DIR, "wallet_analytics.html"))
 
 
+@app.get("/wallet-edge")
+def wallet_edge_page():
+    return FileResponse(os.path.join(STATIC_DIR, "wallet_edge.html"))
+
+
+@app.get("/wallet-edge/groups")
+def wallet_edge_groups_page():
+    return FileResponse(os.path.join(STATIC_DIR, "wallet_edge.html"))
+
+
 @app.get("/api/wallet-analytics")
 async def wallet_analytics(
     wallet: str = DEFAULT_WALLET,
@@ -175,6 +186,40 @@ async def wallet_analytics(
         )
     except WalletAnalyticsError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/wallet-edge")
+async def wallet_edge(
+    wallet: str = DEFAULT_WALLET,
+    signal_source: str = "xgb",
+    max_trades: int = Query(3200, ge=1, le=5000),
+):
+    try:
+        return build_wallet_edge_payload(
+            wallet=wallet,
+            signal_source=signal_source,
+            max_trades=max_trades,
+        )
+    except WalletAnalyticsError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/wallet-edge/groups")
+async def wallet_edge_groups(
+    wallet: str = DEFAULT_WALLET,
+    signal_source: str = "xgb",
+    max_trades: int = Query(3200, ge=1, le=5000),
+):
+    payload = await wallet_edge(wallet=wallet, signal_source=signal_source, max_trades=max_trades)
+    return {
+        "wallet": payload["wallet"],
+        "generated_at": payload["generated_at"],
+        "scope": payload["scope"],
+        "summary": payload["summary"],
+        "groups": payload["groups"],
+        "disagreement_cases": payload["disagreement_cases"],
+        "notes": payload["notes"],
+    }
 
 
 def _execution_quality(conn, mode: str) -> dict:

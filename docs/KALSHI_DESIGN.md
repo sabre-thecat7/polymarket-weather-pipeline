@@ -1043,28 +1043,28 @@ CREATE TABLE nws_daily (
    grid assumption breaks. Need to check `price_level_structure` per market and adapt
    order pricing logic.
 
- Here's the session summary for continuity:                                                                                                                                                                                
-                                                                                                                                                                                                                          
-  Session Summary (Mar 27-30, 2026)                                                                                                                                                                                         
-                                                                                                                                                                                                                            
-  Built: #68 HRRR Watcher, #67 Running Max, #74 BBO Logger, #75-77 Execution Routing (limit-first, trail bid, TP at bid), V2 METAR batch (37 cities), Open-Meteo current weather (INTL), Safety fallback TP (hold removed), 
-  Istanbul + Mexico City onboarded, Conformal calibration fixed, Dashboard realistic P&L metrics.                                                                                                                           
-                                                                                                                                                                                                                            
-  Fixed: 30 bugs across 13 audit rounds.                                                                                                                                                                                    
-   
-  Performance: $352 realistic P&L on $2,500 (14.1% return, 7 days). Dry fiction is $973 — 64% haircut from slippage.                                                                                                        
-                                                                                                                                                                                                                          
-  Kalshi Research: Complete (961-line design doc). Station divergence study done — NYC/Chicago need separate NWS model. Same-station cities (Miami, Atlanta, Seattle, Dallas) ready in 1-2 weeks.                           
-                                                                                                                                                                                                                          
-  Key docs created/updated:                                                                                                                                                                                                 
-  - docs/GO_LIVE_PLAYBOOK.md — 21 pre-live checks across 3 gates                                                                                                                                                          
-  - docs/FUTURE_VERTICALS.md — expansion plan + pre-build playbook                                                                                                                                                          
-  - docs/SESSION_2026-03-27_30.md — all 30 bugs with file:line                                                                                                                                                            
-  - docs/KALSHI_DESIGN.md — full API research (961 lines)                                                                                                                                                                   
-  - docs/CHANGELOG.md — detailed tabular format for Mar 29-30                                                                                                                                                               
-  - docs/STRATEGY_NEXT.md — live execution reality section                                                                                                                                                                  
-  - docs/TODO.md — pre-live items #74-79                                                                                                                                                                                    
-                                                                                                                                                                                                                            
-  What's next: Wait for data (BBO history, #67/#68 dual logs, post-fix execution). April 3: Gate 1 review. April 6: Gate 2 (BBO analysis). April 7: Go live ($500, 5 cities).                                               
-                                                                                                                                                                                                                            
-  15 supervised tasks running: signal_engine, model_reload, heartbeat, position_lifecycle, 4 collectors, hrrr_watcher, sync_bridge, trainer, clob_ws, ws_refresh, exit_monitor, bbo_logger.   
+ Here's the session summary for continuity:
+
+  Session Summary (Mar 27-30, 2026)
+
+  Built: #68 HRRR Watcher, #67 Running Max, #74 BBO Logger, #75-77 Execution Routing (limit-first, trail bid, TP at bid), V2 METAR batch (37 cities), Open-Meteo current weather (INTL), Safety fallback TP (hold removed),
+  Istanbul + Mexico City onboarded, Conformal calibration fixed, Dashboard realistic P&L metrics.
+
+  Fixed: 30 bugs across 13 audit rounds.
+
+  Performance: $352 realistic P&L on $2,500 (14.1% return, 7 days). Dry fiction is $973 — 64% haircut from slippage.
+
+  Kalshi Research: Complete (961-line design doc). Station divergence study done — NYC/Chicago need separate NWS model. Same-station cities (Miami, Atlanta, Seattle, Dallas) ready in 1-2 weeks.
+
+  Key docs created/updated:
+  - docs/GO_LIVE_PLAYBOOK.md — 21 pre-live checks across 3 gates
+  - docs/FUTURE_VERTICALS.md — expansion plan + pre-build playbook
+  - docs/SESSION_2026-03-27_30.md — all 30 bugs with file:line
+  - docs/KALSHI_DESIGN.md — full API research (961 lines)
+  - docs/CHANGELOG.md — detailed tabular format for Mar 29-30
+  - docs/STRATEGY_NEXT.md — live execution reality section
+  - docs/archive/TODO_LEGACY_2026-04-23.md — historical pre-live items #74-79
+
+  What's next: Wait for data (BBO history, #67/#68 dual logs, post-fix execution). April 3: Gate 1 review. April 6: Gate 2 (BBO analysis). April 7: Go live ($500, 5 cities).
+
+  15 supervised tasks running: signal_engine, model_reload, heartbeat, position_lifecycle, 4 collectors, hrrr_watcher, sync_bridge, trainer, clob_ws, ws_refresh, exit_monitor, bbo_logger.

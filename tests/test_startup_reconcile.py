@@ -561,7 +561,7 @@ def test_fingerprint_ambiguous_match_leaves_order_retryable(tmp_path):
     assert exchange.cancel_all_calls == [["0xghost999"]]
 
 
-def test_fingerprint_no_match_leaves_order_retryable(tmp_path):
+def test_fingerprint_no_match_falls_through_to_hash_cancel(tmp_path):
     import v2.main as main
 
     db_path = str(tmp_path / "reconcile_fingerprint_no_match.db")
@@ -595,12 +595,12 @@ def test_fingerprint_no_match_leaves_order_retryable(tmp_path):
     status, clob_order_id, order_hash, posted_price, posted_shares = _fetch_order_state(
         db_path, 503
     )
-    assert status == "sent"
+    assert status == "cancelled"
     assert clob_order_id is None
     assert order_hash == "0xhash503"
     assert posted_price == 0.41
     assert posted_shares == 24.3902439
-    assert exchange.get_order_calls == []
+    assert exchange.get_order_calls == ["0xhash503"]
     assert exchange.cancel_all_calls == [["0xghost999"]]
 
 

@@ -137,6 +137,7 @@ class XGBoostTempModel:
         region: str = "global",
     ):
         self.db_path = db_path or config.DB_PATH
+        self._explicit_db_path = db_path is not None
         self.city = city  # None = global; set for prediction filtering
         if use_wu and use_nws:
             raise ValueError("use_wu and use_nws are mutually exclusive")
@@ -162,6 +163,12 @@ class XGBoostTempModel:
         self.is_fitted = False
         self.last_updated: Optional[str] = None  # ISO timestamp of last training
         self._era5_models: dict[str, BayesianTempModel] = {}  # cache for priors
+
+    def _connect(self, tier: str) -> sqlite3.Connection:
+        """Use explicit single-file DB overrides when supplied; otherwise use split DB routing."""
+        if self._explicit_db_path:
+            return sqlite3.connect(self.db_path)
+        return get_conn(tier)
 
     # ------------------------------------------------------------------
     # Data loading
@@ -204,7 +211,7 @@ class XGBoostTempModel:
         Includes wind, precip, and atmospheric features (radiation, sunshine,
         precip hours, gusts, ET0, wind direction).
         """
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             date_filter = ""
             params = []
@@ -258,7 +265,7 @@ class XGBoostTempModel:
         High drift = models changed their minds as event approached = higher uncertainty.
         OLS uses static debiasing and doesn't see this temporal revision signal.
         """
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             q = "AND a.valid_date < ?" if as_of_date else ""
             p = [as_of_date] if as_of_date else []
@@ -295,7 +302,7 @@ class XGBoostTempModel:
         100% coverage for any city with 7+ days of history.
         OLS uses static mean debiasing from training; this captures dynamic regime shifts.
         """
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             q = "AND n.valid_date < ?" if as_of_date else ""
             p = [as_of_date] if as_of_date else []
@@ -944,7 +951,7 @@ class XGBoostTempModel:
         city = self.city or "NYC"
         is_celsius = config.CITIES.get(city, {}).get("temperature_unit") == "celsius"
 
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             if is_celsius:
                 fc_col = "COALESCE(high_c, ROUND((high_f - 32) * 5.0 / 9.0, 2))"
@@ -976,14 +983,30 @@ class XGBoostTempModel:
             """,
                 [lead_hours, target_date, city, max_lead],
             ).fetchall()
+            forecasts = {m: h for m, h, _ in rows}
+            if not forecasts:
+                raise ValueError(
+                    f"No forecasts in DB for {city} {target_date} near lead={lead_hours}h"
+                )
+
+            all_tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            nwp_cols = {r[1] for r in conn.execute("PRAGMA table_info(nwp_forecasts)").fetchall()}
+
+            def _avg_expr(column: str) -> str:
+                return f"AVG({column})" if column in nwp_cols else "NULL"
 
             # Load atmospheric auxiliary features for this prediction
             atmo = conn.execute(
-                """
-                SELECT AVG(wind_max_mph), AVG(precip_sum_in),
-                       AVG(shortwave_radiation_sum), AVG(sunshine_hours),
-                       AVG(precip_hours), AVG(wind_gust_mph),
-                       AVG(et0_mm), AVG(wind_dir_dominant)
+                f"""
+                SELECT {_avg_expr("wind_max_mph")}, {_avg_expr("precip_sum_in")},
+                       {_avg_expr("shortwave_radiation_sum")}, {_avg_expr("sunshine_hours")},
+                       {_avg_expr("precip_hours")}, {_avg_expr("wind_gust_mph")},
+                       {_avg_expr("et0_mm")}, {_avg_expr("wind_dir_dominant")}
                 FROM nwp_forecasts
                 WHERE city = ? AND valid_date = ? AND COALESCE(lead_hours, 0) <= ?
             """,
@@ -995,13 +1018,6 @@ class XGBoostTempModel:
                 "%Y-%m-%d"
             )
             yesterday_actual = None
-
-            all_tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
 
             # Try NWS first if use_nws, then WU, then station_daily
             if self.use_nws and "nws_daily" in all_tables:
@@ -1055,36 +1071,30 @@ class XGBoostTempModel:
             # Per-city query — uses city JOIN (consistent with _load_rolling_bias).
             avg_bias = None
             max_abs_bias = None
-            if self.use_nws:
-                bias_join = "JOIN nws_daily w ON n.city = w.city AND n.valid_date = w.date"
-            else:
-                bias_join = "JOIN wu_daily w ON n.city = w.city AND n.valid_date = w.date"
-            bias_rows = conn.execute(
-                f"""
-                SELECT n.model, n.high_f - w.max_temp as error
-                FROM nwp_forecasts n
-                {bias_join}
-                WHERE n.city = ? AND n.lead_hours = 0
-                  AND n.high_f IS NOT NULL AND w.max_temp IS NOT NULL
-                  AND n.valid_date >= date(?, '-7 days') AND n.valid_date < ?
-            """,
-                [city, target_date, target_date],
-            ).fetchall()
-            if len(bias_rows) >= 5:
-                errors = [r[1] for r in bias_rows]
-                avg_bias = sum(errors) / len(errors)
-                # Per-model average bias
-                model_errs = defaultdict(list)
-                for model, error in bias_rows:
-                    model_errs[model].append(error)
-                max_abs_bias = max(abs(sum(errs) / len(errs)) for errs in model_errs.values())
+            bias_table = "nws_daily" if self.use_nws else "wu_daily"
+            if bias_table in all_tables:
+                bias_rows = conn.execute(
+                    f"""
+                    SELECT n.model, n.high_f - w.max_temp as error
+                    FROM nwp_forecasts n
+                    JOIN {bias_table} w ON n.city = w.city AND n.valid_date = w.date
+                    WHERE n.city = ? AND n.lead_hours = 0
+                      AND n.high_f IS NOT NULL AND w.max_temp IS NOT NULL
+                      AND n.valid_date >= date(?, '-7 days') AND n.valid_date < ?
+                """,
+                    [city, target_date, target_date],
+                ).fetchall()
+                if len(bias_rows) >= 5:
+                    errors = [r[1] for r in bias_rows]
+                    avg_bias = sum(errors) / len(errors)
+                    # Per-model average bias
+                    model_errs = defaultdict(list)
+                    for model, error in bias_rows:
+                        model_errs[model].append(error)
+                    max_abs_bias = max(abs(sum(errs) / len(errs)) for errs in model_errs.values())
 
         finally:
             conn.close()
-
-        forecasts = {m: h for m, h, _ in rows}
-        if not forecasts:
-            raise ValueError(f"No forecasts in DB for {city} {target_date} near lead={lead_hours}h")
 
         # Package auxiliary features for predict()
         aux_features = {
@@ -1126,7 +1136,7 @@ class XGBoostTempModel:
             raw_bytes = model.get_booster().save_raw()
             blobs[attr] = raw_bytes
 
-        conn = get_conn("trading")
+        conn = self._connect("trading")
         try:
             # Ensure table exists
             conn.execute("""
@@ -1187,7 +1197,7 @@ class XGBoostTempModel:
         """
         import xgboost as xgb
 
-        conn = get_conn("trading")
+        conn = self._connect("trading")
         conn.row_factory = sqlite3.Row
         try:
             # Check if table exists

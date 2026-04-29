@@ -14,21 +14,21 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
 
     cfg = _reload_v2_config()
 
-    # Apr 24: dropped Paris, Seoul, Tel Aviv, Munich (all losing in both live
-    # and dry post-epoch). Remaining 11 cities scaled proportionally ×1/0.73
-    # so allocations still sum to 1.0.
+    # Apr 26: rebalance live cities with a dry D-1 NO lens. Buenos Aires joins
+    # after clearing the NO sample check, and NO-heavy leaders are boosted.
     expected = {
-        "Chongqing": 0.19,
-        "Sao Paulo": 0.14,
-        "Singapore": 0.12,
-        "Jakarta": 0.12,
-        "Shanghai": 0.10,
-        "Taipei": 0.07,
-        "Toronto": 0.07,
-        "Ankara": 0.07,
+        "Chongqing": 0.17,
+        "Jakarta": 0.16,
+        "Singapore": 0.14,
+        "Shanghai": 0.12,
+        "Toronto": 0.09,
+        "Istanbul": 0.07,
+        "Sao Paulo": 0.06,
         "Chengdu": 0.05,
-        "Istanbul": 0.04,
-        "Shenzhen": 0.03,
+        "Buenos Aires": 0.05,
+        "Taipei": 0.04,
+        "Ankara": 0.03,
+        "Shenzhen": 0.02,
     }
     assert cfg.V2_LIVE_CITIES == set(expected)
     assert cfg.V2_LIVE_ALLOCATIONS == expected

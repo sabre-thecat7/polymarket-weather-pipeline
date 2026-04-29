@@ -170,6 +170,7 @@ class BayesianTempModel:
         use_nws: bool = False,
     ):
         self.db_path = db_path or config.DB_PATH
+        self._explicit_db_path = db_path is not None
         self.city = city
         if use_wu and use_nws:
             raise ValueError("use_wu and use_nws are mutually exclusive")
@@ -244,6 +245,12 @@ class BayesianTempModel:
         self.ridge_alpha_frontier_global: dict[str, dict[str, float]] = {}
         self.ridge_alpha_frontier_by_lead: dict[int, dict[str, dict[str, float]]] = {}
 
+    def _connect(self, tier: str) -> sqlite3.Connection:
+        """Use explicit single-file DB overrides when supplied; otherwise use split DB routing."""
+        if self._explicit_db_path:
+            return sqlite3.connect(self.db_path)
+        return get_conn(tier)
+
     # ------------------------------------------------------------------
     # Feature detection
     # ------------------------------------------------------------------
@@ -257,7 +264,7 @@ class BayesianTempModel:
             tier 2: + ensemble spread + bias correction (enough actuals)
             tier 3: + station obs (regime detection, future)
         """
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             nwp = conn.execute(
                 "SELECT COUNT(*), COUNT(DISTINCT model) FROM nwp_forecasts "
@@ -346,7 +353,7 @@ class BayesianTempModel:
         Polymarket resolution) instead of station_daily. Falls back to
         station_daily for dates not in wu_daily.
         """
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         conn.row_factory = sqlite3.Row
         try:
             date_filter = ""
@@ -476,7 +483,7 @@ class BayesianTempModel:
             if candidate not in era5_stations:
                 era5_stations.append(candidate)
 
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             rows = []
             for era5_stn in era5_stations:
@@ -1283,7 +1290,7 @@ class BayesianTempModel:
 
         If as_of_date is provided, only uses ensemble data before that date.
         """
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             date_filter = ""
             params = [self.city]
@@ -1432,7 +1439,7 @@ class BayesianTempModel:
             return
 
         cal_ts = _now_et_timestamp()
-        conn = get_conn("trading")
+        conn = self._connect("trading")
         try:
             # Per-model per-lead raw bias (forecast - actual)
             for m in self.models_used:
@@ -1708,8 +1715,31 @@ class BayesianTempModel:
 
         tier = self.detect_features()["tier"]
 
-        conn = get_conn("trading")
+        conn = self._connect("trading")
         try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS calibration_state (
+                    city TEXT PRIMARY KEY,
+                    tier INTEGER NOT NULL DEFAULT 1,
+                    n_samples INTEGER NOT NULL DEFAULT 0,
+                    models_used TEXT,
+                    intercept REAL,
+                    regression_coefs TEXT,
+                    residual_std REAL,
+                    residual_std_by_lead TEXT,
+                    delta REAL DEFAULT 0.15,
+                    delta_n INTEGER DEFAULT 0,
+                    delta_calibrated INTEGER DEFAULT 0,
+                    mean_spread REAL DEFAULT 5.0,
+                    rolling_bias TEXT,
+                    rolling_n TEXT,
+                    bias_direction TEXT DEFAULT 'unknown',
+                    last_updated TEXT,
+                    trade_enabled INTEGER DEFAULT 1,
+                    per_lead_state TEXT,
+                    model_biases TEXT
+                )
+            """)
             # Ensure new columns exist
             cols = {r[1] for r in conn.execute("PRAGMA table_info(calibration_state)").fetchall()}
             if "per_lead_state" not in cols:
@@ -1766,7 +1796,7 @@ class BayesianTempModel:
         Returns True if state was loaded, False if no state exists.
         Allows predict() without re-fitting from raw data.
         """
-        conn = get_conn("trading")
+        conn = self._connect("trading")
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute(
@@ -1856,7 +1886,7 @@ class BayesianTempModel:
         STALE_THRESHOLD_HOURS = 12
         DEWEIGHT_FACTOR = 0.3  # Stale models contribute 30% of normal weight
 
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             factors = {}
             for model in forecasts:
@@ -2392,7 +2422,7 @@ class BayesianTempModel:
         else:
             spread_col = "high_spread_f"
 
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             row = conn.execute(
                 f"""
@@ -2429,7 +2459,7 @@ class BayesianTempModel:
         # Also fetch global models as fallback
         all_needed = list(set(required) | set(self.models_used))
 
-        conn = get_conn("weather")
+        conn = self._connect("weather")
         try:
             placeholders = ",".join("?" * len(all_needed))
             # Use native °C for international cities, °F for US

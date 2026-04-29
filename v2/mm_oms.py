@@ -281,6 +281,7 @@ class MMOrderManager:
                     side=quote["side"],
                     price=quote["price"],
                     size=quote["size_usd"],
+                    condition_id=quote.get("condition_id"),
                 )
                 clob_id = resp.get("orderID") if resp else None
                 conn.execute(

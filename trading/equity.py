@@ -20,6 +20,13 @@ from db_router import get_conn, get_path
 log = logging.getLogger(__name__)
 
 
+def _connect_trading(db_path: Optional[str] = None) -> sqlite3.Connection:
+    """Open the explicit trading DB path when provided, otherwise use the router."""
+    if db_path:
+        return sqlite3.connect(db_path)
+    return get_conn("trading")
+
+
 def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     """
     Compute the live trading effective bankroll with compounding.
@@ -27,7 +34,7 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     Data API-first: uses /positions for open position value and /value for
     portfolio value. Falls back to DB if Data API is unavailable.
 
-    1. Fetch wallet USDC balance via CLOB client (if available)
+    1. Fetch wallet pUSD collateral balance via CLOB client (if available)
     2. Realized equity = LIVE_BANKROLL_START + SUM(pnl) from live orders
     3. Open positions value from Data API (or DB fallback)
     4. effective_bankroll = min(wallet_balance, realized_equity) if wallet available
@@ -41,14 +48,11 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
     wallet_balance = None
     if client:
         try:
-            from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
+            from v2.clob_client import get_collateral_balance_usdc
 
-            resp = client.get_balance_allowance(
-                BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-            )
-            wallet_balance = float(resp.get("balance", 0)) / 1e6  # USDC has 6 decimals
+            wallet_balance = get_collateral_balance_usdc(client)
         except Exception as e:
-            log.warning("Failed to fetch wallet balance: %s", e)
+            log.warning("Failed to fetch pUSD collateral balance: %s", e)
 
     # 2. Realized equity from live orders
     live_pnl = get_live_pnl(db_path)
@@ -83,7 +87,7 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
         log.warning("Data API equity failed, falling back to DB: %s", e)
         # DB fallback
         # TODO(phase3): split to separate connections per tier (market for snapshots JOIN)
-        conn = get_conn("trading")
+        conn = _connect_trading(db_path)
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute(
@@ -153,7 +157,7 @@ def get_effective_bankroll(client=None, db_path: Optional[str] = None) -> dict:
 
 def log_equity_snapshot(equity_data: dict, db_path: Optional[str] = None):
     """Insert equity snapshot into live_equity_log. Called each autoexec cycle."""
-    conn = get_conn("trading")
+    conn = _connect_trading(db_path)
     try:
         conn.execute(
             """
@@ -179,7 +183,7 @@ def log_equity_snapshot(equity_data: dict, db_path: Optional[str] = None):
 
 def get_live_pnl(db_path: Optional[str] = None) -> float:
     """Get total realized P&L from live (non-dry-run) orders."""
-    conn = get_conn("trading")
+    conn = _connect_trading(db_path)
     try:
         # Check if order_log has the columns we need
         cols = {r[1] for r in conn.execute("PRAGMA table_info(order_log)").fetchall()}

@@ -3,7 +3,7 @@ Mode: batch
 Started: 2026-04-06
 Last updated: 2026-04-06
 
-Reference: [docs/WAVE9_DESIGN.md](WAVE9_DESIGN.md)
+Reference: [docs/archive/WAVE9_DESIGN_2026-04-06.md](archive/WAVE9_DESIGN_2026-04-06.md)
 Previous phase (Strategy J): archived — all 4 stories done.
 
 ---

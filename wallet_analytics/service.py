@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,9 +64,16 @@ class DataApiWalletClient:
         pnl_base_url: str = USER_PNL_API_BASE_URL,
         timeout: int = DEFAULT_TIMEOUT,
     ):
-        self.base_url = base_url.rstrip("/")
-        self.pnl_base_url = pnl_base_url.rstrip("/")
+        self.base_url = self._normalize_base_url(base_url)
+        self.pnl_base_url = self._normalize_base_url(pnl_base_url)
         self.timeout = timeout
+
+    @staticmethod
+    def _normalize_base_url(base_url: str) -> str:
+        parsed = urlparse(base_url.rstrip("/"))
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError("wallet analytics API base URL must be absolute https")
+        return base_url.rstrip("/")
 
     def get(
         self,
@@ -78,12 +85,13 @@ class DataApiWalletClient:
         query = urlencode(
             {key: value for key, value in (params or {}).items() if value is not None}
         )
-        url = f"{(base_url or self.base_url).rstrip('/')}{path}"
+        root = self._normalize_base_url(base_url) if base_url else self.base_url
+        url = f"{root}{path}"
         if query:
             url = f"{url}?{query}"
         request = Request(url, headers={"User-Agent": USER_AGENT})
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with urlopen(request, timeout=self.timeout) as response:  # nosec B310
                 return json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
             raise WalletAnalyticsError(f"API {path} returned HTTP {exc.code}") from exc

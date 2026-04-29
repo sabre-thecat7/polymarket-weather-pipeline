@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from wallet_analytics.edge_lab import build_wallet_edge_payload, parse_bucket_contract
 from wallet_analytics.service import (
     SNAPSHOT_SCHEMA_VERSION,
     DataApiWalletClient,
@@ -128,6 +129,106 @@ def test_price_band_boundaries():
     assert price_band(0.50) == ">=50c"
 
 
+def test_edge_lab_bucket_parser_handles_exact_ranges_and_thresholds():
+    assert (
+        parse_bucket_contract(
+            {"title": "Will the highest temperature in Houston be between 84-85°F on April 28?"}
+        )
+        == "84-85"
+    )
+    assert (
+        parse_bucket_contract(
+            {"title": "Will the highest temperature in Karachi be 34°C on April 28?"}
+        )
+        == "34°C"
+    )
+    assert (
+        parse_bucket_contract(
+            {"title": "Will the highest temperature in Houston be 86°F or higher on April 28?"}
+        )
+        == "≥86"
+    )
+
+
+def test_edge_lab_payload_separates_likely_edge_and_resolution():
+    trade_items = [
+        {
+            "timestamp": 1777300000,
+            "side": "BUY",
+            "price": 0.10,
+            "size": 10,
+            "title": "Will the highest temperature in Taipei be 31°C on April 28?",
+            "eventSlug": "highest-temperature-in-taipei-on-april-28-2026",
+            "conditionId": "0xtaipei31",
+            "outcome": "Yes",
+        },
+        {
+            "timestamp": 1777300100,
+            "side": "BUY",
+            "price": 0.08,
+            "size": 5,
+            "title": "Will the highest temperature in Taipei be 32°C on April 28?",
+            "eventSlug": "highest-temperature-in-taipei-on-april-28-2026",
+            "conditionId": "0xtaipei32",
+            "outcome": "Yes",
+        },
+    ]
+    signal_rows = [
+        {
+            "ts": "2026-04-27T00:00:00+00:00",
+            "city": "Taipei",
+            "market_date": "2026-04-28",
+            "lead_hours": 0,
+            "bucket": "30°C",
+            "side": "YES",
+            "our_prob": 0.45,
+            "mkt_prob": 0.42,
+            "edge": 0.03,
+        },
+        {
+            "ts": "2026-04-27T00:00:00+00:00",
+            "city": "Taipei",
+            "market_date": "2026-04-28",
+            "lead_hours": 0,
+            "bucket": "31°C",
+            "side": "YES",
+            "our_prob": 0.35,
+            "mkt_prob": 0.10,
+            "edge": 0.25,
+        },
+        {
+            "ts": "2026-04-27T00:00:00+00:00",
+            "city": "Taipei",
+            "market_date": "2026-04-28",
+            "lead_hours": 0,
+            "bucket": "32°C",
+            "side": "YES",
+            "our_prob": 0.20,
+            "mkt_prob": 0.18,
+            "edge": 0.02,
+        },
+    ]
+
+    payload = build_wallet_edge_payload(
+        wallet=WALLET,
+        signal_source="xgb",
+        trade_items=trade_items,
+        signal_rows=signal_rows,
+        actuals={("Taipei", "2026-04-28"): {"temp": 31.2, "units": "m"}},
+    )
+
+    assert payload["summary"]["exact_signal_matches"] == 2
+    assert payload["summary"]["trader_resolved_trade_count"] == 2
+    assert payload["summary"]["trader_winning_trade_count"] == 1
+    assert payload["summary"]["trader_win_share"] == pytest.approx(0.5)
+    group = payload["groups"][0]
+    assert group["most_likely"]["bucket"] == "30°C"
+    assert group["best_yes_edge"]["bucket"] == "31°C"
+    assert group["cluster_alignment"] == "dominant_best_edge"
+    assert group["research"]["best_yes_edge_won"] is True
+    assert group["research"]["most_likely_won"] is False
+
+
 def test_snapshot_store_persists_latest_and_reuses_cache(tmp_path):
     store = WalletSnapshotStore(tmp_path)
     client = StubClient()
@@ -239,6 +340,11 @@ def test_data_api_client_rejects_non_list_pages(monkeypatch):
         client.fetch_paginated("/trades", wallet=WALLET, limit=1)
 
 
+def test_data_api_client_rejects_non_https_base_url():
+    with pytest.raises(ValueError, match="absolute https"):
+        DataApiWalletClient(base_url="file:///tmp/payload.json")
+
+
 def test_dashboard_wallet_endpoint_uses_analytics_builder(monkeypatch):
     import dashboard_v2_api
 
@@ -286,3 +392,55 @@ def test_dashboard_wallet_endpoint_maps_analytics_errors(monkeypatch):
 
     assert exc_info.value.status_code == 502
     assert "public API unavailable" in exc_info.value.detail
+
+
+def test_dashboard_wallet_edge_endpoint_uses_edge_builder(monkeypatch):
+    import dashboard_v2_api
+
+    captured = {}
+
+    def fake_builder(**kwargs):
+        captured.update(kwargs)
+        return {
+            "wallet": kwargs["wallet"],
+            "generated_at": "2026-04-28T00:00:00+00:00",
+            "scope": {"signal_source": kwargs["signal_source"]},
+            "summary": {"resolved_signal_groups": 0},
+            "groups": [],
+            "disagreement_cases": [],
+            "matches": [],
+            "notes": [],
+        }
+
+    monkeypatch.setattr(dashboard_v2_api, "build_wallet_edge_payload", fake_builder)
+    handler = getattr(dashboard_v2_api, "wallet_edge")
+
+    payload = asyncio.run(handler(wallet=WALLET, signal_source="xgb", max_trades=42))
+
+    assert payload["wallet"] == WALLET
+    assert captured["signal_source"] == "xgb"
+    assert captured["max_trades"] == 42
+
+
+def test_dashboard_wallet_edge_groups_endpoint_returns_group_subset(monkeypatch):
+    import dashboard_v2_api
+
+    def fake_builder(**kwargs):
+        return {
+            "wallet": kwargs["wallet"],
+            "generated_at": "2026-04-28T00:00:00+00:00",
+            "scope": {"signal_source": kwargs["signal_source"]},
+            "summary": {"resolved_signal_groups": 0},
+            "groups": [{"city": "Taipei"}],
+            "disagreement_cases": [],
+            "matches": [{"bucket": "31°C"}],
+            "notes": [],
+        }
+
+    monkeypatch.setattr(dashboard_v2_api, "build_wallet_edge_payload", fake_builder)
+    handler = getattr(dashboard_v2_api, "wallet_edge_groups")
+
+    payload = asyncio.run(handler(wallet=WALLET, signal_source="xgb", max_trades=42))
+
+    assert payload["groups"] == [{"city": "Taipei"}]
+    assert "matches" not in payload

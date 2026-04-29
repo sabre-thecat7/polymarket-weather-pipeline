@@ -1,16 +1,10 @@
-"""Exchange adapter — async wrapper for Polymarket CLOB API.
-
-Wraps V1's ClobClient (py-clob-client SDK) for use in the async V2 OMS.
-Single interface: place_order(), cancel_order(). The OMS never touches
-py_clob_client directly — this adapter is the only integration point.
-
-When V1 is retired, move the ClobClient setup (~10 lines) here.
-"""
+"""Exchange adapter — async wrapper for Polymarket CLOB V2 API."""
 
 import asyncio
 import logging
 import os
 import sys
+from typing import Any, Callable
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -18,6 +12,12 @@ log = logging.getLogger(__name__)
 
 # Default tick size (Polymarket standard)
 _DEFAULT_TICK_SIZE = 0.01
+
+
+def _live_order_placement_enabled() -> bool:
+    from v2 import config as v2cfg
+
+    return bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED)
 
 
 def round_to_tick(price: float, tick: float = _DEFAULT_TICK_SIZE) -> float:
@@ -28,17 +28,59 @@ def round_to_tick(price: float, tick: float = _DEFAULT_TICK_SIZE) -> float:
 class Exchange:
     """Async wrapper for Polymarket CLOB API."""
 
-    def __init__(self):
+    def __init__(self, client_factory: Callable[[], Any] | None = None):
         self._client = None
+        self._client_factory = client_factory
+        self._market_info_cache: dict[str, dict[str, Any]] = {}
 
     def _get_client(self):
-        """Lazy-load ClobClient from V1 executor (same credentials, same setup)."""
+        """Lazy-load the CLOB V2 SDK client."""
         if self._client is None:
-            from trading.executor import _get_clob_client
+            from v2.clob_client import create_clob_client, get_sdk_version
 
-            self._client = _get_clob_client()
-            log.info("CLOB client initialized")
+            self._client = self._client_factory() if self._client_factory else create_clob_client()
+            log.info("CLOB V2 client initialized (sdk=%s)", get_sdk_version())
         return self._client
+
+    def get_market_info(self, condition_id: str) -> dict[str, Any] | None:
+        """Fetch and cache normalized CLOB V2 market metadata."""
+        if not condition_id:
+            return None
+        if condition_id in self._market_info_cache:
+            return self._market_info_cache[condition_id]
+
+        from v2.clob_client import normalize_market_info
+
+        try:
+            client = self._get_client()
+            raw = client.get_clob_market_info(condition_id)
+            info = normalize_market_info(condition_id, raw)
+            self._market_info_cache[condition_id] = info
+            return info
+        except Exception:
+            log.warning("Failed to fetch CLOB market metadata: %s", condition_id, exc_info=True)
+            return None
+
+    def get_tick_size(
+        self,
+        token_id: str | None = None,
+        condition_id: str | None = None,
+        fallback: float = _DEFAULT_TICK_SIZE,
+    ) -> float:
+        """Resolve tick size from V2 market metadata, falling back to 0.01."""
+        if condition_id:
+            info = self.get_market_info(condition_id)
+            if info and info.get("tick_size"):
+                return float(info["tick_size"])
+
+        if token_id:
+            try:
+                tick = self._get_client().get_tick_size(token_id)
+                return float(tick) if float(tick) > 0 else fallback
+            except Exception:
+                log.warning("Failed to fetch CLOB token tick size: %s", token_id, exc_info=True)
+
+        return fallback
 
     def create_signed_order(
         self,
@@ -46,7 +88,8 @@ class Exchange:
         side: str,
         price: float,
         size: float,
-        tick_size: float = _DEFAULT_TICK_SIZE,
+        tick_size: float | None = None,
+        condition_id: str | None = None,
     ) -> dict | None:
         """Create and sign a CLOB order WITHOUT posting it.
 
@@ -58,8 +101,18 @@ class Exchange:
             {"signed_order": SignedOrder, "order_hash": str, "rounded_price": float,
              "shares": float} or None if order is invalid.
         """
-        from py_clob_client.clob_types import OrderArgs, PartialCreateOrderOptions
-        from py_clob_client.order_builder.constants import BUY, SELL
+        from py_clob_client_v2.clob_types import OrderArgs, PartialCreateOrderOptions
+        from py_clob_client_v2.order_builder.constants import BUY, SELL
+
+        from v2.clob_client import format_tick_size
+
+        if condition_id:
+            tick_size = self.get_tick_size(
+                condition_id=condition_id,
+                fallback=tick_size or _DEFAULT_TICK_SIZE,
+            )
+        else:
+            tick_size = tick_size or _DEFAULT_TICK_SIZE
 
         rounded_price = round_to_tick(price, tick_size)
         shares = size / rounded_price if rounded_price > 0 else 0
@@ -78,7 +131,7 @@ class Exchange:
             side=clob_side,
         )
         options = PartialCreateOrderOptions(
-            tick_size=str(tick_size),
+            tick_size=format_tick_size(tick_size),
             neg_risk=True,
         )
         signed_order = client.create_order(order_args, options=options)
@@ -86,7 +139,9 @@ class Exchange:
         # Compute deterministic order hash from the signed EIP-712 struct.
         # This should equal the orderID returned by the CLOB after posting.
         try:
-            order_hash = "0x" + signed_order.order.hash_struct().hex()
+            from v2.clob_client import compute_signed_order_hash
+
+            order_hash = compute_signed_order_hash(signed_order, client=client, neg_risk=True)
         except Exception:
             log.exception("Failed to compute order hash — leaving null")
             order_hash = None
@@ -115,14 +170,24 @@ class Exchange:
         Returns:
             CLOB response dict with orderID, or None on failure.
         """
+        if not _live_order_placement_enabled():
+            log.warning(
+                "CLOB post_signed_order blocked by V2 live placement gate: %s %s @ %.3f",
+                side,
+                token_id[:8] if token_id else "?",
+                price,
+            )
+            return None
 
         def _post():
-            from py_clob_client.clob_types import OrderType
+            from py_clob_client_v2.clob_types import OrderType
+
+            from v2.clob_client import normalize_post_order_response
 
             client = self._get_client()
             # HARD GUARD: ALL orders are GTC limit. Never use FOK/IOC/market.
             # Weather markets have 5% taker fee — only limit orders are safe.
-            return client.post_order(signed_order, OrderType.GTC)
+            return normalize_post_order_response(client.post_order(signed_order, OrderType.GTC))
 
         try:
             resp = await asyncio.to_thread(_post)
@@ -152,6 +217,7 @@ class Exchange:
         price: float,
         size: float,
         tick_size: float = _DEFAULT_TICK_SIZE,
+        condition_id: str | None = None,
     ) -> dict | None:
         """Compatibility wrapper: create + post in one call.
 
@@ -163,6 +229,15 @@ class Exchange:
         Preserves old retry + degrade-to-None behavior: if create or post
         fails on the first attempt, retry once with a fresh create + post.
         """
+        if not _live_order_placement_enabled():
+            log.warning(
+                "CLOB place_order blocked by V2 live placement gate: %s %s @ %.3f",
+                side,
+                token_id[:8] if token_id else "?",
+                price,
+            )
+            return None
+
         rounded_price = round_to_tick(price, tick_size)
         shares = size / rounded_price if rounded_price > 0 else 0
 
@@ -173,7 +248,7 @@ class Exchange:
         for attempt in range(2):
             try:
                 created = await asyncio.to_thread(
-                    self.create_signed_order, token_id, side, price, size, tick_size
+                    self.create_signed_order, token_id, side, price, size, tick_size, condition_id
                 )
                 if created is None:
                     return None  # validation failure (too small), not transient
@@ -219,8 +294,10 @@ class Exchange:
         """
 
         def _cancel():
+            from v2.clob_client import cancel_order_by_id
+
             client = self._get_client()
-            return client.cancel(order_id)
+            return cancel_order_by_id(client, order_id)
 
         for attempt in range(2):
             try:
@@ -243,8 +320,10 @@ class Exchange:
         """
 
         def _get():
+            from v2.clob_client import normalize_order_record
+
             client = self._get_client()
-            return client.get_order(order_id)
+            return normalize_order_record(client.get_order(order_id))
 
         try:
             return await asyncio.to_thread(_get)
@@ -276,15 +355,27 @@ class Exchange:
         """Get all open orders from CLOB (for startup cleanup / shutdown)."""
 
         def _get_open():
+            from v2.clob_client import get_open_orders
+
             client = self._get_client()
-            return client.get_orders()
+            return get_open_orders(client)
 
         try:
-            resp = await asyncio.to_thread(_get_open)
-            # SDK returns list or dict with 'orders' key
-            if isinstance(resp, list):
-                return resp
-            return resp.get("orders", resp.get("data", []))
+            return await asyncio.to_thread(_get_open)
         except Exception:
             log.exception("Failed to get open orders from CLOB")
+            return None
+
+    async def get_collateral_balance_usdc(self) -> float | None:
+        """Fetch pUSD collateral balance from the CLOB V2 client."""
+
+        def _get_balance():
+            from v2.clob_client import get_collateral_balance_usdc
+
+            return get_collateral_balance_usdc(self._get_client())
+
+        try:
+            return await asyncio.to_thread(_get_balance)
+        except Exception:
+            log.exception("Failed to fetch pUSD collateral balance")
             return None

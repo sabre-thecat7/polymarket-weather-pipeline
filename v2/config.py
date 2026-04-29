@@ -27,6 +27,14 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    """Parse bool env var with safe fallback."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _env_csv_set(name: str, default: str) -> set[str]:
     """Parse a comma-separated env var into a normalized string set."""
     raw = os.environ.get(name, default)
@@ -94,6 +102,12 @@ V2_TRADE_MODE = os.environ.get("V2_TRADE_MODE", "dry")  # "dry" or "live"
 V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # True/False
 
 # ── Live mode constraints ────────────────────────────────────────────
+V2_LIVE_ORDER_PLACEMENT_ENABLED = _env_bool("V2_LIVE_ORDER_PLACEMENT_ENABLED", False)
+V2_LIVE_ORDER_PLACEMENT_REJECT_REASON = "clob_v2_readiness_gate"
+V2_TINY_LIVE_MAX_ORDERS = _env_int("V2_TINY_LIVE_MAX_ORDERS", 0)
+V2_TINY_LIVE_MAX_NOTIONAL_USD = _env_float("V2_TINY_LIVE_MAX_NOTIONAL_USD", 0.0)
+V2_TINY_LIVE_REJECT_REASON = "tiny_live_cap"
+
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
 # Apr 15 Story 11 follow-through: the default live set is now the post-epoch

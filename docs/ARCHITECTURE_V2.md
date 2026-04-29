@@ -3,7 +3,28 @@
 > **Status**: V2 LIVE. 15 INTL cities. D-1 primary, D-0/D-2 shadow. XGB remains shadow-only across D-0/D-1/D-2 and is monitored through the execution validator's XGB shadow coverage report plus `/api/ops-xgb-shadow`. Running max guard remains SHADOW-only (Pillar 1).
 > Brier-optimal sigma (Layer 1) + isotonic calibration (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17. As of 2026-04-21, trainer persistence is side-aware and post-epoch-scoped, but the live apply path intentionally loads pooled isotonic rows only until side-aware application semantics are rebuilt.
 > Tracked TP sells are live only for INTL `yes_lotto` and `yes_edge_5_plus`; NO TP is disabled and US TP remains shadow-only.
-> **Last updated**: 2026-04-23
+> **Last updated**: 2026-04-28
+
+Apr 28 CLOB V2 cutover status: V2 live placement is guarded by `V2_LIVE_ORDER_PLACEMENT_ENABLED`, defaulting false. Tiny-live windows can also be bounded with `V2_TINY_LIVE_MAX_ORDERS` and `V2_TINY_LIVE_MAX_NOTIONAL_USD`. The active Exchange adapter uses `py-clob-client-v2` via `v2.clob_client`, derives V2 API keys with `create_or_derive_api_key()`, posts V2 GTC limit orders only, cancels with `OrderPayload(orderID=...)`, reads open orders with `get_open_orders()`, and normalizes CLOB responses back to the existing OMS `orderID` shape. Market metadata comes from CLOB V2 `get_clob_market_info(condition_id)` and weather order ticks fall back to 0.01 when metadata is unavailable. Wallet balance checks use pUSD collateral, 6 decimals.
+
+---
+
+## V3 Planning Note - 2026-04-28
+
+This document remains the source of truth for the **current V2 live system**. V2 currently runs on split SQLite databases plus Redis hot state, with the CLOB as source of truth for orders, fills, wallet, and positions.
+
+The V3 refactor changes the long-run target:
+
+| Area | V2 Today | V3 Target |
+|---|---|---|
+| Durable store | SQLite split DBs | Postgres after full approval gates |
+| Hot state | Redis | Valkey-compatible hot cache, still usable via `redis-py` |
+| Model tracking | Serving tables plus reports | MLflow for artifacts/metrics plus internal lineage registry |
+| Archive/research | SQLite exports and reports | Parquet/DuckDB for frozen datasets and backtests |
+
+Older statements in this document saying SQLite is sufficient or Postgres is not on the roadmap are V2-era operating assumptions. They should not be read as the V3 target. V3 Postgres cutover requires schema proof, migration proof, idempotency, concurrency checks, retention, backup, restore drill, rollback, and replay/read parity.
+
+For the standalone V3 architecture, see `docs/ARCHITECTURE_V3.md`.
 
 ---
 
@@ -107,8 +128,10 @@ REDIS (thin snapshot of "right now"):      SQLITE (complete history):
                                               with fit history
 ```
 
-If Redis crashes: restart, load latest values from SQLite (1-2 seconds). No data loss.
-If SQLite crashes: real problem, but same problem we have today. WAL mode is durable.
+If Redis crashes in V2: restart, load latest values from SQLite (1-2 seconds). No data loss.
+If SQLite crashes in V2: real problem, but same problem we have today. WAL mode is durable.
+
+For V3, this same pattern becomes stricter: Valkey-compatible hot state remains rehydratable, while Postgres becomes the intended canonical durable store only after the full approval phase in `docs/V3_POSTGRES_APPROVAL.md`.
 
 ---
 
@@ -121,7 +144,7 @@ If SQLite crashes: real problem, but same problem we have today. WAL mode is dur
 - **Trace everything**: Every signal has a trace chain: `signal_id → order_id → fill_id → position_id`. No orphan orders.
 - **Zero data loss during migration**: V1 collectors and dry-run continue firing throughout migration. No downtime.
 - **Incremental migration**: Each layer can be upgraded independently. No big bang cutover.
-- **Dual-model signal routing**: OLS (primary for US cities) and XGBoost (primary for international cities). Region determines model. See Strategy Analysis doc for rationale.
+- **Model routing is registry-controlled**: Current live posture is OLS as the live anchor for selected INTL D-1 sleeves, with XGB shadow-only unless governance promotes a slice. Older Strategy G / XGB-primary language in historical sections is superseded by `docs/PF_1_5_MODEL_ONBOARDING.md`.
 
 ---
 
@@ -872,7 +895,7 @@ CONSUMED BY:
 │    σ = σ_base × (1 + δ × spread / mean_spread)
 │    High spread → wider σ → flatter bucket probabilities → smaller bets
 │
-└─ RISK GATE (regime-aware sizing, Strategy G):
+└─ RISK GATE (regime-aware sizing; historical Strategy G context):
      spread 6-10°F  → full position size   (sweet spot: +$24K P&L in backtest)
      spread <3°F    → 50% size             (too certain, low edge)
      spread >15°F   → 50% size             (too uncertain, models disagree wildly)
@@ -907,7 +930,7 @@ HOT PATH (Redis, <1ms):                    COLD PATH (SQLite, 1-10ms):
   Trailing TP reads current market           Validation scripts
 ```
 
-### SQLite (Source of Truth) — 3-Tier Split
+### SQLite (V2 Source of Truth) — 3-Tier Split
 
 As of 2026-04-06, the monolithic `weather_trading.db` is replaced by three
 purpose-built databases, each in WAL mode:
@@ -946,13 +969,17 @@ manager + model trainer). Each tier has at most 1-2 concurrent writers.
 writer at a time per file. Splitting into 3 files means 3 independent write locks,
 reducing contention vs the old monolithic DB.
 
-### Redis (Hot Cache)
+### Redis (V2 Hot Cache)
 
 Keys prefixed `pm:`. TTLs on forecast/ensemble data (2h). Sync bridge re-hydrates
 from SQLite every 60s as safety net (see REDIS_ISSUES_2026-03-21.md).
 
 No persistence configured — Redis is purely a cache. If Redis dies, it's rebuilt
 from SQLite on restart via `hydrate_from_sqlite()`. No data loss.
+
+For V3, the target is a Valkey-compatible hot cache with explicit key ownership,
+TTLs, schema versions, typed codecs, hydration rules, stream retry/dead-letter
+policy, and durable BBO sink expectations. See `docs/V3_HOT_CACHE_CONTRACT.md`.
 
 ### Database Scaling Concerns
 
@@ -1042,14 +1069,17 @@ Future:      Use :memory: or temp file for test DB (cleanup task, not blocker)
 
 ### When to Migrate to PostgreSQL
 
-SQLite is the right choice until ANY of these are true:
+For V2, SQLite remains the right choice until ANY of these are true:
 - Multiple V2 instances needed (horizontal scaling)
 - Sub-second signal cycles required (high-frequency)
 - Dashboard needs real-time queries on 100M+ rows
 - Team grows beyond 1 person (concurrent dev + prod access)
 
-None are on the roadmap. SQLite handles our scale (25-50 cities, 1 process, $1-10K bankroll)
-comfortably. The migration path is clean: same SQL, same schema, add connection string.
+For V3, Postgres is now the approved long-run target, but not a casual first
+step. SQLite remains the fallback and replay source until Postgres passes the
+approval gates in `docs/V3_POSTGRES_APPROVAL.md`: schema proof, Alembic smoke,
+idempotent writes, transaction policy, concurrency/recovery, retention,
+partitioning, backup, restore drill, rollback, and read/replay parity.
 
 ---
 
@@ -1071,13 +1101,13 @@ class ModelConfig:
     exchange: str    # "polymarket" | "kalshi"
 ```
 
-**Current routing (Strategy G)**:
-| City | Lead | Primary  | Shadows                                    |
-| ---- | ---- | -------- | ------------------------------------------ |
-| US   | D-0  | ols_base | xgb_base, ols_conformal, xgb_cqr           |
-| US   | D-1  | ols_base | xgb_base, ols_conformal, xgb_cqr           |
-| INTL | D-0  | xgb_base | ols_base, ols_conformal, xgb_cqr           |
-| INTL | D-1  | ols_base | ols_conformal, xgb_cqr (xgb_base disabled) |
+**Current routing posture (2026-04-28)**:
+| Scope | Live Primary | Shadow / Research | Notes |
+| ---- | ---- | ---- | ---- |
+| Selected INTL D-1 sleeves | `ols_base` | XGB and other challengers as shadow evidence | Current live anchor |
+| D-0 | none broad-live | OLS/XGB shadow where collected | Not broad live expansion |
+| D-2 | none broad-live | OLS/NWP agreement candidate evidence | Canary only after governance |
+| US directional | none | Monitor/shadow only | Excluded until governance clears |
 
 Signal engine uses `registry.get_primary()` and `registry.get_shadows()` — no hardcoded routing decisions. Adding new variants (Kalshi, per-city XGB, ensembles) requires only registry entries.
 
@@ -1456,7 +1486,9 @@ RAPID_REFRESH_CONFIG = {
 - **Expiry**: Signals older than 15 minutes are stale — market price may have moved.
 - **Re-calc on price move**: If Polymarket websocket shows price moved >3¢ since signal generation, re-run model before executing.
 
-### Region-Aware Signal Routing (Strategy G)
+### Historical Region-Aware Signal Routing (Strategy G)
+
+This section is historical. Strategy G was part of the March V2/XGB design path, but current live posture is OLS INTL D-1 as anchor and XGB shadow-only. Use `docs/PF_1_5_MODEL_ONBOARDING.md` for current model promotion and live-sleeve policy.
 
 Model selection is determined by city region. This was decided based on walk-forward backtest and dry-run P&L analysis (see `docs/STRATEGY_ANALYSIS_2026-03-20.md`).
 
@@ -1526,7 +1558,7 @@ Model selection is determined by city region. This was decided based on walk-for
 
 ```
 Signal Engine (v2/signal_engine.py)
-  → Strategy G routing (OLS-US / XGB-INTL)
+  → Model registry routing (OLS live anchor, XGB shadow unless promoted)
   → Risk gate (#33): loss cap, positions, budget, spread, dedup, staleness
   → OMS (#30): NEW state, trace chain (signal → order → fill → position)
   → Execution algo (#31): AggressiveTaker / Limit / Passive / Iceberg
@@ -1549,7 +1581,7 @@ Signal Engine (v2/signal_engine.py)
 
 | Parameter          | Value                           | Source                          |
 | ------------------ | ------------------------------- | ------------------------------- |
-| Strategy G routing | OLS-US + XGB-INTL               | `REGION_ROUTING = True`         |
+| Current model posture | OLS live anchor; XGB shadow-only unless promoted | `v2/model_registry.py` and governance docs |
 | Max lead           | D-0 + D-1 only                  | `MAX_LEAD_HOURS = 36`           |
 | Portfolio cap      | 80% of effective equity         | `MAX_PORTFOLIO_EXPOSURE = 0.80` |
 | Max positions      | 80                              | `MAX_OPEN_POSITIONS = 80`       |
@@ -1846,7 +1878,7 @@ OLD (3 bands, removed Apr 3):        NEW (binary, active):
 ```
 
 - **What it does**: XGB produces quantile predictions → MAPIE CQR computes adjustment → if adjustment < 0.5, XGB is overconfident → reduce position size to 0.5x
-- **Where**: Applied in `signal_engine.py` after `predict_xgb()`, only for INTL NO trades (XGB primary)
+- **Where**: Historically applied in `signal_engine.py` after `predict_xgb()` for INTL NO sizing. Current XGB posture is shadow-only unless governance promotes a slice.
 - **Significance**: p=0.022 (Welch t-test), go band PF 1.26 vs caution PF 1.04
 - **Code**: `v2/conformal.py` (ConformalXGBWrapper), `v2/signal_engine.py` (sizing logic)
 
@@ -2844,7 +2876,7 @@ Layer 2: Isotonic Calibration (OLS + XGB)
 Sizing: Kelly Fraction
   │  Input: calibrated P(bucket), market price
   │  Currently: half-Kelly (conservative — not all cities calibrated)
-  │  Target: 2/3 Kelly for calibrated cities (see STRATEGY_AND_GO_LIVE.md)
+  │  Target: 2/3 Kelly for calibrated cities (historical notes now archived in docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md)
   │  Dynamic: scale by σ_mult (OLS) or quantile spread (XGB)
 ```
 
@@ -3380,13 +3412,13 @@ Every numbered behavior is a testable contract. If V2 violates any of these, it'
 
 ## 24. Open Questions
 
-- [ ] **Redis deployment**: Local Redis on Mac Mini, or cloud (Upstash/Redis Cloud)?
+- [x] ~~**Redis deployment**~~: **V2 decision: local Redis on Mac Mini. V3 target: Valkey-compatible local hot cache where practical.** Cloud cache is not needed for the current survival-mode system.
 - [x] ~~**DuckDB vs keeping SQLite**~~: **Decision: Keep SQLite (3-tier split).** Split into trading/weather/market DBs (2026-04-06) gives independent write locks, backup schedules, and VACUUM cycles. DuckDB unnecessary. Redis handles hot-path latency.
 - [ ] **Websocket API specifics**: Need to confirm exact Polymarket CLOB websocket URL, subscription format, and message schema.
 - [ ] **Open-Meteo rate limits**: Adding ~80 more API calls/hour. Are we within free tier? Need to check.
 - [ ] **Model refit trigger**: Timer-based (every 6-12h) or event-based (new actuals arrive)?
-- [ ] **Backtesting on V2**: Should backtester use the same model server, or remain standalone? (Likely standalone — backtesting needs to refit per historical date.)
-- [ ] **Docker vs bare metal**: Is Docker Compose worth it for a single-machine deployment?
+- [x] ~~**Backtesting on V2**~~: **V3 decision: build a dedicated model backtest/training process.** It uses frozen feature datasets, walk-forward splits, model-only scoring, and market-aware replay. See `docs/V3_TRAINING_BACKTEST_PLAN.md`.
+- [x] ~~**Docker vs bare metal**~~: **Decision: Docker for CI/dev services first, not current Mac Mini production runtime by default.** Production remains launchd-supervised until container deployment is proven.
 - [x] ~~**Bankroll scaling**~~: **Decision: $50k dry-run (hypothetical), $10k live start.** See Section 17 for full sizing profiles, per-city allocation, and scaling path.
 - [ ] **Correlation groups validation**: Backtest correlated losses — how often do 3+ cities lose on the same date? Quantify the correlation discount factor.
 - [x] ~~**SQLite backup strategy**~~: **Decision: Per-tier backups.** 3 daily + 2 weekly, gzip compressed. Managed by `db_maintenance.py`. See Section 15.
@@ -3608,7 +3640,9 @@ Check: python -m scripts.validate_v1_v2
 | Shadow logging           | `autoexec.py:_run_xgb_shadow()` to `xgb_signal_log` table |
 | Resolution               | `dry_pnl.resolve_xgb_shadow()`                            |
 
-### C.2 Region Routing Decision (Strategy G)
+### C.2 Historical Region Routing Decision (Strategy G)
+
+This appendix is historical and predates the current OLS-anchor / XGB-shadow posture.
 
 Walk-forward backtest and dry-run P&L analysis showed that neither model dominates globally. The optimal strategy routes by region:
 

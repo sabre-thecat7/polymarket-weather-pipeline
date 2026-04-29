@@ -85,7 +85,9 @@ class FillTracker:
 
         # Get all open orders and recent trades from CLOB
         try:
-            open_orders = client.get_orders()
+            from v2.clob_client import get_open_orders
+
+            open_orders = get_open_orders(client)
             open_order_ids = {o.get("id", o.get("orderID", "")): o for o in open_orders}
         except Exception as e:
             log.error("Failed to fetch orders: %s", e)
@@ -522,7 +524,9 @@ class FillTracker:
 
             # Cancel old order
             try:
-                client.cancel(order_id)
+                from v2.clob_client import cancel_order_by_id
+
+                cancel_order_by_id(client, order_id)
                 log.info("Cancelled stale order %s for reprice", order_id[:16])
             except Exception as e:
                 log.error("Failed to cancel order %s for reprice: %s", order_id[:16], e)
@@ -530,12 +534,12 @@ class FillTracker:
 
             # Place new order
             try:
-                from py_clob_client.clob_types import (
+                from py_clob_client_v2.clob_types import (
                     OrderArgs,
                     OrderType,
                     PartialCreateOrderOptions,
                 )
-                from py_clob_client.order_builder.constants import BUY
+                from py_clob_client_v2.order_builder.constants import BUY
 
                 # Round to tick
                 def round_to_tick(p):
@@ -802,7 +806,9 @@ class FillTracker:
                 from trading.executor import _get_clob_client
 
                 client = _get_clob_client()
-                open_orders = client.get_orders()
+                from v2.clob_client import get_open_orders
+
+                open_orders = get_open_orders(client)
                 open_order_ids = {o.get("id", o.get("orderID", "")): o for o in open_orders}
                 reprices = self.reprice_stale_orders(client, open_order_ids)
                 if not reprices:

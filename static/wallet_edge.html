@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Wallet Edge Lab</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+  </head>
+  <body class="bg-slate-950 text-slate-100">
+    <main class="mx-auto max-w-7xl px-4 py-6">
+      <section class="mb-4 flex flex-wrap items-end gap-3">
+        <div>
+          <label class="block text-xs uppercase tracking-wide text-slate-400" for="wallet">Wallet</label>
+          <input id="wallet" class="w-[28rem] max-w-full rounded border border-slate-700 bg-slate-900 px-3 py-2 text-sm" value="0x5f211a24da4c005d9438a1ea269673b85ed0b376" />
+        </div>
+        <div>
+          <label class="block text-xs uppercase tracking-wide text-slate-400" for="source">Model</label>
+          <select id="source" class="rounded border border-slate-700 bg-slate-900 px-3 py-2 text-sm">
+            <option value="xgb" selected>XGB</option>
+            <option value="ols">OLS</option>
+          </select>
+        </div>
+        <button id="load" class="rounded bg-cyan-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-cyan-400">Load</button>
+      </section>
+
+      <section id="status" class="mb-4 text-sm text-slate-300"></section>
+      <section id="metrics" class="mb-6 grid gap-3 md:grid-cols-4 lg:grid-cols-8"></section>
+
+      <section class="mb-6">
+        <h2 class="mb-2 text-lg font-semibold">Disagreement Queue</h2>
+        <div class="overflow-x-auto rounded border border-slate-800">
+          <table class="min-w-full text-left text-sm">
+            <thead class="bg-slate-900 text-xs uppercase text-slate-400">
+              <tr><th class="px-3 py-2">City</th><th class="px-3 py-2">Date</th><th class="px-3 py-2">Lead</th><th class="px-3 py-2">Trades</th><th class="px-3 py-2">Trader Buckets</th><th class="px-3 py-2">Cluster</th><th class="px-3 py-2">Most Likely</th><th class="px-3 py-2">Best Edge</th><th class="px-3 py-2">Actual</th></tr>
+            </thead>
+            <tbody id="cases" class="divide-y divide-slate-800"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <h2 class="mb-2 text-lg font-semibold">Signal Groups</h2>
+        <div class="overflow-x-auto rounded border border-slate-800">
+          <table class="min-w-full text-left text-sm">
+            <thead class="bg-slate-900 text-xs uppercase text-slate-400">
+              <tr><th class="px-3 py-2">City</th><th class="px-3 py-2">Date</th><th class="px-3 py-2">Lead</th><th class="px-3 py-2">Trades</th><th class="px-3 py-2">Cluster</th><th class="px-3 py-2">Trader Buckets</th><th class="px-3 py-2">Most Likely</th><th class="px-3 py-2">Best Edge</th><th class="px-3 py-2">Actual</th><th class="px-3 py-2">Win</th></tr>
+            </thead>
+            <tbody id="groups" class="divide-y divide-slate-800"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      const fmtPct = (value) => value == null ? '-' : `${(value * 100).toFixed(1)}%`;
+      const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      }[char]));
+      const signal = (row) => row ? `${esc(row.bucket)} (${fmtPct(row.our_prob)}, edge ${fmtPct(row.yes_edge)})` : '-';
+      const actual = (row) => row ? `${esc(row.temp)} ${esc(row.units || '')}` : 'pending';
+      const buckets = (rows) => (rows || []).slice(0, 5).map((row) => `${esc(row.bucket)} (${esc(row.count)})`).join(', ') || '-';
+
+      function metric(label, value) {
+        return `<div class="rounded border border-slate-800 bg-slate-900 p-3"><div class="text-xs uppercase text-slate-500">${esc(label)}</div><div class="mt-1 text-xl font-semibold">${esc(value ?? '-')}</div></div>`;
+      }
+
+      async function load() {
+        const wallet = document.getElementById('wallet').value.trim();
+        const source = document.getElementById('source').value;
+        document.getElementById('status').textContent = 'Loading...';
+        const response = await fetch(`/api/wallet-edge/groups?wallet=${encodeURIComponent(wallet)}&signal_source=${source}&max_trades=3200`);
+        if (!response.ok) throw new Error(await response.text());
+        const data = await response.json();
+        const s = data.summary;
+        document.getElementById('metrics').innerHTML = [
+          metric('Public Trades', s.public_trades_loaded),
+          metric('BUY YES', s.parseable_buy_yes_trades),
+          metric('Groups', s.matched_signal_groups),
+          metric('Exact', s.exact_signal_matches),
+          metric('Aligned', fmtPct(s.aligned_exact_share)),
+          metric('Diverging', s.diverging_signal_groups),
+          metric('Resolved', s.resolved_signal_groups),
+          metric('Trader WR', fmtPct(s.trader_win_share)),
+        ].join('');
+        document.getElementById('cases').innerHTML = data.disagreement_cases.map((row) => `
+          <tr><td class="px-3 py-2">${esc(row.city)}</td><td class="px-3 py-2">${esc(row.market_date)}</td><td class="px-3 py-2">${esc(row.lead_label)}</td><td class="px-3 py-2">${esc(row.trade_count)}</td><td class="px-3 py-2">${buckets(row.trader_buckets)}</td><td class="px-3 py-2">${esc(row.cluster_alignment)}</td><td class="px-3 py-2">${signal(row.most_likely)}</td><td class="px-3 py-2">${signal(row.best_yes_edge)}</td><td class="px-3 py-2">${actual(row.actual)}</td></tr>
+        `).join('');
+        document.getElementById('groups').innerHTML = data.groups.map((row) => `
+          <tr><td class="px-3 py-2">${esc(row.city)}</td><td class="px-3 py-2">${esc(row.market_date)}</td><td class="px-3 py-2">${esc(row.lead_label)}</td><td class="px-3 py-2">${esc(row.trade_count)}</td><td class="px-3 py-2">${esc(row.cluster_alignment)}</td><td class="px-3 py-2">${buckets(row.trader_buckets)}</td><td class="px-3 py-2">${signal(row.most_likely)}</td><td class="px-3 py-2">${signal(row.best_yes_edge)}</td><td class="px-3 py-2">${actual(row.actual)}</td><td class="px-3 py-2">${fmtPct(row.research.trader_win_share)}</td></tr>
+        `).join('');
+        document.getElementById('status').textContent = `Generated ${data.generated_at}. ${data.notes.join(' ')}`;
+      }
+
+      document.getElementById('load').addEventListener('click', () => load().catch((error) => {
+        document.getElementById('status').textContent = error.message;
+      }));
+      load().catch((error) => { document.getElementById('status').textContent = error.message; });
+    </script>
+  </body>
+</html>

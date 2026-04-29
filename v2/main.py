@@ -331,49 +331,50 @@ async def _reconcile_clob_on_startup(exchange):
                     )
                     if not matches:
                         log.warning(
-                            "Startup reconcile: no fingerprint match for order %d token=%s price=%.3f shares=%.6f — leaving sent; use reconcile_live --fix if fills landed during downtime",
+                            "Startup reconcile: no fingerprint match for order %d token=%s price=%.3f shares=%.6f — trying hash recovery",
                             order_id,
                             row[12],
                             posted_price,
                             posted_shares,
                         )
-                        continue
+                        has_recovery_fingerprint = False
 
-                    reserved_open_order_ids.update(match["id"] for match in matches)
-                    if len(matches) > 1:
-                        log.error(
-                            "Startup reconcile: ambiguous fingerprint match for order %d token=%s price=%.3f shares=%.6f (%d candidates) — leaving sent",
-                            order_id,
-                            row[12],
-                            posted_price,
-                            posted_shares,
-                            len(matches),
-                        )
-                        continue
+                    if has_recovery_fingerprint:
+                        reserved_open_order_ids.update(match["id"] for match in matches)
+                        if len(matches) > 1:
+                            log.error(
+                                "Startup reconcile: ambiguous fingerprint match for order %d token=%s price=%.3f shares=%.6f (%d candidates) — leaving sent",
+                                order_id,
+                                row[12],
+                                posted_price,
+                                posted_shares,
+                                len(matches),
+                            )
+                            continue
 
-                    clob_oid = matches[0]["id"]
-                    try:
-                        now = datetime.now(timezone.utc).isoformat()
-                        conn.execute(
-                            "UPDATE v2_orders SET clob_order_id = ?, updated_at = ? WHERE id = ?",
-                            [clob_oid, now, order_id],
-                        )
-                        conn.commit()
-                        log.warning(
-                            "Startup reconcile: FINGERPRINT RECOVERY — order %d recovered via open order %s token=%s price=%.3f shares=%.6f",
-                            order_id,
-                            clob_oid,
-                            row[12],
-                            posted_price,
-                            posted_shares,
-                        )
-                    except Exception:
-                        log.exception(
-                            "Startup reconcile: fingerprint match found but clob_order_id backfill failed for order %d token=%s — leaving sent",
-                            order_id,
-                            row[12],
-                        )
-                        continue
+                        clob_oid = matches[0]["id"]
+                        try:
+                            now = datetime.now(timezone.utc).isoformat()
+                            conn.execute(
+                                "UPDATE v2_orders SET clob_order_id = ?, updated_at = ? WHERE id = ?",
+                                [clob_oid, now, order_id],
+                            )
+                            conn.commit()
+                            log.warning(
+                                "Startup reconcile: FINGERPRINT RECOVERY — order %d recovered via open order %s token=%s price=%.3f shares=%.6f",
+                                order_id,
+                                clob_oid,
+                                row[12],
+                                posted_price,
+                                posted_shares,
+                            )
+                        except Exception:
+                            log.exception(
+                                "Startup reconcile: fingerprint match found but clob_order_id backfill failed for order %d token=%s — leaving sent",
+                                order_id,
+                                row[12],
+                            )
+                            continue
 
                 if not clob_oid:
                     # Story 9: if order_hash is present, try CLOB lookup before cancelling.
@@ -945,7 +946,13 @@ async def main(
         from v2.exchange import Exchange
 
         exchange = Exchange()
-        log.info("V2 OMS: LIVE mode — real CLOB orders will be placed")
+        if v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED:
+            log.info("V2 OMS: LIVE mode — real CLOB orders are enabled")
+        else:
+            log.warning(
+                "V2 OMS: LIVE mode requested, but live CLOB order placement is FROZEN "
+                "until V2_LIVE_ORDER_PLACEMENT_ENABLED=true"
+            )
         # U1/U2: Startup CLOB reconciliation — sync DB with actual CLOB state
         # before cancelling anything. Catches fills that happened during downtime.
         try:

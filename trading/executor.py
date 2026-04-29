@@ -165,30 +165,10 @@ def _get_private_key() -> str:
 
 
 def _get_clob_client():
-    """Initialize and return the Polymarket CLOB client."""
-    from py_clob_client.client import ClobClient
+    """Initialize and return the Polymarket CLOB V2 client."""
+    from v2.clob_client import create_clob_client
 
-    private_key = _get_private_key()
-
-    dotenv = _load_env()
-    funder = os.environ.get("POLY_FUNDER") or dotenv.get("POLY_FUNDER")
-    if not funder:
-        funder = _get_keychain_secret("polymarket", "funder")
-    if not funder:
-        raise RuntimeError(
-            "POLY_FUNDER not found. Set proxy wallet address via env, .env, or Keychain.\n"
-            "  security add-generic-password -s polymarket -a funder -w 0x..."
-        )
-
-    client = ClobClient(
-        "https://clob.polymarket.com",
-        key=private_key,
-        chain_id=137,  # Polygon mainnet
-        signature_type=2,  # Neg-risk EOA with proxy
-        funder=funder,
-    )
-    client.set_api_creds(client.create_or_derive_api_creds())
-    return client
+    return create_clob_client()
 
 
 def _log_order(
@@ -423,8 +403,8 @@ def execute_signal(
     Checks for existing positions to prevent duplicates.
     On fill, creates a position with TP/SL levels.
     """
-    from py_clob_client.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
-    from py_clob_client.order_builder.constants import BUY
+    from py_clob_client_v2.clob_types import OrderArgs, OrderType, PartialCreateOrderOptions
+    from py_clob_client_v2.order_builder.constants import BUY
 
     side = signal.get("side")
     if side not in ("YES", "NO"):
@@ -932,12 +912,12 @@ def market_order(token_id, amount_usd, side, condition_id=None):
         side: "buy" or "sell"
         condition_id: Market condition ID (for tick size lookup)
     """
-    from py_clob_client.clob_types import (
+    from py_clob_client_v2.clob_types import (
         MarketOrderArgs,
         OrderType,
         PartialCreateOrderOptions,
     )
-    from py_clob_client.order_builder.constants import BUY, SELL
+    from py_clob_client_v2.order_builder.constants import BUY, SELL
 
     client = _get_clob_client()
 
@@ -998,7 +978,9 @@ def show_positions():
     """Show open orders and recent trades."""
     client = _get_clob_client()
 
-    orders = client.get_orders()
+    from v2.clob_client import get_open_orders
+
+    orders = get_open_orders(client)
     print(f"=== Open Orders: {len(orders)} ===")
     for o in orders:
         print(

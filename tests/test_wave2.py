@@ -11,6 +11,7 @@ Tests for Wave 2 changes:
 
 import sqlite3
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -89,6 +90,33 @@ def tmp_db(tmp_path):
     conn.commit()
     conn.close()
     return db_path
+
+
+@contextmanager
+def patched_backtester_db(db_path):
+    """Route split-DB reads in backtester/model code to this single temp DB."""
+
+    def connect(_tier="weather", **kwargs):
+        conn = sqlite3.connect(db_path, **kwargs)
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    with (
+        patch("config.DB_PATH", db_path),
+        patch("models.bayesian_temp.get_conn", side_effect=connect),
+        patch("scripts.backtester.get_conn", side_effect=connect),
+    ):
+        yield
+
+
+def heuristic_fit(original_fit):
+    """Speed tests that only need fitted-model behavior, not selector economics."""
+
+    def fit(self, *args, **kwargs):
+        kwargs["ridge_alpha_mode"] = "heuristic"
+        return original_fit(self, *args, **kwargs)
+
+    return fit
 
 
 # ==================================================================
@@ -408,9 +436,13 @@ class TestRidgeAlphaSelection:
 class TestWalkForwardBacktest:
     def test_run_backtest_walk_forward(self, tmp_db):
         """Walk-forward backtest should produce results without data leakage."""
+        from models.bayesian_temp import BayesianTempModel
         from scripts.backtester import run_backtest
 
-        with patch("config.DB_PATH", tmp_db):
+        with (
+            patched_backtester_db(tmp_db),
+            patch.object(BayesianTempModel, "fit", heuristic_fit(BayesianTempModel.fit)),
+        ):
             results = run_backtest(city=CITY, walk_forward=True)
 
         # Should produce some results (may be fewer than non-WF due to
@@ -427,9 +459,13 @@ class TestWalkForwardBacktest:
 
     def test_walk_forward_fewer_or_equal_results(self, tmp_db):
         """Walk-forward should produce <= results vs standard (early dates may fail to fit)."""
+        from models.bayesian_temp import BayesianTempModel
         from scripts.backtester import run_backtest
 
-        with patch("config.DB_PATH", tmp_db):
+        with (
+            patched_backtester_db(tmp_db),
+            patch.object(BayesianTempModel, "fit", heuristic_fit(BayesianTempModel.fit)),
+        ):
             standard = run_backtest(city=CITY, walk_forward=False)
             wf = run_backtest(city=CITY, walk_forward=True)
 
@@ -446,9 +482,9 @@ class TestWalkForwardBacktest:
 
         def tracking_fit(self, as_of_date=None):
             fit_calls.append(as_of_date)
-            return original_fit(self, as_of_date=as_of_date)
+            return original_fit(self, as_of_date=as_of_date, ridge_alpha_mode="heuristic")
 
-        with patch("config.DB_PATH", tmp_db), patch.object(BayesianTempModel, "fit", tracking_fit):
+        with patched_backtester_db(tmp_db), patch.object(BayesianTempModel, "fit", tracking_fit):
             results = run_backtest(city=CITY, walk_forward=True)
 
         if results:
@@ -517,7 +553,7 @@ class TestRealMarketBuckets:
         from scripts.backtester import run_backtest
 
         db_path, test_date = tmp_db_with_snapshots
-        with patch("config.DB_PATH", db_path):
+        with patched_backtester_db(db_path):
             results = run_backtest(city=CITY)
 
         # Check results that landed on our test_date use real buckets
@@ -529,7 +565,7 @@ class TestRealMarketBuckets:
         """Dates without snapshots should fall back to synthetic buckets."""
         from scripts.backtester import run_backtest
 
-        with patch("config.DB_PATH", tmp_db):
+        with patched_backtester_db(tmp_db):
             results = run_backtest(city=CITY)
 
         # No market_snapshots seeded in base tmp_db → all should use default
@@ -541,7 +577,7 @@ class TestRealMarketBuckets:
         from scripts.backtester import run_backtest
 
         db_path, test_date = tmp_db_with_snapshots
-        with patch("config.DB_PATH", db_path):
+        with patched_backtester_db(db_path):
             results = run_backtest(city=CITY)
 
         test_results = [r for r in results if r["date"] == test_date]

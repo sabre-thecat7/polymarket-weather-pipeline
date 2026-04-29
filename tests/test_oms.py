@@ -14,6 +14,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from v2.oms import OrderState, transition
 
+
+@pytest.fixture(autouse=True)
+def _enable_live_order_placement_for_existing_oms_tests(monkeypatch):
+    """Existing live OMS tests predate the Apr 28 cutover freeze gate."""
+    from v2 import config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+
+
 # ── State Machine Transitions ────────────────────────────────
 
 
@@ -192,11 +201,110 @@ class TestDryModeSafety:
         result = asyncio.run(_run())
 
         mock_exchange.place_order.assert_not_called()
-        mock_exchange.create_signed_order.assert_called_once_with("token_abc", "NO", 0.60, 30.0)
+        mock_exchange.create_signed_order.assert_called_once_with(
+            "token_abc", "NO", 0.60, 30.0, condition_id=None
+        )
         mock_exchange.post_signed_order.assert_awaited_once()
         assert result is not None
         # C2: status is 'new' immediately (fire-and-forget hasn't completed yet)
         assert result["mode"] == "live"
+
+    def test_live_order_placement_gate_rejects_before_exchange(self, monkeypatch):
+        """Apr 28 freeze: live BUY placement fails closed until V2 SDK is ready."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", False)
+
+        mock_exchange = MagicMock()
+        mock_exchange.create_signed_order = MagicMock()
+        mock_exchange.post_signed_order = AsyncMock()
+
+        oms = OMS(exchange=mock_exchange, mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 20,
+            "city": "Taipei",
+            "market_date": "2099-01-02",
+            "bucket": f"test_gate_{uuid.uuid4().hex[:6]}",
+            "side": "YES",
+            "price": 0.20,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_gate_test",
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=2028) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_exchange.create_signed_order.assert_not_called()
+        mock_exchange.post_signed_order.assert_not_called()
+        mock_insert.assert_called_once()
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == v2cfg.V2_LIVE_ORDER_PLACEMENT_REJECT_REASON
+
+    def test_live_exit_placement_gate_blocks_sell_order(self, monkeypatch):
+        """Apr 28 freeze: live SELL exits cannot post while the readiness gate is closed."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", False)
+
+        mock_exchange = MagicMock()
+        mock_exchange.create_signed_order = MagicMock()
+        mock_exchange.post_signed_order = AsyncMock()
+
+        oms = OMS(exchange=mock_exchange, mode="live")
+        position = {
+            "id": 42,
+            "signal_id": 2,
+            "city": "Taipei",
+            "market_date": "2099-01-02",
+            "bucket": "31°C",
+            "side": "YES",
+            "shares": 20.0,
+            "condition_id": "cond_gate_exit",
+            "clob_token_id": "token_gate_exit",
+            "lead_hours": 24,
+        }
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_active_exit_order", return_value=None),
+                patch.object(oms, "_insert_order", return_value=3030) as mock_insert,
+            ):
+                return await oms.submit_position_exit(
+                    position,
+                    exit_price=0.50,
+                    take_pct=0.75,
+                    exit_reason="tp_trailing",
+                ), mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_insert.assert_not_called()
+        mock_exchange.create_signed_order.assert_not_called()
+        mock_exchange.post_signed_order.assert_not_called()
 
     def test_trade_disabled_persists_rejected_order(self):
         """Live signals blocked by trade_enabled should leave a rejected audit row."""
@@ -240,6 +348,106 @@ class TestDryModeSafety:
         rejected = mock_insert.call_args.args[0]
         assert rejected["status"] == OrderState.REJECTED.value
         assert rejected["reject_reason"] == "trade_disabled"
+
+    def test_tiny_live_cap_rejects_before_exchange(self):
+        """Tiny-live caps should bound the approved live window before CLOB post."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_exchange = MagicMock()
+        mock_exchange.create_signed_order = MagicMock()
+        mock_exchange.post_signed_order = AsyncMock()
+        oms = OMS(exchange=mock_exchange, mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 31,
+            "city": "Jakarta",
+            "market_date": "2099-01-03",
+            "bucket": f"test_tiny_live_{uuid.uuid4().hex[:6]}",
+            "side": "YES",
+            "price": 0.04,
+            "size_usd": 12.0,
+            "edge": 0.11,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 9,
+            "hours_to_peak": 6.0,
+            "clob_token_id": "token_tiny_live",
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(
+                    oms, "_tiny_live_cap_allows", return_value=(False, "tiny_live_cap:orders")
+                ),
+                patch.object(oms, "_insert_order", return_value=3131) as mock_insert,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_exchange.create_signed_order.assert_not_called()
+        mock_exchange.post_signed_order.assert_not_called()
+        mock_insert.assert_called_once()
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == "tiny_live_cap:orders"
+
+    def test_tiny_live_cap_blocks_exit_before_insert(self):
+        """Tiny-live caps also cover live SELL exits."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_exchange = MagicMock()
+        mock_exchange.create_signed_order = MagicMock()
+        mock_exchange.post_signed_order = AsyncMock()
+        oms = OMS(exchange=mock_exchange, mode="live")
+        position = {
+            "id": 77,
+            "signal_id": 2,
+            "city": "Jakarta",
+            "market_date": "2099-01-02",
+            "bucket": "31°C",
+            "side": "YES",
+            "shares": 20.0,
+            "condition_id": "cond_tiny_exit",
+            "clob_token_id": "token_tiny_exit",
+            "lead_hours": 24,
+        }
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_active_exit_order", return_value=None),
+                patch.object(
+                    oms, "_tiny_live_cap_allows", return_value=(False, "tiny_live_cap:notional")
+                ),
+                patch.object(oms, "_insert_order", return_value=7777) as mock_insert,
+            ):
+                result = await oms.submit_position_exit(
+                    position,
+                    exit_price=0.50,
+                    take_pct=0.75,
+                    exit_reason="tp_trailing",
+                )
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_insert.assert_not_called()
+        mock_exchange.create_signed_order.assert_not_called()
+        mock_exchange.post_signed_order.assert_not_called()
 
     def test_duplicate_signal_persists_rejected_order(self):
         """Live signals blocked by dedup should leave a rejected audit row."""

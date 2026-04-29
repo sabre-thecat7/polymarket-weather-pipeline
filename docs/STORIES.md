@@ -1,3 +1,64 @@
+# Phase: CLOB V2 Cutover Upgrade
+Mode: tight
+Started: 2026-04-28
+Last updated: 2026-04-29
+Status: CLOB V2 cutover is operationally proven. Chunks 1-5 are implemented; manual tiny BUY/cancel, scoped live BUYs, and tracked live SELL/TP path have all posted through the V2 SDK. Weather markets use CLOB V2 market metadata when available and 0.01 as the fallback. Remaining work is monitoring, reconcile cadence, and docs/ops hygiene.
+
+---
+
+## Story V2-1: Freeze Live Order Placement
+Status: done; live order placement now runs under explicit production controls
+
+As the operator, I want live order placement frozen while data collection and dry signal flow continue so that V1 CLOB SDK paths cannot post broken orders during the Apr 28 V2 migration.
+
+Acceptance criteria:
+- [x] Live BUY placement is blocked behind an explicit readiness gate that defaults off
+- [x] Live SELL/TP exit placement is blocked by the same readiness gate
+- [x] Direct `Exchange.place_order()` / `post_signed_order()` calls fail closed before loading the SDK client
+- [x] Blocked live BUY attempts persist a rejected audit row with a specific reason
+- [x] Blocked live SELL attempts log and do not create a CLOB order
+- [x] Focused tests pass
+- [x] Targeted regression check passes
+
+Error handling:
+- Closed readiness gate -> WARNING log plus `clob_v2_readiness_gate` reject reason for live BUY signals
+- Closed readiness gate on live exit -> WARNING log and no order insert/post
+- Direct exchange post attempt while gate is closed -> WARNING log and `None` response before SDK client load
+
+### Chunks:
+- [x] Chunk 1: Fail-closed live placement/readiness gate - operator signed off; verified (`49 passed`: `tests/test_oms.py`, `tests/test_exchange_safety.py`; `validate_v2_execution`, `validate_v2_collectors --check`, and `health_check --post-restart` passed)
+- [x] Chunk 2: V2 SDK dependency/import/constructor smoke - implemented `v2.clob_client`, declared `py-clob-client-v2>=1.0.0`, updated `uv.lock`, and added SDK constructor/API smoke tests
+- [x] Chunk 3: V2 order create/post/get/cancel normalization - `v2.exchange.Exchange` now uses `py_clob_client_v2`, V2 `create_or_derive_api_key`, V2 `OrderArgs`, `post_order`, `get_open_orders`, and `cancel_order(OrderPayload)` with OMS-compatible response normalization
+- [x] Chunk 4: Market metadata cache with 0.01 weather tick fallback - cached `get_clob_market_info(condition_id)`, normalized `mts`, wired condition metadata into OMS/execution/MM order calls, and preserved 0.01 as the no-metadata weather fallback
+- [x] Chunk 5: pUSD collateral sanity and tiny-live runbook update - centralized V2 pUSD collateral balance handling, pinned V2 pUSD/exchange addresses and 6-decimal balance parsing, and updated restart/tiny-live docs
+
+Test evaluation:
+
+| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
+|---|---|---|---|---|---|
+| `OMS.on_signal()` live BUY gate | Immediate if tested, otherwise money-moving | Money | Rarely | UNIT TEST | Must fail closed before any SDK post |
+| `OMS.submit_position_exit()` live SELL gate | Hours if a TP fires unattended | Money | Rarely | UNIT TEST | SELL exits are also live CLOB posts |
+| `Exchange.place_order()` / `post_signed_order()` backstop | Immediate in focused test | Money | Rarely | UNIT TEST | Protects non-OMS callers such as MM/multi-step algos |
+| Startup log | Immediate operator visibility | Low | Rarely | Manual/log check | Config visibility, not core logic |
+
+E2e tests: passing for Chunk 1 sign-off (`validate_v2_execution`, `validate_v2_collectors --check`, `health_check --post-restart` on 2026-04-28). Chunk 2-5 regression passed: `pytest --no-cov tests/test_startup_reconcile.py tests/test_exchange_safety.py tests/test_exchange_v2_adapter.py tests/test_clob_client_v2.py tests/test_oms.py -q` (`69 passed`), `git diff --check`, `validate_v2_execution --hours 24`, `validate_v2_collectors --hours 48 --check`, `health_check --post-restart`, and `post_restart_gate`. Tiny-live cap regression later passed the focused OMS/exchange suite (`51 passed`).
+Runtime check: V2 service loaded the full CLOB V2 adapter and startup reconciliation. The latest operator validation shows exactly one `v2.main` process, clean fill reconciliation, clean dashboard smoke, healthy signal volume, zero prediction failures, clean split-DB hygiene, fresh live obs, and a TP SELL chain with both order and fill evidence. `post_restart_gate` and `story23_daily_validation` currently WARN only because no resolved live-city accuracy rows are available yet for the newest window.
+Docs updated: yes
+
+Tiny-live approval follow-up (2026-04-28): added opt-in process caps `V2_TINY_LIVE_MAX_ORDERS` and `V2_TINY_LIVE_MAX_NOTIONAL_USD` so the first live V2 window can be bounded by count and notional while preserving default frozen behavior. Focused regression passed: `tests/test_oms.py tests/test_exchange_safety.py tests/test_exchange_v2_adapter.py tests/test_clob_client_v2.py`.
+
+Capped tiny-live attempt (2026-04-28): launched an approved 25-minute window with `V2_LIVE_ORDER_PLACEMENT_ENABLED=true`, `V2_TINY_LIVE_MAX_ORDERS=1`, and `V2_TINY_LIVE_MAX_NOTIONAL_USD=35`, then re-froze in the monitor cleanup path. No postable live order appeared during the window; no cancel was needed.
+
+Manual tiny live proof (2026-04-28): placed and cancelled a tiny GTC BUY through the CLOB V2 SDK. Order `0x1822f0bccd4b1f05834dce0307c30da2630208e7b8925efd54d9eac66b2c2222` posted live, appeared on CLOB as `LIVE`, and cancelled cleanly as `CANCELED`. This cleared SDK signing, GTC post, open-order visibility, and cancel semantics.
+
+Scoped live BUY proof (2026-04-28): enabled a bounded four-city live run (`Jakarta`, `Singapore`, `Chongqing`, `Toronto`) with `V2_TINY_LIVE_MAX_ORDERS=3` and `V2_TINY_LIVE_MAX_NOTIONAL_USD=75`. Jakarta/Singapore live BUY rows posted/partially filled (`10499`, `10528`, `10529`) for about `$74.95` total, hitting the intended cap. After this proof, tiny caps were removed from the production launchd environment because they also block live SELL exits.
+
+Tracked live SELL proof (2026-04-29): placed a manual tracked SELL for Toronto `13°C` Apr 29 against position `4259`, targeting 20% of the position. DB order `10562`, CLOB ID `0x6b1cf4ce5f1480caa348a3d3654725b15a7a8fa88a78d70b2169b637096879ca`, matched `21.1` shares; the position remained open with `84.43` shares. This clears the live SELL/TP order path from OMS to CLOB fill reconciliation.
+
+Monitoring closeout (2026-04-29): operational proof is complete. Next three-day plan is read-only daily monitoring: `health_check --post-restart`, `post_restart_gate --json`, `validate_v2_execution --hours 24`, `validate_v2_collectors --hours 48 --check`, `reconcile_live --fills`, `reconcile_wallet_drift --json`, Story 23 validation, and YES TP/SELL audit. Escalate only if process count drifts, CLOB/DB fills mismatch, committed-cash gap reopens, prediction failures appear, signal volume collapses, or live SELL/TP evidence stops mapping cleanly to fills.
+
+---
+
 # Phase: PF 1.5 — Running Max Guard + Sizing + Risk (Pillars 1,3,4,7)
 Mode: batch
 Started: 2026-04-11
@@ -158,7 +219,7 @@ Error handling:
 - [x] Chunk 4: Tests — 3 guard tests + 111 V2 tests passing — verified
 
 E2e tests: manual verify (logs after V2 restart with shadow mode)
-Docs updated: yes (ARCHITECTURE_V2.md, TODO.md, STRATEGY_AND_GO_LIVE.md)
+Docs updated: yes (ARCHITECTURE_V2.md, TODO.md, archived STRATEGY_AND_GO_LIVE)
 
 ---
 
@@ -307,7 +368,7 @@ In scope:
   `v2/ops_monitor.py`, plus any directly implicated helper found during work.
 - Add repo-owned FD-limit hardening (`resource.setrlimit()` at startup) or,
   if the real V2 launchd job is managed outside this repo, document the exact
-  external launchd setting required for deployment in `docs/STRATEGY_AND_GO_LIVE.md`.
+  external launchd setting required for deployment in the historical go-live notes now archived at `docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md`.
 - Verify DB writes resume and single-instance behavior holds.
 
 Out of scope:
@@ -346,7 +407,7 @@ FD-limit hardening:
 - [ ] If the deployed V2 launch config is repo-owned, update it to
       `NumberOfFiles >= 4096`.
 - [ ] Otherwise add `resource.setrlimit(RLIMIT_NOFILE, ...)` at startup and
-      record the required external launchd setting in `docs/STRATEGY_AND_GO_LIVE.md`.
+      record the required external launchd setting in the historical go-live notes now archived at `docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md`.
 
 ### Error handling
 - Live lock holder detected -> ERROR + `sys.exit(1)`
@@ -578,7 +639,7 @@ Error handling:
 - [x] Chunk 3: Update TODO / scale-up gate text to reflect the recommended live-city set and sizing guardrails
 
 Implementation notes (2026-04-15):
-- Review added to `docs/STRATEGY_AND_GO_LIVE.md` using the post-epoch window 2026-04-07 through 2026-04-13 from `trading.db.v2_positions` plus `trading.db.pnl_daily`.
+- Review added to the historical go-live notes now archived at `docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md` using the post-epoch window 2026-04-07 through 2026-04-13 from `trading.db.v2_positions` plus `trading.db.pnl_daily`.
 - Current live 10 dry cohort: 194 resolved trades, +$1,358.55, PF 1.84, but Taipei + Istanbul contribute 128% of that P&L; excluding them the other eight current live cities sum to -$374.58.
 - Current live 10 actual live cohort: 60 resolved trades, -$44.22, PF 0.71. The current live book is therefore a city-set / sizing problem, not evidence that the whole post-epoch strategy is dead.
 - Recommended next live set: Taipei, Istanbul, Shenzhen, Singapore, Wuhan, Sao Paulo, Ankara, Seoul with 15/15/15/12.5/12.5/10/10/10 sizing; Dallas and NYC move out of live and into shadow-only posture.
@@ -624,7 +685,7 @@ Error handling:
 - [x] Chunk 3: Update TODO / operational gate text to reflect the agreed backup standard
 
 Implementation notes (2026-04-15):
-- Backup scope and restore drill added to `docs/STRATEGY_AND_GO_LIVE.md`.
+- Backup scope and restore drill added to the historical go-live notes now archived at `docs/archive/STRATEGY_AND_GO_LIVE_2026-04-19.md`.
 - Verified automation today is market-only: `com.polymarket.maintenance` runs `python -m scripts.db_maintenance --all` daily at 02:00 ET, and `scripts/db_maintenance.py` backs up `market_ts.db` to `data/backups` with 3 daily + 2 weekly retention plus `PRAGMA integrity_check`.
 - `trading.db` (225 MB) and `weather.db` (7.5 GB) currently have no verified tier-specific backup path; `data/backups` is same-disk and only contains `market_ts_*` plus legacy `weather_trading_*` artifacts, which are not a split-tier restore standard.
 - Follow-through code is now on disk in `scripts/db_maintenance.py`: backups cover `trading.db`, `weather.db`, and `market_ts.db`, with retention applied per tier family. Focused validation passed in `tests/test_db_maintenance.py`.

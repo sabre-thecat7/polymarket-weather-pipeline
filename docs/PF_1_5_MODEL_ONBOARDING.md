@@ -12,6 +12,8 @@ Reach and sustain `PF >= 1.5` without expanding into noisy trades.
 
 The working principle is simple: keep the live book narrow, add new exposure only through proven agreement gates, and make every new model beat OLS on the same market keys before it receives capital.
 
+V3 model governance keeps this PF posture, but makes model proof more formal: frozen feature datasets, walk-forward backtests, MLflow experiment artifacts, an internal market lineage registry, and market-aware replay through payoff vectors. See `docs/V3_MODEL_GOVERNANCE.md` and `docs/V3_TRAINING_BACKTEST_PLAN.md`.
+
 ---
 
 ## Current Product
@@ -177,7 +179,7 @@ The D-2 sleeve may run alongside OLS D-1 only as a separate canary sleeve.
 | Monthly | Challenger trend rollup across artifacts |
 | Event-driven | Full post-restart validation after any service reset |
 
-Primary commands are tracked in `docs/TODO.md` under Operational Watch List.
+Primary recurring checks are tracked in `docs/TODO.md` under Operating Watch List.
 
 ---
 
@@ -186,7 +188,7 @@ Primary commands are tracked in `docs/TODO.md` under Operational Watch List.
 | Artifact | Use |
 |---|---|
 | `docs/ARCHITECTURE_V2.md` | Current live architecture and execution boundaries |
-| `docs/TODO.md` | Operational cadence and live watch list |
+| `docs/TODO.md` | Current short TODO, operational cadence, and live watch list |
 | `docs/STORIES.md` | Phase/story status and recent implementation notes |
 | `docs/WAVE10_DESIGN.md` | Model lineage and same-key evaluation design |
 | `docs/XGB_RECURRING_ANALYTICS.md` | XGB recurring governance loop |

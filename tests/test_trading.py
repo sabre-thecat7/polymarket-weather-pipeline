@@ -205,10 +205,11 @@ class TestRiskLimits:
         assert allowed is True
         assert reason == "ok"
 
-    def test_max_positions_reached(self, pm, risk_limits):
+    def test_max_positions_reached(self, pm, risk_limits, monkeypatch):
         """When max open positions reached, can_trade() returns False."""
         # Override limit to something small for testing
         risk_limits.MAX_OPEN_POSITIONS = 3
+        monkeypatch.setattr(risk_limits, "check_daily_loss", lambda mode="dry": (True, "ok"))
 
         for i in range(3):
             _create_test_position(
@@ -219,18 +220,19 @@ class TestRiskLimits:
             )
             pm.update_status(pm.get_open_positions()[-1]["id"], "open")
 
-        allowed, reason = risk_limits.can_trade()
+        allowed, reason = risk_limits.can_trade(mode="live")
         assert allowed is False
         assert "open positions" in reason
 
-    def test_below_max_positions_can_trade(self, pm, risk_limits):
+    def test_below_max_positions_can_trade(self, pm, risk_limits, monkeypatch):
         """With fewer than max positions, can_trade() returns True."""
         risk_limits.MAX_OPEN_POSITIONS = 5
+        monkeypatch.setattr(risk_limits, "check_daily_loss", lambda mode="dry": (True, "ok"))
 
         _create_test_position(pm)
         pm.update_status(pm.get_open_positions()[0]["id"], "open")
 
-        allowed, reason = risk_limits.can_trade()
+        allowed, reason = risk_limits.can_trade(mode="live")
         assert allowed is True
 
 
@@ -633,14 +635,12 @@ class TestSpreadLog:
         conn.executescript(SCHEMA_SQL)
         conn.close()
 
-        # Monkeypatch DB_PATH for the test (both config and collectors.db)
+        # Monkeypatch collectors.db directly; setting config.DB_PATH too would
+        # route through the split-DB router instead of this temp DB.
         import collectors.db as _db
-        import config as _cfg
         from trading.executor import _log_spread
 
-        orig_cfg = _cfg.DB_PATH
         orig_db = _db.DB_PATH
-        _cfg.DB_PATH = tmp_db
         _db.DB_PATH = tmp_db
         try:
             _log_spread(
@@ -655,7 +655,6 @@ class TestSpreadLog:
                 0.32,
             )
         finally:
-            _cfg.DB_PATH = orig_cfg
             _db.DB_PATH = orig_db
 
         conn = sqlite3.connect(tmp_db)
@@ -680,52 +679,31 @@ class TestRedemption:
         from trading.redeem import build_redeem_calldata
 
         cid = "0x" + "ab" * 32
-        calldata = build_redeem_calldata(cid)
+        target, calldata = build_redeem_calldata(cid)
+        assert target.startswith("0x")
         # Should start with the function selector for redeemPositions
         assert calldata.startswith("0x")
         assert len(calldata) > 10
 
     def test_find_redeemable_empty(self, tmp_db):
         """No redeemable positions in fresh DB."""
-        import collectors.db as _db
-        import config as _cfg
+        from trading.redeem import find_redeemable_positions
 
-        orig_cfg, orig_db = _cfg.DB_PATH, _db.DB_PATH
-        _cfg.DB_PATH = tmp_db
-        _db.DB_PATH = tmp_db
-        try:
-            from trading.redeem import find_redeemable_positions
-
-            positions = find_redeemable_positions(db_path=tmp_db)
-            assert positions == []
-        finally:
-            _cfg.DB_PATH = orig_cfg
-            _db.DB_PATH = orig_db
+        positions = find_redeemable_positions(db_path=tmp_db)
+        assert positions == []
 
     def test_redemption_log_table_created(self, tmp_db):
         """_init_redemption_log creates the table."""
-        import collectors.db as _db
-        import config as _cfg
+        from trading.redeem import _init_redemption_log
 
-        orig_cfg, orig_db = _cfg.DB_PATH, _db.DB_PATH
-        _cfg.DB_PATH = tmp_db
-        _db.DB_PATH = tmp_db
-        try:
-            from trading.redeem import _init_redemption_log
-
-            _init_redemption_log()
-            conn = sqlite3.connect(tmp_db)
-            tables = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            ]
-            conn.close()
-            assert "redemption_log" in tables
-        finally:
-            _cfg.DB_PATH = orig_cfg
-            _db.DB_PATH = orig_db
+        _init_redemption_log(db_path=tmp_db)
+        conn = sqlite3.connect(tmp_db)
+        tables = [
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        ]
+        conn.close()
+        assert "redemption_log" in tables
 
 
 # ==================================================================

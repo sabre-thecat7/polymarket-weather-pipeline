@@ -2,6 +2,8 @@
 
 Purpose: standardize what gets checked after any machine reboot, macOS update, manual launchd restart, crash-loop recovery, or unexpected service reset.
 
+V2 remains governed by this manual/semiautomated runbook. V3 upgrades this into a formal recovery gate that blocks new live orders until machine, service, DB, Valkey, CLOB, weather/model, and risk checks pass. See `docs/V3_RESILIENCE_RUNBOOK.md`.
+
 This runbook complements the existing skills and scripts:
 - `/health`
 - `/validate`
@@ -12,6 +14,8 @@ The new restart-specific wrapper is:
 
 The one-command recovery wrapper is:
 - `uv run python -m scripts.post_restart_recover`
+
+Apr 28 CLOB V2 note: live placement is fail-closed by default through `V2_LIVE_ORDER_PLACEMENT_ENABLED=false`. Keep it false after any restart unless the CLOB V2 SDK smoke, pUSD collateral sanity, market metadata/tick check, CLOB reconcile, and tiny-live scope review have all passed.
 
 The goal is simple: make every reset follow the same gate, so we do not rely on memory or ad hoc shell history.
 
@@ -33,6 +37,12 @@ uv run python -m scripts.health_check --post-restart
 uv run python -m scripts.validate_v2_execution --hours 24
 uv run python -m scripts.validate_v2_collectors --hours 48 --check
 uv run python -m scripts.post_restart_gate
+```
+
+For CLOB V2 cutover restarts, also run the focused adapter smoke before considering live orders:
+
+```bash
+uv run python -m pytest --no-cov tests/test_exchange_safety.py tests/test_exchange_v2_adapter.py tests/test_clob_client_v2.py -q
 ```
 
 Interpretation:
@@ -162,3 +172,44 @@ Use the funnel output to choose the next investigation lane before touching live
 - Reject-heavy: inspect `reject_reason` counts in `v2_orders` and repair the top OMS gate.
 - Silent-skip-heavy: instrument the remaining silent branch before changing routing.
 - Cancel-heavy: analyze maker timeout/escalation behavior and book quality.
+
+## Tiny-Live CLOB V2 Checklist
+
+Use this only after the normal post-reset checks are green. Tiny-live caps are a proof tool, not the production posture.
+
+1. Confirm `V2_LIVE_ORDER_PLACEMENT_ENABLED=false` in the current process and verify fresh `clob_v2_readiness_gate` rejects create no active live rows.
+2. Run the CLOB V2 SDK smoke tests listed above.
+3. Verify CLOB wallet balance reads pUSD collateral with 6 decimals and the SDK contract config reports pUSD `0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB`, Exchange V2 `0xE111180000d2663C0091e4f400237545B87B996B`, and Neg Risk Exchange V2 `0xe2222d279d744050d28e00520010520000310F59`.
+4. Verify the target weather market returns CLOB V2 metadata and `mts=0.01` or explicitly document any different tick from `get_clob_market_info(condition_id)`.
+5. Limit scope with `V2_TINY_LIVE_MAX_ORDERS=1` and a small `V2_TINY_LIVE_MAX_NOTIONAL_USD` cap. The cap uses `v2_orders.size_usd` for accounting. Avoid narrowing to a single `V2_LIVE_CITIES` value unless you also review allocation effects, because an env override gives equal weight across the override set.
+6. Set `V2_LIVE_ORDER_PLACEMENT_ENABLED=true` only for the tiny run window, then restart `com.polymarket.v2` through launchd.
+7. Watch the first order from signal to `created -> sent -> acked` and confirm `orderID`, `posted_price`, `posted_shares`, CLOB open orders, and DB rows agree.
+8. Prove cancel or fill reconciliation from CLOB back into the DB before expanding scope.
+9. Remove `V2_TINY_LIVE_MAX_ORDERS` and `V2_TINY_LIVE_MAX_NOTIONAL_USD` before normal live operation or any TP validation. The tiny caps also cover live SELL exits, so leaving them set can block TP.
+10. Re-freeze with `V2_LIVE_ORDER_PLACEMENT_ENABLED=false` and restart if any SDK, pUSD, metadata, order hash, cancel, or reconcile behavior is unclear.
+
+## Post-Cutover Live Monitoring
+
+After BUY and SELL proof are complete, keep live operations running unless a critical gate fails. Avoid restarting while unfilled GTC orders are open unless the intended action is to let startup reconciliation inspect and possibly cancel stale open orders.
+
+Daily for the first three days after CLOB V2 cutover:
+
+```bash
+uv run python -m scripts.health_check --post-restart
+uv run python -m scripts.post_restart_gate --json
+uv run python -m scripts.validate_v2_execution --hours 24
+uv run python -m scripts.validate_v2_collectors --hours 48 --check
+uv run python -m scripts.reconcile_live --fills
+uv run python -m scripts.reconcile_wallet_drift --json
+uv run python -m scripts.story23_daily_validation --json
+uv run python -m scripts.audit_yes_tp_sells --mode live
+```
+
+Treat these as critical escalation triggers:
+
+- Process count is not exactly one `v2.main`.
+- `reconcile_live --fills` reports any position/share mismatch.
+- `committed_live_gap_usdc` reopens materially or off-book DB BUY orders appear.
+- Prediction failures appear in the last hour.
+- Signal volume collapses versus the matched prior window.
+- Live SELL/TP rows stop mapping to CLOB fills and position updates.

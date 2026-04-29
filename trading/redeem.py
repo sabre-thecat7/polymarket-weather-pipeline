@@ -34,6 +34,14 @@ from db_router import get_conn
 
 log = logging.getLogger(__name__)
 
+
+def _connect_trading(db_path: Optional[str] = None) -> sqlite3.Connection:
+    """Open the explicit trading DB path when provided, otherwise use the router."""
+    if db_path:
+        return sqlite3.connect(db_path)
+    return get_conn("trading")
+
+
 # ── Contract addresses (Polygon mainnet) ─────────────────────────────
 CTF_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
 NEG_RISK_ADAPTER = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"  # NegRiskCtfExchange
@@ -87,9 +95,10 @@ CTF_BALANCE_ABI = [
 ]
 
 
-def _init_redemption_log():
+def _init_redemption_log(db_path: Optional[str] = None):
     """Ensure redemption_log table exists."""
-    with open_db() as conn:
+    conn = _connect_trading(db_path)
+    try:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS redemption_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -108,6 +117,8 @@ def _init_redemption_log():
             )
         """)
         conn.commit()
+    finally:
+        conn.close()
 
 
 def find_redeemable_positions(db_path: Optional[str] = None) -> list[dict]:
@@ -119,10 +130,10 @@ def find_redeemable_positions(db_path: Optional[str] = None) -> list[dict]:
     - OR positions that are closed with positive P&L exit type 'resolved'
     - Excluding condition_ids already in redemption_log with status='confirmed'
     """
-    _init_redemption_log()
+    _init_redemption_log(db_path)
 
     # TODO(phase3): split to separate connections per tier (has order_log JOIN market_snapshots)
-    conn = get_conn("trading")
+    conn = _connect_trading(db_path)
     conn.row_factory = sqlite3.Row
     try:
         # Method 1: From order_log — live orders that won
@@ -295,24 +306,21 @@ def _get_relayer_client():
 
 
 def _get_wallet_usdc(clob_client=None) -> Optional[float]:
-    """Get current USDC balance from wallet."""
+    """Get current pUSD collateral balance from wallet."""
     if clob_client is None:
         try:
-            from trading.executor import _get_clob_client
+            from v2.clob_client import create_clob_client
 
-            clob_client = _get_clob_client()
+            clob_client = create_clob_client()
         except Exception:
             return None
 
     try:
-        from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
+        from v2.clob_client import get_collateral_balance_usdc
 
-        resp = clob_client.get_balance_allowance(
-            BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-        )
-        return float(resp.get("balance", 0)) / 1e6
+        return get_collateral_balance_usdc(clob_client)
     except Exception as e:
-        log.warning("Failed to fetch USDC balance: %s", e)
+        log.warning("Failed to fetch pUSD collateral balance: %s", e)
         return None
 
 
