@@ -4,6 +4,21 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-30] — V3 Phase 0 Contract Freeze
+
+### Contract snapshot and freeze
+- Added `scripts/v3_contract_snapshot.py`, a read-only V2 contract snapshot CLI for V3 Phase 0. It avoids `v2.main`, avoids `db_router.get_conn()`, inspects SQLite schemas through read-only URI connections, redacts secret-shaped values, and emits JSON or Markdown.
+- Added focused snapshot tests in `tests/test_v3_contract_snapshot.py`.
+- Captured machine-readable evidence in `reports/v3_contract_snapshot_20260430_055713.json`.
+- Added `docs/V3_PHASE0_CONTRACT_FREEZE.md` and linked it from the docs index, TODO, refactor guide, and story tracker.
+
+### Verification
+- Focused snapshot tests: `11 passed`.
+- Regression slice: `48 passed`.
+- `ruff check`, `ruff format --check`, and `git diff --check` passed.
+- `scripts.validate_v2_execution --hours 24` returned `VERDICT: PASS`.
+- `scripts.health_check` exited non-zero with pre-existing operational warnings; V3 Phase 0 did not modify DB/data files or runtime paths.
+
 ## [2026-04-29] — Production Audit, DB-Isolation Hardening, Wallet Edge Review
 
 ### NO-only live roster and routing rebalance
