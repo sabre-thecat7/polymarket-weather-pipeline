@@ -24,7 +24,6 @@ All notable changes to the Polymarket Weather Trading system.
 - V2 config/OMS regression slice: `70 passed`.
 - Full no-coverage suite: `1745 passed, 5 skipped`, with one unrelated websocket deprecation warning.
 - `ruff check`, `ruff format --check`, `git diff --check`, Bandit sidecar scan, DB-file safety checks, and a temp sidecar smoke sync passed during the audit.
-- CodeRabbit external review was not run because the CLI was not authenticated in agent mode.
 
 ## [2026-04-30] — V3 Phase 0 Contract Freeze
 
