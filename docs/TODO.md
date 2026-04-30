@@ -1,6 +1,6 @@
 # Current TODO
 
-> Last updated: 2026-04-29
+> Last updated: 2026-04-30
 > Scope: current operating queue only. Historical wave backlog was moved to `docs/archive/TODO_LEGACY_2026-04-23.md`.
 > Runtime impact: none.
 
@@ -24,6 +24,7 @@
 | V3 training/backtest | `docs/V3_TRAINING_BACKTEST_PLAN.md` |
 | V3 Phase 0 implementation plan | `docs/V3_PHASE0_IMPLEMENTATION_PLAN.md` |
 | V3 Phase 0 contract freeze | `docs/V3_PHASE0_CONTRACT_FREEZE.md` |
+| V3 Phase 1 implementation plan | `docs/superpowers/plans/2026-04-30-v3-phase1-skeleton-core-types.md` |
 | Wallet intelligence sidecar | `docs/STORIES.md` Story WI-1 and `scripts/sync_wallet_intelligence.py` |
 | Active implementation log | `docs/STORIES.md` |
 
@@ -41,7 +42,7 @@
 | 6 | Run a docs link/stale-term sanity pass | Active docs do not point to moved strategy/Wave 9 files except as archive references | Done |
 | 7 | Finish CLOB V2 cutover sign-off | Focused tests, V2 validators, post-restart health, manual BUY/cancel proof, scoped BUY proof, tracked SELL proof, and monitoring/runbook updates are complete | Done; monitor in `docs/STORIES.md` |
 | 8 | Freeze V2 contract for V3 Phase 0 | Live product, data sources, DBs, Redis keys, OMS boundaries, and evidence artifacts are listed | Done; freeze doc and snapshot committed: `reports/v3_contract_snapshot_20260430_055713.json`. |
-| 9 | Start V3 Phase 1 | `weather_quant/` package skeleton, core types, ids, time/temp utilities, and no-side-effect import smoke | Next after NO-only rollout |
+| 9 | Start V3 Phase 1 | `weather_quant/` package skeleton, core types, ids, time/temp utilities, and no-side-effect import smoke | Stories planned in `docs/STORIES.md`; implementation plan ready in `docs/superpowers/plans/2026-04-30-v3-phase1-skeleton-core-types.md`. |
 
 ---
 

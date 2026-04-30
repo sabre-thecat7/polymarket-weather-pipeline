@@ -1,3 +1,99 @@
+# Phase: V3 Phase 1 Package Skeleton And Core Types
+Mode: tight
+Started: 2026-04-30
+Last updated: 2026-04-30
+Status: planned; stories are ready for implementation. V2 remains production. V3 Phase 1 implementation has not started.
+
+Plan: `docs/superpowers/plans/2026-04-30-v3-phase1-skeleton-core-types.md`
+
+Goal:
+- Create the first import-safe `weather_quant/` package slice with core contracts and utilities so later V3 adapters and decision-kernel work have stable types.
+
+Non-goals:
+- No live trading behavior changes.
+- No OMS, risk, exchange, CLOB, launchd, dashboard, or V2 runtime imports.
+- No reads or writes to production SQLite DB files.
+- No Redis/Valkey runtime dependency.
+- No Postgres schemas or migrations.
+- No model training, backtesting, or live signal routing.
+- No V3 execution adapter.
+
+## Story 1.1: Import-Safe `weather_quant/` Package Skeleton
+Status: planned
+
+As the V3 implementation developer, I want a minimal `weather_quant/` package that imports with no side effects so that Phase 1 can begin without touching V2 production.
+
+Acceptance criteria:
+- [ ] `weather_quant/` exists with package metadata and focused `core/` modules.
+- [ ] Importing `weather_quant` does not import `v2.main`, `db_router`, `trading.redeem`, OMS, CLOB, Redis, or launchd paths.
+- [ ] Package import smoke tests pass.
+- [ ] V2 runtime modules do not import `weather_quant`.
+
+Chunks:
+- [ ] Chunk 1: Add package skeleton and no-side-effect import test.
+- [ ] Chunk 2: Add V3 namespace constants and import-safety guard list.
+- [ ] Chunk 3: Run focused import, lint, format, and grep checks.
+
+## Story 1.2: Add V3 Boundary Contract Layer
+Status: planned
+
+As the V3 implementation developer, I want typed boundary contracts for forecast, surface, payoff, decision, and order intent payloads so that later V3 work validates trading objects before replay or persistence.
+
+Acceptance criteria:
+- [ ] `ForecastDistribution` validates model lineage, cutoff time, and bucket probabilities that sum to 1.0.
+- [ ] `MarketSurface` and `BucketQuote` validate executable YES/NO bid/ask ranges and reject crossed books.
+- [ ] `PayoffVector` validates finite outcome payoffs, expected value, worst case, cost, and max exposure.
+- [ ] `MarketDecision` validates trade/pass invariants, selected orders, reason codes, and lineage IDs.
+- [ ] `OrderIntent` serializes the V2 OMS vocabulary but stays shadow-only by default and does not place orders.
+
+Chunks:
+- [ ] Chunk 1: Add shared V3 literal types.
+- [ ] Chunk 2: Add Pydantic contract models.
+- [ ] Chunk 3: Add contract validation and JSON serialization tests.
+
+## Story 1.3: Add Core Time And Temperature Utilities
+Status: planned
+
+As the V3 implementation developer, I want canonical time and temperature helpers so that market-day, cutoff, resolver, and bucket logic is not reimplemented differently across V3 modules.
+
+Acceptance criteria:
+- [ ] UTC helpers reject naive datetimes and normalize aware datetimes to UTC.
+- [ ] Station-local market-day start helpers handle DST boundaries.
+- [ ] Celsius/Fahrenheit conversions are explicit.
+- [ ] WU-style rounding is centralized.
+- [ ] Temperature bucket matching handles exact, range, greater-or-equal, and less-or-equal buckets.
+
+Chunks:
+- [ ] Chunk 1: Add UTC and local-market-day helpers with DST tests.
+- [ ] Chunk 2: Add conversion and WU rounding helpers.
+- [ ] Chunk 3: Add simple bucket matching helpers and boundary tests.
+
+## Story 1.4: Add Stable V3 IDs And Serialization Primitives
+Status: planned
+
+As the V3 implementation developer, I want deterministic IDs for markets, forecasts, surfaces, decisions, and evaluation runs so that replay artifacts can be compared across runs.
+
+Acceptance criteria:
+- [ ] Stable IDs are deterministic for the same typed parts regardless of dict ordering.
+- [ ] ID prefixes distinguish market, forecast, surface, decision, payoff, order intent, and evaluation objects.
+- [ ] IDs are generated without reading runtime state or production databases.
+- [ ] Serialization tests prove repeatability.
+
+Chunks:
+- [ ] Chunk 1: Add deterministic hash-based ID helper.
+- [ ] Chunk 2: Add ID tests for ordering, prefix separation, and repeatability.
+- [ ] Chunk 3: Wire IDs into contract fixtures where useful.
+
+Validation:
+- `uv run pytest tests/test_weather_quant_import.py tests/test_weather_quant_contracts.py tests/test_weather_quant_core.py -q --override-ini addopts=""`
+- `uv run ruff check weather_quant tests/test_weather_quant_import.py tests/test_weather_quant_contracts.py tests/test_weather_quant_core.py`
+- `uv run ruff format --check weather_quant tests/test_weather_quant_import.py tests/test_weather_quant_contracts.py tests/test_weather_quant_core.py`
+- `rg -n "weather_quant" v2 trading scripts dashboard_v2_api.py`
+- `git diff --check`
+- `git diff --name-only -- '*.db' 'data/**'`
+
+---
+
 # Phase: V3 Phase 0 Contract Freeze
 Mode: tight
 Started: 2026-04-30

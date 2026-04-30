@@ -4,6 +4,16 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-30] — V3 Phase 1 Story Planning
+
+### Planning
+- Added V3 Phase 1 stories for the import-safe `weather_quant/` package skeleton, Pydantic boundary contracts, core time/temperature utilities, and stable V3 IDs.
+- Added the Phase 1 implementation handoff plan at `docs/superpowers/plans/2026-04-30-v3-phase1-skeleton-core-types.md`.
+- Updated the current TODO tracker to point to the Phase 1 plan.
+
+### Production safety
+- Planning only; no V2 runtime, OMS, risk, CLOB, Redis/Valkey, DB, model-training, or launchd behavior changed.
+
 ## [2026-04-30] — Wallet Intelligence Sidecar
 
 ### Intelligence layer
