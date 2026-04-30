@@ -118,6 +118,8 @@ def test_collect_hot_cache_contract_extracts_config_constants():
 
     assert contract["redis_url"].startswith("redis://")
     assert "KEY_PRICES" in contract["key_patterns"]
+    assert contract["key_patterns"]["KEY_TOKENS"] == "pm:tokens:{city}:{date}"
+    assert contract["key_patterns"]["KEY_TOKENS_ACTIVE"] == "pm:tokens:active"
     assert "STREAM_FORECAST" in contract["stream_patterns"]
     assert "TTL_PRICES" in contract["ttl_seconds"]
     assert isinstance(contract["stream_maxlen"], int)
@@ -181,6 +183,8 @@ def test_build_snapshot_contains_required_sections(monkeypatch, tmp_path):
         "warnings",
     ]
     assert payload["durable_sqlite"]["tiers"]["trading"]["exists"] is True
+    assert payload["hot_cache_redis"]["key_patterns"]["KEY_TOKENS"] == "pm:tokens:{city}:{date}"
+    assert payload["hot_cache_redis"]["key_patterns"]["KEY_TOKENS_ACTIVE"] == "pm:tokens:active"
     assert payload["warnings"] == []
 
 
@@ -196,10 +200,20 @@ def test_render_markdown_mentions_core_sections(monkeypatch, tmp_path):
         },
         "durable_sqlite": {"tiers": {"trading": {"exists": True}}},
         "hot_cache_redis": {"key_patterns": {"KEY_PRICES": "pm:prices:{token_id}"}},
-        "execution": {"order_states": ["new", "filled"], "oms_boundaries": ["on_signal"]},
+        "execution": {
+            "order_states": ["new", "filled"],
+            "oms_boundaries": ["on_signal"],
+            "exchange_boundaries": ["round_to_tick"],
+        },
         "models": {"entries": [{"name": "ols", "role": "primary"}]},
-        "lineage": {"market_key": "polymarket.weather.highest_temperature"},
-        "evidence": {"docs": ["docs/ARCHITECTURE_V3.md"]},
+        "lineage": {
+            "market_key": "polymarket.weather.highest_temperature",
+            "model_lineage_tables": ["model_versions"],
+        },
+        "evidence": {
+            "docs": ["docs/ARCHITECTURE_V3.md"],
+            "report_dirs": ["reports"],
+        },
         "warnings": [],
     }
 
@@ -208,6 +222,10 @@ def test_render_markdown_mentions_core_sections(monkeypatch, tmp_path):
     assert "# V3 Phase 0 Contract Snapshot" in markdown
     assert "Istanbul" in markdown
     assert "KEY_PRICES" in markdown
+    assert "round_to_tick" in markdown
+    assert "model_versions" in markdown
+    assert "docs/ARCHITECTURE_V3.md" in markdown
+    assert "reports" in markdown
     assert "No warnings." in markdown
 
 
