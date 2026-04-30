@@ -1,3 +1,94 @@
+# Phase: V3 Phase 0 Contract Freeze
+Mode: tight
+Started: 2026-04-30
+Last updated: 2026-04-30
+Status: done; machine-readable snapshot, human-readable freeze document, docs links, and tracker setup are complete. V2 remains production. V3 runtime implementation has not started.
+
+Goal:
+- Freeze the current V2 production contract so V3 can read, replay, and explain it before any runtime replacement work starts.
+
+Non-goals:
+- No live trading behavior changes.
+- No OMS behavior changes.
+- No CLOB calls.
+- No Redis/Valkey runtime dependency.
+- No Postgres schemas.
+- No MLflow.
+- No model training.
+- No writes to existing SQLite DB files.
+- No `weather_quant/` package creation in Phase 0.
+
+## Story 0.1: Machine-Readable V2 Contract Snapshot
+Status: done
+
+As the V3 implementation developer, I want a read-only V2 contract snapshot so that V3 adapters can target explicit current interfaces instead of guessing from scattered code.
+
+Acceptance criteria:
+- [x] `scripts/v3_contract_snapshot.py` exists.
+- [x] Snapshot runs without Redis, CLOB, dashboard, or V2 service running.
+- [x] Snapshot uses read-only SQLite URI connections for DB schema inspection.
+- [x] Snapshot does not call `db_router.get_conn()`.
+- [x] Snapshot JSON includes `git`, `live_product`, `durable_sqlite`, `hot_cache_redis`, `execution`, `models`, `lineage`, `evidence`, and `warnings`.
+- [x] Redis URL and secret-shaped values are redacted.
+- [x] Markdown output summarizes the same contract.
+- [x] Focused tests pass.
+
+Chunks:
+- [x] Chunk 1: Create `scripts/v3_contract_snapshot.py` with static config extraction.
+- [x] Chunk 2: Add secret-redaction helpers and tests.
+- [x] Chunk 3: Add read-only SQLite schema inspection and tests.
+- [x] Chunk 4: Add model registry and lineage extraction tests.
+- [x] Chunk 5: Add Markdown renderer and smoke test.
+- [x] Chunk 6: Generate one snapshot report under `reports/`.
+
+Validation:
+- `uv run pytest tests/test_v3_contract_snapshot.py -q --override-ini addopts=""`
+- `uv run ruff check scripts/v3_contract_snapshot.py tests/test_v3_contract_snapshot.py`
+- `uv run ruff format --check scripts/v3_contract_snapshot.py tests/test_v3_contract_snapshot.py`
+- `git diff --check`
+
+## Story 0.2: Human-Readable V2 Contract Freeze
+Status: done
+
+As the V3 implementation developer, I want a concise contract-freeze document so that V3 Phase 1 can be reviewed against a stable V2 interface.
+
+Acceptance criteria:
+- [x] `docs/V3_PHASE0_CONTRACT_FREEZE.md` exists.
+- [x] The doc clearly says V2 currently uses SQLite + Redis.
+- [x] The doc clearly says V3 targets Postgres + Valkey + MLflow/internal registry later.
+- [x] The doc distinguishes canonical durable truth from hot cache.
+- [x] The doc says WU is resolver/label only, not a live feature.
+- [x] The doc says OLS remains champion and XGB remains shadow unless same-key economics prove otherwise.
+- [x] The doc links to the V3 architecture and contract docs.
+
+Chunks:
+- [x] Chunk 7: Write `docs/V3_PHASE0_CONTRACT_FREEZE.md`.
+- [x] Chunk 8: Link the freeze doc from `docs/README.md`, `docs/TODO.md`, and `docs/REFACTOR_GUIDE.md`.
+
+Validation:
+- `rg -n 'V3_PHASE0_CONTRACT_FREEZE.md' docs/README.md docs/TODO.md docs/REFACTOR_GUIDE.md`
+- `rg -n 'V2 remains the live production path|SQLite split DBs|Postgres is an approval phase|WU daily labels|OLS is the primary|XGB is shadow|pm:v3' docs/V3_PHASE0_CONTRACT_FREEZE.md`
+
+## Story 0.3: Implementation Tracker Setup
+Status: done
+
+As the operator, I want the V3 Phase 0 stories tracked in the workflow file so that progress, approvals, and test results survive across sessions.
+
+Acceptance criteria:
+- [x] V3 Phase 0 appears before older V2/PF phases.
+- [x] Mode is recorded as `tight`.
+- [x] Story completion rules include focused tests, docs update, and `git diff --check`.
+- [x] V2 remains explicitly identified as production.
+
+Chunks:
+- [x] Chunk 9: Update `docs/STORIES.md` after verified Phase 0 work.
+
+Validation:
+- `rg -n 'Phase: V3 Phase 0 Contract Freeze|Story 0.1|Story 0.2|Story 0.3' docs/STORIES.md`
+- `git diff --check`
+
+---
+
 # Phase: NO-Only Live Roster + D-1 Routing Rebalance
 Mode: tight
 Started: 2026-04-29
