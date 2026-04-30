@@ -12,6 +12,7 @@
 | V3 architecture | `docs/ARCHITECTURE_V3.md` |
 | V3 refactor sequence and timeline | `docs/REFACTOR_GUIDE.md` |
 | V3 Phase 0 developer handoff | `docs/V3_PHASE0_IMPLEMENTATION_PLAN.md` |
+| V3 Phase 0 contract freeze | `docs/V3_PHASE0_CONTRACT_FREEZE.md` |
 | Current V2 live architecture | `docs/ARCHITECTURE_V2.md` |
 | Current PF/model promotion posture | `docs/PF_1_5_MODEL_ONBOARDING.md` |
 | Future model observability dashboard | `docs/V3_MODEL_OBSERVATORY.md` |
@@ -29,6 +30,7 @@
 |---|---|
 | Architecture | `docs/ARCHITECTURE_V3.md` |
 | Phase 0 contract-freeze implementation | `docs/V3_PHASE0_IMPLEMENTATION_PLAN.md` |
+| Phase 0 frozen V2 contract | `docs/V3_PHASE0_CONTRACT_FREEZE.md` |
 | Hot cache / Valkey | `docs/V3_HOT_CACHE_CONTRACT.md` |
 | Postgres approval | `docs/V3_POSTGRES_APPROVAL.md` |
 | Resilience / recovery | `docs/V3_RESILIENCE_RUNBOOK.md` |

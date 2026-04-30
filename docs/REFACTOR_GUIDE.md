@@ -498,6 +498,8 @@ Initial package rules:
 
 Developer handoff: `docs/V3_PHASE0_IMPLEMENTATION_PLAN.md`.
 
+Frozen contract output: `docs/V3_PHASE0_CONTRACT_FREEZE.md`.
+
 | Step | Deliverable | Done When | Tests / Checks |
 |---|---|---|---|
 | 0.1 | Current data inventory | SQLite tables, row counts, key columns, and current source roles documented | Row-count script or report exists |
