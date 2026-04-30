@@ -4,6 +4,28 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-04-30] — Wallet Intelligence Sidecar
+
+### Intelligence layer
+- Added `wallet_analytics/intelligence.py`, a sidecar-only wallet intelligence ledger for approved public wallets in highest-temperature Polymarket markets.
+- Added `scripts/sync_wallet_intelligence.py` to sync BUY YES / BUY NO public wallet activity into `data/wallet_analytics/wallet_intel.sqlite` or an explicit `--db-path`.
+- Added `tests/test_wallet_intelligence.py` for side-aware normalization, model-alignment attribution, read-only signal alignment, schema creation, and analytics-only safety.
+- Added missing FastAPI/Uvicorn project dependencies required by the existing `dashboard_v2_api.py` import path.
+- Added the wallet intelligence story, TODO source-of-truth link, architecture safety note, and the first generated sidecar report.
+
+### Production safety
+- The sidecar does not import `v2.main`, CLOB clients, OMS, risk, Redis, launchd paths, or `db_router.get_conn()`.
+- OLS/XGB alignment reads `v2_signals` through a read-only SQLite URI (`mode=ro`) and remains research attribution only.
+- No database files, schema migrations, launchd config, OMS/risk logic, or V2 runtime paths were modified.
+
+### Verification
+- Focused sidecar tests: `7 passed`.
+- Wallet analytics regression slice: `22 passed`.
+- V2 config/OMS regression slice: `70 passed`.
+- Full no-coverage suite: `1745 passed, 5 skipped`, with one unrelated websocket deprecation warning.
+- `ruff check`, `ruff format --check`, `git diff --check`, Bandit sidecar scan, DB-file safety checks, and a temp sidecar smoke sync passed during the audit.
+- CodeRabbit external review was not run because the CLI was not authenticated in agent mode.
+
 ## [2026-04-30] — V3 Phase 0 Contract Freeze
 
 ### Contract snapshot and freeze

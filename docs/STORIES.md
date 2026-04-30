@@ -89,6 +89,63 @@ Validation:
 
 ---
 
+# Phase: Wallet Intelligence Sidecar
+Mode: story
+Started: 2026-04-30
+Last updated: 2026-04-30
+Status: Story WI-1 implemented and audited for merge on branch `audit/wallet-intelligence-layer`. This phase adds a read-only analytics/intelligence layer for public competitor wallet behavior in Polymarket highest-temperature markets. It does not route orders, change OMS/risk behavior, mutate existing production SQLite databases, or connect to CLOB.
+
+Scope:
+- Track watched public wallets only for highest-temperature markets.
+- Normalize BUY YES and BUY NO trades; ignore SELL behavior in v1 except raw snapshot retention.
+- Analyze activity by wallet, city, market date, bucket, side, and lead (`D-0`, `D-1`, `D-2`, `D-3+`).
+- Store intelligence data in a separate SQLite sidecar under `data/wallet_analytics/`.
+- Compare wallet behavior to OLS/XGB only as research attribution, never as live routing input.
+
+Safety posture:
+- Analytics-only; no live routing, OMS, risk, CLOB, launchd, Redis, or existing split-DB mutation.
+- Sidecar DB is explicitly separate from `trading`, `weather`, and `market` routed databases.
+- Public API limitations must be surfaced in report notes and snapshots.
+
+---
+
+## Story WI-1: Add Highest-Temperature Wallet Intelligence Sidecar
+Status: done
+
+As the research operator, I want a sidecar intelligence ledger for high-EV public wallets so that we can study competitor BUY YES/BUY NO behavior by lead, city, bucket, and model alignment without changing operational trading behavior.
+
+Acceptance criteria:
+- [x] Three watched wallets are defined: original friend, `0xa49b6ea0a604c581f2a9569db42c192b1c487054`, and `0x594edb9112f526fa6a80b8f858a6379c8a2c1c11`.
+- [x] A read-only snapshot/sync path fetches public wallet trades and writes only to `data/wallet_analytics/wallet_intel.sqlite` or reports.
+- [x] Normalized trade rows include wallet, timestamp, city, market date, bucket, BUY action, YES/NO side, price, size, notional, lead hours, and lead label.
+- [x] Highest-temperature filtering is enforced; non-weather or non-highest-temperature markets are excluded from normalized intelligence rows.
+- [x] Lead summaries report D-0, D-1, D-2, D-3+, and Unknown activity by count and notional.
+- [x] Side-aware OLS/XGB comparison treats BUY YES as YES edge and BUY NO as NO edge.
+- [x] The implementation does not import `v2.main`, connect to CLOB, modify existing routed DBs, or alter OMS/risk/config behavior.
+- [x] Focused tests, a relevant regression slice, and a smoke command pass.
+
+### Chunks:
+- [x] Chunk 1: Add sidecar DB schema and sync CLI for watched public wallets — verified by focused sidecar tests and smoke sync to `/tmp/wallet_intel_smoke.sqlite`.
+- [x] Chunk 2: Add side-aware lead summaries and model-alignment report output — verified by side-aware BUY YES / BUY NO alignment tests.
+- [x] Chunk 3: Add focused tests for filtering, lead labels, side-aware rows, DB isolation, and analytics-only safety — verified by `tests/test_wallet_intelligence.py`.
+- [x] Chunk 4: Run focused, regression, and smoke validation and document results — verified by commands below.
+
+E2e tests: smoke passing
+Docs updated: yes
+
+Validation:
+- `uv run pytest tests/test_wallet_intelligence.py -q --override-ini addopts=""`: 7 passed.
+- `uv run ruff check wallet_analytics/intelligence.py scripts/sync_wallet_intelligence.py tests/test_wallet_intelligence.py`: passed.
+- `uv run pytest tests/test_wallet_analytics.py tests/test_wallet_intelligence.py -q --override-ini addopts=""`: 22 passed.
+- `uv run pytest tests/test_v2_config.py tests/test_oms.py -q --override-ini addopts=""`: 70 passed.
+- `uv run python -m scripts.sync_wallet_intelligence --db-path /tmp/wallet_intel_smoke.sqlite --max-trades 5 --skip-model-alignment --no-report`: passed; wrote 11 normalized rows to a temp sidecar DB only.
+- `uv run pytest -q --override-ini addopts=""`: 1745 passed, 5 skipped, with 1 unrelated websocket deprecation warning.
+- `uv run --with bandit bandit -q wallet_analytics/intelligence.py scripts/sync_wallet_intelligence.py`: passed.
+- Editor diagnostics clean for `wallet_analytics/intelligence.py`, `scripts/sync_wallet_intelligence.py`, `tests/test_wallet_intelligence.py`, and `docs/STORIES.md`.
+- Safety grep found `wallet_analytics.intelligence` imports only in the new CLI and tests, not in V2/trading operational paths.
+
+---
+
 # Phase: NO-Only Live Roster + D-1 Routing Rebalance
 Mode: tight
 Started: 2026-04-29

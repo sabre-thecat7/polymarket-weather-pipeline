@@ -23,6 +23,12 @@ Apr 29 NO-only routing status: live BUY policy is enforced in OMS after signal l
 | Probation cities | Lagos, Guangzhou, and Kuala Lumpur are 2% capped and env-gated. |
 | Rollout state | Restart complete and first-cycle policy watch passed; capped-XGB runtime observation and 3-day monitoring remain active. |
 
+## Read-Only Research Sidecars - 2026-04-30
+
+Wallet intelligence is a separate analytics layer under `wallet_analytics/` and `scripts/sync_wallet_intelligence.py`. It watches approved public wallets in highest-temperature markets, normalizes BUY YES / BUY NO activity by city, market date, bucket, side, and lead, and writes only to the sidecar SQLite DB `data/wallet_analytics/wallet_intel.sqlite` or report artifacts.
+
+This sidecar is not part of the V2 operational path. It must not import `v2.main`, route orders, call CLOB, alter OMS/risk behavior, write to routed split databases, or influence live signal dispatch. OLS/XGB comparison inside the sidecar is attribution-only research.
+
 ---
 
 ## V3 Planning Note - 2026-04-28

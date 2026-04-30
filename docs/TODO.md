@@ -24,6 +24,7 @@
 | V3 training/backtest | `docs/V3_TRAINING_BACKTEST_PLAN.md` |
 | V3 Phase 0 implementation plan | `docs/V3_PHASE0_IMPLEMENTATION_PLAN.md` |
 | V3 Phase 0 contract freeze | `docs/V3_PHASE0_CONTRACT_FREEZE.md` |
+| Wallet intelligence sidecar | `docs/STORIES.md` Story WI-1 and `scripts/sync_wallet_intelligence.py` |
 | Active implementation log | `docs/STORIES.md` |
 
 ---
