@@ -1,0 +1,846 @@
+{
+  "generated_at_utc": "2026-04-30T05:57:13Z",
+  "git": {
+    "branch": "chore/v3-contract-freeze",
+    "commit": "461f9fdd6ce2e9d53fda1365ad4a27517ff48ab1",
+    "dirty": true
+  },
+  "live_product": {
+    "market_key": "polymarket.weather.highest_temperature",
+    "resolver_role": "wu_daily labels resolved maximum temperature outcomes",
+    "dry_epoch_date": "2026-04-07",
+    "v2_trade_mode": "dry",
+    "v2_live_cities": [
+      "Beijing",
+      "Chengdu",
+      "Chicago",
+      "Chongqing",
+      "Dallas",
+      "Guangzhou",
+      "Istanbul",
+      "Kuala Lumpur",
+      "Lagos",
+      "Moscow",
+      "Shanghai",
+      "Shenzhen",
+      "Singapore",
+      "Taipei",
+      "Tokyo",
+      "Toronto"
+    ],
+    "v2_live_allocations": {
+      "Beijing": 0.08,
+      "Chengdu": 0.05,
+      "Chicago": 0.04,
+      "Chongqing": 0.11,
+      "Dallas": 0.04,
+      "Guangzhou": 0.02,
+      "Istanbul": 0.12,
+      "Kuala Lumpur": 0.02,
+      "Lagos": 0.02,
+      "Moscow": 0.07,
+      "Shanghai": 0.06,
+      "Shenzhen": 0.07,
+      "Singapore": 0.1,
+      "Taipei": 0.08,
+      "Tokyo": 0.06,
+      "Toronto": 0.06
+    },
+    "v2_live_max_lead_hours": 36,
+    "v2_live_order_placement_enabled": false,
+    "v2_xgb_live_pilot_enabled": true,
+    "v2_live_probation_cities": [
+      "Guangzhou",
+      "Kuala Lumpur",
+      "Lagos"
+    ],
+    "v2_live_probation_ready_cities": []
+  },
+  "durable_sqlite": {
+    "paths": {
+      "market": "/Users/sabre/polymarket/data/market_ts.db",
+      "trading": "/Users/sabre/polymarket/data/trading.db",
+      "weather": "/Users/sabre/polymarket/data/weather.db"
+    },
+    "tiers": {
+      "market": {
+        "path": "/Users/sabre/polymarket/data/market_ts.db",
+        "exists": true,
+        "size_bytes": 28133199872,
+        "required_tables": {
+          "market_snapshots": {
+            "exists": true,
+            "columns": [
+              "id",
+              "fetch_ts",
+              "city",
+              "market_date",
+              "bucket_label",
+              "bucket_mid_f",
+              "yes_price",
+              "no_price",
+              "volume",
+              "condition_id",
+              "clob_token_yes",
+              "lifecycle",
+              "is_favorite",
+              "clob_token_no"
+            ]
+          },
+          "bbo_history": {
+            "exists": true,
+            "columns": [
+              "id",
+              "token_id",
+              "ts",
+              "best_bid",
+              "best_ask",
+              "mid",
+              "spread",
+              "city",
+              "bucket",
+              "side"
+            ]
+          },
+          "raw_responses": {
+            "exists": true,
+            "columns": [
+              "id",
+              "fetch_ts",
+              "source",
+              "model",
+              "raw_json"
+            ]
+          },
+          "collector_log": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "collector",
+              "status",
+              "message",
+              "rows_inserted"
+            ]
+          }
+        },
+        "optional_tables": {},
+        "warnings": []
+      },
+      "trading": {
+        "path": "/Users/sabre/polymarket/data/trading.db",
+        "exists": true,
+        "size_bytes": 278548480,
+        "required_tables": {
+          "v2_orders": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "signal_id",
+              "city",
+              "market_date",
+              "bucket",
+              "side",
+              "price",
+              "size_usd",
+              "shares",
+              "edge",
+              "signal_source",
+              "status",
+              "clob_order_id",
+              "condition_id",
+              "clob_token_id",
+              "lead_hours",
+              "local_hour",
+              "hours_to_peak",
+              "mode",
+              "created_at",
+              "updated_at",
+              "latency_ms",
+              "simulated_fill_price",
+              "order_hash",
+              "posted_price",
+              "posted_shares",
+              "order_action",
+              "source_position_id",
+              "exit_reason",
+              "reject_reason"
+            ]
+          },
+          "v2_positions": {
+            "exists": true,
+            "columns": [
+              "id",
+              "order_id",
+              "city",
+              "market_date",
+              "bucket",
+              "side",
+              "entry_price",
+              "shares",
+              "cost_basis",
+              "exit_strategy",
+              "tp_activation",
+              "tp_pullback",
+              "tp_take_pct",
+              "trail_peak",
+              "tp_activated",
+              "status",
+              "exit_price",
+              "exit_ts",
+              "pnl",
+              "created_at",
+              "updated_at",
+              "mode",
+              "resolution_source",
+              "clob_token_id"
+            ]
+          },
+          "v2_fills": {
+            "exists": true,
+            "columns": [
+              "id",
+              "order_id",
+              "fill_ts",
+              "shares_filled",
+              "fill_price",
+              "cumulative_filled"
+            ]
+          },
+          "v2_signals": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "city",
+              "market_date",
+              "lead_hours",
+              "bucket",
+              "side",
+              "our_prob",
+              "mkt_prob",
+              "edge",
+              "kelly",
+              "size_usd",
+              "posterior_mean",
+              "posterior_std",
+              "trigger_event",
+              "local_hour",
+              "hours_to_peak",
+              "local_lead",
+              "signal_source",
+              "variant",
+              "conformal_width",
+              "cqr_adjustment",
+              "base_posterior_std",
+              "xgb_q10",
+              "xgb_q50",
+              "xgb_q90",
+              "sigma_multiplier",
+              "likelihood_mean",
+              "panel_mean",
+              "panel_gap",
+              "xgb_confirmed",
+              "xgb_disagree",
+              "negative_weight_count",
+              "model_version_id",
+              "calibration_version_id",
+              "lineage_lookup_status"
+            ]
+          },
+          "order_log": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "market_date",
+              "bucket",
+              "side",
+              "price",
+              "size_usd",
+              "order_id",
+              "status",
+              "resolved",
+              "won",
+              "pnl",
+              "actual_temp",
+              "actual_bucket",
+              "city",
+              "edge",
+              "lead_hours",
+              "resolution_source",
+              "local_hour",
+              "hours_to_peak",
+              "local_lead"
+            ]
+          },
+          "positions": {
+            "exists": true,
+            "columns": [
+              "id",
+              "created_ts",
+              "market_date",
+              "city",
+              "bucket",
+              "condition_id",
+              "token_id",
+              "side",
+              "entry_price",
+              "shares",
+              "cost_basis",
+              "order_id",
+              "status",
+              "model_fair_value",
+              "tp_price",
+              "sl_price",
+              "trail_high",
+              "runner_pct",
+              "updated_ts"
+            ]
+          },
+          "exits": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "position_id",
+              "exit_type",
+              "exit_price",
+              "shares_exited",
+              "pnl",
+              "order_id"
+            ]
+          },
+          "calibration_state": {
+            "exists": true,
+            "columns": [
+              "city",
+              "tier",
+              "n_samples",
+              "models_used",
+              "intercept",
+              "regression_coefs",
+              "residual_std",
+              "residual_std_by_lead",
+              "delta",
+              "delta_n",
+              "delta_calibrated",
+              "mean_spread",
+              "rolling_bias",
+              "rolling_n",
+              "bias_direction",
+              "last_updated",
+              "trade_enabled",
+              "per_lead_state",
+              "model_biases"
+            ]
+          },
+          "bucket_calibration_state": {
+            "exists": true,
+            "columns": [
+              "city",
+              "lead_hours",
+              "signal_source",
+              "side",
+              "n_pairs",
+              "prob_min",
+              "prob_max",
+              "brier_raw",
+              "brier_calibrated",
+              "calibrated_at",
+              "isotonic_json"
+            ]
+          },
+          "xgb_calibration_state": {
+            "exists": true,
+            "columns": [
+              "id",
+              "model_version",
+              "n_samples",
+              "feature_names",
+              "city_encoding",
+              "model_q50",
+              "model_q10",
+              "model_q90",
+              "residual_std",
+              "residual_std_by_lead",
+              "feature_importances",
+              "train_metrics",
+              "last_updated"
+            ]
+          },
+          "xgb_signal_log": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "run_id",
+              "market_date",
+              "city",
+              "lead_hours",
+              "bucket",
+              "side",
+              "edge",
+              "our_prob",
+              "mkt_prob",
+              "size_usd",
+              "tier",
+              "xgb_mean",
+              "xgb_std",
+              "ols_edge",
+              "ols_side",
+              "ols_our_prob",
+              "ols_mean",
+              "ols_std",
+              "resolved",
+              "won",
+              "pnl",
+              "actual_temp"
+            ]
+          },
+          "backtest_results": {
+            "exists": true,
+            "columns": [
+              "id",
+              "run_ts",
+              "city",
+              "date",
+              "lead_hours",
+              "actual",
+              "actual_bucket",
+              "posterior_mean",
+              "posterior_std",
+              "error",
+              "abs_error",
+              "top_bucket",
+              "top_prob",
+              "hit",
+              "model_prob_actual",
+              "clim_prob_actual",
+              "prob_lift",
+              "bucket_probs",
+              "clim_probs",
+              "edges",
+              "ensemble_spread",
+              "sigma_scaling",
+              "bias_correction",
+              "market_edges",
+              "market_prices",
+              "mkt_price_actual",
+              "used_real_buckets"
+            ]
+          },
+          "spread_log": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "city",
+              "market_date",
+              "bucket",
+              "side",
+              "token_id",
+              "best_bid",
+              "best_ask",
+              "spread",
+              "signal_price",
+              "fill_price",
+              "slippage",
+              "order_id",
+              "status"
+            ]
+          },
+          "live_equity_log": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "wallet_balance",
+              "realized_equity",
+              "effective_bankroll",
+              "open_positions_value",
+              "total_equity",
+              "daily_loss_cap",
+              "n_open_positions"
+            ]
+          },
+          "redemption_log": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "condition_id",
+              "city",
+              "market_date",
+              "status",
+              "tx_id",
+              "tx_hash",
+              "usdc_before",
+              "usdc_after",
+              "payout",
+              "error"
+            ]
+          },
+          "data_quality_log": {
+            "exists": true,
+            "columns": [
+              "id",
+              "ts",
+              "check_type",
+              "city",
+              "date",
+              "detail",
+              "severity"
+            ]
+          }
+        },
+        "optional_tables": {
+          "xgb_backtest_results": {
+            "exists": false,
+            "columns": []
+          }
+        },
+        "warnings": []
+      },
+      "weather": {
+        "path": "/Users/sabre/polymarket/data/weather.db",
+        "exists": true,
+        "size_bytes": 11550199808,
+        "required_tables": {
+          "nwp_forecasts": {
+            "exists": true,
+            "columns": [
+              "id",
+              "fetch_ts",
+              "model",
+              "valid_date",
+              "lead_hours",
+              "high_f",
+              "low_f",
+              "wind_max_mph",
+              "wind_dir_dominant",
+              "precip_sum_in",
+              "raw_response_id",
+              "city",
+              "high_c",
+              "low_c",
+              "shortwave_radiation_sum",
+              "sunshine_hours",
+              "precip_hours",
+              "wind_gust_mph",
+              "et0_mm"
+            ]
+          },
+          "station_daily": {
+            "exists": true,
+            "columns": [
+              "id",
+              "station",
+              "date",
+              "max_temp_f",
+              "min_temp_f",
+              "max_wind_kt",
+              "dominant_wind_dir",
+              "total_precip_in",
+              "source",
+              "max_temp_c",
+              "min_temp_c"
+            ]
+          },
+          "station_obs_hourly": {
+            "exists": true,
+            "columns": [
+              "id",
+              "station",
+              "obs_time",
+              "temp_f",
+              "dewpoint_f",
+              "wind_dir",
+              "wind_speed_kt",
+              "wind_gust_kt",
+              "pressure_mb",
+              "visibility_mi",
+              "sky_condition",
+              "precip_1hr_in",
+              "source",
+              "temp_c"
+            ]
+          },
+          "wu_daily": {
+            "exists": true,
+            "columns": [
+              "station",
+              "city",
+              "date",
+              "max_temp",
+              "units",
+              "n_obs",
+              "fetched_at"
+            ]
+          },
+          "nws_daily": {
+            "exists": true,
+            "columns": [
+              "station",
+              "icao",
+              "city",
+              "date",
+              "max_temp",
+              "min_temp",
+              "units",
+              "source",
+              "fetched_at"
+            ]
+          },
+          "ensemble_forecasts": {
+            "exists": true,
+            "columns": [
+              "id",
+              "fetch_ts",
+              "model",
+              "valid_date",
+              "member_count",
+              "high_mean_f",
+              "high_min_f",
+              "high_max_f",
+              "high_spread_f",
+              "high_std_f",
+              "raw_response_id",
+              "city",
+              "high_mean_c",
+              "high_min_c",
+              "high_max_c",
+              "high_spread_c",
+              "high_std_c"
+            ]
+          },
+          "model_calibration": {
+            "exists": true,
+            "columns": [
+              "id",
+              "cal_ts",
+              "model",
+              "lead_hours",
+              "window",
+              "n_samples",
+              "bias",
+              "mae",
+              "rmse",
+              "cold_pct"
+            ]
+          }
+        },
+        "optional_tables": {},
+        "warnings": []
+      }
+    },
+    "warnings": []
+  },
+  "hot_cache_redis": {
+    "redis_url": "redis://localhost:6379/0",
+    "key_patterns": {
+      "KEY_DEPTH": "pm:depth:{token_id}",
+      "KEY_ENSEMBLE": "pm:ensemble:{city}:{date}",
+      "KEY_FORECASTS": "pm:forecasts:{city}:{date}",
+      "KEY_HEARTBEAT": "pm:v2:heartbeat",
+      "KEY_MARKET": "pm:market:{city}:{date}",
+      "KEY_MODEL": "pm:model:{city}",
+      "KEY_MODEL_AUDIT": "pm:model_audit:{city}",
+      "KEY_MORNING_REEVAL": "pm:morning_reval:{city}:{date}",
+      "KEY_OBS": "pm:obs:{city}",
+      "KEY_POSITIONS_OPEN": "pm:positions:open",
+      "KEY_PRICES": "pm:prices:{token_id}",
+      "KEY_RESOLVED": "pm:resolved:{condition_id}",
+      "KEY_RISK": "pm:risk:state",
+      "KEY_SIGNAL_LOG": "pm:signals:v2",
+      "KEY_TOKENS": "pm:tokens:{city}:{date}",
+      "KEY_TOKENS_ACTIVE": "pm:tokens:active"
+    },
+    "stream_patterns": {
+      "STREAM_BOOK": "pm:stream:book:{token_id}",
+      "STREAM_ENSEMBLE": "pm:stream:ensemble:{city}",
+      "STREAM_FORECAST": "pm:stream:forecast:{city}",
+      "STREAM_HRRR": "pm:stream:hrrr:{city}",
+      "STREAM_MARKET": "pm:stream:market:{city}:{date}",
+      "STREAM_MODEL": "pm:stream:model:{city}",
+      "STREAM_STATION": "pm:stream:station:{city}"
+    },
+    "ttl_seconds": {
+      "TTL_DEPTH": 120,
+      "TTL_ENSEMBLE": 7200,
+      "TTL_FORECASTS": 28800,
+      "TTL_MARKET": 300,
+      "TTL_OBS": 3600,
+      "TTL_PRICES": 900
+    },
+    "stream_maxlen": 10000
+  },
+  "execution": {
+    "order_states": [
+      "new",
+      "sent",
+      "acked",
+      "partial",
+      "filled",
+      "resolved",
+      "rejected",
+      "cancelled"
+    ],
+    "transition_map": {
+      "new": [
+        "rejected",
+        "sent"
+      ],
+      "sent": [
+        "acked",
+        "cancelled",
+        "rejected"
+      ],
+      "acked": [
+        "cancelled",
+        "filled",
+        "partial"
+      ],
+      "partial": [
+        "cancelled",
+        "filled"
+      ],
+      "filled": [
+        "resolved"
+      ],
+      "resolved": [],
+      "rejected": [],
+      "cancelled": []
+    },
+    "oms_boundaries": [
+      "on_signal",
+      "revalidate_open_orders",
+      "submit_position_exit"
+    ],
+    "exchange_boundaries": [
+      "_live_order_placement_enabled",
+      "round_to_tick"
+    ],
+    "live_gate_envs": {
+      "V2_LIVE_ORDER_PLACEMENT_ENABLED": false,
+      "V2_TINY_LIVE_MAX_ORDERS": 0,
+      "V2_TINY_LIVE_MAX_NOTIONAL_USD": 0.0,
+      "V2_XGB_LIVE_PILOT_ENABLED": true
+    }
+  },
+  "models": {
+    "entries": [
+      {
+        "name": "ols",
+        "variant": "ols_nws",
+        "region": "US",
+        "leads": [
+          0,
+          24,
+          48
+        ],
+        "role": "disabled",
+        "predict_fn": "predict",
+        "exchange": "kalshi"
+      },
+      {
+        "name": "xgb",
+        "variant": "xgb_nws",
+        "region": "US",
+        "leads": [
+          0,
+          24,
+          48
+        ],
+        "role": "disabled",
+        "predict_fn": "predict_xgb",
+        "exchange": "kalshi"
+      },
+      {
+        "name": "ols",
+        "variant": "ols_base",
+        "region": "INTL",
+        "leads": [
+          0,
+          24,
+          48
+        ],
+        "role": "primary",
+        "predict_fn": "predict",
+        "exchange": "polymarket"
+      },
+      {
+        "name": "xgb",
+        "variant": "xgb_base",
+        "region": "INTL",
+        "leads": [
+          0,
+          24,
+          48
+        ],
+        "role": "shadow",
+        "predict_fn": "predict_xgb",
+        "exchange": "polymarket"
+      },
+      {
+        "name": "ols",
+        "variant": "ols_base",
+        "region": "US",
+        "leads": [
+          0,
+          24,
+          48
+        ],
+        "role": "primary",
+        "predict_fn": "predict",
+        "exchange": "polymarket"
+      },
+      {
+        "name": "xgb",
+        "variant": "xgb_base",
+        "region": "US",
+        "leads": [
+          0,
+          24,
+          48
+        ],
+        "role": "shadow",
+        "predict_fn": "predict_xgb",
+        "exchange": "polymarket"
+      }
+    ]
+  },
+  "lineage": {
+    "market_key": "polymarket.weather.highest_temperature",
+    "model_lineage_tables": [
+      "model_market_specs",
+      "model_entity_profiles",
+      "model_feature_specs",
+      "model_training_runs",
+      "model_versions",
+      "model_calibration_versions",
+      "model_evaluation_runs",
+      "model_evaluation_slices"
+    ]
+  },
+  "evidence": {
+    "docs": [
+      "docs/ARCHITECTURE_V2.md",
+      "docs/ARCHITECTURE_V3.md",
+      "docs/REFACTOR_GUIDE.md",
+      "docs/V3_PHASE0_IMPLEMENTATION_PLAN.md",
+      "docs/V3_HOT_CACHE_CONTRACT.md",
+      "docs/V3_POSTGRES_APPROVAL.md",
+      "docs/V3_RESILIENCE_RUNBOOK.md",
+      "docs/V3_MODEL_GOVERNANCE.md",
+      "docs/V3_TRAINING_BACKTEST_PLAN.md",
+      "docs/STORIES.md",
+      "docs/TODO.md"
+    ],
+    "report_dirs": [
+      "reports"
+    ]
+  },
+  "warnings": []
+}
