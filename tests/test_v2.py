@@ -1337,6 +1337,59 @@ class TestSignalEngine:
 
         return SignalEngine(model_server, redis_mock or AsyncMock())
 
+    def test_live_oms_candidates_dedup_same_key_before_dispatch(self):
+        """NR-3: same-key OLS/XGB live candidates only send one candidate to OMS."""
+        engine = self._make_engine()
+        signals = [
+            {
+                "bucket": "70-71",
+                "side": "NO",
+                "signal_source": "ols",
+            },
+            {
+                "bucket": "70-71",
+                "side": "NO",
+                "signal_source": "xgb",
+            },
+            {
+                "bucket": "72-73",
+                "side": "NO",
+                "signal_source": "xgb",
+            },
+        ]
+
+        dispatchable = engine._dedupe_live_oms_candidates("Istanbul", "2099-01-02", 24, signals)
+
+        assert [signal_index for signal_index, _ in dispatchable] == [0, 2]
+        assert engine._cycle_metrics["live_oms_duplicate_skip"] == 1
+
+    def test_live_oms_dedup_prefers_ols_over_same_key_xgb(self):
+        """NR-3: runtime same-key dedupe matches replay by preferring OLS."""
+        engine = self._make_engine()
+        signals = [
+            {
+                "bucket": "70-71",
+                "side": "NO",
+                "signal_source": "xgb",
+            },
+            {
+                "bucket": "70-71",
+                "side": "NO",
+                "signal_source": "ols",
+            },
+            {
+                "bucket": "72-73",
+                "side": "NO",
+                "signal_source": "xgb",
+            },
+        ]
+
+        dispatchable = engine._dedupe_live_oms_candidates("Istanbul", "2099-01-02", 24, signals)
+
+        assert [signal_index for signal_index, _ in dispatchable] == [1, 2]
+        assert [signal["signal_source"] for _, signal in dispatchable] == ["ols", "xgb"]
+        assert engine._cycle_metrics["live_oms_duplicate_skip"] == 1
+
     def _run_story14_case(
         self,
         *,

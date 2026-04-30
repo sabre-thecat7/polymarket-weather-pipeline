@@ -163,7 +163,9 @@ class TestDryModeSafety:
             "size_usd": 30.0,
             "edge": 0.09,
             "signal_source": "ols",
-            "lead_hours": 0,
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
+            "lead_hours": 24,
             "local_hour": 14,
             "hours_to_peak": 1.0,
             "clob_token_id": "token_abc",
@@ -232,11 +234,13 @@ class TestDryModeSafety:
             "city": "Taipei",
             "market_date": "2099-01-02",
             "bucket": f"test_gate_{uuid.uuid4().hex[:6]}",
-            "side": "YES",
-            "price": 0.20,
+            "side": "NO",
+            "price": 0.60,
             "size_usd": 20.0,
             "edge": 0.09,
             "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
             "lead_hours": 24,
             "local_hour": 10,
             "hours_to_peak": 5.0,
@@ -306,6 +310,412 @@ class TestDryModeSafety:
         mock_exchange.create_signed_order.assert_not_called()
         mock_exchange.post_signed_order.assert_not_called()
 
+    def test_live_yes_buy_is_rejected_with_policy_reason(self):
+        """NR-2: new live YES BUYs fail closed but stay auditable."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        mock_exchange = MagicMock()
+        mock_exchange.create_signed_order = MagicMock()
+        mock_exchange.post_signed_order = AsyncMock()
+        oms = OMS(exchange=mock_exchange, mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 210,
+            "city": "Istanbul",
+            "market_date": "2099-01-02",
+            "bucket": f"test_yes_disabled_{uuid.uuid4().hex[:6]}",
+            "side": "YES",
+            "price": 0.20,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_yes_disabled",
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=4210) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_exchange.create_signed_order.assert_not_called()
+        mock_exchange.post_signed_order.assert_not_called()
+        mock_insert.assert_called_once()
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == v2cfg.V2_YES_LIVE_BUY_DISABLED_REJECT_REASON
+
+    def test_live_buy_requires_d1_no(self):
+        """NR-3: live BUYs are D-1 only even when they are NO."""
+        from unittest.mock import MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 211,
+            "city": "Istanbul",
+            "market_date": "2099-01-02",
+            "bucket": f"test_not_d1_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
+            "lead_hours": 0,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_not_d1",
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=4211) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["reject_reason"] == v2cfg.V2_LIVE_BUY_NOT_D1_REJECT_REASON
+
+    def test_ols_live_no_requires_xgb_confirmation(self):
+        """NR-3: OLS D-1 NO fails closed when same-key XGB confirmation is missing."""
+        from unittest.mock import MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 212,
+            "city": "Istanbul",
+            "market_date": "2099-01-02",
+            "bucket": f"test_ols_xgb_missing_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_ols_xgb_missing",
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=4212) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["reject_reason"] == v2cfg.V2_OLS_XGB_CONFIRMATION_REJECT_REASON
+
+    def test_probation_city_live_buy_requires_readiness_flag(self, monkeypatch):
+        """NR-5: probation cities cannot route live BUYs until readiness is explicit."""
+        from unittest.mock import MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_LIVE_PROBATION_READY_CITIES", set())
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 216,
+            "city": "Lagos",
+            "market_date": "2099-01-02",
+            "bucket": f"test_probation_block_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_probation_block",
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=4216) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["reject_reason"] == v2cfg.V2_LIVE_PROBATION_READINESS_REJECT_REASON
+
+    def test_probation_city_readiness_flag_allows_policy_to_continue(self, monkeypatch):
+        """NR-5: explicit readiness lets a probation-city NO candidate reach normal gates."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_LIVE_PROBATION_READY_CITIES", {"Lagos"})
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 217,
+            "city": "Lagos",
+            "market_date": "2099-01-02",
+            "bucket": f"test_probation_ready_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_probation_ready",
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=4217) as mock_insert,
+                patch.object(
+                    oms,
+                    "_read_book_depth",
+                    new_callable=AsyncMock,
+                    return_value={"ask_depth": 0, "bid_depth": 0},
+                ),
+                patch.object(oms, "_place_live_order", new_callable=AsyncMock),
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is not None
+        inserted = mock_insert.call_args.args[0]
+        assert inserted["status"] == OrderState.NEW.value
+        assert inserted["city"] == "Lagos"
+
+    def test_xgb_live_pilot_disabled_rejects_before_exchange(self):
+        """NR-4: XGB live candidates require an explicit pilot toggle."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(v2cfg, "V2_XGB_LIVE_PILOT_ENABLED", False)
+        try:
+            mock_exchange = MagicMock()
+            mock_exchange.create_signed_order = MagicMock()
+            mock_exchange.post_signed_order = AsyncMock()
+            oms = OMS(exchange=mock_exchange, mode="live")
+
+            import asyncio
+            import uuid
+
+            signal = {
+                "signal_id": 213,
+                "city": "Istanbul",
+                "market_date": "2099-01-02",
+                "bucket": f"test_xgb_disabled_{uuid.uuid4().hex[:6]}",
+                "side": "NO",
+                "price": 0.60,
+                "size_usd": 20.0,
+                "edge": 0.09,
+                "signal_source": "xgb",
+                "lead_hours": 24,
+                "local_hour": 10,
+                "hours_to_peak": 5.0,
+                "clob_token_id": "token_xgb_disabled",
+            }
+
+            async def _run():
+                with patch.object(oms, "_insert_order", return_value=4213) as mock_insert:
+                    result = await oms.on_signal(signal)
+                return result, mock_insert
+
+            result, mock_insert = asyncio.run(_run())
+        finally:
+            monkeypatch.undo()
+
+        assert result is None
+        mock_exchange.create_signed_order.assert_not_called()
+        mock_exchange.post_signed_order.assert_not_called()
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["reject_reason"] == v2cfg.V2_XGB_LIVE_PILOT_REJECT_REASON
+
+    def test_xgb_live_no_70_85c_band_is_rejected(self, monkeypatch):
+        """NR-3: XGB D-1 NO in the 70-85c entry band stays out of live."""
+        from unittest.mock import MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_XGB_LIVE_PILOT_ENABLED", True)
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 214,
+            "city": "Istanbul",
+            "market_date": "2099-01-02",
+            "bucket": f"test_xgb_band_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.75,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "xgb",
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_xgb_band",
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=4214) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["reject_reason"] == v2cfg.V2_LIVE_NO_70_85C_REJECT_REASON
+
+    def test_ols_live_no_70_85c_band_is_rejected(self):
+        """NR-6: target PF policy drops the NO 70-85c band for OLS too."""
+        from unittest.mock import MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 218,
+            "city": "Istanbul",
+            "market_date": "2099-01-02",
+            "bucket": f"test_ols_band_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.75,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_ols_band",
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=4218) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["reject_reason"] == v2cfg.V2_LIVE_NO_70_85C_REJECT_REASON
+
+    def test_xgb_live_pilot_applies_size_cap(self, monkeypatch):
+        """NR-4: XGB live sizing is capped separately from logged shadow size."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_XGB_LIVE_PILOT_ENABLED", True)
+        monkeypatch.setattr(v2cfg, "V2_XGB_LIVE_SIZE_MULTIPLIER", 0.50)
+        monkeypatch.setattr(v2cfg, "V2_XGB_LIVE_MAX_SIZE_USD", 7.0)
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 215,
+            "city": "Istanbul",
+            "market_date": "2099-01-02",
+            "bucket": f"test_xgb_cap_{uuid.uuid4().hex[:6]}",
+            "side": "NO",
+            "price": 0.65,
+            "size_usd": 100.0,
+            "edge": 0.09,
+            "signal_source": "xgb",
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_xgb_cap",
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+                patch.object(oms, "_is_duplicate", return_value=False),
+                patch.object(oms, "_insert_order", return_value=4215) as mock_insert,
+                patch.object(
+                    oms,
+                    "_read_book_depth",
+                    new_callable=AsyncMock,
+                    return_value={"ask_depth": 0, "bid_depth": 0},
+                ),
+                patch.object(oms, "_place_live_order", new_callable=AsyncMock),
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is not None
+        inserted = mock_insert.call_args.args[0]
+        assert inserted["size_usd"] == pytest.approx(7.0)
+        assert inserted["shares"] == pytest.approx(7.0 / 0.65)
+
     def test_trade_disabled_persists_rejected_order(self):
         """Live signals blocked by trade_enabled should leave a rejected audit row."""
         from unittest.mock import MagicMock, patch
@@ -322,11 +732,13 @@ class TestDryModeSafety:
             "city": "Singapore",
             "market_date": "2099-01-03",
             "bucket": f"test_trade_disabled_{uuid.uuid4().hex[:6]}",
-            "side": "YES",
-            "price": 0.08,
+            "side": "NO",
+            "price": 0.60,
             "size_usd": 5.0,
             "edge": 0.11,
             "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
             "lead_hours": 24,
             "local_hour": 9,
             "hours_to_peak": 6.0,
@@ -365,14 +777,16 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 31,
-            "city": "Jakarta",
+            "city": "Singapore",
             "market_date": "2099-01-03",
             "bucket": f"test_tiny_live_{uuid.uuid4().hex[:6]}",
-            "side": "YES",
-            "price": 0.04,
+            "side": "NO",
+            "price": 0.60,
             "size_usd": 12.0,
             "edge": 0.11,
             "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
             "lead_hours": 24,
             "local_hour": 9,
             "hours_to_peak": 6.0,
@@ -465,11 +879,13 @@ class TestDryModeSafety:
             "city": "Singapore",
             "market_date": "2099-01-03",
             "bucket": f"test_duplicate_{uuid.uuid4().hex[:6]}",
-            "side": "YES",
-            "price": 0.08,
+            "side": "NO",
+            "price": 0.60,
             "size_usd": 5.0,
             "edge": 0.11,
             "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
             "lead_hours": 24,
             "local_hour": 9,
             "hours_to_peak": 6.0,
@@ -723,10 +1139,12 @@ class TestMinimumOrderHandling:
             "market_date": "2099-01-03",
             "bucket": f"test_min_reject_{uuid.uuid4().hex[:6]}",
             "side": "NO",
-            "price": 0.80,
+            "price": 0.60,
             "size_usd": 10.0,
             "edge": 0.07,
             "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
             "lead_hours": 24,
             "local_hour": 12,
             "hours_to_peak": 18.0,
@@ -751,7 +1169,7 @@ class TestMinimumOrderHandling:
         rejected = mock_insert.call_args.args[0]
         assert rejected["status"] == OrderState.REJECTED.value
         assert rejected["reject_reason"] == "below_min_shares"
-        assert rejected["shares"] == pytest.approx(3.125)
+        assert rejected["shares"] == pytest.approx(2.50 / 0.60)
         assert rejected["size_usd"] == pytest.approx(2.50)
 
     def test_allows_exact_min_shares_boundary(self):
@@ -818,11 +1236,13 @@ class TestMinimumOrderHandling:
             "city": "Istanbul",
             "market_date": "2099-01-05",
             "bucket": f"test_min_override_{uuid.uuid4().hex[:6]}",
-            "side": "YES",
-            "price": 0.80,
-            "size_usd": 7.20,
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 5.40,
             "edge": 0.09,
             "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
             "lead_hours": 24,
             "local_hour": 11,
             "hours_to_peak": 17.0,
@@ -862,10 +1282,12 @@ class TestRepriceRaceCondition:
             "market_date": "2099-02-01",
             "bucket": f"test_reprice_{uuid.uuid4().hex[:6]}",
             "side": "NO",
-            "price": 0.75,
+            "price": 0.65,
             "size_usd": 12.0,
             "edge": 0.06,
             "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
             "lead_hours": 24,
             "local_hour": 14,
             "hours_to_peak": 1.0,

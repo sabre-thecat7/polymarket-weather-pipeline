@@ -91,6 +91,35 @@ def test_check_tp_sell_chain_warns_on_suspicious_yes_audit_rows(tmp_path, monkey
     )
 
 
+def test_check_tp_sell_chain_passes_when_live_placement_is_frozen(tmp_path, monkeypatch):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE v2_positions (mode TEXT, status TEXT, tp_activation REAL, exit_strategy TEXT, tp_activated INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, mode TEXT, order_action TEXT, exit_reason TEXT, created_at TEXT)"
+    )
+    conn.execute("CREATE TABLE v2_fills (order_id INTEGER, fill_ts TEXT)")
+    conn.execute("CREATE TABLE v2_tp_events (ts TEXT)")
+    conn.execute(
+        "INSERT INTO v2_positions (mode, status, tp_activation, exit_strategy, tp_activated) VALUES (?, ?, ?, ?, ?)",
+        ("live", "open", 0.8, "yes_lotto", 1),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(post_restart_gate, "get_conn", lambda tier: sqlite3.connect(db_path))
+    monkeypatch.setattr(post_restart_gate, "audit_yes_tp_sells", lambda **kwargs: [])
+    monkeypatch.setattr(post_restart_gate.v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", False)
+
+    result = post_restart_gate.check_tp_sell_chain()
+
+    assert result.status == post_restart_gate.PASS
+    assert result.summary == "Live TP SELL chain intentionally held by live placement freeze"
+    assert "live_order_placement_enabled=False" in result.details
+
+
 def test_check_tp_sell_chain_passes_when_live_yes_tp_audit_is_supported(tmp_path, monkeypatch):
     db_path = tmp_path / "trading.db"
     conn = sqlite3.connect(db_path)

@@ -796,6 +796,60 @@ def collect_xgb_shadow_coverage(conn: sqlite3.Connection, hours: int) -> dict[st
     }
 
 
+def collect_xgb_live_policy_summary(conn: sqlite3.Connection, hours: int) -> dict[str, object]:
+    """Summarize XGB live-pilot order outcomes by entry tier and reject reason."""
+
+    lookback = f"-{hours} hours"
+    signal_ts = _sqlite_utc_expr("s.ts")
+    order_ts = _sqlite_utc_expr("COALESCE(o.created_at, o.ts)")
+    signal_scope_sql, signal_scope_params = _live_scope_clause("s")
+    tier_expr = _entry_tier_expr(_entry_price_expr("o", "s"))
+
+    rows = conn.execute(
+        f"""
+        SELECT
+            s.lead_hours,
+            {tier_expr} AS tier,
+            CASE
+                WHEN o.id IS NULL THEN 'emitted_no_live_order'
+                WHEN o.status = 'rejected' THEN 'rejected'
+                ELSE 'accepted_or_pending'
+            END AS outcome,
+            CASE
+                WHEN o.id IS NULL THEN 'no_live_order'
+                WHEN o.status = 'rejected' THEN COALESCE(NULLIF(o.reject_reason, ''), 'unknown')
+                ELSE COALESCE(NULLIF(o.status, ''), 'unknown')
+            END AS reason,
+            COUNT(*) AS n
+        FROM v2_signals s
+        LEFT JOIN v2_orders o ON o.signal_id = s.id
+            AND COALESCE(o.order_action, 'BUY') != 'SELL'
+            AND o.mode = 'live'
+            AND {order_ts} > datetime('now', ?)
+        WHERE {signal_ts} > datetime('now', ?)
+          AND COALESCE(s.signal_source, '') = 'xgb'
+          AND {signal_scope_sql}
+        GROUP BY s.lead_hours, tier, outcome, reason
+        ORDER BY s.lead_hours ASC, tier ASC, outcome ASC, n DESC, reason ASC
+        """,
+        [lookback, lookback, *signal_scope_params],
+    ).fetchall()
+
+    return {
+        "rows": [
+            {
+                "lead_hours": row["lead_hours"],
+                "lead_label": _lead_label(row["lead_hours"]),
+                "tier": row["tier"],
+                "outcome": row["outcome"],
+                "reason": row["reason"],
+                "count": row["n"],
+            }
+            for row in rows
+        ]
+    }
+
+
 def collect_yes_watch_summary(
     conn: sqlite3.Connection,
     *,
@@ -1081,6 +1135,27 @@ def print_xgb_shadow_coverage(summary: dict[str, object]) -> None:
         print("\n  Top OLS keys without XGB shadow in lookback:")
         for lead_hours, city, market_date, bucket, side in summary["missing_shadow_keys"][:10]:
             print(f"    {_lead_label(lead_hours)} {side}: {city} {market_date} {bucket}")
+
+
+def print_xgb_live_policy_summary(summary: dict[str, object]) -> None:
+    """Render XGB live-pilot accept/reject telemetry by entry tier."""
+    print("\n── 9. XGB LIVE POLICY ──")
+
+    rows = summary["rows"]
+    if not rows:
+        print("  No XGB live-scope signals found in the lookback window")
+        return
+
+    print("  Lead  Tier       Outcome                Reason                         Count")
+    print("  " + "-" * 75)
+    for row in rows[:16]:
+        print(
+            f"  {row['lead_label']:5s}"
+            f" {row['tier']:<10s}"
+            f" {row['outcome']:<22s}"
+            f" {row['reason']:<30s}"
+            f" {row['count']:>5d}"
+        )
 
 
 def print_dry_live_segment_gap(summary: dict[str, object]) -> None:
@@ -1410,9 +1485,15 @@ def run_validation(hours: int = 48):
         print(f"  Unavailable: {exc}")
 
     try:
+        print_xgb_live_policy_summary(collect_xgb_live_policy_summary(conn, hours))
+    except sqlite3.OperationalError as exc:
+        print("\n── 9. XGB LIVE POLICY ──")
+        print(f"  Unavailable: {exc}")
+
+    try:
         print_yes_watch_summary(collect_yes_watch_summary(conn))
     except sqlite3.OperationalError as exc:
-        print("\n── 9. LIVE YES WATCH ──")
+        print("\n── 10. LIVE YES WATCH ──")
         print(f"  Unavailable: {exc}")
 
     conn.close()

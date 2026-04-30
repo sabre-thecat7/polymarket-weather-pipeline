@@ -236,7 +236,8 @@ def check_story23_validator() -> CheckResult:
     detail_lines = []
     if summary:
         detail_lines.append(
-            "TP: orders_48h={orders} fills_48h={fills} eligible_activated={eligible} ineligible_activated={ineligible}".format(
+            "TP: placement_enabled={placement} orders_48h={orders} fills_48h={fills} eligible_activated={eligible} ineligible_activated={ineligible}".format(
+                placement=summary.get("live_order_placement_enabled", True),
                 orders=summary.get("tp_sell_orders_48h", 0),
                 fills=summary.get("tp_sell_fills_48h", 0),
                 eligible=summary.get("tp_live_open_eligible_activated", 0),
@@ -512,6 +513,7 @@ def check_tp_sell_chain() -> CheckResult:
         eligible_open = sum(1 for row in tp_rows if row[0] in eligible_segments)
         eligible_activated = sum(int(row[1] or 0) for row in tp_rows if row[0] in eligible_segments)
         ineligible_activated = open_activated - eligible_activated
+        live_order_placement_enabled = bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED)
         sell_orders = int(
             conn.execute(
                 """
@@ -564,6 +566,7 @@ def check_tp_sell_chain() -> CheckResult:
         )
 
         details = [
+            f"live_order_placement_enabled={live_order_placement_enabled}",
             f"open_armed={open_armed}",
             f"open_activated={open_activated}",
             f"eligible_open={eligible_open}",
@@ -579,7 +582,12 @@ def check_tp_sell_chain() -> CheckResult:
             details.append(f"tp_yes_audit_examples={', '.join(suspicious_examples)}")
 
         warning_details: list[str] = []
-        if sell_orders == 0 and sell_fills == 0 and eligible_activated > 0:
+        if (
+            live_order_placement_enabled
+            and sell_orders == 0
+            and sell_fills == 0
+            and eligible_activated > 0
+        ):
             warning_details.append(
                 "Live TP SELL chain has eligible activated positions but no recent SELL orders/fills"
             )
@@ -610,6 +618,13 @@ def check_tp_sell_chain() -> CheckResult:
                 "tp_sell_chain",
                 PASS,
                 "No eligible live TP SELL trigger yet; current activated positions are non-eligible segments",
+                *details,
+            )
+        if not live_order_placement_enabled and eligible_activated > 0:
+            return _result(
+                "tp_sell_chain",
+                PASS,
+                "Live TP SELL chain intentionally held by live placement freeze",
                 *details,
             )
         if sell_orders > 0 or sell_fills > 0 or tp_audit_rows:

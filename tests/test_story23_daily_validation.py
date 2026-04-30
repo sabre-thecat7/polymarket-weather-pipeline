@@ -26,6 +26,7 @@ def _base_summary() -> dict:
         "largest_outlier": None,
         "tp_sell_orders_48h": 0,
         "tp_sell_fills_48h": 0,
+        "live_order_placement_enabled": True,
         "tp_live_open_eligible_activated": 0,
         "tp_event_rows_since_base_date": 0,
         "tp_yes_audit_status_counts": {},
@@ -67,6 +68,18 @@ def test_story23_validator_warns_on_missing_exit_event_once_ledger_is_active():
     assert exit_code == WARN
     assert critical == []
     assert any("missing exit-order ledger evidence" in warning for warning in warnings)
+
+
+def test_story23_validator_treats_missing_tp_sells_as_expected_when_live_placement_frozen():
+    summary = _base_summary()
+    summary["live_order_placement_enabled"] = False
+    summary["tp_live_open_eligible_activated"] = 3
+
+    exit_code, critical, warnings = evaluate_story23_summary(summary)
+
+    assert exit_code == PASS
+    assert critical == []
+    assert warnings == []
 
 
 def test_story23_validator_ignores_pre_ledger_missing_exit_event_rows():

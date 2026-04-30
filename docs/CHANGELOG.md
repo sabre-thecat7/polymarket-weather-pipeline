@@ -6,6 +6,29 @@ All notable changes to the Polymarket Weather Trading system.
 
 ## [2026-04-29] — Production Audit, DB-Isolation Hardening, Wallet Edge Review
 
+### NO-only live roster and routing rebalance
+- `v2/config.py`: default live allocations now use the 16-city Apr 29 NO-only roster: Istanbul, Chongqing, Singapore, Taipei, Beijing, Shenzhen, Moscow, Toronto, Shanghai, Tokyo, Chengdu, Chicago, Dallas, Lagos, Guangzhou, and Kuala Lumpur. Ankara, Buenos Aires, Jakarta, and Sao Paulo are removed from the default live roster. Capped XGB D-1 NO additive live routing now defaults on, with env rollback through `V2_XGB_LIVE_PILOT_ENABLED=false`.
+- `v2/oms.py`: live BUY policy now rejects YES BUYs, non-D1 BUYs, all live NO BUYs in the `70-85c` entry band, OLS NO without XGB confirmation, XGB NO while the pilot is disabled, unsupported sources, and probation-city BUYs whose readiness env is not explicitly enabled. Existing SELL/TP exits are outside the BUY-only policy gate.
+- `v2/signal_engine.py`: OMS dispatch now carries `xgb_confirmed` / `xgb_disagree` into live and dry order paths and dedupes same-key live OMS candidates before order creation while preserving dry/shadow signal logging.
+- `scripts/validate_v2_execution.py`: added XGB live policy telemetry by reject reason and price band.
+- `scripts/check_probation_city_readiness.py`: added a split-DB readiness checker for Lagos, Guangzhou, and Kuala Lumpur using the actual `{primary_station}_ERA5` station convention.
+- `scripts/replay_no_only_policy.py`: added the NR-6 exact-policy replay artifact generator for the NO-only D-1 policy.
+
+### NO-only verification
+- Focused impacted suite: `208 passed` with `--no-cov` across V2 SignalEngine, config, OMS, and split-DB ops script tests.
+- Probation readiness checker returned READY for Guangzhou (`ZGGG`), Kuala Lumpur (`WMKK`), and Lagos (`DNMM`); the env gate remains fail-closed until rollout explicitly sets `V2_LIVE_PROBATION_READY_CITIES`.
+- NR-6 replay artifact `reports/no_only_policy_replay_20260429_234246.md`: active live OLS-confirmed plus capped-XGB policy passed (`PF 1.67`, +$1,761.78, 21 dates); the standalone capped XGB D-1 NO sleeve was stronger on PF (`PF 1.88`, +$787.19, 21 dates), while OLS-confirmed fallback remained above gate (`PF 1.58`, +$1,226.88, 11 dates).
+- Runtime rollout caveat: the running live process had not yet picked up the branch policy during local validation; the last-24h DB still showed 53 live YES BUYs and 31 live NO `70-85c` BUYs from old-runtime behavior.
+
+### Production audit follow-up
+- `v2/config.py`: live allocation sum now raises `ValueError` instead of relying on `assert`, so optimized Python cannot skip the live-capital invariant. `V2_LIVE_CITIES` env overrides now fail fast when they parse to an empty set or contain unknown city names.
+- `v2/signal_engine.py`: live OMS same-key dedupe now prefers OLS over additive XGB when both candidates exist, matching the NR-6 replay policy and avoiding accidental XGB-first under-sizing.
+- `scripts/replay_no_only_policy.py`: live-city scoping now binds the city list as JSON through SQLite `json_each(?)`, removing dynamic SQL text while preserving the same replay result.
+- `scripts/story23_daily_validation.py` and `scripts/post_restart_gate.py`: TP SELL-chain validation is now aware of `V2_LIVE_ORDER_PLACEMENT_ENABLED=false`; frozen placement is reported as intentional while suspicious TP SELL audit evidence still warns.
+- Verification after the audit: full suite `1725 passed, 5 skipped`; regression slice passed; e2e slice `11 passed`; `ruff check`, `git diff --check`, Bandit high-severity repo scan, and Bandit medium scan for the new scripts passed.
+- Health/validation after the audit: `scripts.health_check --post-restart` returned `GO`; `scripts.validate_v2_execution --hours 24` returned `VERDICT: PASS`; collector validation returned OK for forecast/station/ensemble/market; `scripts.post_restart_gate` returned `PASS`.
+- DB safety: no database files, schemas, or data migrations were modified by this audit.
+
 ### Audit fixes
 - `models/bayesian_temp.py` and `models/xgboost_temp.py`: explicit `db_path=` now uses that exact SQLite file for model reads and state persistence instead of silently routing through split production DB connections. This keeps tests, backtests, and local model checks isolated from live database state.
 - `models/xgboost_temp.py`: `predict_from_db()` now fails cleanly when no forecasts exist before optional atmospheric-column queries, and older/minimal `nwp_forecasts` schemas are handled by treating missing optional feature columns as `NULL`.

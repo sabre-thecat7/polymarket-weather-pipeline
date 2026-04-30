@@ -261,6 +261,69 @@ class SignalEngine:
         self._reset_cycle_metrics()
         self._ensure_table()
 
+    @staticmethod
+    def _live_oms_candidate_key(
+        city: str, target_date: str, lead_hours: int, signal: dict
+    ) -> tuple[str, str, str, str, int]:
+        return (
+            city,
+            target_date,
+            str(signal.get("bucket") or ""),
+            str(signal.get("side") or "").upper(),
+            int(lead_hours),
+        )
+
+    @staticmethod
+    def _live_oms_candidate_priority(signal: dict) -> int:
+        """Prefer OLS over additive XGB for duplicate live BUY candidates."""
+        signal_source = str(signal.get("signal_source") or "").lower()
+        if signal_source == "ols":
+            return 0
+        if signal_source == "xgb":
+            return 1
+        return 2
+
+    def _dedupe_live_oms_candidates(
+        self, city: str, target_date: str, lead_hours: int, signals: list[dict]
+    ) -> list[tuple[int, dict]]:
+        """Return one live OMS candidate per key, preferring OLS over additive XGB."""
+        dispatch_by_key: dict[tuple[str, str, str, str, int], tuple[int, int, dict]] = {}
+        for signal_index, signal in enumerate(signals):
+            live_key = self._live_oms_candidate_key(city, target_date, lead_hours, signal)
+            priority = self._live_oms_candidate_priority(signal)
+            existing = dispatch_by_key.get(live_key)
+            if existing is not None:
+                self._cycle_metrics["live_oms_duplicate_skip"] = (
+                    self._cycle_metrics.get("live_oms_duplicate_skip", 0) + 1
+                )
+                existing_priority, _, existing_signal = existing
+                if priority < existing_priority:
+                    dispatch_by_key[live_key] = (priority, signal_index, signal)
+                    kept_source = signal.get("signal_source", "")
+                    skipped_source = existing_signal.get("signal_source", "")
+                else:
+                    kept_source = existing_signal.get("signal_source", "")
+                    skipped_source = signal.get("signal_source", "")
+                log.info(
+                    "Skipping duplicate live OMS candidate before OMS: %s %s %s %s lead=%s kept_source=%s skipped_source=%s",
+                    city,
+                    target_date,
+                    signal.get("bucket", ""),
+                    signal.get("side", ""),
+                    lead_hours,
+                    kept_source,
+                    skipped_source,
+                )
+                continue
+            dispatch_by_key[live_key] = (priority, signal_index, signal)
+        return [
+            (signal_index, signal)
+            for _, signal_index, signal in sorted(
+                dispatch_by_key.values(),
+                key=lambda item: item[1],
+            )
+        ]
+
     def _reset_cycle_metrics(self):
         """Reset per-cycle counters for observability."""
         self._cycle_metrics = {
@@ -278,6 +341,7 @@ class SignalEngine:
             "guardrail_divergence_block": 0,
             "guardrail_xgb_disagree_block": 0,
             "edge_15pct_block": 0,
+            "live_oms_duplicate_skip": 0,
             "us_d1_no_shadow": 0,
             "guardrail_fail_open": 0,
             "morning_reval_positions": 0,
@@ -1814,16 +1878,23 @@ class SignalEngine:
                 # Look up token IDs from Redis (fast) with SQLite fallback
                 token_map = await self._lookup_token_ids_redis(city, target_date)
 
-                for i, s in enumerate(signals):
-                    mkt_yes = s["mkt_prob"]
-                    entry_price = mkt_yes if s["side"] == "YES" else (1.0 - mkt_yes)
-                    token_info = token_map.get(s["label"], {})
-                    signal_id = signal_ids[i] if i < len(signal_ids) else None
+                live_signal_iter = enumerate(signals)
+                if getattr(self.oms, "mode", None) == "live":
+                    live_signal_iter = iter(
+                        self._dedupe_live_oms_candidates(city, target_date, lead_hours, signals)
+                    )
+
+                for signal_index, signal in live_signal_iter:
+                    signal_source_for_dispatch = signal.get("signal_source") or signal_source
+                    mkt_yes = signal["mkt_prob"]
+                    entry_price = mkt_yes if signal["side"] == "YES" else (1.0 - mkt_yes)
+                    token_info = token_map.get(signal["label"], {})
+                    signal_id = signal_ids[signal_index] if signal_index < len(signal_ids) else None
 
                     # Look up bid/ask from Redis CLOB prices
                     bid, ask = 0.0, 0.0
                     tok_id = token_info.get(
-                        "clob_token_yes" if s["side"] == "YES" else "clob_token_no"
+                        "clob_token_yes" if signal["side"] == "YES" else "clob_token_no"
                     )
                     if tok_id:
                         price_key = v2cfg.KEY_PRICES.format(token_id=tok_id)
@@ -1845,12 +1916,14 @@ class SignalEngine:
                                 "signal_id": signal_id,
                                 "city": city,
                                 "market_date": target_date,
-                                "bucket": s["bucket"],
-                                "side": s["side"],
+                                "bucket": signal["bucket"],
+                                "side": signal["side"],
                                 "price": entry_price,
-                                "size_usd": s["size_usd"],
-                                "edge": s["edge"],
-                                "signal_source": signal_source,
+                                "size_usd": signal["size_usd"],
+                                "edge": signal["edge"],
+                                "signal_source": signal_source_for_dispatch,
+                                "xgb_confirmed": signal.get("xgb_confirmed"),
+                                "xgb_disagree": signal.get("xgb_disagree"),
                                 "lead_hours": lead_hours,
                                 "local_hour": local_hour,
                                 "hours_to_peak": hours_to_peak,
@@ -1863,7 +1936,12 @@ class SignalEngine:
                             }
                         )
                     except Exception:
-                        log.exception("OMS dispatch failed: %s %s %s", city, s["bucket"], s["side"])
+                        log.exception(
+                            "OMS dispatch failed: %s %s %s",
+                            city,
+                            signal["bucket"],
+                            signal["side"],
+                        )
 
             # ── Parallel dry OMS: shadow simulation alongside live ──
             # Same signals, same filters, same strategy — but simulated fills.
@@ -1903,6 +1981,8 @@ class SignalEngine:
                                 "size_usd": s["size_usd"],
                                 "edge": s["edge"],
                                 "signal_source": signal_source,
+                                "xgb_confirmed": s.get("xgb_confirmed"),
+                                "xgb_disagree": s.get("xgb_disagree"),
                                 "lead_hours": lead_hours,
                                 "local_hour": local_hour,
                                 "hours_to_peak": hours_to_peak,

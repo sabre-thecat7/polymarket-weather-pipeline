@@ -2,7 +2,15 @@ import sqlite3
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from scripts import analyze_conformal, backtester, daily_summary, v2_watchdog, validate_v2_execution
+from scripts import (
+    analyze_conformal,
+    backtester,
+    check_probation_city_readiness,
+    daily_summary,
+    replay_no_only_policy,
+    v2_watchdog,
+    validate_v2_execution,
+)
 from scripts.agents import code_audit, health_ops, integration_test
 from trading import data_api, positions
 
@@ -43,6 +51,12 @@ def _create_xgb_shadow_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+def _create_probation_readiness_tables(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE nwp_forecasts (city TEXT, shortwave_radiation_sum REAL)")
+    conn.execute("CREATE TABLE station_daily (station TEXT, source TEXT)")
+    conn.execute("CREATE TABLE wu_daily (city TEXT)")
+
+
 def _create_yes_watch_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         """CREATE TABLE v2_orders (
@@ -78,6 +92,31 @@ def _create_yes_watch_tables(conn: sqlite3.Connection) -> None:
             mode TEXT,
             created_at TEXT
         )"""
+    )
+
+
+def _replay_row(
+    *,
+    bucket: str,
+    source: str,
+    entry_price: float,
+    xgb_confirmed: int | None = None,
+    xgb_disagree: int | None = None,
+    pnl: float = 10.0,
+) -> replay_no_only_policy.ReplayRow:
+    return replay_no_only_policy.ReplayRow(
+        signal_id=1,
+        city="Istanbul",
+        market_date="2026-04-22",
+        bucket=bucket,
+        side="NO",
+        signal_source=source,
+        entry_price=entry_price,
+        size_usd=10.0,
+        pnl=pnl,
+        won=pnl > 0,
+        xgb_confirmed=xgb_confirmed,
+        xgb_disagree=xgb_disagree,
     )
 
 
@@ -678,6 +717,107 @@ def test_collect_dry_live_segment_gap_groups_segment_reject_reasons(tmp_path):
     ]
 
 
+def test_collect_xgb_live_policy_summary_groups_band_reasons(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        _create_lotto_gap_tables(conn)
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (1, ?, 'Singapore', '2026-04-22', 24, '33°C', 'NO', 'xgb', 0.25)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (2, ?, 'Singapore', '2026-04-22', 24, '34°C', 'NO', 'xgb', 0.40)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_signals VALUES (3, ?, 'Singapore', '2026-04-22', 24, '35°C', 'NO', 'xgb', 0.35)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (10, 1, ?, ?, 'Singapore', '2026-04-22', '33°C', 'NO', 0.75, 'rejected', 'live_no_70_85c_block', NULL, 'live')",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO v2_orders VALUES (11, 2, ?, ?, 'Singapore', '2026-04-22', '34°C', 'NO', 0.60, 'new', NULL, NULL, 'live')",
+            (now, now),
+        )
+        conn.commit()
+
+        with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_CITIES", {"Singapore"}):
+            with patch.object(validate_v2_execution.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36):
+                summary = validate_v2_execution.collect_xgb_live_policy_summary(conn, 24)
+    finally:
+        conn.close()
+
+    rows = {
+        (row["lead_hours"], row["tier"], row["outcome"], row["reason"]): row["count"]
+        for row in summary["rows"]
+    }
+    assert rows[(24, "expensive", "rejected", "live_no_70_85c_block")] == 1
+    assert rows[(24, "mid", "accepted_or_pending", "new")] == 1
+    assert rows[(24, "mid", "emitted_no_live_order", "no_live_order")] == 1
+
+
+def test_probation_city_readiness_uses_primary_station_era5_key(tmp_path):
+    db_path = tmp_path / "weather.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        _create_probation_readiness_tables(conn)
+        conn.executemany(
+            "INSERT INTO nwp_forecasts VALUES ('Lagos', ?)",
+            [(1.0,) for _ in range(1001)],
+        )
+        conn.executemany(
+            "INSERT INTO station_daily VALUES ('DNMM_ERA5', 'era5')",
+            [() for _ in range(20001)],
+        )
+        conn.executemany("INSERT INTO wu_daily VALUES ('Lagos')", [() for _ in range(31)])
+        conn.commit()
+    finally:
+        conn.close()
+
+    def _conn(_tier):
+        test_conn = sqlite3.connect(db_path)
+        test_conn.row_factory = sqlite3.Row
+        return test_conn
+
+    with patch.object(check_probation_city_readiness, "get_conn", side_effect=_conn):
+        rows = check_probation_city_readiness.collect_readiness(["Lagos"])
+
+    assert len(rows) == 1
+    assert rows[0].city == "Lagos"
+    assert rows[0].primary_station == "DNMM"
+    assert rows[0].era5_rows == 20001
+    assert rows[0].atmospheric_pct == 100.0
+    assert rows[0].ready is True
+
+
+def test_probation_city_readiness_main_returns_nonzero_for_incomplete_city(tmp_path, capsys):
+    db_path = tmp_path / "weather.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        _create_probation_readiness_tables(conn)
+        conn.execute("INSERT INTO nwp_forecasts VALUES ('Lagos', NULL)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    def _conn(_tier):
+        test_conn = sqlite3.connect(db_path)
+        test_conn.row_factory = sqlite3.Row
+        return test_conn
+
+    with patch.object(check_probation_city_readiness, "get_conn", side_effect=_conn):
+        exit_code = check_probation_city_readiness.main(["--city", "Lagos"])
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "INCOMPLETE" in captured.out
+
+
 def test_collect_xgb_shadow_coverage_summarizes_leads_and_dedupes_block_keys(tmp_path):
     db_path = tmp_path / "trading.db"
     conn = sqlite3.connect(db_path)
@@ -929,3 +1069,89 @@ def test_collect_yes_watch_summary_reports_live_dry_and_matched_keys(tmp_path):
         "live_positions": 1,
         "dry_positions": 1,
     }
+
+
+def test_replay_no_only_policy_slices_drop_70_85c_and_prefer_ols():
+    ols_mid = _replay_row(
+        bucket="24°C", source="ols", entry_price=0.60, xgb_confirmed=1, xgb_disagree=0
+    )
+    ols_expensive = _replay_row(
+        bucket="25°C", source="ols", entry_price=0.75, xgb_confirmed=1, xgb_disagree=0
+    )
+    ols_missing_confirm = _replay_row(bucket="26°C", source="ols", entry_price=0.60)
+    xgb_same_key = _replay_row(bucket="24°C", source="xgb", entry_price=0.60, pnl=7.0)
+    xgb_expensive = _replay_row(bucket="27°C", source="xgb", entry_price=0.75)
+    xgb_extreme = _replay_row(bucket="28°C", source="xgb", entry_price=0.90, pnl=-5.0)
+
+    slices = replay_no_only_policy.policy_slices(
+        [ols_mid, ols_expensive, ols_missing_confirm, xgb_same_key, xgb_expensive, xgb_extreme]
+    )
+
+    assert slices["ols_confirmed_no_xgb_additive"] == [ols_mid]
+    assert slices["xgb_d1_no_capped_additive"] == [xgb_same_key, xgb_extreme]
+    assert slices["active_live_ols_confirmed_plus_capped_xgb"] == [ols_mid, xgb_extreme]
+
+
+def test_replay_no_only_policy_loads_live_city_scope_with_bound_json(tmp_path):
+    db_path = tmp_path / "trading.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """CREATE TABLE v2_signals (
+                id INTEGER PRIMARY KEY,
+                ts TEXT,
+                city TEXT,
+                market_date TEXT,
+                lead_hours INTEGER,
+                bucket TEXT,
+                side TEXT,
+                signal_source TEXT,
+                mkt_prob REAL,
+                size_usd REAL,
+                xgb_confirmed INTEGER,
+                xgb_disagree INTEGER
+            )"""
+        )
+        conn.execute("CREATE TABLE wu_daily (city TEXT, date TEXT, max_temp REAL)")
+        for idx, city in enumerate(["Istanbul", "NotLive"], start=1):
+            conn.execute(
+                """INSERT INTO v2_signals
+                   (id, ts, city, market_date, lead_hours, bucket, side, signal_source,
+                    mkt_prob, size_usd, xgb_confirmed, xgb_disagree)
+                   VALUES (?, '2026-04-22T12:00:00+00:00', ?, '2026-04-22', 24,
+                           '24°C', 'NO', 'ols', 0.40, 10.0, 1, 0)""",
+                [idx, city],
+            )
+            conn.execute(
+                "INSERT INTO wu_daily VALUES (?, '2026-04-22', 30.0)",
+                [city],
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    def _conn(_tier):
+        return sqlite3.connect(db_path)
+
+    with (
+        patch.object(replay_no_only_policy, "get_conn", side_effect=_conn),
+        patch.object(replay_no_only_policy.v2cfg, "V2_LIVE_ALLOCATIONS", {"Istanbul": 1.0}),
+    ):
+        rows = replay_no_only_policy.load_resolved_no_rows("2026-04-07")
+
+    assert [row.city for row in rows] == ["Istanbul"]
+
+
+def test_replay_no_only_policy_summary_reports_pf_and_roi():
+    rows = [
+        _replay_row(bucket="24°C", source="ols", entry_price=0.60, pnl=15.0),
+        _replay_row(bucket="25°C", source="ols", entry_price=0.60, pnl=-5.0),
+    ]
+
+    summary = replay_no_only_policy.summarize(rows)
+
+    assert summary["n"] == 2
+    assert summary["resolved_dates"] == 1
+    assert summary["profit_factor"] == 3.0
+    assert summary["pnl"] == 10.0
+    assert summary["roi"] == 0.5

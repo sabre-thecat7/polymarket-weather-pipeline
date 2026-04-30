@@ -1,11 +1,27 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 LIVE. 15 INTL cities. D-1 primary, D-0/D-2 shadow. XGB remains shadow-only across D-0/D-1/D-2 and is monitored through the execution validator's XGB shadow coverage report plus `/api/ops-xgb-shadow`. Running max guard remains SHADOW-only (Pillar 1).
+> **Status**: V2 LIVE. 16-city default live roster. New live BUYs are D-1 NO only; D-0/D-2 and YES BUYs remain shadow/audit only. XGB D-1 NO additive live routing is enabled by default with multiplier/max-size caps; D-0/D-2 XGB remain shadow/audit. Running max guard remains SHADOW-only (Pillar 1).
 > Brier-optimal sigma (Layer 1) + isotonic calibration (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17. As of 2026-04-21, trainer persistence is side-aware and post-epoch-scoped, but the live apply path intentionally loads pooled isotonic rows only until side-aware application semantics are rebuilt.
 > Tracked TP sells are live only for INTL `yes_lotto` and `yes_edge_5_plus`; NO TP is disabled and US TP remains shadow-only.
-> **Last updated**: 2026-04-28
+> **Last updated**: 2026-04-29
 
 Apr 28 CLOB V2 cutover status: V2 live placement is guarded by `V2_LIVE_ORDER_PLACEMENT_ENABLED`, defaulting false. Tiny-live windows can also be bounded with `V2_TINY_LIVE_MAX_ORDERS` and `V2_TINY_LIVE_MAX_NOTIONAL_USD`. The active Exchange adapter uses `py-clob-client-v2` via `v2.clob_client`, derives V2 API keys with `create_or_derive_api_key()`, posts V2 GTC limit orders only, cancels with `OrderPayload(orderID=...)`, reads open orders with `get_open_orders()`, and normalizes CLOB responses back to the existing OMS `orderID` shape. Market metadata comes from CLOB V2 `get_clob_market_info(condition_id)` and weather order ticks fall back to 0.01 when metadata is unavailable. Wallet balance checks use pUSD collateral, 6 decimals.
+
+Apr 29 NO-only routing status: live BUY policy is enforced in OMS after signal logging and before exchange placement. YES BUYs reject with `yes_live_buy_disabled`; non-D1 BUYs reject with `live_buy_not_d1`; all live NO BUYs reject the `70-85c` entry band with `live_no_70_85c_block`; OLS D-1 NO requires same-key XGB confirmation; XGB D-1 NO routes as an additive capped sleeve when `V2_XGB_LIVE_PILOT_ENABLED=true`, which is the default. XGB live size is bounded by `V2_XGB_LIVE_SIZE_MULTIPLIER` and `V2_XGB_LIVE_MAX_SIZE_USD`. Lagos, Guangzhou, and Kuala Lumpur are capped probation roster cities and remain fail-closed until `V2_LIVE_PROBATION_READY_CITIES` explicitly lists them, even though the Apr 29 readiness checker reports all three READY. NR-6 local replay passes the PF >= 1.5 gate, and the approved Apr 29 restart/first-cycle watch showed 0 accepted or filled YES, non-D1, or NO `70-85c` live BUYs. Capped-XGB runtime observation and the 3-day watch remain active.
+
+## Current Strategy Snapshot - 2026-04-29
+
+| Area | Current Posture |
+|---|---|
+| Live entry side | New BUYs are NO-only. |
+| Live lead | D-1 only. D-0/D-2 stay shadow/audit. |
+| OLS live rule | Route when same-key XGB confirms NO and does not disagree. |
+| XGB live rule | Additive D-1 NO sleeve is on by default, multiplied and capped. |
+| Price filter | All live NO BUYs reject the `70-85c` entry band. |
+| YES handling | New YES BUYs are blocked; YES shadows and existing YES exits remain. |
+| City roster | 16-city NO roster; Ankara, Buenos Aires, Jakarta, and Sao Paulo removed. |
+| Probation cities | Lagos, Guangzhou, and Kuala Lumpur are 2% capped and env-gated. |
+| Rollout state | Restart complete and first-cycle policy watch passed; capped-XGB runtime observation and 3-day monitoring remain active. |
 
 ---
 

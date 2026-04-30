@@ -7,6 +7,7 @@ Use this workflow to answer three questions on a recurring basis:
 1. Is XGB shadow actually present on D-0, D-1, and D-2?
 2. On resolved post-epoch data, does XGB beat OLS on the same keys?
 3. Does XGB add profitable new keys on top of the OLS baseline?
+4. Is the D-1 NO capped additive XGB live sleeve behaving within size, reject, and PF expectations?
 
 ## Cadence And Next Run
 
@@ -15,6 +16,7 @@ Treat this as the living schedule for the XGB recurring loop. When a run is comp
 | Analytic | Frequency | Last run | Next run | Command / Input | Why it matters |
 | --- | --- | --- | --- | --- | --- |
 | XGB shadow coverage + `ScopeErr` drift check | Daily | 2026-04-23 | 2026-04-24 | `python -m scripts.validate_v2_execution --hours 168` or dashboard `/api/ops-xgb-shadow` | Confirms D-0/D-1/D-2 shadow is present and catches fresh scope drift before economics are interpreted. |
+| XGB capped-live D-1 NO watch | Daily after rollout | 2026-04-29 | First post-restart cycle | `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.reconcile_live --fills`, and dashboard live orders/rejects | Confirms capped XGB D-1 NO is additive live, not oversized, not in `70-85c`, and reconciles cleanly against CLOB. |
 | Fresh post-restart scope validation | Event-driven after every restart/reset | 2026-04-23 | Next service restart/reset | Fresh `v2_signal_blocks` slice plus `python -m scripts.health_check --post-restart`, `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.validate_v2_collectors --hours 48 --check`, and `python -m scripts.post_restart_gate` | Separates a real live-runtime regression from historical long-lookback residue. |
 | All-lead OLS vs XGB artifact refresh | Weekly | 2026-04-23 | 2026-04-30 | `python -m scripts.analyze_xgb_ols_definitive --min-market-date 2026-04-07 --leads D-0,D-1,D-2 --shadow-hours 168 --output-dir reports` | Refreshes the stamped artifact with the newest resolved sample and current shadow snapshot. |
 | Matched-key, additive-only, and Brier review | Weekly | 2026-04-23 | 2026-04-30 | Latest `reports/xgb_ols_post_epoch_*.md` artifact | Answers whether XGB beats OLS on the same keys, adds profitable new keys, or improves calibration enough to change governance. |
@@ -25,7 +27,8 @@ Treat this as the living schedule for the XGB recurring loop. When a run is comp
 1. Run `python -m scripts.validate_v2_execution --hours 168` or use the dashboard System Health XGB Shadow Coverage panel.
 2. Check `ScopeErr` first. `ScopeErr > 0` means non-D1 `xgb_disagree` rows are being logged as active blocks. Treat that as stale or mis-scoped runtime and restart V2 before using XGB coverage data for governance.
 3. Check `Coverage`, `missing_shadow_keys`, and `xgb_confirmed` / `xgb_disagree` counts by lead.
-4. After a restart or scope fix, confirm with a short post-restart slice before escalating long-lookback `ScopeErr`. A 7-day or 24h window can retain historical pre-fix rows even when the fresh runtime is clean.
+4. For live D-1 NO, check XGB accepted/rejected counts, `xgb_live_pilot_disabled`, `live_no_70_85c_block`, and realized XGB notional against `V2_XGB_LIVE_SIZE_MULTIPLIER` / `V2_XGB_LIVE_MAX_SIZE_USD`.
+5. After a restart or scope fix, confirm with a short post-restart slice before escalating long-lookback `ScopeErr`. A 7-day or 24h window can retain historical pre-fix rows even when the fresh runtime is clean.
 
 ## Recurring Analysis Command
 
@@ -65,6 +68,16 @@ Source artifact: `reports/xgb_ols_post_epoch_20260423_043217.md`
 6. D-1 XGB additive-only keys are negative: 1,093 keys, PF 0.89, P&L -$11.9.
 7. Combined all-lead `OLS + XGB additive` underperforms OLS alone: +$57.2 vs +$69.1.
 
-## Current Conclusion
+## Current Apr 29 Live Decision
 
-Keep OLS as the primary model. Keep XGB in shadow. Use the daily coverage check to make sure D-0/D-2 shadow is still firing, but do not claim additive value outside D-1 until those leads have resolved sample.
+Source artifact: `reports/no_only_policy_replay_20260429_234246.md`
+
+1. Active live strategy is OLS-confirmed D-1 NO plus capped additive XGB D-1 NO.
+2. Active combined strategy cleared the go-live gate: 462 rows, 21 resolved dates, PF 1.67, ROI 15.7%.
+3. Standalone capped XGB D-1 NO sleeve was the highest PF live sleeve: 438 rows, 21 resolved dates, PF 1.88, ROI 18.1%.
+4. Keep D-0 and D-2 XGB in shadow until those leads have decision-grade resolved sample.
+5. If XGB live behavior violates size, price-band, or reconcile expectations, disable additive XGB with `V2_XGB_LIVE_PILOT_ENABLED=false` and keep OLS-confirmed NO live as rollback.
+
+## Previous Apr 23 Conclusion
+
+At the Apr 23 review, OLS remained primary and XGB stayed shadow. That conclusion is superseded for D-1 NO by the Apr 29 capped additive live decision above; it still applies to D-0 and D-2 until those leads have decision-grade resolved sample.

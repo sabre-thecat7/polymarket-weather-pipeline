@@ -2,6 +2,8 @@ import importlib
 
 import pytest
 
+import config as root_config
+
 
 def _reload_v2_config():
     import v2.config as cfg
@@ -14,25 +16,56 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
 
     cfg = _reload_v2_config()
 
-    # Apr 26: rebalance live cities with a dry D-1 NO lens. Buenos Aires joins
-    # after clearing the NO sample check, and NO-heavy leaders are boosted.
+    # Apr 29 NR-1: NO-only D-1 roster from the same-key OLS/XGB review.
     expected = {
-        "Chongqing": 0.17,
-        "Jakarta": 0.16,
-        "Singapore": 0.14,
-        "Shanghai": 0.12,
-        "Toronto": 0.09,
-        "Istanbul": 0.07,
-        "Sao Paulo": 0.06,
+        "Istanbul": 0.12,
+        "Chongqing": 0.11,
+        "Singapore": 0.10,
+        "Taipei": 0.08,
+        "Beijing": 0.08,
+        "Shenzhen": 0.07,
+        "Moscow": 0.07,
+        "Toronto": 0.06,
+        "Shanghai": 0.06,
+        "Tokyo": 0.06,
         "Chengdu": 0.05,
-        "Buenos Aires": 0.05,
-        "Taipei": 0.04,
-        "Ankara": 0.03,
-        "Shenzhen": 0.02,
+        "Chicago": 0.04,
+        "Dallas": 0.04,
+        "Lagos": 0.02,
+        "Guangzhou": 0.02,
+        "Kuala Lumpur": 0.02,
     }
+    removed = {"Ankara", "Buenos Aires", "Jakarta", "Sao Paulo"}
+
     assert cfg.V2_LIVE_CITIES == set(expected)
     assert cfg.V2_LIVE_ALLOCATIONS == expected
     assert sum(cfg.V2_LIVE_ALLOCATIONS.values()) == pytest.approx(1.0)
+    assert not (removed & set(cfg.V2_LIVE_ALLOCATIONS))
+    assert set(cfg.V2_LIVE_ALLOCATIONS) <= set(root_config.CITIES)
+
+
+def test_probation_live_cities_are_capped(monkeypatch):
+    monkeypatch.delenv("V2_LIVE_CITIES", raising=False)
+    monkeypatch.delenv("V2_LIVE_PROBATION_READY_CITIES", raising=False)
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_LIVE_PROBATION_CITIES == {"Lagos", "Guangzhou", "Kuala Lumpur"}
+    assert cfg.V2_LIVE_PROBATION_CITIES <= cfg.V2_LIVE_CITIES
+    assert cfg.V2_LIVE_PROBATION_READY_CITIES == set()
+    for city in cfg.V2_LIVE_PROBATION_CITIES:
+        assert cfg.V2_LIVE_ALLOCATIONS[city] <= cfg.V2_LIVE_PROBATION_MAX_ALLOCATION + 1e-12
+
+
+def test_probation_ready_cities_must_be_explicit_probation_members(monkeypatch):
+    monkeypatch.setenv("V2_LIVE_PROBATION_READY_CITIES", "Lagos,Chicago")
+
+    with pytest.raises(ValueError, match="non-probation cities"):
+        _reload_v2_config()
+
+    monkeypatch.setenv("V2_LIVE_PROBATION_READY_CITIES", "Lagos,Guangzhou")
+    cfg = _reload_v2_config()
+    assert cfg.V2_LIVE_PROBATION_READY_CITIES == {"Lagos", "Guangzhou"}
 
 
 def test_live_city_env_override_uses_equal_weights(monkeypatch):
@@ -45,6 +78,46 @@ def test_live_city_env_override_uses_equal_weights(monkeypatch):
         "Taipei": pytest.approx(0.5),
         "Istanbul": pytest.approx(0.5),
     }
+
+
+def test_live_city_env_override_rejects_empty_or_unknown_city(monkeypatch):
+    monkeypatch.setenv("V2_LIVE_CITIES", " , ")
+
+    with pytest.raises(ValueError, match="empty city set"):
+        _reload_v2_config()
+
+    monkeypatch.setenv("V2_LIVE_CITIES", "Taipei,Atlantis")
+    with pytest.raises(ValueError, match="unknown cities"):
+        _reload_v2_config()
+
+    monkeypatch.delenv("V2_LIVE_CITIES", raising=False)
+    _reload_v2_config()
+
+
+def test_xgb_live_pilot_config_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv("V2_XGB_LIVE_PILOT_ENABLED", raising=False)
+    monkeypatch.setenv("V2_XGB_LIVE_SIZE_MULTIPLIER", "0.4")
+    monkeypatch.setenv("V2_XGB_LIVE_MAX_SIZE_USD", "6.5")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_XGB_LIVE_PILOT_ENABLED is True
+    assert cfg.V2_XGB_LIVE_SIZE_MULTIPLIER == pytest.approx(0.4)
+    assert cfg.V2_XGB_LIVE_MAX_SIZE_USD == pytest.approx(6.5)
+
+    monkeypatch.setenv("V2_XGB_LIVE_PILOT_ENABLED", "false")
+    cfg = _reload_v2_config()
+    assert cfg.V2_XGB_LIVE_PILOT_ENABLED is False
+
+
+def test_xgb_live_pilot_invalid_sizing_config_fails_import(monkeypatch):
+    monkeypatch.setenv("V2_XGB_LIVE_MAX_SIZE_USD", "-1")
+
+    with pytest.raises(ValueError, match="V2_XGB_LIVE_MAX_SIZE_USD"):
+        _reload_v2_config()
+
+    monkeypatch.delenv("V2_XGB_LIVE_MAX_SIZE_USD", raising=False)
+    _reload_v2_config()
 
 
 def test_story14_guardrail_config_defaults_and_overrides(monkeypatch):

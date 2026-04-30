@@ -264,6 +264,73 @@ class OMS:
             return False, f"{v2cfg.V2_TINY_LIVE_REJECT_REASON}:notional"
         return True, None
 
+    def _live_buy_policy_reject_reason(self, signal: dict) -> str | None:
+        """Return a live BUY policy reject reason, or None when the signal may continue."""
+        if self.mode != "live":
+            return None
+        order_action = str(signal.get("order_action", "BUY") or "BUY").upper()
+        if order_action != "BUY":
+            return None
+
+        side = str(signal.get("side") or "").upper()
+        if side not in {"YES", "NO"}:
+            return v2cfg.V2_LIVE_BUY_INVALID_SIDE_REJECT_REASON
+        if side == "YES":
+            return v2cfg.V2_YES_LIVE_BUY_DISABLED_REJECT_REASON
+
+        try:
+            lead_hours = int(signal.get("lead_hours"))
+        except (TypeError, ValueError):
+            return v2cfg.V2_LIVE_BUY_NOT_D1_REJECT_REASON
+        if lead_hours != 24:
+            return v2cfg.V2_LIVE_BUY_NOT_D1_REJECT_REASON
+
+        city = str(signal.get("city") or "")
+        if (
+            city in v2cfg.V2_LIVE_PROBATION_CITIES
+            and city not in v2cfg.V2_LIVE_PROBATION_READY_CITIES
+        ):
+            return v2cfg.V2_LIVE_PROBATION_READINESS_REJECT_REASON
+
+        try:
+            price = float(signal.get("price"))
+        except (TypeError, ValueError):
+            price = None
+        if price is not None and 0.70 <= price < 0.85:
+            return v2cfg.V2_LIVE_NO_70_85C_REJECT_REASON
+
+        signal_source = str(signal.get("signal_source", "ols") or "ols").lower()
+        if signal_source == "ols":
+            xgb_confirmed = int(signal.get("xgb_confirmed") or 0) == 1
+            xgb_disagree = int(signal.get("xgb_disagree") or 0) == 1
+            if not xgb_confirmed or xgb_disagree:
+                return v2cfg.V2_OLS_XGB_CONFIRMATION_REJECT_REASON
+            return None
+
+        if signal_source == "xgb":
+            if not v2cfg.V2_XGB_LIVE_PILOT_ENABLED:
+                return v2cfg.V2_XGB_LIVE_PILOT_REJECT_REASON
+            try:
+                price = float(signal.get("price"))
+            except (TypeError, ValueError):
+                return v2cfg.V2_XGB_MISSING_PRICE_REJECT_REASON
+            if 0.70 <= price < 0.85:
+                return v2cfg.V2_XGB_NO_70_85C_REJECT_REASON
+            return None
+
+        return v2cfg.V2_LIVE_BUY_UNSUPPORTED_SOURCE_REJECT_REASON
+
+    def _apply_xgb_live_sizing_controls(self, signal: dict, size: float) -> float:
+        """Apply XGB-only live pilot sizing without changing shadow/dry sizing."""
+        if self.mode != "live":
+            return size
+        order_action = str(signal.get("order_action", "BUY") or "BUY").upper()
+        signal_source = str(signal.get("signal_source", "ols") or "ols").lower()
+        if order_action != "BUY" or signal_source != "xgb":
+            return size
+        adjusted = float(size or 0.0) * v2cfg.V2_XGB_LIVE_SIZE_MULTIPLIER
+        return round(min(adjusted, v2cfg.V2_XGB_LIVE_MAX_SIZE_USD), 2)
+
     def _is_trade_enabled(self, city: str) -> tuple[bool, str | None]:
         """Check if trading is enabled for this city (dashboard toggle).
 
@@ -591,6 +658,27 @@ class OMS:
         if self.mode == "live":
             if v2cfg.V2_LIVE_CITIES and city not in v2cfg.V2_LIVE_CITIES:
                 return None  # Not in live whitelist — skip silently (dry mode still processes)
+            policy_reject_reason = self._live_buy_policy_reject_reason(signal)
+            if policy_reject_reason:
+                log.warning(
+                    "OMS live BUY policy reject: %s %s %s source=%s lead=%s (%s)",
+                    signal.get("city", ""),
+                    signal.get("bucket", ""),
+                    signal.get("side", ""),
+                    signal.get("signal_source", ""),
+                    signal.get("lead_hours", ""),
+                    policy_reject_reason,
+                )
+                reject_order = self._build_rejected_order(
+                    signal,
+                    now=now,
+                    size_usd=size,
+                    shares=0,
+                    reject_reason=policy_reject_reason,
+                    price=entry_price,
+                )
+                await asyncio.to_thread(self._insert_order, reject_order)
+                return None
             if lead_hours > v2cfg.V2_LIVE_MAX_LEAD_HOURS:
                 return None  # Beyond live lead limit
             if not self._live_order_placement_enabled():
@@ -641,6 +729,7 @@ class OMS:
         # Per-position size cap: 8% of bankroll (match V1 executor.py:437)
         from v2.bankroll import effective_bankroll
 
+        size = self._apply_xgb_live_sizing_controls(signal, size)
         max_position = effective_bankroll(mode=self.mode) * 0.08
         if size > max_position:
             size = round(max_position, 2)

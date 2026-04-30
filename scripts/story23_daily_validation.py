@@ -126,6 +126,7 @@ def collect_story23_summary(base_date: str | None = None) -> dict:
         "weather_db": DB_PATHS["weather"],
         "live_cities": live_cities,
         "live_max_lead_hours": live_max_lead_hours,
+        "live_order_placement_enabled": bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED),
         "remove_after": "Remove after Story 23 validation closes.",
     }
 
@@ -404,6 +405,7 @@ def evaluate_story23_summary(summary: dict) -> tuple[int, list[str], list[str]]:
 
     tp_orders = summary.get("tp_sell_orders_48h", 0)
     tp_fills = summary.get("tp_sell_fills_48h", 0)
+    live_order_placement_enabled = bool(summary.get("live_order_placement_enabled", True))
     tp_eligible_activated = summary.get("tp_live_open_eligible_activated", 0)
     tp_event_rows = summary.get("tp_event_rows_since_base_date", 0)
     tp_audit_counts = summary.get("tp_yes_audit_status_counts", {})
@@ -417,9 +419,10 @@ def evaluate_story23_summary(summary: dict) -> tuple[int, list[str], list[str]]:
     )
     if tp_orders == 0 and tp_fills == 0:
         if tp_eligible_activated > 0:
-            warnings.append(
-                f"{tp_eligible_activated} live TP-eligible positions have tp_activated=1 but no live TP SELL orders/fills in the last 48h"
-            )
+            if live_order_placement_enabled:
+                warnings.append(
+                    f"{tp_eligible_activated} live TP-eligible positions have tp_activated=1 but no live TP SELL orders/fills in the last 48h"
+                )
     elif tp_orders > 0 and tp_fills == 0:
         warnings.append("Live TP SELL orders exist in the last 48h but none have filled yet")
     if tp_missing_config > 0:

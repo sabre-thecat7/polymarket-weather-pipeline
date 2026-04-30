@@ -1,3 +1,324 @@
+# Phase: NO-Only Live Roster + D-1 Routing Rebalance
+Mode: tight
+Started: 2026-04-29
+Last updated: 2026-04-29
+Status: Implementation in progress on branch `feat/no-only-roster-routing-plan`. NR-1 through NR-5 are implemented and focused tests pass; NR-6 replay and focused tests are complete, active live policy is OLS-confirmed D-1 NO plus capped additive XGB D-1 NO, and the Apr 29 approved restart/first-cycle policy watch is complete with no accepted or filled YES, non-D1, or NO `70-85c` live BUYs. Capped-XGB order observation and the 3-day watch remain active. This phase converts live BUY routing to NO-only D-1, disables new live YES BUYs while preserving YES shadow telemetry and existing YES exits, rebalances the live roster around post-epoch NO edge, and onboards Lagos, Guangzhou, and Kuala Lumpur as capped probation cities behind an explicit readiness env gate.
+
+Analytics basis:
+- Current live-city D-1 NO post-epoch target policy (`OLS confirmed + XGB all, drop 70-85c`) scored PF 1.70, ROI/$ 15.1%, daily Sharpe 0.88 across 415 rows / 21 dates.
+- All-city broad NO routing diluted edge to PF 1.15, so expansion is selective, not all-city.
+- Strong shadow additions: Beijing, Moscow, Tokyo, Chicago, Dallas.
+- Thin probation additions: Lagos, Guangzhou, Kuala Lumpur.
+- Keep Chengdu by operator decision despite being just below PF 1.5 in the latest target-policy city slice.
+
+Target live roster and starting allocations:
+
+| City | Allocation | Status |
+|---|---:|---|
+| Istanbul | 12% | keep / top NO performer |
+| Chongqing | 11% | keep / top NO performer |
+| Singapore | 10% | keep / top NO performer |
+| Taipei | 8% | keep / target-policy pass |
+| Beijing | 8% | add / shadow pass |
+| Shenzhen | 7% | keep / target-policy pass |
+| Moscow | 7% | add / shadow pass |
+| Toronto | 6% | keep / target-policy pass |
+| Shanghai | 6% | keep / target-policy pass |
+| Tokyo | 6% | add / shadow pass |
+| Chengdu | 5% | keep by operator decision |
+| Chicago | 4% | add / shadow pass |
+| Dallas | 4% | add / shadow pass |
+| Lagos | 2% | add / probation, thin sample |
+| Guangzhou | 2% | add / probation, thin sample |
+| Kuala Lumpur | 2% | add / probation, thin sample |
+
+Cities to remove from the default live roster: Ankara, Buenos Aires, Jakarta, Sao Paulo.
+
+Routing target:
+- New live BUYs are D-1 NO only.
+- OLS D-1 NO routes live only when XGB confirms NO for the same city/date/bucket.
+- XGB D-1 NO routes as a capped additive live sleeve by default.
+- D-1 NO live BUY candidates may route only outside the NO `70-85c` price band.
+- New live YES BUYs are blocked; YES signals remain shadow-logged for core/lotto review.
+- Existing YES positions keep tracked SELL / TP exit eligibility.
+- Overlapping OLS/XGB live candidates for the same city/date/bucket are deduped so the system cannot double-buy.
+
+---
+
+## Story NR-1: Rebalance Live NO Roster
+Status: done
+
+As the operator, I want the default live city roster and allocations updated to the NO-edge target set so that live capital is concentrated in cities that passed the post-epoch NO policy review.
+
+Acceptance criteria:
+- [x] `v2/config.py` default live allocations use the 16-city roster above.
+- [x] Ankara, Buenos Aires, Jakarta, and Sao Paulo are removed from default live allocations.
+- [x] Beijing, Moscow, Tokyo, Chicago, Dallas, Lagos, Guangzhou, and Kuala Lumpur are added to default live allocations.
+- [x] Chengdu remains in the live roster.
+- [x] Allocations sum exactly to 1.0 and fail fast if they drift.
+- [x] Env override behavior for `V2_LIVE_CITIES` remains unchanged.
+- [x] Roster comments document the Apr 29 NO-only evidence basis and probation status for Lagos, Guangzhou, and Kuala Lumpur.
+
+Error handling:
+- Allocation sum mismatch raises at import, as today.
+- Unknown city names in the default roster are caught by an explicit validation test or startup sanity check before live routing.
+- Probation cities with incomplete readiness checks are capped or disabled by policy until readiness passes; they must not silently route full-size live orders.
+
+### Chunks:
+- [x] Chunk 1: Update default live allocations and roster comments — verified by import/allocation sanity check.
+- [x] Chunk 2: Add or extend config tests for allocation sum, roster membership, and env override behavior — verified by `tests/test_v2_config.py`.
+- [x] Chunk 3: Add probation-city readiness guard or explicit TODO hook if readiness cannot be enforced in config alone — verified by probation cap config test.
+
+E2e tests: not applicable for config-only roster change; focused config regression passed.
+Docs updated: yes (`docs/STORIES.md`, `docs/TODO.md`, `docs/ARCHITECTURE_V2.md`)
+
+Validation:
+- `tests/test_v2_config.py -q --no-cov`: 8 passed.
+- `tests/test_v2_config.py -q`: assertions passed, but repo-wide coverage gate failed because the focused slice covered 0.80% against the 25% threshold.
+- Editor diagnostics clean for `v2/config.py` and `tests/test_v2_config.py`.
+- Import sanity: allocation sum 1.0, 16 live cities, probation cities capped at 2%.
+- `git diff --check`: passed.
+
+---
+
+## Story NR-2: Disable New Live YES BUYs, Preserve YES Shadow And Exits
+Status: done
+
+As the trading system, I want new live YES BUYs blocked while YES signals continue to be logged in shadow so that weak live YES execution stops without losing data for future YES core/lotto analysis.
+
+Acceptance criteria:
+- [x] New live YES BUY signals are rejected before CLOB posting.
+- [x] YES signal rows continue to be written for shadow analysis, including core and lotto bands.
+- [x] Existing YES positions retain tracked SELL / TP exit eligibility.
+- [x] Rejection rows include `yes_live_buy_disabled`.
+- [x] Dry mode can still emit YES telemetry for analysis without creating live BUYs.
+- [x] Validator telemetry can distinguish YES disabled policy rejects from OMS or CLOB failures through order reject reasons.
+
+Error handling:
+- A YES BUY that reaches OMS in live mode is rejected fail-closed with a WARNING and persisted reject reason.
+- YES SELL / TP exits must not inherit the BUY block; tests cover this explicitly.
+- Missing side or malformed signal side is rejected with a clear reason instead of falling through to live placement.
+
+### Chunks:
+- [x] Chunk 1: Locate the correct live BUY gate in signal dispatch / OMS and add a side-specific YES BUY block.
+- [x] Chunk 2: Preserve shadow signal logging and existing YES exit path behavior.
+- [x] Chunk 3: Add focused tests for YES BUY reject and preserve existing tracked SELL coverage.
+
+E2e tests: full live e2e deferred to NR-6 capped rollout; focused OMS regression passed.
+Docs updated: yes (`docs/STORIES.md`, `docs/TODO.md`, `docs/ARCHITECTURE_V2.md`, `docs/CHANGELOG.md`)
+
+Validation:
+- `tests/test_oms.py`: live YES BUY reject covered by `yes_live_buy_disabled`; tracked SELL tests still pass.
+- Focused impacted suite: 93 passed with `--no-cov`.
+
+---
+
+## Story NR-3: Enforce D-1 NO-Only Live Routing
+Status: done
+
+As the live signal router, I want live BUYs limited to D-1 NO candidates that satisfy the approved OLS/XGB rules so that the live book matches the PF >= 1.5 policy tested in the post-epoch replay.
+
+Acceptance criteria:
+- [x] Live BUY routing accepts only `lead_hours == 24`.
+- [x] Live BUY routing accepts only `side == NO`.
+- [x] OLS D-1 NO requires same-key XGB NO confirmation (`xgb_confirmed=1`, `xgb_disagree=0`, or equivalent resolved same-key lookup).
+- [x] OLS D-1 NO with XGB missing fails closed for live BUYs.
+- [x] D-1 NO can route live only if NO entry price is outside the `70-85c` band.
+- [x] D-1 NO in `70-85c` is rejected with a specific reason.
+- [x] OLS/XGB overlap for the same city/date/bucket is deduped before live order creation.
+- [x] Dry/shadow ledgers still record rejected or non-routed candidates for ongoing analysis.
+
+Error handling:
+- Missing XGB confirmation data for OLS NO produces a policy reject, not a fail-open live BUY.
+- Missing price for XGB band classification produces a policy reject with a diagnostic reason.
+- Duplicate same-key OLS/XGB candidates produce exactly one live BUY candidate; duplicates are logged for audit.
+- Unexpected lead/side/model values are rejected with clear reason codes.
+
+### Chunks:
+- [x] Chunk 1: Add explicit D-1 and NO-only live BUY gates.
+- [x] Chunk 2: Implement OLS NO XGB-confirmation requirement with fail-closed behavior.
+- [x] Chunk 3: Implement live NO `70-85c` exclusion and reason-code telemetry.
+- [x] Chunk 4: Add same-key OLS/XGB live deduping before OMS order creation.
+- [x] Chunk 5: Add focused tests for each accept/reject path.
+
+E2e tests: full live e2e deferred to NR-6 capped rollout; focused OMS and signal-engine regressions passed.
+Docs updated: yes (`docs/STORIES.md`, `docs/TODO.md`, `docs/ARCHITECTURE_V2.md`, `docs/CHANGELOG.md`)
+
+Validation:
+- OMS policy tests cover non-D1, YES, OLS missing confirmation, live NO `70-85c`, unsupported live source behavior, and probation readiness blocking.
+- Signal-engine test covers pre-OMS same-key OLS/XGB dedup by city/date/bucket/side/lead while leaving dry/shadow paths untouched.
+- Focused impacted suite: 93 passed with `--no-cov`.
+
+---
+
+## Story NR-4: Add XGB NO Pilot Controls And Sizing Cap
+Status: done
+
+As the risk manager, I want XGB-only D-1 NO live routing enabled with explicit rollback toggles and sizing caps so that XGB can add edge without inheriting oversized shadow notional or feature-lineage risk.
+
+Acceptance criteria:
+- [x] XGB live BUY routing is enabled by default for D-1 NO and can be disabled with an explicit config toggle.
+- [x] XGB-only live size can be capped or multiplied independently of OLS sizing.
+- [x] XGB logged shadow sizing remains available for analysis but does not automatically become live size.
+- [x] XGB feature-lineage caveat is documented in routing comments and rollout docs.
+- [x] Validator output can report XGB accepted/rejected counts by reason and band.
+
+Error handling:
+- If XGB pilot toggle is turned off for rollback, XGB live BUY candidates are rejected with `xgb_live_pilot_disabled`.
+- If size cap config is invalid, startup fails or falls back to a safe zero-live-size state with ERROR logging.
+- If XGB feature or lineage metadata is missing, live routing warns and follows the configured pilot policy rather than silently sizing full.
+
+### Chunks:
+- [x] Chunk 1: Add XGB pilot config and size cap/multiplier.
+- [x] Chunk 2: Wire XGB sizing cap into live BUY sizing without changing shadow sizing.
+- [x] Chunk 3: Add validator/reporting counters for XGB policy accept/reject reasons.
+- [x] Chunk 4: Add tests for toggle off, cap applied, and invalid cap handling.
+
+E2e tests: full live e2e deferred to NR-6 capped rollout; focused config/OMS/validator regressions passed.
+Docs updated: yes (`docs/STORIES.md`, `docs/TODO.md`, `docs/ARCHITECTURE_V2.md`, `docs/CHANGELOG.md`)
+
+Validation:
+- `V2_XGB_LIVE_PILOT_ENABLED` defaults true for the capped additive D-1 NO sleeve.
+- `V2_XGB_LIVE_SIZE_MULTIPLIER` and `V2_XGB_LIVE_MAX_SIZE_USD` are strict parsed and fail startup on invalid negative values.
+- Validator section 9 reports XGB live policy activity by reason and price band.
+- Focused impacted suite: 93 passed with `--no-cov`.
+
+---
+
+## Story NR-5: Onboard Lagos, Guangzhou, And Kuala Lumpur Safely
+Status: done
+
+As the data pipeline, I want Lagos, Guangzhou, and Kuala Lumpur onboarded through the full new-market readiness checklist so that probation live allocations cannot route on incomplete forecasts, WU labels, ERA5 climatology, or XGB atmospheric features.
+
+Acceptance criteria:
+- [x] Each city is confirmed in market snapshots and base config before live routing.
+- [x] Each city has configured Open-Meteo NWP rows above the readiness threshold.
+- [x] Each city has WU daily backfill sufficient for resolver-aligned evaluation.
+- [x] Each city has ERA5 climatology coverage sufficient for model prediction.
+- [x] Each city has atmospheric feature coverage sufficient for XGB pilot use.
+- [x] Backfill verification reports NWP rows, ERA5 rows, atmospheric coverage, and WU days for each city.
+- [x] If any readiness check fails, that city remains shadow-only or zero-capped live until fixed.
+
+Error handling:
+- Open-Meteo 429 or transient API failures retry according to the new-market runbook.
+- Missing ERA5 or WU data blocks live enablement for the city with an explicit readiness reason.
+- Missing XGB atmospheric coverage blocks XGB live routing for the city while allowing OLS/shadow evaluation if otherwise safe.
+- Unknown station or WU mapping is logged and documented before any live allocation is enabled.
+
+### Chunks:
+- [x] Chunk 1: Verify city configs, coordinates, units, time zones, WU mappings, and NWP model availability.
+- [x] Chunk 2: Run required NWP, ERA5, atmospheric, and WU backfills for each city.
+- [x] Chunk 3: Add readiness verification artifact and gate probation live status on it.
+- [x] Chunk 4: Update city onboarding documentation and changelog entries.
+
+E2e tests: full live e2e deferred to NR-6 capped rollout; readiness checker and config/OMS regressions passed.
+Docs updated: yes (`docs/STORIES.md`, `docs/TODO.md`, `docs/ARCHITECTURE_V2.md`, `docs/CHANGELOG.md`)
+
+Readiness result, Apr 29:
+
+| City | Station | NWP Rows | ERA5 Rows | Atmo % | WU Days | Status |
+|---|---:|---:|---:|---:|---:|---|
+| Guangzhou | ZGGG | 130621 | 23742 | 78.6 | 99 | READY |
+| Kuala Lumpur | WMKK | 392399 | 23742 | 77.9 | 107 | READY |
+| Lagos | DNMM | 130403 | 23742 | 78.8 | 89 | READY |
+
+Market snapshot verification, Apr 29:
+
+| City | Snapshot Rows | First Date | Last Date |
+|---|---:|---|---|
+| Lagos | 312323 | 2026-04-09 | 2026-05-01 |
+| Guangzhou | 189992 | 2026-04-15 | 2026-05-01 |
+| Kuala Lumpur | 512864 | 2026-04-03 | 2026-05-01 |
+
+Operational posture: the three cities are READY by the checker, but live BUYs still fail closed until `V2_LIVE_PROBATION_READY_CITIES` explicitly includes the city names during rollout.
+
+Validation:
+- `scripts/check_probation_city_readiness.py` uses the actual `{primary_station}_ERA5` convention: `DNMM_ERA5`, `ZGGG_ERA5`, `WMKK_ERA5`.
+- `/Users/sabre/polymarket/.venv/bin/python -m scripts.check_probation_city_readiness`: exit 0, all three READY.
+- Focused impacted suite: 93 passed with `--no-cov`.
+
+---
+
+## Story NR-6: Validate And Roll Out The NO-Only Policy
+Status: in progress; active capped-XGB replay/focused tests done, Apr 29 restart complete, first-cycle policy watch passed, capped-XGB order observation and 3-day monitoring still active
+
+As the operator, I want the new roster and routing policy validated in dry, frozen-live, and capped-live stages so that we can reach PF >= 1.5 without accidental YES buys, D-0 buys, or oversized XGB exposure.
+
+Acceptance criteria:
+- [x] Post-epoch and post-fix replay reports are regenerated for the exact implemented policy.
+- [x] Focused tests for Stories NR-1 through NR-5 pass.
+- [x] `validate_v2_execution`, collector checks, post-restart health, and live reconcile checks pass before live enablement.
+- [x] First live cycle runs under explicit cap or readiness gate with zero accepted/filled YES BUYs, zero accepted/filled D-0 BUYs, zero accepted/filled live NO `70-85c` BUYs, and no duplicate same-key active BUYs.
+- [x] Rollback procedure is documented and executable via env/config toggles.
+- [ ] Daily monitoring for the first 3 trading days reports live PF, reject reasons, capped XGB accepted/rejected counts, city exposure, and YES shadow accrual.
+
+Error handling:
+- Any policy violation freezes live placement and opens a rollback checklist.
+- Failed CLOB/DB reconciliation freezes new live BUYs until resolved.
+- New-city readiness drift disables the affected city live allocation before the next signal cycle.
+- Replay PF below 1.5 blocks promotion unless the operator explicitly overrides and documents the override.
+
+### Chunks:
+- [x] Chunk 1: Build or run exact-policy dry replay and save a report artifact.
+- [x] Chunk 2: Run focused unit/integration tests and validators — focused tests and ops validators completed with documented rollout warnings.
+- [x] Chunk 3: Execute frozen-live observation cycle and confirm policy rejects/accepts — Apr 29 restart complete; first-cycle policy watch passed.
+- [ ] Chunk 4: Execute capped-live rollout and reconcile orders/fills — live reconcile is clean; capped-XGB accepted/rejected observation remains pending because the first post-restart cycle had 0 XGB live candidates.
+- [x] Chunk 5: Update runbooks, docs, and monitoring checklist for the 3-day watch.
+
+E2e tests: first post-restart policy watch passing; capped-XGB order/fill observation and 3-day monitoring still active
+Docs updated: yes (`docs/STORIES.md`, `docs/TODO.md`, `docs/ARCHITECTURE_V2.md`, `docs/CHANGELOG.md`)
+
+Replay artifact:
+- `reports/no_only_policy_replay_20260429_231127.md`
+- `reports/no_only_policy_replay_20260429_231127.json`
+- `reports/no_only_policy_replay_20260429_234246.md`
+- `reports/no_only_policy_replay_20260429_234246.json`
+
+Replay result:
+
+| Policy | N | Dates | PF | P&L | ROI |
+|---|---:|---:|---:|---:|---:|
+| OLS-confirmed, no XGB additive | 169 | 11 | 1.58 | +$1,226.88 | 14.8% |
+| XGB D-1 NO capped additive | 438 | 21 | 1.88 | +$787.19 | 18.1% |
+| Active live: OLS-confirmed + capped XGB | 462 | 21 | 1.67 | +$1,761.78 | 15.7% |
+
+Ops validation, Apr 29:
+- Focused unit/integration: `208 passed` with `--no-cov` across `tests/test_v2.py`, `tests/test_v2_config.py`, `tests/test_oms.py`, and `tests/test_split_db_ops_scripts.py` after the replay/policy updates.
+- `scripts.replay_no_only_policy --output-dir reports`: exit 0; OLS-confirmed rollback and active capped-XGB live gates passed.
+- `scripts.validate_v2_execution --hours 24`: printed `VERDICT: PASS` but exited 1 because YES-watch remains WARN on historical live YES loss; this supports the YES disablement.
+- `scripts.validate_v2_collectors --hours 48 --check`: OK, exit 0.
+- `scripts.health_check --post-restart`: GO, exit 0.
+- `scripts.post_restart_gate`: WARN, exit 1, only `story23_daily_validation` panel-gap warning (`max abs(panel_gap)=5.5C`).
+- `scripts.reconcile_live --fills`: exit 0, 54 positions checked, 0 discrepancies; CLOB returned empty for consumed orders as expected.
+- `scripts.reconcile_wallet_drift --json`: exit 0, committed live gap +$2.14, no off-book DB BUY rows; Cloudflare 403s were logged during some API calls.
+
+Approved restart and first-cycle watch, Apr 29:
+- Operator approved restart; `launchctl kickstart -k gui/$(id -u)/com.polymarket.v2` moved `com.polymarket.v2` from PID `10264` to PID `93289`.
+- Post-restart gates: `scripts.health_check --post-restart` GO; `scripts.validate_v2_execution --hours 24` PASS; `scripts.validate_v2_collectors --hours 48 --check` PASS; `scripts.post_restart_gate` WARN only on known Story 23 panel-gap warning.
+- First post-restart window (`>= 2026-04-29 23:50:52 UTC`) produced 257 signals and 26 live BUY audit rows: 8 YES rows all rejected with `yes_live_buy_disabled`; 5 NO `70-85c` rows with 0 accepted/filled; 0 non-D1 rows; 0 open/filled live BUYs; 0 duplicate active same-key BUY groups.
+- XGB live BUY count was 0 in the first post-restart window, so capped-XGB behavior remains on the 3-day watch list rather than signed off from runtime fills.
+- Post-restart reconcile: `scripts.reconcile_live --fills` exit 0, 54 positions checked, 0 discrepancies; `scripts.reconcile_wallet_drift --json` exit 0 with wallet USDC above expected by $394.64.
+
+Pre-restart runtime observation, Apr 29:
+- Last 24h live BUY table still shows old-runtime behavior: 53 YES BUYs and 31 NO `70-85c` BUYs.
+- D-0 live BUY count is 0, XGB live BUY count is 0, and duplicate active same-key live BUY groups are 0. XGB count should become positive only after restart onto this branch.
+- Conclusion: old-runtime violations are historical. The restarted runtime shows no accepted/filled policy violations; NR-6 remains open only for capped-XGB runtime observation and the 3-day watch.
+
+Rollback controls:
+- Freeze all live placement with `V2_LIVE_ORDER_PLACEMENT_ENABLED=false`.
+- Disable additive XGB with `V2_XGB_LIVE_PILOT_ENABLED=false`.
+- Keep probation cities fail-closed by omitting them from `V2_LIVE_PROBATION_READY_CITIES`.
+- Revert roster scope with `V2_LIVE_CITIES=<comma-separated prior roster>` if needed during launchd restart.
+- Keep tiny-live bounds available through `V2_TINY_LIVE_MAX_ORDERS` and `V2_TINY_LIVE_MAX_NOTIONAL_USD`.
+
+3-day watch checklist after approved restart:
+- Run `scripts.validate_v2_execution --hours 24` daily and inspect YES disabled rejects, live NO `70-85c` rejects, capped XGB accepted/rejected counts, and city exposure.
+- Run `scripts.reconcile_live --fills` and `scripts.reconcile_wallet_drift --json` daily until committed gap and fill state are stable.
+- Confirm zero live YES BUYs, zero D-0 BUYs, zero live NO `70-85c` BUYs, capped XGB D-1 NO only, and zero duplicate active same-key BUY groups after each signal cycle.
+- Keep YES shadow accrual in the validator/dashboard for future YES core/lotto review.
+
+---
+
 # Phase: CLOB V2 Cutover Upgrade
 Mode: tight
 Started: 2026-04-28

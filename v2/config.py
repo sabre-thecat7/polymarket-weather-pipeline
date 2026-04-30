@@ -2,6 +2,8 @@
 
 import os
 
+from config import CITIES as ROOT_CITIES
+
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
 
@@ -14,6 +16,19 @@ def _env_float(name: str, default: float) -> float:
         return float(raw)
     except (TypeError, ValueError):
         return default
+
+
+def _env_float_strict(name: str, default: float, *, min_value: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a float, got {raw!r}") from exc
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
 
 
 def _env_int(name: str, default: int) -> int:
@@ -107,49 +122,92 @@ V2_LIVE_ORDER_PLACEMENT_REJECT_REASON = "clob_v2_readiness_gate"
 V2_TINY_LIVE_MAX_ORDERS = _env_int("V2_TINY_LIVE_MAX_ORDERS", 0)
 V2_TINY_LIVE_MAX_NOTIONAL_USD = _env_float("V2_TINY_LIVE_MAX_NOTIONAL_USD", 0.0)
 V2_TINY_LIVE_REJECT_REASON = "tiny_live_cap"
+V2_YES_LIVE_BUY_DISABLED_REJECT_REASON = "yes_live_buy_disabled"
+V2_LIVE_BUY_NOT_D1_REJECT_REASON = "live_buy_not_d1"
+V2_LIVE_BUY_INVALID_SIDE_REJECT_REASON = "invalid_live_side"
+V2_LIVE_BUY_UNSUPPORTED_SOURCE_REJECT_REASON = "unsupported_live_signal_source"
+V2_OLS_XGB_CONFIRMATION_REJECT_REASON = "ols_xgb_confirmation_missing"
+V2_LIVE_PROBATION_READINESS_REJECT_REASON = "probation_city_readiness_incomplete"
+V2_XGB_LIVE_PILOT_ENABLED = _env_bool("V2_XGB_LIVE_PILOT_ENABLED", True)
+V2_XGB_LIVE_PILOT_REJECT_REASON = "xgb_live_pilot_disabled"
+V2_XGB_LIVE_SIZE_MULTIPLIER = _env_float_strict("V2_XGB_LIVE_SIZE_MULTIPLIER", 0.25)
+V2_XGB_LIVE_MAX_SIZE_USD = _env_float_strict("V2_XGB_LIVE_MAX_SIZE_USD", 10.0)
+V2_LIVE_NO_70_85C_REJECT_REASON = "live_no_70_85c_block"
+V2_XGB_NO_70_85C_REJECT_REASON = V2_LIVE_NO_70_85C_REJECT_REASON
+V2_XGB_MISSING_PRICE_REJECT_REASON = "xgb_missing_price"
 
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
-# Apr 15 Story 11 follow-through: the default live set is now the post-epoch
-# Apr 19: expanded 10→15 cities. Weights proportional to post-epoch non-lotto
-# Sharpe (12+ dates, non-lotto filter). Fixed floors for lotto-only engines
-# (Taipei, Ankara) and borderline keep (Chengdu). New adds: Paris, Shanghai,
-# Munich, Tel Aviv, Milan — all pass non-lotto PF>1.2 + Sharpe>3.9 gate.
-# Apr 21 Story F: targeted one-for-one roster swap. Toronto replaces Milan at
-# the same 5% weight after the Apr 22 review package flagged Milan as a
-# decision-grade sub-baseline incumbent and Toronto as the only clear
-# post-epoch replacement candidate.
+# Earlier Apr 15-26 roster history is preserved in docs/STORIES.md and
+# docs/CHANGELOG.md. Apr 29 NR-1 replaces the default live roster with a
+# NO-only D-1 target set based on post-epoch same-key OLS/XGB shadow review.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
-# Apr 26 rebalance (post-epoch review, dry-D-1-NO P&L lens since live is mostly
-# NO-driven and the YES lotto fire gap means dry total P&L overstates live edge
-# for YES-heavy cities like Taipei/Shanghai/Istanbul/Shenzhen). Added Buenos
-# Aires (44 trades / 15 dates / NO P&L +$48). Trimmed Sao Paulo (flat NO P&L
-# despite 14% allocation), Ankara (flat NO), Taipei (NO flat), Shenzhen (slight
-# neg NO). Boosted top NO performers Jakarta/Singapore/Shanghai/Istanbul.
+# Apr 29 NO-only D-1 rebalance:
+# - Live-city target policy (OLS D-1 NO when XGB confirms + XGB D-1 NO, with
+#   all live NO BUYs outside the 70-85c NO price band) scored PF >= 1.5 in the
+#   Apr 29 NR-6 replay.
+# - All-city broad NO diluted to PF 1.15, so expansion stays selective.
+# - Removed weaker default live cities: Ankara, Buenos Aires, Jakarta, Sao Paulo.
+# - Added shadow pass cities: Beijing, Moscow, Tokyo, Chicago, Dallas.
+# - Added capped probation cities: Lagos, Guangzhou, Kuala Lumpur.
+# - Chengdu is retained by operator decision despite sitting just below PF 1.5.
 _DEFAULT_LIVE_ALLOCATIONS = {
-    "Chongqing": 0.17,  # dry NO #4 (+$125), live PF 3.62 — top-tier, slight trim
-    "Jakarta": 0.16,  # dry NO #1 (+$237), live PF ∞ — boost
-    "Singapore": 0.14,  # dry NO #2 (+$173), live PF 2.33 — boost
-    "Shanghai": 0.12,  # dry NO #6 (+$98) — boost; live -$127 small sample
-    "Toronto": 0.09,  # dry NO #8 (+$92), live PF 1.17 — solid NO + some YES
-    "Istanbul": 0.07,  # dry NO #10 (+$65) — boost; live -$41 partly YES gap
-    "Sao Paulo": 0.06,  # dry NO flat (-$7), live +$116 small sample — trim
-    "Chengdu": 0.05,  # dry NO +$46, live -$5 — mid-pack, hold
-    "Buenos Aires": 0.05,  # NEW — dry NO +$48, 44 trades / 15 dates
-    "Taipei": 0.04,  # dry NO -$2 (YES wins don't transfer to live) — trim
-    "Ankara": 0.03,  # dry NO flat (+$1), live +$21 — trim
-    "Shenzhen": 0.02,  # dry NO -$11, live -$69 — slight neg, optional drop
+    "Istanbul": 0.12,
+    "Chongqing": 0.11,
+    "Singapore": 0.10,
+    "Taipei": 0.08,
+    "Beijing": 0.08,
+    "Shenzhen": 0.07,
+    "Moscow": 0.07,
+    "Toronto": 0.06,
+    "Shanghai": 0.06,
+    "Tokyo": 0.06,
+    "Chengdu": 0.05,
+    "Chicago": 0.04,
+    "Dallas": 0.04,
+    "Lagos": 0.02,
+    "Guangzhou": 0.02,
+    "Kuala Lumpur": 0.02,
 }
-# Sanity: sum must equal 1.0
-assert abs(sum(_DEFAULT_LIVE_ALLOCATIONS.values()) - 1.0) < 1e-9, (
-    f"live allocations must sum to 1.0, got {sum(_DEFAULT_LIVE_ALLOCATIONS.values())}"
+V2_LIVE_PROBATION_CITIES = {"Lagos", "Guangzhou", "Kuala Lumpur"}
+V2_LIVE_PROBATION_MAX_ALLOCATION = 0.02
+V2_LIVE_PROBATION_READY_CITIES = _env_csv_set("V2_LIVE_PROBATION_READY_CITIES", "")
+_unknown_default_live_cities = sorted(set(_DEFAULT_LIVE_ALLOCATIONS) - set(ROOT_CITIES))
+if _unknown_default_live_cities:
+    raise ValueError(
+        "default live allocations reference unknown cities: "
+        + ", ".join(_unknown_default_live_cities)
+    )
+# Sanity: sum must equal 1.0. Use an explicit exception instead of assert so
+# optimized Python runtimes cannot skip this live-capital invariant.
+_default_live_allocation_sum = sum(_DEFAULT_LIVE_ALLOCATIONS.values())
+if abs(_default_live_allocation_sum - 1.0) >= 1e-9:
+    raise ValueError(f"live allocations must sum to 1.0, got {_default_live_allocation_sum}")
+_over_cap_probation_cities = sorted(
+    city
+    for city in V2_LIVE_PROBATION_CITIES
+    if _DEFAULT_LIVE_ALLOCATIONS.get(city, 0.0) > V2_LIVE_PROBATION_MAX_ALLOCATION
 )
+if _over_cap_probation_cities:
+    raise ValueError(
+        "probation live allocations exceed cap: " + ", ".join(_over_cap_probation_cities)
+    )
+_unknown_probation_ready_cities = sorted(V2_LIVE_PROBATION_READY_CITIES - V2_LIVE_PROBATION_CITIES)
+if _unknown_probation_ready_cities:
+    raise ValueError(
+        "V2_LIVE_PROBATION_READY_CITIES contains non-probation cities: "
+        + ", ".join(_unknown_probation_ready_cities)
+    )
 _DEFAULT_LIVE_CITIES = set(_DEFAULT_LIVE_ALLOCATIONS)
-V2_LIVE_CITIES: set[str] = (
-    {c.strip() for c in _live_cities_env.split(",") if c.strip()}
-    if _live_cities_env
-    else _DEFAULT_LIVE_CITIES
-)
+_env_live_cities = {c.strip() for c in _live_cities_env.split(",") if c.strip()}
+if _live_cities_env and not _env_live_cities:
+    raise ValueError("V2_LIVE_CITIES override parsed to an empty city set")
+_unknown_env_live_cities = sorted(_env_live_cities - set(ROOT_CITIES))
+if _unknown_env_live_cities:
+    raise ValueError(
+        "V2_LIVE_CITIES contains unknown cities: " + ", ".join(_unknown_env_live_cities)
+    )
+V2_LIVE_CITIES: set[str] = _env_live_cities if _live_cities_env else _DEFAULT_LIVE_CITIES
 # Default live mode uses the reviewed weighted set above. An env override falls
 # back to equal weights across the explicit override set.
 V2_LIVE_ALLOCATIONS: dict[str, float] = (
