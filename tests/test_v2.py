@@ -1390,6 +1390,112 @@ class TestSignalEngine:
         assert [signal["signal_source"] for _, signal in dispatchable] == ["ols", "xgb"]
         assert engine._cycle_metrics["live_oms_duplicate_skip"] == 1
 
+    def test_read_token_bbo_refreshes_missing_redis_from_rest(self):
+        """Live dispatch should not treat missing Redis BBO as definitive empty book."""
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(return_value={})
+        redis_mock.hset = AsyncMock()
+        redis_mock.expire = AsyncMock()
+        engine = self._make_engine(redis_mock=redis_mock)
+
+        class Response:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {
+                    "bids": [
+                        {"price": "0.69", "size": "10"},
+                        {"price": "0.70", "size": "12"},
+                    ],
+                    "asks": [
+                        {"price": "0.79", "size": "6"},
+                        {"price": "0.78", "size": "8"},
+                    ],
+                }
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def get(self, *args, **kwargs):
+                return Response()
+
+        with patch("v2.signal_engine.httpx.AsyncClient", Client):
+            bid, ask = _run(engine._read_token_bbo("token-rest", allow_rest_fallback=True))
+
+        assert bid == pytest.approx(0.70)
+        assert ask == pytest.approx(0.78)
+        assert redis_mock.hset.call_count == 2
+        price_mapping = redis_mock.hset.call_args_list[0].kwargs["mapping"]
+        depth_mapping = redis_mock.hset.call_args_list[1].kwargs["mapping"]
+        assert price_mapping["source"] == "rest_fallback"
+        assert price_mapping["best_bid"] == "0.7"
+        assert price_mapping["best_ask"] == "0.78"
+        assert depth_mapping["total_bid_5tick"] == "15.3"
+        assert depth_mapping["total_ask_5tick"] == "10.98"
+
+    def test_read_token_bbo_rest_non_200_fails_closed(self):
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(return_value={})
+        redis_mock.hset = AsyncMock()
+        redis_mock.expire = AsyncMock()
+        engine = self._make_engine(redis_mock=redis_mock)
+
+        class Response:
+            status_code = 503
+
+            @staticmethod
+            def json():
+                return {"bids": [], "asks": []}
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def get(self, *args, **kwargs):
+                return Response()
+
+        with patch("v2.signal_engine.httpx.AsyncClient", Client):
+            bid, ask = _run(engine._read_token_bbo("token-rest", allow_rest_fallback=True))
+
+        assert bid == 0.0
+        assert ask == 0.0
+        redis_mock.hset.assert_not_called()
+        redis_mock.expire.assert_not_called()
+
+    def test_live_bbo_fallback_scope_requires_live_no_and_roster(self, monkeypatch):
+        import v2.config as v2cfg
+
+        engine = self._make_engine()
+        monkeypatch.setattr(v2cfg, "V2_D1_NO_LIVE_CITIES", {"Istanbul"})
+        monkeypatch.setattr(v2cfg, "V2_D2_NO_LIVE_CITIES", {"Madrid"})
+        monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", True)
+
+        engine.oms = SimpleNamespace(mode="dry")
+        assert engine._should_allow_live_bbo_fallback("Istanbul", 24, "NO") is False
+
+        engine.oms = SimpleNamespace(mode="live")
+        assert engine._should_allow_live_bbo_fallback("Istanbul", 22, "NO") is True
+        assert engine._should_allow_live_bbo_fallback("Istanbul", 22, "YES") is False
+        assert engine._should_allow_live_bbo_fallback("Tokyo", 22, "NO") is False
+        assert engine._should_allow_live_bbo_fallback("Madrid", 39, "NO") is True
+
+        monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", False)
+        assert engine._should_allow_live_bbo_fallback("Madrid", 39, "NO") is False
+
     def test_live_city_budget_d1_not_double_scaled_by_sleeve(self):
         """D1 city budget must use full sleeve budget, not extra 50% scaling."""
         import tempfile
@@ -2386,7 +2492,10 @@ class TestSignalEngine:
         monkeypatch.setattr(v2cfg, "V2_D2_NO_LIVE_CITIES", {"Buenos Aires", "Wuhan"})
 
         assert _d2_live_dispatch_enabled("Buenos Aires", 48) is True
+        assert _d2_live_dispatch_enabled("Buenos Aires", 46) is True
+        assert _d2_live_dispatch_enabled("Buenos Aires", 25) is True
         assert _d2_live_dispatch_enabled("Dallas", 48) is False
+        assert _d2_live_dispatch_enabled("Buenos Aires", 22) is False
         assert _d2_live_dispatch_enabled("Buenos Aires", 24) is False
 
         monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", False)
@@ -2567,8 +2676,8 @@ class TestSignalEngine:
         assert rows[0][3] == "NO"
         assert engine._cycle_metrics["guardrail_xgb_disagree_block"] == 0
 
-    def test_log_signal_blocks_normalizes_xgb_disagree_outside_d1(self):
-        """Mis-scoped active XGB disagreement rows should persist as shadow telemetry."""
+    def test_log_signal_blocks_normalizes_xgb_disagree_outside_d1_bucket(self):
+        """Only non-D1 leads should normalize xgb_disagree to shadow telemetry."""
         import tempfile
 
         from v2.signal_engine import _CREATE_V2_SIGNAL_BLOCKS
@@ -2604,15 +2713,37 @@ class TestSignalEngine:
                         signal_source="ols",
                     )
                 )
+                _run(
+                    engine._log_signal_blocks(
+                        "Toronto",
+                        "2026-04-24",
+                        22,
+                        [
+                            {
+                                "bucket": "12°C",
+                                "side": "NO",
+                                "reason": "xgb_disagree",
+                                "mkt_prob": 0.88,
+                                "our_prob": 0.74,
+                                "xgb_prob": 0.91,
+                            }
+                        ],
+                        "test",
+                        signal_source="ols",
+                    )
+                )
 
                 conn = sqlite3.connect(f.name)
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
-                    "SELECT lead_hours, reason FROM v2_signal_blocks ORDER BY id"
+                    "SELECT lead_hours, reason FROM v2_signal_blocks ORDER BY lead_hours, id"
                 ).fetchall()
                 conn.close()
 
-        assert [(row["lead_hours"], row["reason"]) for row in rows] == [(48, "xgb_disagree_shadow")]
+        assert [(row["lead_hours"], row["reason"]) for row in rows] == [
+            (22, "xgb_disagree"),
+            (48, "xgb_disagree_shadow"),
+        ]
 
     def test_story14_edge_15pct_no_longer_blocks_extreme_d1_signal(self):
         """Apr 21: the refreshed filter review dropped the >15% edge D-1 block."""

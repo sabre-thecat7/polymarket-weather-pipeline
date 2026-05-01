@@ -3,11 +3,11 @@
 > **Status**: V2 LIVE. New live BUYs are NO-only with separate D-1 and D-2 top-10 city sleeves; D-2 live is enabled immediately for the approved D-2 roster and D-0/YES BUYs remain blocked. XGB D-1 NO additive live routing is enabled by default with multiplier/max-size caps; non-live XGB rows remain available for shadow/audit. A capped passive NO empty-book pilot can post small maker orders for strong OLS D-1/D-2 NO candidates that pass live policy but have no executable book. D-0 primary/live gates suppress OLS/live dispatch only; registered XGB shadow rows still persist when fresh forecast and market data are available. Running max guard remains SHADOW-only (Pillar 1).
 > Brier-optimal sigma (Layer 1) + isotonic calibration (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17. As of 2026-04-21, trainer persistence is side-aware and post-epoch-scoped, but the live apply path intentionally loads pooled isotonic rows only until side-aware application semantics are rebuilt.
 > Tracked TP sells are live only for INTL `yes_lotto` and `yes_edge_5_plus`; NO TP is disabled and US TP remains shadow-only.
-> **Last updated**: 2026-04-30
+> **Last updated**: 2026-05-01
 
 Apr 28 CLOB V2 cutover status: V2 live placement is guarded by `V2_LIVE_ORDER_PLACEMENT_ENABLED`, defaulting false. Tiny-live windows can also be bounded with `V2_TINY_LIVE_MAX_ORDERS` and `V2_TINY_LIVE_MAX_NOTIONAL_USD`. The active Exchange adapter uses `py-clob-client-v2` via `v2.clob_client`, derives V2 API keys with `create_or_derive_api_key()`, posts V2 GTC limit orders only, cancels with `OrderPayload(orderID=...)`, reads open orders with `get_open_orders()`, and normalizes CLOB responses back to the existing OMS `orderID` shape. Market metadata comes from CLOB V2 `get_clob_market_info(condition_id)` and weather order ticks fall back to 0.01 when metadata is unavailable. Wallet balance checks use pUSD collateral, 6 decimals.
 
-Apr 30 D1/D2 NO routing status: live BUY policy is enforced in OMS after signal logging and before exchange placement. YES BUYs reject with `yes_live_buy_disabled`; D0 BUYs reject with `live_buy_not_d1`; D1 BUYs must be NO, in the D1 top-10 roster, outside the configured D1 blocked bands, and OLS D1 NO still requires same-key XGB confirmation. D2 BUYs must be NO, in the D2 top-10 roster, and pass the D2 edge/band gates while `V2_D2_LIVE_ENABLED=true`. The default live city whitelist is the union of the D1 and D2 rosters, `V2_LIVE_MAX_LEAD_HOURS=48`, and same-key D1/D2 duplicate exposure is blocked/reported as `same_key_exposure_cap`. The D1/D2 NO rollout budget cap is `$2,200`, split `$1,100` D1 and `$1,100` D2. Strong OLS NO candidates with empty live books may enter the `passive_no_empty_book` pilot only after policy, risk, reduced sizing, and pilot cap checks pass. A zero-fire state after restart is normal if no qualifying strong empty-book signal has arrived; the monitor must distinguish no opportunity from a gated candidate. Recurring rollout checks live in `scripts.monitor_d1_d2_no_live` and `scripts.check_d1_d2_success_criteria`.
+May 1 D1/D2 NO routing status: live BUY policy is enforced in OMS after signal logging and before exchange placement. YES BUYs reject with `yes_live_buy_disabled`; D0 BUYs reject with `live_buy_not_d1`; rolling D1 leads are `12..24h` and rolling D2 leads are `25..48h`. D1 BUYs must be NO, in the D1 top-10 roster, outside the configured D1 blocked bands, and OLS D1 NO still requires same-key XGB confirmation. D2 BUYs must be NO, in the D2 top-10 roster, and pass the D2 edge/band gates while `V2_D2_LIVE_ENABLED=true`. Model registry lookup maps rolling leads to canonical `0/24/48` buckets, while persisted `lead_hours` remains the actual rolling diagnostic value. The default live city whitelist is the union of the D1 and D2 rosters, `V2_LIVE_MAX_LEAD_HOURS=48`, and same-key D1/D2 duplicate exposure is blocked/reported as `same_key_exposure_cap`. The D1/D2 NO rollout budget cap is `$2,200`, split `$1,100` D1 and `$1,100` D2. Strong OLS NO candidates with empty live books may enter the `passive_no_empty_book` pilot only after policy, risk, reduced sizing, and pilot cap checks pass. A zero-fire state after restart is normal if no qualifying strong empty-book signal has arrived; the monitor must distinguish no opportunity from a gated candidate. Executable BBO is Redis-first: V2 canonically reads `pm:prices:{token_id}` for `best_bid`/`best_ask`. For routable live D1/D2 NO candidates only, missing Redis BBO may be refreshed from CLOB REST `/book`, then written back to `pm:prices:{token_id}` and `pm:depth:{token_id}` before OMS classifies the book. Recurring rollout checks live in `scripts.monitor_d1_d2_no_live` and `scripts.check_d1_d2_success_criteria`.
 
 ## Current Strategy Snapshot - 2026-04-30
 
@@ -19,6 +19,7 @@ Apr 30 D1/D2 NO routing status: live BUY policy is enforced in OMS after signal 
 | XGB live rule    | Additive D-1 NO sleeve is on by default, multiplied and capped.                                                          |
 | XGB shadow rule  | XGB emits D-0/D-1/D-2 research rows; D-0 live/primary blocks do not suppress XGB shadow logging.                         |
 | Price filter     | D-1 live NO rejects the configured blocked bands, default `70-85c`; D-2 has no default price-band block.                  |
+| Executable BBO   | Canonical hot path is Redis `pm:prices:{token_id}`; CLOB REST `/book` is a targeted fallback for missing BBO on routable live D1/D2 NO candidates. |
 | YES handling     | New YES BUYs are blocked; YES shadows and existing YES exits remain.                                                     |
 | City roster      | D-1 top-10 and D-2 top-10 rosters; global live whitelist is their union.                                                  |
 | Budget cap       | D1/D2 NO cap is `$2,200` total, split `$1,100` D-1 and `$1,100` D-2.                                                     |
@@ -201,6 +202,9 @@ The fundamental shift from V1 to V2: **the Polymarket CLOB is the source of trut
 2. Never cancel an order without checking for fills first
 3. Budget tracking must use CLOB-locked amounts (not just DB fills)
 4. If CLOB and DB disagree, CLOB wins
+5. Live executable BBO reads are Redis-first from `pm:prices:{token_id}`; if that hot cache is missing for a routable D1/D2 NO candidate, the signal engine may query CLOB REST `/book`, cache the returned BBO/depth back into Redis, and then continue routing. Missing Redis alone is not proof of an empty CLOB book.
+
+Why this matters: Redis is a hot cache fed mainly by WebSocket snapshots/price changes and short TTLs. Thin or newly active tokens can have a real CLOB book even when their Redis price hash is absent. CLOB REST `/book?token_id=...` returns the current order book for one token, including bid and ask levels; V2 uses it only as a fallback, not as the normal high-frequency price path.
 
 ### 3.2 Reconciliation Protocol
 
@@ -1203,7 +1207,7 @@ Kill: PF<0.5 at T4 with 20+ trades. Emergency demote: PF<0.3 → skip to T4.
 ### V2 Supervised Tasks (15)
 
 ```
-signal_engine      — event-driven signal generation (OLS + XGB)
+signal_engine      — event-driven signal generation (OLS + XGB), plus targeted CLOB REST BBO fallback for missing live NO books
 model_reload       — hot-reload on trainer refit events
 heartbeat          — Redis pm:v2:heartbeat every 30s
 position_lifecycle — batch TP/resolution checks every 60s
@@ -1214,7 +1218,7 @@ collector_market   — Polymarket bucket prices every 3 min
 hrrr_watcher       — dedicated HRRR fast-poll (20s in HH:35-55, 12-23 UTC)
 sync_bridge        — SQLite → Redis safety net every 60s
 trainer            — OLS refit 6h, XGB daily warm-start, conformal calibration, auto-tier (Sunday)
-clob_ws            — Polymarket CLOB WebSocket (real-time BBO)
+clob_ws            — Polymarket CLOB WebSocket (primary real-time BBO writer to Redis)
 ws_refresh         — token subscription refresh every 5 min
 exit_monitor       — real-time TP/resolution on WebSocket price ticks
 ```

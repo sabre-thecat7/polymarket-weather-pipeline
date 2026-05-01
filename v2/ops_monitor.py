@@ -1256,7 +1256,7 @@ def daily_pnl_snapshot(target_date: str | None = None):
                     p.city,
                     p.side,
                     CASE WHEN o.lead_hours < 12 THEN 'D-0'
-                         WHEN o.lead_hours < 36 THEN 'D-1'
+                        WHEN o.lead_hours <= 24 THEN 'D-1'
                          ELSE 'D-2+' END as lead_bucket,
                     COUNT(*) as orders_count,
                     SUM(CASE WHEN p.status='closed' THEN 1 ELSE 0 END) as fills_count,

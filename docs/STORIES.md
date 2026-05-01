@@ -188,12 +188,12 @@ Validation:
 # Phase: D1/D2 NO Live Top-10 Rollout
 Mode: story
 Started: 2026-04-30
-Last updated: 2026-04-30
-Status: deployed; first post-restart rollout watch passed with known Story 23 warning. This phase promotes the D2 NO sleeve live immediately, without a shadow-only phase, and replaces the prior single D1 roster with lead-specific D1 top-10 and D2 top-10 live rosters.
+Last updated: 2026-05-01
+Status: deployed; first post-restart rollout watch passed with known Story 23 warning. May 1 follow-up restored D1/D2 routing for rolling live lead hours after a restart exposed exact-hour gating. This phase promotes the D2 NO sleeve live immediately, without a shadow-only phase, and replaces the prior single D1 roster with lead-specific D1 top-10 and D2 top-10 live rosters.
 
 Strategy summary:
 - New live BUYs remain NO-only.
-- D1 means `lead_hours = 24`; D2 means `lead_hours = 48`; D0 remains blocked.
+- D1 live policy covers rolling `lead_hours` from `12..24`; D2 covers `25..48`; D0 remains blocked.
 - D1 top-10 live cities: Istanbul, Houston, Dallas, Moscow, Austin, Singapore, Hong Kong, Taipei, Chongqing, Wuhan.
 - D2 top-10 live cities: Buenos Aires, Istanbul, Madrid, Moscow, Warsaw, Busan, Taipei, Helsinki, Chengdu, Wuhan.
 - D2 live is enabled now through `V2_D2_LIVE_ENABLED=true` by default and `V2_LIVE_MAX_LEAD_HOURS=48`.
@@ -285,6 +285,54 @@ Monitoring and recurring analytics plan:
 - Every signal cycle during the first pilot day, run the D1/D2 monitor and confirm the pilot is enabled, cap usage is clean, no stale-after-TTL pilot order exists, and any zero-fire state is explained by no qualifying candidate rather than routing failure.
 - Daily for the first 7 pilot days, then weekly, publish `reports/no_empty_book_passive_YYYYMMDD.md` with candidate funnel, fill/cancel/timeout mix, realized plus unrealized P&L, adverse-selection slices by lead/city/bucket/edge band, and skipped `algo_skip: empty_book` counterfactuals.
 - Keep the pilot capped until at least 20 fills produce clean operations and non-negative realized plus unrealized evidence; pause on policy violations, stale pilot orders beyond TTL, unexplained CLOB errors, or concentrated negative MtM.
+
+---
+
+## Story D12-3: Restore Rolling D1/D2 Live Lead Routing
+Status: deployed; post-restart signal-cycle watch passed
+
+As the operator, I want the D1/D2 NO live rollout to keep routing after city-local day rollover so that rolling leads like `22h` and `46h` still use the intended D1/D2 rosters, budgets, model registry entries, and OMS policy instead of being treated as unsupported zero-budget leads.
+
+Acceptance criteria:
+- [x] Live NO lead helpers bucket rolling `12..24h` leads as D1 and `25..48h` leads as D2 while keeping D0 blocked.
+- [x] Model registry lookups map rolling lead hours to the canonical `0/24/48` model buckets.
+- [x] Signal thresholds and D1 XGB confirmation use the bucketed lead while persisted `lead_hours` remains the rolling diagnostic value.
+- [x] D1/D2 deployed-capital accounting, ops monitor lead labels, and policy-violation checks use the same rolling bucket split as live policy.
+- [x] Focused config, registry, OMS policy, and signal-engine tests pass.
+- [x] Post-restart monitor shows fresh non-D0 signal rows and accepted D2 live passive orders without policy violations.
+
+Validation:
+- `python -m pytest tests/test_d1_d2_ops_scripts.py tests/test_v2_config.py tests/test_model_registry.py tests/test_oms.py::TestDryModeSafety::test_live_buy_allows_d2_top10_no_policy tests/test_v2.py::TestSignalEngine::test_d2_live_dispatch_helper_uses_enabled_top10_roster -q --no-cov`: passed.
+- `python -m ruff check v2/config.py v2/model_registry.py v2/signal_engine.py v2/ops_monitor.py scripts/monitor_d1_d2_no_live.py tests/test_v2_config.py tests/test_model_registry.py tests/test_v2.py tests/test_oms.py tests/test_d1_d2_ops_scripts.py`: passed.
+- `git diff --check`: passed.
+- `python -m scripts.monitor_d1_d2_no_live --hours 1 --json`: passed with `violation_count=0`, fresh rolling D1/D2 signals, and 2 accepted D2 `passive_no_empty_book` orders at leads `38` and `39`.
+- `python -m scripts.check_d1_d2_success_criteria --hours 1 --json --no-fail`: passed all checks; passive caps were `2/10` open orders and `$7.96/$200.00` open notional.
+
+Post-restart watch note:
+- No new positions existed at validation time because the accepted orders were passive maker orders and had not filled; fill-to-position plumbing remained clean with no recent live fills missing positions.
+
+---
+
+## Story D12-4: Document Redis BBO Source and CLOB REST Fallback
+Status: deployed; docs-only follow-up
+
+As the operator, I want the D1/D2 NO rollout docs to state the executable price contract clearly so that future debugging distinguishes a missing Redis hot-cache price from a truly empty CLOB book.
+
+Acceptance criteria:
+- [x] Architecture docs explicitly say V2 canonically reads executable BBO from Redis `pm:prices:{token_id}`.
+- [x] Architecture docs state CLOB REST `/book` can be used as a targeted fallback when Redis BBO is missing for routable live D1/D2 NO candidates.
+- [x] Docs explain why this mismatch can happen: Redis is a short-lived WebSocket-fed hot cache, while CLOB REST returns the current book for one token.
+- [x] Monitoring guidance remains centered on the existing D1/D2 monitor and success criteria, with extra attention to `algo_skip: empty_book`, `REST BBO fallback refreshed`, accepted live NO order counts, and CLOB REST errors/rate limits.
+
+Recurring watch schedule:
+- First 48h after deployment: check every signal cycle or at least hourly for new `algo_skip: empty_book`, `REST BBO fallback refreshed`, live NO accepted counts, CLOB REST errors, and CLOB REST rate-limit warnings.
+- Days 1-7: run one daily fallback summary with fallback attempts/successes from logs, empty-book rejects, accepted live NO orders, fills/cancels, and any CLOB REST failures.
+- Days 8-14: keep daily D1/D2 success criteria checks before any roster/capital expansion; fallback summary can be folded into the daily rollout report if empty-book rejects stay near zero.
+- After day 14: monitor weekly unless empty-book rejects, REST errors, or fallback volume spikes.
+
+Validation:
+- Docs updated in `docs/ARCHITECTURE_V2.md` and this story tracker.
+- Runtime validation from the deployed fix: post-final-restart query showed `0` new empty-book rejects, D1/D2 monitor had `0` policy violations, and success criteria passed.
 
 ---
 

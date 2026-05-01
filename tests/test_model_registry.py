@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from v2.model_registry import ModelConfig, ModelRegistry, is_us
+from v2.model_registry import ModelConfig, ModelRegistry, is_us, lead_bucket
 
 # ── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -154,6 +154,19 @@ class TestEdgeCases:
     def test_unsupported_lead_no_shadows(self, registry):
         shadows = registry.get_shadows("NYC", 72)
         assert shadows == []
+
+    @pytest.mark.parametrize(
+        ("lead", "expected"),
+        [(0, 0), (11, 0), (12, 24), (22, 24), (24, 24), (25, 48), (46, 48), (48, 48)],
+    )
+    def test_rolling_leads_map_to_model_buckets(self, lead, expected):
+        assert lead_bucket(lead) == expected
+
+    def test_rolling_d1_d2_leads_match_default_registry(self, registry):
+        assert registry.get_primary("NYC", 22).variant == "ols_base"
+        assert registry.get_primary("NYC", 46).variant == "ols_base"
+        assert registry.get_shadows("Tokyo", 22)
+        assert registry.get_shadows("Tokyo", 46)
 
     def test_get_all_includes_primary_and_shadow(self, registry):
         all_configs = registry.get_all("NYC", 0)

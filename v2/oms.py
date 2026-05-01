@@ -394,8 +394,14 @@ class OMS:
             ask = 0.0
         return bid <= 0.0 and ask <= 0.0
 
-    def _apply_no_empty_book_passive_sizing_controls(self, size: float) -> float:
+    def _apply_no_empty_book_passive_sizing_controls(
+        self,
+        size: float,
+        *,
+        min_size_usd: float = 0.0,
+    ) -> float:
         adjusted = float(size or 0.0) * v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER
+        adjusted = max(adjusted, float(min_size_usd or 0.0))
         return round(min(adjusted, v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD), 2)
 
     def _no_empty_book_passive_usage(self) -> tuple[int, float]:
@@ -887,11 +893,21 @@ class OMS:
             # Apply size adjustment from risk gate (e.g., spread sizing)
             size = round(size * size_mult, 2)
 
+        min_order_shares = self._resolve_min_order_shares(signal)
+        rounded_price, shares, min_size_usd = self._calculate_order_size_metrics(
+            entry_price,
+            size,
+            min_order_shares,
+        )
+
         execution_algo = None
         if self._is_no_empty_book_passive_candidate(signal):
             execution_algo = v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
             signal["_execution_algo_hint"] = execution_algo
-            size = self._apply_no_empty_book_passive_sizing_controls(size)
+            size = self._apply_no_empty_book_passive_sizing_controls(
+                size,
+                min_size_usd=min_size_usd,
+            )
             passive_allowed, passive_reject_reason = self._no_empty_book_passive_cap_allows(size)
             if not passive_allowed:
                 log.warning(
@@ -914,12 +930,11 @@ class OMS:
                 await asyncio.to_thread(self._insert_order, reject_order)
                 return None
 
-        min_order_shares = self._resolve_min_order_shares(signal)
-        rounded_price, shares, min_size_usd = self._calculate_order_size_metrics(
-            entry_price,
-            size,
-            min_order_shares,
-        )
+            rounded_price, shares, min_size_usd = self._calculate_order_size_metrics(
+                entry_price,
+                size,
+                min_order_shares,
+            )
 
         if rounded_price <= 0:
             log.error(
@@ -952,12 +967,17 @@ class OMS:
                 min_size_usd,
                 rounded_price,
             )
+            reject_reason = (
+                "no_empty_book_passive_below_min_shares"
+                if execution_algo == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
+                else "below_min_shares"
+            )
             reject_order = self._build_rejected_order(
                 signal,
                 now=now,
                 size_usd=size,
                 shares=shares,
-                reject_reason="below_min_shares",
+                reject_reason=reject_reason,
                 price=entry_price,
             )
             await asyncio.to_thread(self._insert_order, reject_order)

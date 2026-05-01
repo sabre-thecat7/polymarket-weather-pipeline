@@ -63,7 +63,12 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS == 10
     assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD == pytest.approx(200.0)
     assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S == 120
+    assert cfg.is_d1_no_live_lead_hours(22) is True
+    assert cfg.is_d2_no_live_lead_hours(46) is True
+    assert cfg.is_live_no_lead_hours(11) is False
+    assert cfg.live_no_budget_for_lead(22) == pytest.approx(1100.0)
     assert cfg.live_no_budget_for_lead(24) == pytest.approx(1100.0)
+    assert cfg.live_no_budget_for_lead(46) == pytest.approx(1100.0)
     assert cfg.live_no_budget_for_lead(48) == pytest.approx(1100.0)
     assert cfg.live_no_budget_for_lead(0) == pytest.approx(0.0)
 

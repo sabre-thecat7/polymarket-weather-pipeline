@@ -42,6 +42,18 @@ def is_us(city: str) -> bool:
     return city in _US_CITIES
 
 
+def lead_bucket(lead_hours: int) -> int:
+    """Map rolling lead hours to the model registry buckets."""
+    lead = int(lead_hours or 0)
+    if lead < 12:
+        return 0
+    if lead <= 24:
+        return 24
+    if lead <= 48:
+        return 48
+    return lead
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     """A model variant registration."""
@@ -58,7 +70,7 @@ class ModelConfig:
         """Check if this config applies to the given query."""
         if self.exchange != exchange:
             return False
-        if lead_hours not in self.leads:
+        if lead_bucket(lead_hours) not in self.leads:
             return False
         if self.region == "*":
             return True
@@ -73,8 +85,8 @@ class ModelConfig:
 
 _DEFAULT_ENTRIES: list[ModelConfig] = [
     # OLS is the primary signal source across D-0/D-1/D-2.
-    # D-2 remains research-only because signal_engine suppresses OMS dispatch
-    # for lead_hours > 24 even when a primary is available.
+    # Signal engine uses rolling lead hours, while registry entries remain the
+    # governed canonical D-0/D-1/D-2 buckets.
     ModelConfig(
         name="ols",
         variant="ols_base",

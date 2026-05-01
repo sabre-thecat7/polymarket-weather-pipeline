@@ -361,14 +361,27 @@ V2_LIVE_ALLOCATIONS: dict[str, float] = (
 )
 
 
+def live_no_lead_bucket(lead_hours: int | None) -> int | None:
+    """Return canonical D1/D2 live lead bucket for rolling lead hours."""
+    try:
+        lead = int(lead_hours or 0)
+    except (TypeError, ValueError):
+        return None
+    if 12 <= lead <= 24:
+        return 24
+    if 24 < lead <= 48:
+        return 48
+    return None
+
+
 def is_d1_no_live_lead_hours(lead_hours: int | None) -> bool:
     """Return True for D-1 NO live policy lead."""
-    return int(lead_hours or 0) == 24
+    return live_no_lead_bucket(lead_hours) == 24
 
 
 def is_d2_no_live_lead_hours(lead_hours: int | None) -> bool:
     """Return True for D-2 NO live policy lead."""
-    return int(lead_hours or 0) == 48
+    return live_no_lead_bucket(lead_hours) == 48
 
 
 def is_live_no_lead_hours(lead_hours: int | None) -> bool:

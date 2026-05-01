@@ -7,7 +7,10 @@ def _base_summary():
         "lookback_hours": 24,
         "risk": {"open_exposure_total": 0.0, "same_key_over_cap": []},
         "violation_count": 0,
-        "orders": {"reject_reasons": []},
+        "orders": {
+            "reject_reasons": [],
+            "no_empty_book_passive": {"open": {"orders": 0, "notional": 0.0}},
+        },
     }
 
 
@@ -70,6 +73,26 @@ def test_cancelled_live_order_is_not_accepted():
         )
         is False
     )
+
+
+def test_monitor_accepts_rolling_d2_live_lead(monkeypatch):
+    import v2.config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D2_NO_LIVE_CITIES", {"Madrid"})
+
+    row = {
+        "mode": "live",
+        "order_action": "BUY",
+        "status": "acked",
+        "city": "Madrid",
+        "side": "NO",
+        "lead_hours": 39,
+        "price": 0.675,
+        "edge": -0.17,
+    }
+
+    assert monitor._classify_violation(row) is None
 
 
 def test_monitor_fail_on_violation_checks_summary_count():

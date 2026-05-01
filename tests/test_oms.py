@@ -546,6 +546,57 @@ class TestDryModeSafety:
         mock_place.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_no_empty_book_passive_sizing_keeps_min_share_floor(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_ENABLED", True)
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER", 0.25)
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD", 25.0)
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        inserted = []
+        signal = {
+            "signal_id": 233,
+            "city": "Taipei",
+            "market_date": "2099-01-03",
+            "bucket": "32°C",
+            "side": "NO",
+            "price": 0.75,
+            "size_usd": 8.0,
+            "edge": -0.20,
+            "signal_source": "ols",
+            "lead_hours": 48,
+            "bid": 0,
+            "ask": 0,
+            "clob_token_id": "token-empty-no-small",
+        }
+
+        with (
+            patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+            patch.object(oms, "_is_duplicate", return_value=False),
+            patch.object(oms, "_no_empty_book_passive_usage", return_value=(0, 0.0)),
+            patch.object(
+                oms, "_insert_order", side_effect=lambda order: inserted.append(order) or 1001
+            ),
+            patch.object(
+                oms,
+                "_read_book_depth",
+                new=AsyncMock(return_value={"ask_depth": 0, "bid_depth": 0}),
+            ),
+            patch.object(oms, "_place_live_order", new=AsyncMock()) as mock_place,
+        ):
+            result = await oms.on_signal(signal)
+
+        assert result is not None
+        assert inserted[0]["execution_algo"] == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
+        assert inserted[0]["size_usd"] == pytest.approx(3.75)
+        assert inserted[0]["shares"] == pytest.approx(5.0)
+        mock_place.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_no_empty_book_passive_cap_rejects_before_post(self, monkeypatch):
         from unittest.mock import MagicMock, patch
 

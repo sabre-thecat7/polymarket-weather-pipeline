@@ -26,6 +26,9 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import httpx
+from redis.exceptions import RedisError
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
@@ -77,12 +80,27 @@ _MAX_SIGNALS_PER_CITY_DATE = 8
 #     Only trust model probs in the uncertain range.
 _MODEL_PROB_FLOOR = 0.01  # Skip NO signals when our_prob < 1%
 _MODEL_PROB_CEIL = 0.99  # Skip YES signals when our_prob > 99%
+_REST_BBO_FALLBACK_TIMEOUT_S = 1.5  # keep fallback tight in the live path
 
 
 def _d2_live_dispatch_enabled(city: str, lead_hours: int) -> bool:
     return (
-        lead_hours == 48 and bool(v2cfg.V2_D2_LIVE_ENABLED) and city in v2cfg.V2_D2_NO_LIVE_CITIES
+        v2cfg.is_d2_no_live_lead_hours(lead_hours)
+        and bool(v2cfg.V2_D2_LIVE_ENABLED)
+        and city in v2cfg.V2_D2_NO_LIVE_CITIES
     )
+
+
+def _lead_bucket_for_thresholds(lead_hours: int) -> int:
+    """Map rolling lead hours to the configured D0/D1/D2 threshold bucket."""
+    lead = int(lead_hours or 0)
+    if lead < 12:
+        return 0
+    if lead <= 24:
+        return 24
+    if lead <= 48:
+        return 48
+    return lead
 
 
 # ── Pillar 3: Sizing overlay (calibration confidence + XGB + drawdown) ──
@@ -267,6 +285,163 @@ class SignalEngine:
         self._morning_reval_blocks: dict[str, dict[str, str]] = {}
         self._reset_cycle_metrics()
         self._ensure_table()
+
+    @staticmethod
+    def _bbo_has_book(bid: float, ask: float) -> bool:
+        return bid > 0.0 or 0.0 < ask < 1.0
+
+    @staticmethod
+    def _parse_price_levels(levels: list[dict]) -> dict[float, float]:
+        parsed: dict[float, float] = {}
+        for level in levels or []:
+            try:
+                price = float(level.get("price"))
+                size = float(level.get("size"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if price > 0 and size > 0:
+                parsed[price] = size
+        return parsed
+
+    @staticmethod
+    def _depth_from_levels(
+        bids: dict[float, float],
+        asks: dict[float, float],
+        best_bid: float,
+        best_ask: float,
+        *,
+        n_ticks: int = 5,
+    ) -> dict[str, str]:
+        tick = 0.01
+        depth_at_ask = asks.get(best_ask, 0.0) * best_ask if best_ask > 0 else 0.0
+        depth_at_bid = bids.get(best_bid, 0.0) * best_bid if best_bid > 0 else 0.0
+        ask_upper = best_ask + n_ticks * tick if best_ask > 0 else 0.0
+        bid_lower = best_bid - n_ticks * tick if best_bid > 0 else 0.0
+        total_ask = (
+            sum(size * price for price, size in asks.items() if best_ask <= price <= ask_upper)
+            if best_ask > 0
+            else 0.0
+        )
+        total_bid = (
+            sum(size * price for price, size in bids.items() if bid_lower <= price <= best_bid)
+            if best_bid > 0
+            else 0.0
+        )
+        return {
+            "depth_at_ask": str(round(depth_at_ask, 2)),
+            "depth_at_bid": str(round(depth_at_bid, 2)),
+            "total_ask_5tick": str(round(total_ask, 2)),
+            "total_bid_5tick": str(round(total_bid, 2)),
+            "ask_levels": str(len(asks)),
+            "bid_levels": str(len(bids)),
+        }
+
+    async def _fetch_rest_bbo(self, token_id: str) -> tuple[float, float] | None:
+        """Fetch a fresh CLOB BBO for live dispatch when Redis has no book."""
+        if not token_id:
+            return None
+
+        try:
+            async with httpx.AsyncClient(timeout=_REST_BBO_FALLBACK_TIMEOUT_S) as client:
+                resp = await client.get(
+                    f"{v2cfg.CLOB_REST_URL}/book",
+                    params={"token_id": token_id},
+                )
+            if resp.status_code != 200:
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    log.warning(
+                        "REST BBO fallback non-200 for token %s status=%s",
+                        token_id[:8],
+                        resp.status_code,
+                    )
+                else:
+                    log.debug(
+                        "REST BBO fallback non-200 for token %s status=%s",
+                        token_id[:8],
+                        resp.status_code,
+                    )
+                return None
+            data = resp.json()
+        except (httpx.HTTPError, TypeError, ValueError):
+            log.debug("REST BBO fallback failed for token %s", token_id[:8], exc_info=True)
+            return None
+
+        bids = self._parse_price_levels(data.get("bids") or [])
+        asks = self._parse_price_levels(data.get("asks") or [])
+        best_bid = max(bids, default=0.0)
+        best_ask = min(asks, default=0.0)
+        if not self._bbo_has_book(best_bid, best_ask):
+            return None
+
+        now = datetime.now(timezone.utc).isoformat()
+        price_data = {
+            "best_bid": str(best_bid),
+            "best_ask": str(best_ask),
+            "ts": now,
+            "source": "rest_fallback",
+        }
+        if best_bid > 0.0 and best_ask > 0.0:
+            price_data["spread"] = str(round(best_ask - best_bid, 4))
+            price_data["mid"] = str(round((best_bid + best_ask) / 2, 4))
+
+        try:
+            price_key = v2cfg.KEY_PRICES.format(token_id=token_id)
+            await self.redis.hset(price_key, mapping=price_data)
+            await self.redis.expire(price_key, v2cfg.TTL_PRICES)
+
+            depth = self._depth_from_levels(bids, asks, best_bid, best_ask)
+            depth["ts"] = now
+            depth_key = v2cfg.KEY_DEPTH.format(token_id=token_id)
+            await self.redis.hset(depth_key, mapping=depth)
+            await self.redis.expire(depth_key, v2cfg.TTL_DEPTH)
+        except (RedisError, TypeError, ValueError):
+            log.debug("Redis write failed for REST BBO fallback %s", token_id[:8], exc_info=True)
+
+        log.info(
+            "REST BBO fallback refreshed token %s bid=%.3f ask=%.3f",
+            token_id[:8],
+            best_bid,
+            best_ask,
+        )
+        return best_bid, best_ask
+
+    async def _read_token_bbo(
+        self,
+        token_id: str | None,
+        *,
+        allow_rest_fallback: bool = False,
+    ) -> tuple[float, float]:
+        if not token_id:
+            return 0.0, 0.0
+
+        bid, ask = 0.0, 0.0
+        price_key = v2cfg.KEY_PRICES.format(token_id=token_id)
+        price_data = await self.redis.hgetall(price_key)
+        if price_data:
+            try:
+                bid = float(price_data.get("best_bid", 0) or 0)
+                ask = float(price_data.get("best_ask", 0) or 0)
+            except (ValueError, TypeError):
+                bid, ask = 0.0, 0.0
+
+        if allow_rest_fallback and not self._bbo_has_book(bid, ask):
+            rest_bbo = await self._fetch_rest_bbo(token_id)
+            if rest_bbo is not None:
+                return rest_bbo
+
+        return bid, ask
+
+    def _should_allow_live_bbo_fallback(self, city: str, lead_hours: int, side: str) -> bool:
+        """Allow REST fallback only for routable live D1/D2 NO candidates."""
+        if not self.oms or getattr(self.oms, "mode", None) != "live":
+            return False
+        if str(side or "").upper() != "NO":
+            return False
+        if v2cfg.is_d1_no_live_lead_hours(lead_hours):
+            return city in v2cfg.V2_D1_NO_LIVE_CITIES
+        if v2cfg.is_d2_no_live_lead_hours(lead_hours):
+            return bool(v2cfg.V2_D2_LIVE_ENABLED) and city in v2cfg.V2_D2_NO_LIVE_CITIES
+        return False
 
     @staticmethod
     def _live_oms_candidate_key(
@@ -1061,8 +1236,9 @@ class SignalEngine:
                 )
                 return
 
+        lead_bucket = _lead_bucket_for_thresholds(lead_hours)
         edge_table = INTL_MIN_EDGE if is_intl else MIN_EDGE
-        min_edge = edge_table.get(lead_hours, 0.05)
+        min_edge = edge_table.get(lead_bucket, 0.05)
 
         # Load forecasts from Redis — with age check
         forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
@@ -1334,7 +1510,10 @@ class SignalEngine:
         # Story 14: runtime NO guardrails for INTL OLS D-1 path only.
         # Calibrated on D-1 data; D-0/D-2 do not have backtest evidence for these thresholds.
         guardrail_mode = (
-            (not panel_gap_hard_blocked) and is_intl and signal_source == "ols" and lead_hours == 24
+            (not panel_gap_hard_blocked)
+            and is_intl
+            and signal_source == "ols"
+            and lead_bucket == 24
         )
         divergence_block_no = False
         xgb_fail_open_logged = False
@@ -1735,7 +1914,7 @@ class SignalEngine:
 
             # Shadow: US D-1 NO suppression candidate. Persist telemetry only
             # after the signal survives all downstream gates.
-            if side == "NO" and signal_source == "ols" and not is_intl and lead_hours == 24:
+            if side == "NO" and signal_source == "ols" and not is_intl and lead_bucket == 24:
                 _shadow_tags.append("us_d1_no")
 
             if _shadow_tags:
@@ -1810,7 +1989,10 @@ class SignalEngine:
                     "xgb_disagree": (xgb_disagree_state if side == "NO" else None),
                     "negative_weight_count": negative_weight_count,
                     "us_d1_no_shadow": (
-                        side == "NO" and signal_source == "ols" and not is_intl and lead_hours == 24
+                        side == "NO"
+                        and signal_source == "ols"
+                        and not is_intl
+                        and lead_bucket == 24
                     ),
                 }
             )
@@ -1971,20 +2153,21 @@ class SignalEngine:
                     token_info = token_map.get(signal["label"], {})
                     signal_id = signal_ids[signal_index] if signal_index < len(signal_ids) else None
 
-                    # Look up bid/ask from Redis CLOB prices
-                    bid, ask = 0.0, 0.0
+                    # Look up executable BBO. If the Redis WS cache is missing
+                    # for a live order, refresh once from CLOB REST before OMS
+                    # classifies the token as empty-book.
                     tok_id = token_info.get(
                         "clob_token_yes" if signal["side"] == "YES" else "clob_token_no"
                     )
-                    if tok_id:
-                        price_key = v2cfg.KEY_PRICES.format(token_id=tok_id)
-                        price_data = await self.redis.hgetall(price_key)
-                        if price_data:
-                            try:
-                                bid = float(price_data.get("best_bid", 0))
-                                ask = float(price_data.get("best_ask", 0))
-                            except (ValueError, TypeError):
-                                pass
+                    allow_bbo_fallback = self._should_allow_live_bbo_fallback(
+                        city,
+                        lead_hours,
+                        signal["side"],
+                    )
+                    bid, ask = await self._read_token_bbo(
+                        tok_id,
+                        allow_rest_fallback=allow_bbo_fallback,
+                    )
 
                     # Forecast timestamp for stale data check
                     forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
@@ -2034,19 +2217,10 @@ class SignalEngine:
                     entry_price = mkt_yes if s["side"] == "YES" else (1.0 - mkt_yes)
                     token_info = token_map.get(s["label"], {}) if token_map else {}
                     signal_id = signal_ids[i] if i < len(signal_ids) else None
-                    bid, ask = 0.0, 0.0
                     tok_id = token_info.get(
                         "clob_token_yes" if s["side"] == "YES" else "clob_token_no"
                     )
-                    if tok_id:
-                        price_key = v2cfg.KEY_PRICES.format(token_id=tok_id)
-                        price_data = await self.redis.hgetall(price_key)
-                        if price_data:
-                            try:
-                                bid = float(price_data.get("best_bid", 0))
-                                ask = float(price_data.get("best_ask", 0))
-                            except (ValueError, TypeError):
-                                pass
+                    bid, ask = await self._read_token_bbo(tok_id)
                     forecast_key = v2cfg.KEY_FORECASTS.format(city=city, date=target_date)
                     data_ts = await self.redis.hget(forecast_key, "ts") or ""
                     try:
@@ -2721,7 +2895,7 @@ class SignalEngine:
         normalized_xgb_disagree = False
         for blocked_row in blocked_rows:
             reason = blocked_row.get("reason")
-            if reason == "xgb_disagree" and lead_hours != 24:
+            if reason == "xgb_disagree" and not v2cfg.is_d1_no_live_lead_hours(lead_hours):
                 normalized_row = dict(blocked_row)
                 normalized_row["reason"] = "xgb_disagree_shadow"
                 normalized_rows.append(normalized_row)
@@ -2791,7 +2965,7 @@ class SignalEngine:
 
         Returns (total, city_date, d0_total, d1_total, d2_total, city_d0,
                  city_d1, city_d2, d0_pos_count, d1_pos_count, d2_pos_count).
-        D-0 = lead_hours < 12, D-1 = 12..36h, D-2 = >= 36h.
+        D-0 = lead_hours < 12, D-1 = 12..24h, D-2 = 25..48h.
         Mode parameter ensures dry OMS uses dry budget, live uses live.
         """
         conn = None
@@ -2833,20 +3007,20 @@ class SignalEngine:
             ).fetchone()
             d0, d0_count = row[0], row[1]
 
-            # D-1 deployed + count (12h <= lead_hours < 36h)
+            # D-1 deployed + count (12h <= lead_hours <= 24h)
             row = conn.execute(
                 f"""SELECT COALESCE(SUM(o.size_usd), 0), COUNT(*) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.lead_hours >= 12 AND o.lead_hours < 36 AND {_open_filter}""",
+                WHERE o.lead_hours >= 12 AND o.lead_hours <= 24 AND {_open_filter}""",
                 [mode],
             ).fetchone()
             d1, d1_count = row[0], row[1]
 
-            # D-2 deployed + count (lead_hours >= 36h; D-3+ is killed upstream)
+            # D-2 deployed + count (24h < lead_hours <= 48h; D-3+ is killed upstream)
             row = conn.execute(
                 f"""SELECT COALESCE(SUM(o.size_usd), 0), COUNT(*) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.lead_hours >= 36 AND {_open_filter}""",
+                WHERE o.lead_hours > 24 AND o.lead_hours <= 48 AND {_open_filter}""",
                 [mode],
             ).fetchone()
             d2, d2_count = row[0], row[1]
@@ -2863,14 +3037,15 @@ class SignalEngine:
                 f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
                 WHERE o.city = ? AND o.market_date = ? AND o.lead_hours >= 12
-                  AND o.lead_hours < 36 AND {_open_filter}""",
+                                    AND o.lead_hours <= 24 AND {_open_filter}""",
                 [city, target_date, mode],
             ).fetchone()[0]
 
             city_d2 = conn.execute(
                 f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.city = ? AND o.market_date = ? AND o.lead_hours >= 36 AND {_open_filter}""",
+                                WHERE o.city = ? AND o.market_date = ? AND o.lead_hours > 24
+                                    AND o.lead_hours <= 48 AND {_open_filter}""",
                 [city, target_date, mode],
             ).fetchone()[0]
 

@@ -106,7 +106,7 @@ def _classify_violation(row: dict[str, Any]) -> str | None:
         return "accepted_unknown_lead"
 
     city = str(row.get("city") or "")
-    if lead_hours == 24:
+    if v2cfg.is_d1_no_live_lead_hours(lead_hours):
         if city not in v2cfg.V2_D1_NO_LIVE_CITIES:
             return "accepted_d1_off_roster"
         if _entry_band(row.get("price")) in v2cfg.V2_D1_NO_BLOCKED_ENTRY_BANDS:
@@ -115,7 +115,7 @@ def _classify_violation(row: dict[str, Any]) -> str | None:
             return "accepted_d1_below_min_edge"
         return None
 
-    if lead_hours == 48:
+    if v2cfg.is_d2_no_live_lead_hours(lead_hours):
         if not v2cfg.V2_D2_LIVE_ENABLED:
             return "accepted_d2_when_disabled"
         if city not in v2cfg.V2_D2_NO_LIVE_CITIES:
@@ -217,7 +217,8 @@ def _fetch_recent_signal_summary(hours: int) -> list[dict[str, Any]]:
             SELECT lead_hours, side, signal_source, city, COUNT(*) AS n
             FROM v2_signals
             WHERE {signal_ts} > datetime('now', ?)
-              AND lead_hours IN (24, 48)
+                            AND lead_hours >= 12
+                            AND lead_hours <= 48
               {city_clause}
             GROUP BY lead_hours, side, signal_source, city
             ORDER BY lead_hours, side, signal_source, n DESC, city
@@ -250,7 +251,8 @@ def _fetch_open_exposure() -> list[dict[str, Any]]:
             WHERE o.mode = 'live'
               AND COALESCE(o.order_action, 'BUY') = 'BUY'
               AND o.side = 'NO'
-              AND o.lead_hours IN (24, 48)
+              AND o.lead_hours >= 12
+              AND o.lead_hours <= 48
               AND o.status IN ('new', 'sent', 'acked', 'partial', 'filled')
               AND (o.status != 'filled' OR p.status IS NULL OR p.status = 'open')
             GROUP BY o.lead_hours, o.city
@@ -280,7 +282,8 @@ def _fetch_same_key_over_cap() -> list[dict[str, Any]]:
             LEFT JOIN v2_positions p ON p.order_id = o.id
             WHERE o.mode = 'live'
               AND o.side = 'NO'
-              AND o.lead_hours IN (24, 48)
+              AND o.lead_hours >= 12
+              AND o.lead_hours <= 48
               AND COALESCE(o.order_action, 'BUY') = 'BUY'
               AND o.status IN ('new', 'sent', 'acked', 'partial', 'filled')
               AND (o.status != 'filled' OR p.status IS NULL OR p.status = 'open')
