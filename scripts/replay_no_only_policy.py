@@ -1,7 +1,8 @@
 """Replay the Apr 29 NO-only live BUY policy against resolved V2 signals.
 
 This is the NR-6 exact-policy check for the live roster/routing rebalance.
-It scores resolved D-1 NO signal-ledger rows for the current live city roster,
+It scores resolved NO signal-ledger rows for selected lead horizons
+for the current live city roster,
 dedupes to the latest signal per city/date/bucket/source, and reports the
 implemented live policy plus the optional XGB pilot sleeve.
 
@@ -34,6 +35,7 @@ class ReplayRow:
     bucket: str
     side: str
     signal_source: str
+    lead_hours: int
     entry_price: float
     size_usd: float
     pnl: float
@@ -43,7 +45,7 @@ class ReplayRow:
 
     @property
     def key(self) -> tuple[str, str, str, str, int]:
-        return (self.city, self.market_date, self.bucket, self.side, 24)
+        return (self.city, self.market_date, self.bucket, self.side, self.lead_hours)
 
     @property
     def price_band(self) -> str:
@@ -121,6 +123,7 @@ def _score_signal(row, *, cap_xgb: bool) -> ReplayRow | None:
         bucket=row["bucket"],
         side="NO",
         signal_source=signal_source,
+        lead_hours=int(row["lead_hours"]),
         entry_price=entry_price,
         size_usd=size_usd,
         pnl=pnl,
@@ -130,10 +133,18 @@ def _score_signal(row, *, cap_xgb: bool) -> ReplayRow | None:
     )
 
 
-def load_resolved_no_rows(epoch: str = POST_EPOCH_DATE) -> list[ReplayRow]:
+def load_resolved_no_rows(
+    epoch: str = POST_EPOCH_DATE,
+    lead_hours: tuple[int, ...] = (24,),
+) -> list[ReplayRow]:
     live_cities = sorted(v2cfg.V2_LIVE_ALLOCATIONS)
     conn = get_conn("trading")
     conn.row_factory = None
+    if not lead_hours:
+        return []
+    lead_hours = tuple(sorted(set(lead_hours)))
+    lead_placeholders = ", ".join("?" for _ in lead_hours)
+    params: list[object] = [epoch, *lead_hours, json.dumps(live_cities)]
     try:
         rows = conn.execute(
             """
@@ -147,19 +158,19 @@ def load_resolved_no_rows(epoch: str = POST_EPOCH_DATE) -> list[ReplayRow]:
                 FROM v2_signals s
                 JOIN wu_daily w ON w.city = s.city AND w.date = s.market_date
                 WHERE s.market_date >= ?
-                  AND s.lead_hours = 24
+                  AND s.lead_hours IN ({})
                   AND s.side = 'NO'
                   AND s.city IN (SELECT value FROM json_each(?))
                   AND s.mkt_prob IS NOT NULL
                   AND s.size_usd IS NOT NULL
             )
-            SELECT id, city, market_date, bucket, side, signal_source, mkt_prob,
+            SELECT id, city, market_date, bucket, side, signal_source, mkt_prob, lead_hours,
                    size_usd, xgb_confirmed, xgb_disagree, max_temp
             FROM resolved
             WHERE rn = 1
             ORDER BY market_date, city, bucket, signal_source
-            """,
-            [epoch, json.dumps(live_cities)],
+            """.format(lead_placeholders),
+            params,
         ).fetchall()
     finally:
         conn.close()
@@ -172,6 +183,7 @@ def load_resolved_no_rows(epoch: str = POST_EPOCH_DATE) -> list[ReplayRow]:
         "side",
         "signal_source",
         "mkt_prob",
+        "lead_hours",
         "size_usd",
         "xgb_confirmed",
         "xgb_disagree",
@@ -221,8 +233,11 @@ def grouped_summary(rows: list[ReplayRow], field: str) -> dict[str, dict[str, ob
     return {key: summarize(group_rows) for key, group_rows in sorted(groups.items())}
 
 
-def collect_replay(epoch: str = POST_EPOCH_DATE) -> dict[str, object]:
-    rows = load_resolved_no_rows(epoch)
+def collect_replay(
+    epoch: str = POST_EPOCH_DATE,
+    lead_hours: tuple[int, ...] = (24,),
+) -> dict[str, object]:
+    rows = load_resolved_no_rows(epoch, lead_hours=lead_hours)
     slices = policy_slices(rows)
     policies = {name: summarize(policy_rows) for name, policy_rows in slices.items()}
     combined = slices["active_live_ols_confirmed_plus_capped_xgb"]
@@ -271,7 +286,7 @@ def render_markdown(summary: dict[str, object]) -> str:
     policies = summary["policies"]
     gate = summary["gate"]
     lines = [
-        "# NO-Only D-1 Policy Replay",
+        "# NO-Only D-1/D-2 Policy Replay",
         "",
         f"Generated: {summary['generated_at']}",
         f"Epoch: `{summary['epoch']}`",
@@ -362,10 +377,19 @@ def render_markdown(summary: dict[str, object]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--epoch", default=POST_EPOCH_DATE)
+    parser.add_argument(
+        "--lead-hours",
+        default="24",
+        help="Comma-separated lead-hours to include (default: 24). Use 24,48 for D-1/D-2 replay.",
+    )
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args(argv)
 
-    summary = collect_replay(args.epoch)
+    requested_leads = tuple(
+        int(item.strip()) for item in args.lead_hours.split(",") if item.strip()
+    )
+
+    summary = collect_replay(args.epoch, lead_hours=requested_leads)
     markdown = render_markdown(summary)
     print(markdown)
 

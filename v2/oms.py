@@ -281,11 +281,22 @@ class OMS:
         try:
             lead_hours = int(signal.get("lead_hours"))
         except (TypeError, ValueError):
-            return v2cfg.V2_LIVE_BUY_NOT_D1_REJECT_REASON
-        if lead_hours != 24:
-            return v2cfg.V2_LIVE_BUY_NOT_D1_REJECT_REASON
+            return v2cfg.V2_LIVE_BUY_UNSUPPORTED_LEAD_REJECT_REASON
+        if not v2cfg.is_live_no_lead_hours(lead_hours):
+            return v2cfg.V2_LIVE_BUY_UNSUPPORTED_LEAD_REJECT_REASON
+
+        is_d1_lead = v2cfg.is_d1_no_live_lead_hours(lead_hours)
+        is_d2_lead = v2cfg.is_d2_no_live_lead_hours(lead_hours)
 
         city = str(signal.get("city") or "")
+        if is_d1_lead and city not in v2cfg.V2_D1_NO_LIVE_CITIES:
+            return v2cfg.V2_D1_NO_CITY_REJECT_REASON
+        if is_d2_lead:
+            if not v2cfg.V2_D2_LIVE_ENABLED:
+                return v2cfg.V2_D2_NO_LIVE_DISABLED_REJECT_REASON
+            if city not in v2cfg.V2_D2_NO_LIVE_CITIES:
+                return v2cfg.V2_D2_NO_CITY_REJECT_REASON
+
         if (
             city in v2cfg.V2_LIVE_PROBATION_CITIES
             and city not in v2cfg.V2_LIVE_PROBATION_READY_CITIES
@@ -296,11 +307,27 @@ class OMS:
             price = float(signal.get("price"))
         except (TypeError, ValueError):
             price = None
-        if price is not None and 0.70 <= price < 0.85:
-            return v2cfg.V2_LIVE_NO_70_85C_REJECT_REASON
+        entry_band = v2cfg.live_entry_band(price)
+        if is_d1_lead and entry_band in v2cfg.V2_D1_NO_BLOCKED_ENTRY_BANDS:
+            if entry_band == "70-85c":
+                return v2cfg.V2_LIVE_NO_70_85C_REJECT_REASON
+            return v2cfg.V2_D1_NO_BAND_REJECT_REASON
+        if is_d2_lead and entry_band in v2cfg.V2_D2_NO_BLOCKED_ENTRY_BANDS:
+            return v2cfg.V2_D2_NO_BAND_REJECT_REASON
+
+        try:
+            edge = abs(float(signal.get("edge")))
+        except (TypeError, ValueError):
+            edge = 0.0
+        if is_d1_lead and edge < v2cfg.V2_D1_NO_MIN_EDGE:
+            return v2cfg.V2_D1_NO_EDGE_REJECT_REASON
+        if is_d2_lead and edge < v2cfg.V2_D2_NO_MIN_EDGE:
+            return v2cfg.V2_D2_NO_EDGE_REJECT_REASON
 
         signal_source = str(signal.get("signal_source", "ols") or "ols").lower()
         if signal_source == "ols":
+            if is_d2_lead:
+                return None
             xgb_confirmed = int(signal.get("xgb_confirmed") or 0) == 1
             xgb_disagree = int(signal.get("xgb_disagree") or 0) == 1
             if not xgb_confirmed or xgb_disagree:
@@ -314,7 +341,7 @@ class OMS:
                 price = float(signal.get("price"))
             except (TypeError, ValueError):
                 return v2cfg.V2_XGB_MISSING_PRICE_REJECT_REASON
-            if 0.70 <= price < 0.85:
+            if is_d1_lead and v2cfg.live_entry_band(price) in v2cfg.V2_D1_NO_BLOCKED_ENTRY_BANDS:
                 return v2cfg.V2_XGB_NO_70_85C_REJECT_REASON
             return None
 
@@ -401,7 +428,7 @@ class OMS:
             # Same side dedup (scoped to mode — dry and live are independent)
             # Exclude filled orders whose positions are already closed (allow re-entry)
             row = conn.execute(
-                """SELECT o.id, o.price, o.clob_order_id, o.status FROM v2_orders o
+                """SELECT o.id, o.price, o.clob_order_id, o.status, o.lead_hours FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
                 WHERE o.city = ? AND o.market_date = ? AND o.bucket = ? AND o.side = ?
                   AND o.mode = ?
@@ -418,22 +445,32 @@ class OMS:
             # Orders in 'sent' state may not have clob_order_id yet (persisted on ack).
             # Without an ID, CLOB cancel is impossible — dedup blocks until ack arrives.
             if row and self.mode == "live" and row[3] in ("sent", "acked") and row[2]:
-                old_price = row[1] or 0
-                price_diff = abs(new_price - old_price) / old_price if old_price > 0 else 1
-                if price_diff > 0.01:  # >1% price change → flag for reprice
-                    signal["_reprice_cancel_clob_id"] = row[2]  # CLOB order to cancel
-                    signal["_reprice_cancel_db_id"] = row[0]  # DB order to mark cancelled
-                    log.info(
-                        "OMS reprice: flagged order %d for cancel (%s %s %s @ %.3f) → new @ %.3f (%.1f%% change)",
-                        row[0],
-                        city,
-                        bucket,
-                        side,
-                        old_price,
-                        new_price,
-                        price_diff * 100,
-                    )
-                    return False  # Allow new order through
+                try:
+                    existing_lead = int(row[4]) if len(row) > 4 and row[4] is not None else None
+                    new_lead = int(signal.get("lead_hours"))
+                except (TypeError, ValueError):
+                    existing_lead = None
+                    new_lead = None
+
+                # U5 reprice is only valid when lead_hours is identical.
+                # Different leads must stay blocked so same-key caps are enforced.
+                if existing_lead is not None and existing_lead == new_lead:
+                    old_price = row[1] or 0
+                    price_diff = abs(new_price - old_price) / old_price if old_price > 0 else 1
+                    if price_diff > 0.01:  # >1% price change → flag for reprice
+                        signal["_reprice_cancel_clob_id"] = row[2]  # CLOB order to cancel
+                        signal["_reprice_cancel_db_id"] = row[0]  # DB order to mark cancelled
+                        log.info(
+                            "OMS reprice: flagged order %d for cancel (%s %s %s @ %.3f) → new @ %.3f (%.1f%% change)",
+                            row[0],
+                            city,
+                            bucket,
+                            side,
+                            old_price,
+                            new_price,
+                            price_diff * 100,
+                        )
+                        return False  # Allow new order through
 
             if not row:
                 # Opposing position check — block YES if NO exists on same bucket (and vice versa)
@@ -461,7 +498,19 @@ class OMS:
                     )
                     return True
             if row:
-                signal["_oms_skip_reason"] = "duplicate_order_exists"
+                try:
+                    existing_lead = int(row[4]) if len(row) > 4 and row[4] is not None else None
+                    new_lead = int(signal.get("lead_hours"))
+                except (TypeError, ValueError):
+                    existing_lead = None
+                    new_lead = None
+                signal["_oms_skip_reason"] = (
+                    v2cfg.V2_LIVE_SAME_KEY_EXPOSURE_REJECT_REASON
+                    if self.mode == "live"
+                    and existing_lead is not None
+                    and existing_lead != new_lead
+                    else "duplicate_order_exists"
+                )
                 log.debug(
                     "OMS dedup: skipping %s %s %s %s (order %d exists)",
                     signal.get("city"),

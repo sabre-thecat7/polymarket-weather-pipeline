@@ -1,3 +1,195 @@
+# Phase: D1/D2 NO Live Top-10 Rollout
+Mode: story
+Started: 2026-04-30
+Last updated: 2026-04-30
+Status: deployed; first post-restart rollout watch passed with known Story 23 warning. This phase promotes the D2 NO sleeve live immediately, without a shadow-only phase, and replaces the prior single D1 roster with lead-specific D1 top-10 and D2 top-10 live rosters.
+
+Strategy summary:
+- New live BUYs remain NO-only.
+- D1 means `lead_hours = 24`; D2 means `lead_hours = 48`; D0 remains blocked.
+- D1 top-10 live cities: Istanbul, Houston, Dallas, Moscow, Austin, Singapore, Hong Kong, Taipei, Chongqing, Wuhan.
+- D2 top-10 live cities: Buenos Aires, Istanbul, Madrid, Moscow, Warsaw, Busan, Taipei, Helsinki, Chengdu, Wuhan.
+- D2 live is enabled now through `V2_D2_LIVE_ENABLED=true` by default and `V2_LIVE_MAX_LEAD_HOURS=48`.
+- D1/D2 NO live budget cap is `$2,200` total, split `$1,100` D1 and `$1,100` D2.
+- Same city/date/bucket/side exposure is not blindly stacked; active duplicate same-key BUYs are blocked and reported as same-key cap hits when they cross D1/D2 leads.
+
+Risk posture:
+- Aggressive deployment is accepted by the operator, but it remains bounded by live bankroll, portfolio exposure, risk gate, lead-specific city rosters, and D1/D2 sleeve budgets.
+- D1 sleeve budget target: 50% of the D1/D2 NO cap, `$1,100`.
+- D2 sleeve budget target: 50% of the D1/D2 NO cap, `$1,100`.
+- Top-15 expansion stays out of this launch and requires the two-week success criteria to pass.
+
+---
+
+## Story D12-1: Promote D2 NO Live With D1/D2 Top-10 Rosters
+Status: deployed; first post-restart rollout watch passed
+
+As the operator, I want D2 NO signals live immediately for the D2 top-10 cities while D1 runs its own top-10 roster so that live capital targets the strongest post-epoch NO sleeves instead of the old single D1 city set.
+
+Acceptance criteria:
+- [x] `v2/config.py` defines separate D1 and D2 top-10 NO live rosters and allocations.
+- [x] D2 live is enabled by default for this rollout; no D2 shadow-only phase is required.
+- [x] `V2_LIVE_CITIES` defaults to the union of the D1 and D2 rosters for defense-in-depth.
+- [x] `V2_LIVE_MAX_LEAD_HOURS` defaults to 48 while D0 remains blocked by OMS policy.
+- [x] D1/D2 NO live budget is capped at `$2,200`, split `$1,100` D1 and `$1,100` D2.
+- [x] D1 live BUYs are accepted only for D1 top-10 NO policy, with the existing OLS/XGB confirmation and D1 `70-85c` NO block preserved.
+- [x] D2 live BUYs are accepted only for D2 top-10 NO policy when D2 live is enabled.
+- [x] YES BUYs, D0 BUYs, off-roster D1/D2 BUYs, unsupported sources, weak edges, and blocked bands produce auditable reject reasons.
+- [x] Same-key D1/D2 duplicate exposure is blocked or reported as a same-key cap hit.
+- [x] Recurring monitor script reports accepted/rejected D1/D2 orders, reject reasons, exposure, price bands, edge filters, city/lead scope, and same-key groups.
+- [x] Success criteria script exits nonzero when policy violations, same-key over-cap groups, disabled D2 config, bad roster cardinality, or portfolio cap breaches appear.
+
+Error handling:
+- Unknown city names, empty roster env overrides, and allocation sums fail at import.
+- D2 can be disabled with `V2_D2_LIVE_ENABLED=false`, which must fail closed in OMS.
+- Monitor scripts must keep running even when there are no recent D1/D2 orders.
+
+### Chunks:
+- [x] Chunk 1: Add lead-specific D1/D2 config, rosters, budgets, and reject reasons.
+- [x] Chunk 2: Enable D2 dispatch in `v2/signal_engine.py` for approved D2 cities and keep non-approved D2 shadow-only.
+- [x] Chunk 3: Replace D1-only OMS live BUY policy with lead-aware D1/D2 NO policy.
+- [x] Chunk 4: Add recurring monitor and success criteria scripts.
+- [x] Chunk 5: Add focused config, OMS, and signal-engine tests.
+- [x] Chunk 6: Update architecture/TODO docs and run focused validation.
+
+E2e tests: focused implementation, launchd restart, and first post-restart rollout watch passing; post-restart gate is WARN only because Story 23 has existing warnings
+Docs updated: yes
+
+Validation:
+- `python -m pytest tests/test_v2_config.py tests/test_oms.py tests/test_v2.py -q --no-cov`: passed.
+- `python -m ruff check v2/config.py v2/oms.py v2/signal_engine.py scripts/monitor_d1_d2_no_live.py scripts/check_d1_d2_success_criteria.py tests/test_v2_config.py tests/test_oms.py tests/test_v2.py`: passed.
+- `python -m scripts.monitor_d1_d2_no_live --hours 1 --json`: passed with 0 policy violations.
+- `python -m scripts.monitor_d1_d2_no_live --hours 1 --fail-on-violation`: passed.
+- `python -m scripts.check_d1_d2_success_criteria --hours 1`: passed.
+- `plutil -lint /Users/sabre/Library/LaunchAgents/com.polymarket.v2.plist`: passed after setting `V2_LIVE_MAX_LEAD_HOURS=48` and explicit `V2_D2_LIVE_ENABLED=true`.
+- `launchctl bootout/bootstrap gui/$(id -u) /Users/sabre/Library/LaunchAgents/com.polymarket.v2.plist`: restarted V2; launchd now shows `V2_LIVE_MAX_LEAD_HOURS=48`, `V2_D2_LIVE_ENABLED=true`, and one running `v2.main` PID.
+- `python -m scripts.health_check --post-restart`: GO.
+- `python -m scripts.validate_v2_execution --hours 24`: PASS.
+- `python -m scripts.validate_v2_collectors --hours 48 --check`: passed.
+- `python -m scripts.post_restart_gate --json`: WARN from existing Story 23 warnings; process count, fill reconcile, dashboard smoke, ops metrics, signal volume, prediction failures, TP chain, split-DB hygiene, and live obs freshness passed.
+
+Apr 30 budget cleanup:
+- D1/D2 NO cap changed from percentage-only sizing to explicit `V2_D1_D2_NO_LIVE_BUDGET_USD=2200`.
+- Sleeve split changed to 50/50: `V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT=0.50`, `V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT=0.50`.
+- Monitor and success criteria now print/check total cap plus D1/D2 dollar caps.
+- `python -m pytest tests/test_v2_config.py tests/test_oms.py tests/test_v2.py -q --no-cov`: passed after the budget cleanup.
+- `python -m ruff check v2/config.py v2/oms.py v2/signal_engine.py scripts/monitor_d1_d2_no_live.py scripts/check_d1_d2_success_criteria.py tests/test_v2_config.py tests/test_oms.py tests/test_v2.py`: passed after the budget cleanup.
+- `plutil -lint /Users/sabre/Library/LaunchAgents/com.polymarket.v2.plist`: passed after adding explicit budget env.
+- V2 restarted again; launchd now shows `V2_D1_D2_NO_LIVE_BUDGET_USD=2200`, `V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT=0.50`, and `V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT=0.50`.
+- `python -m scripts.health_check --post-restart`: GO.
+- `python -m scripts.monitor_d1_d2_no_live --hours 1 --fail-on-violation`: passed with `$2,200` cap, `$1,100`/`$1,100` sleeves, 0 policy violations, and 0 same-key over-cap groups.
+- `python -m scripts.check_d1_d2_success_criteria --hours 1`: passed with budget split check true and exposure `$477.86` versus cap `$2,200.00`.
+- `python -m scripts.post_restart_gate --json`: WARN from existing Story 23 warnings; core restart checks remain pass.
+
+---
+
+# Phase: Wallet Intelligence Sidecar
+Mode: story
+Started: 2026-04-30
+Last updated: 2026-04-30
+Status: Story WI-1 implemented and verified on branch `feat/wallet-intelligence-layer`. This phase adds a read-only analytics/intelligence layer for public competitor wallet behavior in Polymarket highest-temperature markets. It does not route orders, change OMS/risk behavior, mutate existing production SQLite databases, or connect to CLOB.
+
+Scope:
+- Track watched public wallets only for highest-temperature markets.
+- Normalize BUY YES and BUY NO trades; ignore SELL behavior in v1 except raw snapshot retention.
+- Analyze activity by wallet, city, market date, bucket, side, and lead (`D-0`, `D-1`, `D-2`, `D-3+`).
+- Store intelligence data in a separate SQLite sidecar under `data/wallet_analytics/`.
+- Compare wallet behavior to OLS/XGB only as research attribution, never as live routing input.
+
+Safety posture:
+- Analytics-only; no live routing, OMS, risk, CLOB, launchd, Redis, or existing split-DB mutation.
+- Sidecar DB is explicitly separate from `trading`, `weather`, and `market` routed databases.
+- Public API limitations must be surfaced in report notes and snapshots.
+
+---
+
+## Story WI-1: Add Highest-Temperature Wallet Intelligence Sidecar
+Status: done
+
+As the research operator, I want a sidecar intelligence ledger for high-EV public wallets so that we can study competitor BUY YES/BUY NO behavior by lead, city, bucket, and model alignment without changing operational trading behavior.
+
+Acceptance criteria:
+- [x] Three watched wallets are defined: original friend, `0xa49b6ea0a604c581f2a9569db42c192b1c487054`, and `0x594edb9112f526fa6a80b8f858a6379c8a2c1c11`.
+- [x] A read-only snapshot/sync path fetches public wallet trades and writes only to `data/wallet_analytics/wallet_intel.sqlite` or reports.
+- [x] Normalized trade rows include wallet, timestamp, city, market date, bucket, BUY action, YES/NO side, price, size, notional, lead hours, and lead label.
+- [x] Highest-temperature filtering is enforced; non-weather or non-highest-temperature markets are excluded from normalized intelligence rows.
+- [x] Lead summaries report D-0, D-1, D-2, D-3+, and Unknown activity by count and notional.
+- [x] Side-aware OLS/XGB comparison treats BUY YES as YES edge and BUY NO as NO edge.
+- [x] The implementation does not import `v2.main`, connect to CLOB, modify existing routed DBs, or alter OMS/risk/config behavior.
+- [x] Focused tests, a relevant regression slice, and a smoke command pass.
+
+### Chunks:
+- [x] Chunk 1: Add sidecar DB schema and sync CLI for watched public wallets — verified by focused sidecar tests and smoke sync to `/tmp/wallet_intel_smoke.sqlite`.
+- [x] Chunk 2: Add side-aware lead summaries and model-alignment report output — verified by side-aware BUY YES / BUY NO alignment tests.
+- [x] Chunk 3: Add focused tests for filtering, lead labels, side-aware rows, DB isolation, and analytics-only safety — verified by `tests/test_wallet_intelligence.py`.
+- [x] Chunk 4: Run focused, regression, and smoke validation and document results — verified by commands below.
+
+E2e tests: smoke passing
+Docs updated: yes
+
+Validation:
+- `python -m pytest tests/test_wallet_intelligence.py -q --no-cov`: 6 passed.
+- `python -m ruff check wallet_analytics/intelligence.py scripts/sync_wallet_intelligence.py tests/test_wallet_intelligence.py tests/test_wallet_analytics.py`: passed.
+- `python -m pytest tests/test_wallet_analytics.py tests/test_wallet_intelligence.py -q --no-cov`: 21 passed.
+- `python -m pytest tests/test_v2_config.py tests/test_oms.py -q --no-cov`: passed.
+- `python -m scripts.sync_wallet_intelligence --db-path /tmp/wallet_intel_smoke.sqlite --max-trades 5 --skip-model-alignment --no-report`: passed; wrote 7 normalized rows to a temp sidecar DB only.
+- `python -m pytest -q --no-cov`: passed with 5 skipped and 1 unrelated deprecation warning.
+- Editor diagnostics clean for `wallet_analytics/intelligence.py`, `scripts/sync_wallet_intelligence.py`, `tests/test_wallet_intelligence.py`, and `docs/STORIES.md`.
+- Safety grep found `wallet_analytics.intelligence` imports only in the new CLI and tests, not in V2/trading operational paths.
+
+---
+
+## Story WI-1A: Ensure XGB D-0 Shadow Coverage
+Status: done
+
+As the research operator, I want XGB D-0 shadow rows to persist even when live D-0 trading is blocked so that wallet D-0 analysis can compare against actual XGB same-day context.
+
+Acceptance criteria:
+- [x] XGB remains registered as shadow for D-0, D-1, and D-2.
+- [x] D-0 live/primary gates suppress OLS/live dispatch only; they do not suppress registered XGB shadow logging when forecast and market data are fresh.
+- [x] XGB shadow logging is independent of whether OLS produced a tradeable primary signal.
+- [x] D-0 live BUY routing remains blocked by OMS policy; this change only adds research rows.
+- [x] Focused and V2 regression tests pass.
+
+Validation:
+- `python -m pytest tests/test_v2.py -q --no-cov -k "d0_xgb_shadow or d0_noon_gate"`: passed.
+- `python -m ruff check v2/signal_engine.py tests/test_v2.py`: passed.
+- `python -m pytest tests/test_v2.py -q --no-cov`: passed.
+
+---
+
+## Story WI-2: Add Recurring Wallet Intelligence Analytics
+Status: pending
+
+As the research operator, I want recurring wallet intelligence reports with scripts, interpretation notes, and actionable watchlists so that competitor wallet behavior becomes repeatable evidence about strategy patterns and model usefulness instead of one-off analysis.
+
+Acceptance criteria:
+- [ ] Daily report script builds `reports/wallet_intelligence_daily_YYYYMMDD.md` and `.json` from the sidecar DB.
+- [ ] Report starts with concise tables using simple language: Quick findings, Simple takeaways, Wallet archetypes, Watchlist actions, and Model gaps.
+- [ ] Report documents what each section means, why it exists, how it is computed, and what action/research decision it supports.
+- [ ] Three wallet archetypes are summarized every run: `original_friend` cheap YES convexity, `wallet_594e` D-0 NO nowcast behavior, and `wallet_a49b` consensus/confirmation behavior.
+- [ ] Report includes a lead-day split table: D-0 is wallet_594e nowcast research, while D-1 and D-2 remain ongoing research lanes for `original_friend` and `wallet_a49b`.
+- [ ] `wallet_594e` D-0 YES/NO section breaks down price bands, timing bins, WU PF, loser clusters, unresolved exposure, and OLS/XGB alignment.
+- [ ] `wallet_594e` section includes a wallet-only D-0 bucket-elimination rule and shadow score with running max, local time, price, exact-bucket context, adjacent-bucket context, and YES-overlap handling.
+- [ ] `wallet_594e` section compares wallet-triggered only, running-max only, wallet plus running max, wallet plus model context, and YES-exception sleeves.
+- [ ] OLS/XGB coverage decomposition explains labels in plain language: missing city/date, wrong lead only, no exact bucket, adjacent bucket, exact bucket opposite side, and exact same-side support.
+- [ ] Report includes simple examples for `no_exact_signal`, `same_bucket_positive_edge`, `no_signal_group`, and `model_opposes_side`.
+- [ ] Watchlist JSON ranks `late_d0_no_watch`, `cheap_yes_convex_watch`, `consensus_confirm_watch`, and `model_gap_watch` candidates.
+- [ ] Documentation explains that all intelligence output is research-only and must not change OMS, risk, CLOB, Redis, launchd, or live routing behavior.
+
+### Chunks:
+- [ ] Chunk 1: Add daily/weekly report CLI and JSON/Markdown renderers with concise top-level summary tables.
+- [ ] Chunk 2: Add model coverage decomposition with simple label explanations and examples.
+- [ ] Chunk 3: Add `wallet_594e` D-0 deep dive with concise finding/action tables plus YES/NO, price-band, timing, PF, loser-cluster, overlap, rule score, sleeve comparison, and unresolved-exposure sections.
+- [ ] Chunk 4: Add `original_friend` D-1/D-2 cheap YES and `wallet_a49b` D-1/D-2 consensus sections.
+- [ ] Chunk 5: Add watchlist JSON and focused tests for report interpretation labels.
+- [ ] Chunk 6: Update recurring analytics docs and run focused/regression/smoke validation.
+
+E2e tests: pending
+Docs updated: planned (`docs/TODO.md`, future wallet intelligence docs)
+
+---
+
 # Phase: NO-Only Live Roster + D-1 Routing Rebalance
 Mode: tight
 Started: 2026-04-29
@@ -13,24 +205,24 @@ Analytics basis:
 
 Target live roster and starting allocations:
 
-| City | Allocation | Status |
-|---|---:|---|
-| Istanbul | 12% | keep / top NO performer |
-| Chongqing | 11% | keep / top NO performer |
-| Singapore | 10% | keep / top NO performer |
-| Taipei | 8% | keep / target-policy pass |
-| Beijing | 8% | add / shadow pass |
-| Shenzhen | 7% | keep / target-policy pass |
-| Moscow | 7% | add / shadow pass |
-| Toronto | 6% | keep / target-policy pass |
-| Shanghai | 6% | keep / target-policy pass |
-| Tokyo | 6% | add / shadow pass |
-| Chengdu | 5% | keep by operator decision |
-| Chicago | 4% | add / shadow pass |
-| Dallas | 4% | add / shadow pass |
-| Lagos | 2% | add / probation, thin sample |
-| Guangzhou | 2% | add / probation, thin sample |
-| Kuala Lumpur | 2% | add / probation, thin sample |
+| City         | Allocation | Status                       |
+| ------------ | ---------: | ---------------------------- |
+| Istanbul     |        12% | keep / top NO performer      |
+| Chongqing    |        11% | keep / top NO performer      |
+| Singapore    |        10% | keep / top NO performer      |
+| Taipei       |         8% | keep / target-policy pass    |
+| Beijing      |         8% | add / shadow pass            |
+| Shenzhen     |         7% | keep / target-policy pass    |
+| Moscow       |         7% | add / shadow pass            |
+| Toronto      |         6% | keep / target-policy pass    |
+| Shanghai     |         6% | keep / target-policy pass    |
+| Tokyo        |         6% | add / shadow pass            |
+| Chengdu      |         5% | keep by operator decision    |
+| Chicago      |         4% | add / shadow pass            |
+| Dallas       |         4% | add / shadow pass            |
+| Lagos        |         2% | add / probation, thin sample |
+| Guangzhou    |         2% | add / probation, thin sample |
+| Kuala Lumpur |         2% | add / probation, thin sample |
 
 Cities to remove from the default live roster: Ankara, Buenos Aires, Jakarta, Sao Paulo.
 
@@ -216,19 +408,19 @@ Docs updated: yes (`docs/STORIES.md`, `docs/TODO.md`, `docs/ARCHITECTURE_V2.md`,
 
 Readiness result, Apr 29:
 
-| City | Station | NWP Rows | ERA5 Rows | Atmo % | WU Days | Status |
-|---|---:|---:|---:|---:|---:|---|
-| Guangzhou | ZGGG | 130621 | 23742 | 78.6 | 99 | READY |
-| Kuala Lumpur | WMKK | 392399 | 23742 | 77.9 | 107 | READY |
-| Lagos | DNMM | 130403 | 23742 | 78.8 | 89 | READY |
+| City         | Station | NWP Rows | ERA5 Rows | Atmo % | WU Days | Status |
+| ------------ | ------: | -------: | --------: | -----: | ------: | ------ |
+| Guangzhou    |    ZGGG |   130621 |     23742 |   78.6 |      99 | READY  |
+| Kuala Lumpur |    WMKK |   392399 |     23742 |   77.9 |     107 | READY  |
+| Lagos        |    DNMM |   130403 |     23742 |   78.8 |      89 | READY  |
 
 Market snapshot verification, Apr 29:
 
-| City | Snapshot Rows | First Date | Last Date |
-|---|---:|---|---|
-| Lagos | 312323 | 2026-04-09 | 2026-05-01 |
-| Guangzhou | 189992 | 2026-04-15 | 2026-05-01 |
-| Kuala Lumpur | 512864 | 2026-04-03 | 2026-05-01 |
+| City         | Snapshot Rows | First Date | Last Date  |
+| ------------ | ------------: | ---------- | ---------- |
+| Lagos        |        312323 | 2026-04-09 | 2026-05-01 |
+| Guangzhou    |        189992 | 2026-04-15 | 2026-05-01 |
+| Kuala Lumpur |        512864 | 2026-04-03 | 2026-05-01 |
 
 Operational posture: the three cities are READY by the checker, but live BUYs still fail closed until `V2_LIVE_PROBATION_READY_CITIES` explicitly includes the city names during rollout.
 
@@ -276,11 +468,11 @@ Replay artifact:
 
 Replay result:
 
-| Policy | N | Dates | PF | P&L | ROI |
-|---|---:|---:|---:|---:|---:|
-| OLS-confirmed, no XGB additive | 169 | 11 | 1.58 | +$1,226.88 | 14.8% |
-| XGB D-1 NO capped additive | 438 | 21 | 1.88 | +$787.19 | 18.1% |
-| Active live: OLS-confirmed + capped XGB | 462 | 21 | 1.67 | +$1,761.78 | 15.7% |
+| Policy                                  |    N | Dates |   PF |        P&L |   ROI |
+| --------------------------------------- | ---: | ----: | ---: | ---------: | ----: |
+| OLS-confirmed, no XGB additive          |  169 |    11 | 1.58 | +$1,226.88 | 14.8% |
+| XGB D-1 NO capped additive              |  438 |    21 | 1.88 |   +$787.19 | 18.1% |
+| Active live: OLS-confirmed + capped XGB |  462 |    21 | 1.67 | +$1,761.78 | 15.7% |
 
 Ops validation, Apr 29:
 - Focused unit/integration: `208 passed` with `--no-cov` across `tests/test_v2.py`, `tests/test_v2_config.py`, `tests/test_oms.py`, and `tests/test_split_db_ops_scripts.py` after the replay/policy updates.
@@ -355,12 +547,12 @@ Error handling:
 
 Test evaluation:
 
-| Function/Path | Discovery | Cost | Changes? | Decision | Reason |
-|---|---|---|---|---|---|
-| `OMS.on_signal()` live BUY gate | Immediate if tested, otherwise money-moving | Money | Rarely | UNIT TEST | Must fail closed before any SDK post |
-| `OMS.submit_position_exit()` live SELL gate | Hours if a TP fires unattended | Money | Rarely | UNIT TEST | SELL exits are also live CLOB posts |
-| `Exchange.place_order()` / `post_signed_order()` backstop | Immediate in focused test | Money | Rarely | UNIT TEST | Protects non-OMS callers such as MM/multi-step algos |
-| Startup log | Immediate operator visibility | Low | Rarely | Manual/log check | Config visibility, not core logic |
+| Function/Path                                             | Discovery                                   | Cost  | Changes? | Decision         | Reason                                               |
+| --------------------------------------------------------- | ------------------------------------------- | ----- | -------- | ---------------- | ---------------------------------------------------- |
+| `OMS.on_signal()` live BUY gate                           | Immediate if tested, otherwise money-moving | Money | Rarely   | UNIT TEST        | Must fail closed before any SDK post                 |
+| `OMS.submit_position_exit()` live SELL gate               | Hours if a TP fires unattended              | Money | Rarely   | UNIT TEST        | SELL exits are also live CLOB posts                  |
+| `Exchange.place_order()` / `post_signed_order()` backstop | Immediate in focused test                   | Money | Rarely   | UNIT TEST        | Protects non-OMS callers such as MM/multi-step algos |
+| Startup log                                               | Immediate operator visibility               | Low   | Rarely   | Manual/log check | Config visibility, not core logic                    |
 
 E2e tests: passing for Chunk 1 sign-off (`validate_v2_execution`, `validate_v2_collectors --check`, `health_check --post-restart` on 2026-04-28). Chunk 2-5 regression passed: `pytest --no-cov tests/test_startup_reconcile.py tests/test_exchange_safety.py tests/test_exchange_v2_adapter.py tests/test_clob_client_v2.py tests/test_oms.py -q` (`69 passed`), `git diff --check`, `validate_v2_execution --hours 24`, `validate_v2_collectors --hours 48 --check`, `health_check --post-restart`, and `post_restart_gate`. Tiny-live cap regression later passed the focused OMS/exchange suite (`51 passed`).
 Runtime check: V2 service loaded the full CLOB V2 adapter and startup reconciliation. The latest operator validation shows exactly one `v2.main` process, clean fill reconciliation, clean dashboard smoke, healthy signal volume, zero prediction failures, clean split-DB hygiene, fresh live obs, and a TP SELL chain with both order and fill evidence. `post_restart_gate` and `story23_daily_validation` currently WARN only because no resolved live-city accuracy rows are available yet for the newest window.

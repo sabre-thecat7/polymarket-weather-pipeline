@@ -56,6 +56,67 @@ def _env_csv_set(name: str, default: str) -> set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
+def _validate_city_names(name: str, cities: set[str]) -> None:
+    unknown = sorted(cities - set(ROOT_CITIES))
+    if unknown:
+        raise ValueError(f"{name} contains unknown cities: " + ", ".join(unknown))
+
+
+def _validate_allocation_sum(name: str, allocations: dict[str, float]) -> None:
+    total = sum(allocations.values())
+    if abs(total - 1.0) >= 1e-9:
+        raise ValueError(f"{name} allocations must sum to 1.0, got {total}")
+
+
+def _allocations_from_env_or_default(
+    env_name: str,
+    default_allocations: dict[str, float],
+) -> dict[str, float]:
+    raw = os.environ.get(env_name, "")
+    if not raw:
+        _validate_city_names(env_name, set(default_allocations))
+        _validate_allocation_sum(env_name, default_allocations)
+        return dict(default_allocations)
+
+    cities = {city.strip() for city in raw.split(",") if city.strip()}
+    if not cities:
+        raise ValueError(f"{env_name} override parsed to an empty city set")
+    _validate_city_names(env_name, cities)
+    weight = 1.0 / len(cities)
+    return {city: weight for city in cities}
+
+
+def _combine_live_allocations(
+    d1_allocations: dict[str, float],
+    d2_allocations: dict[str, float],
+    *,
+    d1_weight: float,
+    d2_weight: float,
+) -> dict[str, float]:
+    total_weight = d1_weight + d2_weight
+    if total_weight <= 0:
+        raise ValueError("D1/D2 live sleeve budget weights must be positive")
+    combined: dict[str, float] = {}
+    for city, allocation in d1_allocations.items():
+        combined[city] = combined.get(city, 0.0) + allocation * d1_weight / total_weight
+    for city, allocation in d2_allocations.items():
+        combined[city] = combined.get(city, 0.0) + allocation * d2_weight / total_weight
+    return combined
+
+
+def live_entry_band(price: float | None) -> str:
+    """Return the side-normalized live entry band used by policy gates."""
+    if price is None:
+        return "unknown"
+    if price < 0.50:
+        return "<50c"
+    if price < 0.70:
+        return "50-70c"
+    if price < 0.85:
+        return "70-85c"
+    return "85c+"
+
+
 # ── Redis key schema (prefix: "pm:" for polymarket) ──────────────────
 
 # HASH keys — structured state
@@ -124,10 +185,19 @@ V2_TINY_LIVE_MAX_NOTIONAL_USD = _env_float("V2_TINY_LIVE_MAX_NOTIONAL_USD", 0.0)
 V2_TINY_LIVE_REJECT_REASON = "tiny_live_cap"
 V2_YES_LIVE_BUY_DISABLED_REJECT_REASON = "yes_live_buy_disabled"
 V2_LIVE_BUY_NOT_D1_REJECT_REASON = "live_buy_not_d1"
+V2_LIVE_BUY_UNSUPPORTED_LEAD_REJECT_REASON = "live_buy_unsupported_lead"
 V2_LIVE_BUY_INVALID_SIDE_REJECT_REASON = "invalid_live_side"
 V2_LIVE_BUY_UNSUPPORTED_SOURCE_REJECT_REASON = "unsupported_live_signal_source"
 V2_OLS_XGB_CONFIRMATION_REJECT_REASON = "ols_xgb_confirmation_missing"
 V2_LIVE_PROBATION_READINESS_REJECT_REASON = "probation_city_readiness_incomplete"
+V2_D1_NO_CITY_REJECT_REASON = "d1_no_city_not_live"
+V2_D2_NO_LIVE_DISABLED_REJECT_REASON = "d2_no_live_disabled"
+V2_D2_NO_CITY_REJECT_REASON = "d2_no_city_not_live"
+V2_D1_NO_EDGE_REJECT_REASON = "d1_no_edge_below_min"
+V2_D2_NO_EDGE_REJECT_REASON = "d2_no_edge_below_min"
+V2_D1_NO_BAND_REJECT_REASON = "d1_no_entry_band_block"
+V2_D2_NO_BAND_REJECT_REASON = "d2_no_entry_band_block"
+V2_LIVE_SAME_KEY_EXPOSURE_REJECT_REASON = "same_key_exposure_cap"
 V2_XGB_LIVE_PILOT_ENABLED = _env_bool("V2_XGB_LIVE_PILOT_ENABLED", True)
 V2_XGB_LIVE_PILOT_REJECT_REASON = "xgb_live_pilot_disabled"
 V2_XGB_LIVE_SIZE_MULTIPLIER = _env_float_strict("V2_XGB_LIVE_SIZE_MULTIPLIER", 0.25)
@@ -135,54 +205,87 @@ V2_XGB_LIVE_MAX_SIZE_USD = _env_float_strict("V2_XGB_LIVE_MAX_SIZE_USD", 10.0)
 V2_LIVE_NO_70_85C_REJECT_REASON = "live_no_70_85c_block"
 V2_XGB_NO_70_85C_REJECT_REASON = V2_LIVE_NO_70_85C_REJECT_REASON
 V2_XGB_MISSING_PRICE_REJECT_REASON = "xgb_missing_price"
+V2_D2_LIVE_ENABLED = _env_bool("V2_D2_LIVE_ENABLED", True)
+V2_D1_D2_NO_LIVE_BUDGET_USD = _env_float_strict(
+    "V2_D1_D2_NO_LIVE_BUDGET_USD",
+    2200.0,
+    min_value=1.0,
+)
+V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT = _env_float_strict(
+    "V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT",
+    0.50,
+)
+V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT = _env_float_strict(
+    "V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT",
+    0.50,
+)
+_live_no_sleeve_budget_pct_sum = V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT + V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT
+if _live_no_sleeve_budget_pct_sum > 1.0 + 1e-9:
+    raise ValueError(
+        "D1/D2 live sleeve budget percentages must sum to <= 1.0, got "
+        f"{_live_no_sleeve_budget_pct_sum}"
+    )
+V2_D1_NO_MIN_EDGE = _env_float_strict("V2_D1_NO_MIN_EDGE", 0.08)
+V2_D2_NO_MIN_EDGE = _env_float_strict("V2_D2_NO_MIN_EDGE", 0.05)
+V2_D1_NO_BLOCKED_ENTRY_BANDS = _env_csv_set("V2_D1_NO_BLOCKED_ENTRY_BANDS", "70-85c")
+V2_D2_NO_BLOCKED_ENTRY_BANDS = _env_csv_set("V2_D2_NO_BLOCKED_ENTRY_BANDS", "")
 
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
-# Earlier Apr 15-26 roster history is preserved in docs/STORIES.md and
-# docs/CHANGELOG.md. Apr 29 NR-1 replaces the default live roster with a
-# NO-only D-1 target set based on post-epoch same-key OLS/XGB shadow review.
+# Earlier Apr 15-29 roster history is preserved in docs/STORIES.md and
+# docs/CHANGELOG.md. Apr 30 promotes a lead-aware NO-only rollout: D1 and D2
+# each have their own top-10 roster, and the legacy global live whitelist is the
+# union for defense-in-depth at the signal-engine and OMS boundaries.
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
-# Apr 29 NO-only D-1 rebalance:
-# - Live-city target policy (OLS D-1 NO when XGB confirms + XGB D-1 NO, with
-#   all live NO BUYs outside the 70-85c NO price band) scored PF >= 1.5 in the
-#   Apr 29 NR-6 replay.
-# - All-city broad NO diluted to PF 1.15, so expansion stays selective.
-# - Removed weaker default live cities: Ankara, Buenos Aires, Jakarta, Sao Paulo.
-# - Added shadow pass cities: Beijing, Moscow, Tokyo, Chicago, Dallas.
-# - Added capped probation cities: Lagos, Guangzhou, Kuala Lumpur.
-# - Chengdu is retained by operator decision despite sitting just below PF 1.5.
-_DEFAULT_LIVE_ALLOCATIONS = {
-    "Istanbul": 0.12,
-    "Chongqing": 0.11,
+
+_DEFAULT_D1_NO_LIVE_ALLOCATIONS = {
+    "Istanbul": 0.14,
+    "Houston": 0.13,
+    "Dallas": 0.12,
+    "Moscow": 0.11,
+    "Austin": 0.10,
     "Singapore": 0.10,
+    "Hong Kong": 0.09,
     "Taipei": 0.08,
-    "Beijing": 0.08,
-    "Shenzhen": 0.07,
-    "Moscow": 0.07,
-    "Toronto": 0.06,
-    "Shanghai": 0.06,
-    "Tokyo": 0.06,
-    "Chengdu": 0.05,
-    "Chicago": 0.04,
-    "Dallas": 0.04,
-    "Lagos": 0.02,
-    "Guangzhou": 0.02,
-    "Kuala Lumpur": 0.02,
+    "Chongqing": 0.07,
+    "Wuhan": 0.06,
 }
+_DEFAULT_D2_NO_LIVE_ALLOCATIONS = {
+    "Buenos Aires": 0.15,
+    "Istanbul": 0.14,
+    "Madrid": 0.12,
+    "Moscow": 0.11,
+    "Warsaw": 0.10,
+    "Busan": 0.10,
+    "Taipei": 0.09,
+    "Helsinki": 0.08,
+    "Chengdu": 0.06,
+    "Wuhan": 0.05,
+}
+V2_D1_NO_LIVE_ALLOCATIONS = _allocations_from_env_or_default(
+    "V2_D1_NO_LIVE_CITIES",
+    _DEFAULT_D1_NO_LIVE_ALLOCATIONS,
+)
+V2_D2_NO_LIVE_ALLOCATIONS = _allocations_from_env_or_default(
+    "V2_D2_NO_LIVE_CITIES",
+    _DEFAULT_D2_NO_LIVE_ALLOCATIONS,
+)
+V2_D1_NO_LIVE_CITIES = set(V2_D1_NO_LIVE_ALLOCATIONS)
+V2_D2_NO_LIVE_CITIES = set(V2_D2_NO_LIVE_ALLOCATIONS)
+
+_DEFAULT_LIVE_ALLOCATIONS = _combine_live_allocations(
+    V2_D1_NO_LIVE_ALLOCATIONS,
+    V2_D2_NO_LIVE_ALLOCATIONS,
+    d1_weight=V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT,
+    d2_weight=V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT,
+)
 V2_LIVE_PROBATION_CITIES = {"Lagos", "Guangzhou", "Kuala Lumpur"}
 V2_LIVE_PROBATION_MAX_ALLOCATION = 0.02
 V2_LIVE_PROBATION_READY_CITIES = _env_csv_set("V2_LIVE_PROBATION_READY_CITIES", "")
-_unknown_default_live_cities = sorted(set(_DEFAULT_LIVE_ALLOCATIONS) - set(ROOT_CITIES))
-if _unknown_default_live_cities:
-    raise ValueError(
-        "default live allocations reference unknown cities: "
-        + ", ".join(_unknown_default_live_cities)
-    )
+_validate_city_names("default live allocations", set(_DEFAULT_LIVE_ALLOCATIONS))
 # Sanity: sum must equal 1.0. Use an explicit exception instead of assert so
 # optimized Python runtimes cannot skip this live-capital invariant.
-_default_live_allocation_sum = sum(_DEFAULT_LIVE_ALLOCATIONS.values())
-if abs(_default_live_allocation_sum - 1.0) >= 1e-9:
-    raise ValueError(f"live allocations must sum to 1.0, got {_default_live_allocation_sum}")
+_validate_allocation_sum("live", _DEFAULT_LIVE_ALLOCATIONS)
 _over_cap_probation_cities = sorted(
     city
     for city in V2_LIVE_PROBATION_CITIES
@@ -215,8 +318,45 @@ V2_LIVE_ALLOCATIONS: dict[str, float] = (
     if _live_cities_env
     else dict(_DEFAULT_LIVE_ALLOCATIONS)
 )
-# Max lead hours for live (D-1 only = 24h, D-0+D-1 = 48h)
-V2_LIVE_MAX_LEAD_HOURS = int(os.environ.get("V2_LIVE_MAX_LEAD_HOURS", "36"))
+
+
+def is_d1_no_live_lead_hours(lead_hours: int | None) -> bool:
+    """Return True for D-1 NO live policy lead."""
+    return int(lead_hours or 0) == 24
+
+
+def is_d2_no_live_lead_hours(lead_hours: int | None) -> bool:
+    """Return True for D-2 NO live policy lead."""
+    return int(lead_hours or 0) == 48
+
+
+def is_live_no_lead_hours(lead_hours: int | None) -> bool:
+    """Return True for NO live leads enabled by this rollout."""
+    return is_d1_no_live_lead_hours(lead_hours) or is_d2_no_live_lead_hours(lead_hours)
+
+
+# Max lead hours for live. Apr 30 D2 rollout needs 48h, while D0 remains blocked
+# by lead-aware live BUY policy.
+V2_LIVE_MAX_LEAD_HOURS = _env_int("V2_LIVE_MAX_LEAD_HOURS", 48)
+
+
+def live_no_allocation_for_lead(city: str, lead_hours: int | None) -> float:
+    """Return the lead-specific NO allocation for live sizing."""
+    if is_d1_no_live_lead_hours(lead_hours) and city in V2_D1_NO_LIVE_ALLOCATIONS:
+        return V2_D1_NO_LIVE_ALLOCATIONS[city]
+    if is_d2_no_live_lead_hours(lead_hours) and city in V2_D2_NO_LIVE_ALLOCATIONS:
+        return V2_D2_NO_LIVE_ALLOCATIONS[city]
+    return V2_LIVE_ALLOCATIONS.get(city, 0.0)
+
+
+def live_no_budget_for_lead(lead_hours: int | None) -> float:
+    """Return the configured D1/D2 NO sleeve budget in USD."""
+    if is_d1_no_live_lead_hours(lead_hours):
+        return V2_D1_D2_NO_LIVE_BUDGET_USD * V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT
+    if is_d2_no_live_lead_hours(lead_hours):
+        return V2_D1_D2_NO_LIVE_BUDGET_USD * V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT
+    return 0.0
+
 
 # ── TP execution toggle ───────────────────────────────────────────
 # When True: ExitMonitor submits tracked SELL orders through OMS on TP trigger.

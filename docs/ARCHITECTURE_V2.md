@@ -1,27 +1,35 @@
 # Polymarket Temperature Prediction System — Architecture V2
 
-> **Status**: V2 LIVE. 16-city default live roster. New live BUYs are D-1 NO only; D-0/D-2 and YES BUYs remain shadow/audit only. XGB D-1 NO additive live routing is enabled by default with multiplier/max-size caps; D-0/D-2 XGB remain shadow/audit. Running max guard remains SHADOW-only (Pillar 1).
+> **Status**: V2 LIVE. New live BUYs are NO-only with separate D-1 and D-2 top-10 city sleeves; D-2 live is enabled immediately for the approved D-2 roster and D-0/YES BUYs remain blocked. XGB D-1 NO additive live routing is enabled by default with multiplier/max-size caps; non-live XGB rows remain available for shadow/audit. D-0 primary/live gates suppress OLS/live dispatch only; registered XGB shadow rows still persist when fresh forecast and market data are available. Running max guard remains SHADOW-only (Pillar 1).
 > Brier-optimal sigma (Layer 1) + isotonic calibration (Layer 2) deployed 2026-04-08; sigma was removed from sizing on 2026-04-17. As of 2026-04-21, trainer persistence is side-aware and post-epoch-scoped, but the live apply path intentionally loads pooled isotonic rows only until side-aware application semantics are rebuilt.
 > Tracked TP sells are live only for INTL `yes_lotto` and `yes_edge_5_plus`; NO TP is disabled and US TP remains shadow-only.
-> **Last updated**: 2026-04-29
+> **Last updated**: 2026-04-30
 
 Apr 28 CLOB V2 cutover status: V2 live placement is guarded by `V2_LIVE_ORDER_PLACEMENT_ENABLED`, defaulting false. Tiny-live windows can also be bounded with `V2_TINY_LIVE_MAX_ORDERS` and `V2_TINY_LIVE_MAX_NOTIONAL_USD`. The active Exchange adapter uses `py-clob-client-v2` via `v2.clob_client`, derives V2 API keys with `create_or_derive_api_key()`, posts V2 GTC limit orders only, cancels with `OrderPayload(orderID=...)`, reads open orders with `get_open_orders()`, and normalizes CLOB responses back to the existing OMS `orderID` shape. Market metadata comes from CLOB V2 `get_clob_market_info(condition_id)` and weather order ticks fall back to 0.01 when metadata is unavailable. Wallet balance checks use pUSD collateral, 6 decimals.
 
-Apr 29 NO-only routing status: live BUY policy is enforced in OMS after signal logging and before exchange placement. YES BUYs reject with `yes_live_buy_disabled`; non-D1 BUYs reject with `live_buy_not_d1`; all live NO BUYs reject the `70-85c` entry band with `live_no_70_85c_block`; OLS D-1 NO requires same-key XGB confirmation; XGB D-1 NO routes as an additive capped sleeve when `V2_XGB_LIVE_PILOT_ENABLED=true`, which is the default. XGB live size is bounded by `V2_XGB_LIVE_SIZE_MULTIPLIER` and `V2_XGB_LIVE_MAX_SIZE_USD`. Lagos, Guangzhou, and Kuala Lumpur are capped probation roster cities and remain fail-closed until `V2_LIVE_PROBATION_READY_CITIES` explicitly lists them, even though the Apr 29 readiness checker reports all three READY. NR-6 local replay passes the PF >= 1.5 gate, and the approved Apr 29 restart/first-cycle watch showed 0 accepted or filled YES, non-D1, or NO `70-85c` live BUYs. Capped-XGB runtime observation and the 3-day watch remain active.
+Apr 30 D1/D2 NO routing status: live BUY policy is enforced in OMS after signal logging and before exchange placement. YES BUYs reject with `yes_live_buy_disabled`; D0 BUYs reject with `live_buy_not_d1`; D1 BUYs must be NO, in the D1 top-10 roster, outside the configured D1 blocked bands, and OLS D1 NO still requires same-key XGB confirmation. D2 BUYs must be NO, in the D2 top-10 roster, and pass the D2 edge/band gates while `V2_D2_LIVE_ENABLED=true`. The default live city whitelist is the union of the D1 and D2 rosters, `V2_LIVE_MAX_LEAD_HOURS=48`, and same-key D1/D2 duplicate exposure is blocked/reported as `same_key_exposure_cap`. The D1/D2 NO rollout budget cap is `$2,200`, split `$1,100` D1 and `$1,100` D2. Recurring rollout checks live in `scripts.monitor_d1_d2_no_live` and `scripts.check_d1_d2_success_criteria`.
 
-## Current Strategy Snapshot - 2026-04-29
+## Current Strategy Snapshot - 2026-04-30
 
-| Area | Current Posture |
-|---|---|
-| Live entry side | New BUYs are NO-only. |
-| Live lead | D-1 only. D-0/D-2 stay shadow/audit. |
-| OLS live rule | Route when same-key XGB confirms NO and does not disagree. |
-| XGB live rule | Additive D-1 NO sleeve is on by default, multiplied and capped. |
-| Price filter | All live NO BUYs reject the `70-85c` entry band. |
-| YES handling | New YES BUYs are blocked; YES shadows and existing YES exits remain. |
-| City roster | 16-city NO roster; Ankara, Buenos Aires, Jakarta, and Sao Paulo removed. |
-| Probation cities | Lagos, Guangzhou, and Kuala Lumpur are 2% capped and env-gated. |
-| Rollout state | Restart complete and first-cycle policy watch passed; capped-XGB runtime observation and 3-day monitoring remain active. |
+| Area             | Current Posture                                                                                                          |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Live entry side  | New BUYs are NO-only.                                                                                                    |
+| Live lead        | D-1 and approved D-2 top-10 sleeves. D-0 stays blocked.                                                                  |
+| OLS live rule    | D-1 OLS NO requires same-key XGB confirmation; D-2 OLS NO can route inside the approved D-2 sleeve.                       |
+| XGB live rule    | Additive D-1 NO sleeve is on by default, multiplied and capped.                                                          |
+| XGB shadow rule  | XGB emits D-0/D-1/D-2 research rows; D-0 live/primary blocks do not suppress XGB shadow logging.                         |
+| Price filter     | D-1 live NO rejects the configured blocked bands, default `70-85c`; D-2 has no default price-band block.                  |
+| YES handling     | New YES BUYs are blocked; YES shadows and existing YES exits remain.                                                     |
+| City roster      | D-1 top-10 and D-2 top-10 rosters; global live whitelist is their union.                                                  |
+| Budget cap       | D1/D2 NO cap is `$2,200` total, split `$1,100` D-1 and `$1,100` D-2.                                                     |
+| Probation cities | Lagos, Guangzhou, and Kuala Lumpur stay defined for env-gated reintroduction but are not in the default D1/D2 top-10.     |
+| Rollout state    | D-2 live is promoted immediately; two-week recurring monitor and success criteria checks are required before top-15 expansion. |
+
+## Read-Only Research Sidecars - 2026-04-30
+
+Wallet intelligence is a separate analytics layer under `wallet_analytics/` and `scripts/sync_wallet_intelligence.py`. It watches approved public wallets in highest-temperature markets, normalizes BUY YES / BUY NO activity by city, market date, bucket, side, and lead, and writes only to the sidecar SQLite DB `data/wallet_analytics/wallet_intel.sqlite` or report artifacts.
+
+This sidecar is not part of the V2 operational path. It must not import `v2.main`, route orders, call CLOB, alter OMS/risk behavior, write to routed split databases, or influence live signal dispatch. OLS/XGB comparison inside the sidecar is attribution-only research.
 
 ---
 
@@ -31,12 +39,12 @@ This document remains the source of truth for the **current V2 live system**. V2
 
 The V3 refactor changes the long-run target:
 
-| Area | V2 Today | V3 Target |
-|---|---|---|
-| Durable store | SQLite split DBs | Postgres after full approval gates |
-| Hot state | Redis | Valkey-compatible hot cache, still usable via `redis-py` |
-| Model tracking | Serving tables plus reports | MLflow for artifacts/metrics plus internal lineage registry |
-| Archive/research | SQLite exports and reports | Parquet/DuckDB for frozen datasets and backtests |
+| Area             | V2 Today                    | V3 Target                                                   |
+| ---------------- | --------------------------- | ----------------------------------------------------------- |
+| Durable store    | SQLite split DBs            | Postgres after full approval gates                          |
+| Hot state        | Redis                       | Valkey-compatible hot cache, still usable via `redis-py`    |
+| Model tracking   | Serving tables plus reports | MLflow for artifacts/metrics plus internal lineage registry |
+| Archive/research | SQLite exports and reports  | Parquet/DuckDB for frozen datasets and backtests            |
 
 Older statements in this document saying SQLite is sufficient or Postgres is not on the roadmap are V2-era operating assumptions. They should not be read as the V3 target. V3 Postgres cutover requires schema proof, migration proof, idempotency, concurrency checks, retention, backup, restore drill, rollback, and replay/read parity.
 
@@ -1118,12 +1126,12 @@ class ModelConfig:
 ```
 
 **Current routing posture (2026-04-28)**:
-| Scope | Live Primary | Shadow / Research | Notes |
-| ---- | ---- | ---- | ---- |
-| Selected INTL D-1 sleeves | `ols_base` | XGB and other challengers as shadow evidence | Current live anchor |
-| D-0 | none broad-live | OLS/XGB shadow where collected | Not broad live expansion |
-| D-2 | none broad-live | OLS/NWP agreement candidate evidence | Canary only after governance |
-| US directional | none | Monitor/shadow only | Excluded until governance clears |
+| Scope                     | Live Primary    | Shadow / Research                            | Notes                            |
+| ------------------------- | --------------- | -------------------------------------------- | -------------------------------- |
+| Selected INTL D-1 sleeves | `ols_base`      | XGB and other challengers as shadow evidence | Current live anchor              |
+| D-0                       | none broad-live | OLS/XGB shadow where collected               | Not broad live expansion         |
+| D-2                       | none broad-live | OLS/NWP agreement candidate evidence         | Canary only after governance     |
+| US directional            | none            | Monitor/shadow only                          | Excluded until governance clears |
 
 Signal engine uses `registry.get_primary()` and `registry.get_shadows()` — no hardcoded routing decisions. Adding new variants (Kalshi, per-city XGB, ensembles) requires only registry entries.
 
@@ -1595,15 +1603,15 @@ Signal Engine (v2/signal_engine.py)
 
 ### Key Config (Wave 7)
 
-| Parameter          | Value                           | Source                          |
-| ------------------ | ------------------------------- | ------------------------------- |
+| Parameter             | Value                                            | Source                                     |
+| --------------------- | ------------------------------------------------ | ------------------------------------------ |
 | Current model posture | OLS live anchor; XGB shadow-only unless promoted | `v2/model_registry.py` and governance docs |
-| Max lead           | D-0 + D-1 only                  | `MAX_LEAD_HOURS = 36`           |
-| Portfolio cap      | 80% of effective equity         | `MAX_PORTFOLIO_EXPOSURE = 0.80` |
-| Max positions      | 80                              | `MAX_OPEN_POSITIONS = 80`       |
-| Daily loss cap     | -$500                           | `DAILY_LOSS_CAP = -500`         |
-| Compounding        | On                              | `COMPOUNDING = True`            |
-| Exit strategy      | Hybrid (hold + selective trail) | `EXIT_RULES` config             |
+| Max lead              | D-0 + D-1 only                                   | `MAX_LEAD_HOURS = 36`                      |
+| Portfolio cap         | 80% of effective equity                          | `MAX_PORTFOLIO_EXPOSURE = 0.80`            |
+| Max positions         | 80                                               | `MAX_OPEN_POSITIONS = 80`                  |
+| Daily loss cap        | -$500                                            | `DAILY_LOSS_CAP = -500`                    |
+| Compounding           | On                                               | `COMPOUNDING = True`                       |
+| Exit strategy         | Hybrid (hold + selective trail)                  | `EXIT_RULES` config                        |
 
 ---
 

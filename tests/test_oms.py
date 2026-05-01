@@ -356,8 +356,8 @@ class TestDryModeSafety:
         assert rejected["status"] == OrderState.REJECTED.value
         assert rejected["reject_reason"] == v2cfg.V2_YES_LIVE_BUY_DISABLED_REJECT_REASON
 
-    def test_live_buy_requires_d1_no(self):
-        """NR-3: live BUYs are D-1 only even when they are NO."""
+    def test_live_buy_rejects_d0_no(self):
+        """D-0 live BUYs stay blocked even when they are NO."""
         from unittest.mock import MagicMock, patch
 
         from v2 import config as v2cfg
@@ -395,7 +395,125 @@ class TestDryModeSafety:
 
         assert result is None
         rejected = mock_insert.call_args.args[0]
-        assert rejected["reject_reason"] == v2cfg.V2_LIVE_BUY_NOT_D1_REJECT_REASON
+        assert rejected["reject_reason"] == v2cfg.V2_LIVE_BUY_UNSUPPORTED_LEAD_REJECT_REASON
+
+    def test_live_buy_rejects_unsupported_lead(self):
+        """Unsupported lead values beyond D1/D2 are blocked with unsupported lead reject."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        signal = {
+            "signal_id": 222,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "test_unsupported_lead",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 10.0,
+            "edge": 0.12,
+            "signal_source": "ols",
+            "lead_hours": 72,
+            "local_hour": 10,
+            "hours_to_peak": 29.0,
+            "clob_token_id": "token_unsupported_lead",
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=4212) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["reject_reason"] == v2cfg.V2_LIVE_BUY_UNSUPPORTED_LEAD_REJECT_REASON
+
+    def test_live_buy_allows_d2_top10_no_policy(self):
+        """D2 top-10 NO BUYs pass the live policy when D2 live is enabled."""
+        from unittest.mock import MagicMock
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        signal = {
+            "signal_id": 219,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "test_d2_allowed",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": -0.09,
+            "signal_source": "ols",
+            "lead_hours": 48,
+            "local_hour": 10,
+            "hours_to_peak": 29.0,
+            "clob_token_id": "token_d2_allowed",
+        }
+
+        assert oms._live_buy_policy_reject_reason(signal) is None
+
+    def test_live_buy_rejects_d2_when_disabled(self, monkeypatch):
+        """D2 can still fail closed through the explicit rollout toggle."""
+        from unittest.mock import MagicMock
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", False)
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        signal = {
+            "signal_id": 220,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "test_d2_disabled",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": -0.09,
+            "signal_source": "ols",
+            "lead_hours": 48,
+        }
+
+        assert (
+            oms._live_buy_policy_reject_reason(signal) == v2cfg.V2_D2_NO_LIVE_DISABLED_REJECT_REASON
+        )
+
+    def test_live_buy_rejects_lead_specific_off_roster_city(self):
+        """A city can be live for D1 but still blocked for D2, and vice versa."""
+        from unittest.mock import MagicMock
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        d2_dallas = {
+            "signal_id": 221,
+            "city": "Dallas",
+            "market_date": "2099-01-03",
+            "bucket": "test_d2_off_roster",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": -0.09,
+            "signal_source": "ols",
+            "lead_hours": 48,
+        }
+        d1_buenos_aires = {**d2_dallas, "city": "Buenos Aires", "lead_hours": 24}
+
+        assert oms._live_buy_policy_reject_reason(d2_dallas) == v2cfg.V2_D2_NO_CITY_REJECT_REASON
+        assert (
+            oms._live_buy_policy_reject_reason(d1_buenos_aires) == v2cfg.V2_D1_NO_CITY_REJECT_REASON
+        )
 
     def test_ols_live_no_requires_xgb_confirmation(self):
         """NR-3: OLS D-1 NO fails closed when same-key XGB confirmation is missing."""
@@ -444,6 +562,12 @@ class TestDryModeSafety:
         from v2.oms import OMS
 
         monkeypatch.setattr(v2cfg, "V2_LIVE_PROBATION_READY_CITIES", set())
+        monkeypatch.setattr(v2cfg, "V2_LIVE_CITIES", set(v2cfg.V2_LIVE_CITIES) | {"Lagos"})
+        monkeypatch.setattr(
+            v2cfg,
+            "V2_D1_NO_LIVE_CITIES",
+            set(v2cfg.V2_D1_NO_LIVE_CITIES) | {"Lagos"},
+        )
         oms = OMS(exchange=MagicMock(), mode="live")
 
         import asyncio
@@ -486,6 +610,12 @@ class TestDryModeSafety:
         from v2.oms import OMS
 
         monkeypatch.setattr(v2cfg, "V2_LIVE_PROBATION_READY_CITIES", {"Lagos"})
+        monkeypatch.setattr(v2cfg, "V2_LIVE_CITIES", set(v2cfg.V2_LIVE_CITIES) | {"Lagos"})
+        monkeypatch.setattr(
+            v2cfg,
+            "V2_D1_NO_LIVE_CITIES",
+            set(v2cfg.V2_D1_NO_LIVE_CITIES) | {"Lagos"},
+        )
         oms = OMS(exchange=MagicMock(), mode="live")
 
         import asyncio
@@ -1141,7 +1271,7 @@ class TestMinimumOrderHandling:
             "side": "NO",
             "price": 0.60,
             "size_usd": 10.0,
-            "edge": 0.07,
+            "edge": 0.09,
             "signal_source": "ols",
             "xgb_confirmed": 1,
             "xgb_disagree": 0,
@@ -1284,7 +1414,7 @@ class TestRepriceRaceCondition:
             "side": "NO",
             "price": 0.65,
             "size_usd": 12.0,
-            "edge": 0.06,
+            "edge": 0.09,
             "signal_source": "ols",
             "xgb_confirmed": 1,
             "xgb_disagree": 0,
@@ -1449,6 +1579,77 @@ class TestRepriceRaceCondition:
         # No reprice flags set
         assert "_reprice_cancel_clob_id" not in signal
         assert "_reprice_cancel_db_id" not in signal
+
+    def test_cross_lead_same_key_blocks_reprice(self):
+        """Different lead_hours on same key should stay blocked for same-key cap check."""
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        signal = {
+            "city": "Istanbul",
+            "market_date": "2099-02-03",
+            "bucket": "test_cross_lead_1",
+            "side": "NO",
+            "price": 0.70,
+            "lead_hours": 24,
+        }
+
+        # Same key exists at lead 48, price drift is >1%, but lead mismatch must block.
+        # row = (id, price, clob_order_id, status, lead_hours)
+        cross_lead_row = (81, 0.60, "old_clob_order_48", "acked", 48)
+
+        def _run():
+            with patch("v2.oms.get_conn") as mock_conn:
+                mock_db = MagicMock()
+                mock_conn.return_value = mock_db
+                mock_db.execute.return_value.fetchone.return_value = cross_lead_row
+                result = oms._is_duplicate(signal)
+            return result, signal
+
+        result, signal = _run()
+
+        assert result is True
+        assert signal.get("_oms_skip_reason") == "same_key_exposure_cap"
+        assert "_reprice_cancel_clob_id" not in signal
+        assert "_reprice_cancel_db_id" not in signal
+
+    def test_same_lead_reprice_keeps_fast_path(self):
+        """Same lead with >1% price drift should enter reprice path."""
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+
+        signal = {
+            "city": "Istanbul",
+            "market_date": "2099-02-03",
+            "bucket": "test_same_lead_1",
+            "side": "NO",
+            "price": 0.70,
+            "lead_hours": 24,
+        }
+
+        # Same key and same lead_hours with >1% price drift should be repathed.
+        # row = (id, price, clob_order_id, status, lead_hours)
+        same_lead_row = (82, 0.60, "old_clob_order_24", "acked", 24)
+
+        def _run():
+            with patch("v2.oms.get_conn") as mock_conn:
+                mock_db = MagicMock()
+                mock_conn.return_value = mock_db
+                mock_db.execute.return_value.fetchone.return_value = same_lead_row
+                result = oms._is_duplicate(signal)
+            return result, signal
+
+        result, signal = _run()
+
+        assert result is False
+        assert signal["_reprice_cancel_clob_id"] == "old_clob_order_24"
+        assert signal["_reprice_cancel_db_id"] == 82
 
 
 # ── Story 9: Hash validation gate ────────────────────────────────────
