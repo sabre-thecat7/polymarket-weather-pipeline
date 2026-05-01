@@ -17,6 +17,7 @@ Routing priority (first match wins):
   book_slippage 4-10%                             → PassiveLimit
   book_slippage 2-4%                              → LimitWithEscalation
   book_slippage <= 2%                             → LimitWithEscalation
+    NO empty-book pilot hint                        → PassiveLimit (short TTL, tagged)
   no book data + edge > 5%                        → LimitWithEscalation
   no book data + edge <= 5%                       → PassiveLimit (default)
 
@@ -32,6 +33,7 @@ from abc import ABC, abstractmethod
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db_router import get_conn
+from v2 import config as v2cfg
 from v2.exchange import round_to_tick
 
 log = logging.getLogger(__name__)
@@ -66,6 +68,7 @@ YES_LOTTO_PER_CITY_CAP = 3  # max open YES lotto live limits per city
 YES_LOTTO_KILL_OPEN_COUNT = 30  # hard kill: total live open count
 YES_LOTTO_KILL_OPEN_USD = 300  # hard kill: total live open USD
 YES_LOTTO_PASSIVE_ALGO_NAME = "passive_limit_yes_lotto"
+NO_EMPTY_BOOK_PASSIVE_ALGO_NAME = v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
 
 
 def _is_yes_lotto(order: dict) -> bool:
@@ -599,7 +602,8 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
 
     Priority (first match wins):
       size > $200                                 → IcebergOrder
-      YES + price < $0.10 (kill inactive)         → PassiveLimit (900s, "passive_limit_yes_lotto")
+    YES + price < $0.10 (kill inactive)         → PassiveLimit (900s, "passive_limit_yes_lotto")
+    explicit NO empty-book pilot hint           → PassiveLimit (short TTL, "passive_no_empty_book")
       book_slippage > 10%                         → PassiveLimit (passive-wide)
       book_slippage 4-10%                         → PassiveLimit
       book_slippage 2-4%                          → LimitWithEscalation
@@ -637,6 +641,20 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
         return PassiveLimit(
             timeout_s=YES_LOTTO_PASSIVE_TIMEOUT_S,
             name_override=YES_LOTTO_PASSIVE_ALGO_NAME,
+        )
+
+    if order.get("execution_algo") == NO_EMPTY_BOOK_PASSIVE_ALGO_NAME:
+        log.info(
+            "ALGO no_empty_book_passive: %s %s @ %.3f edge=%.3f mode=%s",
+            order.get("city"),
+            order.get("bucket"),
+            order.get("price"),
+            order.get("edge", 0),
+            mode,
+        )
+        return PassiveLimit(
+            timeout_s=v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S,
+            name_override=NO_EMPTY_BOOK_PASSIVE_ALGO_NAME,
         )
 
     # Slippage-first routing: check book slippage before edge

@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     order_hash TEXT,
     posted_price REAL,
     posted_shares REAL,
+    execution_algo TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (signal_id) REFERENCES v2_signals(id)
@@ -358,6 +359,71 @@ class OMS:
         adjusted = float(size or 0.0) * v2cfg.V2_XGB_LIVE_SIZE_MULTIPLIER
         return round(min(adjusted, v2cfg.V2_XGB_LIVE_MAX_SIZE_USD), 2)
 
+    def _is_no_empty_book_passive_candidate(self, signal: dict) -> bool:
+        """Return True when a live NO candidate may use the empty-book passive pilot."""
+        if self.mode != "live" or not v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ENABLED:
+            return False
+        if str(signal.get("order_action", "BUY") or "BUY").upper() != "BUY":
+            return False
+        if str(signal.get("side") or "").upper() != "NO":
+            return False
+        if str(signal.get("signal_source", "ols") or "ols").lower() != "ols":
+            return False
+        try:
+            lead_hours = int(signal.get("lead_hours"))
+        except (TypeError, ValueError):
+            return False
+        city = str(signal.get("city") or "")
+        if v2cfg.is_d1_no_live_lead_hours(lead_hours) and city not in v2cfg.V2_D1_NO_LIVE_CITIES:
+            return False
+        if v2cfg.is_d2_no_live_lead_hours(lead_hours) and city not in v2cfg.V2_D2_NO_LIVE_CITIES:
+            return False
+        if not v2cfg.is_live_no_lead_hours(lead_hours):
+            return False
+        try:
+            edge = abs(float(signal.get("edge")))
+        except (TypeError, ValueError):
+            edge = 0.0
+        if edge < v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MIN_EDGE:
+            return False
+        try:
+            bid = float(signal.get("bid") or 0.0)
+            ask = float(signal.get("ask") or 0.0)
+        except (TypeError, ValueError):
+            bid = 0.0
+            ask = 0.0
+        return bid <= 0.0 and ask <= 0.0
+
+    def _apply_no_empty_book_passive_sizing_controls(self, size: float) -> float:
+        adjusted = float(size or 0.0) * v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER
+        return round(min(adjusted, v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD), 2)
+
+    def _no_empty_book_passive_usage(self) -> tuple[int, float]:
+        conn = get_conn("trading")
+        try:
+            row = conn.execute(
+                """SELECT COUNT(*), COALESCE(SUM(size_usd), 0)
+                FROM v2_orders
+                WHERE mode = 'live'
+                  AND COALESCE(order_action, 'BUY') = 'BUY'
+                  AND execution_algo = ?
+                  AND status IN ('new', 'sent', 'acked', 'partial')""",
+                [v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME],
+            ).fetchone()
+            return int(row[0] or 0), float(row[1] or 0.0)
+        finally:
+            conn.close()
+
+    def _no_empty_book_passive_cap_allows(self, next_size_usd: float) -> tuple[bool, str | None]:
+        used_orders, used_notional = self._no_empty_book_passive_usage()
+        max_orders = v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS
+        max_notional = v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD
+        if max_orders > 0 and used_orders >= max_orders:
+            return False, f"{v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_REJECT_REASON}:orders"
+        if max_notional > 0 and used_notional + float(next_size_usd or 0.0) > max_notional:
+            return False, f"{v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_REJECT_REASON}:notional"
+        return True, None
+
     def _is_trade_enabled(self, city: str) -> tuple[bool, str | None]:
         """Check if trading is enabled for this city (dashboard toggle).
 
@@ -558,6 +624,7 @@ class OMS:
             "hours_to_peak": signal.get("hours_to_peak"),
             "mode": self.mode,
             "reject_reason": reject_reason,
+            "execution_algo": signal.get("_execution_algo_hint"),
             "created_at": now,
             "updated_at": now,
         }
@@ -628,6 +695,12 @@ class OMS:
             except sqlite3.OperationalError as e:
                 if "duplicate column" not in str(e).lower():
                     log.error("Failed to add reject_reason column: %s", e)
+                    raise
+            try:
+                conn.execute("ALTER TABLE v2_orders ADD COLUMN execution_algo TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e).lower():
+                    log.error("Failed to add execution_algo column: %s", e)
                     raise
             conn.commit()
         except Exception:
@@ -814,6 +887,33 @@ class OMS:
             # Apply size adjustment from risk gate (e.g., spread sizing)
             size = round(size * size_mult, 2)
 
+        execution_algo = None
+        if self._is_no_empty_book_passive_candidate(signal):
+            execution_algo = v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
+            signal["_execution_algo_hint"] = execution_algo
+            size = self._apply_no_empty_book_passive_sizing_controls(size)
+            passive_allowed, passive_reject_reason = self._no_empty_book_passive_cap_allows(size)
+            if not passive_allowed:
+                log.warning(
+                    "OMS NO empty-book passive cap blocked %s %s %s $%.2f (%s)",
+                    signal.get("city", ""),
+                    signal.get("bucket", ""),
+                    signal.get("side", ""),
+                    size,
+                    passive_reject_reason,
+                )
+                reject_order = self._build_rejected_order(
+                    signal,
+                    now=now,
+                    size_usd=size,
+                    shares=0,
+                    reject_reason=passive_reject_reason
+                    or v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_REJECT_REASON,
+                    price=entry_price,
+                )
+                await asyncio.to_thread(self._insert_order, reject_order)
+                return None
+
         min_order_shares = self._resolve_min_order_shares(signal)
         rounded_price, shares, min_size_usd = self._calculate_order_size_metrics(
             entry_price,
@@ -909,6 +1009,7 @@ class OMS:
             "bid": signal.get("bid", 0),
             "ask": signal.get("ask", 0),
             "mode": self.mode,
+            "execution_algo": execution_algo,
             "latency_ms": round((time.monotonic() - t0) * 1000, 1),
             "created_at": now,
             "updated_at": now,
@@ -1176,8 +1277,9 @@ class OMS:
                 (ts, signal_id, city, market_date, bucket, side, price, size_usd,
                  shares, edge, signal_source, status, condition_id, clob_token_id,
                  lead_hours, local_hour, hours_to_peak, mode, order_action,
-                 source_position_id, exit_reason, reject_reason, latency_ms, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                 source_position_id, exit_reason, reject_reason, execution_algo, latency_ms,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -1201,6 +1303,7 @@ class OMS:
                     order.get("source_position_id"),
                     order.get("exit_reason"),
                     order.get("reject_reason"),
+                    order.get("execution_algo"),
                     order.get("latency_ms"),
                     order["created_at"],
                     order["updated_at"],
@@ -1496,7 +1599,11 @@ class OMS:
             # Tuple must be kept in sync with PassiveLimit name overrides defined in v2/execution.py
             # (e.g., YES_LOTTO_PASSIVE_ALGO_NAME). Drift is caught by the regression test in
             # tests/test_execution_yes_lotto.py::test_yes_lotto_name_in_oms_single_order_tuple.
-            is_single_order_algo = algo.name in ("passive_limit", "passive_limit_yes_lotto")
+            is_single_order_algo = algo.name in (
+                "passive_limit",
+                "passive_limit_yes_lotto",
+                "passive_no_empty_book",
+            )
 
             if is_single_order_algo:
                 # Step 1: algo computes target price (no CLOB call)
@@ -2416,7 +2523,8 @@ class OMS:
             conn.execute("PRAGMA busy_timeout=5000")
             rows = conn.execute(
                 """SELECT id, city, market_date, bucket, side, price, edge,
-                       clob_order_id, status, created_at, lead_hours, size_usd
+                      clob_order_id, status, created_at, lead_hours, size_usd,
+                      execution_algo
                 FROM v2_orders
                 WHERE status IN ('sent', 'acked') AND mode = ?
                 ORDER BY created_at""",
@@ -2436,6 +2544,7 @@ class OMS:
                     "created_at": r[9],
                     "lead_hours": r[10],
                     "size_usd": r[11],
+                    "execution_algo": r[12],
                 }
                 for r in rows
             ]
@@ -2642,8 +2751,14 @@ class OMS:
                         if created.tzinfo is None:
                             created = created.replace(tzinfo=timezone.utc)
                         age_s = (now - created).total_seconds()
-                        if age_s > ttl:
-                            await self._cancel_order(order, f"ttl_expired ({age_s / 3600:.1f}h)")
+                        order_ttl = (
+                            v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S
+                            if order.get("execution_algo")
+                            == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
+                            else ttl
+                        )
+                        if age_s > order_ttl:
+                            await self._cancel_order(order, f"ttl_expired ({age_s / 60:.1f}m)")
                             stats["cancelled"] += 1
                             continue
                     except (ValueError, TypeError):

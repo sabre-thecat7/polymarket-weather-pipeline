@@ -460,6 +460,169 @@ class TestDryModeSafety:
 
         assert oms._live_buy_policy_reject_reason(signal) is None
 
+    def test_no_empty_book_passive_candidate_requires_strong_live_ols_no(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_ENABLED", True)
+        oms = OMS(exchange=MagicMock(), mode="live")
+        base = {
+            "signal_id": 230,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": 0.58,
+            "size_usd": 80.0,
+            "edge": -0.20,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "bid": 0,
+            "ask": 0,
+        }
+
+        assert oms._is_no_empty_book_passive_candidate(base) is True
+        assert oms._is_no_empty_book_passive_candidate({**base, "edge": -0.08}) is False
+        assert oms._is_no_empty_book_passive_candidate({**base, "side": "YES"}) is False
+        assert oms._is_no_empty_book_passive_candidate({**base, "signal_source": "xgb"}) is False
+        assert oms._is_no_empty_book_passive_candidate({**base, "bid": 0.57}) is False
+        assert oms._is_no_empty_book_passive_candidate({**base, "city": "Buenos Aires"}) is False
+
+    @pytest.mark.asyncio
+    async def test_no_empty_book_passive_sizes_and_tags_live_order(self, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_ENABLED", True)
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER", 0.25)
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD", 25.0)
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        inserted = []
+        signal = {
+            "signal_id": 231,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": 0.58,
+            "size_usd": 80.0,
+            "edge": -0.22,
+            "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 14.0,
+            "bid": 0,
+            "ask": 0,
+            "clob_token_id": "token-empty-no",
+        }
+
+        with (
+            patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+            patch.object(oms, "_is_duplicate", return_value=False),
+            patch.object(oms, "_no_empty_book_passive_usage", return_value=(0, 0.0)),
+            patch.object(
+                oms, "_insert_order", side_effect=lambda order: inserted.append(order) or 999
+            ),
+            patch.object(
+                oms,
+                "_read_book_depth",
+                new=AsyncMock(return_value={"ask_depth": 0, "bid_depth": 0}),
+            ),
+            patch.object(oms, "_place_live_order", new=AsyncMock()) as mock_place,
+        ):
+            result = await oms.on_signal(signal)
+
+        assert result is not None
+        assert inserted[0]["execution_algo"] == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
+        assert inserted[0]["size_usd"] == pytest.approx(20.0)
+        assert inserted[0]["shares"] == pytest.approx(20.0 / 0.58)
+        mock_place.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_no_empty_book_passive_cap_rejects_before_post(self, monkeypatch):
+        from unittest.mock import MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_ENABLED", True)
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS", 1)
+        oms = OMS(exchange=MagicMock(), mode="live")
+        inserted = []
+        signal = {
+            "signal_id": 232,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "17°C",
+            "side": "NO",
+            "price": 0.67,
+            "size_usd": 80.0,
+            "edge": -0.22,
+            "signal_source": "ols",
+            "lead_hours": 48,
+            "bid": 0,
+            "ask": 0,
+            "clob_token_id": "token-d2-empty-no",
+        }
+
+        with (
+            patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+            patch.object(oms, "_is_duplicate", return_value=False),
+            patch.object(oms, "_no_empty_book_passive_usage", return_value=(1, 20.0)),
+            patch.object(
+                oms, "_insert_order", side_effect=lambda order: inserted.append(order) or 1000
+            ),
+        ):
+            result = await oms.on_signal(signal)
+
+        assert result is None
+        assert inserted[0]["status"] == OrderState.REJECTED.value
+        assert inserted[0]["execution_algo"] == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
+        assert inserted[0]["reject_reason"] == "no_empty_book_passive_cap:orders"
+
+    @pytest.mark.asyncio
+    async def test_no_empty_book_passive_uses_short_revalidation_ttl(self, monkeypatch):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_TTL_S", 120)
+        oms = OMS(exchange=MagicMock(), mode="live")
+        old_created_at = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+        order = {
+            "id": 333,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": 0.58,
+            "edge": -0.22,
+            "clob_order_id": "clob-passive-no",
+            "status": OrderState.ACKED.value,
+            "created_at": old_created_at,
+            "lead_hours": 24,
+            "size_usd": 20.0,
+            "execution_algo": v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME,
+        }
+
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_cancel_order", new=AsyncMock(return_value=True)) as mock_cancel,
+        ):
+            stats = await oms.revalidate_open_orders()
+
+        assert stats["cancelled"] == 1
+        mock_cancel.assert_awaited_once()
+
     def test_live_buy_rejects_d2_when_disabled(self, monkeypatch):
         """D2 can still fail closed through the explicit rollout toggle."""
         from unittest.mock import MagicMock
@@ -1831,6 +1994,7 @@ class TestPrePostOrderIdentity:
         assert "order_hash" in cols
         assert "posted_price" in cols
         assert "posted_shares" in cols
+        assert "execution_algo" in cols
 
     @pytest.mark.asyncio
     async def test_single_order_path_persists_identity_before_post(self):

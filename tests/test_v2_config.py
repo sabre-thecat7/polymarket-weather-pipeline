@@ -55,6 +55,14 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     assert cfg.V2_D1_D2_NO_LIVE_BUDGET_USD == pytest.approx(2200.0)
     assert cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT == pytest.approx(0.50)
     assert cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT == pytest.approx(0.50)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_ENABLED is True
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME == "passive_no_empty_book"
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MIN_EDGE == pytest.approx(0.15)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER == pytest.approx(0.25)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD == pytest.approx(25.0)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS == 10
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD == pytest.approx(200.0)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S == 120
     assert cfg.live_no_budget_for_lead(24) == pytest.approx(1100.0)
     assert cfg.live_no_budget_for_lead(48) == pytest.approx(1100.0)
     assert cfg.live_no_budget_for_lead(0) == pytest.approx(0.0)
@@ -168,6 +176,30 @@ def test_xgb_live_pilot_invalid_sizing_config_fails_import(monkeypatch):
 
     monkeypatch.delenv("V2_XGB_LIVE_MAX_SIZE_USD", raising=False)
     _reload_v2_config()
+
+
+def test_no_empty_book_passive_config_overrides_validate(monkeypatch):
+    monkeypatch.setenv("V2_NO_EMPTY_BOOK_PASSIVE_ENABLED", "false")
+    monkeypatch.setenv("V2_NO_EMPTY_BOOK_PASSIVE_MIN_EDGE", "0.22")
+    monkeypatch.setenv("V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER", "0.33")
+    monkeypatch.setenv("V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD", "12.5")
+    monkeypatch.setenv("V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS", "4")
+    monkeypatch.setenv("V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD", "75")
+    monkeypatch.setenv("V2_NO_EMPTY_BOOK_PASSIVE_TTL_S", "300")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_ENABLED is False
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MIN_EDGE == pytest.approx(0.22)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER == pytest.approx(0.33)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD == pytest.approx(12.5)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS == 4
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD == pytest.approx(75.0)
+    assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S == 300
+
+    monkeypatch.setenv("V2_NO_EMPTY_BOOK_PASSIVE_TTL_S", "10")
+    with pytest.raises(ValueError, match="V2_NO_EMPTY_BOOK_PASSIVE_TTL_S"):
+        _reload_v2_config()
 
 
 def test_story14_guardrail_config_defaults_and_overrides(monkeypatch):

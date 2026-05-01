@@ -396,7 +396,7 @@ class TestPassiveLimitNameOverride:
         import re
         from pathlib import Path
 
-        from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME
+        from v2.execution import NO_EMPTY_BOOK_PASSIVE_ALGO_NAME, YES_LOTTO_PASSIVE_ALGO_NAME
 
         oms_src = Path(__file__).parent.parent.joinpath("v2", "oms.py").read_text()
         # Find the is_single_order_algo assignment line (anchored to the variable name)
@@ -408,6 +408,10 @@ class TestPassiveLimitNameOverride:
         tuple_contents = match.group(1)
         assert YES_LOTTO_PASSIVE_ALGO_NAME in tuple_contents, (
             f"v2/oms.py is_single_order_algo tuple missing {YES_LOTTO_PASSIVE_ALGO_NAME!r}: "
+            f"{tuple_contents}"
+        )
+        assert NO_EMPTY_BOOK_PASSIVE_ALGO_NAME in tuple_contents, (
+            f"v2/oms.py is_single_order_algo tuple missing {NO_EMPTY_BOOK_PASSIVE_ALGO_NAME!r}: "
             f"{tuple_contents}"
         )
         # Defense check: default PassiveLimit name must also still be there

@@ -21,6 +21,7 @@ def evaluate_success(summary: dict[str, Any]) -> dict[str, Any]:
     d1_budget = v2cfg.live_no_budget_for_lead(24)
     d2_budget = v2cfg.live_no_budget_for_lead(48)
     sleeve_pct_sum = v2cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT + v2cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT
+    passive_open = summary["orders"]["no_empty_book_passive"]["open"]
 
     checks = [
         {
@@ -67,6 +68,21 @@ def evaluate_success(summary: dict[str, Any]) -> dict[str, Any]:
             "name": "reject_telemetry_available",
             "passed": "reject_reasons" in summary["orders"],
             "detail": f"reject_reason_groups={len(summary['orders'].get('reject_reasons', []))}",
+        },
+        {
+            "name": "no_empty_book_passive_caps",
+            "passed": (
+                int(passive_open.get("orders", 0)) <= v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS
+                and float(passive_open.get("notional", 0.0))
+                <= v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD + 1e-9
+            ),
+            "detail": (
+                f"enabled={v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ENABLED}, "
+                f"open_orders={passive_open.get('orders', 0)}/"
+                f"{v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS}, "
+                f"open_notional=${float(passive_open.get('notional', 0.0)):,.2f}/"
+                f"${v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD:,.2f}"
+            ),
         },
     ]
     return {

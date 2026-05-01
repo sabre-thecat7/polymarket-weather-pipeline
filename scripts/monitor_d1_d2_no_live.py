@@ -133,14 +133,16 @@ def _fetch_recent_orders(hours: int) -> list[dict[str, Any]]:
     conn = get_conn("trading")
     conn.row_factory = None
     try:
-        conn.row_factory = None
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+        execution_algo_select = (
+            "execution_algo" if "execution_algo" in columns else "NULL AS execution_algo"
+        )
         order_ts = _sqlite_utc_expr("COALESCE(created_at, ts)")
-        conn.row_factory = None
         rows = conn.execute(
             f"""
             SELECT id, ts, signal_id, city, market_date, bucket, side, price, size_usd,
                    edge, signal_source, status, lead_hours, mode, order_action,
-                   reject_reason, created_at, updated_at
+                   reject_reason, {execution_algo_select}, created_at, updated_at
             FROM v2_orders
             WHERE mode = 'live'
               AND COALESCE(order_action, 'BUY') = 'BUY'
@@ -149,7 +151,6 @@ def _fetch_recent_orders(hours: int) -> list[dict[str, Any]]:
             """,
             [f"-{hours} hours"],
         ).fetchall()
-        columns = [desc[0] for desc in conn.execute("SELECT * FROM v2_orders LIMIT 0").description]
         selected = [
             "id",
             "ts",
@@ -167,11 +168,33 @@ def _fetch_recent_orders(hours: int) -> list[dict[str, Any]]:
             "mode",
             "order_action",
             "reject_reason",
+            "execution_algo",
             "created_at",
             "updated_at",
         ]
-        del columns
         return [dict(zip(selected, row, strict=True)) for row in rows]
+    finally:
+        conn.close()
+
+
+def _fetch_no_empty_book_passive_open() -> dict[str, Any]:
+    conn = get_conn("trading")
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+        if "execution_algo" not in columns:
+            return {"orders": 0, "notional": 0.0}
+        row = conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(SUM(size_usd), 0)
+            FROM v2_orders
+            WHERE mode = 'live'
+              AND COALESCE(order_action, 'BUY') = 'BUY'
+              AND execution_algo = ?
+              AND status IN ('new', 'sent', 'acked', 'partial')
+            """,
+            [v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME],
+        ).fetchone()
+        return {"orders": int(row[0] or 0), "notional": round(float(row[1] or 0.0), 2)}
     finally:
         conn.close()
 
@@ -287,6 +310,11 @@ def collect_monitor(hours: int = 24) -> dict[str, Any]:
     orders = _fetch_recent_orders(hours)
     accepted = [row for row in orders if _is_accepted_buy(row)]
     rejected = [row for row in orders if str(row.get("status") or "") == "rejected"]
+    passive_rows = [
+        row
+        for row in orders
+        if row.get("execution_algo") == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
+    ]
     rejected_same_key = [
         row
         for row in rejected
@@ -305,6 +333,14 @@ def collect_monitor(hours: int = 24) -> dict[str, Any]:
     for row in rejected:
         reason = str(row.get("reject_reason") or "unknown")
         reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+    passive_by_status: dict[str, int] = {}
+    passive_notional_by_status: dict[str, float] = {}
+    for row in passive_rows:
+        status = str(row.get("status") or "unknown")
+        passive_by_status[status] = passive_by_status.get(status, 0) + 1
+        passive_notional_by_status[status] = passive_notional_by_status.get(status, 0.0) + float(
+            row.get("size_usd") or 0.0
+        )
 
     exposure_rows = _fetch_open_exposure()
     exposure_total = round(sum(float(row["exposure"] or 0.0) for row in exposure_rows), 2)
@@ -326,6 +362,20 @@ def collect_monitor(hours: int = 24) -> dict[str, Any]:
             "d2_sleeve_budget_pct": v2cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT,
             "d1_sleeve_budget_usd": v2cfg.live_no_budget_for_lead(24),
             "d2_sleeve_budget_usd": v2cfg.live_no_budget_for_lead(48),
+            "no_empty_book_passive_enabled": v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ENABLED,
+            "no_empty_book_passive_algo": v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME,
+            "no_empty_book_passive_min_edge": v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MIN_EDGE,
+            "no_empty_book_passive_size_multiplier": (
+                v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER
+            ),
+            "no_empty_book_passive_max_size_usd": v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD,
+            "no_empty_book_passive_max_open_orders": (
+                v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS
+            ),
+            "no_empty_book_passive_max_open_notional_usd": (
+                v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD
+            ),
+            "no_empty_book_passive_ttl_s": v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S,
         },
         "orders": {
             "recent_live_buy_orders": len(orders),
@@ -337,6 +387,19 @@ def collect_monitor(hours: int = 24) -> dict[str, Any]:
                 reject_reasons.items(),
                 key=lambda item: (-item[1], item[0]),
             ),
+            "no_empty_book_passive": {
+                "recent_orders": len(passive_rows),
+                "recent_notional": round(
+                    sum(float(row.get("size_usd") or 0.0) for row in passive_rows),
+                    2,
+                ),
+                "by_status": sorted(passive_by_status.items()),
+                "notional_by_status": sorted(
+                    (status, round(value, 2))
+                    for status, value in passive_notional_by_status.items()
+                ),
+                "open": _fetch_no_empty_book_passive_open(),
+            },
         },
         "signals": _fetch_recent_signal_summary(hours),
         "risk": {
@@ -359,6 +422,9 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"- Live max lead: `{summary['config']['live_max_lead_hours']}`",
         f"- D1/D2 budget cap: `{_fmt_money(summary['config']['d1_d2_budget_usd'])}`",
         f"- D1/D2 sleeve caps: `{_fmt_money(summary['config']['d1_sleeve_budget_usd'])}` / `{_fmt_money(summary['config']['d2_sleeve_budget_usd'])}`",
+        f"- NO empty-book passive pilot: `{summary['config']['no_empty_book_passive_enabled']}` "
+        f"cap `{_fmt_money(summary['config']['no_empty_book_passive_max_open_notional_usd'])}` "
+        f"TTL `{summary['config']['no_empty_book_passive_ttl_s']}s`",
         "",
         "## Quick Status",
         "",
@@ -367,6 +433,9 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"| Recent live BUY orders | {summary['orders']['recent_live_buy_orders']} |",
         f"| Accepted live BUY orders | {summary['orders']['accepted_live_buy_orders']} |",
         f"| Rejected live BUY orders | {summary['orders']['rejected_live_buy_orders']} |",
+        f"| NO empty-book passive recent orders | {summary['orders']['no_empty_book_passive']['recent_orders']} |",
+        f"| NO empty-book passive open orders | {summary['orders']['no_empty_book_passive']['open']['orders']} |",
+        f"| NO empty-book passive open notional | {_fmt_money(summary['orders']['no_empty_book_passive']['open']['notional'])} |",
         f"| Policy violations | {summary['violation_count']} |",
         f"| Open live exposure | {_fmt_money(summary['risk']['open_exposure_total'])} |",
         f"| Same-key over-cap groups | {len(summary['risk']['same_key_over_cap'])} |",
@@ -415,6 +484,25 @@ def render_markdown(summary: dict[str, Any]) -> str:
         lines.append(f"| {reason} | {count} |")
     if not summary["orders"]["reject_reasons"]:
         lines.append("| none | 0 |")
+
+    lines.extend(
+        [
+            "",
+            "## NO Empty-Book Passive Pilot",
+            "",
+            "| Status | Orders | Notional |",
+            "|---|---:|---:|",
+        ]
+    )
+    passive = summary["orders"]["no_empty_book_passive"]
+    passive_statuses = dict(passive["by_status"])
+    passive_notional = dict(passive["notional_by_status"])
+    for status in sorted(passive_statuses):
+        lines.append(
+            f"| {status} | {passive_statuses[status]} | {_fmt_money(passive_notional.get(status, 0.0))} |"
+        )
+    if not passive_statuses:
+        lines.append("| none | 0 | $0.00 |")
 
     lines.extend(
         [

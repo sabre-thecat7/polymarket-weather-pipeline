@@ -65,6 +65,26 @@ class TestAlgoSelection:
         algo = select_algo({"size_usd": 50, "edge": -0.09})
         assert isinstance(algo, LimitWithEscalation)  # AggressiveTaker disabled post fee update
 
+    def test_no_empty_book_hint_routes_short_passive_pilot(self):
+        """OMS can explicitly tag qualified NO empty-book candidates for the passive pilot."""
+        from v2 import config as v2cfg
+
+        algo = select_algo(
+            {
+                "size_usd": 15,
+                "edge": -0.22,
+                "side": "NO",
+                "price": 0.58,
+                "mode": "live",
+                "city": "Istanbul",
+                "bucket": "12°C",
+                "execution_algo": v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME,
+            }
+        )
+        assert isinstance(algo, PassiveLimit)
+        assert algo.name == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
+        assert algo.timeout_s == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S
+
     def test_high_slippage_still_posts_passive_limit(self):
         """H17: wide spreads should still use PassiveLimit, not reject."""
         algo = select_algo(

@@ -42,6 +42,19 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_int_strict(name: str, default: int, *, min_value: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an int, got {raw!r}") from exc
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
+
+
 def _env_bool(name: str, default: bool) -> bool:
     """Parse bool env var with safe fallback."""
     raw = os.environ.get(name)
@@ -229,6 +242,34 @@ V2_D1_NO_MIN_EDGE = _env_float_strict("V2_D1_NO_MIN_EDGE", 0.08)
 V2_D2_NO_MIN_EDGE = _env_float_strict("V2_D2_NO_MIN_EDGE", 0.05)
 V2_D1_NO_BLOCKED_ENTRY_BANDS = _env_csv_set("V2_D1_NO_BLOCKED_ENTRY_BANDS", "70-85c")
 V2_D2_NO_BLOCKED_ENTRY_BANDS = _env_csv_set("V2_D2_NO_BLOCKED_ENTRY_BANDS", "")
+V2_NO_EMPTY_BOOK_PASSIVE_ENABLED = _env_bool("V2_NO_EMPTY_BOOK_PASSIVE_ENABLED", True)
+V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME = "passive_no_empty_book"
+V2_NO_EMPTY_BOOK_PASSIVE_MIN_EDGE = _env_float_strict(
+    "V2_NO_EMPTY_BOOK_PASSIVE_MIN_EDGE",
+    0.15,
+)
+V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER = _env_float_strict(
+    "V2_NO_EMPTY_BOOK_PASSIVE_SIZE_MULTIPLIER",
+    0.25,
+)
+V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD = _env_float_strict(
+    "V2_NO_EMPTY_BOOK_PASSIVE_MAX_SIZE_USD",
+    25.0,
+)
+V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS = _env_int_strict(
+    "V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_ORDERS",
+    10,
+)
+V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD = _env_float_strict(
+    "V2_NO_EMPTY_BOOK_PASSIVE_MAX_OPEN_NOTIONAL_USD",
+    200.0,
+)
+V2_NO_EMPTY_BOOK_PASSIVE_TTL_S = _env_int_strict(
+    "V2_NO_EMPTY_BOOK_PASSIVE_TTL_S",
+    120,
+    min_value=30,
+)
+V2_NO_EMPTY_BOOK_PASSIVE_REJECT_REASON = "no_empty_book_passive_cap"
 
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.

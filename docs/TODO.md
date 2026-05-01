@@ -57,6 +57,8 @@
 | Daily | Confirm XGB D-0 shadow rows exist for fresh D-0 market/forecast coverage | `scripts.validate_v2_execution`, dashboard ops XGB shadow panel |
 | Every signal cycle for first 3 days, then daily for 2 weeks | D1/D2 NO live rollout monitor: accepted/rejected D1/D2 BUYs, off-roster/YES/D0 violations, same-key groups, exposure by city/lead, reject reasons, and `$2,200` cap usage | `python -m scripts.monitor_d1_d2_no_live --hours 24 --fail-on-violation` |
 | Daily for 2 weeks after D2 live promotion | D1/D2 rollout success criteria: D2 config on, top-10 roster cardinality, `$2,200` total budget split `$1,100`/`$1,100`, zero policy violations, zero same-key over-cap groups, exposure within cap, reject telemetry present | `python -m scripts.check_d1_d2_success_criteria --hours 24` |
+| Each signal cycle during passive pilot | NO empty-book passive pilot: open orders, open notional, fills/cancels, cap usage, stale-order cleanup, and whether zero fired means no qualifying candidate vs. a gated candidate | `python -m scripts.monitor_d1_d2_no_live --hours 24 --fail-on-violation` |
+| Daily for first 7 pilot days, then weekly | Passive pilot recurring analytics: candidate funnel, fill/cancel/timeout mix, realized and unrealized P&L, adverse selection by lead/city/bucket/edge band, and comparison against skipped `algo_skip: empty_book` candidates | Save summary to `reports/no_empty_book_passive_YYYYMMDD.md` until a dedicated report script exists |
 | Weekly | Same-key OLS/XGB recurring artifact | `docs/XGB_RECURRING_ANALYTICS.md` |
 | Weekly | PF >= 1.5 model/sleeve governance | `docs/PF_1_5_MODEL_ONBOARDING.md` |
 | Before V3 live canary | Recovery gate, Valkey contract, Postgres approval, shadow evidence | `docs/ARCHITECTURE_V3.md` and V3 contract docs |
@@ -73,6 +75,7 @@ Purpose: run the approved aggressive D2+D1 NO strategy live now, using separate 
 |---|---:|---|---:|---|
 | D1 NO | 24h | Istanbul, Houston, Dallas, Moscow, Austin, Singapore, Hong Kong, Taipei, Chongqing, Wuhan | $1,100 | NO only, D1 roster, OLS needs XGB confirmation, block NO `70-85c`, min edge 8% |
 | D2 NO | 48h | Buenos Aires, Istanbul, Madrid, Moscow, Warsaw, Busan, Taipei, Helsinki, Chengdu, Wuhan | $1,100 | NO only, D2 roster, D2 live enabled, min edge 5%, no default price-band block |
+| Passive NO empty-book pilot | 24h/48h | Same D1/D2 rosters | $200 max open pilot notional | NO only, OLS only, empty book, min edge 15%, 25% size, $25/order max, 120s TTL |
 
 ### Required Commands
 
@@ -82,6 +85,42 @@ Purpose: run the approved aggressive D2+D1 NO strategy live now, using separate 
 | Daily for 2 weeks | `python -m scripts.check_d1_d2_success_criteria --hours 24` | Overall pass is true |
 | Daily ops bundle | `python -m scripts.health_check --post-restart`; `python -m scripts.post_restart_gate --json`; `python -m scripts.validate_v2_execution --hours 24`; `python -m scripts.reconcile_live --fills` | No hard failures; warnings reviewed |
 | Weekly evidence refresh | D1/D2 NO replay/report artifact | D1 and D2 top-10 sleeves remain above PF 1.5 before any top-15 expansion |
+
+### Passive NO Empty-Book Pilot
+
+Purpose: test whether strong NO candidates that previously rejected with `algo_skip: empty_book` can fill as small maker orders without creating stale-order or adverse-selection risk.
+
+| Setting | Value |
+|---|---:|
+| Feature flag | `V2_NO_EMPTY_BOOK_PASSIVE_ENABLED=true` |
+| Algo tag | `passive_no_empty_book` |
+| Minimum edge | `15%` absolute edge |
+| Size multiplier | `25%` normal size |
+| Per-order max | `$25` |
+| Open pilot cap | `10` orders / `$200` notional |
+| TTL | `120s` |
+
+Promotion requires clean cap behavior, no unexpected CLOB post errors, no stale open pilot orders beyond TTL, and positive realized/MtM evidence after enough fills. Until then, this pilot should not be scaled into the main `$2,200` D1/D2 sleeve.
+
+#### Zero-Fire Watch
+
+No passive pilot order immediately after restart is expected until a live OLS D1/D2 NO signal is inside the approved roster, passes policy/risk gates, has an empty live book, and has at least `15%` absolute edge. Treat zero fired as healthy when the monitor shows the pilot enabled, cap usage clean, and no fresh qualifying empty-book candidates.
+
+Escalate only if `algo_skip: empty_book` continues appearing for live-scope OLS NO candidates that should qualify for the pilot, or if pilot candidates are rejected for cap/TTL/schema reasons. In that case, inspect the signal row, `v2_orders.reject_reason`, `execution_algo`, live book fields, lead/city roster, edge, and current open pilot notional before changing caps.
+
+#### Recurring Passive Pilot Analytics
+
+For the first 7 pilot days, publish a daily short note; after that, continue weekly until the pilot is promoted, paused, or retired. Each note should include:
+
+| Section | Required Slices | Decision Use |
+|---|---|---|
+| Candidate funnel | strong live-scope OLS NO empty-book signals, tagged pilot orders, posted orders, fills, cancels, TTL expiries, cap rejects | Distinguish no opportunity from routing failure |
+| Exposure safety | open order count, open notional, max age, stale-after-TTL count, CLOB post/cancel errors | Pause if stale orders or cap breaches appear |
+| Performance | realized P&L, unrealized/MtM, fill price vs. signal price, final resolution when available | Decide whether the empty-book fills are accretive |
+| Adverse selection | lead, city, bucket, edge band (`15-20%`, `20-25%`, `25%+`), tier, time-to-fill | Identify slices to pause, promote, or keep capped |
+| Counterfactual | skipped `algo_skip: empty_book` candidates not captured by the pilot, normal live NO fills in the same sleeves | Measure whether the pilot is recovering missed NO edge |
+
+Initial decision rules: keep the pilot unchanged while there are fewer than 20 fills unless there is a hard safety issue; pause immediately on policy violations, stale live pilot orders beyond TTL, unexplained CLOB errors, or materially negative early MtM concentrated in one city/lead/bucket; consider a controlled cap increase only after at least 20 fills with clean operations and non-negative realized plus unrealized evidence.
 
 ### Two-Week Expansion Gate
 

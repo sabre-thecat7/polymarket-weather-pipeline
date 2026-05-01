@@ -244,6 +244,48 @@ Validation:
 - `python -m scripts.validate_v2_execution --hours 24`: PASS.
 - `python -m scripts.validate_v2_collectors --hours 48 --check`: passed.
 
+## Story D12-2: Passive NO Empty-Book Pilot
+Status: deployed; post-restart validation passed
+
+As the operator, I want strong D1/D2 NO candidates that pass live policy but hit an empty CLOB book to place tiny passive maker orders so that the system can measure whether skipped empty-book opportunities fill cleanly without taking full-size stale-order risk.
+
+Acceptance criteria:
+- [x] The pilot is NO-only and applies only to live OLS D1/D2 candidates inside the current lead-specific rosters.
+- [x] The pilot requires an empty live book (`bid <= 0` and `ask <= 0`) and a stricter minimum edge of `15%`.
+- [x] Size is reduced to `25%` of normal, capped at `$25` per order.
+- [x] Total open pilot exposure is capped at `$200` and 10 open orders.
+- [x] Pilot orders are tagged as `passive_no_empty_book` in `v2_orders.execution_algo`.
+- [x] Pilot orders use a short 120s revalidation TTL instead of the normal 6h live order TTL.
+- [x] D1 blocked bands, D2 config gates, same-key exposure, risk gate, minimum shares, tiny-live caps, and CLOB readiness gates remain in force.
+- [x] D1/D2 monitor and success criteria include pilot open orders/notional and cap checks.
+- [x] Focused config, execution, OMS, monitor, and success-criteria validation pass.
+
+### Chunks:
+- [x] Chunk 1: Add pilot config defaults and import-time validation.
+- [x] Chunk 2: Add OMS candidate qualification, reduced sizing, cap checks, execution tagging, and short TTL handling.
+- [x] Chunk 3: Route tagged pilot orders through the existing single-order passive limit path.
+- [x] Chunk 4: Add pilot telemetry to the D1/D2 monitor and success criteria.
+- [x] Chunk 5: Add focused config, execution, and OMS tests.
+- [x] Chunk 6: Run focused validation and update deployment notes.
+
+Validation:
+- `python -m pytest tests/test_v2_config.py tests/test_execution.py tests/test_execution_yes_lotto.py tests/test_oms.py -q --no-cov`: passed.
+- `python -m ruff check v2/config.py v2/execution.py v2/oms.py scripts/monitor_d1_d2_no_live.py scripts/check_d1_d2_success_criteria.py tests/test_v2_config.py tests/test_execution.py tests/test_execution_yes_lotto.py tests/test_oms.py`: passed.
+- `plutil -lint /Users/sabre/Library/LaunchAgents/com.polymarket.v2.plist`: OK.
+- V2 LaunchAgent reloaded and restarted with explicit `V2_NO_EMPTY_BOOK_PASSIVE_*` env values; post-restart PID `89060`.
+- `python -m scripts.health_check --post-restart`: GO.
+- `python -m scripts.validate_v2_execution --hours 24`: PASS; existing max-latency warning reviewed, orphan/order checks passed.
+- `python -m scripts.monitor_d1_d2_no_live --hours 1 --json`: passed with pilot enabled, 0 open pilot orders, `$0.00` open pilot notional, 0 policy violations, and 0 same-key over-cap groups.
+- `python -m scripts.check_d1_d2_success_criteria --hours 1 --json --no-fail`: passed; `no_empty_book_passive_caps` is true.
+- Trading DB migration verified: `v2_orders.execution_algo` exists.
+- `git diff --check`: passed.
+
+Monitoring and recurring analytics plan:
+- No passive pilot order firing immediately after restart is expected until a strong live-scope OLS D1/D2 NO signal has an empty book and clears the stricter `15%` edge, roster, risk, and cap gates.
+- Every signal cycle during the first pilot day, run the D1/D2 monitor and confirm the pilot is enabled, cap usage is clean, no stale-after-TTL pilot order exists, and any zero-fire state is explained by no qualifying candidate rather than routing failure.
+- Daily for the first 7 pilot days, then weekly, publish `reports/no_empty_book_passive_YYYYMMDD.md` with candidate funnel, fill/cancel/timeout mix, realized plus unrealized P&L, adverse-selection slices by lead/city/bucket/edge band, and skipped `algo_skip: empty_book` counterfactuals.
+- Keep the pilot capped until at least 20 fills produce clean operations and non-negative realized plus unrealized evidence; pause on policy violations, stale pilot orders beyond TTL, unexplained CLOB errors, or concentrated negative MtM.
+
 ---
 
 # Phase: Wallet Intelligence Sidecar
