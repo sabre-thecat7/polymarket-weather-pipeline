@@ -47,10 +47,10 @@ from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
 
-# Minimum edge thresholds by lead
-MIN_EDGE = {0: 0.05, 24: 0.08}  # D-0 + D-1 only (D-2+ killed)
+# Minimum edge thresholds by lead.
+MIN_EDGE = {0: 0.05, 24: 0.08, 48: 0.05}
 # International D-0 raised: 26% win rate, -$3,597. No edge at D-0 for 1°C buckets.
-INTL_MIN_EDGE = {0: 0.12, 24: 0.08}  # D-0 + D-1 only
+INTL_MIN_EDGE = {0: 0.12, 24: 0.08, 48: 0.05}
 
 # Intraday narrowing: minimum edge to emit a narrowed signal
 _INTRADAY_MIN_EDGE = 0.01
@@ -77,6 +77,13 @@ _MAX_SIGNALS_PER_CITY_DATE = 8
 #     Only trust model probs in the uncertain range.
 _MODEL_PROB_FLOOR = 0.01  # Skip NO signals when our_prob < 1%
 _MODEL_PROB_CEIL = 0.99  # Skip YES signals when our_prob > 99%
+
+
+def _d2_live_dispatch_enabled(city: str, lead_hours: int) -> bool:
+    return (
+        lead_hours == 48 and bool(v2cfg.V2_D2_LIVE_ENABLED) and city in v2cfg.V2_D2_NO_LIVE_CITIES
+    )
+
 
 # ── Pillar 3: Sizing overlay (calibration confidence + XGB + drawdown) ──
 
@@ -400,8 +407,8 @@ class SignalEngine:
         if not city or city not in config.CITIES:
             return
 
-        # Determine target dates (today, tomorrow, D+2 in city's local time)
-        # D-0 and D-1 trade live; D-2 is shadow only (_d2_shadow flag at line 338)
+        # Determine target dates (today, tomorrow, D+2 in city's local time).
+        # D-2 can route live for the approved NO top-10 sleeve; other D-2 rows stay shadow.
         tz = ZoneInfo(config.CITIES[city]["tz"])
         now_local = datetime.now(tz)
         target_dates = [
@@ -423,8 +430,11 @@ class SignalEngine:
             tz_local = ZoneInfo(config.CITIES[city]["tz"])
             today_local = datetime.now(tz_local).date().isoformat()
             tmrw_local = (datetime.now(tz_local).date() + timedelta(days=1)).isoformat()
+            d2_local = (datetime.now(tz_local).date() + timedelta(days=2)).isoformat()
             self._emitted = {
-                k: v for k, v in self._emitted.items() if today_local in k or tmrw_local in k
+                k: v
+                for k, v in self._emitted.items()
+                if today_local in k or tmrw_local in k or d2_local in k
             }
 
         # Station events trigger intraday narrowing for today (D-0)
@@ -949,26 +959,35 @@ class SignalEngine:
             target_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=tz)
         except ValueError:
             return
-        delta_days = (target_dt.date() - now_local.date()).days
-        lead_hours = max(0, delta_days * 24)
+        lead_seconds = (target_dt - now_local).total_seconds()
+        lead_hours = max(0, int(lead_seconds // 3600))
         if lead_hours > 48:  # D-3+ killed — only trade D-0, D-1, D-2
             return
 
-        # D-2: shadow only — log signals but don't dispatch to OMS.
-        # V1 data: US D-2 NO is PF 1.82 (+$2,291 on 48 trades) but YES is -$5,889.
-        # Need V2 validation before trading. Shadow signals collect in v2_signals.
-        _d2_shadow = lead_hours > 24
+        # D-2: approved top-10 NO sleeve routes to OMS when enabled; the rest stays shadow.
+        _d2_shadow = lead_hours > 24 and not _d2_live_dispatch_enabled(city, lead_hours)
+        is_intl = _is_international(city)
+        primary_suppressed_reason: str | None = None
 
         # Avoid-hours filter (PF < 1.0 at these ET hours, saves ~$5K losses)
         et_hour = datetime.now(ZoneInfo("America/New_York")).hour
         if et_hour in config.LIVE_AVOID_HOURS_ET:
-            return
+            if lead_hours < 12:
+                primary_suppressed_reason = "d0_avoid_hours_shadow_only"
+                log.debug(
+                    "D-0 avoid-hour primary suppress: %s %s ET hour=%d; keeping shadow generation",
+                    city,
+                    target_date,
+                    et_hour,
+                )
+            else:
+                return
 
         # Compute validation metrics (match V1 autoexec.py:549-559)
         local_hour = now_local.hour
         peak_dt = target_dt.replace(hour=_DEFAULT_PEAK_HOUR)
         hours_to_peak = round((peak_dt - now_local).total_seconds() / 3600, 1)
-        local_lead = max(0, delta_days * 24)
+        local_lead = lead_hours
 
         # Max hours-to-peak gate: 36h for trading leads, 60h for D-2 shadow.
         # Original 36h gate prevents far-ahead cities (Wellington UTC+13) from
@@ -996,22 +1015,24 @@ class SignalEngine:
         # Gate 2 — INTL D-0 noon gate: block before noon local.
         #   APAC D-0 works (PF 2.16) because ET morning = APAC evening (peak known).
         #   Europe D-0 is marginal (PF 1.06) — noon gate blocks the worst entries.
-        is_intl = _is_international(city)
-
-        # Gate 1: US D-0 → block entirely
+        # Gate 1: US D-0 → suppress primary/live, but keep shadow rows.
         if not is_intl and lead_hours < 12:
-            log.debug("US D-0 kill: %s %s blocked (p=0.017)", city, target_date)
-            return
-
-        # Gate 2: INTL D-0 before noon local → block
-        if lead_hours < 12 and local_hour < 12:
+            primary_suppressed_reason = "us_d0_shadow_only"
             log.debug(
-                "D-0 noon gate: %s %s skipped (local_hour=%d < 12)",
+                "US D-0 primary suppress: %s %s (p=0.017); keeping shadow generation",
+                city,
+                target_date,
+            )
+
+        # Gate 2: INTL D-0 before noon local → suppress primary/live, keep shadow rows.
+        if lead_hours < 12 and local_hour < 12:
+            primary_suppressed_reason = "intl_d0_noon_shadow_only"
+            log.debug(
+                "D-0 noon primary suppress: %s %s local_hour=%d < 12; keeping shadow generation",
                 city,
                 target_date,
                 local_hour,
             )
-            return
 
         # Note: Gate B (US post-5PM) removed — Gate 1 above blocks ALL US D-0.
 
@@ -1021,14 +1042,24 @@ class SignalEngine:
             config.INTL_MIN_HOURS_TO_PEAK if is_intl else getattr(config, "US_MIN_HOURS_TO_PEAK", 0)
         )
         if min_htp > 0 and hours_to_peak < min_htp:
-            log.debug(
-                "Hours-to-peak gate: %s %s blocked (%.1fh < %dh min)",
-                city,
-                target_date,
-                hours_to_peak,
-                min_htp,
-            )
-            return
+            if lead_hours < 12:
+                primary_suppressed_reason = "d0_hours_to_peak_shadow_only"
+                log.debug(
+                    "D-0 H2P primary suppress: %s %s %.1fh < %dh min; keeping shadow generation",
+                    city,
+                    target_date,
+                    hours_to_peak,
+                    min_htp,
+                )
+            else:
+                log.debug(
+                    "Hours-to-peak gate: %s %s blocked (%.1fh < %dh min)",
+                    city,
+                    target_date,
+                    hours_to_peak,
+                    min_htp,
+                )
+                return
 
         edge_table = INTL_MIN_EDGE if is_intl else MIN_EDGE
         min_edge = edge_table.get(lead_hours, 0.05)
@@ -1044,15 +1075,12 @@ class SignalEngine:
         # Reject stale forecasts (>4h old = collector likely down)
         _MAX_FORECAST_AGE_S = 14400  # 4 hours
         forecast_ts = None
-        _fc_ts = forecasts.get(b"ts") or forecasts.get("ts")
-        if _fc_ts:
-            try:
+        try:
+            _fc_ts = forecasts.get(b"ts") or forecasts.get("ts")
+            if _fc_ts:
                 _fc_ts_str = _fc_ts.decode() if isinstance(_fc_ts, bytes) else _fc_ts
-                from datetime import datetime as _dt
-                from datetime import timezone as _tz
-
-                forecast_ts = _dt.fromisoformat(_fc_ts_str.replace("Z", "+00:00"))
-                _fc_age = (_dt.now(_tz.utc) - forecast_ts).total_seconds()
+                forecast_ts = datetime.fromisoformat(_fc_ts_str.replace("Z", "+00:00"))
+                _fc_age = (datetime.now(timezone.utc) - forecast_ts).total_seconds()
                 if _fc_age > _MAX_FORECAST_AGE_S:
                     self._cycle_metrics["forecast_miss"] += 1
                     log.warning(
@@ -1062,8 +1090,8 @@ class SignalEngine:
                         _fc_age / 3600,
                     )
                     return
-            except Exception:
-                pass  # parse error — allow through, better than blocking
+        except Exception:
+            pass  # parse error — allow through, better than blocking
 
         # Convert string values to float
         forecasts_f = {}
@@ -1272,6 +1300,32 @@ class SignalEngine:
         from v2.bankroll import effective_bankroll
 
         bankroll = effective_bankroll(mode=self.oms.mode if self.oms else None)
+        await self._log_shadow_signals(
+            city,
+            target_date,
+            lead_hours,
+            buckets,
+            shadow_results,
+            trigger,
+            min_edge=min_edge,
+            bankroll=bankroll,
+            local_hour=local_hour,
+            hours_to_peak=hours_to_peak,
+            local_lead=local_lead,
+        )
+
+        if primary_suppressed_reason:
+            self._cycle_metrics["cities_processed"] += 1
+            self._cycle_metrics["no_edge"] += 1
+            log.debug(
+                "Primary signal generation suppressed for %s %s lead=%s reason=%s; shadow logging complete",
+                city,
+                target_date,
+                lead_hours,
+                primary_suppressed_reason,
+            )
+            return
+
         city_tier = _get_city_tier(city)
         policy = TIER_SIDE_POLICY.get(city_tier, TIER_SIDE_POLICY["T2"])
 
@@ -1365,49 +1419,68 @@ class SignalEngine:
 
         blocked_rows: list[dict] = []
 
-        # P5: Portfolio + city budget gates (DB-backed, survives restarts)
-        # D-0/D-1 budget split — per-region:
-        #   US: 10/90 (D-0 killed, 10% reserve for validated intraday)
-        #   INTL: 20/80 (D-0 works but D-1 is where the edge is — PF 2.95 APAC D-1)
-        if is_intl:
+        # Pillar 4: concentration caps (live tighter than dry)
+        is_live = (self.oms.mode if self.oms else "dry") == "live"
+        max_portfolio = (
+            v2cfg.V2_D1_D2_NO_LIVE_BUDGET_USD if is_live else bankroll * MAX_PORTFOLIO_EXPOSURE
+        )
+        MAX_CITY_CONCENTRATION = 0.25 if is_live else 0.35  # % of deployed capital
+
+        # P5: Portfolio + city budget gates (DB-backed, survives restarts).
+        # Live D1/D2 now use separate NO sleeves; dry keeps the legacy D0/D1 split.
+        if is_live:
+            D0_BUDGET_PCT = max(
+                0.0,
+                1.0 - v2cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT - v2cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT,
+            )
+            D1_BUDGET_PCT = v2cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT
+            D2_BUDGET_PCT = v2cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT
+        elif is_intl:
             D0_BUDGET_PCT = 0.20
             D1_BUDGET_PCT = 0.80
+            D2_BUDGET_PCT = 0.0
         else:
             D0_BUDGET_PCT = 0.10
             D1_BUDGET_PCT = 0.90
+            D2_BUDGET_PCT = 0.0
 
-        max_portfolio = bankroll * MAX_PORTFOLIO_EXPOSURE
         # Per-lead position count caps (prevents over-diversification)
         D0_MAX_POSITIONS = 150
-        D1_MAX_POSITIONS = 200  # raised to 200 — D-1 generates 97% of P&L
-
-        # Pillar 4: concentration caps (live tighter than dry)
-        is_live = (self.oms.mode if self.oms else "dry") == "live"
-        MAX_CITY_CONCENTRATION = 0.25 if is_live else 0.35  # % of deployed capital
+        D1_MAX_POSITIONS = 180
+        D2_MAX_POSITIONS = 170
 
         (
             deployed_total,
             deployed_city,
             deployed_d0,
             deployed_d1,
+            deployed_d2,
             deployed_city_d0,
             deployed_city_d1,
+            deployed_city_d2,
             d0_pos_count,
             d1_pos_count,
+            d2_pos_count,
         ) = await asyncio.to_thread(
             self._load_deployed_capital,
             city,
             target_date,
-            mode=self.oms.mode if self.oms else None,
+            self.oms.mode if self.oms else None,
         )
 
         # Lead-specific budget check
         is_d0 = lead_hours < 12
+        is_d2 = lead_hours > 24
         if is_d0:
             lead_budget = max_portfolio * D0_BUDGET_PCT
             lead_deployed = deployed_d0
             lead_pos_count = d0_pos_count
             lead_pos_cap = D0_MAX_POSITIONS
+        elif is_d2:
+            lead_budget = max_portfolio * D2_BUDGET_PCT
+            lead_deployed = deployed_d2
+            lead_pos_count = d2_pos_count
+            lead_pos_cap = D2_MAX_POSITIONS
         else:
             lead_budget = max_portfolio * D1_BUDGET_PCT
             lead_deployed = deployed_d1
@@ -1418,7 +1491,7 @@ class SignalEngine:
             self._cycle_metrics["budget_cap"] += 1
             log.debug(
                 "Lead position cap: D-%d has %d positions >= %d limit",
-                0 if is_d0 else 1,
+                0 if is_d0 else 2 if is_d2 else 1,
                 lead_pos_count,
                 lead_pos_cap,
             )
@@ -1429,7 +1502,7 @@ class SignalEngine:
             log.debug(
                 "Lead budget cap: %s D-%d deployed $%.0f >= $%.0f limit",
                 city,
-                0 if is_d0 else 1,
+                0 if is_d0 else 2 if is_d2 else 1,
                 lead_deployed,
                 lead_budget,
             )
@@ -1454,7 +1527,8 @@ class SignalEngine:
         # City budget — also split by lead (30/70 D-0/D-1)
         # Live mode uses the reviewed per-city weighted allocations.
         if self.oms and self.oms.mode == "live" and hasattr(v2cfg, "V2_LIVE_ALLOCATIONS"):
-            city_alloc = v2cfg.V2_LIVE_ALLOCATIONS.get(city, 0.20)
+            city_alloc = v2cfg.live_no_allocation_for_lead(city, lead_hours)
+            live_city_budget_total = v2cfg.live_no_budget_for_lead(lead_hours) * city_alloc
         else:
             try:
                 from scripts.auto_tier import get_allocation
@@ -1462,12 +1536,18 @@ class SignalEngine:
                 city_alloc = get_allocation(city)
             except Exception:
                 city_alloc = config.CITY_ALLOCATIONS.get(city, 0.02)
-        city_budget_total = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
-        if is_d0:
-            city_lead_budget = city_budget_total * D0_BUDGET_PCT
+            live_city_budget_total = bankroll * city_alloc * MAX_PORTFOLIO_EXPOSURE
+
+        city_budget_total = live_city_budget_total
+        # In live mode, live_city_budget_total already applies lead sleeve budget.
+        # Split only by lead bucket for deployed tracking.
+        city_lead_budget = city_budget_total
+        if is_d2:
+            city_lead_deployed = deployed_city_d2
+        elif is_d0:
+            city_lead_budget = city_budget_total
             city_lead_deployed = deployed_city_d0
         else:
-            city_lead_budget = city_budget_total * D1_BUDGET_PCT
             city_lead_deployed = deployed_city_d1
 
         if city_lead_deployed >= city_lead_budget:
@@ -1997,52 +2077,74 @@ class SignalEngine:
                     except Exception:
                         log.warning("Dry OMS dispatch failed: %s %s", city, s["bucket"])
 
-            # Log shadow signals (registry-driven, for comparison monitoring)
-            # Shadow skips budget/dedup gates — logs best signals for offline analysis
-            for scfg, shadow_prediction in shadow_results:
-                shadow_sigs = []
-                for b in buckets:
-                    sp = shadow_prediction["bucket_probs"].get(b["label"], 0.0)
-                    mp = b["yes_price"]
-                    se = sp - mp
-                    if abs(se) < min_edge or mp <= _RESOLVED_MKT_FLOOR or mp >= _RESOLVED_MKT_CEIL:
-                        continue
-                    sk = kelly_fraction(max(0.001, min(0.999, sp)), mp)
-                    ss = "YES" if sk > 0.001 else ("NO" if sk < -0.001 else "PASS")
-                    if ss == "PASS":
-                        continue
-                    ec = mp if ss == "YES" else (1.0 - mp)
-                    sz = tier_cap(ss, ec, abs(sk) * bankroll, bankroll)
-                    if sz < _MIN_SIZE_USD:
-                        continue
-                    shadow_sigs.append(
-                        {
-                            "bucket": b["short"],
-                            "label": b["label"],
-                            "side": ss,
-                            "our_prob": round(sp, 4),
-                            "mkt_prob": round(mp, 4),
-                            "edge": round(se, 4),
-                            "kelly": round(sk, 4),
-                            "size_usd": round(sz, 2),
-                        }
-                    )
-                shadow_sigs.sort(key=lambda s: abs(s["edge"]), reverse=True)
-                shadow_sigs = shadow_sigs[:_MAX_SIGNALS_PER_CITY_DATE]
-                if shadow_sigs:
-                    await self._log_signals(
-                        city,
-                        target_date,
-                        lead_hours,
-                        shadow_sigs,
-                        shadow_prediction,
-                        f"shadow_{trigger}",
-                        local_hour=local_hour,
-                        hours_to_peak=hours_to_peak,
-                        local_lead=local_lead,
-                        signal_source=scfg.name,
-                        variant=scfg.variant,
-                    )
+    async def _log_shadow_signals(
+        self,
+        city: str,
+        target_date: str,
+        lead_hours: int,
+        buckets: list[dict],
+        shadow_results: list[tuple],
+        trigger: str,
+        *,
+        min_edge: float,
+        bankroll: float,
+        local_hour: int | None = None,
+        hours_to_peak: float | None = None,
+        local_lead: int | None = None,
+    ) -> None:
+        """Log registered shadow model signals independent of primary/live gates."""
+        for shadow_cfg, shadow_prediction in shadow_results:
+            shadow_sigs = []
+            for bucket in buckets:
+                shadow_prob = shadow_prediction["bucket_probs"].get(bucket["label"], 0.0)
+                market_prob = bucket["yes_price"]
+                shadow_edge = shadow_prob - market_prob
+                if (
+                    abs(shadow_edge) < min_edge
+                    or market_prob <= _RESOLVED_MKT_FLOOR
+                    or market_prob >= _RESOLVED_MKT_CEIL
+                ):
+                    continue
+                shadow_kelly = kelly_fraction(max(0.001, min(0.999, shadow_prob)), market_prob)
+                shadow_side = (
+                    "YES" if shadow_kelly > 0.001 else ("NO" if shadow_kelly < -0.001 else "PASS")
+                )
+                if shadow_side == "PASS":
+                    continue
+                entry_cost = market_prob if shadow_side == "YES" else (1.0 - market_prob)
+                shadow_size = tier_cap(
+                    shadow_side, entry_cost, abs(shadow_kelly) * bankroll, bankroll
+                )
+                if shadow_size < _MIN_SIZE_USD:
+                    continue
+                shadow_sigs.append(
+                    {
+                        "bucket": bucket["short"],
+                        "label": bucket["label"],
+                        "side": shadow_side,
+                        "our_prob": round(shadow_prob, 4),
+                        "mkt_prob": round(market_prob, 4),
+                        "edge": round(shadow_edge, 4),
+                        "kelly": round(shadow_kelly, 4),
+                        "size_usd": round(shadow_size, 2),
+                    }
+                )
+            shadow_sigs.sort(key=lambda signal: abs(signal["edge"]), reverse=True)
+            shadow_sigs = shadow_sigs[:_MAX_SIGNALS_PER_CITY_DATE]
+            if shadow_sigs:
+                await self._log_signals(
+                    city,
+                    target_date,
+                    lead_hours,
+                    shadow_sigs,
+                    shadow_prediction,
+                    f"shadow_{trigger}",
+                    local_hour=local_hour,
+                    hours_to_peak=hours_to_peak,
+                    local_lead=local_lead,
+                    signal_source=shadow_cfg.name,
+                    variant=shadow_cfg.variant,
+                )
 
     async def _re_evaluate_positions_hrrr(self, city: str, target_date: str, hrrr_data: dict):
         """Re-evaluate open D-0 positions after HRRR forecast shift (#68).
@@ -2684,12 +2786,12 @@ class SignalEngine:
     @staticmethod
     def _load_deployed_capital(
         city: str, target_date: str, mode: str | None = None
-    ) -> tuple[float, float, float, float, float, float, int, int]:
+    ) -> tuple[float, float, float, float, float, float, float, float, int, int, int]:
         """Load deployed capital from v2_orders (DB-backed, survives restarts).
 
-        Returns (total, city_date, d0_total, d1_total, city_d0, city_d1,
-                 d0_pos_count, d1_pos_count).
-        D-0 = lead_hours < 12, D-1 = lead_hours >= 12.
+        Returns (total, city_date, d0_total, d1_total, d2_total, city_d0,
+                 city_d1, city_d2, d0_pos_count, d1_pos_count, d2_pos_count).
+        D-0 = lead_hours < 12, D-1 = 12..36h, D-2 = >= 36h.
         Mode parameter ensures dry OMS uses dry budget, live uses live.
         """
         conn = None
@@ -2731,14 +2833,23 @@ class SignalEngine:
             ).fetchone()
             d0, d0_count = row[0], row[1]
 
-            # D-1 deployed + count (lead_hours >= 12)
+            # D-1 deployed + count (12h <= lead_hours < 36h)
             row = conn.execute(
                 f"""SELECT COALESCE(SUM(o.size_usd), 0), COUNT(*) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.lead_hours >= 12 AND {_open_filter}""",
+                WHERE o.lead_hours >= 12 AND o.lead_hours < 36 AND {_open_filter}""",
                 [mode],
             ).fetchone()
             d1, d1_count = row[0], row[1]
+
+            # D-2 deployed + count (lead_hours >= 36h; D-3+ is killed upstream)
+            row = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0), COUNT(*) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.lead_hours >= 36 AND {_open_filter}""",
+                [mode],
+            ).fetchone()
+            d2, d2_count = row[0], row[1]
 
             # Per city-date by lead
             city_d0 = conn.execute(
@@ -2751,14 +2862,34 @@ class SignalEngine:
             city_d1 = conn.execute(
                 f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.city = ? AND o.market_date = ? AND o.lead_hours >= 12 AND {_open_filter}""",
+                WHERE o.city = ? AND o.market_date = ? AND o.lead_hours >= 12
+                  AND o.lead_hours < 36 AND {_open_filter}""",
                 [city, target_date, mode],
             ).fetchone()[0]
 
-            return total, city_total, d0, d1, city_d0, city_d1, d0_count, d1_count
+            city_d2 = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ? AND o.lead_hours >= 36 AND {_open_filter}""",
+                [city, target_date, mode],
+            ).fetchone()[0]
+
+            return (
+                total,
+                city_total,
+                d0,
+                d1,
+                d2,
+                city_d0,
+                city_d1,
+                city_d2,
+                d0_count,
+                d1_count,
+                d2_count,
+            )
         except Exception:
             log.exception("Failed to load deployed capital")
-            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0
         finally:
             if conn:
                 conn.close()
@@ -2822,10 +2953,11 @@ class SignalEngine:
         """One-shot: generate signals for all cities and dates. For testing."""
         today = date.today().isoformat()
         tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        day_after = (date.today() + timedelta(days=2)).isoformat()
 
         count = 0
         for city_name in config.CITIES:
-            for target_date in [today, tomorrow]:
+            for target_date in [today, tomorrow, day_after]:
                 try:
                     await self._generate_signals(city_name, target_date, "manual")
                     count += 1

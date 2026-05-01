@@ -185,6 +185,67 @@ Validation:
 
 ---
 
+# Phase: D1/D2 NO Live Top-10 Rollout
+Mode: story
+Started: 2026-04-30
+Last updated: 2026-04-30
+Status: deployed; first post-restart rollout watch passed with known Story 23 warning. This phase promotes the D2 NO sleeve live immediately, without a shadow-only phase, and replaces the prior single D1 roster with lead-specific D1 top-10 and D2 top-10 live rosters.
+
+Strategy summary:
+- New live BUYs remain NO-only.
+- D1 means `lead_hours = 24`; D2 means `lead_hours = 48`; D0 remains blocked.
+- D1 top-10 live cities: Istanbul, Houston, Dallas, Moscow, Austin, Singapore, Hong Kong, Taipei, Chongqing, Wuhan.
+- D2 top-10 live cities: Buenos Aires, Istanbul, Madrid, Moscow, Warsaw, Busan, Taipei, Helsinki, Chengdu, Wuhan.
+- D2 live is enabled now through `V2_D2_LIVE_ENABLED=true` by default and `V2_LIVE_MAX_LEAD_HOURS=48`.
+- D1/D2 NO live budget cap is `$2,200` total, split `$1,100` D1 and `$1,100` D2.
+- Same city/date/bucket/side exposure is not blindly stacked; active duplicate same-key BUYs are blocked and reported as same-key cap hits when they cross D1/D2 leads.
+
+Risk posture:
+- Aggressive deployment is accepted by the operator, but it remains bounded by live bankroll, portfolio exposure, risk gate, lead-specific city rosters, and D1/D2 sleeve budgets.
+- D1 sleeve budget target: 50% of the D1/D2 NO cap, `$1,100`.
+- D2 sleeve budget target: 50% of the D1/D2 NO cap, `$1,100`.
+- Top-15 expansion stays out of this launch and requires the two-week success criteria to pass.
+
+---
+
+## Story D12-1: Promote D2 NO Live With D1/D2 Top-10 Rosters
+Status: deployed; first post-restart rollout watch passed
+
+As the operator, I want D2 NO signals live immediately for the D2 top-10 cities while D1 runs its own top-10 roster so that live capital targets the strongest post-epoch NO sleeves instead of the old single D1 city set.
+
+Acceptance criteria:
+- [x] `v2/config.py` defines separate D1 and D2 top-10 NO live rosters and allocations.
+- [x] D2 live is enabled by default for this rollout; no D2 shadow-only phase is required.
+- [x] `V2_LIVE_CITIES` defaults to the union of the D1 and D2 rosters for defense-in-depth.
+- [x] `V2_LIVE_MAX_LEAD_HOURS` defaults to 48 while D0 remains blocked by OMS policy.
+- [x] D1/D2 NO live budget is capped at `$2,200`, split `$1,100` D1 and `$1,100` D2.
+- [x] D1 live BUYs are accepted only for D1 top-10 NO policy, with the existing OLS/XGB confirmation and D1 `70-85c` NO block preserved.
+- [x] D2 live BUYs are accepted only for D2 top-10 NO policy when D2 live is enabled.
+- [x] YES BUYs, D0 BUYs, off-roster D1/D2 BUYs, unsupported sources, weak edges, and blocked bands produce auditable reject reasons.
+- [x] Same-key D1/D2 duplicate exposure is blocked or reported as a same-key cap hit.
+- [x] Recurring monitor script reports accepted/rejected D1/D2 orders, reject reasons, exposure, price bands, edge filters, city/lead scope, and same-key groups.
+- [x] Success criteria script exits nonzero when policy violations, same-key over-cap groups, disabled D2 config, bad roster cardinality, or portfolio cap breaches appear.
+
+### Chunks:
+- [x] Chunk 1: Add lead-specific D1/D2 config, rosters, budgets, and reject reasons.
+- [x] Chunk 2: Enable D2 dispatch in `v2/signal_engine.py` for approved D2 cities and keep non-approved D2 shadow-only.
+- [x] Chunk 3: Replace D1-only OMS live BUY policy with lead-aware D1/D2 NO policy.
+- [x] Chunk 4: Add recurring monitor and success criteria scripts.
+- [x] Chunk 5: Add focused config, OMS, and signal-engine tests.
+- [x] Chunk 6: Update architecture/TODO docs and run focused validation.
+
+Validation:
+- `python -m pytest tests/test_v2_config.py tests/test_oms.py tests/test_v2.py -q --no-cov`: passed.
+- `python -m ruff check v2/config.py v2/oms.py v2/signal_engine.py scripts/monitor_d1_d2_no_live.py scripts/check_d1_d2_success_criteria.py tests/test_v2_config.py tests/test_oms.py tests/test_v2.py`: passed.
+- `python -m scripts.monitor_d1_d2_no_live --hours 1 --json`: passed with 0 policy violations.
+- `python -m scripts.monitor_d1_d2_no_live --hours 1 --fail-on-violation`: passed.
+- `python -m scripts.check_d1_d2_success_criteria --hours 1`: passed.
+- `python -m scripts.health_check --post-restart`: GO.
+- `python -m scripts.validate_v2_execution --hours 24`: PASS.
+- `python -m scripts.validate_v2_collectors --hours 48 --check`: passed.
+
+---
+
 # Phase: Wallet Intelligence Sidecar
 Mode: story
 Started: 2026-04-30
@@ -239,6 +300,42 @@ Validation:
 - `uv run --with bandit bandit -q wallet_analytics/intelligence.py scripts/sync_wallet_intelligence.py`: passed.
 - Editor diagnostics clean for `wallet_analytics/intelligence.py`, `scripts/sync_wallet_intelligence.py`, `tests/test_wallet_intelligence.py`, and `docs/STORIES.md`.
 - Safety grep found `wallet_analytics.intelligence` imports only in the new CLI and tests, not in V2/trading operational paths.
+
+---
+
+## Story WI-1A: Ensure XGB D-0 Shadow Coverage
+Status: done
+
+As the research operator, I want XGB D-0 shadow rows to persist even when live D-0 trading is blocked so that wallet D-0 analysis can compare against actual XGB same-day context.
+
+Acceptance criteria:
+- [x] XGB remains registered as shadow for D-0, D-1, and D-2.
+- [x] D-0 live/primary gates suppress OLS/live dispatch only; they do not suppress registered XGB shadow logging when forecast and market data are fresh.
+- [x] XGB shadow logging is independent of whether OLS produced a tradeable primary signal.
+- [x] D-0 live BUY routing remains blocked by OMS policy; this change only adds research rows.
+- [x] Focused and V2 regression tests pass.
+
+Validation:
+- `python -m pytest tests/test_v2.py -q --no-cov -k "d0_xgb_shadow or d0_noon_gate"`: passed.
+- `python -m ruff check v2/signal_engine.py tests/test_v2.py`: passed.
+- `python -m pytest tests/test_v2.py -q --no-cov`: passed.
+
+---
+
+## Story WI-2: Add Recurring Wallet Intelligence Analytics
+Status: pending
+
+As the research operator, I want recurring wallet intelligence reports with scripts, interpretation notes, and actionable watchlists so that competitor wallet behavior becomes repeatable evidence about strategy patterns and model usefulness instead of one-off analysis.
+
+Acceptance criteria:
+- [ ] Daily report script builds `reports/wallet_intelligence_daily_YYYYMMDD.md` and `.json` from the sidecar DB.
+- [ ] Report starts with concise tables using simple language: Quick findings, Simple takeaways, Wallet archetypes, Watchlist actions, and Model gaps.
+- [ ] Report documents what each section means, why it exists, how it is computed, and what action/research decision it supports.
+- [ ] Three wallet archetypes are summarized every run: `original_friend` cheap YES convexity, `wallet_594e` D-0 NO nowcast behavior, and `wallet_a49b` consensus/confirmation behavior.
+- [ ] Report includes a lead-day split table for D-0, D-1, and D-2 research lanes.
+- [ ] OLS/XGB coverage decomposition explains labels in plain language with simple examples.
+- [ ] Watchlist JSON ranks `late_d0_no_watch`, `cheap_yes_convex_watch`, `consensus_confirm_watch`, and `model_gap_watch` candidates.
+- [ ] Documentation explains that all intelligence output is research-only and must not change OMS, risk, CLOB, Redis, launchd, or live routing behavior.
 
 ---
 

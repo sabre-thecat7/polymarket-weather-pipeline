@@ -1390,6 +1390,192 @@ class TestSignalEngine:
         assert [signal["signal_source"] for _, signal in dispatchable] == ["ols", "xgb"]
         assert engine._cycle_metrics["live_oms_duplicate_skip"] == 1
 
+    def test_live_city_budget_d1_not_double_scaled_by_sleeve(self):
+        """D1 city budget must use full sleeve budget, not extra 50% scaling."""
+        import tempfile
+        from datetime import timedelta
+        from unittest.mock import AsyncMock
+        from zoneinfo import ZoneInfo
+
+        from v2.oms import OMS
+
+        fixed_now = datetime(2026, 4, 30, 10, 0, tzinfo=timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
+        local_now = fixed_now.astimezone(ZoneInfo("America/New_York"))
+        target_date_d1 = (local_now.date() + timedelta(days=1)).isoformat()
+
+        bucket_label = "Will the high be between 70-71°F on April 30?"
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {"gfs_seamless": "72.0", "ts": fixed_now.isoformat()},
+                {},
+                {bucket_label: "0.75"},
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.xgb_loaded.return_value = False
+        server.registry = MagicMock()
+        server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+        server.registry.get_shadows.return_value = []
+        server.predict.return_value = {
+            "posterior_mean": 74.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: 0.45},
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "NYC": {
+                            "tz": "America/New_York",
+                            "temperature_unit": "fahrenheit",
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.20}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    mock_cfg.US_MIN_HOURS_TO_PEAK = 0
+
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+                    engine.oms = OMS(mode="live")
+                    engine._log_shadow_signals = AsyncMock()
+                    engine._log_signals = AsyncMock()
+
+                    def _load_deployed(*_):
+                        return (
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            560.0,
+                            0.0,
+                            0,
+                            0,
+                            0,
+                        )
+
+                    with (
+                        patch("v2.signal_engine.datetime", fixed_datetime),
+                        patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12),
+                        patch.object(engine, "_load_deployed_capital", side_effect=_load_deployed),
+                        patch(
+                            "v2.signal_engine.v2cfg.live_no_allocation_for_lead", return_value=1.0
+                        ),
+                        patch(
+                            "v2.signal_engine.v2cfg.live_no_budget_for_lead", return_value=1100.0
+                        ),
+                    ):
+
+                        async def go():
+                            await engine._generate_signals("NYC", target_date_d1, "test")
+
+                        _run(go())
+
+        assert engine._log_signals.call_count >= 1
+
+    def test_live_city_budget_d2_not_double_scaled_by_sleeve(self):
+        """D2 city budget must use full sleeve budget, not extra 50% scaling."""
+        import tempfile
+        from datetime import timedelta
+        from unittest.mock import AsyncMock
+        from zoneinfo import ZoneInfo
+
+        from v2.oms import OMS
+
+        fixed_now = datetime(2026, 4, 30, 10, 0, tzinfo=timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
+        local_now = fixed_now.astimezone(ZoneInfo("America/New_York"))
+        target_date = (local_now.date() + timedelta(days=2)).isoformat()  # 48h
+
+        bucket_label = "Will the high be between 70-71°F on April 30?"
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {"gfs_seamless": "72.0", "ts": fixed_now.isoformat()},
+                {},
+                {bucket_label: "0.75"},
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.xgb_loaded.return_value = False
+        server.registry = MagicMock()
+        server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+        server.registry.get_shadows.return_value = []
+        server.predict.return_value = {
+            "posterior_mean": 74.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: 0.45},
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "NYC": {
+                            "tz": "America/New_York",
+                            "temperature_unit": "fahrenheit",
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.20}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    mock_cfg.US_MIN_HOURS_TO_PEAK = 0
+
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+                    engine.oms = OMS(mode="live")
+                    engine._log_shadow_signals = AsyncMock()
+                    engine._log_signals = AsyncMock()
+
+                    def _load_deployed(*_):
+                        return (
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            560.0,
+                            0,
+                            0,
+                            0,
+                        )
+
+                    with (
+                        patch("v2.signal_engine.datetime", fixed_datetime),
+                        patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12),
+                        patch.object(engine, "_load_deployed_capital", side_effect=_load_deployed),
+                        patch(
+                            "v2.signal_engine.v2cfg.live_no_allocation_for_lead", return_value=1.0
+                        ),
+                        patch(
+                            "v2.signal_engine.v2cfg.live_no_budget_for_lead", return_value=1100.0
+                        ),
+                    ):
+
+                        async def go():
+                            await engine._generate_signals("NYC", target_date, "test")
+
+                        _run(go())
+
+        assert engine._log_signals.call_count >= 1
+
     def _run_story14_case(
         self,
         *,
@@ -1407,8 +1593,13 @@ class TestSignalEngine:
     ):
         """Run one INTL OLS NO guardrail scenario and return (rows, engine)."""
         import tempfile
+        from zoneinfo import ZoneInfo
 
-        fixed_now, target_date = _next_d1_runtime(tz_name)
+        now_local = datetime.now(ZoneInfo(tz_name)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        target_date = (now_local.date() + timedelta(days=1)).isoformat()
+        fixed_now = now_local.astimezone(timezone.utc)
         fixed_datetime = _fixed_datetime_class(fixed_now)
 
         bucket_label = (
@@ -1968,8 +2159,8 @@ class TestSignalEngine:
             seen_dates = [call.args[1] for call in engine._generate_signals.await_args_list]
             assert seen_dates == dates
 
-    def test_generate_signals_d0_noon_gate_uses_city_local_hour(self):
-        """INTL D-0 gating should use the city's local hour, not ET."""
+    def test_generate_signals_d0_noon_gate_keeps_shadow_collection(self):
+        """INTL D-0 primary gating should still allow shadow data collection."""
         fixed_now = datetime(2026, 4, 14, 4, 30, tzinfo=timezone.utc)
         fixed_datetime = _fixed_datetime_class(fixed_now)
         city_cfg = {
@@ -1991,8 +2182,8 @@ class TestSignalEngine:
                     await london_engine._generate_signals("London", "2026-04-14", "test")
 
                 _run(london_go())
-                assert london_redis.hgetall.call_count == 0
-                assert london_engine._cycle_metrics["forecast_miss"] == 0
+                assert london_redis.hgetall.call_count == 1
+                assert london_engine._cycle_metrics["forecast_miss"] == 1
 
                 tokyo_redis = AsyncMock()
                 tokyo_redis.hgetall = AsyncMock(return_value={})
@@ -2005,15 +2196,201 @@ class TestSignalEngine:
                 assert tokyo_redis.hgetall.call_count == 1
                 assert tokyo_engine._cycle_metrics["forecast_miss"] == 1
 
+    def test_d0_xgb_shadow_logs_when_primary_is_suppressed(self):
+        """Registered XGB D-0 shadow rows should persist even when live D-0 is killed."""
+        import tempfile
+
+        fixed_now = datetime(2026, 4, 14, 15, 0, tzinfo=timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
+        target_date = "2026-04-14"
+        bucket_label = "Will the high be between 70-71°F on April 14?"
+        fresh_forecast_ts = fixed_now.isoformat()
+        forecasts = {
+            "gfs_seamless": "70.0",
+            "ecmwf_ifs025": "71.0",
+            "ts": fresh_forecast_ts,
+        }
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                forecasts,
+                {},
+                {bucket_label: "0.10"},
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.xgb_loaded.return_value = True
+        server.registry = MagicMock()
+        server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+        server.registry.get_shadows.return_value = [
+            SimpleNamespace(name="xgb", variant="xgb_base", predict_fn="predict_xgb")
+        ]
+        server.predict.return_value = {
+            "posterior_mean": 70.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: 0.10},
+        }
+        server.predict_xgb.return_value = {
+            "posterior_mean": 70.0,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: 0.35},
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as handle:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(handle.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "NYC": {
+                            "tz": "America/New_York",
+                            "temperature_unit": "fahrenheit",
+                            "nwp_models": ["gfs_seamless", "ecmwf_ifs025"],
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"NYC": 0.05}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 6
+                    mock_cfg.US_MIN_HOURS_TO_PEAK = 0
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+
+                    async def go():
+                        await engine._generate_signals("NYC", target_date, "test")
+
+                    with patch("v2.signal_engine.datetime", fixed_datetime):
+                        _run(go())
+
+            conn = sqlite3.connect(handle.name)
+            rows = conn.execute(
+                "SELECT signal_source, variant, lead_hours, side FROM v2_signals ORDER BY id"
+            ).fetchall()
+            conn.close()
+
+        assert rows == [("xgb", "xgb_base", 0, "YES")]
+        assert server.predict.called
+        assert server.predict_xgb.called
+        assert engine._cycle_metrics["signals_generated"] == 0
+
     def test_min_edge_thresholds(self):
-        """MIN_EDGE should have expected lead-hour thresholds (D-0 + D-1 only, D-2 killed)."""
+        """MIN_EDGE should have expected D0/D1/D2 thresholds."""
         from v2.signal_engine import INTL_MIN_EDGE, MIN_EDGE
 
         assert MIN_EDGE[0] == 0.05  # D-0
         assert MIN_EDGE[24] == 0.08  # D-1
-        assert 48 not in MIN_EDGE  # D-2 killed
+        assert MIN_EDGE[48] == 0.05  # D-2
         # International D-0 raised to 12% (intl D-0 is -$3,597)
         assert INTL_MIN_EDGE[0] == 0.12
+        assert INTL_MIN_EDGE[24] == 0.08
+        assert INTL_MIN_EDGE[48] == 0.05
+
+    def test_generate_signals_uses_fractional_lead_hours_not_date_delta(self):
+        """Lead bucket for near-48h markets should be fractional-based (e.g., 47h)."""
+        import tempfile
+        from datetime import timedelta
+        from unittest.mock import AsyncMock
+        from zoneinfo import ZoneInfo
+
+        from v2.oms import OMS
+
+        fixed_now = datetime(2026, 4, 30, 23, 30, tzinfo=timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
+
+        local_now = fixed_now.astimezone(ZoneInfo("Europe/London"))
+        target_date = (local_now.date() + timedelta(days=2)).isoformat()
+        bucket_label = "Will the high be between 19-20°C on May 3?"
+
+        redis_mock = AsyncMock()
+        redis_mock.hgetall = AsyncMock(
+            side_effect=[
+                {"gfs_seamless": "19.5", "ts": fixed_now.isoformat()},
+                {},
+                {bucket_label: "0.50"},
+            ]
+        )
+
+        server = MagicMock()
+        server.is_loaded.return_value = True
+        server.xgb_loaded.return_value = False
+        server.registry = MagicMock()
+        server.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+        server.registry.get_shadows.return_value = []
+        server.predict.return_value = {
+            "posterior_mean": 19.5,
+            "posterior_std": 2.0,
+            "bucket_probs": {bucket_label: 0.30},
+        }
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as f:
+            with patch(
+                "v2.signal_engine.get_conn",
+                side_effect=lambda tier="trading", **kwargs: sqlite3.connect(f.name),
+            ):
+                with patch("v2.signal_engine.config") as mock_cfg:
+                    mock_cfg.CITIES = {
+                        "London": {
+                            "tz": "Europe/London",
+                            "temperature_unit": "celsius",
+                        }
+                    }
+                    mock_cfg.BANKROLL = 10000
+                    mock_cfg.CITY_ALLOCATIONS = {"London": 0.10}
+                    mock_cfg.LIVE_AVOID_HOURS_ET = set()
+                    mock_cfg.INTL_MIN_HOURS_TO_PEAK = 0
+                    mock_cfg.US_MIN_HOURS_TO_PEAK = 0
+
+                    engine = self._make_engine(model_server=server, redis_mock=redis_mock)
+                    engine.oms = OMS(mode="live")
+
+                    def _load_deployed(*_):
+                        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
+
+                    with (
+                        patch("v2.signal_engine.datetime", fixed_datetime),
+                        patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12),
+                        patch.object(engine, "_load_deployed_capital", side_effect=_load_deployed),
+                        patch(
+                            "v2.signal_engine.v2cfg.live_no_allocation_for_lead",
+                            return_value=1.0,
+                        ),
+                        patch(
+                            "v2.signal_engine.v2cfg.live_no_budget_for_lead",
+                            return_value=1100.0,
+                        ),
+                    ):
+
+                        async def go():
+                            await engine._generate_signals("London", target_date, "test")
+
+                        _run(go())
+
+            conn = sqlite3.connect(f.name)
+            rows = conn.execute(
+                "SELECT lead_hours FROM v2_signals WHERE city = 'London' ORDER BY id"
+            ).fetchall()
+            conn.close()
+
+        assert rows, "expected one or more signals for London target date"
+        assert rows[0][0] == 47
+
+    def test_d2_live_dispatch_helper_uses_enabled_top10_roster(self, monkeypatch):
+        """D2 dispatch should only be live for enabled top-10 D2 cities."""
+        from v2 import config as v2cfg
+        from v2.signal_engine import _d2_live_dispatch_enabled
+
+        monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", True)
+        monkeypatch.setattr(v2cfg, "V2_D2_NO_LIVE_CITIES", {"Buenos Aires", "Wuhan"})
+
+        assert _d2_live_dispatch_enabled("Buenos Aires", 48) is True
+        assert _d2_live_dispatch_enabled("Dallas", 48) is False
+        assert _d2_live_dispatch_enabled("Buenos Aires", 24) is False
+
+        monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", False)
+        assert _d2_live_dispatch_enabled("Buenos Aires", 48) is False
 
     def test_signals_sorted_by_edge_and_limited(self):
         """Signals should be sorted by |edge| descending and limited to 5."""
@@ -2376,13 +2753,14 @@ class TestSignalEngine:
         assert carried[0]["position_id"] == 1
         assert carried[0]["bucket"] == "30-31"
 
-    def test_story17_morning_divergence_flags_and_blocks(self):
+    def test_story17_morning_divergence_flags_and_blocks(self, monkeypatch):
         """Pre-noon carried INTL divergence breach should flag positions and block adds."""
         import tempfile
         from zoneinfo import ZoneInfo
 
         from v2 import config as v2cfg
 
+        monkeypatch.setattr(v2cfg, "MORNING_REEVAL_ENABLED", True)
         now_local = datetime(2026, 4, 16, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         target_date = "2026-04-16"
         model_names = [
@@ -2503,7 +2881,7 @@ class TestSignalEngine:
                     "icon_seamless": "28.1",
                     "gem_seamless": "27.9",
                     "metno_seamless": "28.3",
-                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "ts": fixed_now.isoformat(),
                 },
                 {},
                 {bucket_label: "0.60"},

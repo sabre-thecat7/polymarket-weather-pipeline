@@ -13,48 +13,81 @@ def _reload_v2_config():
 
 def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     monkeypatch.delenv("V2_LIVE_CITIES", raising=False)
+    monkeypatch.delenv("V2_D1_NO_LIVE_CITIES", raising=False)
+    monkeypatch.delenv("V2_D2_NO_LIVE_CITIES", raising=False)
 
     cfg = _reload_v2_config()
 
-    # Apr 29 NR-1: NO-only D-1 roster from the same-key OLS/XGB review.
-    expected = {
-        "Istanbul": 0.12,
-        "Chongqing": 0.11,
+    expected_d1 = {
+        "Istanbul": 0.14,
+        "Houston": 0.13,
+        "Dallas": 0.12,
+        "Moscow": 0.11,
+        "Austin": 0.10,
         "Singapore": 0.10,
+        "Hong Kong": 0.09,
         "Taipei": 0.08,
-        "Beijing": 0.08,
-        "Shenzhen": 0.07,
-        "Moscow": 0.07,
-        "Toronto": 0.06,
-        "Shanghai": 0.06,
-        "Tokyo": 0.06,
-        "Chengdu": 0.05,
-        "Chicago": 0.04,
-        "Dallas": 0.04,
-        "Lagos": 0.02,
-        "Guangzhou": 0.02,
-        "Kuala Lumpur": 0.02,
+        "Chongqing": 0.07,
+        "Wuhan": 0.06,
     }
-    removed = {"Ankara", "Buenos Aires", "Jakarta", "Sao Paulo"}
+    expected_d2 = {
+        "Buenos Aires": 0.15,
+        "Istanbul": 0.14,
+        "Madrid": 0.12,
+        "Moscow": 0.11,
+        "Warsaw": 0.10,
+        "Busan": 0.10,
+        "Taipei": 0.09,
+        "Helsinki": 0.08,
+        "Chengdu": 0.06,
+        "Wuhan": 0.05,
+    }
+    removed = {"Ankara", "Jakarta", "Sao Paulo", "Lagos", "Guangzhou", "Kuala Lumpur"}
 
-    assert cfg.V2_LIVE_CITIES == set(expected)
-    assert cfg.V2_LIVE_ALLOCATIONS == expected
+    assert cfg.V2_D1_NO_LIVE_ALLOCATIONS == expected_d1
+    assert cfg.V2_D2_NO_LIVE_ALLOCATIONS == expected_d2
+    assert cfg.V2_LIVE_CITIES == set(expected_d1) | set(expected_d2)
     assert sum(cfg.V2_LIVE_ALLOCATIONS.values()) == pytest.approx(1.0)
     assert not (removed & set(cfg.V2_LIVE_ALLOCATIONS))
     assert set(cfg.V2_LIVE_ALLOCATIONS) <= set(root_config.CITIES)
+    assert cfg.V2_D2_LIVE_ENABLED is True
+    assert cfg.V2_LIVE_MAX_LEAD_HOURS == 48
+    assert cfg.V2_D1_D2_NO_LIVE_BUDGET_USD == pytest.approx(2200.0)
+    assert cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT == pytest.approx(0.50)
+    assert cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT == pytest.approx(0.50)
+    assert cfg.live_no_budget_for_lead(24) == pytest.approx(1100.0)
+    assert cfg.live_no_budget_for_lead(48) == pytest.approx(1100.0)
+    assert cfg.live_no_budget_for_lead(0) == pytest.approx(0.0)
 
 
-def test_probation_live_cities_are_capped(monkeypatch):
+def test_d1_d2_budget_overrides_validate(monkeypatch):
+    monkeypatch.setenv("V2_D1_D2_NO_LIVE_BUDGET_USD", "1800")
+    monkeypatch.setenv("V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT", "0.60")
+    monkeypatch.setenv("V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT", "0.40")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D1_D2_NO_LIVE_BUDGET_USD == pytest.approx(1800.0)
+    assert cfg.live_no_budget_for_lead(24) == pytest.approx(1080.0)
+    assert cfg.live_no_budget_for_lead(48) == pytest.approx(720.0)
+
+    monkeypatch.setenv("V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT", "0.70")
+    monkeypatch.setenv("V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT", "0.40")
+    with pytest.raises(ValueError, match="sum to <= 1.0"):
+        _reload_v2_config()
+
+
+def test_probation_cities_remain_env_gated_when_reintroduced(monkeypatch):
     monkeypatch.delenv("V2_LIVE_CITIES", raising=False)
     monkeypatch.delenv("V2_LIVE_PROBATION_READY_CITIES", raising=False)
 
     cfg = _reload_v2_config()
 
     assert cfg.V2_LIVE_PROBATION_CITIES == {"Lagos", "Guangzhou", "Kuala Lumpur"}
-    assert cfg.V2_LIVE_PROBATION_CITIES <= cfg.V2_LIVE_CITIES
+    assert not (cfg.V2_LIVE_PROBATION_CITIES & cfg.V2_LIVE_CITIES)
     assert cfg.V2_LIVE_PROBATION_READY_CITIES == set()
     for city in cfg.V2_LIVE_PROBATION_CITIES:
-        assert cfg.V2_LIVE_ALLOCATIONS[city] <= cfg.V2_LIVE_PROBATION_MAX_ALLOCATION + 1e-12
+        assert cfg.V2_LIVE_ALLOCATIONS.get(city, 0.0) <= cfg.V2_LIVE_PROBATION_MAX_ALLOCATION
 
 
 def test_probation_ready_cities_must_be_explicit_probation_members(monkeypatch):
@@ -78,6 +111,23 @@ def test_live_city_env_override_uses_equal_weights(monkeypatch):
         "Taipei": pytest.approx(0.5),
         "Istanbul": pytest.approx(0.5),
     }
+
+
+def test_lead_specific_city_env_overrides_use_equal_weights(monkeypatch):
+    monkeypatch.setenv("V2_D1_NO_LIVE_CITIES", "Istanbul,Houston")
+    monkeypatch.setenv("V2_D2_NO_LIVE_CITIES", "Wuhan,Madrid")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D1_NO_LIVE_ALLOCATIONS == {
+        "Istanbul": pytest.approx(0.5),
+        "Houston": pytest.approx(0.5),
+    }
+    assert cfg.V2_D2_NO_LIVE_ALLOCATIONS == {
+        "Wuhan": pytest.approx(0.5),
+        "Madrid": pytest.approx(0.5),
+    }
+    assert cfg.V2_LIVE_CITIES == {"Istanbul", "Houston", "Wuhan", "Madrid"}
 
 
 def test_live_city_env_override_rejects_empty_or_unknown_city(monkeypatch):
