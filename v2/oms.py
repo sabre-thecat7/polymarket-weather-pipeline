@@ -13,6 +13,7 @@ Dry mode: full pipeline, skip post_order(). Live mode: real CLOB orders.
 import asyncio
 import enum
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -307,8 +308,12 @@ class OMS:
         try:
             price = float(signal.get("price"))
         except (TypeError, ValueError):
-            price = None
+            return v2cfg.V2_LIVE_NO_MISSING_PRICE_REJECT_REASON
+        if not math.isfinite(price):
+            return v2cfg.V2_LIVE_NO_MISSING_PRICE_REJECT_REASON
         entry_band = v2cfg.live_entry_band(price)
+        if entry_band == "85c+" and v2cfg.V2_NO_BLOCK_85C_PLUS:
+            return v2cfg.V2_LIVE_NO_85C_PLUS_REJECT_REASON
         if is_d1_lead and entry_band in v2cfg.V2_D1_NO_BLOCKED_ENTRY_BANDS:
             if entry_band == "70-85c":
                 return v2cfg.V2_LIVE_NO_70_85C_REJECT_REASON
@@ -317,9 +322,12 @@ class OMS:
             return v2cfg.V2_D2_NO_BAND_REJECT_REASON
 
         try:
-            edge = abs(float(signal.get("edge")))
+            edge_raw = float(signal.get("edge"))
         except (TypeError, ValueError):
-            edge = 0.0
+            return v2cfg.V2_LIVE_NO_MISSING_EDGE_REJECT_REASON
+        if not math.isfinite(edge_raw):
+            return v2cfg.V2_LIVE_NO_MISSING_EDGE_REJECT_REASON
+        edge = abs(edge_raw)
         if is_d1_lead and edge < v2cfg.V2_D1_NO_MIN_EDGE:
             return v2cfg.V2_D1_NO_EDGE_REJECT_REASON
         if is_d2_lead and edge < v2cfg.V2_D2_NO_MIN_EDGE:
@@ -327,11 +335,13 @@ class OMS:
 
         signal_source = str(signal.get("signal_source", "ols") or "ols").lower()
         if signal_source == "ols":
-            if is_d2_lead:
+            if is_d2_lead and not v2cfg.V2_D2_NO_REQUIRE_XGB_CONFIRM:
                 return None
             xgb_confirmed = int(signal.get("xgb_confirmed") or 0) == 1
             xgb_disagree = int(signal.get("xgb_disagree") or 0) == 1
             if not xgb_confirmed or xgb_disagree:
+                if is_d2_lead:
+                    return v2cfg.V2_D2_OLS_XGB_CONFIRMATION_REJECT_REASON
                 return v2cfg.V2_OLS_XGB_CONFIRMATION_REJECT_REASON
             return None
 
@@ -594,7 +604,11 @@ class OMS:
                 return True
             return False
         except Exception:
-            log.exception("OMS dedup check failed — allowing order")
+            if self.mode == "live":
+                signal["_oms_skip_reason"] = "dedup_check_failed"
+                log.exception("OMS dedup check failed — rejecting live order fail-closed")
+                return True
+            log.exception("OMS dedup check failed — allowing non-live order")
             return False
         finally:
             if conn:
@@ -611,13 +625,19 @@ class OMS:
         price: float | None = None,
     ) -> dict:
         """Construct a consistent rejected-order audit payload."""
+        try:
+            audit_price = float(signal.get("price", 0) if price is None else price)
+        except (TypeError, ValueError):
+            audit_price = 0.0
+        if not math.isfinite(audit_price):
+            audit_price = 0.0
         return {
             "signal_id": signal.get("signal_id"),
             "city": signal.get("city", ""),
             "market_date": signal.get("market_date", ""),
             "bucket": signal.get("bucket", ""),
             "side": signal.get("side", ""),
-            "price": signal.get("price", 0) if price is None else price,
+            "price": audit_price,
             "size_usd": size_usd,
             "shares": shares,
             "edge": signal.get("edge"),
@@ -1090,8 +1110,8 @@ class OMS:
             await self._simulate_dry_fill(order)
         else:
             # C2: Fire-and-forget — don't block signal pipeline waiting for
-            # algo execution (60-300s for PassiveLimit/LimitWithEscalation).
-            # Fill monitor loop (C1) handles ACKED → FILLED → position creation.
+            # live order post/reconciliation. Fill monitor loop (C1) handles
+            # ACKED → FILLED → position creation.
             task = asyncio.ensure_future(self._place_live_order(order))
             task.add_done_callback(
                 lambda t: (
@@ -1743,6 +1763,7 @@ class OMS:
                     self._update_order_acked,
                     order["id"],
                     clob_response["orderID"],
+                    algo.name,
                 )
                 log.info(
                     "Live order ACKED: %s %s %s %s $%.0f algo=%s → %s",
@@ -2108,17 +2129,23 @@ class OMS:
             if conn:
                 conn.close()
 
-    def _update_order_acked(self, order_id: int, clob_order_id: str):
+    def _update_order_acked(
+        self, order_id: int, clob_order_id: str, execution_algo: str | None = None
+    ):
         """Update order with CLOB order ID and ACKED status."""
         conn = None
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
-                "UPDATE v2_orders SET status = ?, clob_order_id = ?, updated_at = ? WHERE id = ?",
+                """UPDATE v2_orders
+                SET status = ?, clob_order_id = ?,
+                    execution_algo = COALESCE(?, execution_algo), updated_at = ?
+                WHERE id = ?""",
                 [
                     OrderState.ACKED.value,
                     clob_order_id,
+                    execution_algo,
                     datetime.now(timezone.utc).isoformat(),
                     order_id,
                 ],
@@ -2129,6 +2156,44 @@ class OMS:
         finally:
             if conn:
                 conn.close()
+
+    def _revalidation_ttl_for_order(self, order: dict, default_ttl_s: int) -> int:
+        """Return the age limit for an open live order during revalidation."""
+        execution_algo = order.get("execution_algo")
+        if execution_algo == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME:
+            return v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S
+
+        if self.mode == "live":
+            from v2.execution import (
+                PASSIVE_LIMIT_TIMEOUT_S,
+                YES_LOTTO_PASSIVE_ALGO_NAME,
+                YES_LOTTO_PASSIVE_TIMEOUT_S,
+            )
+
+            if execution_algo == YES_LOTTO_PASSIVE_ALGO_NAME:
+                return YES_LOTTO_PASSIVE_TIMEOUT_S
+            if execution_algo in (None, "", "passive_limit"):
+                return PASSIVE_LIMIT_TIMEOUT_S
+
+        return default_ttl_s
+
+    def _revalidation_min_edge_for_order(self, order: dict, default_min_edge: float) -> float:
+        """Return the live-policy edge floor for an open order."""
+        if self.mode == "live" and str(order.get("side") or "").upper() == "NO":
+            lead_hours = order.get("lead_hours")
+            if v2cfg.is_d1_no_live_lead_hours(lead_hours):
+                return v2cfg.V2_D1_NO_MIN_EDGE
+            if v2cfg.is_d2_no_live_lead_hours(lead_hours):
+                return v2cfg.V2_D2_NO_MIN_EDGE
+        return default_min_edge
+
+    def _is_live_d1_d2_no_order(self, order: dict) -> bool:
+        if self.mode != "live" or str(order.get("side") or "").upper() != "NO":
+            return False
+        lead_hours = order.get("lead_hours")
+        return v2cfg.is_d1_no_live_lead_hours(lead_hours) or v2cfg.is_d2_no_live_lead_hours(
+            lead_hours
+        )
 
     def _insert_fill(
         self,
@@ -2546,7 +2611,7 @@ class OMS:
                       clob_order_id, status, created_at, lead_hours, size_usd,
                       execution_algo
                 FROM v2_orders
-                WHERE status IN ('sent', 'acked') AND mode = ?
+                WHERE status IN ('sent', 'acked', 'partial') AND mode = ?
                 ORDER BY created_at""",
                 [self.mode],
             ).fetchall()
@@ -2771,15 +2836,12 @@ class OMS:
                         if created.tzinfo is None:
                             created = created.replace(tzinfo=timezone.utc)
                         age_s = (now - created).total_seconds()
-                        order_ttl = (
-                            v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S
-                            if order.get("execution_algo")
-                            == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
-                            else ttl
-                        )
+                        order_ttl = self._revalidation_ttl_for_order(order, ttl)
                         if age_s > order_ttl:
-                            await self._cancel_order(order, f"ttl_expired ({age_s / 60:.1f}m)")
-                            stats["cancelled"] += 1
+                            if await self._cancel_order(order, f"ttl_expired ({age_s / 60:.1f}m)"):
+                                stats["cancelled"] += 1
+                            else:
+                                stats["errors"] += 1
                             continue
                     except (ValueError, TypeError):
                         pass  # Unparseable timestamp — skip TTL check
@@ -2797,35 +2859,80 @@ class OMS:
 
                         local_now = now.astimezone(ZoneInfo(tz_str))
                         if local_now.hour >= v2cfg.ORDER_D0_CUTOFF_H:
-                            await self._cancel_order(
+                            if await self._cancel_order(
                                 order, f"past_d0_peak (local {local_now.hour}:00)"
-                            )
-                            stats["cancelled"] += 1
+                            ):
+                                stats["cancelled"] += 1
+                            else:
+                                stats["errors"] += 1
                             continue
                     except Exception:
                         pass  # Timezone error — skip this check
 
                 # 3. Edge check — recompute current edge
+                live_d1_d2_no_order = self._is_live_d1_d2_no_order(order)
+                if live_d1_d2_no_order:
+                    try:
+                        order_price = float(order.get("price"))
+                    except (TypeError, ValueError):
+                        if await self._cancel_order(order, "price_unavailable_live_no"):
+                            stats["cancelled"] += 1
+                        else:
+                            stats["errors"] += 1
+                        continue
+                    if not math.isfinite(order_price):
+                        if await self._cancel_order(order, "price_unavailable_live_no"):
+                            stats["cancelled"] += 1
+                        else:
+                            stats["errors"] += 1
+                        continue
+
                 current_edge = await self._get_current_edge(
                     order["city"], order["market_date"], order["bucket"], order["side"]
                 )
+
+                order_min_edge = self._revalidation_min_edge_for_order(order, min_edge)
+                if current_edge is None and live_d1_d2_no_order:
+                    if await self._cancel_order(order, "edge_unavailable_live_no"):
+                        stats["cancelled"] += 1
+                    else:
+                        stats["errors"] += 1
+                    continue
+                if current_edge is not None and not math.isfinite(current_edge):
+                    if live_d1_d2_no_order:
+                        if await self._cancel_order(order, "edge_unavailable_live_no"):
+                            stats["cancelled"] += 1
+                        else:
+                            stats["errors"] += 1
+                        continue
+                    current_edge = None
 
                 if current_edge is not None:
                     # Edge flipped direction (was positive, now negative)
                     original_edge = order.get("edge") or 0
                     if original_edge > 0 and current_edge < 0:
-                        await self._cancel_order(
+                        if await self._cancel_order(
                             order, f"edge_flipped ({original_edge:.1%} → {current_edge:.1%})"
-                        )
-                        stats["cancelled"] += 1
+                        ):
+                            stats["cancelled"] += 1
+                        else:
+                            stats["errors"] += 1
                         continue
 
                     # Edge below minimum threshold
-                    if abs(current_edge) < min_edge:
-                        await self._cancel_order(
-                            order, f"edge_gone ({current_edge:.1%} < {min_edge:.0%})"
-                        )
-                        stats["cancelled"] += 1
+                    edge_below_min = (
+                        current_edge <= order_min_edge
+                        if live_d1_d2_no_order
+                        else abs(current_edge) < order_min_edge
+                    )
+                    if edge_below_min:
+                        if await self._cancel_order(
+                            order,
+                            f"edge_gone ({current_edge:.1%} <= {order_min_edge:.0%})",
+                        ):
+                            stats["cancelled"] += 1
+                        else:
+                            stats["errors"] += 1
                         continue
 
                 # If we get here, order is still valid

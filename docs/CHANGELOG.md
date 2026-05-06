@@ -4,6 +4,20 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-05-02] — Wallet Intelligence Recurring Analytics
+
+### Intelligence reporting
+- Added `scripts/build_wallet_intelligence_report.py`, a report-only daily wallet intelligence CLI that reads the sidecar DB and emits `reports/wallet_intelligence_daily_YYYYMMDD.md`, `.json`, and `reports/wallet_intelligence_watchlist_YYYYMMDD.json`.
+- Added `high_conf_threshold_watch` for `wallet_594e` to separate D-0 exact/range bucket NO elimination from 95c+ upper/lower tail threshold certainty, especially BUY YES on `>=` contracts.
+- Updated the wallet intelligence plan so `wallet_594e` now has two explicit sleeves: D-0 NO bucket elimination and D-1/D-2 threshold-tail certainty; `original_friend` remains the cheap YES convex scout, and `wallet_a49b` remains confirmation-only.
+
+### Focused market tracing
+- Added `scripts/analyze_wallet_market_trades.py` to inspect raw public wallet trades for arbitrary market questions, including markets outside the normalized highest-temperature sidecar scope such as lowest-temperature markets.
+- The trace script reports first/last trade time, side/outcome, size, notional, cost-weighted price, and a trade timeline to help identify opens, hedges, and dust.
+
+### Production safety
+- Both scripts are analytics/report-only. They do not import `v2.main`, route orders, call CLOB, mutate OMS/risk behavior, write production routed DBs, touch Redis, or manage launchd.
+
 ## [2026-04-30] — V3 Phase 1 Story Planning
 
 ### Planning

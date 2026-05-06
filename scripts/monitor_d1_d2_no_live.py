@@ -12,6 +12,7 @@ from v2 import config as v2cfg
 
 OPEN_BUY_STATUSES = {"new", "sent", "acked", "partial"}
 OPEN_EXPOSURE_STATUSES = {"new", "sent", "acked", "partial", "filled"}
+REJECT_WATCH_REASONS = ("below_min_shares", "clob_no_response")
 
 
 def _sqlite_utc_expr(column: str) -> str:
@@ -109,7 +110,7 @@ def _classify_violation(row: dict[str, Any]) -> str | None:
     if v2cfg.is_d1_no_live_lead_hours(lead_hours):
         if city not in v2cfg.V2_D1_NO_LIVE_CITIES:
             return "accepted_d1_off_roster"
-        if _entry_band(row.get("price")) in v2cfg.V2_D1_NO_BLOCKED_ENTRY_BANDS:
+        if _entry_band(row.get("price")) in v2cfg.live_no_blocked_entry_bands_for_lead(lead_hours):
             return "accepted_d1_blocked_band"
         if _edge_abs(row.get("edge")) < v2cfg.V2_D1_NO_MIN_EDGE:
             return "accepted_d1_below_min_edge"
@@ -120,7 +121,7 @@ def _classify_violation(row: dict[str, Any]) -> str | None:
             return "accepted_d2_when_disabled"
         if city not in v2cfg.V2_D2_NO_LIVE_CITIES:
             return "accepted_d2_off_roster"
-        if _entry_band(row.get("price")) in v2cfg.V2_D2_NO_BLOCKED_ENTRY_BANDS:
+        if _entry_band(row.get("price")) in v2cfg.live_no_blocked_entry_bands_for_lead(lead_hours):
             return "accepted_d2_blocked_band"
         if _edge_abs(row.get("edge")) < v2cfg.V2_D2_NO_MIN_EDGE:
             return "accepted_d2_below_min_edge"
@@ -329,13 +330,19 @@ def collect_monitor(hours: int = 24) -> dict[str, Any]:
         reason = _classify_violation(row)
         if reason:
             violation_rows.append({**row, "violation": reason})
-    for row in rejected_same_key:
-        violation_rows.append({**row, "violation": "same_key_exposure_cap_rejected"})
 
     reject_reasons: dict[str, int] = {}
     for row in rejected:
         reason = str(row.get("reject_reason") or "unknown")
         reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+    reject_watch = [
+        {
+            "reason": reason,
+            "count": reject_reasons.get(reason, 0),
+            "status": "WATCH" if reject_reasons.get(reason, 0) else "OK",
+        }
+        for reason in REJECT_WATCH_REASONS
+    ]
     passive_by_status: dict[str, int] = {}
     passive_notional_by_status: dict[str, float] = {}
     for row in passive_rows:
@@ -358,8 +365,10 @@ def collect_monitor(hours: int = 24) -> dict[str, Any]:
             "global_live_cities": sorted(v2cfg.V2_LIVE_CITIES),
             "d1_blocked_bands": sorted(v2cfg.V2_D1_NO_BLOCKED_ENTRY_BANDS),
             "d2_blocked_bands": sorted(v2cfg.V2_D2_NO_BLOCKED_ENTRY_BANDS),
+            "no_block_85c_plus": bool(v2cfg.V2_NO_BLOCK_85C_PLUS),
             "d1_min_edge": v2cfg.V2_D1_NO_MIN_EDGE,
             "d2_min_edge": v2cfg.V2_D2_NO_MIN_EDGE,
+            "d2_require_xgb_confirm": bool(v2cfg.V2_D2_NO_REQUIRE_XGB_CONFIRM),
             "d1_d2_budget_usd": v2cfg.V2_D1_D2_NO_LIVE_BUDGET_USD,
             "d1_sleeve_budget_pct": v2cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT,
             "d2_sleeve_budget_pct": v2cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT,
@@ -390,6 +399,16 @@ def collect_monitor(hours: int = 24) -> dict[str, Any]:
                 reject_reasons.items(),
                 key=lambda item: (-item[1], item[0]),
             ),
+            "reject_watch": reject_watch,
+            "same_key_cap_pressure": {
+                "orders": len(rejected_same_key),
+                "notional": round(
+                    sum(float(row.get("size_usd") or 0.0) for row in rejected_same_key),
+                    2,
+                ),
+                "by_lead": _summarize_orders_by_lead(rejected_same_key),
+                "sample": rejected_same_key[:50],
+            },
             "no_empty_book_passive": {
                 "recent_orders": len(passive_rows),
                 "recent_notional": round(
@@ -440,6 +459,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f"| NO empty-book passive open orders | {summary['orders']['no_empty_book_passive']['open']['orders']} |",
         f"| NO empty-book passive open notional | {_fmt_money(summary['orders']['no_empty_book_passive']['open']['notional'])} |",
         f"| Policy violations | {summary['violation_count']} |",
+        f"| Same-key cap pressure rejects | {summary['orders']['same_key_cap_pressure']['orders']} |",
         f"| Open live exposure | {_fmt_money(summary['risk']['open_exposure_total'])} |",
         f"| Same-key over-cap groups | {len(summary['risk']['same_key_over_cap'])} |",
         "",
@@ -487,6 +507,39 @@ def render_markdown(summary: dict[str, Any]) -> str:
         lines.append(f"| {reason} | {count} |")
     if not summary["orders"]["reject_reasons"]:
         lines.append("| none | 0 |")
+
+    lines.extend(
+        [
+            "",
+            "## Reject Watch",
+            "",
+            "| Reason | Count | Status |",
+            "|---|---:|---|",
+        ]
+    )
+    for row in summary["orders"].get("reject_watch", []):
+        lines.append(f"| {row['reason']} | {row['count']} | {row['status']} |")
+
+    cap_pressure = summary["orders"].get("same_key_cap_pressure", {})
+    if cap_pressure.get("orders", 0):
+        lines.extend(
+            [
+                "",
+                "## Same-Key Cap Pressure",
+                "",
+                f"Rejected same-key cap attempts: {cap_pressure['orders']} "
+                f"({_fmt_money(cap_pressure.get('notional'))})",
+                "",
+                "| Lead | Orders | Notional | Cities | Top Reasons |",
+                "|---|---:|---:|---|---|",
+            ]
+        )
+        for row in cap_pressure.get("by_lead", []):
+            reasons = ", ".join(f"{reason}={count}" for reason, count in row["reject_reasons"][:5])
+            lines.append(
+                f"| {row['lead_hours']} | {row['orders']} | {_fmt_money(row['notional'])} | "
+                f"{', '.join(row['cities'])} | {reasons} |"
+            )
 
     lines.extend(
         [

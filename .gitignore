@@ -26,3 +26,6 @@ nohup.out
 
 # Extracted data (large CSVs)
 *.csv
+
+# Generated reports and analysis artifacts
+reports/

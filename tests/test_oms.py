@@ -450,7 +450,7 @@ class TestDryModeSafety:
             "side": "NO",
             "price": 0.60,
             "size_usd": 20.0,
-            "edge": -0.09,
+            "edge": -0.11,
             "signal_source": "ols",
             "lead_hours": 48,
             "local_hour": 10,
@@ -674,6 +674,222 @@ class TestDryModeSafety:
         assert stats["cancelled"] == 1
         mock_cancel.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    async def test_live_passive_limit_revalidation_uses_60_min_fill_age_guard(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        old_created_at = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat()
+        order = {
+            "id": 334,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": 0.58,
+            "edge": -0.22,
+            "clob_order_id": "clob-passive-limit",
+            "status": OrderState.ACKED.value,
+            "created_at": old_created_at,
+            "lead_hours": 24,
+            "size_usd": 20.0,
+            "execution_algo": "passive_limit",
+        }
+
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_cancel_order", new=AsyncMock(return_value=True)) as mock_cancel,
+        ):
+            stats = await oms.revalidate_open_orders()
+
+        assert stats["cancelled"] == 1
+        mock_cancel.assert_awaited_once()
+        assert "ttl_expired" in mock_cancel.call_args[0][1]
+
+    @pytest.mark.asyncio
+    async def test_live_passive_limit_revalidation_keeps_under_60_min_with_good_edge(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        recent_created_at = (datetime.now(timezone.utc) - timedelta(minutes=59)).isoformat()
+        order = {
+            "id": 335,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": 0.58,
+            "edge": 0.22,
+            "clob_order_id": "clob-passive-limit",
+            "status": OrderState.ACKED.value,
+            "created_at": recent_created_at,
+            "lead_hours": 24,
+            "size_usd": 20.0,
+            "execution_algo": "passive_limit",
+        }
+
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_cancel_order", new=AsyncMock(return_value=True)) as mock_cancel,
+            patch.object(oms, "_get_current_edge", new=AsyncMock(return_value=0.22)),
+        ):
+            stats = await oms.revalidate_open_orders()
+
+        assert stats["kept"] == 1
+        assert stats["cancelled"] == 0
+        mock_cancel.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_live_d2_no_revalidation_cancels_below_tightened_edge(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        recent_created_at = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        order = {
+            "id": 336,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": 0.58,
+            "edge": 0.22,
+            "clob_order_id": "clob-d2-live-no",
+            "status": OrderState.ACKED.value,
+            "created_at": recent_created_at,
+            "lead_hours": 48,
+            "size_usd": 20.0,
+            "execution_algo": "passive_limit",
+        }
+
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_cancel_order", new=AsyncMock(return_value=True)) as mock_cancel,
+            patch.object(oms, "_get_current_edge", new=AsyncMock(return_value=0.09)),
+        ):
+            stats = await oms.revalidate_open_orders()
+
+        assert stats["cancelled"] == 1
+        mock_cancel.assert_awaited_once()
+        assert "edge_gone" in mock_cancel.call_args[0][1]
+
+    @pytest.mark.asyncio
+    async def test_live_d1_no_revalidation_cancels_when_edge_unavailable(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        recent_created_at = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        order = {
+            "id": 337,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": 0.58,
+            "edge": 0.22,
+            "clob_order_id": "clob-d1-live-no",
+            "status": OrderState.ACKED.value,
+            "created_at": recent_created_at,
+            "lead_hours": 24,
+            "size_usd": 20.0,
+            "execution_algo": "passive_limit",
+        }
+
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_cancel_order", new=AsyncMock(return_value=True)) as mock_cancel,
+            patch.object(oms, "_get_current_edge", new=AsyncMock(return_value=None)),
+        ):
+            stats = await oms.revalidate_open_orders()
+
+        assert stats["cancelled"] == 1
+        mock_cancel.assert_awaited_once()
+        assert mock_cancel.call_args[0][1] == "edge_unavailable_live_no"
+
+    @pytest.mark.asyncio
+    async def test_live_d1_no_revalidation_cancels_when_edge_non_finite(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        recent_created_at = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        order = {
+            "id": 339,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": 0.58,
+            "edge": 0.22,
+            "clob_order_id": "clob-d1-live-no",
+            "status": OrderState.ACKED.value,
+            "created_at": recent_created_at,
+            "lead_hours": 24,
+            "size_usd": 20.0,
+            "execution_algo": "passive_limit",
+        }
+
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_cancel_order", new=AsyncMock(return_value=True)) as mock_cancel,
+            patch.object(oms, "_get_current_edge", new=AsyncMock(return_value=float("nan"))),
+        ):
+            stats = await oms.revalidate_open_orders()
+
+        assert stats["cancelled"] == 1
+        mock_cancel.assert_awaited_once()
+        assert mock_cancel.call_args[0][1] == "edge_unavailable_live_no"
+
+    @pytest.mark.asyncio
+    async def test_live_d1_no_revalidation_cancels_when_order_price_missing(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        recent_created_at = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        order = {
+            "id": 338,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "12°C",
+            "side": "NO",
+            "price": None,
+            "edge": 0.22,
+            "clob_order_id": "clob-d1-live-no",
+            "status": OrderState.ACKED.value,
+            "created_at": recent_created_at,
+            "lead_hours": 24,
+            "size_usd": 20.0,
+            "execution_algo": "passive_limit",
+        }
+
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_cancel_order", new=AsyncMock(return_value=True)) as mock_cancel,
+            patch.object(oms, "_get_current_edge", new=AsyncMock()) as mock_edge,
+        ):
+            stats = await oms.revalidate_open_orders()
+
+        assert stats["cancelled"] == 1
+        mock_cancel.assert_awaited_once()
+        assert mock_cancel.call_args[0][1] == "price_unavailable_live_no"
+        mock_edge.assert_not_awaited()
+
     def test_live_buy_rejects_d2_when_disabled(self, monkeypatch):
         """D2 can still fail closed through the explicit rollout toggle."""
         from unittest.mock import MagicMock
@@ -728,6 +944,189 @@ class TestDryModeSafety:
         assert (
             oms._live_buy_policy_reject_reason(d1_buenos_aires) == v2cfg.V2_D1_NO_CITY_REJECT_REASON
         )
+
+    def test_live_buy_rejects_no_85c_plus_for_d1_and_d2(self):
+        from unittest.mock import MagicMock
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        policy_reject_reason = getattr(oms, "_live_buy_policy_reject_reason")
+        d1_signal = {
+            "signal_id": 222,
+            "city": "Istanbul",
+            "market_date": "2099-01-03",
+            "bucket": "test_85c_plus_d1",
+            "side": "NO",
+            "price": 0.88,
+            "size_usd": 20.0,
+            "edge": 0.20,
+            "signal_source": "ols",
+            "xgb_confirmed": 1,
+            "xgb_disagree": 0,
+            "lead_hours": 24,
+        }
+        d2_signal = {
+            **d1_signal,
+            "signal_id": 223,
+            "city": "Buenos Aires",
+            "lead_hours": 48,
+        }
+
+        assert policy_reject_reason(d1_signal) == v2cfg.V2_LIVE_NO_85C_PLUS_REJECT_REASON
+        assert policy_reject_reason(d2_signal) == v2cfg.V2_LIVE_NO_85C_PLUS_REJECT_REASON
+
+    def test_live_buy_rejects_d2_below_tightened_min_edge(self):
+        from unittest.mock import MagicMock
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        policy_reject_reason = getattr(oms, "_live_buy_policy_reject_reason")
+        signal = {
+            "signal_id": 224,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "test_d2_low_edge",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": 0.09,
+            "signal_source": "ols",
+            "lead_hours": 48,
+        }
+
+        assert policy_reject_reason(signal) == v2cfg.V2_D2_NO_EDGE_REJECT_REASON
+
+    def test_d2_ols_xgb_confirmation_gate_is_config_controlled(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        policy_reject_reason = getattr(oms, "_live_buy_policy_reject_reason")
+        signal = {
+            "signal_id": 225,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "test_d2_xgb_confirm",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": 0.11,
+            "signal_source": "ols",
+            "lead_hours": 48,
+        }
+
+        monkeypatch.setattr(v2cfg, "V2_D2_NO_REQUIRE_XGB_CONFIRM", False)
+        assert policy_reject_reason(signal) is None
+
+        monkeypatch.setattr(v2cfg, "V2_D2_NO_REQUIRE_XGB_CONFIRM", True)
+        assert policy_reject_reason(signal) == v2cfg.V2_D2_OLS_XGB_CONFIRMATION_REJECT_REASON
+
+    def test_live_buy_missing_price_or_edge_fails_closed(self):
+        from unittest.mock import MagicMock
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        policy_reject_reason = getattr(oms, "_live_buy_policy_reject_reason")
+        base_signal = {
+            "signal_id": 226,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "test_missing_live_policy_inputs",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": 0.11,
+            "signal_source": "ols",
+            "lead_hours": 48,
+        }
+
+        assert (
+            policy_reject_reason({**base_signal, "price": None})
+            == v2cfg.V2_LIVE_NO_MISSING_PRICE_REJECT_REASON
+        )
+        assert (
+            policy_reject_reason({**base_signal, "price": float("nan")})
+            == v2cfg.V2_LIVE_NO_MISSING_PRICE_REJECT_REASON
+        )
+        assert (
+            policy_reject_reason({**base_signal, "price": float("inf")})
+            == v2cfg.V2_LIVE_NO_MISSING_PRICE_REJECT_REASON
+        )
+        assert (
+            policy_reject_reason({**base_signal, "edge": None})
+            == v2cfg.V2_LIVE_NO_MISSING_EDGE_REJECT_REASON
+        )
+        assert (
+            policy_reject_reason({**base_signal, "edge": float("nan")})
+            == v2cfg.V2_LIVE_NO_MISSING_EDGE_REJECT_REASON
+        )
+        assert (
+            policy_reject_reason({**base_signal, "edge": float("-inf")})
+            == v2cfg.V2_LIVE_NO_MISSING_EDGE_REJECT_REASON
+        )
+
+    def test_live_missing_price_rejection_records_safe_audit_price(self):
+        import asyncio
+        from unittest.mock import MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        signal = {
+            "signal_id": 227,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "test_missing_price_audit",
+            "side": "NO",
+            "price": None,
+            "size_usd": 20.0,
+            "edge": 0.11,
+            "signal_source": "ols",
+            "lead_hours": 48,
+        }
+
+        async def _run():
+            with patch.object(oms, "_insert_order", return_value=227) as mock_insert:
+                result = await oms.on_signal(signal)
+            return result, mock_insert
+
+        result, mock_insert = asyncio.run(_run())
+
+        assert result is None
+        mock_insert.assert_called_once()
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == v2cfg.V2_LIVE_NO_MISSING_PRICE_REJECT_REASON
+        assert rejected["price"] == 0.0
+
+    def test_live_duplicate_check_failure_fails_closed(self):
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        signal = {
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "test_dedup_error",
+            "side": "NO",
+            "price": 0.60,
+            "lead_hours": 48,
+        }
+
+        with patch("v2.oms.get_conn", side_effect=RuntimeError("db unavailable")):
+            assert oms._is_duplicate(signal) is True
+
+        assert signal["_oms_skip_reason"] == "dedup_check_failed"
 
     def test_ols_live_no_requires_xgb_confirmation(self):
         """NR-3: OLS D-1 NO fails closed when same-key XGB confirmation is missing."""
@@ -1437,6 +1836,47 @@ class TestOrderRevalidation:
         stats = asyncio.run(_run())
         assert stats["kept"] == 1
         assert stats["cancelled"] == 0
+
+    def test_cancel_failure_counts_error_not_cancelled(self):
+        """Failed live CLOB cancel should not over-report a successful cancellation."""
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+
+        from v2.oms import OMS
+
+        oms = OMS(exchange=None, mode="live")
+
+        now = datetime.now(timezone.utc).isoformat()
+        orders = [
+            {
+                "id": 5,
+                "city": "Istanbul",
+                "market_date": "2026-04-10",
+                "bucket": "10°C",
+                "side": "NO",
+                "price": 0.80,
+                "edge": 0.10,
+                "clob_order_id": "clob-cancel-fails",
+                "status": "acked",
+                "created_at": now,
+                "lead_hours": 24,
+                "size_usd": 12.0,
+            }
+        ]
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_open_unfilled_orders", return_value=orders),
+                patch.object(oms, "_get_current_edge", new_callable=AsyncMock, return_value=0.01),
+                patch.object(oms, "_cancel_order", new_callable=AsyncMock, return_value=False),
+            ):
+                return await oms.revalidate_open_orders()
+
+        stats = asyncio.run(_run())
+        assert stats["cancelled"] == 0
+        assert stats["errors"] == 1
 
     def test_no_orders_noop(self):
         """No open orders → zero stats."""

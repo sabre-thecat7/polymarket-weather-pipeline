@@ -55,6 +55,11 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     assert cfg.V2_D1_D2_NO_LIVE_BUDGET_USD == pytest.approx(2200.0)
     assert cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT == pytest.approx(0.50)
     assert cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT == pytest.approx(0.50)
+    assert cfg.V2_D2_NO_MIN_EDGE == pytest.approx(0.10)
+    assert cfg.V2_NO_BLOCK_85C_PLUS is True
+    assert cfg.V2_D2_NO_REQUIRE_XGB_CONFIRM is False
+    assert cfg.live_no_blocked_entry_bands_for_lead(24) == {"70-85c", "85c+"}
+    assert cfg.live_no_blocked_entry_bands_for_lead(48) == {"85c+"}
     assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_ENABLED is True
     assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME == "passive_no_empty_book"
     assert cfg.V2_NO_EMPTY_BOOK_PASSIVE_MIN_EDGE == pytest.approx(0.15)
@@ -88,6 +93,21 @@ def test_d1_d2_budget_overrides_validate(monkeypatch):
     monkeypatch.setenv("V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT", "0.40")
     with pytest.raises(ValueError, match="sum to <= 1.0"):
         _reload_v2_config()
+
+
+def test_no_risk_tightening_config_overrides(monkeypatch):
+    monkeypatch.setenv("V2_D2_NO_MIN_EDGE", "0.12")
+    monkeypatch.setenv("V2_NO_BLOCK_85C_PLUS", "false")
+    monkeypatch.setenv("V2_D2_NO_REQUIRE_XGB_CONFIRM", "true")
+    monkeypatch.setenv("V2_D2_NO_BLOCKED_ENTRY_BANDS", "50-70c")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D2_NO_MIN_EDGE == pytest.approx(0.12)
+    assert cfg.V2_NO_BLOCK_85C_PLUS is False
+    assert cfg.V2_D2_NO_REQUIRE_XGB_CONFIRM is True
+    assert cfg.live_no_blocked_entry_bands_for_lead(24) == {"70-85c"}
+    assert cfg.live_no_blocked_entry_bands_for_lead(48) == {"50-70c"}
 
 
 def test_probation_cities_remain_env_gated_when_reintroduced(monkeypatch):

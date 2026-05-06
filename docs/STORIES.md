@@ -1,3 +1,58 @@
+# Phase: NO Risk Tightening And Shadow Capture
+Mode: tight
+Started: 2026-05-05
+Last updated: 2026-05-05
+Status: Story NRT-1 implemented and focused tests pass. V2 remains production. Goal is to tighten weak live NO slices while preserving shadow/analyzable signal telemetry.
+
+Plan: `/memories/session/plan.md`
+
+Goal:
+- Reduce live exposure to overconfident NO segments, especially `85c+` NO and D2 low-edge NO, without losing candidate data needed for replay and calibration analysis.
+
+Non-goals:
+- No D1/D2 capital reallocation.
+- No hard D2 XGB-confirmation default until XGB lineage and resolved-signal auditability are clean.
+- No permanent kill decision before each segment has enough resolved dates and closed positions.
+
+## Story NRT-1: Add Reversible Live NO Policy Gates
+Status: done
+
+As the live trading operator, I want weak NO slices tightened behind explicit policy gates so that live capital stops entering the most overconfident NO segments while the system remains reversible.
+
+Acceptance criteria:
+- [x] D2 live NO minimum edge defaults to `10%`.
+- [x] Live `85c+` NO is blocked by default with a stable reject reason.
+- [x] Missing live NO price or edge fails closed with a stable reject reason.
+- [x] Optional D2 OLS XGB-confirmation gate exists but defaults off.
+- [x] D1 existing `70-85c` and XGB-confirmation behavior remains intact.
+- [x] Focused tests pass.
+- [x] Monitor/validator output shows the new policy config and violations.
+
+Error handling:
+- Missing lead, side, price, or edge rejects live placement with explicit policy reasons.
+- Unsupported signal sources remain fail-closed for live BUYs.
+
+### Chunks:
+- [x] Chunk 1: Add NO-risk config flags, thresholds, and reject reason constants.
+- [x] Chunk 2: Enforce OMS live policy gates after signal persistence and before placement.
+- [x] Chunk 3: Update D1/D2 monitor classification for global `85c+` NO block.
+- [x] Chunk 4: Run focused tests and static checks.
+
+## Story NRT-2: Preserve Shadow Data For Blocked Candidates
+Status: pending
+
+As the research/backtest user, I want every blocked or non-live candidate persisted as shadow data so that later analysis can replay policy choices and avoid survivorship bias.
+
+Acceptance criteria:
+- [ ] Emitted candidates remain in `v2_signals` before OMS decisions.
+- [ ] Pre-dispatch policy rejects are joinable through `v2_orders.signal_id` and stable reject reasons.
+- [ ] Candidates blocked before normal signal emission have a shadow/block row with reason and guard metrics where available.
+
+Error handling:
+- Shadow persistence failures emit warning/error telemetry and do not place live orders based on unlogged candidates.
+
+---
+
 # Phase: V3 Phase 1 Package Skeleton And Core Types
 Mode: tight
 Started: 2026-04-30
@@ -339,8 +394,8 @@ Validation:
 # Phase: Wallet Intelligence Sidecar
 Mode: story
 Started: 2026-04-30
-Last updated: 2026-04-30
-Status: Story WI-1 implemented and audited for merge on branch `audit/wallet-intelligence-layer`. This phase adds a read-only analytics/intelligence layer for public competitor wallet behavior in Polymarket highest-temperature markets. It does not route orders, change OMS/risk behavior, mutate existing production SQLite databases, or connect to CLOB.
+Last updated: 2026-05-02
+Status: Story WI-1 and WI-1A are done; WI-2 has an initial recurring report/trace implementation in progress. This phase adds a read-only analytics/intelligence layer for public competitor wallet behavior in Polymarket temperature markets. It does not route orders, change OMS/risk behavior, mutate existing production SQLite databases, or connect to CLOB.
 
 Scope:
 - Track watched public wallets only for highest-temperature markets.
@@ -413,19 +468,34 @@ Validation:
 ---
 
 ## Story WI-2: Add Recurring Wallet Intelligence Analytics
-Status: pending
+Status: in-progress
+
+Note:
+- Daily `wallet_intelligence_daily_YYYYMMDD.{md,json}` and `wallet_intelligence_watchlist_YYYYMMDD.json` files are routine generated artifacts. Story tracking should capture schema, interpretation, or decision changes, not each stamped daily run.
 
 As the research operator, I want recurring wallet intelligence reports with scripts, interpretation notes, and actionable watchlists so that competitor wallet behavior becomes repeatable evidence about strategy patterns and model usefulness instead of one-off analysis.
 
 Acceptance criteria:
-- [ ] Daily report script builds `reports/wallet_intelligence_daily_YYYYMMDD.md` and `.json` from the sidecar DB.
-- [ ] Report starts with concise tables using simple language: Quick findings, Simple takeaways, Wallet archetypes, Watchlist actions, and Model gaps.
-- [ ] Report documents what each section means, why it exists, how it is computed, and what action/research decision it supports.
-- [ ] Three wallet archetypes are summarized every run: `original_friend` cheap YES convexity, `wallet_594e` D-0 NO nowcast behavior, and `wallet_a49b` consensus/confirmation behavior.
-- [ ] Report includes a lead-day split table for D-0, D-1, and D-2 research lanes.
-- [ ] OLS/XGB coverage decomposition explains labels in plain language with simple examples.
-- [ ] Watchlist JSON ranks `late_d0_no_watch`, `cheap_yes_convex_watch`, `consensus_confirm_watch`, and `model_gap_watch` candidates.
-- [ ] Documentation explains that all intelligence output is research-only and must not change OMS, risk, CLOB, Redis, launchd, or live routing behavior.
+- [x] Daily report script builds `reports/wallet_intelligence_daily_YYYYMMDD.md` and `.json` from the sidecar DB.
+- [x] Report starts with concise tables using simple language: Quick findings, Simple takeaways, Wallet archetypes, Watchlist actions, and Model gaps.
+- [x] Operator-facing docs explain what each section means, why it exists, how it is computed, and what action/research decision it supports.
+- [x] Three wallet archetypes are summarized every run: `original_friend` cheap YES convexity, `wallet_594e` high-confidence bucket/threshold behavior, and `wallet_a49b` consensus/confirmation behavior.
+- [x] Report includes a lead-day split table for D-0, D-1, and D-2 research lanes.
+- [x] OLS/XGB coverage decomposition explains labels in plain language with simple examples.
+- [x] Watchlist JSON ranks `late_d0_no_watch`, `high_conf_threshold_watch`, `cheap_yes_convex_watch`, `consensus_confirm_watch`, and `model_gap_watch` candidates.
+- [x] Documentation explains that all intelligence output is research-only and must not change OMS, risk, CLOB, Redis, launchd, or live routing behavior.
+
+### Chunks:
+- [x] Chunk 1: Add initial daily wallet intelligence report CLI — `scripts/build_wallet_intelligence_report.py` emits markdown/json/watchlist artifacts from the sidecar DB.
+- [x] Chunk 2: Add `wallet_594e` threshold-tail classification — the report separates D-0 NO bucket elimination from 95c+ `>=` / `<=` threshold certainty.
+- [x] Chunk 3: Add focused raw market trace CLI — `scripts/analyze_wallet_market_trades.py` inspects arbitrary public market questions, including non-highest-temperature positions, from raw snapshots or refreshed public trades.
+- [ ] Chunk 4: Add WU-resolved PF tables and richer OLS/XGB adjacent-bucket decomposition.
+- [ ] Chunk 5: Add recurring weekly stability rollup and dashboard-ready watchlist promotion gates.
+
+Validation:
+- Focused coverage lives in `tests/test_wallet_intelligence_report.py`.
+- Latest recurring artifacts on disk: `reports/wallet_intelligence_daily_20260506.{md,json}` and `reports/wallet_intelligence_watchlist_20260506.json`.
+- Future validation notes should capture schema or interpretation changes, not each stamped daily report.
 
 ---
 
@@ -1874,12 +1944,12 @@ Error handling:
 - [x] Chunk 5: Tests for selector, band fallback, retain behavior, and reporting
 - [x] Chunk 6: Verify on 1-2 trainer cycles — fewer coefficient-driven blocks, stable live cities, Istanbul/Taipei tracked
 
-Validation notes (2026-04-17):
+Closeout summary (2026-04-17):
 - Story 21 focused regression passed: `pytest tests/test_wave2.py::TestRidgeAlphaSelection tests/test_v2.py::TestModelTrainer tests/test_v2_config.py::test_story21_ridge_selector_config_defaults_and_overrides --override-ini addopts=''` -> **17 passed**.
-- Candidate-vs-published cycle artifact regenerated with fixed markdown/newline rendering and explicit unavailable fields: `reports/story21_candidate_vs_published_20260417_045351.md`.
 - Operational checks passed: `python -m scripts.validate_v2_execution --hours 24` PASS, `python -m scripts.validate_v2_collectors --hours 48` PASS, `python -m scripts.agents.code_audit --verbose` CLEAN.
 - Broader regression and direct e2e were executed per closeout request; remaining failures are outside Story 21 scope (`tests/test_analytics.py`, `tests/test_bucket_calibrator.py`, `tests/test_intraday.py`, `tests/test_wave1.py`, and `tests/test_e2e.py` fixture/schema path).
 - Integration suite returned WARN-only (`74 pass, 18 warn, 0 fail`) with stale-data warnings.
+- Candidate-vs-published reporting is now steady-state trainer output. Use the latest `reports/story21_candidate_vs_published_*.md` artifact for current state, and only add doc history when publish counts, live-city state, or retain reasons materially change.
 
 E2e tests: trainer cycle observation complete (report artifacts on disk); direct e2e pytest executed with known unrelated fixture/schema failure in `tests/test_e2e.py`
 Docs updated: yes

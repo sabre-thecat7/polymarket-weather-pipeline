@@ -18,6 +18,9 @@ def evaluate_success(summary: dict[str, Any]) -> dict[str, Any]:
     exposure_total = float(summary["risk"]["open_exposure_total"] or 0.0)
     same_key_count = len(summary["risk"]["same_key_over_cap"])
     violation_count = int(summary["violation_count"])
+    cap_pressure = summary["orders"].get("same_key_cap_pressure", {})
+    cap_pressure_count = int(cap_pressure.get("orders", 0) or 0)
+    reject_watch = summary["orders"].get("reject_watch", [])
     d1_budget = v2cfg.live_no_budget_for_lead(24)
     d2_budget = v2cfg.live_no_budget_for_lead(48)
     sleeve_pct_sum = v2cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT + v2cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT
@@ -52,7 +55,7 @@ def evaluate_success(summary: dict[str, Any]) -> dict[str, Any]:
         {
             "name": "no_policy_violations",
             "passed": violation_count == 0,
-            "detail": f"violations={violation_count}",
+            "detail": f"accepted_policy_violations={violation_count}",
         },
         {
             "name": "same_key_cap_clean",
@@ -94,6 +97,24 @@ def evaluate_success(summary: dict[str, Any]) -> dict[str, Any]:
         "d2_budget_usd": v2cfg.live_no_budget_for_lead(48),
         "passed": all(check["passed"] for check in checks),
         "checks": checks,
+        "watch_items": [
+            {
+                "name": "same_key_cap_pressure_rejections",
+                "status": "WATCH" if cap_pressure_count else "OK",
+                "detail": (
+                    f"rejected_attempts={cap_pressure_count}, "
+                    f"notional=${float(cap_pressure.get('notional', 0.0) or 0.0):,.2f}"
+                ),
+            },
+            *[
+                {
+                    "name": f"reject_reason_{row['reason']}",
+                    "status": row.get("status", "OK"),
+                    "detail": f"count={int(row.get('count', 0) or 0)}",
+                }
+                for row in reject_watch
+            ],
+        ],
         "monitor": summary,
     }
 
@@ -117,6 +138,18 @@ def render_markdown(payload: dict[str, Any]) -> str:
     ]
     for check in payload["checks"]:
         lines.append(f"| {check['name']} | `{check['passed']}` | {check['detail']} |")
+
+    lines.extend(
+        [
+            "",
+            "## Watch Items",
+            "",
+            "| Item | Status | Detail |",
+            "|---|---|---|",
+        ]
+    )
+    for item in payload.get("watch_items", []):
+        lines.append(f"| {item['name']} | {item['status']} | {item['detail']} |")
 
     lines.extend(["", "## Monitor Snapshot", "", render_monitor_markdown(payload["monitor"])])
     return "\n".join(lines)

@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from v2.execution import (
+    PASSIVE_LIMIT_TIMEOUT_S,
     YES_LOTTO_KILL_OPEN_COUNT,
     YES_LOTTO_KILL_OPEN_USD,
     YES_LOTTO_PASSIVE_ALGO_NAME,
@@ -63,6 +64,11 @@ class TestIsYesLotto:
 
 class TestConstants:
     """Verify constants are set to designed values."""
+
+    def test_default_passive_timeout_is_3600s(self):
+        """60 minutes — fill-age guard against stale passive adverse selection."""
+        assert PASSIVE_LIMIT_TIMEOUT_S == 3600
+        assert isinstance(PASSIVE_LIMIT_TIMEOUT_S, int)
 
     def test_passive_timeout_is_900s(self):
         """15 minutes — matches signal cycle."""

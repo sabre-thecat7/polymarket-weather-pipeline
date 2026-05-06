@@ -9,6 +9,8 @@ def _base_summary():
         "violation_count": 0,
         "orders": {
             "reject_reasons": [],
+            "reject_watch": [],
+            "same_key_cap_pressure": {"orders": 0, "notional": 0.0},
             "no_empty_book_passive": {"open": {"orders": 0, "notional": 0.0}},
         },
     }
@@ -33,7 +35,7 @@ def test_check_success_budget_split_uses_config(monkeypatch):
     assert "$720.00 (40.00%)" in checks["d1_d2_budget_split"]["detail"]
 
 
-def test_monitor_counts_same_key_rejected_as_violation(monkeypatch):
+def test_monitor_counts_same_key_rejected_as_cap_pressure_only(monkeypatch):
     monkeypatch.setattr(
         monitor,
         "_fetch_recent_orders",
@@ -56,15 +58,63 @@ def test_monitor_counts_same_key_rejected_as_violation(monkeypatch):
     monkeypatch.setattr(monitor, "_fetch_recent_signal_summary", lambda hours: [])
     monkeypatch.setattr(monitor, "_fetch_open_exposure", lambda: [])
     monkeypatch.setattr(monitor, "_fetch_same_key_over_cap", lambda: [])
+    monkeypatch.setattr(
+        monitor, "_fetch_no_empty_book_passive_open", lambda: {"orders": 0, "notional": 0.0}
+    )
 
     summary = monitor.collect_monitor(hours=1)
-    assert summary["violation_count"] == 1
-    assert summary["violations"][0]["violation"] == "same_key_exposure_cap_rejected"
+    assert summary["violation_count"] == 0
+    assert summary["violations"] == []
+    assert summary["orders"]["same_key_cap_pressure"]["orders"] == 1
+    assert summary["orders"]["same_key_cap_pressure"]["notional"] == 0.0
+
+
+def test_monitor_reject_watch_tracks_operational_reasons(monkeypatch):
+    monkeypatch.setattr(
+        monitor,
+        "_fetch_recent_orders",
+        lambda hours: [
+            {
+                "id": 1,
+                "status": "rejected",
+                "mode": "live",
+                "order_action": "BUY",
+                "reject_reason": "below_min_shares",
+            },
+            {
+                "id": 2,
+                "status": "rejected",
+                "mode": "live",
+                "order_action": "BUY",
+                "reject_reason": "clob_no_response",
+            },
+        ],
+    )
+    monkeypatch.setattr(monitor, "_fetch_recent_signal_summary", lambda hours: [])
+    monkeypatch.setattr(monitor, "_fetch_open_exposure", lambda: [])
+    monkeypatch.setattr(monitor, "_fetch_same_key_over_cap", lambda: [])
+    monkeypatch.setattr(
+        monitor, "_fetch_no_empty_book_passive_open", lambda: {"orders": 0, "notional": 0.0}
+    )
+
+    summary = monitor.collect_monitor(hours=1)
+    watch = {row["reason"]: row for row in summary["orders"]["reject_watch"]}
+    assert watch["below_min_shares"] == {
+        "reason": "below_min_shares",
+        "count": 1,
+        "status": "WATCH",
+    }
+    assert watch["clob_no_response"] == {
+        "reason": "clob_no_response",
+        "count": 1,
+        "status": "WATCH",
+    }
 
 
 def test_cancelled_live_order_is_not_accepted():
+    is_accepted_buy = getattr(monitor, "_is_accepted_buy")
     assert (
-        monitor._is_accepted_buy(
+        is_accepted_buy(
             {
                 "mode": "live",
                 "order_action": "BUY",
@@ -92,11 +142,31 @@ def test_monitor_accepts_rolling_d2_live_lead(monkeypatch):
         "edge": -0.17,
     }
 
-    assert monitor._classify_violation(row) is None
+    classify_violation = getattr(monitor, "_classify_violation")
+    assert classify_violation(row) is None
+
+
+def test_monitor_flags_accepted_85c_plus_no_as_blocked_band(monkeypatch):
+    import v2.config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_NO_BLOCK_85C_PLUS", True)
+    row = {
+        "mode": "live",
+        "order_action": "BUY",
+        "status": "acked",
+        "side": "NO",
+        "city": "Buenos Aires",
+        "lead_hours": 48,
+        "price": 0.88,
+        "edge": 0.20,
+    }
+
+    classify_violation = getattr(monitor, "_classify_violation")
+    assert classify_violation(row) == "accepted_d2_blocked_band"
 
 
 def test_monitor_fail_on_violation_checks_summary_count():
-    def fake_collect(hours):
+    def fake_collect(_hours):
         return {
             "generated_at": "2026-04-30T00:00:00Z",
             "lookback_hours": 1,
@@ -110,3 +180,35 @@ def test_monitor_fail_on_violation_checks_summary_count():
         assert monitor.main(["--hours", "1", "--json", "--fail-on-violation"]) == 1
     finally:
         monitor.collect_monitor = original_collect
+
+
+def test_monitor_fail_on_violation_ignores_cap_pressure_only():
+    def fake_collect(_hours):
+        return {
+            "generated_at": "2026-04-30T00:00:00Z",
+            "lookback_hours": 1,
+            "risk": {"same_key_over_cap": []},
+            "violation_count": 0,
+            "orders": {"same_key_cap_pressure": {"orders": 12, "notional": 100.0}},
+        }
+
+    original_collect = monitor.collect_monitor
+    try:
+        monitor.collect_monitor = fake_collect
+        assert monitor.main(["--hours", "1", "--json", "--fail-on-violation"]) == 0
+    finally:
+        monitor.collect_monitor = original_collect
+
+
+def test_success_reports_cap_pressure_as_watch_item():
+    summary = _base_summary()
+    summary["orders"]["same_key_cap_pressure"] = {"orders": 3, "notional": 42.0}
+    summary["orders"]["reject_watch"] = [
+        {"reason": "below_min_shares", "count": 2, "status": "WATCH"}
+    ]
+
+    payload = success.evaluate_success(summary)
+    watch = {item["name"]: item for item in payload["watch_items"]}
+    assert payload["passed"] is True
+    assert watch["same_key_cap_pressure_rejections"]["status"] == "WATCH"
+    assert watch["reject_reason_below_min_shares"]["detail"] == "count=2"

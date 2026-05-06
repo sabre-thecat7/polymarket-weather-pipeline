@@ -210,6 +210,10 @@ V2_D1_NO_EDGE_REJECT_REASON = "d1_no_edge_below_min"
 V2_D2_NO_EDGE_REJECT_REASON = "d2_no_edge_below_min"
 V2_D1_NO_BAND_REJECT_REASON = "d1_no_entry_band_block"
 V2_D2_NO_BAND_REJECT_REASON = "d2_no_entry_band_block"
+V2_LIVE_NO_MISSING_PRICE_REJECT_REASON = "live_no_missing_price"
+V2_LIVE_NO_MISSING_EDGE_REJECT_REASON = "live_no_missing_edge"
+V2_LIVE_NO_85C_PLUS_REJECT_REASON = "live_no_85c_plus_block"
+V2_D2_OLS_XGB_CONFIRMATION_REJECT_REASON = "d2_ols_xgb_confirmation_missing"
 V2_LIVE_SAME_KEY_EXPOSURE_REJECT_REASON = "same_key_exposure_cap"
 V2_XGB_LIVE_PILOT_ENABLED = _env_bool("V2_XGB_LIVE_PILOT_ENABLED", True)
 V2_XGB_LIVE_PILOT_REJECT_REASON = "xgb_live_pilot_disabled"
@@ -239,7 +243,9 @@ if _live_no_sleeve_budget_pct_sum > 1.0 + 1e-9:
         f"{_live_no_sleeve_budget_pct_sum}"
     )
 V2_D1_NO_MIN_EDGE = _env_float_strict("V2_D1_NO_MIN_EDGE", 0.08)
-V2_D2_NO_MIN_EDGE = _env_float_strict("V2_D2_NO_MIN_EDGE", 0.05)
+V2_D2_NO_MIN_EDGE = _env_float_strict("V2_D2_NO_MIN_EDGE", 0.10)
+V2_NO_BLOCK_85C_PLUS = _env_bool("V2_NO_BLOCK_85C_PLUS", True)
+V2_D2_NO_REQUIRE_XGB_CONFIRM = _env_bool("V2_D2_NO_REQUIRE_XGB_CONFIRM", False)
 V2_D1_NO_BLOCKED_ENTRY_BANDS = _env_csv_set("V2_D1_NO_BLOCKED_ENTRY_BANDS", "70-85c")
 V2_D2_NO_BLOCKED_ENTRY_BANDS = _env_csv_set("V2_D2_NO_BLOCKED_ENTRY_BANDS", "")
 V2_NO_EMPTY_BOOK_PASSIVE_ENABLED = _env_bool("V2_NO_EMPTY_BOOK_PASSIVE_ENABLED", True)
@@ -387,6 +393,18 @@ def is_d2_no_live_lead_hours(lead_hours: int | None) -> bool:
 def is_live_no_lead_hours(lead_hours: int | None) -> bool:
     """Return True for NO live leads enabled by this rollout."""
     return is_d1_no_live_lead_hours(lead_hours) or is_d2_no_live_lead_hours(lead_hours)
+
+
+def live_no_blocked_entry_bands_for_lead(lead_hours: int | None) -> set[str]:
+    """Return live NO entry bands blocked for the rolling lead bucket."""
+    bands: set[str] = set()
+    if V2_NO_BLOCK_85C_PLUS:
+        bands.add("85c+")
+    if is_d1_no_live_lead_hours(lead_hours):
+        bands.update(V2_D1_NO_BLOCKED_ENTRY_BANDS)
+    elif is_d2_no_live_lead_hours(lead_hours):
+        bands.update(V2_D2_NO_BLOCKED_ENTRY_BANDS)
+    return bands
 
 
 # Max lead hours for live. Apr 30 D2 rollout needs 48h, while D0 remains blocked

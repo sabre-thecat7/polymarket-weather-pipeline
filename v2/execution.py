@@ -55,7 +55,7 @@ SLIPPAGE_LIMIT = 0.04  # 2-4% → LimitWithEscalation
 SLIPPAGE_PASSIVE = 0.10  # >4% → PassiveLimit; no upper cap because it posts passively
 
 LIMIT_ESCALATION_TIMEOUT_S = 300  # Escalate from mid to bid+1tick after 5min
-PASSIVE_LIMIT_TIMEOUT_S = 1800  # Cancel passive limit after 30 min (weather markets are thin)
+PASSIVE_LIMIT_TIMEOUT_S = 3600  # Cancel passive limit after 60 min (adverse-selection guard)
 PASSIVE_MAX_QUEUE_USD = 500  # Skip if bid-side queue deeper than this (low fill probability)
 
 # ── YES Lotto Passive Limits (spec 2026-04-27) ────────────────
