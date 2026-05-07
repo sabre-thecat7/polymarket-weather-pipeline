@@ -4,6 +4,17 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-05-07] — D1/D2 NO Sleeve Roster Rebalance
+
+### Live roster update
+- `v2/config.py`: default D1 NO live allocations now use the post-May 5 tightened NO-only top-10 sleeve: Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, and Warsaw. The sleeve keeps the existing descending weight shape but rotates the city keys to the tighter-window ranking.
+- `v2/config.py`: default D2 NO live allocations now use Istanbul, Warsaw, Hong Kong, Busan, Chengdu, Moscow, Austin, Helsinki, Wuhan, and Buenos Aires. This keeps the existing D2 weight shape while replacing Madrid and Taipei with Hong Kong and Austin.
+- `docs/STORIES.md` and `docs/ARCHITECTURE_V2.md`: updated the active D1/D2 roster summary so the operational docs match the runtime config.
+
+### Verification
+- `tests/test_v2_config.py`: updated the exact default allocation expectations for the new D1/D2 sleeves.
+- `tests/test_oms.py`: updated live OMS fixtures that relied on old accepted sleeve cities so the policy-path tests continue exercising accepted on-roster D1/D2 candidates.
+
 ## [2026-05-02] — Wallet Intelligence Recurring Analytics
 
 ### Intelligence reporting

@@ -1,6 +1,6 @@
 # Current TODO
 
-> Last updated: 2026-05-05
+> Last updated: 2026-05-07
 > Scope: current operating queue only. Historical wave backlog was moved to `docs/archive/TODO_LEGACY_2026-04-23.md`.
 > Runtime impact: none.
 
@@ -53,7 +53,8 @@
 | Each signal cycle during first day after any NO-policy restart | Confirm 0 accepted/filled YES BUYs, 0 accepted/filled D0 BUYs, 0 accepted/filled D1 `70-85c` NO BUYs, 0 accepted/filled live NO `85c+`, 0 accepted D2 NO below 10% edge, 0 duplicate active same-key BUYs, and capped-XGB counts visible | `docs/STORIES.md` Story NR-6/NRT-1 and `scripts.validate_v2_execution` |
 | Daily | V2 ops health bundle: health, post-reset gate after any restart, collector freshness, CLOB/live reconcile, wallet drift, and TP SELL chain | `docs/POST_RESTART_RUNBOOK.md`, `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.reconcile_live --fills` |
 | Daily | Live PF and policy telemetry: PF, dry/live gap, reject reasons, same-key cap pressure, TP chain, XGB capped-live counts, and XGB D0/D1/D2 shadow coverage | `scripts.validate_v2_execution`, dashboard ops panels, `scripts.monitor_d1_d2_no_live` |
-| Daily for 2 weeks after NO risk-gate update, then weekly | NO Gate Analytics: D1 vs D2 NO live performance, open NO MtM by lead/band, rejected-by-policy outcome replay, D2 OLS with/without XGB confirmation replay, and XGB shadow coverage/missingness | Save `reports/no_gate_analytics_YYYYMMDD.md` until a dedicated report script exists |
+| Daily for 2 weeks after NO risk-gate update, then weekly | NO Gate Analytics: D1 vs D2 NO live performance, open NO exposure by lead/band, rejected-by-policy outcome replay, D2 OLS with/without XGB confirmation replay, and XGB shadow coverage/missingness | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports` |
+| Weekly | Simple D1/D2 roster review: current live roster vs all-city candidates, city winners/losers, tier, edge bucket, lead-hour uplift, and resolved-date count | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports`; use the weekly NO Gate Analytics rollup; no separate script needed unless this becomes too manual |
 | Weekly | NO calibration and XGB promotion review: bucket-hit calibration by price band, XGB disagreement audit, D2 XGB-confirmation promotion decision, and PF >= 1.5 sleeve check | `docs/XGB_RECURRING_ANALYTICS.md`, `docs/PF_1_5_MODEL_ONBOARDING.md`, NO Gate Analytics weekly rollup |
 | During active rollout window | D1/D2 NO live rollout monitor: accepted/rejected D1/D2 BUYs, off-roster/YES/D0 violations, blocked-band violations, same-key groups, exposure by city/lead, reject reasons, and `$2,200` cap usage | `python -m scripts.monitor_d1_d2_no_live --hours 24 --fail-on-violation` |
 | Daily for 2 weeks after D2 live promotion or gate change | D1/D2 rollout success criteria: D2 config on, top-10 roster cardinality, `$2,200` total budget split `$1,100`/`$1,100`, zero policy violations, zero same-key over-cap groups, exposure within cap, reject telemetry present | `python -m scripts.check_d1_d2_success_criteria --hours 24` |
@@ -74,8 +75,8 @@ Purpose: run the approved aggressive D2+D1 NO strategy live now, using separate 
 
 | Sleeve | Lead | Cities | Budget Target | Main Gates |
 |---|---:|---|---:|---|
-| D1 NO | 24h | Istanbul, Houston, Dallas, Moscow, Austin, Singapore, Hong Kong, Taipei, Chongqing, Wuhan | $1,100 | NO only, D1 roster, OLS needs XGB confirmation, block NO `70-85c` and global `85c+`, min edge 8% |
-| D2 NO | 48h | Buenos Aires, Istanbul, Madrid, Moscow, Warsaw, Busan, Taipei, Helsinki, Chengdu, Wuhan | $1,100 | NO only, D2 roster, D2 live enabled, min edge 10%, global `85c+` block, optional D2 OLS XGB confirmation defaults off |
+| D1 NO | 24h | Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, Warsaw | $1,100 | NO only, D1 roster, OLS needs XGB confirmation, block NO `70-85c` and global `85c+`, min edge 8%; keep sizing conservative until 6+ resolved dates confirm |
+| D2 NO | 48h | Istanbul, Warsaw, Hong Kong, Busan, Chengdu, Moscow, Austin, Helsinki, Wuhan, Buenos Aires | $1,100 | NO only, D2 roster, D2 live enabled, min edge 10%, global `85c+` block, optional D2 OLS XGB confirmation defaults off; roster already updated, wait for more settled evidence before more swaps |
 | Passive NO empty-book pilot | 24h/48h | Same D1/D2 rosters | $200 max open pilot notional | NO only, OLS only, empty book, min edge 15%, 25% size, $25/order max, 120s TTL |
 
 ### Required Commands
@@ -86,7 +87,7 @@ Purpose: run the approved aggressive D2+D1 NO strategy live now, using separate 
 | Daily for 2 weeks | `python -m scripts.check_d1_d2_success_criteria --hours 24` | Overall pass is true |
 | Daily ops bundle | `python -m scripts.health_check --post-restart`; `python -m scripts.post_restart_gate --json`; `python -m scripts.validate_v2_execution --hours 24`; `python -m scripts.reconcile_live --fills` | No hard failures; warnings reviewed |
 | Daily for 2 weeks after NRT-1, then weekly | NO Gate Analytics bundle | D1/D2 NO live PF, open MtM, rejected-policy replay, XGB shadow coverage, and D2 XGB-confirmation counterfactual are reviewed |
-| Weekly evidence refresh | NO calibration and D1/D2 replay/report artifact | D1 and D2 top-10 sleeves remain above PF 1.5 before any top-15 expansion or D2 XGB-confirmation promotion |
+| Weekly evidence refresh | NO calibration and D1/D2 replay/report artifact | D1 and D2 top-10 sleeves remain above PF 1.5 before any top-15 expansion, D2 XGB-confirmation promotion, or further roster swaps; no D1 sizing increase until 6+ resolved dates |
 
 ### Recurring NO Gate Analytics
 
@@ -98,6 +99,7 @@ Purpose: make the new NO risk gates measurable without turning every slice into 
 | Daily until XGB shadow coverage is stable, then weekly | D2 OLS with vs. without XGB confirmation | Routed D2 OLS rows, same-key XGB-confirmed rows, XGB-disagree rows, missing-XGB rows, realized/settled outcome where available | Keep D2 XGB confirmation report-only until it clearly filters losers and preserves enough winners |
 | Daily | Rejected-by-policy outcome replay | `live_no_85c_plus_block`, `d2_no_edge_below_min`, `live_no_missing_price`, `live_no_missing_edge`, `d2_ols_xgb_confirmation_missing` when enabled, plus D1 `70-85c` block | Verify that blocked candidates remain analyzable and that rejected slices would not have helped live PF |
 | Daily | XGB shadow coverage and missingness | Coverage by city/date/lead/bucket/side, missing forecast/market causes, D0/D1/D2 split, exact same-key availability | Decide whether XGB is auditable enough to become a hard D2 gate |
+| Weekly | Simple D1/D2 roster review | Current live roster vs all-city candidates, top/bottom cities, uplift by tier, edge bucket, lead hour, and resolved-date count | Keep the updated D2 roster unless new evidence contradicts it; keep D1 size conservative until 6+ resolved dates and only promote/demote when city and segment evidence agree |
 | Weekly | NO calibration by price band | YES bucket-hit rate vs model probability for `<50c`, `50-70c`, `70-85c`, `85c+`, split D1/D2 and city tier | Detect ongoing NO overconfidence and tune price-band blocks or min edge |
 | Weekly | XGB disagreement audit and promotion review | OLS-only winners/losers, XGB-confirmed winners/losers, XGB-disagree winners/losers, missing-XGB causes, sample size | Decide whether to enable `V2_D2_NO_REQUIRE_XGB_CONFIRM=true`, keep it report-only, or adjust the shadow data capture first |
 

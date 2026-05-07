@@ -19,28 +19,28 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     cfg = _reload_v2_config()
 
     expected_d1 = {
-        "Istanbul": 0.14,
-        "Houston": 0.13,
-        "Dallas": 0.12,
-        "Moscow": 0.11,
-        "Austin": 0.10,
-        "Singapore": 0.10,
-        "Hong Kong": 0.09,
-        "Taipei": 0.08,
-        "Chongqing": 0.07,
-        "Wuhan": 0.06,
+        "Karachi": 0.14,
+        "Seattle": 0.13,
+        "Paris": 0.12,
+        "San Francisco": 0.11,
+        "Miami": 0.10,
+        "Shenzhen": 0.10,
+        "Madrid": 0.09,
+        "Toronto": 0.08,
+        "Tokyo": 0.07,
+        "Warsaw": 0.06,
     }
     expected_d2 = {
-        "Buenos Aires": 0.15,
-        "Istanbul": 0.14,
-        "Madrid": 0.12,
-        "Moscow": 0.11,
-        "Warsaw": 0.10,
-        "Busan": 0.10,
-        "Taipei": 0.09,
+        "Istanbul": 0.15,
+        "Warsaw": 0.14,
+        "Hong Kong": 0.12,
+        "Busan": 0.11,
+        "Chengdu": 0.10,
+        "Moscow": 0.10,
+        "Austin": 0.09,
         "Helsinki": 0.08,
-        "Chengdu": 0.06,
-        "Wuhan": 0.05,
+        "Wuhan": 0.06,
+        "Buenos Aires": 0.05,
     }
     removed = {"Ankara", "Jakarta", "Sao Paulo", "Lagos", "Guangzhou", "Kuala Lumpur"}
 

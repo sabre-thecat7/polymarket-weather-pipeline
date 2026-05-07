@@ -155,7 +155,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 2,
-            "city": "Taipei",
+            "city": "Tokyo",
             "market_date": "2099-01-02",
             "bucket": f"test_live_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -231,7 +231,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 20,
-            "city": "Taipei",
+            "city": "Tokyo",
             "market_date": "2099-01-02",
             "bucket": f"test_gate_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -327,7 +327,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 210,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-02",
             "bucket": f"test_yes_disabled_{uuid.uuid4().hex[:6]}",
             "side": "YES",
@@ -370,7 +370,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 211,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-02",
             "bucket": f"test_not_d1_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -409,7 +409,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 222,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-03",
             "bucket": "test_unsupported_lead",
             "side": "NO",
@@ -470,7 +470,7 @@ class TestDryModeSafety:
         oms = OMS(exchange=MagicMock(), mode="live")
         base = {
             "signal_id": 230,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-03",
             "bucket": "12°C",
             "side": "NO",
@@ -505,7 +505,7 @@ class TestDryModeSafety:
         inserted = []
         signal = {
             "signal_id": 231,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-03",
             "bucket": "12°C",
             "side": "NO",
@@ -560,7 +560,7 @@ class TestDryModeSafety:
         inserted = []
         signal = {
             "signal_id": 233,
-            "city": "Taipei",
+            "city": "Busan",
             "market_date": "2099-01-03",
             "bucket": "32°C",
             "side": "NO",
@@ -651,7 +651,7 @@ class TestDryModeSafety:
         old_created_at = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
         order = {
             "id": 333,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-03",
             "bucket": "12°C",
             "side": "NO",
@@ -685,7 +685,7 @@ class TestDryModeSafety:
         old_created_at = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat()
         order = {
             "id": 334,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-03",
             "bucket": "12°C",
             "side": "NO",
@@ -720,7 +720,7 @@ class TestDryModeSafety:
         recent_created_at = (datetime.now(timezone.utc) - timedelta(minutes=59)).isoformat()
         order = {
             "id": 335,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-03",
             "bucket": "12°C",
             "side": "NO",
@@ -955,7 +955,7 @@ class TestDryModeSafety:
         policy_reject_reason = getattr(oms, "_live_buy_policy_reject_reason")
         d1_signal = {
             "signal_id": 222,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-03",
             "bucket": "test_85c_plus_d1",
             "side": "NO",
@@ -1026,6 +1026,29 @@ class TestDryModeSafety:
 
         monkeypatch.setattr(v2cfg, "V2_D2_NO_REQUIRE_XGB_CONFIRM", True)
         assert policy_reject_reason(signal) == v2cfg.V2_D2_OLS_XGB_CONFIRMATION_REJECT_REASON
+
+    def test_d2_xgb_live_buy_is_rejected_even_when_pilot_enabled(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_XGB_LIVE_PILOT_ENABLED", True)
+        oms = OMS(exchange=MagicMock(), mode="live")
+        signal = {
+            "signal_id": 226,
+            "city": "Buenos Aires",
+            "market_date": "2099-01-03",
+            "bucket": "test_d2_xgb_reject",
+            "side": "NO",
+            "price": 0.60,
+            "size_usd": 20.0,
+            "edge": 0.11,
+            "signal_source": "xgb",
+            "lead_hours": 48,
+        }
+
+        assert oms._live_buy_policy_reject_reason(signal) == v2cfg.V2_XGB_D2_LIVE_REJECT_REASON
 
     def test_live_buy_missing_price_or_edge_fails_closed(self):
         from unittest.mock import MagicMock
@@ -1142,7 +1165,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 212,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-02",
             "bucket": f"test_ols_xgb_missing_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -1295,7 +1318,7 @@ class TestDryModeSafety:
 
             signal = {
                 "signal_id": 213,
-                "city": "Istanbul",
+                "city": "Seattle",
                 "market_date": "2099-01-02",
                 "bucket": f"test_xgb_disabled_{uuid.uuid4().hex[:6]}",
                 "side": "NO",
@@ -1339,7 +1362,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 214,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-02",
             "bucket": f"test_xgb_band_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -1378,7 +1401,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 218,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-02",
             "bucket": f"test_ols_band_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -1422,7 +1445,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 215,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-02",
             "bucket": f"test_xgb_cap_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -1472,7 +1495,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 3,
-            "city": "Singapore",
+            "city": "Tokyo",
             "market_date": "2099-01-03",
             "bucket": f"test_trade_disabled_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -1520,7 +1543,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 31,
-            "city": "Singapore",
+            "city": "Tokyo",
             "market_date": "2099-01-03",
             "bucket": f"test_tiny_live_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -1619,7 +1642,7 @@ class TestDryModeSafety:
 
         signal = {
             "signal_id": 4,
-            "city": "Singapore",
+            "city": "Tokyo",
             "market_date": "2099-01-03",
             "bucket": f"test_duplicate_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -1919,7 +1942,7 @@ class TestMinimumOrderHandling:
 
         signal = {
             "signal_id": 101,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-03",
             "bucket": f"test_min_reject_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -2017,7 +2040,7 @@ class TestMinimumOrderHandling:
 
         signal = {
             "signal_id": 103,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-01-05",
             "bucket": f"test_min_override_{uuid.uuid4().hex[:6]}",
             "side": "NO",
@@ -2062,7 +2085,7 @@ class TestRepriceRaceCondition:
 
         return {
             "signal_id": 200,
-            "city": "Istanbul",
+            "city": "Seattle",
             "market_date": "2099-02-01",
             "bucket": f"test_reprice_{uuid.uuid4().hex[:6]}",
             "side": "NO",

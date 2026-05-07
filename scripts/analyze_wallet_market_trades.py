@@ -34,12 +34,6 @@ STOPWORDS = {
 }
 
 
-def connect_readonly_db(db_path: Path) -> sqlite3.Connection:
-    """Open the wallet sidecar DB read-only so trace reads cannot create files."""
-    path = db_path.expanduser().resolve(strict=False)
-    return sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-
-
 def parse_wallet(value: str) -> tuple[str, str]:
     if "=" in value:
         label, wallet = value.split("=", 1)
@@ -148,6 +142,11 @@ def fetch_public_records(
             break
         offset += page_size
     return rows, notes
+
+
+def connect_readonly_db(db_path: Path) -> sqlite3.Connection:
+    path = db_path.expanduser().resolve(strict=False)
+    return sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
 
 
 def load_latest_raw_snapshot(db_path: Path, wallet: str) -> tuple[list[dict[str, Any]], list[str]]:

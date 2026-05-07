@@ -348,6 +348,8 @@ class OMS:
         if signal_source == "xgb":
             if not v2cfg.V2_XGB_LIVE_PILOT_ENABLED:
                 return v2cfg.V2_XGB_LIVE_PILOT_REJECT_REASON
+            if is_d2_lead:
+                return v2cfg.V2_XGB_D2_LIVE_REJECT_REASON
             try:
                 price = float(signal.get("price"))
             except (TypeError, ValueError):

@@ -243,14 +243,14 @@ Validation:
 # Phase: D1/D2 NO Live Top-10 Rollout
 Mode: story
 Started: 2026-04-30
-Last updated: 2026-05-01
-Status: deployed; first post-restart rollout watch passed with known Story 23 warning. May 1 follow-up restored D1/D2 routing for rolling live lead hours after a restart exposed exact-hour gating. This phase promotes the D2 NO sleeve live immediately, without a shadow-only phase, and replaces the prior single D1 roster with lead-specific D1 top-10 and D2 top-10 live rosters.
+Last updated: 2026-05-07
+Status: deployed; first post-restart rollout watch passed with known Story 23 warning. May 1 follow-up restored D1/D2 routing for rolling live lead hours after a restart exposed exact-hour gating. May 7 follow-up rebalanced the default D1 and D2 sleeves from the post-May 5 tightened NO-only analytics. This phase promotes the D2 NO sleeve live immediately, without a shadow-only phase, and replaces the prior single D1 roster with lead-specific D1 top-10 and D2 top-10 live rosters.
 
 Strategy summary:
 - New live BUYs remain NO-only.
 - D1 live policy covers rolling `lead_hours` from `12..24`; D2 covers `25..48`; D0 remains blocked.
-- D1 top-10 live cities: Istanbul, Houston, Dallas, Moscow, Austin, Singapore, Hong Kong, Taipei, Chongqing, Wuhan.
-- D2 top-10 live cities: Buenos Aires, Istanbul, Madrid, Moscow, Warsaw, Busan, Taipei, Helsinki, Chengdu, Wuhan.
+- D1 top-10 live cities: Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, Warsaw.
+- D2 top-10 live cities: Istanbul, Warsaw, Hong Kong, Busan, Chengdu, Moscow, Austin, Helsinki, Wuhan, Buenos Aires.
 - D2 live is enabled now through `V2_D2_LIVE_ENABLED=true` by default and `V2_LIVE_MAX_LEAD_HOURS=48`.
 - D1/D2 NO live budget cap is `$2,200` total, split `$1,100` D1 and `$1,100` D2.
 - Same city/date/bucket/side exposure is not blindly stacked; active duplicate same-key BUYs are blocked and reported as same-key cap hits when they cross D1/D2 leads.

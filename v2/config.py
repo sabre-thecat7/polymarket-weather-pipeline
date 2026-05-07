@@ -217,6 +217,7 @@ V2_D2_OLS_XGB_CONFIRMATION_REJECT_REASON = "d2_ols_xgb_confirmation_missing"
 V2_LIVE_SAME_KEY_EXPOSURE_REJECT_REASON = "same_key_exposure_cap"
 V2_XGB_LIVE_PILOT_ENABLED = _env_bool("V2_XGB_LIVE_PILOT_ENABLED", True)
 V2_XGB_LIVE_PILOT_REJECT_REASON = "xgb_live_pilot_disabled"
+V2_XGB_D2_LIVE_REJECT_REASON = "xgb_d2_live_disabled"
 V2_XGB_LIVE_SIZE_MULTIPLIER = _env_float_strict("V2_XGB_LIVE_SIZE_MULTIPLIER", 0.25)
 V2_XGB_LIVE_MAX_SIZE_USD = _env_float_strict("V2_XGB_LIVE_MAX_SIZE_USD", 10.0)
 V2_LIVE_NO_70_85C_REJECT_REASON = "live_no_70_85c_block"
@@ -286,28 +287,28 @@ V2_NO_EMPTY_BOOK_PASSIVE_REJECT_REASON = "no_empty_book_passive_cap"
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
 
 _DEFAULT_D1_NO_LIVE_ALLOCATIONS = {
-    "Istanbul": 0.14,
-    "Houston": 0.13,
-    "Dallas": 0.12,
-    "Moscow": 0.11,
-    "Austin": 0.10,
-    "Singapore": 0.10,
-    "Hong Kong": 0.09,
-    "Taipei": 0.08,
-    "Chongqing": 0.07,
-    "Wuhan": 0.06,
+    "Karachi": 0.14,
+    "Seattle": 0.13,
+    "Paris": 0.12,
+    "San Francisco": 0.11,
+    "Miami": 0.10,
+    "Shenzhen": 0.10,
+    "Madrid": 0.09,
+    "Toronto": 0.08,
+    "Tokyo": 0.07,
+    "Warsaw": 0.06,
 }
 _DEFAULT_D2_NO_LIVE_ALLOCATIONS = {
-    "Buenos Aires": 0.15,
-    "Istanbul": 0.14,
-    "Madrid": 0.12,
-    "Moscow": 0.11,
-    "Warsaw": 0.10,
-    "Busan": 0.10,
-    "Taipei": 0.09,
+    "Istanbul": 0.15,
+    "Warsaw": 0.14,
+    "Hong Kong": 0.12,
+    "Busan": 0.11,
+    "Chengdu": 0.10,
+    "Moscow": 0.10,
+    "Austin": 0.09,
     "Helsinki": 0.08,
-    "Chengdu": 0.06,
-    "Wuhan": 0.05,
+    "Wuhan": 0.06,
+    "Buenos Aires": 0.05,
 }
 V2_D1_NO_LIVE_ALLOCATIONS = _allocations_from_env_or_default(
     "V2_D1_NO_LIVE_CITIES",

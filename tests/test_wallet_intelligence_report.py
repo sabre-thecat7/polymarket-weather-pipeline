@@ -151,6 +151,15 @@ def test_report_input_db_is_read_only_and_missing_db_is_not_created(tmp_path):
     assert not missing.exists()
 
 
+def test_market_trace_input_db_is_read_only_and_missing_db_is_not_created(tmp_path):
+    missing = tmp_path / "missing_wallet_intel.sqlite"
+
+    with pytest.raises(sqlite3.OperationalError):
+        market_trace.load_latest_raw_snapshot(missing, "0x594edb9112f526fa6a80b8f858a6379c8a2c1c11")
+
+    assert not missing.exists()
+
+
 def test_market_trace_matches_low_temp_query_and_summarizes_open():
     trades = [
         {
@@ -278,15 +287,3 @@ def test_market_trace_loads_latest_raw_snapshot(tmp_path):
 
     assert rows[0]["title"].startswith("Will the highest temperature")
     assert notes[0].startswith("Loaded raw snapshot")
-
-
-def test_market_trace_input_db_is_read_only_and_missing_db_is_not_created(tmp_path):
-    missing = tmp_path / "missing_wallet_intel.sqlite"
-
-    with pytest.raises(sqlite3.OperationalError):
-        market_trace.load_latest_raw_snapshot(
-            missing,
-            "0x594edb9112f526fa6a80b8f858a6379c8a2c1c11",
-        )
-
-    assert not missing.exists()
