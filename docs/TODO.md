@@ -199,7 +199,7 @@ This is our weather-first D-0 strategy. `wallet_594e` and watched-wallet timing 
 | Weekly | Source coverage and staleness audit | Confirm WU and fallback sources are reliable enough for same-day evidence | Review city/source-tier coverage, `d0_nowcast_source_age_p95_min`, missing city-local dates, WU probe failures, and sanitized error classes |
 | Weekly | Replay new 594e and watched-wallet D-0 trades as benchmark labels | Use public wallet timing as evidence of market recognition, not as the strategy | Re-run new wallet D-0 trades against replay-time running max, book snapshots, source age, bucket state, and settlement outcome |
 | Weekly | Weather-first candidate replay independent of wallet actions | Prove the strategy can find D-0 candidates without wallet participation | Replay all eligible running-max / nowcast candidates from observation and market snapshots, then compare wallet overlap as a separate field |
-| Monthly | Promotion review before any canary | Prevent shadow research from drifting into live routing | Review replay, daily shadow, paper-trade shadow, observability alerts, loss clusters, and only then decide whether to request a separate tiny-canary implementation plan |
+| Monthly | Promotion review before any canary | Prevent shadow research from drifting into live routing | Require an operator-signed D-0 evidence package with replay/shadow metrics, monitor history, known source gaps, loss clusters, and proposed tiny-canary limits before any implementation plan is drafted |
 
 ### Cheap YES Convexity Investigation Requirements
 
