@@ -145,3 +145,45 @@ def test_score_candidate_flags_stale_observation_and_tail_loss():
     assert score.source_confidence == "downgraded"
     assert score.tail_loss_flag is True
     assert score.decision_label == "skip"
+
+
+def test_score_candidate_downgrades_unknown_fresh_weather_source():
+    bounds = parse_bucket_bounds("64-65", city="NYC")
+
+    score = score_candidate(
+        city="NYC",
+        market_date="2026-05-02",
+        bucket="64-65",
+        side="NO",
+        bounds=bounds,
+        observed_running_max=66,
+        observed_max_source="mystery_feed",
+        observed_max_age_min=5,
+        remaining_cross_prob=0.0,
+        entry_price=0.97,
+        replay_ts="2026-05-02T15:30:00+00:00",
+    )
+
+    assert score.source_confidence == "downgraded"
+    assert score.decision_label == "skip"
+
+
+def test_score_candidate_emits_normalized_side_and_classifies_correctly():
+    bounds = parse_bucket_bounds("64-65", city="NYC")
+
+    score = score_candidate(
+        city="NYC",
+        market_date="2026-05-02",
+        bucket="64-65",
+        side="no",
+        bounds=bounds,
+        observed_running_max=66,
+        observed_max_source="metar",
+        observed_max_age_min=20,
+        remaining_cross_prob=0.0,
+        entry_price=0.97,
+        replay_ts="2026-05-02T15:30:00+00:00",
+    )
+
+    assert score.side == "NO"
+    assert score.candidate_class == "d0_dead_bucket_no"

@@ -143,11 +143,14 @@ def d0_price_band(price: float) -> str:
 
 
 def _source_confidence(source: str, age_min: float) -> str:
+    weather_first_sources = {"wu_intraday", "metar", "iem_asos", "nws_latest"}
     if source == "open_meteo_proxy":
+        return "downgraded"
+    if source not in weather_first_sources:
         return "downgraded"
     if age_min > 75:
         return "downgraded"
-    if age_min > 30 and source in {"wu_intraday", "metar", "iem_asos", "nws_latest"}:
+    if age_min > 30:
         return "watch"
     return "ready"
 
@@ -224,8 +227,9 @@ def score_candidate(
     replay_ts: str,
     wallet_participation: str = "absent",
 ) -> CandidateScore:
+    side_upper = side.upper()
     candidate_class = classify_candidate(
-        side,
+        side_upper,
         bounds,
         observed_running_max=observed_running_max,
         remaining_cross_prob=remaining_cross_prob,
@@ -251,7 +255,7 @@ def score_candidate(
         city=city,
         market_date=market_date,
         bucket=bucket,
-        side=side,
+        side=side_upper,
         candidate_class=candidate_class,
         strategy_variant=strategy_variant,
         replay_ts=replay_ts,
