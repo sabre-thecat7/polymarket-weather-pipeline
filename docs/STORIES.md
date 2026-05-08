@@ -512,6 +512,24 @@ Research-only. D-0 BUYs remain blocked. The strategy is weather-first running-ma
 | D0N-4 Wallet report nowcast section | Planned | Daily wallet report can include D-0 running-max evidence without requiring wallet participation |
 | D0N-5 Weather-first backtest | Planned | Backtest CLI reports PF, ROI, yield, max loss, and wallet participation slices |
 
+Regression:
+
+```bash
+uv run pytest tests/test_d0_nowcast.py tests/test_d0_replay.py tests/test_probe_wu_intraday.py tests/test_d0_backtest.py tests/test_wallet_intelligence_report.py tests/test_d0_e2e.py -v --override-ini addopts=''
+```
+
+Expected: all D-0 nowcast research tests pass.
+
+Smoke:
+
+```bash
+uv run python -m scripts.build_wallet_intelligence_report --lookback-days 7 --no-write
+uv run python -m scripts.build_wallet_intelligence_report --lookback-days 7 --include-d0-nowcast --weather-db-path data/weather.db --market-db-path data/market_ts.db --no-write
+uv run python -m scripts.backtest_d0_nowcast --wallet-db-path data/wallet_analytics/wallet_intel.sqlite --output-dir reports
+```
+
+Expected: commands exit 0, render report text or write report artifacts, and do not mutate SQLite inputs. If local real DBs are unavailable in a worktree, run the temp-DB E2E test as the required functional proof and report the real-data smoke failure explicitly.
+
 ---
 
 # Phase: NO-Only Live Roster + D-1 Routing Rebalance
