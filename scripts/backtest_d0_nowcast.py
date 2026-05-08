@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -122,7 +123,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _smoke_readonly(path: Path) -> None:
-    with connect_readonly_sqlite(path) as conn:
+    with closing(connect_readonly_sqlite(path)) as conn:
         conn.execute("SELECT 1").fetchone()
 
 

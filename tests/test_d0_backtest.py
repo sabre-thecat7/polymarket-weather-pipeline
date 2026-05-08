@@ -109,3 +109,37 @@ def test_main_missing_wallet_db_raises_before_writing_reports(tmp_path):
 
     assert not (output_dir / "d0_running_max_nowcast_backtest.json").exists()
     assert not (output_dir / "d0_running_max_nowcast_backtest.md").exists()
+
+
+def test_smoke_readonly_closes_connection(monkeypatch, tmp_path):
+    events = []
+    db_path = tmp_path / "wallet.db"
+
+    class FakeCursor:
+        def fetchone(self):
+            events.append("fetchone")
+
+    class FakeConnection:
+        def execute(self, sql):
+            events.append(("execute", sql))
+            return FakeCursor()
+
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            events.append("exit")
+
+        def close(self):
+            events.append("close")
+
+    def fake_connect_readonly_sqlite(path):
+        assert path == db_path
+        return FakeConnection()
+
+    monkeypatch.setattr(backtest, "connect_readonly_sqlite", fake_connect_readonly_sqlite)
+
+    backtest._smoke_readonly(db_path)
+
+    assert events[-1] == "close"
