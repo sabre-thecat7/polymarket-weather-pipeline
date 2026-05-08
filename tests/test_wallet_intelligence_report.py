@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import gc
 import json
 import sqlite3
+import warnings
+from contextlib import closing
 from datetime import datetime
 
 import pytest
@@ -122,7 +125,7 @@ def test_report_payload_can_include_d0_nowcast_watchlist(tmp_path):
     weather_db = tmp_path / "weather.sqlite"
     market_db = tmp_path / "market.sqlite"
 
-    with connect_intel_db(wallet_db) as conn:
+    with closing(connect_intel_db(wallet_db)) as conn:
         init_intel_db(conn)
         _insert_trade(
             conn,
@@ -139,7 +142,7 @@ def test_report_payload_can_include_d0_nowcast_watchlist(tmp_path):
         )
         conn.commit()
 
-    with sqlite3.connect(weather_db) as conn:
+    with closing(sqlite3.connect(weather_db)) as conn:
         conn.execute(
             "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
         )
@@ -152,14 +155,16 @@ def test_report_payload_can_include_d0_nowcast_watchlist(tmp_path):
         conn.execute(
             "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', '2026-05-02', 70.0, 'e', 24, '2026-05-03T08:00:00+00:00')"
         )
+        conn.commit()
 
-    with sqlite3.connect(market_db) as conn:
+    with closing(sqlite3.connect(market_db)) as conn:
         conn.execute(
             "CREATE TABLE market_snapshots (fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT, yes_price REAL, no_price REAL)"
         )
         conn.execute(
             "INSERT INTO market_snapshots VALUES ('2026-05-02T15:30:00+00:00', 'NYC', '2026-05-02', '64-65', 0.03, 0.97)"
         )
+        conn.commit()
 
     payload = report.build_report_payload(
         wallet_db,
@@ -175,6 +180,65 @@ def test_report_payload_can_include_d0_nowcast_watchlist(tmp_path):
     assert watch[0]["strategy_variant"] == "wallet_plus_running_max"
     assert watch[0]["wallet_participation"] == "concurrent"
     assert "D-0 Running-Max Nowcast" in report.render_markdown(payload)
+
+
+def test_d0_nowcast_watchlist_closes_weather_and_market_connections(tmp_path):
+    wallet_db = tmp_path / "wallet_intel.sqlite"
+    weather_db = tmp_path / "weather.sqlite"
+    market_db = tmp_path / "market.sqlite"
+
+    with closing(connect_intel_db(wallet_db)) as conn:
+        init_intel_db(conn)
+        _insert_trade(
+            conn,
+            uid="d0-no-weather",
+            wallet_label="wallet_594e",
+            city="NYC",
+            market_date="2026-05-02",
+            bucket="64-65",
+            side="NO",
+            price=0.97,
+            notional=970.0,
+            lead_label="D-0",
+            time="2026-05-02T15:30:00+00:00",
+        )
+        conn.commit()
+
+    with closing(sqlite3.connect(weather_db)) as conn:
+        conn.execute(
+            "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO station_obs_hourly VALUES ('KLGA', '2026-05-02T15:00:00+00:00', 66.0, 18.9, 'metar')"
+        )
+        conn.commit()
+
+    with closing(sqlite3.connect(market_db)) as conn:
+        conn.execute(
+            "CREATE TABLE market_snapshots (fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT, yes_price REAL, no_price REAL)"
+        )
+        conn.execute(
+            "INSERT INTO market_snapshots VALUES ('2026-05-02T15:30:00+00:00', 'NYC', '2026-05-02', '64-65', 0.03, 0.97)"
+        )
+        conn.commit()
+
+    gc.collect()
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always", ResourceWarning)
+        payload = report.build_report_payload(
+            wallet_db,
+            lookback_days=7,
+            include_d0_nowcast=True,
+            weather_db_path=weather_db,
+            market_db_path=market_db,
+        )
+        gc.collect()
+
+    assert payload["watchlists"]["d0_nowcast_watchlist"][0]["city"] == "NYC"
+    resource_warnings = [
+        warning for warning in captured if issubclass(warning.category, ResourceWarning)
+    ]
+    assert resource_warnings == []
 
 
 def test_write_outputs_creates_report_and_watchlist(tmp_path):

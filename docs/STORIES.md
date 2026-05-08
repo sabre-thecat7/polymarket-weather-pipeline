@@ -506,11 +506,11 @@ Research-only. D-0 BUYs remain blocked. The strategy is weather-first running-ma
 
 | Story | Status | Done When |
 |---|---|---|
-| D0N-1 WU intraday probe | Planned | Same-day WU probe reports local-date observations, staleness, running max, and sanitized failures |
-| D0N-2 D-0 scoring primitives | Planned | Bucket parsing, settlement math, price bands, and candidate classification have unit coverage |
-| D0N-3 D-0 replay loaders | Planned | Running max, WU final max, and market quote loaders are no-lookahead and read-only |
-| D0N-4 Wallet report nowcast section | Planned | Daily wallet report can include D-0 running-max evidence without requiring wallet participation |
-| D0N-5 Weather-first backtest | Planned | Backtest CLI reports PF, ROI, yield, max loss, and wallet participation slices |
+| D0N-1 WU intraday probe | Implemented in branch | Same-day WU probe reports local-date observations, staleness, running max, and sanitized failures |
+| D0N-2 D-0 scoring primitives | Implemented in branch | Bucket parsing, settlement math, price bands, and candidate classification have unit coverage |
+| D0N-3 D-0 replay loaders | Implemented in branch | Running max, WU final max, and market quote loaders are no-lookahead and read-only |
+| D0N-4 Wallet report nowcast section | Implemented in branch | Daily wallet report can include D-0 running-max evidence without requiring wallet participation |
+| D0N-5 Weather-first backtest | Implemented in branch | Backtest CLI reports PF, ROI, yield, max loss, and wallet participation slices |
 
 ### D0N LIVE Readiness Ladder
 

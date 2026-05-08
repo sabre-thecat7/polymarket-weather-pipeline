@@ -4,6 +4,7 @@ import argparse
 import json
 import sqlite3
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -100,7 +101,7 @@ def load_trade_rows(
     lookback_days: int,
     as_of: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    with connect_readonly_db(db_path) as conn:
+    with closing(connect_readonly_db(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         latest = conn.execute(
             "SELECT MAX(timestamp) AS latest_timestamp FROM wallet_trades"
@@ -212,7 +213,7 @@ def _summarize(rows: list[dict[str, Any]], key_fields: list[str]) -> list[dict[s
 def _alignment_summary(db_path: Path, cutoff_time: str | None) -> dict[str, Any]:
     if cutoff_time is None:
         return {"by_label": [], "top_gaps": []}
-    with connect_readonly_db(db_path) as conn:
+    with closing(connect_readonly_db(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
@@ -311,8 +312,8 @@ def _d0_nowcast_watchlist(
 
     watch: list[dict[str, Any]] = []
     with (
-        connect_readonly_sqlite(weather_db_path) as weather_conn,
-        connect_readonly_sqlite(market_db_path) as market_conn,
+        closing(connect_readonly_sqlite(weather_db_path)) as weather_conn,
+        closing(connect_readonly_sqlite(market_db_path)) as market_conn,
     ):
         for row in rows:
             replay_ts = row.get("time")
