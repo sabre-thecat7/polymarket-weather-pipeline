@@ -119,6 +119,113 @@ def test_run_wallet_benchmark_replay_scores_weather_evidence(tmp_path):
     assert rows[0]["gross_profit"] == 30.0
 
 
+def test_run_wallet_benchmark_replay_skips_malformed_rows(tmp_path):
+    wallet_db = tmp_path / "wallet.sqlite"
+    weather_db = tmp_path / "weather.sqlite"
+    market_db = tmp_path / "market.sqlite"
+
+    with connect_intel_db(wallet_db) as conn:
+        init_intel_db(conn)
+        _insert_trade(
+            conn,
+            uid="valid-row",
+            wallet_label="wallet_594e",
+            city="NYC",
+            market_date="2026-05-02",
+            bucket="64-65",
+            side="NO",
+            price=0.97,
+            notional=970.0,
+            lead_label="D-0",
+            time="2026-05-02T15:30:00+00:00",
+        )
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        malformed_rows = [
+            (
+                "bad-city-row",
+                1_777_737_000.0,
+                "2026-05-02T15:50:00+00:00",
+                "BAD",
+                "2026-05-02",
+                "64-65",
+                "NO",
+                0.97,
+                100.0,
+                97.0,
+            ),
+            (
+                "bad-time-row",
+                1_777_736_400.0,
+                "not-a-timestamp",
+                "NYC",
+                "2026-05-02",
+                "64-65",
+                "NO",
+                0.97,
+                100.0,
+                97.0,
+            ),
+            (
+                "bad-side-row",
+                1_777_735_800.0,
+                "2026-05-02T15:30:00+00:00",
+                "NYC",
+                "2026-05-02",
+                "64-65",
+                "MAYBE",
+                0.97,
+                100.0,
+                97.0,
+            ),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO wallet_trades (
+                trade_uid, wallet, wallet_label, source_endpoint, timestamp, time,
+                city, market_date, bucket, action, side, price, size, notional,
+                lead_label, raw_json, fetched_at
+            ) VALUES (
+                ?, '0x594edb9112f526fa6a80b8f858a6379c8a2c1c11',
+                'wallet_594e', '/trades', ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?,
+                'D-0', '{}', '2026-05-02T16:00:00+00:00'
+            )
+            """,
+            malformed_rows,
+        )
+        conn.commit()
+
+    with sqlite3.connect(weather_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE wu_daily (station TEXT, city TEXT, date TEXT, max_temp REAL, units TEXT, n_obs INTEGER, fetched_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO station_obs_hourly VALUES ('KLGA', '2026-05-02T15:00:00+00:00', 66.0, 18.9, 'metar')"
+        )
+        conn.execute(
+            "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', '2026-05-02', 70.0, 'e', 24, '2026-05-03T08:00:00+00:00')"
+        )
+
+    with sqlite3.connect(market_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE market_snapshots (fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT, yes_price REAL, no_price REAL)"
+        )
+        conn.execute(
+            "INSERT INTO market_snapshots VALUES ('2026-05-02T15:30:00+00:00', 'NYC', '2026-05-02', '64-65', 0.03, 0.97)"
+        )
+
+    rows = run_wallet_benchmark_replay(wallet_db, weather_db, market_db, lookback_days=30)
+
+    assert len(rows) == 1
+    assert rows[0]["city"] == "NYC"
+    assert rows[0]["replay_ts"] == "2026-05-02T15:30:00+00:00"
+    assert rows[0]["gross_profit"] == 30.0
+
+
 def test_main_smokes_input_dbs_and_writes_reports(tmp_path, capsys):
     wallet_db = tmp_path / "wallet.db"
     weather_db = tmp_path / "weather.db"

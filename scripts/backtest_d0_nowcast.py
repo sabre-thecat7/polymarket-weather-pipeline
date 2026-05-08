@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sqlite3
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import asdict
@@ -87,6 +89,24 @@ def aggregate_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _required_text(row: dict[str, Any], key: str) -> str | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _to_float_or_none(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
 def run_wallet_benchmark_replay(
     wallet_db_path: str | Path,
     weather_db_path: str | Path,
@@ -105,58 +125,64 @@ def run_wallet_benchmark_replay(
             if row.get("wallet_label") != "wallet_594e" or row.get("lead_label") != "D-0":
                 continue
 
-            city = row["city"]
-            market_date = row["market_date"]
-            bucket = row["bucket"]
-            side = row["side"]
-            replay_ts = row["time"]
-
             try:
+                city = _required_text(row, "city")
+                market_date = _required_text(row, "market_date")
+                bucket = _required_text(row, "bucket")
+                side = _required_text(row, "side")
+                replay_ts = _required_text(row, "time")
+                if not all((city, market_date, bucket, side, replay_ts)):
+                    continue
+
+                price = _to_float_or_none(row.get("price"))
+                notional = _to_float_or_none(row.get("notional"))
+                if price is None or notional is None or price == 0:
+                    continue
+
                 bounds = parse_bucket_bounds(bucket, city=city)
-            except ValueError:
-                continue
 
-            observed = load_running_max_at(
-                weather_conn,
-                city=city,
-                market_date=market_date,
-                as_of_ts=replay_ts,
-            )
-            quote = load_market_quote_at(
-                market_conn,
-                city=city,
-                market_date=market_date,
-                bucket=bucket,
-                side=side,
-                as_of_ts=replay_ts,
-            )
-            final_max = load_wu_final_max(
-                weather_conn,
-                city=city,
-                market_date=market_date,
-            )
-            if observed is None or quote is None or final_max is None:
-                continue
+                observed = load_running_max_at(
+                    weather_conn,
+                    city=city,
+                    market_date=market_date,
+                    as_of_ts=replay_ts,
+                )
+                quote = load_market_quote_at(
+                    market_conn,
+                    city=city,
+                    market_date=market_date,
+                    bucket=bucket,
+                    side=side,
+                    as_of_ts=replay_ts,
+                )
+                final_max = load_wu_final_max(
+                    weather_conn,
+                    city=city,
+                    market_date=market_date,
+                )
+                if observed is None or quote is None or final_max is None:
+                    continue
 
-            score = score_candidate(
-                city=city,
-                market_date=market_date,
-                bucket=bucket,
-                side=side,
-                bounds=bounds,
-                observed_running_max=observed.observed_running_max,
-                observed_max_source=observed.observed_max_source or "",
-                observed_max_age_min=observed.observed_max_age_min,
-                remaining_cross_prob=0.0,
-                entry_price=quote.entry_price,
-                replay_ts=replay_ts,
-                wallet_participation="concurrent",
-            )
-            price = row["price"]
-            shares = row["notional"] / price if price else 0.0
-            results.append(
-                scored_trade_result(score, bounds=bounds, final_max=final_max, shares=shares)
-            )
+                score = score_candidate(
+                    city=city,
+                    market_date=market_date,
+                    bucket=bucket,
+                    side=side,
+                    bounds=bounds,
+                    observed_running_max=observed.observed_running_max,
+                    observed_max_source=observed.observed_max_source or "",
+                    observed_max_age_min=observed.observed_max_age_min,
+                    remaining_cross_prob=0.0,
+                    entry_price=quote.entry_price,
+                    replay_ts=replay_ts,
+                    wallet_participation="concurrent",
+                )
+                shares = notional / price
+                results.append(
+                    scored_trade_result(score, bounds=bounds, final_max=final_max, shares=shares)
+                )
+            except (KeyError, ValueError, TypeError, sqlite3.Error):
+                continue
 
     return results
 
