@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from dataclasses import asdict, dataclass
@@ -69,19 +70,26 @@ def parse_wu_observations(
             latest_obs_age_min=None,
         )
 
-    if any("valid_time_gmt" not in obs for obs in observations):
+    malformed_obs = next((obs for obs in observations if "valid_time_gmt" not in obs), None)
+    if malformed_obs is not None:
         return ParsedWUObservations(
             n_obs=len(observations),
             running_max=None,
             latest_obs_utc=None,
             latest_obs_age_min=None,
             failure_class="missing_valid_time_gmt",
-            sample_keys=sorted(observations[0].keys()),
+            sample_keys=sorted(malformed_obs.keys()),
         )
 
     latest_ts = max(float(obs["valid_time_gmt"]) for obs in observations)
     latest_obs = datetime.fromtimestamp(latest_ts, timezone.utc)
-    temps = [float(obs["temp"]) for obs in observations if obs.get("temp") is not None]
+    temps = []
+    for obs in observations:
+        if obs.get("temp") is None:
+            continue
+        temp = float(obs["temp"])
+        if math.isfinite(temp):
+            temps.append(temp)
     age_min = round((as_of - latest_obs).total_seconds() / 60.0, 1)
 
     return ParsedWUObservations(
@@ -171,7 +179,7 @@ def main() -> None:
     with httpx.Client(timeout=15) as client:
         rows = [_probe_city(client, city, args.local_date) for city in args.city]
 
-    output = json.dumps(rows, indent=2, sort_keys=True)
+    output = json.dumps(rows, indent=2, sort_keys=True, allow_nan=False)
     print(output)
 
     if args.output:

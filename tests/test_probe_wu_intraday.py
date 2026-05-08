@@ -1,3 +1,5 @@
+import json
+from dataclasses import asdict
 from datetime import datetime, timezone
 
 import httpx
@@ -40,6 +42,49 @@ def test_parse_wu_observations_requires_valid_time_gmt():
 
     assert parsed.failure_class == "missing_valid_time_gmt"
     assert parsed.sample_keys == ["obsTimeUtc", "temp"]
+
+
+def test_parse_wu_observations_ignores_non_finite_temps():
+    parsed = parse_wu_observations(
+        [
+            {"valid_time_gmt": 1778220000, "temp": "NaN"},
+            {"valid_time_gmt": 1778223600, "temp": 58},
+        ],
+        as_of=datetime.fromtimestamp(1778225400, timezone.utc),
+    )
+
+    assert parsed.n_obs == 2
+    assert parsed.running_max == 58
+    assert parsed.latest_obs_utc == "2026-05-08T07:00:00+00:00"
+    assert parsed.latest_obs_age_min == 30.0
+    json.dumps([asdict(parsed)], allow_nan=False)
+
+
+def test_parse_wu_observations_keeps_latest_time_when_all_temps_invalid():
+    parsed = parse_wu_observations(
+        [
+            {"valid_time_gmt": 1778220000, "temp": "NaN"},
+            {"valid_time_gmt": 1778223600, "temp": None},
+        ],
+        as_of=datetime.fromtimestamp(1778225400, timezone.utc),
+    )
+
+    assert parsed.n_obs == 2
+    assert parsed.running_max is None
+    assert parsed.latest_obs_utc == "2026-05-08T07:00:00+00:00"
+    assert parsed.latest_obs_age_min == 30.0
+
+
+def test_parse_wu_observations_uses_first_malformed_sample_keys():
+    parsed = parse_wu_observations(
+        [
+            {"valid_time_gmt": 1778220000, "temp": 54},
+            {"obsTimeUtc": "hidden", "temp": 58, "quality": "bad"},
+        ]
+    )
+
+    assert parsed.failure_class == "missing_valid_time_gmt"
+    assert parsed.sample_keys == ["obsTimeUtc", "quality", "temp"]
 
 
 def test_sanitize_http_error_excludes_url_and_api_key():
