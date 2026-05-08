@@ -222,6 +222,7 @@ Fail criteria:
 | 2026-05-08 | Audited plan for separate-worker execution and added concrete handoff guardrails. | Probe timestamp parsing, quota safety, KDAL/KDFW fallback, global METAR source, historical coverage checks, and replay source anchors are explicit. |
 | 2026-05-08 | Added D-0 running-max/nowcast strategy backtest definition. | Backtest our weather-first variants, use `wallet_594e` only as a benchmark, and keep tail-threshold locks separate from exact/range dead-bucket NO. |
 | 2026-05-08 | Reframed wallet analytics as external evidence and benchmark for our D-0 strategy. | The strategy is weather-first running-max/nowcast selection; wallet participation is optional comparison data, not a trigger requirement or copy rule. |
+| 2026-05-08 | Implementation plan created for D-0 running-max nowcast research milestone. | Build weather-first scoring, replay, and reporting first; defer learned D-0 calibration until enough no-lookahead snapshots exist. |
 
 ## Non-Goals
 
