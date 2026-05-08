@@ -9,8 +9,20 @@ from pathlib import Path
 from typing import Any
 
 from db_router import DB_PATHS
-from wallet_analytics.d0_nowcast import BucketBounds, CandidateScore, settlement_result
-from wallet_analytics.d0_replay import connect_readonly_sqlite
+from scripts.build_wallet_intelligence_report import load_trade_rows
+from wallet_analytics.d0_nowcast import (
+    BucketBounds,
+    CandidateScore,
+    parse_bucket_bounds,
+    score_candidate,
+    settlement_result,
+)
+from wallet_analytics.d0_replay import (
+    connect_readonly_sqlite,
+    load_market_quote_at,
+    load_running_max_at,
+    load_wu_final_max,
+)
 
 
 def scored_trade_result(
@@ -75,6 +87,80 @@ def aggregate_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def run_wallet_benchmark_replay(
+    wallet_db_path: str | Path,
+    weather_db_path: str | Path,
+    market_db_path: str | Path,
+    *,
+    lookback_days: int,
+) -> list[dict[str, Any]]:
+    trade_rows, _metadata = load_trade_rows(Path(wallet_db_path), lookback_days=lookback_days)
+    results: list[dict[str, Any]] = []
+
+    with (
+        closing(connect_readonly_sqlite(Path(weather_db_path))) as weather_conn,
+        closing(connect_readonly_sqlite(Path(market_db_path))) as market_conn,
+    ):
+        for row in trade_rows:
+            if row.get("wallet_label") != "wallet_594e" or row.get("lead_label") != "D-0":
+                continue
+
+            city = row["city"]
+            market_date = row["market_date"]
+            bucket = row["bucket"]
+            side = row["side"]
+            replay_ts = row["time"]
+
+            try:
+                bounds = parse_bucket_bounds(bucket, city=city)
+            except ValueError:
+                continue
+
+            observed = load_running_max_at(
+                weather_conn,
+                city=city,
+                market_date=market_date,
+                as_of_ts=replay_ts,
+            )
+            quote = load_market_quote_at(
+                market_conn,
+                city=city,
+                market_date=market_date,
+                bucket=bucket,
+                side=side,
+                as_of_ts=replay_ts,
+            )
+            final_max = load_wu_final_max(
+                weather_conn,
+                city=city,
+                market_date=market_date,
+            )
+            if observed is None or quote is None or final_max is None:
+                continue
+
+            score = score_candidate(
+                city=city,
+                market_date=market_date,
+                bucket=bucket,
+                side=side,
+                bounds=bounds,
+                observed_running_max=observed.observed_running_max,
+                observed_max_source=observed.observed_max_source or "",
+                observed_max_age_min=observed.observed_max_age_min,
+                remaining_cross_prob=0.0,
+                entry_price=quote.entry_price,
+                replay_ts=replay_ts,
+                wallet_participation="concurrent",
+            )
+            price = row["price"]
+            shares = row["notional"] / price if price else 0.0
+            results.append(
+                scored_trade_result(score, bounds=bounds, final_max=final_max, shares=shares)
+            )
+
+    return results
+
+
 def render_markdown(payload: dict[str, Any]) -> str:
     overall = payload["summary"]["overall"]
     lines = [
@@ -136,7 +222,12 @@ def main(argv: list[str] | None = None) -> int:
     _smoke_readonly(Path(args.weather_db_path))
     _smoke_readonly(Path(args.market_db_path))
 
-    results: list[dict[str, Any]] = []
+    results = run_wallet_benchmark_replay(
+        args.wallet_db_path,
+        args.weather_db_path,
+        args.market_db_path,
+        lookback_days=30,
+    )
     payload = {
         "inputs": {
             "wallet_db_path": args.wallet_db_path,

@@ -3,8 +3,14 @@ import sqlite3
 import pytest
 
 from scripts import backtest_d0_nowcast as backtest
-from scripts.backtest_d0_nowcast import aggregate_results, scored_trade_result
+from scripts.backtest_d0_nowcast import (
+    aggregate_results,
+    run_wallet_benchmark_replay,
+    scored_trade_result,
+)
+from tests.test_wallet_intelligence_report import _insert_trade
 from wallet_analytics.d0_nowcast import parse_bucket_bounds, score_candidate
+from wallet_analytics.intelligence import connect_intel_db, init_intel_db
 
 
 def test_scored_trade_result_resolves_against_wu_final_max():
@@ -59,12 +65,68 @@ def test_aggregate_results_reports_pf_roi_and_slices():
     assert summary["by_strategy_variant"][0]["strategy_variant"] == "running_max_only"
 
 
+def test_run_wallet_benchmark_replay_scores_weather_evidence(tmp_path):
+    wallet_db = tmp_path / "wallet.sqlite"
+    weather_db = tmp_path / "weather.sqlite"
+    market_db = tmp_path / "market.sqlite"
+
+    with connect_intel_db(wallet_db) as conn:
+        init_intel_db(conn)
+        _insert_trade(
+            conn,
+            uid="wallet-row",
+            wallet_label="wallet_594e",
+            city="NYC",
+            market_date="2026-05-02",
+            bucket="64-65",
+            side="NO",
+            price=0.97,
+            notional=970.0,
+            lead_label="D-0",
+            time="2026-05-02T15:30:00+00:00",
+        )
+        conn.commit()
+
+    with sqlite3.connect(weather_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE wu_daily (station TEXT, city TEXT, date TEXT, max_temp REAL, units TEXT, n_obs INTEGER, fetched_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO station_obs_hourly VALUES ('KLGA', '2026-05-02T15:00:00+00:00', 66.0, 18.9, 'metar')"
+        )
+        conn.execute(
+            "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', '2026-05-02', 70.0, 'e', 24, '2026-05-03T08:00:00+00:00')"
+        )
+
+    with sqlite3.connect(market_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE market_snapshots (fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT, yes_price REAL, no_price REAL)"
+        )
+        conn.execute(
+            "INSERT INTO market_snapshots VALUES ('2026-05-02T15:30:00+00:00', 'NYC', '2026-05-02', '64-65', 0.03, 0.97)"
+        )
+
+    rows = run_wallet_benchmark_replay(wallet_db, weather_db, market_db, lookback_days=30)
+
+    assert rows[0]["candidate_class"] == "d0_dead_bucket_no"
+    assert rows[0]["strategy_variant"] == "wallet_plus_running_max"
+    assert rows[0]["win"] is True
+    assert rows[0]["gross_profit"] == 30.0
+
+
 def test_main_smokes_input_dbs_and_writes_reports(tmp_path, capsys):
     wallet_db = tmp_path / "wallet.db"
     weather_db = tmp_path / "weather.db"
     market_db = tmp_path / "market.db"
     output_dir = tmp_path / "reports"
-    for db_path in (wallet_db, weather_db, market_db):
+    with connect_intel_db(wallet_db) as conn:
+        init_intel_db(conn)
+    for db_path in (weather_db, market_db):
         sqlite3.connect(db_path).close()
 
     result = backtest.main(
