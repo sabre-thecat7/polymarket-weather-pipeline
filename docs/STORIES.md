@@ -500,7 +500,7 @@ Validation:
 
 ---
 
-### D0N: D-0 Running-Max Nowcast Research
+## D0N: D-0 Running-Max Nowcast Research
 
 Research-only. D-0 BUYs remain blocked. The strategy is weather-first running-max / nowcast selection; `wallet_594e` is used only as external evidence, timing reference, and benchmark.
 
