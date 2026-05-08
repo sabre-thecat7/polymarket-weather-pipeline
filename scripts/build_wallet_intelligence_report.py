@@ -4,10 +4,17 @@ import argparse
 import json
 import sqlite3
 from collections import defaultdict
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from wallet_analytics.d0_nowcast import parse_bucket_bounds, score_candidate
+from wallet_analytics.d0_replay import (
+    connect_readonly_sqlite,
+    load_market_quote_at,
+    load_running_max_at,
+)
 from wallet_analytics.intelligence import DEFAULT_INTEL_DB_PATH
 
 HIGH_CONF_PRICE = 0.95
@@ -294,11 +301,85 @@ def _consensus_watch(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )[:25]
 
 
+def _d0_nowcast_watchlist(
+    rows: list[dict[str, Any]],
+    weather_db_path: Path | None,
+    market_db_path: Path | None,
+) -> list[dict[str, Any]]:
+    if weather_db_path is None or market_db_path is None:
+        return []
+
+    watch: list[dict[str, Any]] = []
+    with (
+        connect_readonly_sqlite(weather_db_path) as weather_conn,
+        connect_readonly_sqlite(market_db_path) as market_conn,
+    ):
+        for row in rows:
+            replay_ts = row.get("time")
+            if row.get("lead_label") != "D-0" or not replay_ts:
+                continue
+
+            city = str(row.get("city") or "")
+            market_date = str(row.get("market_date") or "")
+            bucket = str(row.get("bucket") or "")
+            side = str(row.get("side") or "")
+            try:
+                bounds = parse_bucket_bounds(bucket, city)
+            except ValueError:
+                continue
+
+            observed = load_running_max_at(
+                weather_conn,
+                city=city,
+                market_date=market_date,
+                as_of_ts=str(replay_ts),
+            )
+            quote = load_market_quote_at(
+                market_conn,
+                city=city,
+                market_date=market_date,
+                bucket=bucket,
+                side=side,
+                as_of_ts=str(replay_ts),
+            )
+            if observed is None or quote is None:
+                continue
+
+            wallet_label = str(row.get("wallet_label") or "")
+            wallet_participation = "concurrent" if wallet_label == "wallet_594e" else "other_wallet"
+            score = score_candidate(
+                city=city,
+                market_date=market_date,
+                bucket=bucket,
+                side=side,
+                bounds=bounds,
+                observed_running_max=observed.observed_running_max,
+                observed_max_source=observed.observed_max_source or "unknown",
+                observed_max_age_min=observed.observed_max_age_min,
+                remaining_cross_prob=0.0,
+                entry_price=quote.entry_price,
+                replay_ts=str(replay_ts),
+                wallet_participation=wallet_participation,
+            )
+            item = asdict(score)
+            item["wallet"] = wallet_label
+            item["notional"] = round(_to_float(row.get("notional")), 2)
+            watch.append(item)
+
+    return sorted(
+        watch,
+        key=lambda item: (item["decision_label"] != "pre-lock candidate", -item["notional"]),
+    )
+
+
 def build_report_payload(
     db_path: Path = DEFAULT_INTEL_DB_PATH,
     *,
     lookback_days: int = 7,
     as_of: datetime | None = None,
+    include_d0_nowcast: bool = False,
+    weather_db_path: Path | None = None,
+    market_db_path: Path | None = None,
 ) -> dict[str, Any]:
     rows, window = load_trade_rows(db_path, lookback_days=lookback_days, as_of=as_of)
     total_notional = round(sum(row["notional"] for row in rows), 2)
@@ -335,6 +416,11 @@ def build_report_payload(
         "cheap_yes_convex_watch": _cluster_rows(cheap_yes_rows)[:25],
         "consensus_confirm_watch": _consensus_watch(rows),
         "model_gap_watch": _alignment_summary(db_path, window["cutoff_time"])["top_gaps"],
+        "d0_nowcast_watchlist": (
+            _d0_nowcast_watchlist(rows, weather_db_path, market_db_path)
+            if include_d0_nowcast
+            else []
+        ),
     }
     alignment = _alignment_summary(db_path, window["cutoff_time"])
 
@@ -342,6 +428,7 @@ def build_report_payload(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "db_path": str(db_path),
         "lookback_days": lookback_days,
+        "include_d0_nowcast": include_d0_nowcast,
         "window": window,
         "summary": {
             "trades": len(rows),
@@ -434,6 +521,9 @@ def render_markdown(payload: dict[str, Any]) -> str:
     threshold = watchlists["high_conf_threshold_watch"]
     late_no = watchlists["late_d0_no_watch"]
     cheap_yes = watchlists["cheap_yes_convex_watch"]
+    d0_nowcast = (
+        watchlists.get("d0_nowcast_watchlist") if payload.get("include_d0_nowcast") else None
+    )
     lines = [
         f"# Wallet Intelligence Daily Report - {payload['generated_at'][:10]}",
         "",
@@ -533,6 +623,36 @@ def render_markdown(payload: dict[str, Any]) -> str:
         or [["none", "n/a", "$0.00", "n/a", "n/a", "n/a"]],
     )
 
+    if d0_nowcast is not None:
+        lines.extend(["", "## D-0 Running-Max Nowcast", ""])
+        _append_table(
+            lines,
+            [
+                "Candidate",
+                "Class",
+                "Decision",
+                "Running Max",
+                "Entry",
+                "Yield",
+                "Wallet",
+                "Notional",
+            ],
+            [
+                [
+                    f"{row['city']} {row['market_date']} {row['bucket']} {row['side']}",
+                    row["candidate_class"],
+                    row["decision_label"],
+                    row["observed_running_max"],
+                    row["entry_price"],
+                    row["market_yield"],
+                    row["wallet_participation"],
+                    _fmt_money(row["notional"]),
+                ]
+                for row in d0_nowcast[:10]
+            ]
+            or [["none", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", "$0.00"]],
+        )
+
     lines.extend(["", "## Watchlist Actions", ""])
     _append_table(
         lines,
@@ -609,6 +729,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lookback-days", type=int, default=7)
     parser.add_argument("--output-dir", default="reports")
     parser.add_argument("--no-write", action="store_true")
+    parser.add_argument("--include-d0-nowcast", action="store_true")
+    parser.add_argument("--weather-db-path")
+    parser.add_argument("--market-db-path")
     parser.add_argument(
         "--json", action="store_true", help="Print JSON payload instead of markdown."
     )
@@ -617,7 +740,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    payload = build_report_payload(Path(args.db_path), lookback_days=args.lookback_days)
+    payload = build_report_payload(
+        Path(args.db_path),
+        lookback_days=args.lookback_days,
+        include_d0_nowcast=args.include_d0_nowcast,
+        weather_db_path=Path(args.weather_db_path) if args.weather_db_path else None,
+        market_db_path=Path(args.market_db_path) if args.market_db_path else None,
+    )
     if not args.no_write:
         payload["outputs"] = write_outputs(payload, Path(args.output_dir))
     if args.json:
