@@ -226,6 +226,7 @@ Fail criteria:
 | 2026-05-08 | Added regression, smoke, and E2E proof requirements to the D-0 implementation plan. | D-0 nowcast research is not complete until pure tests, report smoke, backtest smoke, and temp-DB E2E all pass. |
 | 2026-05-08 | Added gated LIVE readiness, observability, and recurring analytics requirements. | D-0 nowcast can only move toward LIVE through research replay, daily shadow, paper-trade shadow, explicit approval, and a separate tiny-canary implementation plan. |
 | 2026-05-08 | Tightened D-0 readiness gates with numeric replay and alert thresholds. | Require minimum settled evidence, PF/ROI thresholds, slice coverage, loser-cluster limits, source freshness, coverage, candidate-count, and shadow/replay performance alert bounds before any promotion discussion. |
+| 2026-05-08 | Tightened daily shadow and paper-trade shadow promotion gates. | Daily shadow now requires 10 active market-days, dated `reports/` artifacts, complete D-0 fields, and zero stale-source critical alerts; paper shadow now requires 10 active market-days, 20 paper candidates/fills, executable snapshots, PF/ROI floors, and loss-cluster control. |
 
 ## Non-Goals
 

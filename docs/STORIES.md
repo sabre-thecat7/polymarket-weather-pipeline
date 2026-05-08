@@ -519,8 +519,8 @@ No D-0 nowcast output can route live orders from this research plan. Movement to
 | Gate | Required Evidence | Result |
 |---|---|---|
 | Research-only replay passed | No-lookahead replay covers at least 30 settled weather-first replay candidates or 20 market-days, whichever takes longer; PF >= 1.25 and ROI is positive after conservative fees/slippage assumptions; required slices include city, source tier, local hour band, bucket state, and price band; no single loser cluster by city/source tier/bucket state explains >35% of gross losses without documented mitigation; max modeled drawdown/loss is reviewed before promotion | Eligible for daily shadow reporting only |
-| Daily shadow report with no routing | Daily report runs for unresolved D-0 candidates, source age, coverage, executable quotes, and resolved follow-up without OMS/risk/CLOB writes | Eligible for paper-trade shadow design |
-| Paper-trade shadow using executable book snapshots only | Paper fills use contemporaneous executable BBO/depth snapshots, never hindsight wallet fill prices or midpoint assumptions | Eligible for promotion review |
+| Daily shadow report with no routing | Daily shadow runs for at least 10 active market-days; produces dated artifacts under `reports/`; includes unresolved D-0 candidates, source age, coverage, executable quotes, and resolved follow-up without OMS/risk/CLOB writes; has no missing required D-0 fields and zero stale-source critical alerts | Eligible for paper-trade shadow design |
+| Paper-trade shadow using executable book snapshots only | Paper-trade shadow runs for at least 10 active market-days and at least 20 paper candidates/fills; paper fills use contemporaneous executable BBO/depth snapshots only, never hindsight wallet fill prices or midpoint assumptions; produces dated artifacts under `reports/`; keeps PF >= 1.0 and ROI >= 0 after conservative fees/slippage; has no unmitigated loss cluster above 35% | Eligible for promotion review |
 | Explicit human approval to draft LIVE canary | Operator approves the evidence package and confirms D-0 live BUYs remain blocked until a separate implementation plan exists | Eligible to write a tiny-canary plan |
 | Separate tiny-canary implementation plan before any live routing | New plan defines scope, kill switches, sizing, OMS/risk checks, monitoring, rollback, and verification | Only then can live-routing code be considered |
 
@@ -532,7 +532,7 @@ No D-0 nowcast output can route live orders from this research plan. Movement to
 | Source coverage by city/source tier | Missing WU or fallback coverage can bias replay and shadow reports toward easy markets | Alert if any active city/source tier has coverage below 80% during market-local 14:00-20:00 |
 | WU probe failure and sanitized error class counts | Repeated failures can hide source outages, quota issues, or station mapping problems | Alert if WU sanitized error class count is >3 per station/day or on any auth/quota error |
 | Candidate count by bucket state/confidence | Sudden drops or spikes may mean parser, market-loader, or source-quality regressions | Alert if candidate count changes >3x day over day or drops to zero during an active market window |
-| Replay and shadow PF/ROI/miss/loss clusters | Promotion decisions need drift checks, not only headline winners | Alert if shadow/replay PF is below 1.0, ROI is below 0, or miss/loss cluster share >35% over the latest rolling window |
+| Replay and shadow PF/ROI/miss/loss clusters | Promotion decisions need drift checks, not only headline winners | Alert if shadow/replay PF is below 1.0, ROI is below 0, or miss/loss cluster share >35% over the latest 20 settled candidates or 10 active market-days, whichever takes longer |
 
 Regression:
 

@@ -187,7 +187,7 @@ Goal: rank same-day tail candidates by expected value, not by wallet copy alone.
 | Model context | OLS/XGB exact bucket, adjacent buckets, side edge, calibrated probability, and missingness reason | Separate model-supported trades from model gaps worth feature work |
 | Resolved replay | No-lookahead replay at candidate timestamp, WU final high, hold-to-settlement P&L, PF, ROI, WR, and loser clusters | Choose candidate rules only after decision-grade sample; otherwise label insufficient data |
 
-Minimum D-0 research output: a daily table of unresolved candidates with city/local date/bucket/side, bucket meaning, running max, observation source and age, remaining-day crossing probability, price/depth, wallet trigger, model support, EV, expected yield, tail-loss flag, and recommended research action.
+Minimum D-0 research output: a daily table of unresolved candidates with city/local date/bucket/side, bucket meaning, running max, observation source and age, remaining-day crossing probability, price/depth, wallet benchmark timing, model support, EV, expected yield, tail-loss flag, and recommended research action.
 
 ### D-0 Running-Max Nowcast Recurring Analytics
 
