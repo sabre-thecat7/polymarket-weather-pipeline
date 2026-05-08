@@ -317,7 +317,7 @@ Scope this rule to `wallet_594e` only. Do not mix in `original_friend` or `walle
 
 | Score Input | Points | Meaning |
 |---|---:|---|
-| wallet_594e D-0 NO trigger | +2 | Wallet took the target action. |
+| wallet_594e D-0 NO benchmark timing | +2 | Wallet timing matches the target action, as benchmark evidence only. |
 | Running max makes bucket impossible | +5 | Strongest weather support. |
 | Running max makes bucket nearly dead | +3 | Good but not guaranteed. |
 | No running-max support | -5 | Do not copy without weather support. |
@@ -334,7 +334,7 @@ Scope this rule to `wallet_594e` only. Do not mix in `original_friend` or `walle
 
 | Shadow Sleeve | Question | Daily Metric |
 |---|---|---|
-| Wallet-triggered only | Does copying wallet_594e's D-0 NO pattern still work? | PF, ROI, win rate, loser clusters. |
+| Wallet benchmark timing only | Does benchmarking against wallet_594e D-0 timing while preserving a weather-first strategy still show edge? | PF, ROI, win rate, loser clusters. |
 | Running-max only | Can running max find the same dead buckets without wallet flow? | Overlap with wallet trades and standalone PF. |
 | Wallet + running max | Does the wallet improve timing/selectivity? | PF lift versus running-max only. |
 | Wallet + model context | Do exact/adjacent OLS/XGB checks filter losers? | PF lift and rejected-loser count. |
