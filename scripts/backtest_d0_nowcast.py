@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import asdict
@@ -134,9 +133,8 @@ def run_wallet_benchmark_replay(
                 if not all((city, market_date, bucket, side, replay_ts)):
                     continue
 
-                price = _to_float_or_none(row.get("price"))
                 notional = _to_float_or_none(row.get("notional"))
-                if price is None or notional is None or price == 0:
+                if notional is None:
                     continue
 
                 bounds = parse_bucket_bounds(bucket, city=city)
@@ -177,11 +175,13 @@ def run_wallet_benchmark_replay(
                     replay_ts=replay_ts,
                     wallet_participation="concurrent",
                 )
-                shares = notional / price
+                if quote.entry_price <= 0:
+                    continue
+                shares = notional / quote.entry_price
                 results.append(
                     scored_trade_result(score, bounds=bounds, final_max=final_max, shares=shares)
                 )
-            except (KeyError, ValueError, TypeError, sqlite3.Error):
+            except (KeyError, ValueError, TypeError):
                 continue
 
     return results
