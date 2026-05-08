@@ -69,6 +69,29 @@ def test_load_running_max_at_uses_only_observations_before_as_of():
     assert state.n_obs == 2
 
 
+def test_load_running_max_at_uses_source_from_max_observation_not_latest():
+    conn = _weather_db()
+    conn.execute("DELETE FROM station_obs_hourly")
+    conn.executemany(
+        "INSERT INTO station_obs_hourly VALUES (?, ?, ?, ?, ?)",
+        [
+            ("KLGA", "2026-05-02T19:00:00+00:00", 70.0, 21.1, "iem_asos"),
+            ("KLGA", "2026-05-02T20:00:00+00:00", 66.0, 18.9, "metar"),
+        ],
+    )
+
+    state = load_running_max_at(
+        conn,
+        city="NYC",
+        market_date="2026-05-02",
+        as_of_ts="2026-05-02T20:30:00+00:00",
+    )
+
+    assert state.observed_running_max == 70.0
+    assert state.observed_max_source == "iem_asos"
+    assert state.latest_obs_utc == "2026-05-02T20:00:00+00:00"
+
+
 def test_load_market_quote_at_uses_latest_snapshot_before_as_of():
     quote = load_market_quote_at(
         _market_db(),

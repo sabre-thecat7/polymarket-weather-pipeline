@@ -103,15 +103,15 @@ def load_running_max_at(
     if not observations:
         return None
 
-    latest_obs_utc, _, latest_source = max(observations, key=lambda item: item[0])
-    running_max = max(temp for _, temp, _ in observations)
+    latest_obs_utc, _, _ = max(observations, key=lambda item: item[0])
+    _, running_max, max_source = max(observations, key=lambda item: item[1])
     age_min = round((as_of_utc - latest_obs_utc).total_seconds() / 60.0, 1)
 
     return ObservedState(
         city=city,
         market_date=market_date,
         observed_running_max=running_max,
-        observed_max_source=latest_source,
+        observed_max_source=max_source,
         latest_obs_utc=latest_obs_utc.isoformat(),
         observed_max_age_min=age_min,
         n_obs=len(observations),
