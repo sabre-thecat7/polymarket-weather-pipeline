@@ -59,7 +59,7 @@ def test_aggregate_results_reports_pf_roi_and_slices():
     assert summary["by_strategy_variant"][0]["strategy_variant"] == "running_max_only"
 
 
-def test_main_smokes_input_dbs_and_writes_reports(tmp_path):
+def test_main_smokes_input_dbs_and_writes_reports(tmp_path, capsys):
     wallet_db = tmp_path / "wallet.db"
     weather_db = tmp_path / "weather.db"
     market_db = tmp_path / "market.db"
@@ -83,9 +83,12 @@ def test_main_smokes_input_dbs_and_writes_reports(tmp_path):
     assert result == 0
     assert (output_dir / "d0_running_max_nowcast_backtest.json").exists()
     assert (output_dir / "d0_running_max_nowcast_backtest.md").exists()
+    stdout = capsys.readouterr().out
+    assert "d0_running_max_nowcast_backtest.json" in stdout
+    assert "d0_running_max_nowcast_backtest.md" in stdout
 
 
-def test_main_missing_wallet_db_raises_before_writing_reports(tmp_path):
+def test_main_missing_wallet_db_raises_before_writing_reports(tmp_path, capsys):
     wallet_db = tmp_path / "missing-wallet.db"
     weather_db = tmp_path / "weather.db"
     market_db = tmp_path / "market.db"
@@ -109,6 +112,7 @@ def test_main_missing_wallet_db_raises_before_writing_reports(tmp_path):
 
     assert not (output_dir / "d0_running_max_nowcast_backtest.json").exists()
     assert not (output_dir / "d0_running_max_nowcast_backtest.md").exists()
+    assert capsys.readouterr().out == ""
 
 
 def test_smoke_readonly_closes_connection(monkeypatch, tmp_path):
