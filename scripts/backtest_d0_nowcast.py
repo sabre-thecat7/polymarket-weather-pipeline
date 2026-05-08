@@ -19,6 +19,7 @@ from wallet_analytics.d0_nowcast import (
     settlement_result,
 )
 from wallet_analytics.d0_replay import (
+    _short_bucket,
     connect_readonly_sqlite,
     load_market_quote_at,
     load_running_max_at,
@@ -195,7 +196,7 @@ def generate_weather_first_candidates(
     market_date: str,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    emitted: set[tuple[str, str]] = set()
+    emitted: set[tuple[str, float, float, str]] = set()
 
     with (
         closing(connect_readonly_sqlite(Path(weather_db_path))) as weather_conn,
@@ -215,13 +216,13 @@ def generate_weather_first_candidates(
             bucket = str(snap["bucket_label"])
             replay_ts = str(snap["fetch_ts"])
             for side in ("YES", "NO"):
-                candidate_key = (bucket, side)
-                if candidate_key in emitted:
+                try:
+                    bounds = parse_bucket_bounds(_short_bucket(bucket), city=city)
+                except ValueError:
                     continue
 
-                try:
-                    bounds = parse_bucket_bounds(bucket, city=city)
-                except ValueError:
+                candidate_key = (bounds.shape, bounds.lo, bounds.hi, side)
+                if candidate_key in emitted:
                     continue
 
                 observed = load_running_max_at(
@@ -244,6 +245,8 @@ def generate_weather_first_candidates(
                     market_date=market_date,
                 )
                 if observed is None or quote is None or final_max is None:
+                    continue
+                if not math.isfinite(quote.entry_price) or quote.entry_price <= 0:
                     continue
 
                 score = score_candidate(

@@ -159,6 +159,94 @@ def test_generate_weather_first_candidates_does_not_require_wallet(tmp_path):
     assert "wallet_label" not in rows[0]
 
 
+def test_generate_weather_first_candidates_dedupes_logical_bucket_labels(tmp_path):
+    weather_db = tmp_path / "weather.sqlite"
+    market_db = tmp_path / "market.sqlite"
+    full_label = "Will the high temperature in NYC be between 64-65F on May 2?"
+
+    with sqlite3.connect(weather_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE wu_daily (station TEXT, city TEXT, date TEXT, max_temp REAL, units TEXT, n_obs INTEGER, fetched_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO station_obs_hourly VALUES ('KLGA', '2026-05-02T15:00:00+00:00', 66.0, 18.9, 'metar')"
+        )
+        conn.execute(
+            "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', '2026-05-02', 70.0, 'e', 24, '2026-05-03T08:00:00+00:00')"
+        )
+
+    with sqlite3.connect(market_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE market_snapshots (fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT, yes_price REAL, no_price REAL)"
+        )
+        conn.execute(
+            "INSERT INTO market_snapshots VALUES ('2026-05-02T15:30:00+00:00', 'NYC', '2026-05-02', ?, 0.03, 0.97)",
+            [full_label],
+        )
+        conn.execute(
+            "INSERT INTO market_snapshots VALUES ('2026-05-02T15:31:00+00:00', 'NYC', '2026-05-02', '64-65', 0.04, 0.96)"
+        )
+
+    rows = generate_weather_first_candidates(
+        weather_db, market_db, city="NYC", market_date="2026-05-02"
+    )
+    no_rows = [
+        row for row in rows if row["side"] == "NO" and row["candidate_class"] == "d0_dead_bucket_no"
+    ]
+
+    assert len(no_rows) == 1
+    assert no_rows[0]["bucket"] == full_label
+    assert no_rows[0]["entry_price"] == 0.97
+
+
+def test_generate_weather_first_candidates_skips_invalid_entry_price(tmp_path):
+    weather_db = tmp_path / "weather.sqlite"
+    market_db = tmp_path / "market.sqlite"
+
+    with sqlite3.connect(weather_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE wu_daily (station TEXT, city TEXT, date TEXT, max_temp REAL, units TEXT, n_obs INTEGER, fetched_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO station_obs_hourly VALUES ('KLGA', '2026-05-02T15:00:00+00:00', 66.0, 18.9, 'metar')"
+        )
+        conn.execute(
+            "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', '2026-05-02', 70.0, 'e', 24, '2026-05-03T08:00:00+00:00')"
+        )
+
+    with sqlite3.connect(market_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE market_snapshots (fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT, yes_price REAL, no_price REAL)"
+        )
+        conn.execute(
+            "INSERT INTO market_snapshots VALUES ('2026-05-02T15:30:00+00:00', 'NYC', '2026-05-02', '64-65', 1.0, 0.0)"
+        )
+        conn.execute(
+            "INSERT INTO market_snapshots VALUES ('2026-05-02T15:31:00+00:00', 'NYC', '2026-05-02', '64-65', 0.03, 0.97)"
+        )
+
+    rows = generate_weather_first_candidates(
+        weather_db, market_db, city="NYC", market_date="2026-05-02"
+    )
+    no_rows = [
+        row for row in rows if row["side"] == "NO" and row["candidate_class"] == "d0_dead_bucket_no"
+    ]
+
+    assert len(no_rows) == 1
+    assert no_rows[0]["entry_price"] == 0.97
+    assert no_rows[0]["replay_ts"] == "2026-05-02T15:31:00+00:00"
+
+
 def test_run_wallet_benchmark_replay_sizes_exposure_at_replay_quote(tmp_path):
     wallet_db = tmp_path / "wallet.sqlite"
     weather_db = tmp_path / "weather.sqlite"
