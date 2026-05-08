@@ -512,6 +512,28 @@ Research-only. D-0 BUYs remain blocked. The strategy is weather-first running-ma
 | D0N-4 Wallet report nowcast section | Planned | Daily wallet report can include D-0 running-max evidence without requiring wallet participation |
 | D0N-5 Weather-first backtest | Planned | Backtest CLI reports PF, ROI, yield, max loss, and wallet participation slices |
 
+### D0N LIVE Readiness Ladder
+
+No D-0 nowcast output can route live orders from this research plan. Movement toward LIVE must pass each gate in order.
+
+| Gate | Required Evidence | Result |
+|---|---|---|
+| Research-only replay passed | No-lookahead replay shows stable PF, ROI, miss rate, max loss, and loser clusters across weather-first candidates and wallet benchmark labels | Eligible for daily shadow reporting only |
+| Daily shadow report with no routing | Daily report runs for unresolved D-0 candidates, source age, coverage, executable quotes, and resolved follow-up without OMS/risk/CLOB writes | Eligible for paper-trade shadow design |
+| Paper-trade shadow using executable book snapshots only | Paper fills use contemporaneous executable BBO/depth snapshots, never hindsight wallet fill prices or midpoint assumptions | Eligible for promotion review |
+| Explicit human approval to draft LIVE canary | Operator approves the evidence package and confirms D-0 live BUYs remain blocked until a separate implementation plan exists | Eligible to write a tiny-canary plan |
+| Separate tiny-canary implementation plan before any live routing | New plan defines scope, kill switches, sizing, OMS/risk checks, monitoring, rollback, and verification | Only then can live-routing code be considered |
+
+### Observability
+
+| Metric / Monitor | Why | Alert Threshold |
+|---|---|---|
+| `d0_nowcast_source_age_p95_min` | Stale observations can make a dead bucket look safer than it is | Alert if p95 source age exceeds 75 minutes for hourly feeds or 30 minutes for 30-minute feeds during active local market hours |
+| Source coverage by city/source tier | Missing WU or fallback coverage can bias replay and shadow reports toward easy markets | Alert if any live-watch city lacks a primary or approved fallback source for the city-local D-0 date |
+| WU probe failure and sanitized error class counts | Repeated failures can hide source outages, quota issues, or station mapping problems | Alert on a sharp daily increase by error class or any repeated city-level hard failure |
+| Candidate count by bucket state/confidence | Sudden drops or spikes may mean parser, market-loader, or source-quality regressions | Alert on unexplained day-over-day changes in dead, nearly dead, live, and low-confidence buckets |
+| Replay and shadow PF/ROI/miss/loss clusters | Promotion decisions need drift checks, not only headline winners | Alert on sharp performance drift, new clustered misses, or loss clusters that erase recent expected yield |
+
 Regression:
 
 ```bash

@@ -189,6 +189,18 @@ Goal: rank same-day tail candidates by expected value, not by wallet copy alone.
 
 Minimum D-0 research output: a daily table of unresolved candidates with city/local date/bucket/side, bucket meaning, running max, observation source and age, remaining-day crossing probability, price/depth, wallet trigger, model support, EV, expected yield, tail-loss flag, and recommended research action.
 
+### D-0 Running-Max Nowcast Recurring Analytics
+
+This is our weather-first D-0 strategy. `wallet_594e` and watched-wallet timing are benchmark evidence: they help label when the market noticed a bucket elimination or tail lock, but they are not the trigger and this is not a copy strategy.
+
+| Cadence | What | Why | How |
+|---|---|---|---|
+| Daily | Shadow report | Track unresolved weather-first D-0 candidates before any routing discussion | Report running max, source age, coverage, executable quote/depth, bucket state, confidence, wallet benchmark overlap, and later resolved PF/ROI/miss/loss clusters |
+| Weekly | Source coverage and staleness audit | Confirm WU and fallback sources are reliable enough for same-day evidence | Review city/source-tier coverage, `d0_nowcast_source_age_p95_min`, missing city-local dates, WU probe failures, and sanitized error classes |
+| Weekly | Replay new 594e and watched-wallet D-0 trades as benchmark labels | Use public wallet timing as evidence of market recognition, not as the strategy | Re-run new wallet D-0 trades against replay-time running max, book snapshots, source age, bucket state, and settlement outcome |
+| Weekly | Weather-first candidate replay independent of wallet actions | Prove the strategy can find D-0 candidates without wallet participation | Replay all eligible running-max / nowcast candidates from observation and market snapshots, then compare wallet overlap as a separate field |
+| Monthly | Promotion review before any canary | Prevent shadow research from drifting into live routing | Review replay, daily shadow, paper-trade shadow, observability alerts, loss clusters, and only then decide whether to request a separate tiny-canary implementation plan |
+
 ### Cheap YES Convexity Investigation Requirements
 
 Goal: test the lotto thesis with price, edge, and sizing, using public position P&L as the profitability source and sidecar trades as the timing/source clue.
