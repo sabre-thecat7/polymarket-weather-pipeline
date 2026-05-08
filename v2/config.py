@@ -287,16 +287,21 @@ V2_NO_EMPTY_BOOK_PASSIVE_REJECT_REASON = "no_empty_book_passive_cap"
 _live_cities_env = os.environ.get("V2_LIVE_CITIES", "")
 
 _DEFAULT_D1_NO_LIVE_ALLOCATIONS = {
-    "Karachi": 0.14,
-    "Seattle": 0.13,
-    "Paris": 0.12,
-    "San Francisco": 0.11,
-    "Miami": 0.10,
-    "Shenzhen": 0.10,
-    "Madrid": 0.09,
-    "Toronto": 0.08,
-    "Tokyo": 0.07,
+    "Karachi": 0.11,
+    "Seattle": 0.10,
+    "Paris": 0.09,
+    "San Francisco": 0.08,
+    "Miami": 0.08,
+    "Shenzhen": 0.07,
+    "Madrid": 0.07,
+    "Toronto": 0.06,
+    "Tokyo": 0.06,
     "Warsaw": 0.06,
+    "Shanghai": 0.05,
+    "Mexico City": 0.05,
+    "NYC": 0.04,
+    "Istanbul": 0.04,
+    "Houston": 0.04,
 }
 _DEFAULT_D2_NO_LIVE_ALLOCATIONS = {
     "Istanbul": 0.15,

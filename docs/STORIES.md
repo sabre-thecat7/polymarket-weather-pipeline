@@ -240,16 +240,16 @@ Validation:
 
 ---
 
-# Phase: D1/D2 NO Live Top-10 Rollout
+# Phase: D1/D2 NO Live Roster Rollout
 Mode: story
 Started: 2026-04-30
 Last updated: 2026-05-07
-Status: deployed; first post-restart rollout watch passed with known Story 23 warning. May 1 follow-up restored D1/D2 routing for rolling live lead hours after a restart exposed exact-hour gating. May 7 follow-up rebalanced the default D1 and D2 sleeves from the post-May 5 tightened NO-only analytics. This phase promotes the D2 NO sleeve live immediately, without a shadow-only phase, and replaces the prior single D1 roster with lead-specific D1 top-10 and D2 top-10 live rosters.
+Status: deployed; first post-restart rollout watch passed with known Story 23 warning. May 1 follow-up restored D1/D2 routing for rolling live lead hours after a restart exposed exact-hour gating. May 7 follow-up rebalanced the default D1 and D2 sleeves from the post-May 5 tightened NO-only analytics, then expanded D1 to a live-ready top-15 to improve utilization while keeping D2 at top-10 because the same replay showed D2 expansion would reduce PF/P&L. This phase promotes the D2 NO sleeve live immediately, without a shadow-only phase, and replaces the prior single D1 roster with lead-specific D1 and D2 live rosters.
 
 Strategy summary:
 - New live BUYs remain NO-only.
 - D1 live policy covers rolling `lead_hours` from `12..24`; D2 covers `25..48`; D0 remains blocked.
-- D1 top-10 live cities: Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, Warsaw.
+- D1 top-15 live cities: Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, Warsaw, Shanghai, Mexico City, NYC, Istanbul, Houston.
 - D2 top-10 live cities: Istanbul, Warsaw, Hong Kong, Busan, Chengdu, Moscow, Austin, Helsinki, Wuhan, Buenos Aires.
 - D2 live is enabled now through `V2_D2_LIVE_ENABLED=true` by default and `V2_LIVE_MAX_LEAD_HOURS=48`.
 - D1/D2 NO live budget cap is `$2,200` total, split `$1,100` D1 and `$1,100` D2.
@@ -259,22 +259,23 @@ Risk posture:
 - Aggressive deployment is accepted by the operator, but it remains bounded by live bankroll, portfolio exposure, risk gate, lead-specific city rosters, and D1/D2 sleeve budgets.
 - D1 sleeve budget target: 50% of the D1/D2 NO cap, `$1,100`.
 - D2 sleeve budget target: 50% of the D1/D2 NO cap, `$1,100`.
-- Top-15 expansion stays out of this launch and requires the two-week success criteria to pass.
+- D1 top-15 expansion is live-ready and keeps probation cities out of the default roster; D2 expansion stays out because the May 7 replay showed top-15/top-20 D2 would add losing cities.
+- Recurring city shuffle reviews use the May 5 tightened-gates replay window as the baseline until the next explicit NO-policy epoch.
 
 ---
 
-## Story D12-1: Promote D2 NO Live With D1/D2 Top-10 Rosters
+## Story D12-1: Promote D2 NO Live With Lead-Specific Rosters
 Status: deployed; first post-restart rollout watch passed
 
-As the operator, I want D2 NO signals live immediately for the D2 top-10 cities while D1 runs its own top-10 roster so that live capital targets the strongest post-epoch NO sleeves instead of the old single D1 city set.
+As the operator, I want D2 NO signals live immediately for the D2 top-10 cities while D1 runs its own reviewed roster so that live capital targets the strongest post-epoch NO sleeves instead of the old single D1 city set.
 
 Acceptance criteria:
-- [x] `v2/config.py` defines separate D1 and D2 top-10 NO live rosters and allocations.
+- [x] `v2/config.py` defines separate D1 and D2 reviewed NO live rosters and allocations.
 - [x] D2 live is enabled by default for this rollout; no D2 shadow-only phase is required.
 - [x] `V2_LIVE_CITIES` defaults to the union of the D1 and D2 rosters for defense-in-depth.
 - [x] `V2_LIVE_MAX_LEAD_HOURS` defaults to 48 while D0 remains blocked by OMS policy.
 - [x] D1/D2 NO live budget is capped at `$2,200`, split `$1,100` D1 and `$1,100` D2.
-- [x] D1 live BUYs are accepted only for D1 top-10 NO policy, with the existing OLS/XGB confirmation and D1 `70-85c` NO block preserved.
+- [x] D1 live BUYs are accepted only for D1 reviewed NO policy, with the existing OLS/XGB confirmation and D1 `70-85c` NO block preserved.
 - [x] D2 live BUYs are accepted only for D2 top-10 NO policy when D2 live is enabled.
 - [x] YES BUYs, D0 BUYs, off-roster D1/D2 BUYs, unsupported sources, weak edges, and blocked bands produce auditable reject reasons.
 - [x] Same-key D1/D2 duplicate exposure is blocked or reported as a same-key cap hit.

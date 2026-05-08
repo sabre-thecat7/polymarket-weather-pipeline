@@ -33,8 +33,8 @@ def evaluate_success(summary: dict[str, Any]) -> dict[str, Any]:
             "detail": f"enabled={v2cfg.V2_D2_LIVE_ENABLED}, max_lead={v2cfg.V2_LIVE_MAX_LEAD_HOURS}",
         },
         {
-            "name": "top10_rosters_present",
-            "passed": len(v2cfg.V2_D1_NO_LIVE_CITIES) == 10
+            "name": "reviewed_rosters_present",
+            "passed": len(v2cfg.V2_D1_NO_LIVE_CITIES) == 15
             and len(v2cfg.V2_D2_NO_LIVE_CITIES) == 10,
             "detail": f"D1={len(v2cfg.V2_D1_NO_LIVE_CITIES)}, D2={len(v2cfg.V2_D2_NO_LIVE_CITIES)}",
         },

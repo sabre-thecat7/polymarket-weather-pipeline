@@ -19,16 +19,21 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     cfg = _reload_v2_config()
 
     expected_d1 = {
-        "Karachi": 0.14,
-        "Seattle": 0.13,
-        "Paris": 0.12,
-        "San Francisco": 0.11,
-        "Miami": 0.10,
-        "Shenzhen": 0.10,
-        "Madrid": 0.09,
-        "Toronto": 0.08,
-        "Tokyo": 0.07,
+        "Karachi": 0.11,
+        "Seattle": 0.10,
+        "Paris": 0.09,
+        "San Francisco": 0.08,
+        "Miami": 0.08,
+        "Shenzhen": 0.07,
+        "Madrid": 0.07,
+        "Toronto": 0.06,
+        "Tokyo": 0.06,
         "Warsaw": 0.06,
+        "Shanghai": 0.05,
+        "Mexico City": 0.05,
+        "NYC": 0.04,
+        "Istanbul": 0.04,
+        "Houston": 0.04,
     }
     expected_d2 = {
         "Istanbul": 0.15,

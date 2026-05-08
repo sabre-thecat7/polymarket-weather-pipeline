@@ -1,6 +1,6 @@
 # Current TODO
 
-> Last updated: 2026-05-07
+> Last updated: 2026-05-08
 > Scope: current operating queue only. Historical wave backlog was moved to `docs/archive/TODO_LEGACY_2026-04-23.md`.
 > Runtime impact: none.
 
@@ -54,10 +54,10 @@
 | Daily | V2 ops health bundle: health, post-reset gate after any restart, collector freshness, CLOB/live reconcile, wallet drift, and TP SELL chain | `docs/POST_RESTART_RUNBOOK.md`, `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.reconcile_live --fills` |
 | Daily | Live PF and policy telemetry: PF, dry/live gap, reject reasons, same-key cap pressure, TP chain, XGB capped-live counts, and XGB D0/D1/D2 shadow coverage | `scripts.validate_v2_execution`, dashboard ops panels, `scripts.monitor_d1_d2_no_live` |
 | Daily for 2 weeks after NO risk-gate update, then weekly | NO Gate Analytics: D1 vs D2 NO live performance, open NO exposure by lead/band, rejected-by-policy outcome replay, D2 OLS with/without XGB confirmation replay, and XGB shadow coverage/missingness | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports` |
-| Weekly | Simple D1/D2 roster review: current live roster vs all-city candidates, city winners/losers, tier, edge bucket, lead-hour uplift, and resolved-date count | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports`; use the weekly NO Gate Analytics rollup; no separate script needed unless this becomes too manual |
+| Weekly | Simple D1/D2 roster review: use the May 5 tightened-gates window for city shuffles; compare current live roster vs all-city candidates, city winners/losers, tier, edge bucket, lead-hour uplift, and resolved-date count | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports`; use the weekly NO Gate Analytics rollup; no separate script needed unless this becomes too manual |
 | Weekly | NO calibration and XGB promotion review: bucket-hit calibration by price band, XGB disagreement audit, D2 XGB-confirmation promotion decision, and PF >= 1.5 sleeve check | `docs/XGB_RECURRING_ANALYTICS.md`, `docs/PF_1_5_MODEL_ONBOARDING.md`, NO Gate Analytics weekly rollup |
 | During active rollout window | D1/D2 NO live rollout monitor: accepted/rejected D1/D2 BUYs, off-roster/YES/D0 violations, blocked-band violations, same-key groups, exposure by city/lead, reject reasons, and `$2,200` cap usage | `python -m scripts.monitor_d1_d2_no_live --hours 24 --fail-on-violation` |
-| Daily for 2 weeks after D2 live promotion or gate change | D1/D2 rollout success criteria: D2 config on, top-10 roster cardinality, `$2,200` total budget split `$1,100`/`$1,100`, zero policy violations, zero same-key over-cap groups, exposure within cap, reject telemetry present | `python -m scripts.check_d1_d2_success_criteria --hours 24` |
+| Daily for 2 weeks after D2 live promotion or gate change | D1/D2 rollout success criteria: D2 config on, reviewed roster cardinality, `$2,200` total budget split `$1,100`/`$1,100`, zero policy violations, zero same-key over-cap groups, exposure within cap, reject telemetry present | `python -m scripts.check_d1_d2_success_criteria --hours 24` |
 | Each signal cycle during passive pilot | NO empty-book passive pilot: open orders, open notional, fills/cancels, cap usage, stale-order cleanup, and whether zero fired means no qualifying candidate vs. a gated candidate | `python -m scripts.monitor_d1_d2_no_live --hours 24 --fail-on-violation` |
 | Daily for first 7 pilot days, then weekly | Passive pilot recurring analytics: candidate funnel, fill/cancel/timeout mix, realized and unrealized P&L, adverse selection by lead/city/bucket/edge band, and comparison against skipped `algo_skip: empty_book` candidates | Save summary to `reports/no_empty_book_passive_YYYYMMDD.md` until a dedicated report script exists |
 | Weekly | Same-key OLS/XGB recurring artifact | `docs/XGB_RECURRING_ANALYTICS.md` |
@@ -67,15 +67,15 @@
 
 ---
 
-## D1/D2 NO Live Top-10 Rollout
+## D1/D2 NO Live Roster Rollout
 
-Purpose: run the approved aggressive D2+D1 NO strategy live now, using separate lead-specific top-10 city sleeves and explicit monitoring instead of a D2 shadow phase.
+Purpose: run the approved aggressive D2+D1 NO strategy live now, using separate lead-specific reviewed city sleeves and explicit monitoring instead of a D2 shadow phase.
 
 ### Launch Scope
 
 | Sleeve | Lead | Cities | Budget Target | Main Gates |
 |---|---:|---|---:|---|
-| D1 NO | 24h | Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, Warsaw | $1,100 | NO only, D1 roster, OLS needs XGB confirmation, block NO `70-85c` and global `85c+`, min edge 8%; keep sizing conservative until 6+ resolved dates confirm |
+| D1 NO | 24h | Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, Warsaw, Shanghai, Mexico City, NYC, Istanbul, Houston | $1,100 | NO only, D1 roster, OLS needs XGB confirmation, block NO `70-85c` and global `85c+`, min edge 8%; expanded to live-ready top-15 for utilization, keep sizing conservative until 6+ resolved dates confirm |
 | D2 NO | 48h | Istanbul, Warsaw, Hong Kong, Busan, Chengdu, Moscow, Austin, Helsinki, Wuhan, Buenos Aires | $1,100 | NO only, D2 roster, D2 live enabled, min edge 10%, global `85c+` block, optional D2 OLS XGB confirmation defaults off; roster already updated, wait for more settled evidence before more swaps |
 | Passive NO empty-book pilot | 24h/48h | Same D1/D2 rosters | $200 max open pilot notional | NO only, OLS only, empty book, min edge 15%, 25% size, $25/order max, 120s TTL |
 
@@ -87,7 +87,7 @@ Purpose: run the approved aggressive D2+D1 NO strategy live now, using separate 
 | Daily for 2 weeks | `python -m scripts.check_d1_d2_success_criteria --hours 24` | Overall pass is true |
 | Daily ops bundle | `python -m scripts.health_check --post-restart`; `python -m scripts.post_restart_gate --json`; `python -m scripts.validate_v2_execution --hours 24`; `python -m scripts.reconcile_live --fills` | No hard failures; warnings reviewed |
 | Daily for 2 weeks after NRT-1, then weekly | NO Gate Analytics bundle | D1/D2 NO live PF, open MtM, rejected-policy replay, XGB shadow coverage, and D2 XGB-confirmation counterfactual are reviewed |
-| Weekly evidence refresh | NO calibration and D1/D2 replay/report artifact | D1 and D2 top-10 sleeves remain above PF 1.5 before any top-15 expansion, D2 XGB-confirmation promotion, or further roster swaps; no D1 sizing increase until 6+ resolved dates |
+| Weekly evidence refresh | NO calibration and D1/D2 replay/report artifact | D1 expanded top-15 and D2 top-10 sleeves remain above PF 1.5 before any D2 expansion, D2 XGB-confirmation promotion, or further roster swaps; no D1 sizing increase until 6+ resolved dates |
 
 ### Recurring NO Gate Analytics
 
@@ -99,7 +99,7 @@ Purpose: make the new NO risk gates measurable without turning every slice into 
 | Daily until XGB shadow coverage is stable, then weekly | D2 OLS with vs. without XGB confirmation | Routed D2 OLS rows, same-key XGB-confirmed rows, XGB-disagree rows, missing-XGB rows, realized/settled outcome where available | Keep D2 XGB confirmation report-only until it clearly filters losers and preserves enough winners |
 | Daily | Rejected-by-policy outcome replay | `live_no_85c_plus_block`, `d2_no_edge_below_min`, `live_no_missing_price`, `live_no_missing_edge`, `d2_ols_xgb_confirmation_missing` when enabled, plus D1 `70-85c` block | Verify that blocked candidates remain analyzable and that rejected slices would not have helped live PF |
 | Daily | XGB shadow coverage and missingness | Coverage by city/date/lead/bucket/side, missing forecast/market causes, D0/D1/D2 split, exact same-key availability | Decide whether XGB is auditable enough to become a hard D2 gate |
-| Weekly | Simple D1/D2 roster review | Current live roster vs all-city candidates, top/bottom cities, uplift by tier, edge bucket, lead hour, and resolved-date count | Keep the updated D2 roster unless new evidence contradicts it; keep D1 size conservative until 6+ resolved dates and only promote/demote when city and segment evidence agree |
+| Weekly | Simple D1/D2 roster review | May 5 tightened-gates replay: current live roster vs all-city candidates, top/bottom cities, uplift by tier, edge bucket, lead hour, and resolved-date count | Keep the updated D2 roster unless the May 5-window evidence contradicts it; keep D1 size conservative until 6+ resolved dates and only promote/demote when city and segment evidence agree |
 | Weekly | NO calibration by price band | YES bucket-hit rate vs model probability for `<50c`, `50-70c`, `70-85c`, `85c+`, split D1/D2 and city tier | Detect ongoing NO overconfidence and tune price-band blocks or min edge |
 | Weekly | XGB disagreement audit and promotion review | OLS-only winners/losers, XGB-confirmed winners/losers, XGB-disagree winners/losers, missing-XGB causes, sample size | Decide whether to enable `V2_D2_NO_REQUIRE_XGB_CONFIRM=true`, keep it report-only, or adjust the shadow data capture first |
 
@@ -162,6 +162,47 @@ Do not expand to top-15 until the monitor has two clean weeks with zero accepted
 ## Recurring Wallet Intelligence Analytics
 
 Purpose: turn public high-EV wallet behavior into repeatable research evidence. This is an analytics-only workflow; it must not route orders, connect to CLOB, alter OMS/risk behavior, write to existing routed DBs, or change live policy.
+
+### Current Research Priority - 2026-05-08
+
+The May 8 public position review changes the wallet-intelligence priority. Sidecar BUY-only PF is useful for recent behavior, but public weather position P&L shows the larger wallet edge is historical/position-level weather trading, especially cheap or early YES convexity. Keep the workflow analytics-only.
+
+| Priority | Stream | Why It Matters | Immediate Question | Next Evidence Needed |
+|---:|---|---|---|---|
+| 1 | D-0 tail nowcast selection | `wallet_594e` still provides the cleanest same-day high-confidence signal, but late 98-99c NO entries have low ROI and tail-loss risk | Which D-0 NO or threshold positions are actually worth taking before they become fully priced? | Intraday running-max and remaining-heating distribution, bucket-shape meaning, executable price/depth, wallet timing/size, model exact/adjacent support, and resolved PF by price/time bucket |
+| 2 | Early/cheap YES convexity | 594e and original_friend public weather P&L confirms that YES lotto can be the real alpha engine when entries are early/cheap enough | Which cheap YES bands have positive edge, and how should we size them without letting variance dominate? | Price-band PF/PnL, model edge at entry, city/lead/bucket-shape slices, position sizing by cluster, entry-to-reprice path, and sell/hold outcome |
+| 3 | Wallet confirmation and model gaps | Wallet flow is most useful when it tells us what OLS/XGB missed or confirms a model-supported bucket | Are wallets finding adjacent buckets, stale prices, or true model blind spots? | Exact, adjacent, wrong-lead, opposite-side, and no-signal labels tied to settled P&L and public position components |
+
+### D-0 Tail Nowcast Requirements
+
+Goal: rank same-day tail candidates by expected value, not by wallet copy alone. This remains shadow/research-only while D-0 live BUYs are blocked.
+
+| Need | Details | Decision Use |
+|---|---|---|
+| Intraday actual state | Current running max by city/station, latest observation age, city-local market date/time, station/source quality, and WU resolver compatibility. WU intraday `startDate`/`endDate` must come from the city/station local date, not UTC. | Decide whether an exact/range bucket is already impossible, nearly dead, or still live |
+| Remaining-day distribution | Same-day final-max forecast from hourly NWP/OLS/XGB context, recent drift, sun/diurnal window, and uncertainty bands | Estimate probability the final high crosses each bucket or tail threshold |
+| Bucket-shape semantics | Separate exact, range, `>=`, and `<=` contracts; translate BUY NO into `final high outside bucket` and threshold-tail direction | Avoid mixing dead-bucket NO with tail-lock YES/NO |
+| Market execution state | Best bid/ask, spread, depth, price band (`85-90c`, `90-95c`, `95-98c`, `98c+`), and time-to-close | Prefer positions with enough edge after spread and enough yield for the risk |
+| Wallet behavior | First entry time, escalation, notional, price, whether 594e is early or only buying after the lock is obvious | Learn pre-lock triggers rather than chase 99c yield |
+| Model context | OLS/XGB exact bucket, adjacent buckets, side edge, calibrated probability, and missingness reason | Separate model-supported trades from model gaps worth feature work |
+| Resolved replay | No-lookahead replay at candidate timestamp, WU final high, hold-to-settlement P&L, PF, ROI, WR, and loser clusters | Choose candidate rules only after decision-grade sample; otherwise label insufficient data |
+
+Minimum D-0 research output: a daily table of unresolved candidates with city/local date/bucket/side, bucket meaning, running max, observation source and age, remaining-day crossing probability, price/depth, wallet trigger, model support, EV, expected yield, tail-loss flag, and recommended research action.
+
+### Cheap YES Convexity Investigation Requirements
+
+Goal: test the lotto thesis with price, edge, and sizing, using public position P&L as the profitability source and sidecar trades as the timing/source clue.
+
+| Need | Details | Decision Use |
+|---|---|---|
+| Price bands | Split at least `<1c`, `1-3c`, `3-5c`, `5-10c`, `10-15c`, `15-25c`, and `25c+`; keep legacy `lotto <10c` rollup | Find where cheap YES PF/ROI is real versus noise |
+| Edge bands | Market price versus calibrated OLS/XGB probability at entry, including exact and adjacent-bucket support | Distinguish cheap because mispriced from cheap because impossible |
+| Sizing bands | Shares/notional by individual bucket, same city/date cluster, wallet daily exposure, and whether entries pyramid after confirmation | Learn how much to risk per lotto and per cluster |
+| Lead and timing | D-0/D-1/D-2/D-3+, local time, first-entry-to-reprice path, and whether wallet bought before or after forecast drift | Identify entries we can actually catch |
+| Outcome source | Closed-position realized P&L, open realized component, open cash/MTM, and WU hold-to-settlement simulation labeled separately | Avoid confusing sidecar PF with real wallet P&L |
+| Risk controls | Concentration, correlated adjacent buckets, max cluster loss, TP/sell opportunity, and stale-market detection | Keep convex wins without uncontrolled spray |
+
+Minimum YES research output: a wallet-by-wallet table for `original_friend` and `wallet_594e` with YES P&L/PF by price band, model edge band, lead, city, bucket shape, and sizing band, plus examples of the biggest realized YES winners and their entry path before repricing.
 
 ### Build Queue
 

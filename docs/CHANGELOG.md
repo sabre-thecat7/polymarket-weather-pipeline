@@ -9,6 +9,7 @@ All notable changes to the Polymarket Weather Trading system.
 ### Live roster update
 - `v2/config.py`: default D1 NO live allocations now use the post-May 5 tightened NO-only top-10 sleeve: Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, and Warsaw. The sleeve keeps the existing descending weight shape but rotates the city keys to the tighter-window ranking.
 - `v2/config.py`: default D2 NO live allocations now use Istanbul, Warsaw, Hong Kong, Busan, Chengdu, Moscow, Austin, Helsinki, Wuhan, and Buenos Aires. This keeps the existing D2 weight shape while replacing Madrid and Taipei with Hong Kong and Austin.
+- Follow-up utilization expansion: the same post-May 5 replay showed D1 top-15 still strong, while D2 top-15/top-20 would add losing cities and drop PF/P&L. D1 was expanded to the top-15 live-ready set: Karachi, Seattle, Paris, San Francisco, Miami, Shenzhen, Madrid, Toronto, Tokyo, Warsaw, Shanghai, Mexico City, NYC, Istanbul, and Houston. D2 remains top-10.
 - `docs/STORIES.md` and `docs/ARCHITECTURE_V2.md`: updated the active D1/D2 roster summary so the operational docs match the runtime config.
 
 ### Verification
