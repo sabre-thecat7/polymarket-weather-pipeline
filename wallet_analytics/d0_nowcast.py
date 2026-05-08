@@ -23,6 +23,28 @@ class SettlementResult:
     net_pnl: float
 
 
+@dataclass(frozen=True)
+class CandidateScore:
+    city: str
+    market_date: str
+    bucket: str
+    side: str
+    candidate_class: str
+    strategy_variant: str
+    replay_ts: str
+    observed_running_max: float
+    observed_max_source: str
+    observed_max_age_min: float
+    remaining_cross_prob: float
+    entry_price: float
+    market_yield: float
+    price_band: str
+    source_confidence: str
+    wallet_participation: str
+    tail_loss_flag: bool
+    decision_label: str
+
+
 def _clean_bucket(raw: str) -> str:
     bucket = unicodedata.normalize("NFKC", raw).strip().upper()
     bucket = bucket.replace("\u2265", ">=").replace("\u2264", "<=")
@@ -120,6 +142,33 @@ def d0_price_band(price: float) -> str:
     return "99c+"
 
 
+def _source_confidence(source: str, age_min: float) -> str:
+    if source == "open_meteo_proxy":
+        return "downgraded"
+    if age_min > 75:
+        return "downgraded"
+    if age_min > 30 and source in {"wu_intraday", "metar", "iem_asos", "nws_latest"}:
+        return "watch"
+    return "ready"
+
+
+def _decision_label(
+    candidate_class: str,
+    price_band: str,
+    confidence: str,
+    tail_loss_flag: bool,
+) -> str:
+    if candidate_class == "out_of_scope":
+        return "skip"
+    if confidence == "downgraded":
+        return "skip"
+    if tail_loss_flag:
+        return "skip"
+    if price_band in {"95-98c", "98-99c", "99c+"}:
+        return "late/chase"
+    return "pre-lock candidate"
+
+
 def classify_candidate(
     side: str,
     bounds: BucketBounds,
@@ -160,14 +209,78 @@ def classify_candidate(
     return "out_of_scope"
 
 
+def score_candidate(
+    *,
+    city: str,
+    market_date: str,
+    bucket: str,
+    side: str,
+    bounds: BucketBounds,
+    observed_running_max: float,
+    observed_max_source: str,
+    observed_max_age_min: float,
+    remaining_cross_prob: float,
+    entry_price: float,
+    replay_ts: str,
+    wallet_participation: str = "absent",
+) -> CandidateScore:
+    candidate_class = classify_candidate(
+        side,
+        bounds,
+        observed_running_max=observed_running_max,
+        remaining_cross_prob=remaining_cross_prob,
+    )
+    rounded_entry_price = round(entry_price, 4)
+    price_band = d0_price_band(rounded_entry_price)
+    source_confidence = _source_confidence(observed_max_source, observed_max_age_min)
+    tail_loss_flag = candidate_class == "d0_nowcast_tail" and price_band in {
+        "98-99c",
+        "99c+",
+    }
+    decision_label = _decision_label(
+        candidate_class,
+        price_band,
+        source_confidence,
+        tail_loss_flag,
+    )
+    strategy_variant = (
+        "running_max_only" if wallet_participation == "absent" else "wallet_plus_running_max"
+    )
+
+    return CandidateScore(
+        city=city,
+        market_date=market_date,
+        bucket=bucket,
+        side=side,
+        candidate_class=candidate_class,
+        strategy_variant=strategy_variant,
+        replay_ts=replay_ts,
+        observed_running_max=observed_running_max,
+        observed_max_source=observed_max_source,
+        observed_max_age_min=observed_max_age_min,
+        remaining_cross_prob=remaining_cross_prob,
+        entry_price=rounded_entry_price,
+        market_yield=round(1 - entry_price, 4),
+        price_band=price_band,
+        source_confidence=source_confidence,
+        wallet_participation=wallet_participation,
+        tail_loss_flag=tail_loss_flag,
+        decision_label=decision_label,
+    )
+
+
 __all__ = [
     "BucketBounds",
+    "CandidateScore",
     "SettlementResult",
     "_clean_bucket",
+    "_decision_label",
+    "_source_confidence",
     "bucket_hit",
     "classify_candidate",
     "contract_wins",
     "d0_price_band",
     "parse_bucket_bounds",
+    "score_candidate",
     "settlement_result",
 ]

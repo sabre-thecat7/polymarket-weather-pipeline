@@ -3,6 +3,7 @@ from wallet_analytics.d0_nowcast import (
     contract_wins,
     d0_price_band,
     parse_bucket_bounds,
+    score_candidate,
     settlement_result,
 )
 
@@ -94,3 +95,53 @@ def test_classify_candidate_is_weather_first():
         classify_candidate("YES", dead, observed_running_max=65, remaining_cross_prob=0.0)
         == "out_of_scope"
     )
+
+
+def test_score_candidate_does_not_require_wallet_participation():
+    bounds = parse_bucket_bounds("64-65", city="NYC")
+
+    score = score_candidate(
+        city="NYC",
+        market_date="2026-05-02",
+        bucket="64-65",
+        side="NO",
+        bounds=bounds,
+        observed_running_max=66,
+        observed_max_source="metar",
+        observed_max_age_min=20,
+        remaining_cross_prob=0.0,
+        entry_price=0.97,
+        replay_ts="2026-05-02T15:30:00+00:00",
+        wallet_participation="absent",
+    )
+
+    assert score.candidate_class == "d0_dead_bucket_no"
+    assert score.strategy_variant == "running_max_only"
+    assert score.price_band == "95-98c"
+    assert score.market_yield == 0.03
+    assert score.wallet_participation == "absent"
+    assert score.decision_label == "late/chase"
+
+
+def test_score_candidate_flags_stale_observation_and_tail_loss():
+    bounds = parse_bucket_bounds(">=66", city="Austin")
+
+    score = score_candidate(
+        city="Austin",
+        market_date="2026-05-04",
+        bucket=">=66",
+        side="YES",
+        bounds=bounds,
+        observed_running_max=64,
+        observed_max_source="open_meteo_proxy",
+        observed_max_age_min=130,
+        remaining_cross_prob=0.72,
+        entry_price=0.99,
+        replay_ts="2026-05-04T19:30:00+00:00",
+        wallet_participation="late_confirmation",
+    )
+
+    assert score.candidate_class == "d0_nowcast_tail"
+    assert score.source_confidence == "downgraded"
+    assert score.tail_loss_flag is True
+    assert score.decision_label == "skip"
