@@ -1,0 +1,88 @@
+import sqlite3
+
+from wallet_analytics.d0_replay import (
+    load_market_quote_at,
+    load_running_max_at,
+    load_wu_final_max,
+)
+
+
+def _weather_db():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE station_obs_hourly (
+            station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT
+        );
+        CREATE TABLE wu_daily (
+            station TEXT, city TEXT, date TEXT, max_temp REAL, units TEXT, n_obs INTEGER, fetched_at TEXT
+        );
+        """
+    )
+    conn.executemany(
+        "INSERT INTO station_obs_hourly VALUES (?, ?, ?, ?, ?)",
+        [
+            ("KLGA", "2026-05-02T14:00:00+00:00", 63.0, 17.2, "metar"),
+            ("KLGA", "2026-05-02T15:00:00+00:00", 66.0, 18.9, "metar"),
+            ("KLGA", "2026-05-02T18:00:00+00:00", 70.0, 21.1, "metar"),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', '2026-05-02', 70.0, 'e', 24, '2026-05-03T08:00:00+00:00')"
+    )
+    return conn
+
+
+def _market_db():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE market_snapshots (
+            fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT,
+            yes_price REAL, no_price REAL
+        );
+        """
+    )
+    conn.executemany(
+        "INSERT INTO market_snapshots VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("2026-05-02T14:30:00+00:00", "NYC", "2026-05-02", "64-65", 0.40, 0.60),
+            ("2026-05-02T15:30:00+00:00", "NYC", "2026-05-02", "64-65", 0.03, 0.97),
+            ("2026-05-02T18:30:00+00:00", "NYC", "2026-05-02", "64-65", 0.01, 0.99),
+        ],
+    )
+    return conn
+
+
+def test_load_running_max_at_uses_only_observations_before_as_of():
+    state = load_running_max_at(
+        _weather_db(),
+        city="NYC",
+        market_date="2026-05-02",
+        as_of_ts="2026-05-02T15:30:00+00:00",
+    )
+    assert state.observed_running_max == 66.0
+    assert state.latest_obs_utc == "2026-05-02T15:00:00+00:00"
+    assert state.observed_max_source == "metar"
+    assert state.n_obs == 2
+
+
+def test_load_market_quote_at_uses_latest_snapshot_before_as_of():
+    quote = load_market_quote_at(
+        _market_db(),
+        city="NYC",
+        market_date="2026-05-02",
+        bucket="64-65",
+        side="NO",
+        as_of_ts="2026-05-02T16:00:00+00:00",
+    )
+    assert quote.fetch_ts == "2026-05-02T15:30:00+00:00"
+    assert quote.entry_price == 0.97
+    assert quote.market_yield == 0.03
+
+
+def test_load_wu_final_max_reads_finalized_label_only():
+    final_max = load_wu_final_max(_weather_db(), city="NYC", market_date="2026-05-02")
+    assert final_max == 70.0
