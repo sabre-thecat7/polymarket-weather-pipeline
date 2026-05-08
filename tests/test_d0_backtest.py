@@ -1,3 +1,8 @@
+import sqlite3
+
+import pytest
+
+from scripts import backtest_d0_nowcast as backtest
 from scripts.backtest_d0_nowcast import aggregate_results, scored_trade_result
 from wallet_analytics.d0_nowcast import parse_bucket_bounds, score_candidate
 
@@ -52,3 +57,55 @@ def test_aggregate_results_reports_pf_roi_and_slices():
     assert summary["overall"]["pf"] == 0.06
     assert summary["overall"]["roi"] == -0.3197
     assert summary["by_strategy_variant"][0]["strategy_variant"] == "running_max_only"
+
+
+def test_main_smokes_input_dbs_and_writes_reports(tmp_path):
+    wallet_db = tmp_path / "wallet.db"
+    weather_db = tmp_path / "weather.db"
+    market_db = tmp_path / "market.db"
+    output_dir = tmp_path / "reports"
+    for db_path in (wallet_db, weather_db, market_db):
+        sqlite3.connect(db_path).close()
+
+    result = backtest.main(
+        [
+            "--wallet-db-path",
+            str(wallet_db),
+            "--weather-db-path",
+            str(weather_db),
+            "--market-db-path",
+            str(market_db),
+            "--output-dir",
+            str(output_dir),
+        ]
+    )
+
+    assert result == 0
+    assert (output_dir / "d0_running_max_nowcast_backtest.json").exists()
+    assert (output_dir / "d0_running_max_nowcast_backtest.md").exists()
+
+
+def test_main_missing_wallet_db_raises_before_writing_reports(tmp_path):
+    wallet_db = tmp_path / "missing-wallet.db"
+    weather_db = tmp_path / "weather.db"
+    market_db = tmp_path / "market.db"
+    output_dir = tmp_path / "reports"
+    for db_path in (weather_db, market_db):
+        sqlite3.connect(db_path).close()
+
+    with pytest.raises(sqlite3.OperationalError):
+        backtest.main(
+            [
+                "--wallet-db-path",
+                str(wallet_db),
+                "--weather-db-path",
+                str(weather_db),
+                "--market-db-path",
+                str(market_db),
+                "--output-dir",
+                str(output_dir),
+            ]
+        )
+
+    assert not (output_dir / "d0_running_max_nowcast_backtest.json").exists()
+    assert not (output_dir / "d0_running_max_nowcast_backtest.md").exists()

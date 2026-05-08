@@ -112,13 +112,13 @@ def render_markdown(payload: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wallet-db-path", required=True)
     parser.add_argument("--weather-db-path", default=DB_PATHS["weather"])
     parser.add_argument("--market-db-path", default=DB_PATHS["market"])
     parser.add_argument("--output-dir", default="reports")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def _smoke_readonly(path: Path) -> None:
@@ -126,11 +126,12 @@ def _smoke_readonly(path: Path) -> None:
         conn.execute("SELECT 1").fetchone()
 
 
-def main() -> int:
-    args = _parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    _smoke_readonly(Path(args.wallet_db_path))
     _smoke_readonly(Path(args.weather_db_path))
     _smoke_readonly(Path(args.market_db_path))
 
