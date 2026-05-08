@@ -1,6 +1,7 @@
 import sqlite3
 
 from wallet_analytics.d0_replay import (
+    _short_bucket,
     load_market_quote_at,
     load_running_max_at,
     load_wu_final_max,
@@ -48,9 +49,46 @@ def _market_db():
     conn.executemany(
         "INSERT INTO market_snapshots VALUES (?, ?, ?, ?, ?, ?)",
         [
-            ("2026-05-02T14:30:00+00:00", "NYC", "2026-05-02", "64-65", 0.40, 0.60),
-            ("2026-05-02T15:30:00+00:00", "NYC", "2026-05-02", "64-65", 0.03, 0.97),
-            ("2026-05-02T18:30:00+00:00", "NYC", "2026-05-02", "64-65", 0.01, 0.99),
+            (
+                "2026-05-02T14:30:00+00:00",
+                "NYC",
+                "2026-05-02",
+                "Will the highest temperature in NYC be between 64-65°F on May 2?",
+                0.40,
+                0.60,
+            ),
+            (
+                "2026-05-02T15:30:00+00:00",
+                "NYC",
+                "2026-05-02",
+                "Will the highest temperature in NYC be between 64-65°F on May 2?",
+                0.03,
+                0.97,
+            ),
+            (
+                "2026-05-02T15:40:00+00:00",
+                "NYC",
+                "2026-05-02",
+                "Will the highest temperature in NYC be 64°F or below on May 2?",
+                0.22,
+                0.78,
+            ),
+            (
+                "2026-05-02T15:50:00+00:00",
+                "NYC",
+                "2026-05-02",
+                "Will the highest temperature in NYC be 66°F or higher on May 2?",
+                0.31,
+                0.69,
+            ),
+            (
+                "2026-05-02T18:30:00+00:00",
+                "NYC",
+                "2026-05-02",
+                "Will the highest temperature in NYC be between 64-65°F on May 2?",
+                0.01,
+                0.99,
+            ),
         ],
     )
     return conn
@@ -104,6 +142,46 @@ def test_load_market_quote_at_uses_latest_snapshot_before_as_of():
     assert quote.fetch_ts == "2026-05-02T15:30:00+00:00"
     assert quote.entry_price == 0.97
     assert quote.market_yield == 0.03
+
+
+def test_load_market_quote_at_matches_full_below_question_label():
+    quote = load_market_quote_at(
+        _market_db(),
+        city="NYC",
+        market_date="2026-05-02",
+        bucket="<=64",
+        side="YES",
+        as_of_ts="2026-05-02T16:00:00+00:00",
+    )
+
+    assert quote.fetch_ts == "2026-05-02T15:40:00+00:00"
+    assert quote.entry_price == 0.22
+
+
+def test_load_market_quote_at_matches_full_higher_question_label():
+    quote = load_market_quote_at(
+        _market_db(),
+        city="NYC",
+        market_date="2026-05-02",
+        bucket=">=66",
+        side="NO",
+        as_of_ts="2026-05-02T16:00:00+00:00",
+    )
+
+    assert quote.fetch_ts == "2026-05-02T15:50:00+00:00"
+    assert quote.entry_price == 0.69
+
+
+def test_short_bucket_extracts_full_questions_and_preserves_short_labels():
+    assert (
+        _short_bucket("Will the highest temperature in NYC be between 64-65°F on May 2?") == "64-65"
+    )
+    assert _short_bucket("Will the highest temperature in NYC be 64F or below on May 2?") == "<=64"
+    assert _short_bucket("Will the highest temperature in NYC be 66°F or above on May 2?") == ">=66"
+    assert _short_bucket("Will the highest temperature in Paris be 24°C on May 2?") == "24"
+    assert _short_bucket("≤64") == "<=64"
+    assert _short_bucket(">=66") == ">=66"
+    assert _short_bucket("24C") == "24"
 
 
 def test_load_wu_final_max_reads_finalized_label_only():

@@ -59,6 +59,24 @@ def _short_bucket(text: str) -> str:
     bucket = bucket.replace("\u2265", ">=").replace("\u2264", "<=")
     bucket = bucket.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
     bucket = bucket.replace("\u00b0", "")
+
+    number = r"(-?\d+(?:\.\d+)?)"
+    between_match = re.search(rf"\bBETWEEN\s+{number}\s*-\s*{number}\s*[CF]?\b", bucket)
+    if between_match:
+        return f"{between_match.group(1)}-{between_match.group(2)}"
+
+    below_match = re.search(rf"(?<![\d.]){number}\s*[CF]?\s+OR\s+BELOW\b", bucket)
+    if below_match:
+        return f"<={below_match.group(1)}"
+
+    above_match = re.search(rf"(?<![\d.]){number}\s*[CF]?\s+OR\s+(?:HIGHER|ABOVE)\b", bucket)
+    if above_match:
+        return f">={above_match.group(1)}"
+
+    exact_match = re.search(rf"\bBE\s+{number}\s*[CF]\b", bucket)
+    if exact_match:
+        return exact_match.group(1)
+
     bucket = re.sub(r"\s+", "", bucket)
     bucket = re.sub(r"(?<=\d)[CF](?=$|-)", "", bucket)
     return bucket
