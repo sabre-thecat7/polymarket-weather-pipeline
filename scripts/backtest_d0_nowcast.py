@@ -187,6 +187,90 @@ def run_wallet_benchmark_replay(
     return results
 
 
+def generate_weather_first_candidates(
+    weather_db_path: str | Path,
+    market_db_path: str | Path,
+    *,
+    city: str,
+    market_date: str,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    emitted: set[tuple[str, str]] = set()
+
+    with (
+        closing(connect_readonly_sqlite(Path(weather_db_path))) as weather_conn,
+        closing(connect_readonly_sqlite(Path(market_db_path))) as market_conn,
+    ):
+        snapshots = market_conn.execute(
+            """
+            SELECT fetch_ts, bucket_label, yes_price, no_price
+            FROM market_snapshots
+            WHERE city = ? AND market_date = ? AND yes_price IS NOT NULL
+            ORDER BY fetch_ts
+            """,
+            [city, market_date],
+        ).fetchall()
+
+        for snap in snapshots:
+            bucket = str(snap["bucket_label"])
+            replay_ts = str(snap["fetch_ts"])
+            for side in ("YES", "NO"):
+                candidate_key = (bucket, side)
+                if candidate_key in emitted:
+                    continue
+
+                try:
+                    bounds = parse_bucket_bounds(bucket, city=city)
+                except ValueError:
+                    continue
+
+                observed = load_running_max_at(
+                    weather_conn,
+                    city=city,
+                    market_date=market_date,
+                    as_of_ts=replay_ts,
+                )
+                quote = load_market_quote_at(
+                    market_conn,
+                    city=city,
+                    market_date=market_date,
+                    bucket=bucket,
+                    side=side,
+                    as_of_ts=replay_ts,
+                )
+                final_max = load_wu_final_max(
+                    weather_conn,
+                    city=city,
+                    market_date=market_date,
+                )
+                if observed is None or quote is None or final_max is None:
+                    continue
+
+                score = score_candidate(
+                    city=city,
+                    market_date=market_date,
+                    bucket=bucket,
+                    side=side,
+                    bounds=bounds,
+                    observed_running_max=observed.observed_running_max,
+                    observed_max_source=observed.observed_max_source or "",
+                    observed_max_age_min=observed.observed_max_age_min,
+                    remaining_cross_prob=0.0,
+                    entry_price=quote.entry_price,
+                    replay_ts=replay_ts,
+                    wallet_participation="absent",
+                )
+                if score.candidate_class == "out_of_scope":
+                    continue
+
+                results.append(
+                    scored_trade_result(score, bounds=bounds, final_max=final_max, shares=100.0)
+                )
+                emitted.add(candidate_key)
+
+    return results
+
+
 def render_markdown(payload: dict[str, Any]) -> str:
     overall = payload["summary"]["overall"]
     lines = [
@@ -231,6 +315,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weather-db-path", default=DB_PATHS["weather"])
     parser.add_argument("--market-db-path", default=DB_PATHS["market"])
     parser.add_argument("--output-dir", default="reports")
+    parser.add_argument("--city", default=None)
+    parser.add_argument("--market-date", default=None)
+    parser.add_argument("--include-weather-first", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -244,11 +331,23 @@ def main(argv: list[str] | None = None) -> int:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.include_weather_first and (not args.city or not args.market_date):
+        raise SystemExit("--city and --market-date are required with --include-weather-first")
+
     _smoke_readonly(Path(args.wallet_db_path))
     _smoke_readonly(Path(args.weather_db_path))
     _smoke_readonly(Path(args.market_db_path))
 
-    results = run_wallet_benchmark_replay(
+    weather_first_results = []
+    if args.include_weather_first:
+        weather_first_results = generate_weather_first_candidates(
+            args.weather_db_path,
+            args.market_db_path,
+            city=args.city,
+            market_date=args.market_date,
+        )
+
+    results = weather_first_results + run_wallet_benchmark_replay(
         args.wallet_db_path,
         args.weather_db_path,
         args.market_db_path,

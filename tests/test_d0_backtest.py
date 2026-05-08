@@ -5,6 +5,7 @@ import pytest
 from scripts import backtest_d0_nowcast as backtest
 from scripts.backtest_d0_nowcast import (
     aggregate_results,
+    generate_weather_first_candidates,
     run_wallet_benchmark_replay,
     scored_trade_result,
 )
@@ -117,6 +118,45 @@ def test_run_wallet_benchmark_replay_scores_weather_evidence(tmp_path):
     assert rows[0]["strategy_variant"] == "wallet_plus_running_max"
     assert rows[0]["win"] is True
     assert rows[0]["gross_profit"] == 30.0
+
+
+def test_generate_weather_first_candidates_does_not_require_wallet(tmp_path):
+    weather_db = tmp_path / "weather.sqlite"
+    market_db = tmp_path / "market.sqlite"
+
+    with sqlite3.connect(weather_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE wu_daily (station TEXT, city TEXT, date TEXT, max_temp REAL, units TEXT, n_obs INTEGER, fetched_at TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO station_obs_hourly VALUES ('KLGA', '2026-05-02T15:00:00+00:00', 66.0, 18.9, 'metar')"
+        )
+        conn.execute(
+            "INSERT INTO wu_daily VALUES ('KLGA', 'NYC', '2026-05-02', 70.0, 'e', 24, '2026-05-03T08:00:00+00:00')"
+        )
+
+    with sqlite3.connect(market_db) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE market_snapshots (fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT, yes_price REAL, no_price REAL)"
+        )
+        conn.execute(
+            "INSERT INTO market_snapshots VALUES ('2026-05-02T15:30:00+00:00', 'NYC', '2026-05-02', '64-65', 0.03, 0.97)"
+        )
+
+    rows = generate_weather_first_candidates(
+        weather_db, market_db, city="NYC", market_date="2026-05-02"
+    )
+
+    assert rows[0]["strategy_variant"] == "running_max_only"
+    assert rows[0]["wallet_participation"] == "absent"
+    assert rows[0]["candidate_class"] == "d0_dead_bucket_no"
+    assert rows[0]["shares"] == 100.0
+    assert "wallet_label" not in rows[0]
 
 
 def test_run_wallet_benchmark_replay_sizes_exposure_at_replay_quote(tmp_path):
@@ -368,6 +408,32 @@ def test_main_missing_wallet_db_raises_before_writing_reports(tmp_path, capsys):
     assert not (output_dir / "d0_running_max_nowcast_backtest.json").exists()
     assert not (output_dir / "d0_running_max_nowcast_backtest.md").exists()
     assert capsys.readouterr().out == ""
+
+
+def test_main_include_weather_first_requires_city_and_market_date(tmp_path):
+    wallet_db = tmp_path / "wallet.db"
+    weather_db = tmp_path / "weather.db"
+    market_db = tmp_path / "market.db"
+    output_dir = tmp_path / "reports"
+    with connect_intel_db(wallet_db) as conn:
+        init_intel_db(conn)
+    for db_path in (weather_db, market_db):
+        sqlite3.connect(db_path).close()
+
+    with pytest.raises(SystemExit, match="--city and --market-date are required"):
+        backtest.main(
+            [
+                "--wallet-db-path",
+                str(wallet_db),
+                "--weather-db-path",
+                str(weather_db),
+                "--market-db-path",
+                str(market_db),
+                "--output-dir",
+                str(output_dir),
+                "--include-weather-first",
+            ]
+        )
 
 
 def test_smoke_readonly_closes_connection(monkeypatch, tmp_path):
