@@ -27,6 +27,14 @@ Hard boundary:
 - Do not insert or update `v2_orders`, `v2_positions`, `order_log`, CLOB tables, Redis keys, launchd plists, risk settings, bankroll settings, or live rosters.
 - Do not use CodeRabbit.
 
+Self-review fixes included in execution:
+
+- Current-day shadow runner scores unresolved same-day candidates from station observations and market snapshots; it does not require finalized WU labels.
+- Dashboard recent-candidate rows use the same `hours` window as the summary so stale rows cannot appear in a fresh 24h monitor.
+- Dashboard GET and ops collection read `d0_shadow_*` only after the runner has created the tables; GET does not create missing shadow tables.
+- Ops monitor persists D-0 shadow evidence into `ops_metrics` and reads only `d0_shadow_*`; it does not write existing OMS dry orders.
+- Ops settled PF uses a separate settled-candidate performance window, not the 24h unresolved-candidate monitor window.
+
 ## File Structure
 
 | File | Action | Responsibility |

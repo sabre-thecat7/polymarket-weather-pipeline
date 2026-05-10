@@ -511,6 +511,9 @@ Research-only. D-0 BUYs remain blocked. The strategy is weather-first running-ma
 | D0N-3 D-0 replay loaders | Implemented in branch | Running max, WU final max, and market quote loaders are no-lookahead and read-only |
 | D0N-4 Wallet report nowcast section | Implemented in branch | Daily wallet report can include D-0 running-max evidence without requiring wallet participation |
 | D0N-5 Weather-first backtest | Implemented in branch | Backtest CLI reports PF, ROI, yield, max loss, and wallet participation slices |
+| D0N-6 Dedicated shadow/paper ledger | Implemented in branch | Weather-first D-0 candidates and simulated fills persist only in `d0_shadow_*` tables, with no `v2_orders` dry bridge |
+| D0N-7 Dashboard and ops monitor | Implemented in branch | Dashboard/API and `ops_metrics` expose 24h D-0 candidate count, paper fills, source-age p95, stale-source count, settled PF, and settled net P&L |
+| D0N-8 Dry-OMS bridge review gate | Deferred | Existing `v2_orders mode='dry'` integration requires 10 active shadow/paper days, at least 20 paper candidates, PF/ROI gate pass, and explicit operator approval |
 
 ### D0N LIVE Readiness Ladder
 
@@ -528,16 +531,16 @@ No D-0 nowcast output can route live orders from this research plan. Movement to
 
 | Metric / Monitor | Why | Alert Threshold |
 |---|---|---|
-| `d0_nowcast_source_age_p95_min` | Stale observations can make a dead bucket look safer than it is | Alert if p95 source age is >75 minutes for hourly feeds or >30 minutes for 30-minute feeds for two consecutive runs |
+| `d0_shadow_source_age_p95_min` | Stale observations can make a dead bucket look safer than it is | Alert if p95 source age is >75 minutes for the latest 24h shadow window |
 | Source coverage by city/source tier | Missing WU or fallback coverage can bias replay and shadow reports toward easy markets | Alert if any active city/source tier has coverage below 80% during market-local 14:00-20:00 |
 | WU probe failure and sanitized error class counts | Repeated failures can hide source outages, quota issues, or station mapping problems | Alert if WU sanitized error class count is >3 per station/day or on any auth/quota error |
-| Candidate count by bucket state/confidence | Sudden drops or spikes may mean parser, market-loader, or source-quality regressions | Alert if candidate count changes >3x day over day or drops to zero during an active market window |
-| Replay and shadow PF/ROI/miss/loss clusters | Promotion decisions need drift checks, not only headline winners | Alert if shadow/replay PF is below 1.0, ROI is below 0, or miss/loss cluster share >35% over the latest 20 settled candidates or 10 active market-days, whichever takes longer |
+| `d0_shadow_candidates_24h` and `d0_shadow_paper_fills_24h` | Sudden drops or spikes may mean parser, market-loader, or source-quality regressions | Alert on daily operator review if candidate count changes >3x day over day or drops to zero during an active market window |
+| Replay and shadow PF/ROI/miss/loss clusters | Promotion decisions need drift checks, not only headline winners | `d0_shadow_settled_pf` uses a settled-candidate window, not the 24h candidate window; alert if shadow/replay PF is below 1.0, ROI is below 0, or miss/loss cluster share >35% over the latest 20 settled candidates or 10 active market-days, whichever takes longer |
 
 Regression:
 
 ```bash
-uv run pytest tests/test_d0_nowcast.py tests/test_d0_replay.py tests/test_probe_wu_intraday.py tests/test_d0_backtest.py tests/test_wallet_intelligence_report.py tests/test_d0_e2e.py -v --override-ini addopts=''
+uv run pytest tests/test_d0_nowcast.py tests/test_d0_replay.py tests/test_probe_wu_intraday.py tests/test_d0_backtest.py tests/test_wallet_intelligence_report.py tests/test_d0_e2e.py tests/test_d0_shadow_store.py tests/test_d0_shadow_benchmark_cli.py tests/test_story18_diagnostics.py tests/test_ops_monitor.py -v --override-ini addopts=''
 ```
 
 Expected: all D-0 nowcast research tests pass.
@@ -548,9 +551,11 @@ Smoke:
 uv run python -m scripts.build_wallet_intelligence_report --lookback-days 7 --no-write
 uv run python -m scripts.build_wallet_intelligence_report --lookback-days 7 --include-d0-nowcast --weather-db-path data/weather.db --market-db-path data/market_ts.db --no-write
 uv run python -m scripts.backtest_d0_nowcast --wallet-db-path data/wallet_analytics/wallet_intel.sqlite --output-dir reports
+uv run python -m scripts.run_d0_shadow_benchmark --weather-db-path data/weather.db --market-db-path data/market_ts.db --trading-db-path data/trading.db
+uv run python -m scripts.settle_d0_shadow_benchmark --weather-db-path data/weather.db --trading-db-path data/trading.db
 ```
 
-Expected: commands exit 0, render report text or write report artifacts, and do not mutate SQLite inputs. If local real DBs are unavailable in a worktree, run the temp-DB E2E test as the required functional proof and report the real-data smoke failure explicitly.
+Expected: report/backtest commands exit 0 and render report text or artifacts; shadow commands write only `d0_shadow_*`, ops monitor writes only `ops_metrics`, and neither path writes `v2_orders`. If local real DBs are unavailable in a worktree, run the temp-DB E2E test as the required functional proof and report the real-data smoke failure explicitly.
 
 ---
 

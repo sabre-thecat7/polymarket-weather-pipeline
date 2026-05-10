@@ -211,6 +211,69 @@ def test_run_d0_shadow_benchmark_does_not_score_future_snapshots(tmp_path):
     conn.close()
 
 
+def test_run_d0_shadow_benchmark_uses_latest_snapshot_before_as_of(tmp_path):
+    weather_db = tmp_path / "weather.db"
+    market_db = tmp_path / "market.db"
+    trading_db = tmp_path / "trading.db"
+    _seed_weather_db(weather_db)
+    conn = sqlite3.connect(market_db)
+    conn.execute(
+        "CREATE TABLE market_snapshots "
+        "(fetch_ts TEXT, city TEXT, market_date TEXT, bucket_label TEXT, "
+        "yes_price REAL, no_price REAL)"
+    )
+    conn.executemany(
+        "INSERT INTO market_snapshots VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (
+                "2026-05-10T18:00:00+00:00",
+                "Austin",
+                "2026-05-10",
+                "90°F or higher",
+                0.50,
+                0.50,
+            ),
+            (
+                "2026-05-10T18:30:00+00:00",
+                "Austin",
+                "2026-05-10",
+                "90°F or higher",
+                0.93,
+                0.07,
+            ),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    exit_code = run_d0_shadow_benchmark.main(
+        [
+            "--weather-db-path",
+            str(weather_db),
+            "--market-db-path",
+            str(market_db),
+            "--trading-db-path",
+            str(trading_db),
+            "--city",
+            "Austin",
+            "--market-date",
+            "2026-05-10",
+            "--as-of-ts",
+            "2026-05-10T18:30:00+00:00",
+        ]
+    )
+
+    assert exit_code == 0
+    conn = sqlite3.connect(trading_db)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute(
+        "SELECT replay_ts, entry_price FROM d0_shadow_candidates WHERE side = 'YES'"
+    ).fetchone()
+    assert row["replay_ts"] == "2026-05-10T18:30:00+00:00"
+    assert row["entry_price"] == 0.93
+    conn.close()
+
+
 def test_settle_d0_shadow_benchmark_updates_unresolved_candidates(tmp_path):
     trading_db = tmp_path / "trading.db"
     weather_db = tmp_path / "weather.db"

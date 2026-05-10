@@ -882,7 +882,34 @@ def test_d0_shadow_monitor_endpoint_returns_summary():
                     "paper_fill_shares": 100.0,
                     "paper_notional": 93.0,
                     "paper_fill_reason": "crossed_snapshot_ask",
-                }
+                },
+                {
+                    "candidate_key": ("Dallas|2026-05-09|>=90|YES|2026-05-09T18:00:00+00:00"),
+                    "replay_ts": (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat(),
+                    "city": "Dallas",
+                    "market_date": "2026-05-09",
+                    "bucket": ">=90",
+                    "side": "YES",
+                    "candidate_class": "d0_tail_threshold_lock",
+                    "strategy_variant": "running_max_only",
+                    "observed_running_max": 91.0,
+                    "observed_max_source": "metar",
+                    "observed_max_age_min": 20.0,
+                    "remaining_cross_prob": 0.0,
+                    "entry_price": 0.93,
+                    "market_yield": 0.07,
+                    "price_band": "85-95c",
+                    "source_confidence": "ready",
+                    "wallet_participation": "absent",
+                    "tail_loss_flag": 0,
+                    "decision_label": "pre-lock candidate",
+                    "quote_fetch_ts": "2026-05-09T18:00:00+00:00",
+                    "paper_status": "paper_filled",
+                    "paper_fill_price": 0.93,
+                    "paper_fill_shares": 100.0,
+                    "paper_notional": 93.0,
+                    "paper_fill_reason": "crossed_snapshot_ask",
+                },
             ],
         )
         conn.close()
@@ -900,3 +927,32 @@ def test_d0_shadow_monitor_endpoint_returns_summary():
     assert payload["summary"]["paper_filled_count"] == 1
     assert payload["candidates"][0]["city"] == "Austin"
     assert payload["candidates"][0]["paper_status"] == "paper_filled"
+    assert {row["city"] for row in payload["candidates"]} == {"Austin"}
+
+
+def test_d0_shadow_monitor_does_not_create_missing_shadow_tables():
+    import dashboard_v2_api
+
+    with tempfile.NamedTemporaryFile(suffix=".db") as f:
+
+        def make_conn():
+            conn = sqlite3.connect(f.name)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        with patch("dashboard_v2_api._get_db", side_effect=make_conn):
+            payload = _run(dashboard_v2_api.d0_shadow_monitor(hours=24, limit=10))
+
+        conn = sqlite3.connect(f.name)
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        conn.close()
+
+    assert payload["summary"]["candidate_count"] == 0
+    assert payload["candidates"] == []
+    assert "d0_shadow_runs" not in tables
+    assert "d0_shadow_candidates" not in tables

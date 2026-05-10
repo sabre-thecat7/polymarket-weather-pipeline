@@ -16,7 +16,6 @@ from wallet_analytics.d0_nowcast import CandidateScore, parse_bucket_bounds, sco
 from wallet_analytics.d0_replay import (
     _short_bucket,
     connect_readonly_sqlite,
-    load_market_quote_at,
     load_running_max_at,
 )
 from wallet_analytics.d0_shadow_store import (
@@ -106,7 +105,8 @@ def _candidate_rows_for_city(
     paper_shares: float,
 ) -> list[dict[str, Any]]:
     rows = []
-    emitted: set[tuple[str, float, float, str]] = set()
+    emitted_buckets: set[tuple[str, float, float]] = set()
+    observed_cache: dict[str, Any] = {}
     with (
         closing(connect_readonly_sqlite(weather_db_path)) as weather_conn,
         closing(connect_readonly_sqlite(market_db_path)) as market_conn,
@@ -118,9 +118,10 @@ def _candidate_rows_for_city(
             WHERE city = ?
               AND market_date = ?
               AND yes_price IS NOT NULL
-            ORDER BY fetch_ts
+              AND fetch_ts <= ?
+            ORDER BY fetch_ts DESC
             """,
-            [city, market_date],
+            [city, market_date, as_of_ts],
         ).fetchall()
 
         for snap in snapshots:
@@ -133,28 +134,29 @@ def _candidate_rows_for_city(
                 bounds = parse_bucket_bounds(short_bucket, city=city)
             except ValueError:
                 continue
+            bucket_key = (bounds.shape, bounds.lo, bounds.hi)
+            if bucket_key in emitted_buckets:
+                continue
 
-            for side in ("YES", "NO"):
-                candidate_key = (bounds.shape, bounds.lo, bounds.hi, side)
-                if candidate_key in emitted:
-                    continue
-                observed = load_running_max_at(
+            if replay_ts not in observed_cache:
+                observed_cache[replay_ts] = load_running_max_at(
                     weather_conn,
                     city=city,
                     market_date=market_date,
                     as_of_ts=replay_ts,
                 )
-                quote = load_market_quote_at(
-                    market_conn,
-                    city=city,
-                    market_date=market_date,
-                    bucket=bucket,
-                    side=side,
-                    as_of_ts=replay_ts,
-                )
-                if observed is None or quote is None:
-                    continue
-                if not math.isfinite(quote.entry_price) or quote.entry_price <= 0:
+            observed = observed_cache[replay_ts]
+            if observed is None:
+                continue
+            yes_price = float(snap["yes_price"])
+            no_price = (
+                float(snap["no_price"])
+                if snap["no_price"] is not None
+                else round(1.0 - yes_price, 10)
+            )
+            for side in ("YES", "NO"):
+                entry_price = yes_price if side == "YES" else no_price
+                if not math.isfinite(entry_price) or entry_price <= 0:
                     continue
                 score = score_candidate(
                     city=city,
@@ -166,7 +168,7 @@ def _candidate_rows_for_city(
                     observed_max_source=observed.observed_max_source or "",
                     observed_max_age_min=observed.observed_max_age_min,
                     remaining_cross_prob=0.0,
-                    entry_price=quote.entry_price,
+                    entry_price=entry_price,
                     replay_ts=replay_ts,
                     wallet_participation="absent",
                 )
@@ -175,11 +177,11 @@ def _candidate_rows_for_city(
                 rows.append(
                     build_shadow_candidate_row(
                         score,
-                        quote_fetch_ts=quote.fetch_ts,
+                        quote_fetch_ts=replay_ts,
                         paper_shares=paper_shares,
                     )
                 )
-                emitted.add(candidate_key)
+            emitted_buckets.add(bucket_key)
     return rows
 
 

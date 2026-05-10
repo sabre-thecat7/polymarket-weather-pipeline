@@ -44,6 +44,21 @@ CANDIDATE_COLUMNS = (
 )
 
 
+def d0_shadow_tables_exist(conn: sqlite3.Connection) -> bool:
+    rows = conn.execute(
+        """
+        SELECT name
+        FROM sqlite_master
+        WHERE type = 'table'
+          AND name IN ('d0_shadow_runs', 'd0_shadow_candidates')
+        """
+    ).fetchall()
+    return {row["name"] if isinstance(row, sqlite3.Row) else row[0] for row in rows} == {
+        "d0_shadow_runs",
+        "d0_shadow_candidates",
+    }
+
+
 def ensure_d0_shadow_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
@@ -224,16 +239,25 @@ def load_recent_d0_shadow_candidates(
     conn: sqlite3.Connection,
     *,
     limit: int = 50,
+    hours: int | None = None,
 ) -> list[dict[str, Any]]:
+    params: list[Any] = []
+    where_clause = ""
+    if hours is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        where_clause = "WHERE c.replay_ts >= ?"
+        params.append(cutoff.isoformat())
+    params.append(limit)
     rows = conn.execute(
-        """
+        f"""
         SELECT c.*, r.mode, r.strategy_version
         FROM d0_shadow_candidates c
         JOIN d0_shadow_runs r ON r.run_id = c.run_id
+        {where_clause}
         ORDER BY c.replay_ts DESC, c.id DESC
         LIMIT ?
         """,
-        [limit],
+        params,
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -285,6 +309,50 @@ def compute_d0_shadow_summary(conn: sqlite3.Connection, *, hours: int = 24) -> d
         "source_age_p95_min": _p95(source_ages),
         "city_count": len(cities),
         "settled_count": len(settled),
+        "gross_profit": round(gross_profit, 4),
+        "gross_loss": round(gross_loss, 4),
+        "net_pnl": round(net_pnl, 4),
+        "pf": pf,
+    }
+
+
+def compute_d0_shadow_settled_performance(
+    conn: sqlite3.Connection,
+    *,
+    min_candidates: int = 20,
+    active_market_days: int = 10,
+) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT *
+        FROM d0_shadow_candidates
+        WHERE settled_status = 'settled'
+        ORDER BY market_date DESC, COALESCE(settled_at, replay_ts) DESC, id DESC
+        """
+    ).fetchall()
+    selected: list[dict[str, Any]] = []
+    market_dates: set[str] = set()
+    for row in rows:
+        payload = dict(row)
+        selected.append(payload)
+        market_dates.add(str(payload["market_date"]))
+        if len(selected) >= min_candidates and len(market_dates) >= active_market_days:
+            break
+
+    gross_profit = sum(float(row["gross_profit"] or 0.0) for row in selected)
+    gross_loss = sum(float(row["gross_loss"] or 0.0) for row in selected)
+    net_pnl = sum(float(row["net_pnl"] or 0.0) for row in selected)
+    pf = None if gross_loss == 0 else round(gross_profit / abs(gross_loss), 4)
+
+    return {
+        "window": "latest_20_candidates_or_10_active_market_days",
+        "min_candidates": min_candidates,
+        "required_active_market_days": active_market_days,
+        "settled_count": len(selected),
+        "active_market_day_count": len(market_dates),
+        "sample_complete": (
+            len(selected) >= min_candidates and len(market_dates) >= active_market_days
+        ),
         "gross_profit": round(gross_profit, 4),
         "gross_loss": round(gross_loss, 4),
         "net_pnl": round(net_pnl, 4),

@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
 
@@ -60,7 +61,13 @@ CREATE TABLE IF NOT EXISTS ops_metrics (
     bankroll_live REAL,
     loss_cap_pct REAL,
     model_audit_shadow_warning_cities INTEGER,
-    model_audit_shadow_warning_live_cities INTEGER
+    model_audit_shadow_warning_live_cities INTEGER,
+    d0_shadow_candidates_24h INTEGER,
+    d0_shadow_paper_fills_24h INTEGER,
+    d0_shadow_source_age_p95_min REAL,
+    d0_shadow_stale_source_count INTEGER,
+    d0_shadow_settled_pf REAL,
+    d0_shadow_settled_net_pnl REAL
 )
 """
 
@@ -132,6 +139,12 @@ _OPS_METRICS_REQUIRED_COLUMNS = {
     "loss_cap_pct": "REAL",
     "model_audit_shadow_warning_cities": "INTEGER",
     "model_audit_shadow_warning_live_cities": "INTEGER",
+    "d0_shadow_candidates_24h": "INTEGER",
+    "d0_shadow_paper_fills_24h": "INTEGER",
+    "d0_shadow_source_age_p95_min": "REAL",
+    "d0_shadow_stale_source_count": "INTEGER",
+    "d0_shadow_settled_pf": "REAL",
+    "d0_shadow_settled_net_pnl": "REAL",
     # YES lotto telemetry (spec 2026-04-27 — Task 9)
     "yes_lotto_open_count": "INTEGER",
     "yes_lotto_open_usd": "REAL",
@@ -631,6 +644,46 @@ def _compute_credentials_metrics() -> dict:
         }
 
 
+def _collect_d0_shadow_metrics(conn) -> dict:
+    """Return D-0 shadow benchmark monitor fields from dedicated shadow tables."""
+    defaults = {
+        "d0_shadow_candidates_24h": 0,
+        "d0_shadow_paper_fills_24h": 0,
+        "d0_shadow_source_age_p95_min": None,
+        "d0_shadow_stale_source_count": 0,
+        "d0_shadow_settled_pf": None,
+        "d0_shadow_settled_net_pnl": 0.0,
+    }
+    try:
+        from wallet_analytics.d0_shadow_store import (
+            compute_d0_shadow_settled_performance,
+            compute_d0_shadow_summary,
+            d0_shadow_tables_exist,
+        )
+
+        original_row_factory = conn.row_factory
+        conn.row_factory = sqlite3.Row
+        try:
+            if not d0_shadow_tables_exist(conn):
+                return defaults
+            summary = compute_d0_shadow_summary(conn, hours=24)
+            settled = compute_d0_shadow_settled_performance(conn)
+        finally:
+            conn.row_factory = original_row_factory
+        settled_pf = settled["pf"] if settled["sample_complete"] else None
+        return {
+            "d0_shadow_candidates_24h": int(summary["candidate_count"]),
+            "d0_shadow_paper_fills_24h": int(summary["paper_filled_count"]),
+            "d0_shadow_source_age_p95_min": summary["source_age_p95_min"],
+            "d0_shadow_stale_source_count": int(summary["stale_source_count"]),
+            "d0_shadow_settled_pf": settled_pf,
+            "d0_shadow_settled_net_pnl": float(settled["net_pnl"]),
+        }
+    except Exception:
+        log.debug("OPS: d0 shadow metrics collection skipped", exc_info=True)
+        return defaults
+
+
 def _collect_db_metrics(now: datetime) -> dict:
     """Sync helper: collect all DB-sourced metrics. Runs in thread pool."""
     m: dict = {}
@@ -809,6 +862,9 @@ def _collect_db_metrics(now: datetime) -> dict:
         except Exception:
             log.debug("OPS: credentials metrics collection skipped", exc_info=True)
 
+        # ── D-0 shadow benchmark monitor ──
+        m.update(_collect_d0_shadow_metrics(conn))
+
     except Exception:
         log.exception("OPS: DB metrics collection error")
     finally:
@@ -928,6 +984,12 @@ async def collect_metrics(redis=None) -> dict:
     m.setdefault("task_count", None)
     m.setdefault("model_audit_shadow_warning_cities", None)
     m.setdefault("model_audit_shadow_warning_live_cities", None)
+    m.setdefault("d0_shadow_candidates_24h", 0)
+    m.setdefault("d0_shadow_paper_fills_24h", 0)
+    m.setdefault("d0_shadow_source_age_p95_min", None)
+    m.setdefault("d0_shadow_stale_source_count", 0)
+    m.setdefault("d0_shadow_settled_pf", None)
+    m.setdefault("d0_shadow_settled_net_pnl", 0.0)
     # YES lotto telemetry (spec 2026-04-27 — Task 9)
     m.setdefault("yes_lotto_open_count", None)
     m.setdefault("yes_lotto_open_usd", None)
@@ -981,6 +1043,12 @@ def _persist_metrics(metrics: dict):
         "loss_cap_pct",
         "model_audit_shadow_warning_cities",
         "model_audit_shadow_warning_live_cities",
+        "d0_shadow_candidates_24h",
+        "d0_shadow_paper_fills_24h",
+        "d0_shadow_source_age_p95_min",
+        "d0_shadow_stale_source_count",
+        "d0_shadow_settled_pf",
+        "d0_shadow_settled_net_pnl",
         # YES lotto telemetry (spec 2026-04-27 — Task 9)
         "yes_lotto_open_count",
         "yes_lotto_open_usd",
@@ -1102,6 +1170,33 @@ _THRESHOLDS = {
         "check": lambda v: (
             v is not None and v > 0,
             f"{int(v)} live cities with shadow-lead model-audit warnings",
+            "",
+        ),
+    },
+    "d0_shadow_stale_sources": {
+        "severity": "WARNING",
+        "field": "d0_shadow_stale_source_count",
+        "check": lambda v: (
+            v is not None and v > 0,
+            f"D-0 shadow has {int(v)} stale source candidates",
+            "",
+        ),
+    },
+    "d0_shadow_source_age_p95": {
+        "severity": "WARNING",
+        "field": "d0_shadow_source_age_p95_min",
+        "check": lambda v: (
+            v is not None and v > 75,
+            f"D-0 shadow source age p95 {v:.0f}min",
+            "",
+        ),
+    },
+    "d0_shadow_settled_pf_low": {
+        "severity": "WARNING",
+        "field": "d0_shadow_settled_pf",
+        "check": lambda v: (
+            v is not None and v < 1.0,
+            f"D-0 shadow settled PF {v:.2f}",
             "",
         ),
     },

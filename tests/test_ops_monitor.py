@@ -1,6 +1,7 @@
 """Tests for v2/ops_monitor.py — metrics collection, thresholds, alerting."""
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -89,6 +90,12 @@ class TestSchema:
         assert "wallet_basis_gap_usdc" in cols
         assert "model_audit_shadow_warning_cities" in cols
         assert "model_audit_shadow_warning_live_cities" in cols
+        assert "d0_shadow_candidates_24h" in cols
+        assert "d0_shadow_paper_fills_24h" in cols
+        assert "d0_shadow_source_age_p95_min" in cols
+        assert "d0_shadow_stale_source_count" in cols
+        assert "d0_shadow_settled_pf" in cols
+        assert "d0_shadow_settled_net_pnl" in cols
         conn.close()
 
     def test_ensure_ops_tables_idempotent(self, ops_db):
@@ -147,6 +154,34 @@ class TestPersistMetrics:
         assert row[2] == 7
         assert row[3] == -10.0
         assert row[4] == 1
+        conn.close()
+
+    def test_persist_d0_shadow_metrics(self, ops_db):
+        _, make_conn = ops_db
+        metrics = {
+            "ts": "2026-05-10T18:00:00+00:00",
+            "d0_shadow_candidates_24h": 3,
+            "d0_shadow_paper_fills_24h": 2,
+            "d0_shadow_source_age_p95_min": 28.0,
+            "d0_shadow_stale_source_count": 0,
+            "d0_shadow_settled_pf": 1.4,
+            "d0_shadow_settled_net_pnl": 12.5,
+        }
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            _persist_metrics(metrics)
+
+        conn = make_conn()
+        row = conn.execute(
+            """SELECT d0_shadow_candidates_24h, d0_shadow_paper_fills_24h,
+                      d0_shadow_source_age_p95_min, d0_shadow_settled_pf,
+                      d0_shadow_settled_net_pnl
+               FROM ops_metrics"""
+        ).fetchone()
+        assert row[0] == 3
+        assert row[1] == 2
+        assert row[2] == 28.0
+        assert row[3] == 1.4
+        assert row[4] == 12.5
         conn.close()
 
 
@@ -220,6 +255,24 @@ class TestThresholds:
         breaches = check_thresholds(metrics)
         keys = [b["alert_key"] for b in breaches]
         assert "model_audit_shadow_warning_live" in keys
+
+    def test_d0_shadow_stale_source_triggers(self):
+        metrics = {"d0_shadow_stale_source_count": 1}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "d0_shadow_stale_sources" in keys
+
+    def test_d0_shadow_source_age_p95_triggers(self):
+        metrics = {"d0_shadow_source_age_p95_min": 91.0}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "d0_shadow_source_age_p95" in keys
+
+    def test_d0_shadow_settled_pf_low_triggers(self):
+        metrics = {"d0_shadow_settled_pf": 0.8}
+        breaches = check_thresholds(metrics)
+        keys = [b["alert_key"] for b in breaches]
+        assert "d0_shadow_settled_pf_low" in keys
 
 
 class TestAlertUpsert:
@@ -300,6 +353,153 @@ class TestCollectMetrics:
         assert "ts" in metrics
         assert metrics["redis_ok"] == 0
         assert metrics.get("signals_15m", 0) == 0
+
+    @pytest.mark.asyncio
+    async def test_collect_includes_d0_shadow_metrics(self, ops_db):
+        from wallet_analytics.d0_shadow_store import (
+            ensure_d0_shadow_schema,
+            record_d0_shadow_run,
+            upsert_d0_shadow_candidates,
+        )
+
+        _, make_conn = ops_db
+        conn = make_conn()
+        conn.row_factory = sqlite3.Row
+        ensure_d0_shadow_schema(conn)
+        now = datetime.now(timezone.utc).isoformat()
+        record_d0_shadow_run(
+            conn,
+            run_id="run-1",
+            run_ts=now,
+            mode="paper_dry",
+            strategy_version="d0_shadow_v1",
+            city_count=1,
+            candidate_count=1,
+        )
+        upsert_d0_shadow_candidates(
+            conn,
+            run_id="run-1",
+            candidates=[
+                {
+                    "candidate_key": "Austin|2026-05-10|>=90|YES|" + now,
+                    "replay_ts": now,
+                    "city": "Austin",
+                    "market_date": "2026-05-10",
+                    "bucket": ">=90",
+                    "side": "YES",
+                    "candidate_class": "d0_tail_threshold_lock",
+                    "strategy_variant": "running_max_only",
+                    "observed_running_max": 91.0,
+                    "observed_max_source": "metar",
+                    "observed_max_age_min": 20.0,
+                    "remaining_cross_prob": 0.0,
+                    "entry_price": 0.93,
+                    "market_yield": 0.07,
+                    "price_band": "85-95c",
+                    "source_confidence": "ready",
+                    "wallet_participation": "absent",
+                    "tail_loss_flag": 0,
+                    "decision_label": "pre-lock candidate",
+                    "quote_fetch_ts": now,
+                    "paper_status": "paper_filled",
+                    "paper_fill_price": 0.93,
+                    "paper_fill_shares": 100.0,
+                    "paper_notional": 93.0,
+                    "paper_fill_reason": "crossed_snapshot_ask",
+                }
+            ],
+        )
+        conn.close()
+
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            with patch("v2.bankroll.effective_bankroll", return_value=500.0):
+                with patch("v2.ops_monitor._get_wallet_usdc_cached", return_value=None):
+                    with patch("v2.ops_monitor._get_open_order_metrics_cached", return_value=None):
+                        metrics = await collect_metrics(redis=None)
+
+        assert metrics["d0_shadow_candidates_24h"] == 1
+        assert metrics["d0_shadow_paper_fills_24h"] == 1
+        assert metrics["d0_shadow_source_age_p95_min"] == 20.0
+        assert metrics["d0_shadow_settled_pf"] is None
+
+    @pytest.mark.asyncio
+    async def test_collect_d0_shadow_settled_pf_uses_settled_window(self, ops_db):
+        from wallet_analytics.d0_shadow_store import (
+            ensure_d0_shadow_schema,
+            record_d0_shadow_run,
+            settle_d0_shadow_candidate,
+            upsert_d0_shadow_candidates,
+        )
+
+        _, make_conn = ops_db
+        conn = make_conn()
+        conn.row_factory = sqlite3.Row
+        ensure_d0_shadow_schema(conn)
+        old_replay = datetime.now(timezone.utc) - timedelta(days=30)
+        record_d0_shadow_run(
+            conn,
+            run_id="run-settled",
+            run_ts=old_replay.isoformat(),
+            mode="paper_dry",
+            strategy_version="d0_shadow_v1",
+            city_count=1,
+            candidate_count=20,
+        )
+        candidates = []
+        for index in range(20):
+            market_date = (old_replay.date() + timedelta(days=index)).isoformat()
+            candidates.append(
+                {
+                    "candidate_key": f"Austin|{market_date}|>=90|YES|{index}",
+                    "replay_ts": old_replay.isoformat(),
+                    "city": "Austin",
+                    "market_date": market_date,
+                    "bucket": ">=90",
+                    "side": "YES",
+                    "candidate_class": "d0_tail_threshold_lock",
+                    "strategy_variant": "running_max_only",
+                    "observed_running_max": 91.0,
+                    "observed_max_source": "metar",
+                    "observed_max_age_min": 20.0,
+                    "remaining_cross_prob": 0.0,
+                    "entry_price": 0.93,
+                    "market_yield": 0.07,
+                    "price_band": "85-95c",
+                    "source_confidence": "ready",
+                    "wallet_participation": "absent",
+                    "tail_loss_flag": 0,
+                    "decision_label": "pre-lock candidate",
+                    "quote_fetch_ts": old_replay.isoformat(),
+                    "paper_status": "paper_filled",
+                    "paper_fill_price": 0.93,
+                    "paper_fill_shares": 100.0,
+                    "paper_notional": 93.0,
+                    "paper_fill_reason": "crossed_snapshot_ask",
+                }
+            )
+        upsert_d0_shadow_candidates(conn, run_id="run-settled", candidates=candidates)
+        for index in range(20):
+            settle_d0_shadow_candidate(
+                conn,
+                candidate_key=f"Austin|{(old_replay.date() + timedelta(days=index)).isoformat()}|>=90|YES|{index}",
+                final_wu_max=92.0,
+                settled_win=index < 10,
+                gross_profit=10.0 if index < 10 else 0.0,
+                gross_loss=0.0 if index < 10 else 5.0,
+                net_pnl=10.0 if index < 10 else -5.0,
+                settled_at=datetime.now(timezone.utc).isoformat(),
+            )
+        conn.close()
+
+        with patch("v2.ops_monitor.get_conn", side_effect=make_conn):
+            with patch("v2.bankroll.effective_bankroll", return_value=500.0):
+                with patch("v2.ops_monitor._get_wallet_usdc_cached", return_value=None):
+                    with patch("v2.ops_monitor._get_open_order_metrics_cached", return_value=None):
+                        metrics = await collect_metrics(redis=None)
+
+        assert metrics["d0_shadow_candidates_24h"] == 0
+        assert metrics["d0_shadow_settled_pf"] == 2.0
+        assert metrics["d0_shadow_settled_net_pnl"] == 50.0
 
     @pytest.mark.asyncio
     async def test_collect_computes_wallet_drift(self, ops_db):
