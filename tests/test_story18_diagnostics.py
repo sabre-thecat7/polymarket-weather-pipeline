@@ -828,3 +828,75 @@ def test_ops_xgb_shadow_exposes_lead_coverage_and_missing_keys():
             "lead_label": "D-0",
         }
     ]
+
+
+def test_d0_shadow_monitor_endpoint_returns_summary():
+    import dashboard_v2_api
+    from wallet_analytics.d0_shadow_store import (
+        ensure_d0_shadow_schema,
+        record_d0_shadow_run,
+        upsert_d0_shadow_candidates,
+    )
+
+    with tempfile.NamedTemporaryFile(suffix=".db") as handle:
+        trading_db = handle.name
+        conn = sqlite3.connect(trading_db)
+        conn.row_factory = sqlite3.Row
+        ensure_d0_shadow_schema(conn)
+        record_d0_shadow_run(
+            conn,
+            run_id="run-1",
+            run_ts=datetime.now(timezone.utc).isoformat(),
+            mode="paper_dry",
+            strategy_version="d0_shadow_v1",
+            city_count=1,
+            candidate_count=1,
+        )
+        upsert_d0_shadow_candidates(
+            conn,
+            run_id="run-1",
+            candidates=[
+                {
+                    "candidate_key": ("Austin|2026-05-10|>=90|YES|2026-05-10T18:00:00+00:00"),
+                    "replay_ts": datetime.now(timezone.utc).isoformat(),
+                    "city": "Austin",
+                    "market_date": "2026-05-10",
+                    "bucket": ">=90",
+                    "side": "YES",
+                    "candidate_class": "d0_tail_threshold_lock",
+                    "strategy_variant": "running_max_only",
+                    "observed_running_max": 91.0,
+                    "observed_max_source": "metar",
+                    "observed_max_age_min": 20.0,
+                    "remaining_cross_prob": 0.0,
+                    "entry_price": 0.93,
+                    "market_yield": 0.07,
+                    "price_band": "85-95c",
+                    "source_confidence": "ready",
+                    "wallet_participation": "absent",
+                    "tail_loss_flag": 0,
+                    "decision_label": "pre-lock candidate",
+                    "quote_fetch_ts": "2026-05-10T18:00:00+00:00",
+                    "paper_status": "paper_filled",
+                    "paper_fill_price": 0.93,
+                    "paper_fill_shares": 100.0,
+                    "paper_notional": 93.0,
+                    "paper_fill_reason": "crossed_snapshot_ask",
+                }
+            ],
+        )
+        conn.close()
+
+        def _get_trading():
+            test_conn = sqlite3.connect(trading_db)
+            test_conn.row_factory = sqlite3.Row
+            return test_conn
+
+        with patch("dashboard_v2_api._get_db", side_effect=_get_trading):
+            payload = _run(dashboard_v2_api.d0_shadow_monitor(hours=24, limit=10))
+
+    assert payload["hours"] == 24
+    assert payload["summary"]["candidate_count"] == 1
+    assert payload["summary"]["paper_filled_count"] == 1
+    assert payload["candidates"][0]["city"] == "Austin"
+    assert payload["candidates"][0]["paper_status"] == "paper_filled"

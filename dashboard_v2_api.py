@@ -28,6 +28,11 @@ from scripts.validate_v2_execution import (
 )
 from split_db_reads import get_wu_latest_date
 from v2 import config as v2cfg
+from wallet_analytics.d0_shadow_store import (
+    compute_d0_shadow_summary,
+    ensure_d0_shadow_schema,
+    load_recent_d0_shadow_candidates,
+)
 from wallet_analytics.edge_lab import build_wallet_edge_payload
 from wallet_analytics.service import (
     DEFAULT_WALLET,
@@ -2379,6 +2384,46 @@ async def ops_xgb_shadow(hours: int = 168):
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "leads": [],
             "missing_shadow_keys": [],
+        }
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.get("/api/d0-shadow-monitor")
+async def d0_shadow_monitor(hours: int = 24, limit: int = 50):
+    """Dedicated D-0 shadow/paper monitor."""
+    hours = min(max(hours, 1), 168)
+    limit = min(max(limit, 1), 200)
+    conn = None
+    try:
+        conn = _get_db()
+        ensure_d0_shadow_schema(conn)
+        return {
+            "hours": hours,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "summary": compute_d0_shadow_summary(conn, hours=hours),
+            "candidates": load_recent_d0_shadow_candidates(conn, limit=limit),
+        }
+    except sqlite3.Error:
+        log.exception("d0-shadow-monitor endpoint failed")
+        return {
+            "hours": hours,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "summary": {
+                "hours": hours,
+                "candidate_count": 0,
+                "paper_filled_count": 0,
+                "stale_source_count": 0,
+                "source_age_p95_min": None,
+                "city_count": 0,
+                "settled_count": 0,
+                "gross_profit": 0.0,
+                "gross_loss": 0.0,
+                "net_pnl": 0.0,
+                "pf": None,
+            },
+            "candidates": [],
         }
     finally:
         if conn:

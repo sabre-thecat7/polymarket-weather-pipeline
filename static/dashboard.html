@@ -179,6 +179,59 @@
                 <div id="ops-xgb-empty" class="hidden text-xs text-slate-500 mt-2">No XGB shadow coverage data in the current lookback.</div>
                 <div id="ops-xgb-missing" class="text-[11px] text-slate-500 mt-3"></div>
             </div>
+            <div class="mt-4 p-3 rounded border" style="background:#0d1117; border-color:#252547;">
+                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-2">
+                    <div>
+                        <div class="text-slate-300 font-bold text-xs">D-0 Shadow Monitor</div>
+                        <div class="text-[11px] text-slate-500">Weather-first running-max candidates and paper fills. Default lookback: 24h.</div>
+                    </div>
+                    <div id="d0-shadow-meta" class="text-[11px] text-slate-500">Loading...</div>
+                </div>
+                <div class="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs mb-3">
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">Candidates</div>
+                        <div id="d0-shadow-candidates" class="text-slate-100 font-mono text-base">0</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">Paper Fills</div>
+                        <div id="d0-shadow-fills" class="text-slate-100 font-mono text-base">0</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">Source p95</div>
+                        <div id="d0-shadow-age" class="text-slate-100 font-mono text-base">n/a</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">Stale</div>
+                        <div id="d0-shadow-stale" class="text-slate-100 font-mono text-base">0</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">Settled PF</div>
+                        <div id="d0-shadow-pf" class="text-slate-100 font-mono text-base">n/a</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">Net P&L</div>
+                        <div id="d0-shadow-pnl" class="text-slate-100 font-mono text-base">$0</div>
+                    </div>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-xs">
+                        <thead class="text-slate-500">
+                            <tr class="border-b border-dark-700">
+                                <th class="text-left p-2">Replay</th>
+                                <th class="text-left p-2">City</th>
+                                <th class="text-left p-2">Bucket</th>
+                                <th class="text-left p-2">Side</th>
+                                <th class="text-left p-2">Class</th>
+                                <th class="text-right p-2">Price</th>
+                                <th class="text-right p-2">Age</th>
+                                <th class="text-left p-2">Paper</th>
+                            </tr>
+                        </thead>
+                        <tbody id="d0-shadow-body"></tbody>
+                    </table>
+                </div>
+                <div id="d0-shadow-empty" class="hidden text-xs text-slate-500 mt-2">No D-0 shadow candidates in the current lookback.</div>
+            </div>
         </div>
     </div>
 
@@ -2001,6 +2054,58 @@
         }
     }
 
+    async function loadD0ShadowMonitor() {
+        const body = document.getElementById('d0-shadow-body');
+        const empty = document.getElementById('d0-shadow-empty');
+        const meta = document.getElementById('d0-shadow-meta');
+        if (!body || !empty || !meta) return;
+
+        try {
+            const r = await fetch('/api/d0-shadow-monitor?hours=24&limit=25');
+            const payload = await r.json();
+            const summary = payload.summary || {};
+            const candidates = payload.candidates || [];
+            const sourceAge = summary.source_age_p95_min;
+            const pf = summary.pf;
+
+            meta.textContent = `${summary.city_count || 0} cities | ${summary.settled_count || 0} settled | ${payload.hours || 24}h`;
+            document.getElementById('d0-shadow-candidates').textContent = summary.candidate_count || 0;
+            document.getElementById('d0-shadow-fills').textContent = summary.paper_filled_count || 0;
+            document.getElementById('d0-shadow-age').textContent = sourceAge == null ? 'n/a' : `${sourceAge}m`;
+            document.getElementById('d0-shadow-stale').textContent = summary.stale_source_count || 0;
+            document.getElementById('d0-shadow-pf').textContent = pf == null ? 'n/a' : Number(pf).toFixed(2);
+            document.getElementById('d0-shadow-pnl').textContent = `$${Math.round(summary.net_pnl || 0)}`;
+
+            if (!candidates.length) {
+                body.innerHTML = '';
+                empty.classList.remove('hidden');
+                return;
+            }
+
+            empty.classList.add('hidden');
+            body.innerHTML = candidates.map(row => {
+                const price = row.entry_price == null ? '' : Number(row.entry_price).toFixed(3);
+                const age = row.observed_max_age_min == null ? '' : `${row.observed_max_age_min}m`;
+                const priceClass = Number(row.entry_price || 0) >= 0.95 ? 'text-yellow-300' : 'text-slate-300';
+                const staleClass = Number(row.observed_max_age_min || 0) > 75 ? 'text-red-400' : 'text-slate-300';
+                return `<tr class="table-row border-b border-dark-700">
+                    <td class="p-2 font-mono text-slate-500">${escapeHtml(String(row.replay_ts || '').slice(5, 16))}</td>
+                    <td class="p-2 text-slate-200">${escapeHtml(row.city || '')}</td>
+                    <td class="p-2 font-mono text-slate-300">${escapeHtml(row.bucket || '')}</td>
+                    <td class="p-2 text-slate-300">${escapeHtml(row.side || '')}</td>
+                    <td class="p-2 text-slate-300">${escapeHtml(row.candidate_class || '')}</td>
+                    <td class="p-2 text-right font-mono ${priceClass}">${price}</td>
+                    <td class="p-2 text-right font-mono ${staleClass}">${age}</td>
+                    <td class="p-2 text-slate-300">${escapeHtml(row.paper_status || '')}</td>
+                </tr>`;
+            }).join('');
+        } catch(e) {
+            body.innerHTML = '';
+            empty.classList.remove('hidden');
+            meta.textContent = 'D-0 shadow monitor unavailable';
+        }
+    }
+
     // Initial load + auto-refresh every 30s
     refresh();
     loadHealth();
@@ -2008,12 +2113,14 @@
     loadOpsAlerts();
     loadOpsSegmentGap();
     loadOpsXgbShadow();
+    loadD0ShadowMonitor();
     setInterval(refresh, 30000);
     setInterval(loadHealth, 30000);
     setInterval(loadOpsMetrics, 60000);  // OPS metrics refresh every 60s
     setInterval(loadOpsAlerts, 30000);
     setInterval(loadOpsSegmentGap, 60000);
     setInterval(loadOpsXgbShadow, 60000);
+    setInterval(loadD0ShadowMonitor, 60000);
     </script>
 </body>
 </html>
