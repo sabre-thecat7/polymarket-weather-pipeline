@@ -80,6 +80,23 @@ def test_next_passive_price_does_not_cross_ask():
     assert decision.price is None
 
 
+def test_next_passive_price_holds_on_non_finite_book_inputs():
+    for kwargs in (
+        {"current_price": 0.04, "bid": 0.05, "ask": float("nan")},
+        {"current_price": 0.04, "bid": float("inf"), "ask": 0.08},
+        {"current_price": float("nan"), "bid": 0.05, "ask": 0.08},
+    ):
+        decision = next_passive_price(
+            **kwargs,
+            model_prob=0.12,
+            min_edge=0.015,
+            tick=0.01,
+        )
+
+        assert decision.action == "hold"
+        assert decision.price is None
+
+
 def test_final_cross_allowed_only_when_ask_is_lotto_and_edge_pays():
     decision = final_cross_decision(
         ask=0.09,

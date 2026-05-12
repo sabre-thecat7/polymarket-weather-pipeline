@@ -58,6 +58,9 @@ def next_passive_price(
     current_price = float(current_price or 0.0)
     bid = float(bid or 0.0)
     ask = float(ask or 0.0)
+    if not isfinite(current_price) or not isfinite(bid) or not isfinite(ask):
+        return D1YesLottoDecision("hold", None, None, None)
+
     passive_ceiling = max_price
     if ask > 0:
         passive_ceiling = min(passive_ceiling, round(ask - tick, 2))
