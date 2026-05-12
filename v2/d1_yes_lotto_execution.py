@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from math import isfinite
 
 LOTTO_PRICE_CEILING = 0.10
-LOTTO_PRICE_FLOOR = 0.08
 
 
 @dataclass(frozen=True)
@@ -28,9 +27,8 @@ def max_executable_price(*, model_prob: float, min_edge: float, tick: float = 0.
     if not isfinite(float(model_prob)):
         return None
     best_price = None
-    min_cent = int(round(LOTTO_PRICE_FLOOR * 100))
     max_cent = int(round((LOTTO_PRICE_CEILING - tick) * 100))
-    for cent in range(min_cent, max_cent + 1):
+    for cent in range(1, max_cent + 1):
         candidate = round(cent / 100.0, 2)
         if all_in_edge(model_prob=model_prob, price=candidate) >= float(min_edge):
             best_price = candidate

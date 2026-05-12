@@ -23,7 +23,8 @@ def test_max_executable_price_never_reaches_ten_cents():
 
 
 def test_max_executable_price_requires_edge_floor():
-    assert max_executable_price(model_prob=0.095, min_edge=0.015) is None
+    assert max_executable_price(model_prob=0.02, min_edge=0.015) is None
+    assert max_executable_price(model_prob=0.095, min_edge=0.015) == pytest.approx(0.07)
 
 
 def test_next_passive_price_improves_one_tick_below_ask():
