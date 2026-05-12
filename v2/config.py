@@ -326,6 +326,42 @@ V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE = _env_float_strict(
     "V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE",
     0.0,
 )
+V2_D1_YES_LOTTO_REVAL_INTERVAL_S = _env_int_strict(
+    "V2_D1_YES_LOTTO_REVAL_INTERVAL_S",
+    30,
+    min_value=10,
+)
+V2_D1_YES_LOTTO_MAX_ATTEMPT_AGE_S = _env_int_strict(
+    "V2_D1_YES_LOTTO_MAX_ATTEMPT_AGE_S",
+    300,
+    min_value=60,
+)
+V2_D1_YES_LOTTO_FINAL_CROSS_MIN_EDGE = _env_float_strict(
+    "V2_D1_YES_LOTTO_FINAL_CROSS_MIN_EDGE",
+    0.015,
+)
+V2_D1_YES_LOTTO_MIN_TICKET_USD = _env_float_strict(
+    "V2_D1_YES_LOTTO_MIN_TICKET_USD",
+    5.0,
+    min_value=0.0,
+)
+V2_D1_YES_LOTTO_PASSIVE_IMPROVEMENTS_BEFORE_CROSS = _env_int_strict(
+    "V2_D1_YES_LOTTO_PASSIVE_IMPROVEMENTS_BEFORE_CROSS",
+    4,
+    min_value=0,
+)
+
+V2_D1_YES_LOTTO_STAGE_PASSIVE = "passive"
+V2_D1_YES_LOTTO_STAGE_IMPROVE = "improve"
+V2_D1_YES_LOTTO_STAGE_CROSS = "cross"
+
+V2_D1_YES_LOTTO_TERMINAL_FILLED = "filled"
+V2_D1_YES_LOTTO_TERMINAL_PARTIAL_THEN_CANCEL = "partial_then_cancel"
+V2_D1_YES_LOTTO_TERMINAL_STALE = "cancel_stale"
+V2_D1_YES_LOTTO_TERMINAL_EDGE_GONE = "cancel_edge_gone"
+V2_D1_YES_LOTTO_TERMINAL_PRICE_NOT_LOTTO = "cancel_price_not_lotto"
+V2_D1_YES_LOTTO_TERMINAL_BUDGET = "cancel_budget"
+V2_D1_YES_LOTTO_TERMINAL_CLOB_ERROR = "cancel_clob_error"
 V2_D1_YES_LOTTO_DISABLED_REJECT_REASON = "d1_yes_lotto_disabled"
 V2_D1_YES_LOTTO_CITY_REJECT_REASON = "d1_yes_lotto_city_not_live"
 V2_D1_YES_LOTTO_PRICE_REJECT_REASON = "d1_yes_lotto_price_not_lotto"

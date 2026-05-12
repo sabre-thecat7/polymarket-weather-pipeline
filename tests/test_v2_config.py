@@ -137,6 +137,30 @@ def test_d1_yes_lotto_default_city_set_and_allocations(monkeypatch):
     assert cfg.live_yes_lotto_budget_for_lead(48) == pytest.approx(0.0)
 
 
+def test_d1_yes_lotto_balanced_fill_defaults(monkeypatch):
+    monkeypatch.delenv("V2_D1_YES_LOTTO_REVAL_INTERVAL_S", raising=False)
+    monkeypatch.delenv("V2_D1_YES_LOTTO_MAX_ATTEMPT_AGE_S", raising=False)
+    monkeypatch.delenv("V2_D1_YES_LOTTO_FINAL_CROSS_MIN_EDGE", raising=False)
+    monkeypatch.delenv("V2_D1_YES_LOTTO_MIN_TICKET_USD", raising=False)
+    monkeypatch.delenv("V2_D1_YES_LOTTO_PASSIVE_IMPROVEMENTS_BEFORE_CROSS", raising=False)
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D1_YES_LOTTO_REVAL_INTERVAL_S == 30
+    assert cfg.V2_D1_YES_LOTTO_MAX_ATTEMPT_AGE_S == 300
+    assert cfg.V2_D1_YES_LOTTO_FINAL_CROSS_MIN_EDGE == pytest.approx(0.015)
+    assert cfg.V2_D1_YES_LOTTO_MIN_TICKET_USD == pytest.approx(5.0)
+    assert cfg.V2_D1_YES_LOTTO_PASSIVE_IMPROVEMENTS_BEFORE_CROSS == 4
+    assert cfg.V2_D1_YES_LOTTO_STAGE_PASSIVE == "passive"
+    assert cfg.V2_D1_YES_LOTTO_STAGE_CROSS == "cross"
+    assert cfg.V2_D1_YES_LOTTO_TERMINAL_STALE == "cancel_stale"
+    assert cfg.V2_D1_YES_LOTTO_TERMINAL_EDGE_GONE == "cancel_edge_gone"
+    assert cfg.V2_D1_YES_LOTTO_TERMINAL_PRICE_NOT_LOTTO == "cancel_price_not_lotto"
+    assert cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET == "cancel_budget"
+    assert cfg.V2_D1_YES_LOTTO_TERMINAL_CLOB_ERROR == "cancel_clob_error"
+    assert cfg.V2_D1_YES_LOTTO_TERMINAL_PARTIAL_THEN_CANCEL == "partial_then_cancel"
+
+
 def test_d1_yes_lotto_env_city_override_uses_equal_weights(monkeypatch):
     monkeypatch.setenv("V2_D1_YES_LOTTO_LIVE_CITIES", "Austin,Toronto")
 
