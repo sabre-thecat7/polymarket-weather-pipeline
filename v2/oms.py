@@ -110,6 +110,10 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     exit_reason TEXT,
     reject_reason TEXT,
     latency_ms REAL,
+    attempt_started_at TEXT,
+    repost_count INTEGER DEFAULT 0,
+    execution_stage TEXT,
+    terminal_reason TEXT,
     simulated_fill_price REAL,
     order_hash TEXT,
     posted_price REAL,
@@ -757,6 +761,10 @@ class OMS:
             "mode": self.mode,
             "reject_reason": reject_reason,
             "execution_algo": signal.get("_execution_algo_hint"),
+            "attempt_started_at": signal.get("_attempt_started_at") or now,
+            "repost_count": int(signal.get("_repost_count") or 0),
+            "execution_stage": signal.get("_execution_stage"),
+            "terminal_reason": signal.get("_terminal_reason") or reject_reason,
             "created_at": now,
             "updated_at": now,
         }
@@ -834,6 +842,18 @@ class OMS:
                 if "duplicate column" not in str(e).lower():
                     log.error("Failed to add execution_algo column: %s", e)
                     raise
+            for column_name, column_sql in (
+                ("attempt_started_at", "TEXT"),
+                ("repost_count", "INTEGER DEFAULT 0"),
+                ("execution_stage", "TEXT"),
+                ("terminal_reason", "TEXT"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE v2_orders ADD COLUMN {column_name} {column_sql}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():
+                        log.error("Failed to add %s column: %s", column_name, e)
+                        raise
             conn.commit()
         except Exception:
             log.exception("Failed to create OMS tables")
@@ -1166,6 +1186,15 @@ class OMS:
             "mode": self.mode,
             "execution_algo": execution_algo,
             "latency_ms": round((time.monotonic() - t0) * 1000, 1),
+            "attempt_started_at": signal.get("_attempt_started_at") or now,
+            "repost_count": int(signal.get("_repost_count") or 0),
+            "execution_stage": signal.get("_execution_stage")
+            or (
+                v2cfg.V2_D1_YES_LOTTO_STAGE_PASSIVE
+                if self.mode == "live" and self._is_d1_yes_lotto_signal(signal)
+                else None
+            ),
+            "terminal_reason": signal.get("_terminal_reason"),
             "created_at": now,
             "updated_at": now,
         }
@@ -1433,8 +1462,9 @@ class OMS:
                  shares, edge, signal_source, status, condition_id, clob_token_id,
                  lead_hours, local_hour, hours_to_peak, mode, order_action,
                  source_position_id, exit_reason, reject_reason, execution_algo, latency_ms,
+                 attempt_started_at, repost_count, execution_stage, terminal_reason,
                  created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -1460,6 +1490,10 @@ class OMS:
                     order.get("reject_reason"),
                     order.get("execution_algo"),
                     order.get("latency_ms"),
+                    order.get("attempt_started_at"),
+                    order.get("repost_count", 0),
+                    order.get("execution_stage"),
+                    order.get("terminal_reason"),
                     order["created_at"],
                     order["updated_at"],
                 ],

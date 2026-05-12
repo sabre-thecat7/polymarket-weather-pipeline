@@ -6,6 +6,7 @@ Two things worth testing:
 """
 
 import os
+import sqlite3
 import sys
 
 import pytest
@@ -21,6 +22,38 @@ def _enable_live_order_placement_for_existing_oms_tests(monkeypatch):
     from v2 import config as v2cfg
 
     monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+
+
+def test_oms_schema_adds_d1_yes_lotto_execution_metadata(monkeypatch):
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:")
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+
+    OMS(redis=_Redis(), mode="live")
+
+    columns = {row[1] for row in raw.execute("PRAGMA table_info(v2_orders)").fetchall()}
+    raw.close()
+
+    assert "attempt_started_at" in columns
+    assert "repost_count" in columns
+    assert "execution_stage" in columns
+    assert "terminal_reason" in columns
 
 
 # ── State Machine Transitions ────────────────────────────────
