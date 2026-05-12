@@ -27,7 +27,7 @@ def max_executable_price(*, model_prob: float, min_edge: float, tick: float = 0.
     model_prob = float(model_prob)
     min_edge = float(min_edge)
     tick = float(tick)
-    if not isfinite(model_prob) or not isfinite(tick) or tick <= 0:
+    if not isfinite(model_prob) or not isfinite(min_edge) or not isfinite(tick) or tick <= 0:
         return None
     best_price = None
     multiple = 1
@@ -79,11 +79,15 @@ def final_cross_decision(
     min_edge: float,
 ) -> D1YesLottoDecision:
     ask = float(ask or 0.0)
-    if ask <= 0:
+    model_prob = float(model_prob)
+    min_edge = float(min_edge)
+    if not isfinite(ask) or ask <= 0:
         return D1YesLottoDecision("cancel", None, "cancel_price_not_lotto", None)
+    if not isfinite(model_prob) or not isfinite(min_edge):
+        return D1YesLottoDecision("cancel", None, "cancel_edge_gone", None)
     ask = round(ask, 2)
     if ask >= LOTTO_PRICE_CEILING:
         return D1YesLottoDecision("cancel", None, "cancel_price_not_lotto", None)
-    if all_in_edge(model_prob=float(model_prob), price=ask) < float(min_edge):
+    if all_in_edge(model_prob=model_prob, price=ask) < min_edge:
         return D1YesLottoDecision("cancel", None, "cancel_edge_gone", None)
     return D1YesLottoDecision("cross", ask, None, "cross")

@@ -30,6 +30,19 @@ def test_max_executable_price_uses_tick_grid():
     ) == pytest.approx(0.09)
 
 
+def test_max_executable_price_rejects_non_finite_inputs():
+    assert max_executable_price(model_prob=float("nan"), min_edge=0.015) is None
+    assert max_executable_price(model_prob=0.20, min_edge=float("nan")) is None
+    assert max_executable_price(model_prob=0.20, min_edge=float("inf")) is None
+    assert max_executable_price(model_prob=0.20, min_edge=0.015, tick=-0.01) is None
+    assert max_executable_price(model_prob=0.20, min_edge=0.015, tick=float("nan")) is None
+    assert max_executable_price(model_prob=0.20, min_edge=0.015, tick=float("inf")) is None
+
+
+def test_max_executable_price_has_no_hidden_lower_floor():
+    assert max_executable_price(model_prob=0.04, min_edge=0.015) == pytest.approx(0.02)
+
+
 def test_max_executable_price_requires_edge_floor():
     assert max_executable_price(model_prob=0.02, min_edge=0.015) is None
     assert max_executable_price(model_prob=0.095, min_edge=0.015) == pytest.approx(0.07)
@@ -102,6 +115,17 @@ def test_final_cross_blocks_ask_that_rounds_to_ten_cents():
 
     assert decision.action == "cancel"
     assert decision.terminal_reason == "cancel_price_not_lotto"
+
+
+def test_final_cross_blocks_non_finite_inputs():
+    for kwargs in (
+        {"ask": float("nan"), "model_prob": 0.20, "min_edge": 0.015},
+        {"ask": 0.09, "model_prob": float("nan"), "min_edge": 0.015},
+        {"ask": 0.09, "model_prob": 0.20, "min_edge": float("nan")},
+    ):
+        decision = final_cross_decision(**kwargs)
+
+        assert decision.action == "cancel"
 
 
 def test_final_cross_blocks_weak_edge():
