@@ -213,6 +213,7 @@ V2_D2_NO_BAND_REJECT_REASON = "d2_no_entry_band_block"
 V2_LIVE_NO_MISSING_PRICE_REJECT_REASON = "live_no_missing_price"
 V2_LIVE_NO_MISSING_EDGE_REJECT_REASON = "live_no_missing_edge"
 V2_LIVE_NO_85C_PLUS_REJECT_REASON = "live_no_85c_plus_block"
+V2_POSTED_LIVE_NO_85C_PLUS_REJECT_REASON = "posted_live_no_85c_plus_block"
 V2_D2_OLS_XGB_CONFIRMATION_REJECT_REASON = "d2_ols_xgb_confirmation_missing"
 V2_LIVE_SAME_KEY_EXPOSURE_REJECT_REASON = "same_key_exposure_cap"
 V2_XGB_LIVE_PILOT_ENABLED = _env_bool("V2_XGB_LIVE_PILOT_ENABLED", True)
@@ -221,6 +222,7 @@ V2_XGB_D2_LIVE_REJECT_REASON = "xgb_d2_live_disabled"
 V2_XGB_LIVE_SIZE_MULTIPLIER = _env_float_strict("V2_XGB_LIVE_SIZE_MULTIPLIER", 0.25)
 V2_XGB_LIVE_MAX_SIZE_USD = _env_float_strict("V2_XGB_LIVE_MAX_SIZE_USD", 10.0)
 V2_LIVE_NO_70_85C_REJECT_REASON = "live_no_70_85c_block"
+V2_POSTED_LIVE_NO_70_85C_REJECT_REASON = "posted_live_no_70_85c_block"
 V2_XGB_NO_70_85C_REJECT_REASON = V2_LIVE_NO_70_85C_REJECT_REASON
 V2_XGB_MISSING_PRICE_REJECT_REASON = "xgb_missing_price"
 V2_D2_LIVE_ENABLED = _env_bool("V2_D2_LIVE_ENABLED", True)
@@ -277,6 +279,61 @@ V2_NO_EMPTY_BOOK_PASSIVE_TTL_S = _env_int_strict(
     min_value=30,
 )
 V2_NO_EMPTY_BOOK_PASSIVE_REJECT_REASON = "no_empty_book_passive_cap"
+V2_D1_YES_LOTTO_LIVE_ENABLED = _env_bool("V2_D1_YES_LOTTO_LIVE_ENABLED", True)
+V2_D1_YES_LOTTO_LIVE_BUDGET_USD = _env_float_strict(
+    "V2_D1_YES_LOTTO_LIVE_BUDGET_USD",
+    1500.0,
+    min_value=1.0,
+)
+V2_D1_YES_LOTTO_MAX_SIZE_USD = _env_float_strict(
+    "V2_D1_YES_LOTTO_MAX_SIZE_USD",
+    100.0,
+    min_value=1.0,
+)
+V2_D1_YES_LOTTO_MAX_ENTRY_PRICE = _env_float_strict(
+    "V2_D1_YES_LOTTO_MAX_ENTRY_PRICE",
+    0.10,
+)
+V2_D1_YES_LOTTO_MIN_EDGE = _env_float_strict(
+    "V2_D1_YES_LOTTO_MIN_EDGE",
+    0.0,
+)
+V2_D1_YES_LOTTO_MAX_ABS_EDGE = _env_float_strict(
+    "V2_D1_YES_LOTTO_MAX_ABS_EDGE",
+    0.15,
+)
+V2_D1_YES_LOTTO_PASSIVE_TTL_S = _env_int_strict(
+    "V2_D1_YES_LOTTO_PASSIVE_TTL_S",
+    120,
+    min_value=30,
+)
+V2_D1_YES_LOTTO_ESCALATION_ENABLED = _env_bool("V2_D1_YES_LOTTO_ESCALATION_ENABLED", True)
+V2_D1_YES_LOTTO_ESCALATION_ATTEMPT_TTL_S = _env_int_strict(
+    "V2_D1_YES_LOTTO_ESCALATION_ATTEMPT_TTL_S",
+    30,
+    min_value=10,
+)
+V2_D1_YES_LOTTO_ESCALATION_MAX_ATTEMPTS = _env_int_strict(
+    "V2_D1_YES_LOTTO_ESCALATION_MAX_ATTEMPTS",
+    4,
+    min_value=1,
+)
+V2_D1_YES_LOTTO_ESCALATION_TICK_STEP = _env_float_strict(
+    "V2_D1_YES_LOTTO_ESCALATION_TICK_STEP",
+    0.01,
+)
+V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE = _env_float_strict(
+    "V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE",
+    0.0,
+)
+V2_D1_YES_LOTTO_DISABLED_REJECT_REASON = "d1_yes_lotto_disabled"
+V2_D1_YES_LOTTO_CITY_REJECT_REASON = "d1_yes_lotto_city_not_live"
+V2_D1_YES_LOTTO_PRICE_REJECT_REASON = "d1_yes_lotto_price_not_lotto"
+V2_D1_YES_LOTTO_EDGE_REJECT_REASON = "d1_yes_lotto_edge_out_of_band"
+V2_D1_YES_LOTTO_SOURCE_REJECT_REASON = "d1_yes_lotto_unsupported_source"
+V2_D1_YES_LOTTO_DISAGREEMENT_REJECT_REASON = "d1_yes_lotto_xgb_only_ols_no_shadow"
+V2_D1_YES_LOTTO_BUDGET_REJECT_REASON = "d1_yes_lotto_budget_cap"
+V2_D1_YES_LOTTO_CITY_BUDGET_REJECT_REASON = "d1_yes_lotto_city_budget_cap"
 
 # City whitelist for live orders. Empty = all cities (dry mode ignores this).
 # Comma-separated env var or hardcoded list. Only these cities generate live orders.
@@ -315,6 +372,31 @@ _DEFAULT_D2_NO_LIVE_ALLOCATIONS = {
     "Wuhan": 0.06,
     "Buenos Aires": 0.05,
 }
+_DEFAULT_D1_YES_LOTTO_LIVE_CITY_LIST = (
+    "Austin",
+    "Buenos Aires",
+    "Chengdu",
+    "Chicago",
+    "Chongqing",
+    "Dallas",
+    "Denver",
+    "Hong Kong",
+    "Istanbul",
+    "Jakarta",
+    "Mexico City",
+    "Moscow",
+    "Paris",
+    "Shanghai",
+    "Shenzhen",
+    "Singapore",
+    "Taipei",
+    "Tel Aviv",
+    "Toronto",
+)
+_DEFAULT_D1_YES_LOTTO_LIVE_ALLOCATIONS = {
+    city: 1.0 / len(_DEFAULT_D1_YES_LOTTO_LIVE_CITY_LIST)
+    for city in _DEFAULT_D1_YES_LOTTO_LIVE_CITY_LIST
+}
 V2_D1_NO_LIVE_ALLOCATIONS = _allocations_from_env_or_default(
     "V2_D1_NO_LIVE_CITIES",
     _DEFAULT_D1_NO_LIVE_ALLOCATIONS,
@@ -323,8 +405,13 @@ V2_D2_NO_LIVE_ALLOCATIONS = _allocations_from_env_or_default(
     "V2_D2_NO_LIVE_CITIES",
     _DEFAULT_D2_NO_LIVE_ALLOCATIONS,
 )
+V2_D1_YES_LOTTO_LIVE_ALLOCATIONS = _allocations_from_env_or_default(
+    "V2_D1_YES_LOTTO_LIVE_CITIES",
+    _DEFAULT_D1_YES_LOTTO_LIVE_ALLOCATIONS,
+)
 V2_D1_NO_LIVE_CITIES = set(V2_D1_NO_LIVE_ALLOCATIONS)
 V2_D2_NO_LIVE_CITIES = set(V2_D2_NO_LIVE_ALLOCATIONS)
+V2_D1_YES_LOTTO_LIVE_CITIES = set(V2_D1_YES_LOTTO_LIVE_ALLOCATIONS)
 
 _DEFAULT_LIVE_ALLOCATIONS = _combine_live_allocations(
     V2_D1_NO_LIVE_ALLOCATIONS,
@@ -354,7 +441,7 @@ if _unknown_probation_ready_cities:
         "V2_LIVE_PROBATION_READY_CITIES contains non-probation cities: "
         + ", ".join(_unknown_probation_ready_cities)
     )
-_DEFAULT_LIVE_CITIES = set(_DEFAULT_LIVE_ALLOCATIONS)
+_DEFAULT_LIVE_CITIES = set(_DEFAULT_LIVE_ALLOCATIONS) | V2_D1_YES_LOTTO_LIVE_CITIES
 _env_live_cities = {c.strip() for c in _live_cities_env.split(",") if c.strip()}
 if _live_cities_env and not _env_live_cities:
     raise ValueError("V2_LIVE_CITIES override parsed to an empty city set")
@@ -388,6 +475,11 @@ def live_no_lead_bucket(lead_hours: int | None) -> int | None:
 
 def is_d1_no_live_lead_hours(lead_hours: int | None) -> bool:
     """Return True for D-1 NO live policy lead."""
+    return live_no_lead_bucket(lead_hours) == 24
+
+
+def is_d1_yes_lotto_live_lead_hours(lead_hours: int | None) -> bool:
+    """Return True for the D-1 YES lotto live sleeve lead."""
     return live_no_lead_bucket(lead_hours) == 24
 
 
@@ -434,6 +526,63 @@ def live_no_budget_for_lead(lead_hours: int | None) -> float:
     if is_d2_no_live_lead_hours(lead_hours):
         return V2_D1_D2_NO_LIVE_BUDGET_USD * V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT
     return 0.0
+
+
+def live_yes_lotto_allocation_for_city(city: str) -> float:
+    """Return D1 YES lotto city allocation."""
+    return V2_D1_YES_LOTTO_LIVE_ALLOCATIONS.get(city, 0.0)
+
+
+def live_yes_lotto_budget_for_lead(lead_hours: int | None) -> float:
+    """Return the D1 YES lotto sleeve budget when the lead qualifies."""
+    if is_d1_yes_lotto_live_lead_hours(lead_hours):
+        return V2_D1_YES_LOTTO_LIVE_BUDGET_USD
+    return 0.0
+
+
+def live_yes_lotto_reject_reason(
+    *,
+    city: str,
+    lead_hours: int | None,
+    side: str,
+    price: float | None,
+    edge: float | None,
+    signal_source: str,
+    xgb_confirmed: int | bool | None = None,
+    xgb_disagree: int | bool | None = None,
+) -> str | None:
+    """Return a D1 YES lotto live reject reason, or None when eligible."""
+    if not V2_D1_YES_LOTTO_LIVE_ENABLED:
+        return V2_D1_YES_LOTTO_DISABLED_REJECT_REASON
+    if str(side or "").upper() != "YES":
+        return V2_LIVE_BUY_INVALID_SIDE_REJECT_REASON
+    if not is_d1_yes_lotto_live_lead_hours(lead_hours):
+        return V2_LIVE_BUY_NOT_D1_REJECT_REASON
+
+    source = str(signal_source or "ols").lower()
+    if source not in {"ols", "xgb"}:
+        return V2_D1_YES_LOTTO_SOURCE_REJECT_REASON
+    if source == "xgb" and int(xgb_disagree or 0) == 1:
+        return V2_D1_YES_LOTTO_DISAGREEMENT_REJECT_REASON
+
+    try:
+        raw_price = float(price)
+    except (TypeError, ValueError):
+        return V2_LIVE_NO_MISSING_PRICE_REJECT_REASON
+    if not (raw_price > 0.0 and raw_price < V2_D1_YES_LOTTO_MAX_ENTRY_PRICE):
+        return V2_D1_YES_LOTTO_PRICE_REJECT_REASON
+
+    try:
+        raw_edge = float(edge)
+    except (TypeError, ValueError):
+        return V2_LIVE_NO_MISSING_EDGE_REJECT_REASON
+    if not (raw_edge > V2_D1_YES_LOTTO_MIN_EDGE and raw_edge < V2_D1_YES_LOTTO_MAX_ABS_EDGE):
+        return V2_D1_YES_LOTTO_EDGE_REJECT_REASON
+
+    if city not in V2_D1_YES_LOTTO_LIVE_CITIES:
+        return V2_D1_YES_LOTTO_CITY_REJECT_REASON
+
+    return None
 
 
 # ── TP execution toggle ───────────────────────────────────────────

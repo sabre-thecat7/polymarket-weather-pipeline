@@ -440,6 +440,8 @@ class ClobWebsocket:
         total_bid = sum(sz * px for px, sz in bids.items() if bid_lower <= px <= best_bid)
 
         return {
+            "best_bid": round(best_bid, 4),
+            "best_ask": round(best_ask, 4),
             "depth_at_ask": round(depth_at_ask, 2),
             "depth_at_bid": round(depth_at_bid, 2),
             "total_ask_5tick": round(total_ask, 2),

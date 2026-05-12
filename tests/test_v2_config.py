@@ -15,6 +15,7 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     monkeypatch.delenv("V2_LIVE_CITIES", raising=False)
     monkeypatch.delenv("V2_D1_NO_LIVE_CITIES", raising=False)
     monkeypatch.delenv("V2_D2_NO_LIVE_CITIES", raising=False)
+    monkeypatch.delenv("V2_D1_YES_LOTTO_LIVE_CITIES", raising=False)
 
     cfg = _reload_v2_config()
 
@@ -51,7 +52,9 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
 
     assert cfg.V2_D1_NO_LIVE_ALLOCATIONS == expected_d1
     assert cfg.V2_D2_NO_LIVE_ALLOCATIONS == expected_d2
-    assert cfg.V2_LIVE_CITIES == set(expected_d1) | set(expected_d2)
+    assert cfg.V2_LIVE_CITIES == set(expected_d1) | set(expected_d2) | set(
+        cfg.V2_D1_YES_LOTTO_LIVE_CITIES
+    )
     assert sum(cfg.V2_LIVE_ALLOCATIONS.values()) == pytest.approx(1.0)
     assert not (removed & set(cfg.V2_LIVE_ALLOCATIONS))
     assert set(cfg.V2_LIVE_ALLOCATIONS) <= set(root_config.CITIES)
@@ -81,6 +84,153 @@ def test_default_live_allocations_match_reviewed_city_set(monkeypatch):
     assert cfg.live_no_budget_for_lead(46) == pytest.approx(1100.0)
     assert cfg.live_no_budget_for_lead(48) == pytest.approx(1100.0)
     assert cfg.live_no_budget_for_lead(0) == pytest.approx(0.0)
+
+
+def test_d1_yes_lotto_default_city_set_and_allocations(monkeypatch):
+    monkeypatch.delenv("V2_LIVE_CITIES", raising=False)
+    monkeypatch.delenv("V2_D1_YES_LOTTO_LIVE_CITIES", raising=False)
+
+    cfg = _reload_v2_config()
+
+    expected = {
+        "Austin",
+        "Buenos Aires",
+        "Chengdu",
+        "Chicago",
+        "Chongqing",
+        "Dallas",
+        "Denver",
+        "Hong Kong",
+        "Istanbul",
+        "Jakarta",
+        "Mexico City",
+        "Moscow",
+        "Paris",
+        "Shanghai",
+        "Shenzhen",
+        "Singapore",
+        "Taipei",
+        "Tel Aviv",
+        "Toronto",
+    }
+
+    assert cfg.V2_D1_YES_LOTTO_LIVE_CITIES == expected
+    assert "NYC" not in cfg.V2_D1_YES_LOTTO_LIVE_CITIES
+    assert "Wuhan" not in cfg.V2_D1_YES_LOTTO_LIVE_CITIES
+    assert set(cfg.V2_D1_YES_LOTTO_LIVE_ALLOCATIONS) == expected
+    assert sum(cfg.V2_D1_YES_LOTTO_LIVE_ALLOCATIONS.values()) == pytest.approx(1.0)
+    for city in expected:
+        assert cfg.V2_D1_YES_LOTTO_LIVE_ALLOCATIONS[city] == pytest.approx(1.0 / 19.0)
+    assert expected <= cfg.V2_LIVE_CITIES
+    assert cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD == pytest.approx(1500.0)
+    assert cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD == pytest.approx(100.0)
+    assert cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE == pytest.approx(0.10)
+    assert cfg.V2_D1_YES_LOTTO_MIN_EDGE == pytest.approx(0.00)
+    assert cfg.V2_D1_YES_LOTTO_MAX_ABS_EDGE == pytest.approx(0.15)
+    assert cfg.V2_D1_YES_LOTTO_PASSIVE_TTL_S == 120
+    assert cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED is True
+    assert cfg.V2_D1_YES_LOTTO_ESCALATION_ATTEMPT_TTL_S == 30
+    assert cfg.V2_D1_YES_LOTTO_ESCALATION_MAX_ATTEMPTS == 4
+    assert cfg.V2_D1_YES_LOTTO_ESCALATION_TICK_STEP == pytest.approx(0.01)
+    assert cfg.V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE == pytest.approx(0.00)
+    assert cfg.live_yes_lotto_budget_for_lead(24) == pytest.approx(1500.0)
+    assert cfg.live_yes_lotto_budget_for_lead(48) == pytest.approx(0.0)
+
+
+def test_d1_yes_lotto_env_city_override_uses_equal_weights(monkeypatch):
+    monkeypatch.setenv("V2_D1_YES_LOTTO_LIVE_CITIES", "Austin,Toronto")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D1_YES_LOTTO_LIVE_ALLOCATIONS == {
+        "Austin": pytest.approx(0.5),
+        "Toronto": pytest.approx(0.5),
+    }
+    assert cfg.V2_D1_YES_LOTTO_LIVE_CITIES == {"Austin", "Toronto"}
+
+
+def test_d1_yes_lotto_policy_helper(monkeypatch):
+    monkeypatch.delenv("V2_D1_YES_LOTTO_LIVE_CITIES", raising=False)
+
+    cfg = _reload_v2_config()
+
+    assert (
+        cfg.live_yes_lotto_reject_reason(
+            city="Austin",
+            lead_hours=24,
+            side="YES",
+            price=0.09,
+            edge=0.10,
+            signal_source="ols",
+        )
+        is None
+    )
+    assert (
+        cfg.live_yes_lotto_reject_reason(
+            city="NYC",
+            lead_hours=24,
+            side="YES",
+            price=0.09,
+            edge=0.10,
+            signal_source="ols",
+        )
+        == cfg.V2_D1_YES_LOTTO_CITY_REJECT_REASON
+    )
+    assert (
+        cfg.live_yes_lotto_reject_reason(
+            city="Austin",
+            lead_hours=48,
+            side="YES",
+            price=0.09,
+            edge=0.10,
+            signal_source="ols",
+        )
+        == cfg.V2_LIVE_BUY_NOT_D1_REJECT_REASON
+    )
+    assert (
+        cfg.live_yes_lotto_reject_reason(
+            city="Austin",
+            lead_hours=24,
+            side="YES",
+            price=0.10,
+            edge=0.10,
+            signal_source="ols",
+        )
+        == cfg.V2_D1_YES_LOTTO_PRICE_REJECT_REASON
+    )
+    assert (
+        cfg.live_yes_lotto_reject_reason(
+            city="Austin",
+            lead_hours=24,
+            side="YES",
+            price=0.09,
+            edge=0.0,
+            signal_source="ols",
+        )
+        == cfg.V2_D1_YES_LOTTO_EDGE_REJECT_REASON
+    )
+    assert (
+        cfg.live_yes_lotto_reject_reason(
+            city="Austin",
+            lead_hours=24,
+            side="YES",
+            price=0.09,
+            edge=0.15,
+            signal_source="ols",
+        )
+        == cfg.V2_D1_YES_LOTTO_EDGE_REJECT_REASON
+    )
+    assert (
+        cfg.live_yes_lotto_reject_reason(
+            city="Austin",
+            lead_hours=24,
+            side="YES",
+            price=0.09,
+            edge=0.10,
+            signal_source="unknown",
+        )
+        == cfg.V2_D1_YES_LOTTO_SOURCE_REJECT_REASON
+    )
 
 
 def test_d1_d2_budget_overrides_validate(monkeypatch):
@@ -165,7 +315,9 @@ def test_lead_specific_city_env_overrides_use_equal_weights(monkeypatch):
         "Wuhan": pytest.approx(0.5),
         "Madrid": pytest.approx(0.5),
     }
-    assert cfg.V2_LIVE_CITIES == {"Istanbul", "Houston", "Wuhan", "Madrid"}
+    assert cfg.V2_LIVE_CITIES == (
+        {"Istanbul", "Houston", "Wuhan", "Madrid"} | cfg.V2_D1_YES_LOTTO_LIVE_CITIES
+    )
 
 
 def test_live_city_env_override_rejects_empty_or_unknown_city(monkeypatch):

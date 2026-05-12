@@ -111,6 +111,7 @@ def _replay_row(
         bucket=bucket,
         side="NO",
         signal_source=source,
+        lead_hours=24,
         entry_price=entry_price,
         size_usd=10.0,
         pnl=pnl,

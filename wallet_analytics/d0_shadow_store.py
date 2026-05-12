@@ -280,6 +280,14 @@ def _p95(values: list[float]) -> float | None:
     return round(ordered[index], 1)
 
 
+def _counts_by(payload: list[dict[str, Any]], field: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in payload:
+        key = str(row.get(field) or "unknown")
+        counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 def compute_d0_shadow_summary(conn: sqlite3.Connection, *, hours: int = 24) -> dict[str, Any]:
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     rows = conn.execute(
@@ -294,6 +302,8 @@ def compute_d0_shadow_summary(conn: sqlite3.Connection, *, hours: int = 24) -> d
     source_ages = [float(row["observed_max_age_min"]) for row in payload]
     cities = {str(row["city"]) for row in payload}
     paper_filled = [row for row in payload if row["paper_status"] == "paper_filled"]
+    no_fill = [row for row in payload if row["paper_status"] != "paper_filled"]
+    fill_rate = round(len(paper_filled) / len(payload), 4) if payload else 0.0
     stale = [row for row in payload if float(row["observed_max_age_min"]) > 75.0]
     settled = [row for row in payload if row["settled_status"] == "settled"]
     gross_profit = sum(float(row["gross_profit"] or 0.0) for row in settled)
@@ -305,6 +315,12 @@ def compute_d0_shadow_summary(conn: sqlite3.Connection, *, hours: int = 24) -> d
         "hours": hours,
         "candidate_count": len(payload),
         "paper_filled_count": len(paper_filled),
+        "no_fill_count": len(no_fill),
+        "paper_fill_rate": fill_rate,
+        "status_counts": _counts_by(payload, "paper_status"),
+        "reason_counts": _counts_by(payload, "paper_fill_reason"),
+        "no_fill_reason_counts": _counts_by(no_fill, "paper_fill_reason"),
+        "city_counts": _counts_by(payload, "city"),
         "stale_source_count": len(stale),
         "source_age_p95_min": _p95(source_ages),
         "city_count": len(cities),

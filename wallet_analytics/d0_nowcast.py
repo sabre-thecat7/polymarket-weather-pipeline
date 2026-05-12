@@ -143,10 +143,16 @@ def d0_price_band(price: float) -> str:
 
 
 def _source_confidence(source: str, age_min: float) -> str:
+    normalized_source = source.strip().lower()
+    source_aliases = {
+        "iem": "iem_asos",
+        "nws": "nws_latest",
+    }
+    normalized_source = source_aliases.get(normalized_source, normalized_source)
     weather_first_sources = {"wu_intraday", "metar", "iem_asos", "nws_latest"}
-    if source == "open_meteo_proxy":
+    if normalized_source == "open_meteo_proxy":
         return "downgraded"
-    if source not in weather_first_sources:
+    if normalized_source not in weather_first_sources:
         return "downgraded"
     if age_min > 75:
         return "downgraded"

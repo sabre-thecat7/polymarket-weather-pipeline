@@ -197,6 +197,11 @@ class SmartPoller:
         if now_mono < state.backoff_until:
             return False
 
+        # Never-polled models should not be blocked by monotonic uptime being
+        # shorter than the tier interval after a fresh process start.
+        if state.last_poll_ts <= 0:
+            return self._in_availability_window(schedule)
+
         # Check interval
         elapsed = now_mono - state.last_poll_ts
         if elapsed < interval:

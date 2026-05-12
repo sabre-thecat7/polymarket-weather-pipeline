@@ -68,6 +68,7 @@ YES_LOTTO_PER_CITY_CAP = 3  # max open YES lotto live limits per city
 YES_LOTTO_KILL_OPEN_COUNT = 30  # hard kill: total live open count
 YES_LOTTO_KILL_OPEN_USD = 300  # hard kill: total live open USD
 YES_LOTTO_PASSIVE_ALGO_NAME = "passive_limit_yes_lotto"
+D1_YES_LOTTO_ESCALATION_ALGO_NAME = "d1_yes_lotto_limit_escalation"
 NO_EMPTY_BOOK_PASSIVE_ALGO_NAME = v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME
 
 
@@ -410,6 +411,24 @@ class PassiveLimit(ExecutionAlgo):
             target_price = round_to_tick(bid + DEFAULT_TICK)
         else:
             target_price = round_to_tick(order["price"])
+        if ask > 0 and target_price >= ask:
+            passive_ceiling = round_to_tick(ask - DEFAULT_TICK)
+            if passive_ceiling <= 0:
+                return {
+                    "algo": self.name,
+                    "target_price": 0,
+                    "chunks": 0,
+                    "cancelled": False,
+                    "skipped": True,
+                    "skip_reason": "no_passive_price_below_ask",
+                    "clob_response": None,
+                }
+            target_price = min(target_price, passive_ceiling)
+        if _is_yes_lotto(order) or order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME:
+            target_price = min(
+                target_price,
+                round_to_tick(v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE - DEFAULT_TICK),
+            )
 
         size = order["size_usd"]
         token_id = order.get("clob_token_id")
@@ -624,11 +643,25 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
     if size > ICEBERG_TRIGGER_USD:
         return IcebergOrder()
 
+    mode = order.get("mode", "live")
+    if order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME:
+        log.info(
+            "ALGO d1_yes_lotto_limit_escalation: %s %s @ %.3f edge=%.3f mode=%s",
+            order.get("city"),
+            order.get("bucket"),
+            order.get("price"),
+            order.get("edge", 0),
+            mode,
+        )
+        return PassiveLimit(
+            timeout_s=v2cfg.V2_D1_YES_LOTTO_ESCALATION_ATTEMPT_TTL_S,
+            name_override=D1_YES_LOTTO_ESCALATION_ALGO_NAME,
+        )
+
     # YES lotto branch (spec 2026-04-27): YES + price < $0.10 routes to PassiveLimit
     # so the empty-book fallback (signal price) lets the order land in the book
     # instead of skipping. Hard kill auto-disables this branch in live mode if
     # open count > 30 or open USD > $300; dry mode is unaffected by the kill.
-    mode = order.get("mode", "live")
     if _is_yes_lotto(order) and not _yes_lotto_kill_active(mode=mode):
         log.info(
             "ALGO yes_lotto_passive: %s %s @ %.3f edge=%.3f mode=%s",

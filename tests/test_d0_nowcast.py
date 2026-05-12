@@ -168,6 +168,28 @@ def test_score_candidate_downgrades_unknown_fresh_weather_source():
     assert score.decision_label == "skip"
 
 
+def test_score_candidate_trusts_station_collector_source_aliases():
+    bounds = parse_bucket_bounds("64-65", city="NYC")
+
+    for source in ("iem", "nws", "iem_asos", "nws_latest"):
+        score = score_candidate(
+            city="NYC",
+            market_date="2026-05-02",
+            bucket="64-65",
+            side="NO",
+            bounds=bounds,
+            observed_running_max=66,
+            observed_max_source=source,
+            observed_max_age_min=20,
+            remaining_cross_prob=0.0,
+            entry_price=0.91,
+            replay_ts="2026-05-02T15:30:00+00:00",
+        )
+
+        assert score.source_confidence == "ready"
+        assert score.decision_label == "pre-lock candidate"
+
+
 def test_score_candidate_emits_normalized_side_and_classifies_correctly():
     bounds = parse_bucket_bounds("64-65", city="NYC")
 

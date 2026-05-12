@@ -311,7 +311,7 @@ class TestDryModeSafety:
         mock_exchange.post_signed_order.assert_not_called()
 
     def test_live_yes_buy_is_rejected_with_policy_reason(self):
-        """NR-2: new live YES BUYs fail closed but stay auditable."""
+        """Non-lotto live YES BUYs fail closed but stay auditable."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from v2 import config as v2cfg
@@ -354,7 +354,7 @@ class TestDryModeSafety:
         mock_insert.assert_called_once()
         rejected = mock_insert.call_args.args[0]
         assert rejected["status"] == OrderState.REJECTED.value
-        assert rejected["reject_reason"] == v2cfg.V2_YES_LIVE_BUY_DISABLED_REJECT_REASON
+        assert rejected["reject_reason"] == v2cfg.V2_D1_YES_LOTTO_PRICE_REJECT_REASON
 
     def test_live_buy_rejects_d0_no(self):
         """D-0 live BUYs stay blocked even when they are NO."""
@@ -3288,6 +3288,7 @@ class TestTrackedExitOrders:
 
                     assert status == "cancelled"
                     assert fills == [(25.0, 25.0)]
+
                     exchange.get_open_orders.assert_awaited_once()
 
     @pytest.mark.asyncio

@@ -22,6 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
 from db_router import get_conn
+from scripts.report_d1_yes_lotto_metrics import (
+    build_report_from_conn as build_d1_yes_lotto_report,
+)
 from scripts.validate_v2_execution import (
     collect_dry_live_segment_gap,
     collect_xgb_shadow_coverage,
@@ -49,6 +52,308 @@ app = FastAPI(title="V2 Trading Dashboard")
 # changes without restart
 def _epoch(mode: str = "dry") -> str:
     return v2cfg.DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
+
+
+def _v2_order_columns(conn) -> set[str]:
+    return {row["name"] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+
+
+def _has_v2_order_column(columns: set[str], column: str) -> bool:
+    return column in columns
+
+
+def _buy_order_filter(columns: set[str], alias: str = "o") -> str:
+    if not _has_v2_order_column(columns, "order_action"):
+        return "'BUY' = 'BUY'"
+    return f"COALESCE({alias}.order_action, 'BUY') = 'BUY'"
+
+
+def _reject_reason_expr(columns: set[str], alias: str = "o") -> str:
+    if not _has_v2_order_column(columns, "reject_reason"):
+        return "'unknown'"
+    return f"{alias}.reject_reason"
+
+
+def _lead_bucket_sql(columns: set[str], alias: str = "o") -> str:
+    if not _has_v2_order_column(columns, "lead_hours"):
+        return "'unknown'"
+    return (
+        f"CASE "
+        f"WHEN {alias}.lead_hours IS NULL THEN 'unknown' "
+        f"WHEN {alias}.lead_hours < 12 THEN 'D-0' "
+        f"WHEN {alias}.lead_hours BETWEEN 12 AND 24 THEN 'D-1' "
+        f"WHEN {alias}.lead_hours > 24 AND {alias}.lead_hours <= 48 THEN 'D-2' "
+        f"ELSE 'other' END"
+    )
+
+
+def _lead_filter(columns: set[str], clause: str) -> str:
+    if not _has_v2_order_column(columns, "lead_hours"):
+        return "0"
+    return clause
+
+
+def _lead_select_expr(columns: set[str], alias: str = "o") -> str:
+    if not _has_v2_order_column(columns, "lead_hours"):
+        return "NULL AS lead_hours"
+    return f"{alias}.lead_hours"
+
+
+def _execution_algo_select_expr(columns: set[str], alias: str = "o") -> str:
+    if not _has_v2_order_column(columns, "execution_algo"):
+        return "NULL AS execution_algo"
+    return f"{alias}.execution_algo"
+
+
+def _lead_label(lead_hours) -> str:
+    try:
+        lead = int(lead_hours)
+    except (TypeError, ValueError):
+        return "unknown"
+    if lead < 12:
+        return "D-0"
+    if 12 <= lead <= 24:
+        return "D-1"
+    if 24 < lead <= 48:
+        return "D-2"
+    return f"{lead}h"
+
+
+def _entry_strategy(signal_source: str | None, execution_algo: str | None) -> str:
+    source = (signal_source or "ols").strip().lower()
+    algo = (execution_algo or "").strip().lower()
+    passive_algo = (getattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME", "") or "").strip().lower()
+    if source in {"running_max", "d0_running_max", "d0_shadow", "d0_shadow_running_max"}:
+        return "running_max"
+    if passive_algo and algo == passive_algo:
+        return "passive_no_empty_book"
+    return source or "ols"
+
+
+D0_SHADOW_DASHBOARD_HOURS = 48
+D0_SHADOW_DASHBOARD_LIMIT = 500
+
+
+def _d0_shadow_overlay_enabled(mode) -> bool:
+    return mode == "dry"
+
+
+def _safe_float(value, default=0.0) -> float:
+    try:
+        if value is None:
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _load_d0_shadow_overlay_candidates(
+    conn,
+    mode,
+    hours: int = D0_SHADOW_DASHBOARD_HOURS,
+    limit: int = D0_SHADOW_DASHBOARD_LIMIT,
+) -> list[dict]:
+    if not _d0_shadow_overlay_enabled(mode):
+        return []
+    if not d0_shadow_tables_exist(conn):
+        return []
+    return load_recent_d0_shadow_candidates(conn, hours=hours, limit=limit)
+
+
+def _d0_shadow_status(row) -> str:
+    return "filled" if row.get("paper_status") == "paper_filled" else "rejected"
+
+
+def _d0_shadow_reject_reason(row) -> str | None:
+    if _d0_shadow_status(row) == "filled":
+        return None
+    return row.get("paper_fill_reason") or row.get("paper_status") or "d0_shadow_no_fill"
+
+
+def _d0_shadow_entry_price(row) -> float:
+    return _safe_float(row.get("paper_fill_price"), _safe_float(row.get("entry_price")))
+
+
+def _d0_shadow_notional(row) -> float:
+    if _d0_shadow_status(row) != "filled":
+        return 0.0
+    fallback = _d0_shadow_entry_price(row) * _safe_float(row.get("paper_fill_shares"))
+    return round(_safe_float(row.get("paper_notional"), fallback), 2)
+
+
+def _d0_shadow_order_row(row) -> dict:
+    status = _d0_shadow_status(row)
+    order_id = f"d0-shadow-{row.get('id')}"
+    entry_price = _d0_shadow_entry_price(row)
+    shares = _safe_float(row.get("paper_fill_shares")) if status == "filled" else 0.0
+    return {
+        "id": order_id,
+        "order_id": order_id,
+        "ts": row.get("quote_fetch_ts") or row.get("replay_ts"),
+        "city": row.get("city"),
+        "market_date": row.get("market_date"),
+        "bucket": row.get("bucket"),
+        "side": row.get("side"),
+        "price": round(entry_price, 4),
+        "size_usd": _d0_shadow_notional(row),
+        "shares": shares,
+        "edge": 0.0,
+        "signal_source": "running_max",
+        "status": status,
+        "mode": "dry",
+        "lead_hours": 0,
+        "lead_label": "D-0",
+        "simulated_fill_price": round(entry_price, 4) if status == "filled" else None,
+        "reject_reason": _d0_shadow_reject_reason(row),
+        "order_action": "BUY" if status == "filled" else "SKIP",
+        "execution_algo": "d0_shadow",
+        "entry_strategy": "running_max",
+        "synthetic": True,
+        "source_table": "d0_shadow_candidates",
+        "paper_status": row.get("paper_status"),
+        "paper_fill_reason": row.get("paper_fill_reason"),
+        "candidate_class": row.get("candidate_class"),
+        "observed_running_max": _safe_float(row.get("observed_running_max")),
+        "observed_max_source": row.get("observed_max_source"),
+        "observed_max_age_min": _safe_float(row.get("observed_max_age_min")),
+        "price_band": row.get("price_band"),
+        "source_confidence": row.get("source_confidence"),
+    }
+
+
+def _d0_shadow_position_row(row: dict) -> dict | None:
+    if row.get("paper_status") != "paper_filled":
+        return None
+    if row.get("settled_status") != "unresolved":
+        return None
+    entry_price = _d0_shadow_entry_price(row)
+    shares = _safe_float(row.get("paper_fill_shares"))
+    cost_basis = _d0_shadow_notional(row)
+    position_id = f"d0-shadow-{row.get('id')}"
+    return {
+        "id": position_id,
+        "order_id": position_id,
+        "city": row.get("city"),
+        "market_date": row.get("market_date"),
+        "bucket": row.get("bucket"),
+        "side": row.get("side"),
+        "entry_price": round(entry_price, 3),
+        "current_price": round(entry_price, 3),
+        "shares": round(shares, 0),
+        "cost_basis": round(cost_basis, 2),
+        "current_value": round(cost_basis, 2),
+        "unrealized_pnl": 0,
+        "pct_change": 0,
+        "exit_strategy": "running_max",
+        "tp_activation": None,
+        "tp_pullback": None,
+        "tp_take_pct": None,
+        "tp_activation_price": None,
+        "tp_activated": False,
+        "trail_peak": None,
+        "tp_trigger": None,
+        "partial_pnl": 0,
+        "lead": "D-0",
+        "entry_strategy": "running_max",
+        "signal_source": "running_max",
+        "synthetic": True,
+        "source_table": "d0_shadow_candidates",
+        "paper_status": row.get("paper_status"),
+        "candidate_class": row.get("candidate_class"),
+        "observed_running_max": row.get("observed_running_max"),
+        "observed_max_source": row.get("observed_max_source"),
+        "observed_max_age_min": row.get("observed_max_age_min"),
+    }
+
+
+def _d0_shadow_trade_row(row: dict) -> dict:
+    is_fill = row.get("paper_status") == "paper_filled"
+    is_settled_fill = is_fill and row.get("settled_status") == "settled"
+    entry_price = _d0_shadow_entry_price(row)
+    shares = _safe_float(row.get("paper_fill_shares")) if is_fill else 0.0
+    cost_basis = _d0_shadow_notional(row) if is_fill else 0.0
+    realized = _safe_float(row.get("net_pnl")) if is_settled_fill else 0.0
+    status = "closed" if is_settled_fill else "open" if is_fill else "skipped"
+    return {
+        "id": f"d0-shadow-{row.get('id')}",
+        "city": row.get("city"),
+        "market_date": row.get("market_date"),
+        "bucket": row.get("bucket"),
+        "side": row.get("side"),
+        "lead": "D-0",
+        "source": "running_max",
+        "entry_price": round(entry_price, 3),
+        "target_price": round(entry_price, 3),
+        "simulated_fill": round(entry_price, 4) if is_fill else None,
+        "slippage": None,
+        "slippage_pct": None,
+        "current_price": round(entry_price, 3) if is_fill else None,
+        "shares": round(shares, 0),
+        "cost_basis": round(cost_basis, 2),
+        "edge": 0.0,
+        "realized_pnl": round(realized, 2),
+        "partial_tp_pnl": 0,
+        "unrealized_pnl": 0,
+        "total_pnl": round(realized, 2),
+        "exit_strategy": "running_max",
+        "tp_activated": False,
+        "status": status,
+        "exit_price": 1.0
+        if is_settled_fill and row.get("settled_win")
+        else 0.0
+        if is_settled_fill
+        else None,
+        "resolution_source": "wu_daily" if is_settled_fill else None,
+        "order_time": row.get("quote_fetch_ts") or row.get("replay_ts"),
+        "entry_strategy": "running_max",
+        "signal_source": "running_max",
+        "synthetic": True,
+        "source_table": "d0_shadow_candidates",
+        "paper_status": row.get("paper_status"),
+        "skip_reason": _d0_shadow_reject_reason(row),
+        "candidate_class": row.get("candidate_class"),
+        "observed_running_max": row.get("observed_running_max"),
+        "observed_max_source": row.get("observed_max_source"),
+        "observed_max_age_min": row.get("observed_max_age_min"),
+    }
+
+
+def _d0_shadow_dashboard_kpis(conn: sqlite3.Connection, *, mode: str) -> dict:
+    defaults = {
+        "d0_shadow_candidates_24h": 0,
+        "d0_shadow_paper_fills_24h": 0,
+        "d0_shadow_no_fills_24h": 0,
+        "d0_shadow_fill_rate_24h": 0.0,
+        "d0_shadow_source_age_p95_min": None,
+        "d0_shadow_stale_source_count": 0,
+        "d0_shadow_reason_counts_24h": [],
+        "d0_shadow_reject_reasons_24h": [],
+        "d0_shadow_city_counts_24h": [],
+    }
+    if not _d0_shadow_overlay_enabled(mode):
+        return defaults
+    if not d0_shadow_tables_exist(conn):
+        return defaults
+    summary = compute_d0_shadow_summary(conn, hours=24)
+    return {
+        "d0_shadow_candidates_24h": int(summary["candidate_count"]),
+        "d0_shadow_paper_fills_24h": int(summary["paper_filled_count"]),
+        "d0_shadow_no_fills_24h": int(summary.get("no_fill_count", 0)),
+        "d0_shadow_fill_rate_24h": float(summary.get("paper_fill_rate", 0.0)),
+        "d0_shadow_source_age_p95_min": summary["source_age_p95_min"],
+        "d0_shadow_stale_source_count": int(summary["stale_source_count"]),
+        "d0_shadow_reason_counts_24h": [
+            {"reason": reason, "count": count}
+            for reason, count in summary.get("reason_counts", {}).items()
+        ],
+        "d0_shadow_reject_reasons_24h": [
+            {"reason": reason, "count": count}
+            for reason, count in summary.get("no_fill_reason_counts", {}).items()
+        ],
+        "d0_shadow_city_counts_24h": [
+            {"city": city, "count": count} for city, count in summary.get("city_counts", {}).items()
+        ],
+    }
 
 
 # Serve static files
@@ -559,12 +864,15 @@ async def positions(mode: str = "dry"):
     conn = _get_db()
     r = _get_redis()
     try:
+        order_columns = _v2_order_columns(conn)
+        lead_select = _lead_select_expr(order_columns, "o")
+        execution_algo_select = _execution_algo_select_expr(order_columns, "o")
         rows = conn.execute(
-            """SELECT p.id, p.order_id, p.city, p.market_date, p.bucket, p.side,
+            f"""SELECT p.id, p.order_id, p.city, p.market_date, p.bucket, p.side,
                       p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
                       p.tp_activation, p.tp_pullback, p.tp_take_pct,
                       p.tp_activated, p.trail_peak, p.pnl,
-                      o.lead_hours, o.signal_source
+                      {lead_select}, o.signal_source, {execution_algo_select}
             FROM v2_positions p
             LEFT JOIN v2_orders o ON o.id = p.order_id
             WHERE p.status = 'open' AND p.mode = ?
@@ -602,7 +910,8 @@ async def positions(mode: str = "dry"):
             current_value = (
                 round(current_price * shares, 2) if current_price else round(pos["cost_basis"], 2)
             )
-            lead = "D-0" if (pos["lead_hours"] or 0) < 12 else "D-1"
+            lead = _lead_label(pos["lead_hours"])
+            entry_strategy = _entry_strategy(pos["signal_source"], pos["execution_algo"])
             open_positions.append(
                 {
                     "id": pos["id"],
@@ -637,9 +946,15 @@ async def positions(mode: str = "dry"):
                     else None,
                     "partial_pnl": round(pos["pnl"] or 0, 2),
                     "lead": lead,
+                    "entry_strategy": entry_strategy,
                     "signal_source": pos["signal_source"] or "ols",
                 }
             )
+
+        for row in _load_d0_shadow_overlay_candidates(conn, mode=mode):
+            position = _d0_shadow_position_row(row)
+            if position is not None:
+                open_positions.append(position)
 
         total_partial_tp = sum(p["partial_pnl"] for p in open_positions)
         return {
@@ -696,10 +1011,14 @@ async def orders(mode: str = "dry"):
     """Recent orders with algo selection."""
     conn = _get_db()
     try:
+        order_columns = _v2_order_columns(conn)
+        lead_select = _lead_select_expr(order_columns, "o")
+        lead_expr = _lead_bucket_sql(order_columns, "o")
+        reject_reason_expr = _reject_reason_expr(order_columns, "o")
         rows = conn.execute(
-            """SELECT o.ts, o.city, o.market_date, o.bucket, o.side, o.price, o.size_usd,
-                      o.shares, o.edge, o.signal_source, o.status, o.mode, o.lead_hours,
-                      o.simulated_fill_price
+            f"""SELECT o.ts, o.city, o.market_date, o.bucket, o.side, o.price, o.size_usd,
+                      o.shares, o.edge, o.signal_source, o.status, o.mode, {lead_select},
+                      o.simulated_fill_price, {reject_reason_expr} AS reject_reason
             FROM v2_orders o
             WHERE o.status IN ('filled', 'rejected') AND o.mode = ?
             AND o.market_date >= ?
@@ -707,7 +1026,29 @@ async def orders(mode: str = "dry"):
             [mode, _epoch(mode)],
         ).fetchall()
 
-        orders = [dict(r) for r in rows]
+        orders = []
+        for row in rows:
+            item = dict(row)
+            item["lead_label"] = _lead_label(item.get("lead_hours"))
+            orders.append(item)
+        d0_shadow_order_rows = [
+            _d0_shadow_order_row(row) for row in _load_d0_shadow_overlay_candidates(conn, mode=mode)
+        ]
+        d0_shadow_order_counts = {
+            "filled": sum(1 for row in d0_shadow_order_rows if row["status"] == "filled"),
+            "rejected": sum(1 for row in d0_shadow_order_rows if row["status"] == "rejected"),
+            "total": len(d0_shadow_order_rows),
+        }
+        if d0_shadow_order_rows:
+            visible_d0_shadow_rows = sorted(
+                d0_shadow_order_rows,
+                key=lambda row: row.get("ts") or "",
+                reverse=True,
+            )[:25]
+            visible_oms_rows = orders[: 100 - len(visible_d0_shadow_rows)]
+            orders = visible_oms_rows + visible_d0_shadow_rows
+        orders.sort(key=lambda row: row.get("ts") or "", reverse=True)
+        orders = orders[:100]
 
         # Algo distribution
         algo_dist = conn.execute(
@@ -726,13 +1067,11 @@ async def orders(mode: str = "dry"):
 
         # Lead day distribution
         lead_dist = conn.execute(
-            """SELECT
-                CASE WHEN lead_hours <= 12 THEN 'D-0'
-                     WHEN lead_hours <= 36 THEN 'D-1'
-                     ELSE 'D-2+' END as lead,
+            f"""SELECT
+                {lead_expr} as lead,
                 COUNT(*) as n,
                 ROUND(SUM(size_usd), 0) as wagered
-            FROM v2_orders WHERE status = 'filled' AND mode = ? AND market_date >= ?
+            FROM v2_orders o WHERE o.status = 'filled' AND o.mode = ? AND o.market_date >= ?
             GROUP BY lead""",
             [mode, _epoch(mode)],
         ).fetchall()
@@ -770,6 +1109,7 @@ async def orders(mode: str = "dry"):
             "algo_distribution": [dict(r) for r in algo_dist],
             "lead_distribution": [dict(r) for r in lead_dist],
             "tier_distribution": [dict(r) for r in tier_dist],
+            "d0_shadow_order_counts": d0_shadow_order_counts,
         }
     finally:
         conn.close()
@@ -783,6 +1123,8 @@ _US_CITIES = frozenset(
 def _region_budget_data(conn, mode: str, bankroll: float) -> dict:
     """Compute per-region budget and deployed capital."""
     max_exp = 0.80
+    order_columns = _v2_order_columns(conn)
+    buy_filter = _buy_order_filter(order_columns, "o")
     us_alloc = sum(config.CITY_ALLOCATIONS.get(c, 0) for c in _US_CITIES)
     intl_alloc = sum(
         config.CITY_ALLOCATIONS.get(c, 0) for c in config.CITIES if c not in _US_CITIES
@@ -791,40 +1133,55 @@ def _region_budget_data(conn, mode: str, bankroll: float) -> dict:
     intl_total = bankroll * max_exp * intl_alloc
 
     # Deployed by region
+    city_placeholders = ",".join("?" for _ in _US_CITIES)
     us_deployed = conn.execute(
-        """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
-        LEFT JOIN v2_positions p ON p.order_id = o.id
-        WHERE o.status = 'filled' AND o.mode = ? AND o.city IN ({})
-        AND (p.status IS NULL OR p.status = 'open')""".format(",".join("?" for _ in _US_CITIES)),
+        f"""SELECT COALESCE(SUM(p.cost_basis), 0) FROM v2_orders o
+        JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+        WHERE o.status = 'filled' AND o.mode = ? AND o.city IN ({city_placeholders})
+        AND {buy_filter}
+        AND p.status = 'open'""",
         [mode, *_US_CITIES],
     ).fetchone()[0]
 
     intl_deployed = conn.execute(
-        """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
-        LEFT JOIN v2_positions p ON p.order_id = o.id
-        WHERE o.status = 'filled' AND o.mode = ? AND o.city NOT IN ({})
-        AND (p.status IS NULL OR p.status = 'open')""".format(",".join("?" for _ in _US_CITIES)),
+        f"""SELECT COALESCE(SUM(p.cost_basis), 0) FROM v2_orders o
+        JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+        WHERE o.status = 'filled' AND o.mode = ? AND o.city NOT IN ({city_placeholders})
+        AND {buy_filter}
+        AND p.status = 'open'""",
         [mode, *_US_CITIES],
     ).fetchone()[0]
 
-    def _dep_region_lead(is_us: bool, d0: bool) -> tuple[int, float]:
+    def _dep_region_lead(is_us: bool, lead_where: str) -> tuple[int, float]:
         op = "IN" if is_us else "NOT IN"
-        lead_cond = "< 12" if d0 else ">= 12"
         row = conn.execute(
-            f"""SELECT COUNT(*), COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
-            LEFT JOIN v2_positions p ON p.order_id = o.id
+            f"""SELECT COUNT(*), COALESCE(SUM(p.cost_basis), 0) FROM v2_orders o
+            JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
             WHERE o.status = 'filled' AND o.mode = ?
-            AND o.lead_hours {lead_cond}
-            AND o.city {op} ({",".join("?" for _ in _US_CITIES)})
-            AND (p.status IS NULL OR p.status = 'open')""",
+            AND {buy_filter}
+            AND {lead_where}
+            AND o.city {op} ({city_placeholders})
+            AND p.status = 'open'""",
             [mode, *_US_CITIES],
         ).fetchone()
         return row[0], round(row[1], 2)
 
-    us_d0_pos, us_d0_dep = _dep_region_lead(True, True)
-    us_d1_pos, us_d1_dep = _dep_region_lead(True, False)
-    intl_d0_pos, intl_d0_dep = _dep_region_lead(False, True)
-    intl_d1_pos, intl_d1_dep = _dep_region_lead(False, False)
+    us_d0_pos, us_d0_dep = _dep_region_lead(True, _lead_filter(order_columns, "o.lead_hours < 12"))
+    us_d1_pos, us_d1_dep = _dep_region_lead(
+        True, _lead_filter(order_columns, "o.lead_hours >= 12 AND o.lead_hours <= 24")
+    )
+    us_d2_pos, us_d2_dep = _dep_region_lead(
+        True, _lead_filter(order_columns, "o.lead_hours > 24 AND o.lead_hours <= 48")
+    )
+    intl_d0_pos, intl_d0_dep = _dep_region_lead(
+        False, _lead_filter(order_columns, "o.lead_hours < 12")
+    )
+    intl_d1_pos, intl_d1_dep = _dep_region_lead(
+        False, _lead_filter(order_columns, "o.lead_hours >= 12 AND o.lead_hours <= 24")
+    )
+    intl_d2_pos, intl_d2_dep = _dep_region_lead(
+        False, _lead_filter(order_columns, "o.lead_hours > 24 AND o.lead_hours <= 48")
+    )
 
     return {
         "total_budget": round((us_total + intl_total), 2),
@@ -834,20 +1191,28 @@ def _region_budget_data(conn, mode: str, bankroll: float) -> dict:
         "us_deployed": round(us_deployed, 2),
         "us_d0_deployed": us_d0_dep,
         "us_d1_deployed": us_d1_dep,
+        "us_d2_budget": 0.0,
+        "us_d2_deployed": us_d2_dep,
         "us_d0_pos": us_d0_pos,
         "us_d1_pos": us_d1_pos,
+        "us_d2_pos": us_d2_pos,
         "us_d0_pct": 10,
         "us_d1_pct": 90,
+        "us_d2_pct": 0,
         "intl_budget": round(intl_total, 2),
         "intl_d0_budget": round(intl_total * 0.20, 2),
         "intl_d1_budget": round(intl_total * 0.80, 2),
         "intl_deployed": round(intl_deployed, 2),
         "intl_d0_deployed": intl_d0_dep,
         "intl_d1_deployed": intl_d1_dep,
+        "intl_d2_budget": 0.0,
+        "intl_d2_deployed": intl_d2_dep,
         "intl_d0_pos": intl_d0_pos,
         "intl_d1_pos": intl_d1_pos,
+        "intl_d2_pos": intl_d2_pos,
         "intl_d0_pct": 20,
         "intl_d1_pct": 80,
+        "intl_d2_pct": 0,
     }
 
 
@@ -880,6 +1245,47 @@ async def risk(mode: str = "dry"):
             [mode, today],
         ).fetchone()[0]
 
+        order_columns = _v2_order_columns(conn)
+        buy_filter = _buy_order_filter(order_columns, "o")
+        reject_reason_expr = _reject_reason_expr(order_columns, "o")
+        reject_reasons_today = [
+            {
+                "reason": row["reason"] or "unknown",
+                "count": int(row["count"]),
+                "size_usd": round(float(row["size_usd"] or 0.0), 2),
+            }
+            for row in conn.execute(
+                f"""SELECT {reject_reason_expr} AS reason, COUNT(*) AS count,
+                          COALESCE(SUM(size_usd), 0) AS size_usd
+                FROM v2_orders o
+                WHERE o.status = 'rejected' AND o.mode = ? AND DATE(o.ts) = ?
+                GROUP BY reason
+                ORDER BY count DESC, reason ASC
+                LIMIT 5""",
+                [mode, today],
+            ).fetchall()
+        ]
+
+        lead_expr = _lead_bucket_sql(order_columns, "o")
+        rejects_by_lead_today = [
+            {
+                "lead": row["lead"] or "unknown",
+                "reason": row["reason"] or "unknown",
+                "count": int(row["count"]),
+                "size_usd": round(float(row["size_usd"] or 0.0), 2),
+            }
+            for row in conn.execute(
+                f"""SELECT {lead_expr} AS lead, {reject_reason_expr} AS reason,
+                          COUNT(*) AS count, COALESCE(SUM(size_usd), 0) AS size_usd
+                FROM v2_orders o
+                WHERE o.status = 'rejected' AND o.mode = ? AND DATE(o.ts) = ?
+                GROUP BY lead, reason
+                ORDER BY lead ASC, count DESC, reason ASC
+                LIMIT 8""",
+                [mode, today],
+            ).fetchall()
+        ]
+
         return {
             "daily_pnl": round(daily_pnl, 2),
             "daily_loss_cap": -loss_cap,
@@ -891,32 +1297,53 @@ async def risk(mode: str = "dry"):
             "max_positions": MAX_OPEN_POSITIONS,
             "positions_pct": round(open_count / MAX_OPEN_POSITIONS * 100, 1),
             "rejections_today": rejected,
+            "reject_reasons_today": reject_reasons_today,
+            "rejects_by_lead_today": rejects_by_lead_today,
             "bankroll": round(bankroll, 2),
             "deployed": round(
                 conn.execute(
-                    """SELECT COALESCE(SUM(p.cost_basis), 0)
-                    FROM v2_positions p
-                    WHERE p.status = 'open' AND p.mode = ?""",
+                    f"""SELECT COALESCE(SUM(p.cost_basis), 0)
+                    FROM v2_orders o
+                    JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+                    WHERE o.status = 'filled' AND o.mode = ?
+                    AND {buy_filter}
+                    AND p.status = 'open'""",
                     [mode],
                 ).fetchone()[0],
                 2,
             ),
             "deployed_d0": round(
                 conn.execute(
-                    """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
-                    LEFT JOIN v2_positions p ON p.order_id = o.id
-                    WHERE o.status = 'filled' AND o.mode = ? AND o.lead_hours < 12
-                    AND (p.status IS NULL OR p.status = 'open')""",
+                    f"""SELECT COALESCE(SUM(p.cost_basis), 0) FROM v2_orders o
+                    JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+                    WHERE o.status = 'filled' AND o.mode = ?
+                    AND {_lead_filter(order_columns, "o.lead_hours < 12")}
+                    AND {buy_filter}
+                    AND p.status = 'open'""",
                     [mode],
                 ).fetchone()[0],
                 2,
             ),
             "deployed_d1": round(
                 conn.execute(
-                    """SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
-                    LEFT JOIN v2_positions p ON p.order_id = o.id
-                    WHERE o.status = 'filled' AND o.mode = ? AND o.lead_hours >= 12
-                    AND (p.status IS NULL OR p.status = 'open')""",
+                    f"""SELECT COALESCE(SUM(p.cost_basis), 0) FROM v2_orders o
+                    JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+                    WHERE o.status = 'filled' AND o.mode = ?
+                    AND {_lead_filter(order_columns, "o.lead_hours >= 12 AND o.lead_hours <= 24")}
+                    AND {buy_filter}
+                    AND p.status = 'open'""",
+                    [mode],
+                ).fetchone()[0],
+                2,
+            ),
+            "deployed_d2": round(
+                conn.execute(
+                    f"""SELECT COALESCE(SUM(p.cost_basis), 0) FROM v2_orders o
+                    JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+                    WHERE o.status = 'filled' AND o.mode = ?
+                    AND {_lead_filter(order_columns, "o.lead_hours > 24 AND o.lead_hours <= 48")}
+                    AND {buy_filter}
+                    AND p.status = 'open'""",
                     [mode],
                 ).fetchone()[0],
                 2,
@@ -924,23 +1351,39 @@ async def risk(mode: str = "dry"):
             # Per-region budget split (US 10/90, INTL 35/65)
             "budget_d0": round(bankroll * 0.80 * 0.25, 2),
             "budget_d1": round(bankroll * 0.80 * 0.75, 2),
+            "budget_d2": 0.0,
             **_region_budget_data(conn, mode, bankroll),
             "positions_d0": conn.execute(
-                """SELECT COUNT(*) FROM v2_orders o
-                LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.status IN ('filled','new','sent','acked','partial') AND o.mode = ?
-                AND o.lead_hours < 12 AND (p.status IS NULL OR p.status = 'open')""",
+                f"""SELECT COUNT(*) FROM v2_orders o
+                JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+                WHERE o.status = 'filled' AND o.mode = ?
+                AND {_lead_filter(order_columns, "o.lead_hours < 12")}
+                AND {buy_filter}
+                AND p.status = 'open'""",
                 [mode],
             ).fetchone()[0],
             "positions_d1": conn.execute(
-                """SELECT COUNT(*) FROM v2_orders o
-                LEFT JOIN v2_positions p ON p.order_id = o.id
-                WHERE o.status IN ('filled','new','sent','acked','partial') AND o.mode = ?
-                AND o.lead_hours >= 12 AND (p.status IS NULL OR p.status = 'open')""",
+                f"""SELECT COUNT(*) FROM v2_orders o
+                JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+                WHERE o.status = 'filled' AND o.mode = ?
+                AND {_lead_filter(order_columns, "o.lead_hours >= 12 AND o.lead_hours <= 24")}
+                AND {buy_filter}
+                AND p.status = 'open'""",
+                [mode],
+            ).fetchone()[0],
+            "positions_d2": conn.execute(
+                f"""SELECT COUNT(*) FROM v2_orders o
+                JOIN v2_positions p ON p.order_id = o.id AND p.mode = o.mode
+                WHERE o.status = 'filled' AND o.mode = ?
+                AND {_lead_filter(order_columns, "o.lead_hours > 24 AND o.lead_hours <= 48")}
+                AND {buy_filter}
+                AND p.status = 'open'""",
                 [mode],
             ).fetchone()[0],
             "max_positions_d0": 150,
             "max_positions_d1": 200,
+            "max_positions_d2": 170,
+            **_d0_shadow_dashboard_kpis(conn, mode=mode),
         }
     finally:
         conn.close()
@@ -1112,7 +1555,7 @@ async def trades(mode: str = "dry"):
             entry = pos["entry_price"]
             shares = pos["shares"]
             cost = pos["cost_basis"]
-            lead = f"D-{(pos['lead_hours'] or 0) // 24}"
+            lead = _lead_label(pos["lead_hours"])
             # Only count pnl as "realized" for closed positions
             # Shadow TP pnl (TP sells disabled — hold-to-binary mode)
             partial_tp_pnl = (pos["pnl"] or 0) if pos["status"] == "open" else 0
@@ -1175,12 +1618,25 @@ async def trades(mode: str = "dry"):
                 }
             )
 
+        d0_shadow_rows = _load_d0_shadow_overlay_candidates(conn, mode=mode)
+        d0_shadow_trades = [_d0_shadow_trade_row(row) for row in d0_shadow_rows]
+        all_trades.extend(d0_shadow_trades)
+        all_trades.sort(key=lambda item: str(item.get("order_time") or ""), reverse=True)
+
+        shadow_fills = [row for row in d0_shadow_trades if row["paper_status"] == "paper_filled"]
+        shadow_no_fills = [row for row in d0_shadow_trades if row["paper_status"] != "paper_filled"]
+        total_cost += sum(row["cost_basis"] for row in shadow_fills)
+        total_pnl_realized += sum(row["realized_pnl"] for row in shadow_fills)
+
         return {
             "trades": all_trades,
             "summary": {
                 "total_positions": len(all_trades),
                 "open": sum(1 for t in all_trades if t["status"] == "open"),
                 "closed": sum(1 for t in all_trades if t["status"] == "closed"),
+                "shadow_candidates": len(d0_shadow_trades),
+                "shadow_paper_fills": len(shadow_fills),
+                "shadow_no_fills": len(shadow_no_fills),
                 "total_cost": round(total_cost, 2),
                 "realized_pnl": round(total_pnl_realized, 2),
                 "partial_tp_pnl": round(total_pnl_partial_tp, 2),
@@ -1540,11 +1996,18 @@ async def city_date_detail(city: str, market_date: str, mode: str = "dry"):
     """All orders + positions for a city on a specific date, with P&L."""
     conn = _get_db()
     try:
+        order_columns = _v2_order_columns(conn)
+        local_hour_expr = (
+            "o.local_hour" if _has_v2_order_column(order_columns, "local_hour") else "NULL"
+        )
+        reject_reason_expr = _reject_reason_expr(order_columns, "o")
+
         # All positions (open + closed) for this city+date
         positions = conn.execute(
-            """SELECT p.id, p.bucket, p.side, p.entry_price, p.shares, p.cost_basis,
+            f"""SELECT p.id, p.bucket, p.side, p.entry_price, p.shares, p.cost_basis,
                       p.status, p.pnl, p.exit_strategy, p.tp_activated, p.exit_price,
-                      p.exit_ts, o.edge, o.signal_source, o.lead_hours, o.local_hour,
+                      p.exit_ts, o.edge, o.signal_source, o.lead_hours,
+                      {local_hour_expr} AS local_hour,
                       o.price as signal_price, o.simulated_fill_price
             FROM v2_positions p
             JOIN v2_orders o ON o.id = p.order_id
@@ -1592,9 +2055,11 @@ async def city_date_detail(city: str, market_date: str, mode: str = "dry"):
 
         # Rejected orders for context
         rejected = conn.execute(
-            """SELECT bucket, side, ROUND(edge, 4) as edge, ROUND(price, 3) as price,
-                      signal_source, lead_hours, created_at as ts
-            FROM v2_orders WHERE city = ? AND market_date = ? AND mode = ? AND status = 'rejected'
+            f"""SELECT bucket, side, ROUND(edge, 4) as edge, ROUND(price, 3) as price,
+                      signal_source, lead_hours, {reject_reason_expr} AS reason,
+                      created_at as ts
+            FROM v2_orders o
+            WHERE city = ? AND market_date = ? AND mode = ? AND status = 'rejected'
             ORDER BY created_at""",
             [city, market_date, mode],
         ).fetchall()
@@ -2390,6 +2855,55 @@ async def ops_xgb_shadow(hours: int = 168):
             conn.close()
 
 
+def _empty_d1_yes_lotto_payload(mode: str, hours: int) -> dict:
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "mode": mode,
+        "hours": hours,
+        "summary": {
+            "mode": mode,
+            "hours": hours,
+            "order_count": 0,
+            "filled_count": 0,
+            "rejected_count": 0,
+            "open_count": 0,
+            "cancelled_count": 0,
+            "cancel_count": 0,
+            "fill_count": 0,
+            "repost_count": None,
+            "open_position_count": 0,
+            "net_pnl": 0.0,
+            "gross_profit": 0.0,
+            "gross_loss": 0.0,
+            "profit_factor": None,
+            "cap_limit_usd": v2cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD,
+            "cap_used_usd": 0.0,
+            "cap_usage_pct": 0.0,
+            "cap_usage_source": "v2_orders.size_usd",
+        },
+        "by_city": [],
+        "by_source": [],
+        "reject_reasons": [],
+    }
+
+
+@app.get("/api/d1-yes-lotto-metrics")
+async def d1_yes_lotto_metrics(mode: str = "dry", hours: int = 48):
+    """D1 YES lotto sleeve order, P&L, and cap visibility."""
+    mode = mode if mode in {"dry", "live"} else "dry"
+    hours = min(max(hours, 1), 168)
+    conn = None
+    try:
+        conn = _get_db()
+        return build_d1_yes_lotto_report(conn, mode=mode, hours=hours)
+    except (sqlite3.Error, TypeError, ValueError):
+        log.exception("d1-yes-lotto-metrics endpoint failed")
+        return _empty_d1_yes_lotto_payload(mode, hours)
+    finally:
+        if conn:
+            conn.close()
+
+
 def _empty_d0_shadow_monitor_payload(hours: int) -> dict:
     return {
         "hours": hours,
@@ -2398,6 +2912,12 @@ def _empty_d0_shadow_monitor_payload(hours: int) -> dict:
             "hours": hours,
             "candidate_count": 0,
             "paper_filled_count": 0,
+            "no_fill_count": 0,
+            "paper_fill_rate": 0.0,
+            "status_counts": {},
+            "reason_counts": {},
+            "no_fill_reason_counts": {},
+            "city_counts": {},
             "stale_source_count": 0,
             "source_age_p95_min": None,
             "city_count": 0,

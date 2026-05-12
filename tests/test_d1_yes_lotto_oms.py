@@ -1,0 +1,296 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _enable_live_order_placement(monkeypatch):
+    from v2 import config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+
+
+def test_live_buy_allows_d1_yes_lotto_policy(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ENABLED", True)
+    oms = OMS(exchange=MagicMock(), mode="live")
+    signal = {
+        "city": "Austin",
+        "market_date": "2099-01-02",
+        "bucket": "99+",
+        "side": "YES",
+        "price": 0.09,
+        "edge": 0.10,
+        "lead_hours": 24,
+        "signal_source": "ols",
+    }
+
+    assert oms._live_buy_policy_reject_reason(signal) is None
+    assert (
+        oms._live_buy_policy_reject_reason({**signal, "edge": 0.0})
+        == v2cfg.V2_D1_YES_LOTTO_EDGE_REJECT_REASON
+    )
+    assert (
+        oms._live_buy_policy_reject_reason({**signal, "price": 0.10})
+        == v2cfg.V2_D1_YES_LOTTO_PRICE_REJECT_REASON
+    )
+    assert (
+        oms._live_buy_policy_reject_reason({**signal, "city": "NYC"})
+        == v2cfg.V2_D1_YES_LOTTO_CITY_REJECT_REASON
+    )
+
+
+def test_d1_yes_lotto_live_sizing_uses_aggressive_cap(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_MAX_SIZE_USD", 100.0)
+    oms = OMS(exchange=MagicMock(), mode="live")
+    signal = {
+        "city": "Austin",
+        "market_date": "2099-01-02",
+        "bucket": "99+",
+        "side": "YES",
+        "price": 0.09,
+        "edge": 0.10,
+        "lead_hours": 24,
+        "signal_source": "xgb",
+    }
+
+    assert oms._apply_xgb_live_sizing_controls(signal, 250.0) == pytest.approx(250.0)
+    assert oms._apply_d1_yes_lotto_live_sizing_controls(signal, 250.0) == pytest.approx(100.0)
+
+
+def test_d1_yes_lotto_edge_aware_price_helpers(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_MAX_ENTRY_PRICE", 0.10)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE", 0.00)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_TICK_STEP", 0.01)
+    oms = OMS(exchange=MagicMock(), mode="live")
+
+    assert oms._d1_yes_lotto_all_in_edge({"price": 0.08, "edge": 0.03}, 0.09) == pytest.approx(
+        0.015905
+    )
+    assert oms._d1_yes_lotto_max_executable_price({"price": 0.07, "edge": 0.05}) == pytest.approx(
+        0.09
+    )
+    assert oms._d1_yes_lotto_next_limit_price(
+        signal={"price": 0.07, "edge": 0.05},
+        current_price=0.07,
+        bid=0.07,
+        ask=0.09,
+    ) == pytest.approx(0.08)
+    assert (
+        oms._d1_yes_lotto_next_limit_price(
+            signal={"price": 0.09, "edge": 0.001},
+            current_price=0.09,
+            bid=0.09,
+            ask=0.10,
+        )
+        is None
+    )
+
+
+def test_d1_yes_lotto_revalidation_ttl_uses_sleeve_ttl(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_PASSIVE_TTL_S", 120)
+    oms = OMS(exchange=MagicMock(), mode="live")
+    order = {
+        "side": "YES",
+        "price": 0.09,
+        "lead_hours": 24,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+    }
+
+    assert oms._revalidation_ttl_for_order(order, 21600) == 120
+
+
+def test_d1_yes_lotto_revalidation_reposts_stale_positive_edge_residual(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_PASSIVE_TTL_S", 120)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_ENABLED", True)
+    oms = OMS(exchange=MagicMock(), mode="live")
+    old_time = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+    order = {
+        "id": 9902,
+        "city": "Austin",
+        "market_date": "2099-01-02",
+        "bucket": "99+",
+        "side": "YES",
+        "price": 0.07,
+        "edge": 0.05,
+        "clob_order_id": "clob-d1-yes-lotto-stale-positive",
+        "status": "acked",
+        "created_at": old_time,
+        "lead_hours": 24,
+        "size_usd": 10.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+        "condition_id": "cond-1",
+        "clob_token_id": "token-1",
+    }
+
+    async def _run():
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_get_current_edge", new_callable=AsyncMock, return_value=0.05),
+            patch.object(
+                oms,
+                "_read_book_depth",
+                new_callable=AsyncMock,
+                return_value={"bid": 0.07, "ask": 0.09, "bid_depth": 20, "ask_depth": 20},
+            ),
+            patch.object(oms, "_get_recorded_cumulative_fill", return_value=0.0),
+            patch.object(
+                oms,
+                "on_signal",
+                new_callable=AsyncMock,
+                return_value={"id": 9903},
+            ) as mock_on_signal,
+        ):
+            stats = await oms.revalidate_open_orders()
+        return stats, mock_on_signal
+
+    stats, mock_on_signal = asyncio.run(_run())
+
+    assert stats["checked"] == 1
+    assert stats["reposted"] == 1
+    replacement_signal = mock_on_signal.await_args.args[0]
+    assert replacement_signal["price"] == pytest.approx(0.08)
+    assert replacement_signal["size_usd"] == pytest.approx(10.0)
+    assert replacement_signal["_reprice_cancel_clob_id"] == "clob-d1-yes-lotto-stale-positive"
+    assert replacement_signal["_reprice_cancel_db_id"] == 9902
+
+
+def test_d1_yes_lotto_revalidation_uses_market_price_for_all_in_edge(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_PASSIVE_TTL_S", 120)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_ENABLED", True)
+    oms = OMS(exchange=MagicMock(), mode="live")
+    old_time = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+    order = {
+        "id": 9904,
+        "city": "Austin",
+        "market_date": "2099-01-02",
+        "bucket": "99+",
+        "side": "YES",
+        "price": 0.07,
+        "edge": 0.02,
+        "clob_order_id": "clob-d1-yes-lotto-stale-negative",
+        "status": "acked",
+        "created_at": old_time,
+        "lead_hours": 24,
+        "size_usd": 10.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+        "condition_id": "cond-1",
+        "clob_token_id": "token-1",
+    }
+
+    async def _run():
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(oms, "_get_current_edge", new_callable=AsyncMock, return_value=0.01),
+            patch.object(
+                oms,
+                "_get_current_edge_context",
+                new_callable=AsyncMock,
+                create=True,
+                return_value={"edge": 0.01, "market_price": 0.07, "model_prob": 0.08},
+            ) as mock_context,
+            patch.object(
+                oms,
+                "_read_book_depth",
+                new_callable=AsyncMock,
+                return_value={"bid": 0.07, "ask": 0.09, "bid_depth": 20, "ask_depth": 20},
+            ),
+            patch.object(oms, "_get_recorded_cumulative_fill", return_value=0.0),
+            patch.object(
+                oms, "_cancel_order", new_callable=AsyncMock, return_value=True
+            ) as mock_cancel,
+            patch.object(oms, "on_signal", new_callable=AsyncMock) as mock_on_signal,
+        ):
+            stats = await oms.revalidate_open_orders()
+        return stats, mock_context, mock_cancel, mock_on_signal
+
+    stats, mock_context, mock_cancel, mock_on_signal = asyncio.run(_run())
+
+    assert stats["checked"] == 1
+    assert stats["reposted"] == 0
+    assert stats["cancelled"] == 1
+    mock_context.assert_awaited_once_with("Austin", "2099-01-02", "99+", "YES")
+    mock_cancel.assert_awaited_once()
+    mock_on_signal.assert_not_awaited()
+
+
+def test_d1_yes_lotto_revalidation_cancels_when_replacement_fails_policy(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_PASSIVE_TTL_S", 120)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_MAX_ABS_EDGE", 0.15)
+    oms = OMS(exchange=MagicMock(), mode="live")
+    old_time = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+    order = {
+        "id": 9905,
+        "city": "Austin",
+        "market_date": "2099-01-02",
+        "bucket": "99+",
+        "side": "YES",
+        "price": 0.07,
+        "edge": 0.04,
+        "clob_order_id": "clob-d1-yes-lotto-stale-policy-reject",
+        "status": "acked",
+        "created_at": old_time,
+        "lead_hours": 24,
+        "size_usd": 10.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+        "condition_id": "cond-1",
+        "clob_token_id": "token-1",
+    }
+
+    async def _run():
+        with (
+            patch.object(oms, "_get_open_unfilled_orders", return_value=[order]),
+            patch.object(
+                oms,
+                "_get_current_edge_context",
+                new_callable=AsyncMock,
+                return_value={"edge": 0.16, "market_price": 0.07, "model_prob": 0.23},
+            ),
+            patch.object(
+                oms,
+                "_read_book_depth",
+                new_callable=AsyncMock,
+                return_value={"bid": 0.07, "ask": 0.09, "bid_depth": 20, "ask_depth": 20},
+            ),
+            patch.object(oms, "_get_recorded_cumulative_fill", return_value=0.0),
+            patch.object(
+                oms, "_cancel_order", new_callable=AsyncMock, return_value=True
+            ) as mock_cancel,
+            patch.object(oms, "on_signal", new_callable=AsyncMock) as mock_on_signal,
+        ):
+            stats = await oms.revalidate_open_orders()
+        return stats, mock_cancel, mock_on_signal
+
+    stats, mock_cancel, mock_on_signal = asyncio.run(_run())
+
+    assert stats["checked"] == 1
+    assert stats["reposted"] == 0
+    assert stats["cancelled"] == 1
+    mock_cancel.assert_awaited_once()
+    mock_on_signal.assert_not_awaited()

@@ -140,10 +140,11 @@ def test_settle_candidate_updates_pnl_without_new_order_tables():
 def test_compute_summary_reports_coverage_and_paper_metrics():
     conn = _conn()
     ensure_d0_shadow_schema(conn)
+    recent_ts = datetime.now(timezone.utc).isoformat()
     record_d0_shadow_run(
         conn,
         run_id="run-1",
-        run_ts="2026-05-10T18:00:00+00:00",
+        run_ts=recent_ts,
         mode="paper_dry",
         strategy_version="d0_shadow_v1",
         city_count=2,
@@ -155,11 +156,13 @@ def test_compute_summary_reports_coverage_and_paper_metrics():
         candidates=[
             _candidate(
                 candidate_key="a",
+                replay_ts=recent_ts,
                 source_confidence="ready",
                 paper_status="paper_filled",
             ),
             _candidate(
                 candidate_key="b",
+                replay_ts=recent_ts,
                 city="Dallas",
                 observed_max_age_min=91.0,
                 source_confidence="downgraded",
@@ -175,6 +178,72 @@ def test_compute_summary_reports_coverage_and_paper_metrics():
     assert summary["stale_source_count"] == 1
     assert summary["source_age_p95_min"] == 91.0
     assert summary["city_count"] == 2
+
+
+def test_compute_d0_shadow_summary_returns_status_reason_city_and_fill_rate():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    ensure_d0_shadow_schema(conn)
+    recent_ts = datetime.now(timezone.utc).isoformat()
+    record_d0_shadow_run(
+        conn,
+        run_id="run-kpi",
+        run_ts=recent_ts,
+        mode="paper_dry",
+        strategy_version="d0_shadow_v1",
+        city_count=2,
+        candidate_count=3,
+    )
+    upsert_d0_shadow_candidates(
+        conn,
+        run_id="run-kpi",
+        candidates=[
+            _candidate(
+                candidate_key="hk-fill",
+                replay_ts=recent_ts,
+                city="Hong Kong",
+                paper_status="paper_filled",
+                paper_fill_reason="crossed_snapshot_ask",
+                paper_notional=39.0,
+            ),
+            _candidate(
+                candidate_key="hk-late",
+                replay_ts=recent_ts,
+                city="Hong Kong",
+                paper_status="no_fill_late_price",
+                paper_fill_reason="price_band_99c+",
+            ),
+            _candidate(
+                candidate_key="ny-source",
+                replay_ts=recent_ts,
+                city="NYC",
+                paper_status="no_fill_source_downgraded",
+                paper_fill_reason="source_confidence_downgraded",
+            ),
+        ],
+    )
+
+    summary = compute_d0_shadow_summary(conn, hours=24)
+
+    assert summary["candidate_count"] == 3
+    assert summary["paper_filled_count"] == 1
+    assert summary["no_fill_count"] == 2
+    assert summary["paper_fill_rate"] == 0.3333
+    assert summary["status_counts"] == {
+        "no_fill_late_price": 1,
+        "no_fill_source_downgraded": 1,
+        "paper_filled": 1,
+    }
+    assert summary["reason_counts"] == {
+        "crossed_snapshot_ask": 1,
+        "price_band_99c+": 1,
+        "source_confidence_downgraded": 1,
+    }
+    assert summary["no_fill_reason_counts"] == {
+        "price_band_99c+": 1,
+        "source_confidence_downgraded": 1,
+    }
+    assert summary["city_counts"] == {"Hong Kong": 2, "NYC": 1}
 
 
 def test_load_recent_candidates_can_filter_by_hours():

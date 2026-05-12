@@ -146,6 +146,26 @@ def test_monitor_accepts_rolling_d2_live_lead(monkeypatch):
     assert classify_violation(row) is None
 
 
+def test_monitor_exempts_valid_d1_yes_lotto_live_buy(monkeypatch):
+    import v2.config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ENABLED", True)
+    row = {
+        "mode": "live",
+        "order_action": "BUY",
+        "status": "acked",
+        "side": "YES",
+        "city": "Austin",
+        "lead_hours": 24,
+        "price": 0.09,
+        "edge": 0.04,
+        "signal_source": "ols",
+    }
+
+    classify_violation = getattr(monitor, "_classify_violation")
+    assert classify_violation(row) is None
+
+
 def test_monitor_flags_accepted_85c_plus_no_as_blocked_band(monkeypatch):
     import v2.config as v2cfg
 
@@ -163,6 +183,58 @@ def test_monitor_flags_accepted_85c_plus_no_as_blocked_band(monkeypatch):
 
     classify_violation = getattr(monitor, "_classify_violation")
     assert classify_violation(row) == "accepted_d2_blocked_band"
+
+
+def test_monitor_flags_posted_85c_plus_no_when_order_price_below_85(monkeypatch):
+    import v2.config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_NO_BLOCK_85C_PLUS", True)
+    monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D2_NO_LIVE_CITIES", {"Buenos Aires"})
+    row = {
+        "id": 51301,
+        "mode": "live",
+        "order_action": "BUY",
+        "status": "acked",
+        "side": "NO",
+        "city": "Buenos Aires",
+        "lead_hours": 48,
+        "price": 0.645,
+        "posted_price": 0.99,
+        "fill_price": None,
+        "edge": 0.20,
+    }
+
+    classify_violation = getattr(monitor, "_classify_violation")
+    assert classify_violation(row) == "accepted_d2_blocked_band"
+    assert row["policy_price"] == 0.99
+    assert row["policy_price_source"] == "posted_price"
+
+
+def test_monitor_flags_filled_85c_plus_no_when_order_price_below_85(monkeypatch):
+    import v2.config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_NO_BLOCK_85C_PLUS", True)
+    monkeypatch.setattr(v2cfg, "V2_D2_LIVE_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D2_NO_LIVE_CITIES", {"Buenos Aires"})
+    row = {
+        "id": 51302,
+        "mode": "live",
+        "order_action": "BUY",
+        "status": "filled",
+        "side": "NO",
+        "city": "Buenos Aires",
+        "lead_hours": 48,
+        "price": 0.795,
+        "posted_price": 0.84,
+        "fill_price": 0.99,
+        "edge": 0.18,
+    }
+
+    classify_violation = getattr(monitor, "_classify_violation")
+    assert classify_violation(row) == "accepted_d2_blocked_band"
+    assert row["policy_price"] == 0.99
+    assert row["policy_price_source"] == "fill_price"
 
 
 def test_monitor_fail_on_violation_checks_summary_count():

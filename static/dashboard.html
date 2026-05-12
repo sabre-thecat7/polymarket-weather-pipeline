@@ -30,6 +30,8 @@
         .pill { display: inline-block; padding: 2px 8px; border-radius: 9999px; font-size: 0.7rem; }
         .pill-ols { background: #1e3a5f; color: #60a5fa; }
         .pill-xgb { background: #3b1f4e; color: #c084fc; }
+        .pill-running-max { background: #12352f; color: #5eead4; }
+        .pill-passive { background: #3b2f1a; color: #fbbf24; }
         .pill-hold { background: #1a3329; color: #4ade80; }
         .pill-trail { background: #3b2f1a; color: #fbbf24; }
         .pill-shadow { background: #2a2a3a; color: #94a3b8; }
@@ -187,7 +189,7 @@
                     </div>
                     <div id="d0-shadow-meta" class="text-[11px] text-slate-500">Loading...</div>
                 </div>
-                <div class="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs mb-3">
+                <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2 text-xs mb-3">
                     <div class="p-2 rounded" style="background:#111827;">
                         <div class="text-slate-500">Candidates</div>
                         <div id="d0-shadow-candidates" class="text-slate-100 font-mono text-base">0</div>
@@ -195,6 +197,22 @@
                     <div class="p-2 rounded" style="background:#111827;">
                         <div class="text-slate-500">Paper Fills</div>
                         <div id="d0-shadow-fills" class="text-slate-100 font-mono text-base">0</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">No-Fills</div>
+                        <div id="d0-shadow-no-fills" class="text-slate-100 font-mono text-base">0</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">Fill Rate</div>
+                        <div id="d0-shadow-fill-rate" class="text-slate-100 font-mono text-base">0%</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500">Late Price</div>
+                        <div id="d0-shadow-late-price" class="text-slate-100 font-mono text-base">0</div>
+                    </div>
+                    <div class="p-2 rounded" style="background:#111827;">
+                        <div class="text-slate-500" title="Source Downgrade">Source Down</div>
+                        <div id="d0-shadow-source-downgrade" class="text-slate-100 font-mono text-base">0</div>
                     </div>
                     <div class="p-2 rounded" style="background:#111827;">
                         <div class="text-slate-500">Source p95</div>
@@ -279,6 +297,43 @@
         <span id="kpi-tp-status" class="text-slate-400">TP: —</span>
     </div>
 
+    <div class="card p-4 mb-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div class="card-header">D1 YES Lotto</div>
+            <div id="d1-yes-lotto-meta" class="text-[11px] text-slate-500">Loading...</div>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-xs">
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Orders</div>
+                <div id="d1-yes-lotto-orders" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Open</div>
+                <div id="d1-yes-lotto-open" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Filled</div>
+                <div id="d1-yes-lotto-filled" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Rejected</div>
+                <div id="d1-yes-lotto-rejected" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">PF</div>
+                <div id="d1-yes-lotto-pf" class="text-slate-100 font-mono text-base">n/a</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">P&L</div>
+                <div id="d1-yes-lotto-pnl" class="text-slate-100 font-mono text-base">$0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Cap Usage</div>
+                <div id="d1-yes-lotto-cap" class="text-slate-100 font-mono text-base">0%</div>
+            </div>
+        </div>
+    </div>
+
     <!-- Equity Curve + Risk Gate -->
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 mb-6">
         <div class="card p-4 lg:col-span-2">
@@ -356,7 +411,7 @@
                             <th class="text-right p-2">Shares</th>
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('cost_basis')">Cost ⇅</th>
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('current_value')">Value ⇅</th>
-                            <th class="text-center p-2">Source</th>
+                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('entry_strategy')">Entry ⇅</th>
                             <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('exit_strategy')">Exit ⇅</th>
                             <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('tp_activated')">TP</th>
                         </tr>
@@ -619,6 +674,7 @@
     <script>
     let equityChart = null;
     let currentMode = 'dry';
+    const D0_SHADOW_DASHBOARD_HOURS = 48;
 
     function setMode(mode) {
         currentMode = mode;
@@ -786,6 +842,41 @@
             : '<span class="pill" style="background:#3b2f1a;color:#fbbf24">FIXED</span>';
     }
 
+    function updateD1YesLottoMetrics(payload) {
+        const summary = payload.summary || {};
+        const pf = summary.profit_factor == null ? 'n/a' : Number(summary.profit_factor).toFixed(2);
+        const capPct = summary.cap_usage_pct == null ? null : Number(summary.cap_usage_pct);
+        const capUsed = summary.cap_used_usd == null ? null : Number(summary.cap_used_usd);
+        const capLimit = summary.cap_limit_usd == null ? null : Number(summary.cap_limit_usd);
+        const pnl = Number(summary.net_pnl || 0);
+
+        document.getElementById('d1-yes-lotto-orders').textContent = summary.order_count || 0;
+        document.getElementById('d1-yes-lotto-open').textContent = summary.open_count || 0;
+        document.getElementById('d1-yes-lotto-filled').textContent = summary.filled_count || 0;
+        document.getElementById('d1-yes-lotto-rejected').textContent = summary.rejected_count || 0;
+        document.getElementById('d1-yes-lotto-pf').textContent = pf;
+
+        const pnlEl = document.getElementById('d1-yes-lotto-pnl');
+        pnlEl.textContent = fmt(pnl);
+        pnlEl.className = `text-slate-100 font-mono text-base ${pnlClass(pnl)}`;
+
+        const capEl = document.getElementById('d1-yes-lotto-cap');
+        capEl.textContent = capPct == null ? 'n/a' : `${capPct.toFixed(1)}%`;
+        capEl.title = capUsed == null || capLimit == null ? '' : `$${capUsed.toFixed(0)} / $${capLimit.toFixed(0)}`;
+
+        document.getElementById('d1-yes-lotto-meta').textContent =
+            `${payload.mode || currentMode} | ${payload.hours || 48}h`;
+    }
+
+    async function loadD1YesLottoMetrics() {
+        try {
+            const payload = await fetch(mq('/api/d1-yes-lotto-metrics?hours=48')).then(r => r.json());
+            updateD1YesLottoMetrics(payload);
+        } catch(e) {
+            document.getElementById('d1-yes-lotto-meta').textContent = 'D1 YES lotto unavailable';
+        }
+    }
+
     function updateEquity(data) {
         const labels = data.curve.filter(p => p.date !== 'start').map(p => p.date.slice(5));
         const dailyPnl = data.curve.filter(p => p.date !== 'start').map(p => p.pnl);
@@ -878,7 +969,15 @@
                 ? '<span class="pill pill-hold">HOLD</span>'
                 : `<span class="pill pill-trail">${p.exit_strategy.replace('yes_','').replace('no_','').toUpperCase()}</span>`;
             const leadColor = p.lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
-            const srcPill = p.signal_source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
+            const entryStrategy = (p.entry_strategy || p.signal_source || 'ols').toLowerCase();
+            let srcPill = '<span class="pill pill-ols">OLS</span>';
+            if (entryStrategy === 'xgb') {
+                srcPill = '<span class="pill pill-xgb">XGB</span>';
+            } else if (entryStrategy === 'running_max') {
+                srcPill = '<span class="pill pill-running-max">RUNNING MAX</span>';
+            } else if (entryStrategy === 'passive_no_empty_book') {
+                srcPill = '<span class="pill pill-passive">PASSIVE</span>';
+            }
             // TP Status: ACTIVE = will execute sells (YES lotto only), TRACK = shadow tracking only
             const tpSellSegments = new Set(['yes_lotto', 'yes_lotto_tail']);
             const willExecute = currentMode === 'live' && tpSellSegments.has(p.exit_strategy);
@@ -967,21 +1066,71 @@
             <div class="flex justify-between text-xs">
                 <span>Deployed</span><span class="text-white">${fmtUsd(data.deployed)} <span class="text-slate-500">(${data.bankroll > 0 ? Math.round(data.deployed / data.bankroll * 100) : 0}%)</span></span>
             </div>
+            <div class="flex justify-between text-xs">
+                <span>D-0 deployed</span><span>${fmtUsd(data.deployed_d0 || 0)} / ${fmtUsd(data.budget_d0 || 0)}</span>
+            </div>
+            <div class="flex justify-between text-xs">
+                <span>D-1 deployed</span><span>${fmtUsd(data.deployed_d1 || 0)} / ${fmtUsd(data.budget_d1 || 0)}</span>
+            </div>
+            <div class="flex justify-between text-xs">
+                <span>D-2 deployed</span><span>${fmtUsd(data.deployed_d2 || 0)} / ${fmtUsd(data.budget_d2 || 0)}</span>
+            </div>
             <div class="text-xs mt-2 pt-1 space-y-1" style="border-top: 1px solid #1e1e3f">
                 <div class="flex justify-between text-slate-500"><span>Budget</span><span>${fmtUsd(data.total_budget)}</span></div>
                 <div class="flex justify-between">
                     <span class="text-slate-400">US</span>
-                    <span class="${data.us_deployed > data.us_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.us_deployed)} / ${fmtUsd(data.us_budget)} <span class="text-slate-500">${data.us_d0_pos + data.us_d1_pos} pos</span></span>
+                    <span class="${data.us_deployed > data.us_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.us_deployed)} / ${fmtUsd(data.us_budget)} <span class="text-slate-500">${(data.us_d0_pos || 0) + (data.us_d1_pos || 0) + (data.us_d2_pos || 0)} pos</span></span>
                 </div>
-                <div class="text-slate-600 text-right">D-0: ${data.us_d0_pos} ($${Math.round(data.us_d0_deployed)}) · D-1: ${data.us_d1_pos} ($${Math.round(data.us_d1_deployed)})</div>
+                <div class="text-slate-600 text-right">D-0: ${data.us_d0_pos || 0} ($${Math.round(data.us_d0_deployed || 0)}) · D-1: ${data.us_d1_pos || 0} ($${Math.round(data.us_d1_deployed || 0)}) · D-2: ${data.us_d2_pos || 0} ($${Math.round(data.us_d2_deployed || 0)})</div>
                 <div class="flex justify-between">
                     <span class="text-slate-400">INTL</span>
-                    <span class="${data.intl_deployed > data.intl_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.intl_deployed)} / ${fmtUsd(data.intl_budget)} <span class="text-slate-500">${data.intl_d0_pos + data.intl_d1_pos} pos</span></span>
+                    <span class="${data.intl_deployed > data.intl_budget ? 'text-red-400' : 'text-slate-300'}">${fmtUsd(data.intl_deployed)} / ${fmtUsd(data.intl_budget)} <span class="text-slate-500">${(data.intl_d0_pos || 0) + (data.intl_d1_pos || 0) + (data.intl_d2_pos || 0)} pos</span></span>
                 </div>
-                <div class="text-slate-600 text-right">D-0: ${data.intl_d0_pos} ($${Math.round(data.intl_d0_deployed)}) · D-1: ${data.intl_d1_pos} ($${Math.round(data.intl_d1_deployed)})</div>
+                <div class="text-slate-600 text-right">D-0: ${data.intl_d0_pos || 0} ($${Math.round(data.intl_d0_deployed || 0)}) · D-1: ${data.intl_d1_pos || 0} ($${Math.round(data.intl_d1_deployed || 0)}) · D-2: ${data.intl_d2_pos || 0} ($${Math.round(data.intl_d2_deployed || 0)})</div>
             </div>
             <div class="flex justify-between text-xs mt-1">
                 <span>Rejections</span><span class="${data.rejections_today > 0 ? 'text-yellow-400' : 'neutral'}">${data.rejections_today}</span>
+            </div>
+            ${(data.reject_reasons_today || []).length ? `
+                <div class="mt-2 text-xs">
+                    <div class="text-slate-500 mb-1">Reject reasons</div>
+                    ${(data.reject_reasons_today || []).map(r => {
+                        const reason = escapeHtml(r.reason || '');
+                        return `
+                            <div class="flex justify-between">
+                                <span>${reason}</span><span class="text-yellow-400">${r.count}</span>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            ` : ''}
+            ${(data.rejects_by_lead_today || []).length ? `
+                <div class="mt-2 text-xs">
+                    <div class="text-slate-500 mb-1">Rejects by lead</div>
+                    ${(data.rejects_by_lead_today || []).map(r => {
+                        const lead = escapeHtml(r.lead || '');
+                        const reason = escapeHtml(r.reason || '');
+                        return `
+                            <div class="flex justify-between">
+                                <span>${lead} ${reason}</span><span class="text-yellow-400">${r.count}</span>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            ` : ''}
+            <div class="mt-3 pt-2 text-xs space-y-1" style="border-top: 1px solid #1e1e3f">
+                <div class="flex justify-between text-slate-500">
+                    <span>D-0 Running Max Shadow</span><span>${data.d0_shadow_candidates_24h || 0} candidates</span>
+                </div>
+                <div class="flex justify-between">
+                    <span>Paper fills</span><span class="text-green-400">${data.d0_shadow_paper_fills_24h || 0}</span>
+                </div>
+                <div class="flex justify-between">
+                    <span>No-fills</span><span class="text-yellow-400">${data.d0_shadow_no_fills_24h || 0}</span>
+                </div>
+                <div class="flex justify-between">
+                    <span>Fill rate</span><span class="text-slate-300">${data.d0_shadow_fill_rate_24h == null ? 'n/a' : `${Math.round(Number(data.d0_shadow_fill_rate_24h) * 100)}%`}</span>
+                </div>
             </div>
         `;
     }
@@ -1116,10 +1265,18 @@
 
         const tbody = document.getElementById('orders-body');
         tbody.innerHTML = filtered.map(o => {
-            const srcPill = o.signal_source === 'xgb' ? '<span class="pill pill-xgb">XGB</span>' : '<span class="pill pill-ols">OLS</span>';
+            const source = (o.signal_source || '').toLowerCase();
+            let srcPill = '<span class="pill pill-ols">OLS</span>';
+            if (source === 'xgb') {
+                srcPill = '<span class="pill pill-xgb">XGB</span>';
+            } else if (source === 'running_max') {
+                srcPill = '<span class="pill pill-running-max">RUNNING MAX</span>';
+            }
             const statusClass = o.status === 'filled' ? 'positive' : 'negative';
-            const lead = (o.lead_hours || 0) < 12 ? 'D-0' : 'D-1';
+            const lead = o.lead_label || ((o.lead_hours || 0) < 12 ? 'D-0' : 'D-1');
             const leadColor = lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
+            const reason = o.reject_reason || o.paper_fill_reason || o.paper_status || '';
+            const reasonTitle = reason ? ` title="${escapeHtml(reason)}"` : '';
             // Ask spread: how far ask was from signal price (book depth indicator, not actual slippage)
             const askSpread = o.simulated_fill_price && o.price > 0
                 ? ((o.simulated_fill_price - o.price) / o.price * 100).toFixed(1) + '%'
@@ -1147,7 +1304,7 @@
                 <td class="p-1 text-right font-mono">${(o.price || 0).toFixed(3)}</td>
                 <td class="p-1 text-right">${fmtUsd(o.size_usd)}</td>
                 <td class="p-1 text-right font-mono">${((o.edge || 0) * 100).toFixed(1)}%</td>
-                <td class="p-1 text-center">${srcPill}</td>
+                <td class="p-1 text-center"${reasonTitle}>${srcPill}${reason ? `<div class="text-[10px] text-slate-500 truncate max-w-[120px]">${escapeHtml(reason)}</div>` : ''}</td>
                 <td class="p-1 text-right ${askClass}" title="Ask spread (book depth)">${askSpread}</td>
                 <td class="p-1 text-center ${statusClass}">${o.status}</td>
             </tr>`;
@@ -1232,16 +1389,31 @@
     function renderTrades(trades) {
         const tbody = document.getElementById('trades-body');
         tbody.innerHTML = trades.map(t => {
-            const plClass = pnlClass(t.total_pnl);
+            const isSkipped = (t.status || '').toLowerCase() === 'skipped';
+            const source = (t.signal_source || t.entry_strategy || '').toLowerCase();
+            let srcPill = '<span class="pill pill-ols">OLS</span>';
+            if (source === 'xgb') {
+                srcPill = '<span class="pill pill-xgb">XGB</span>';
+            } else if (source === 'running_max') {
+                srcPill = '<span class="pill pill-running-max">RUNNING MAX</span>';
+            }
+            const reason = t.skip_reason || t.reject_reason || t.paper_fill_reason || t.paper_status || '';
+            const plClass = pnlClass(t.total_pnl || 0);
+            const lead = t.lead || (t.lead_hours !== null && t.lead_hours !== undefined ? (t.lead_hours < 12 ? 'D-0' : t.lead_hours <= 24 ? 'D-1' : 'D-2+') : '—');
+            const entryPrice = t.entry_price == null ? '—' : Number(t.entry_price).toFixed(3);
+            const marketDate = t.market_date ? t.market_date.slice(5) : '—';
+            const costBasis = isSkipped ? '$0' : fmtUsd(t.cost_basis || 0);
+            const mtm = isSkipped ? 'SKIPPED' : fmt(t.unrealized_pnl || 0);
+            const total = isSkipped ? escapeHtml(reason || 'skipped') : fmt(t.total_pnl || 0);
             return `<tr class="table-row border-b border-dark-700">
-                <td class="p-2 text-white">${t.city}</td>
-                <td class="p-2">${t.market_date.slice(5)}</td>
+                <td class="p-2 text-white">${t.city}${source === 'running_max' ? `<div class="mt-1">${srcPill}</div>` : ''}</td>
+                <td class="p-2">${marketDate}</td>
                 <td class="p-2 text-center"><span class="${t.side === 'YES' ? 'positive' : 'text-blue-400'}">${t.side}</span></td>
-                <td class="p-2 text-center">${t.lead}</td>
-                <td class="p-2 text-right font-mono">${t.entry_price.toFixed(3)}</td>
-                <td class="p-2 text-right">${fmtUsd(t.cost_basis)}</td>
-                <td class="p-2 text-right font-mono ${pnlClass(t.unrealized_pnl)}">${fmt(t.unrealized_pnl)}</td>
-                <td class="p-2 text-right font-mono font-bold ${plClass}">${fmt(t.total_pnl)}</td>
+                <td class="p-2 text-center">${lead}</td>
+                <td class="p-2 text-right font-mono">${entryPrice}</td>
+                <td class="p-2 text-right">${costBasis}</td>
+                <td class="p-2 text-right font-mono ${isSkipped ? 'text-yellow-400' : pnlClass(t.unrealized_pnl || 0)}">${mtm}</td>
+                <td class="p-2 text-right font-mono font-bold ${isSkipped ? 'text-yellow-400' : plClass}">${total}</td>
             </tr>`;
         }).join('');
     }
@@ -1716,12 +1888,13 @@
                     ? (r.lead_hours < 12 ? 'D-0' : r.lead_hours <= 24 ? 'D-1' : 'D-2+')
                     : (r.lead || '—');
                 const edgeStr = r.edge !== null && r.edge !== undefined ? `${(r.edge * 100).toFixed(1)}%` : '—';
+                const reason = escapeHtml(r.reason || r.rejection_reason || '—');
                 const ts = r.ts || r.order_time || '—';
                 return `<tr class="table-row border-b border-dark-700" style="opacity:0.7">
                     <td class="p-2 font-mono">${r.bucket || '—'}</td>
                     <td class="p-2 text-center">${sidePill}</td>
                     <td class="p-2 text-right font-mono">${edgeStr}</td>
-                    <td class="p-2 text-red-400">${r.reason || r.rejection_reason || '—'}</td>
+                    <td class="p-2 text-red-400">${reason}</td>
                     <td class="p-2 text-center">${srcPill}</td>
                     <td class="p-2 text-center">${leadStr}</td>
                     <td class="p-2 text-slate-500">${ts}</td>
@@ -1822,7 +1995,7 @@
         }
     }
 
-    function refreshAll() { refresh(); loadHealth(); loadOpsMetrics(); loadOpsAlerts(); loadOpsSegmentGap(); loadOpsXgbShadow(); }
+    function refreshAll() { refresh(); loadHealth(); loadD1YesLottoMetrics(); loadOpsMetrics(); loadOpsAlerts(); loadOpsSegmentGap(); loadOpsXgbShadow(); }
 
     // ── Live Health Check ─────────────────────────────────────
     async function loadHealth() {
@@ -2061,16 +2234,21 @@
         if (!body || !empty || !meta) return;
 
         try {
-            const r = await fetch('/api/d0-shadow-monitor?hours=24&limit=25');
+            const r = await fetch(`/api/d0-shadow-monitor?hours=${D0_SHADOW_DASHBOARD_HOURS}&limit=25`);
             const payload = await r.json();
             const summary = payload.summary || {};
             const candidates = payload.candidates || [];
             const sourceAge = summary.source_age_p95_min;
             const pf = summary.pf;
+            const statusCounts = summary.status_counts || {};
 
-            meta.textContent = `${summary.city_count || 0} cities | ${summary.settled_count || 0} settled | ${payload.hours || 24}h`;
+            meta.textContent = `${summary.city_count || 0} cities | ${summary.settled_count || 0} settled | ${payload.hours || D0_SHADOW_DASHBOARD_HOURS}h`;
             document.getElementById('d0-shadow-candidates').textContent = summary.candidate_count || 0;
             document.getElementById('d0-shadow-fills').textContent = summary.paper_filled_count || 0;
+            document.getElementById('d0-shadow-no-fills').textContent = summary.no_fill_count || 0;
+            document.getElementById('d0-shadow-fill-rate').textContent = summary.paper_fill_rate == null ? 'n/a' : `${Math.round(Number(summary.paper_fill_rate) * 100)}%`;
+            document.getElementById('d0-shadow-late-price').textContent = statusCounts.no_fill_late_price || 0;
+            document.getElementById('d0-shadow-source-downgrade').textContent = statusCounts.no_fill_source_downgraded || 0;
             document.getElementById('d0-shadow-age').textContent = sourceAge == null ? 'n/a' : `${sourceAge}m`;
             document.getElementById('d0-shadow-stale').textContent = summary.stale_source_count || 0;
             document.getElementById('d0-shadow-pf').textContent = pf == null ? 'n/a' : Number(pf).toFixed(2);
@@ -2109,6 +2287,7 @@
     // Initial load + auto-refresh every 30s
     refresh();
     loadHealth();
+    loadD1YesLottoMetrics();
     loadOpsMetrics();
     loadOpsAlerts();
     loadOpsSegmentGap();
@@ -2116,6 +2295,7 @@
     loadD0ShadowMonitor();
     setInterval(refresh, 30000);
     setInterval(loadHealth, 30000);
+    setInterval(loadD1YesLottoMetrics, 60000);
     setInterval(loadOpsMetrics, 60000);  // OPS metrics refresh every 60s
     setInterval(loadOpsAlerts, 30000);
     setInterval(loadOpsSegmentGap, 60000);

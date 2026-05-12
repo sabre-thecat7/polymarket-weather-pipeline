@@ -278,7 +278,16 @@ class OMS:
         if side not in {"YES", "NO"}:
             return v2cfg.V2_LIVE_BUY_INVALID_SIDE_REJECT_REASON
         if side == "YES":
-            return v2cfg.V2_YES_LIVE_BUY_DISABLED_REJECT_REASON
+            return v2cfg.live_yes_lotto_reject_reason(
+                city=str(signal.get("city") or ""),
+                lead_hours=signal.get("lead_hours"),
+                side=side,
+                price=signal.get("price"),
+                edge=signal.get("edge"),
+                signal_source=str(signal.get("signal_source", "ols") or "ols"),
+                xgb_confirmed=signal.get("xgb_confirmed"),
+                xgb_disagree=signal.get("xgb_disagree"),
+            )
 
         try:
             lead_hours = int(signal.get("lead_hours"))
@@ -366,10 +375,103 @@ class OMS:
             return size
         order_action = str(signal.get("order_action", "BUY") or "BUY").upper()
         signal_source = str(signal.get("signal_source", "ols") or "ols").lower()
+        if self._is_d1_yes_lotto_signal(signal):
+            return size
         if order_action != "BUY" or signal_source != "xgb":
             return size
         adjusted = float(size or 0.0) * v2cfg.V2_XGB_LIVE_SIZE_MULTIPLIER
         return round(min(adjusted, v2cfg.V2_XGB_LIVE_MAX_SIZE_USD), 2)
+
+    def _is_d1_yes_lotto_signal(self, signal: dict) -> bool:
+        """Return True when a signal is eligible for the D1 YES lotto sleeve."""
+        return (
+            v2cfg.live_yes_lotto_reject_reason(
+                city=str(signal.get("city") or ""),
+                lead_hours=signal.get("lead_hours"),
+                side=str(signal.get("side") or ""),
+                price=signal.get("price"),
+                edge=signal.get("edge"),
+                signal_source=str(signal.get("signal_source", "ols") or "ols"),
+                xgb_confirmed=signal.get("xgb_confirmed"),
+                xgb_disagree=signal.get("xgb_disagree"),
+            )
+            is None
+        )
+
+    def _apply_d1_yes_lotto_live_sizing_controls(self, signal: dict, size: float) -> float:
+        """Apply the D1 YES lotto live max size without changing dry sizing."""
+        if self.mode != "live":
+            return size
+        order_action = str(signal.get("order_action", "BUY") or "BUY").upper()
+        if order_action != "BUY" or not self._is_d1_yes_lotto_signal(signal):
+            return size
+        return round(min(float(size or 0.0), v2cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD), 2)
+
+    def _d1_yes_lotto_implied_model_prob(self, signal: dict) -> float | None:
+        """Return model YES probability implied by explicit prob or price + edge."""
+        for key in ("model_prob", "prob", "yes_prob", "p_yes", "our_prob"):
+            value = signal.get(key)
+            if value is not None:
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    return None
+        try:
+            return float(signal.get("price")) + float(signal.get("edge"))
+        except (TypeError, ValueError):
+            return None
+
+    def _d1_yes_lotto_taker_fee_per_share(self, price: float) -> float:
+        """Conservative weather taker fee in probability-price units."""
+        return 0.05 * float(price) * (1.0 - float(price))
+
+    def _d1_yes_lotto_all_in_edge(self, signal: dict, candidate_price: float) -> float | None:
+        """Return YES edge after candidate price and conservative taker fee."""
+        model_prob = self._d1_yes_lotto_implied_model_prob(signal)
+        if model_prob is None:
+            return None
+        price = float(candidate_price)
+        return model_prob - price - self._d1_yes_lotto_taker_fee_per_share(price)
+
+    def _d1_yes_lotto_max_executable_price(self, signal: dict) -> float | None:
+        """Highest sub-10c price that still keeps positive all-in edge."""
+        tick = 0.01
+        max_strict_lotto_price = v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE - tick
+        best_price = None
+        for cent in range(1, int(round(max_strict_lotto_price * 100)) + 1):
+            candidate_price = round(cent / 100.0, 2)
+            all_in_edge = self._d1_yes_lotto_all_in_edge(signal, candidate_price)
+            if all_in_edge is not None and all_in_edge > v2cfg.V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE:
+                best_price = candidate_price
+        return best_price
+
+    def _d1_yes_lotto_next_limit_price(
+        self,
+        *,
+        signal: dict,
+        current_price: float,
+        bid: float,
+        ask: float,
+    ) -> float | None:
+        """Choose the next D1 YES lotto replacement price if edge still pays."""
+        max_price = self._d1_yes_lotto_max_executable_price(signal)
+        if max_price is None:
+            return None
+        current_price = float(current_price or 0.0)
+        bid = float(bid or 0.0)
+        ask = float(ask or 0.0)
+        if ask > 0:
+            passive_ceiling = round(max(0.0, ask - v2cfg.V2_D1_YES_LOTTO_ESCALATION_TICK_STEP), 2)
+            if passive_ceiling <= 0.0:
+                return None
+            max_price = min(max_price, passive_ceiling)
+        next_price = round(
+            min(max_price, max(current_price, bid) + v2cfg.V2_D1_YES_LOTTO_ESCALATION_TICK_STEP),
+            2,
+        )
+        if next_price <= current_price:
+            return None
+        return next_price
 
     def _is_no_empty_book_passive_candidate(self, signal: dict) -> bool:
         """Return True when a live NO candidate may use the empty-book passive pilot."""
@@ -470,24 +572,26 @@ class OMS:
     async def _read_book_depth(self, token_id: str) -> dict:
         """Read L2 depth from Redis for execution algo sizing (#31b).
 
-        Returns dict with ask_depth and bid_depth (USD within 5 ticks), or empty if unavailable.
+        Returns dict with BBO and depth (USD within 5 ticks), or zeros if unavailable.
         """
         if not self.redis or not token_id:
-            return {"ask_depth": 0, "bid_depth": 0}
+            return {"ask_depth": 0, "bid_depth": 0, "bid": 0, "ask": 0}
 
         try:
             depth_key = v2cfg.KEY_DEPTH.format(token_id=token_id)
             data = await self.redis.hgetall(depth_key)
             if not data:
                 log.debug("No depth data for %s — algos will use fallback sizing", token_id)
-                return {"ask_depth": 0, "bid_depth": 0}
+                return {"ask_depth": 0, "bid_depth": 0, "bid": 0, "ask": 0}
             return {
                 "ask_depth": float(data.get("total_ask_5tick", 0)),
                 "bid_depth": float(data.get("total_bid_5tick", 0)),
+                "bid": float(data.get("best_bid", 0)),
+                "ask": float(data.get("best_ask", 0)),
             }
         except Exception:
             log.debug("Failed to read depth for %s — using 0", token_id)
-            return {"ask_depth": 0, "bid_depth": 0}
+            return {"ask_depth": 0, "bid_depth": 0, "bid": 0, "ask": 0}
 
     def _is_duplicate(self, signal: dict) -> bool:
         """Check if we already have an active order on this city+date+bucket+side.
@@ -880,6 +984,7 @@ class OMS:
         from v2.bankroll import effective_bankroll
 
         size = self._apply_xgb_live_sizing_controls(signal, size)
+        size = self._apply_d1_yes_lotto_live_sizing_controls(signal, size)
         max_position = effective_bankroll(mode=self.mode) * 0.08
         if size > max_position:
             size = round(max_position, 2)
@@ -957,6 +1062,14 @@ class OMS:
                 size,
                 min_order_shares,
             )
+
+        if self.mode == "live" and self._is_d1_yes_lotto_signal(signal):
+            execution_algo = (
+                "d1_yes_lotto_limit_escalation"
+                if v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED
+                else "passive_limit_yes_lotto"
+            )
+            signal["_execution_algo_hint"] = execution_algo
 
         if rounded_price <= 0:
             log.error(
@@ -1644,6 +1757,7 @@ class OMS:
             is_single_order_algo = algo.name in (
                 "passive_limit",
                 "passive_limit_yes_lotto",
+                "d1_yes_lotto_limit_escalation",
                 "passive_no_empty_book",
             )
 
@@ -2164,6 +2278,8 @@ class OMS:
         execution_algo = order.get("execution_algo")
         if execution_algo == v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME:
             return v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_TTL_S
+        if self._is_live_d1_yes_lotto_order(order):
+            return v2cfg.V2_D1_YES_LOTTO_PASSIVE_TTL_S
 
         if self.mode == "live":
             from v2.execution import (
@@ -2196,6 +2312,50 @@ class OMS:
         return v2cfg.is_d1_no_live_lead_hours(lead_hours) or v2cfg.is_d2_no_live_lead_hours(
             lead_hours
         )
+
+    def _is_live_d1_yes_lotto_order(self, order: dict) -> bool:
+        """Return True for live D1 YES lotto open orders."""
+        if self.mode != "live" or str(order.get("side") or "").upper() != "YES":
+            return False
+        try:
+            price = float(order.get("price"))
+        except (TypeError, ValueError):
+            return False
+        if not (price > 0.0 and price < v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE):
+            return False
+        if not v2cfg.is_d1_yes_lotto_live_lead_hours(order.get("lead_hours")):
+            return False
+        return order.get("execution_algo") in (
+            "passive_limit_yes_lotto",
+            "d1_yes_lotto_limit_escalation",
+        )
+
+    def _build_d1_yes_lotto_replacement_signal(
+        self,
+        *,
+        order: dict,
+        current_edge: float,
+        next_price: float,
+        remaining_usd: float,
+    ) -> dict:
+        """Build a replacement signal that uses the existing OMS reprice path."""
+        return {
+            "city": order["city"],
+            "market_date": order["market_date"],
+            "bucket": order["bucket"],
+            "side": "YES",
+            "price": float(next_price),
+            "size_usd": round(float(remaining_usd), 2),
+            "edge": float(current_edge),
+            "signal_source": str(order.get("signal_source") or "ols"),
+            "lead_hours": order.get("lead_hours"),
+            "order_action": "BUY",
+            "condition_id": order.get("condition_id"),
+            "clob_token_id": order.get("clob_token_id"),
+            "_execution_algo_hint": "d1_yes_lotto_limit_escalation",
+            "_reprice_cancel_clob_id": order.get("clob_order_id"),
+            "_reprice_cancel_db_id": order.get("id"),
+        }
 
     def _insert_fill(
         self,
@@ -2611,7 +2771,7 @@ class OMS:
             rows = conn.execute(
                 """SELECT id, city, market_date, bucket, side, price, edge,
                       clob_order_id, status, created_at, lead_hours, size_usd,
-                      execution_algo
+                      execution_algo, signal_source, condition_id, clob_token_id
                 FROM v2_orders
                 WHERE status IN ('sent', 'acked', 'partial') AND mode = ?
                 ORDER BY created_at""",
@@ -2632,18 +2792,21 @@ class OMS:
                     "lead_hours": r[10],
                     "size_usd": r[11],
                     "execution_algo": r[12],
+                    "signal_source": r[13],
+                    "condition_id": r[14],
+                    "clob_token_id": r[15],
                 }
                 for r in rows
             ]
         finally:
             conn.close()
 
-    async def _get_current_edge(
+    async def _get_current_edge_context(
         self, city: str, market_date: str, bucket: str, side: str
-    ) -> float | None:
-        """Compute current edge for a bucket using latest model + market price.
+    ) -> dict | None:
+        """Compute current edge context from latest model + market price.
 
-        Returns edge (positive = in our favor) or None if data unavailable.
+        Returns edge context or None if data unavailable.
         Uses Redis for both forecasts and market prices (same data signal engine uses).
         """
         if not self.redis or not self.model_server:
@@ -2735,10 +2898,22 @@ class OMS:
             else:
                 edge = yes_price - our_prob  # NO edge: market overpricing YES
 
-            return edge
+            return {"edge": edge, "market_price": yes_price, "model_prob": our_prob}
 
         except Exception:
             log.warning("Reval: edge lookup failed for %s %s %s", city, market_date, bucket)
+            return None
+
+    async def _get_current_edge(
+        self, city: str, market_date: str, bucket: str, side: str
+    ) -> float | None:
+        """Compute current edge for a bucket using latest model + market price."""
+        context = await self._get_current_edge_context(city, market_date, bucket, side)
+        if context is None:
+            return None
+        try:
+            return float(context["edge"])
+        except (KeyError, TypeError, ValueError):
             return None
 
     async def _cancel_order(self, order: dict, reason: str) -> bool:
@@ -2810,7 +2985,7 @@ class OMS:
         2. D-0 peak cutoff — D-0 order past 3pm local time
         3. Edge check — current edge < ORDER_MIN_EDGE or flipped direction
         """
-        stats = {"checked": 0, "cancelled": 0, "kept": 0, "errors": 0}
+        stats = {"checked": 0, "cancelled": 0, "kept": 0, "errors": 0, "reposted": 0}
 
         try:
             orders = await asyncio.to_thread(self._get_open_unfilled_orders)
@@ -2840,6 +3015,84 @@ class OMS:
                         age_s = (now - created).total_seconds()
                         order_ttl = self._revalidation_ttl_for_order(order, ttl)
                         if age_s > order_ttl:
+                            if (
+                                self._is_live_d1_yes_lotto_order(order)
+                                and v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED
+                            ):
+                                edge_context = await self._get_current_edge_context(
+                                    order["city"],
+                                    order["market_date"],
+                                    order["bucket"],
+                                    order["side"],
+                                )
+                                current_edge = None
+                                if edge_context is not None:
+                                    try:
+                                        current_edge = float(edge_context.get("edge"))
+                                    except (TypeError, ValueError):
+                                        current_edge = None
+                                if current_edge is None:
+                                    current_edge = await self._get_current_edge(
+                                        order["city"],
+                                        order["market_date"],
+                                        order["bucket"],
+                                        order["side"],
+                                    )
+                                if (
+                                    current_edge is not None
+                                    and math.isfinite(current_edge)
+                                    and current_edge > v2cfg.V2_D1_YES_LOTTO_MIN_EDGE
+                                ):
+                                    depth = await self._read_book_depth(order.get("clob_token_id"))
+                                    current_price = float(order.get("price") or 0.0)
+                                    ask = float(depth.get("ask") or 0.0)
+                                    bid = float(depth.get("bid") or 0.0)
+                                    reference_price = ask if ask > 0 else current_price
+                                    signal_for_price = {
+                                        "price": reference_price,
+                                        "edge": float(current_edge),
+                                    }
+                                    if edge_context is not None:
+                                        market_price = edge_context.get("market_price")
+                                        model_prob = edge_context.get("model_prob")
+                                        if market_price is not None:
+                                            signal_for_price["price"] = market_price
+                                        if model_prob is not None:
+                                            signal_for_price["model_prob"] = model_prob
+                                    next_price = self._d1_yes_lotto_next_limit_price(
+                                        signal=signal_for_price,
+                                        current_price=current_price,
+                                        bid=bid,
+                                        ask=ask,
+                                    )
+                                    if next_price is not None:
+                                        filled_shares = self._get_recorded_cumulative_fill(
+                                            int(order["id"])
+                                        )
+                                        remaining_usd = max(
+                                            0.0,
+                                            float(order.get("size_usd") or 0.0)
+                                            - filled_shares * current_price,
+                                        )
+                                        if remaining_usd >= 5.0:
+                                            replacement = (
+                                                self._build_d1_yes_lotto_replacement_signal(
+                                                    order=order,
+                                                    current_edge=float(current_edge),
+                                                    next_price=float(next_price),
+                                                    remaining_usd=remaining_usd,
+                                                )
+                                            )
+                                            replacement_reject = (
+                                                self._live_buy_policy_reject_reason(replacement)
+                                            )
+                                            if replacement_reject is None:
+                                                replacement_order = await self.on_signal(
+                                                    replacement
+                                                )
+                                                if replacement_order is not None:
+                                                    stats["reposted"] += 1
+                                                    continue
                             if await self._cancel_order(order, f"ttl_expired ({age_s / 60:.1f}m)"):
                                 stats["cancelled"] += 1
                             else:

@@ -1601,7 +1601,9 @@ class SignalEngine:
         # Pillar 4: concentration caps (live tighter than dry)
         is_live = (self.oms.mode if self.oms else "dry") == "live"
         max_portfolio = (
-            v2cfg.V2_D1_D2_NO_LIVE_BUDGET_USD if is_live else bankroll * MAX_PORTFOLIO_EXPOSURE
+            v2cfg.V2_D1_D2_NO_LIVE_BUDGET_USD + v2cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD
+            if is_live
+            else bankroll * MAX_PORTFOLIO_EXPOSURE
         )
         MAX_CITY_CONCENTRATION = 0.25 if is_live else 0.35  # % of deployed capital
 
@@ -1614,14 +1616,23 @@ class SignalEngine:
             )
             D1_BUDGET_PCT = v2cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT
             D2_BUDGET_PCT = v2cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT
+            D0_LIVE_BUDGET_USD = 0.0
+            D1_LIVE_BUDGET_USD = v2cfg.live_no_budget_for_lead(24)
+            D2_LIVE_BUDGET_USD = v2cfg.live_no_budget_for_lead(48)
         elif is_intl:
             D0_BUDGET_PCT = 0.20
             D1_BUDGET_PCT = 0.80
             D2_BUDGET_PCT = 0.0
+            D0_LIVE_BUDGET_USD = max_portfolio * D0_BUDGET_PCT
+            D1_LIVE_BUDGET_USD = max_portfolio * D1_BUDGET_PCT
+            D2_LIVE_BUDGET_USD = max_portfolio * D2_BUDGET_PCT
         else:
             D0_BUDGET_PCT = 0.10
             D1_BUDGET_PCT = 0.90
             D2_BUDGET_PCT = 0.0
+            D0_LIVE_BUDGET_USD = max_portfolio * D0_BUDGET_PCT
+            D1_LIVE_BUDGET_USD = max_portfolio * D1_BUDGET_PCT
+            D2_LIVE_BUDGET_USD = max_portfolio * D2_BUDGET_PCT
 
         # Per-lead position count caps (prevents over-diversification)
         D0_MAX_POSITIONS = 150
@@ -1646,27 +1657,51 @@ class SignalEngine:
             target_date,
             self.oms.mode if self.oms else None,
         )
+        d1_yes_lotto_deployed = 0.0
+        d1_yes_lotto_city_deployed = 0.0
+        d1_yes_lotto_pos_count = 0
+        d1_yes_lotto_budget = 0.0
+        d1_yes_lotto_city_budget = 0.0
+        if is_live and v2cfg.is_d1_yes_lotto_live_lead_hours(lead_hours):
+            (
+                d1_yes_lotto_deployed,
+                d1_yes_lotto_city_deployed,
+                d1_yes_lotto_pos_count,
+            ) = await asyncio.to_thread(
+                self._load_d1_yes_lotto_deployed,
+                city,
+                target_date,
+                self.oms.mode if self.oms else None,
+            )
+            d1_yes_lotto_budget = v2cfg.live_yes_lotto_budget_for_lead(lead_hours)
+            d1_yes_lotto_city_budget = (
+                d1_yes_lotto_budget * v2cfg.live_yes_lotto_allocation_for_city(city)
+            )
+        d1_no_deployed = max(0.0, float(deployed_d1 or 0.0) - d1_yes_lotto_deployed)
+        d1_no_city_deployed = max(0.0, float(deployed_city_d1 or 0.0) - d1_yes_lotto_city_deployed)
+        d1_no_pos_count = max(0, int(d1_pos_count or 0) - d1_yes_lotto_pos_count)
 
         # Lead-specific budget check
         is_d0 = lead_hours < 12
         is_d2 = lead_hours > 24
+        is_live_d1 = is_live and not is_d0 and not is_d2
         if is_d0:
-            lead_budget = max_portfolio * D0_BUDGET_PCT
+            lead_budget = D0_LIVE_BUDGET_USD
             lead_deployed = deployed_d0
             lead_pos_count = d0_pos_count
             lead_pos_cap = D0_MAX_POSITIONS
         elif is_d2:
-            lead_budget = max_portfolio * D2_BUDGET_PCT
+            lead_budget = D2_LIVE_BUDGET_USD
             lead_deployed = deployed_d2
             lead_pos_count = d2_pos_count
             lead_pos_cap = D2_MAX_POSITIONS
         else:
-            lead_budget = max_portfolio * D1_BUDGET_PCT
+            lead_budget = D1_LIVE_BUDGET_USD
             lead_deployed = deployed_d1
             lead_pos_count = d1_pos_count
             lead_pos_cap = D1_MAX_POSITIONS
 
-        if lead_pos_count >= lead_pos_cap:
+        if not is_live_d1 and lead_pos_count >= lead_pos_cap:
             self._cycle_metrics["budget_cap"] += 1
             log.debug(
                 "Lead position cap: D-%d has %d positions >= %d limit",
@@ -1676,7 +1711,7 @@ class SignalEngine:
             )
             return
 
-        if lead_deployed >= lead_budget:
+        if not is_live_d1 and lead_deployed >= lead_budget:
             self._cycle_metrics["budget_cap"] += 1
             log.debug(
                 "Lead budget cap: %s D-%d deployed $%.0f >= $%.0f limit",
@@ -1729,7 +1764,7 @@ class SignalEngine:
         else:
             city_lead_deployed = deployed_city_d1
 
-        if city_lead_deployed >= city_lead_budget:
+        if not is_live_d1 and city_lead_deployed >= city_lead_budget:
             self._cycle_metrics["budget_cap"] += 1
             return
 
@@ -1776,6 +1811,101 @@ class SignalEngine:
             if side == "YES" and edge > MAX_EDGE_YES:
                 self._cycle_metrics["yes_edge_cap"] += 1
                 continue
+
+            if is_live and side == "YES":
+                yes_reject_reason = v2cfg.live_yes_lotto_reject_reason(
+                    city=city,
+                    lead_hours=lead_hours,
+                    side=side,
+                    price=mkt_prob,
+                    edge=edge,
+                    signal_source=signal_source,
+                    xgb_confirmed=xgb_confirmed_state,
+                    xgb_disagree=xgb_disagree_state,
+                )
+                if yes_reject_reason is not None:
+                    blocked_rows.append(
+                        {
+                            "bucket": b["short"],
+                            "side": side,
+                            "reason": yes_reject_reason,
+                            "mkt_prob": mkt_prob,
+                            "our_prob": our_prob,
+                            "xgb_prob": None,
+                        }
+                    )
+                    continue
+                if d1_yes_lotto_deployed >= d1_yes_lotto_budget:
+                    self._cycle_metrics["budget_cap"] += 1
+                    blocked_rows.append(
+                        {
+                            "bucket": b["short"],
+                            "side": side,
+                            "reason": v2cfg.V2_D1_YES_LOTTO_BUDGET_REJECT_REASON,
+                            "mkt_prob": mkt_prob,
+                            "our_prob": our_prob,
+                            "xgb_prob": None,
+                        }
+                    )
+                    continue
+                if d1_yes_lotto_city_deployed >= d1_yes_lotto_city_budget:
+                    self._cycle_metrics["budget_cap"] += 1
+                    blocked_rows.append(
+                        {
+                            "bucket": b["short"],
+                            "side": side,
+                            "reason": v2cfg.V2_D1_YES_LOTTO_CITY_BUDGET_REJECT_REASON,
+                            "mkt_prob": mkt_prob,
+                            "our_prob": our_prob,
+                            "xgb_prob": None,
+                        }
+                    )
+                    continue
+
+            if is_live and side == "NO" and v2cfg.is_d1_no_live_lead_hours(lead_hours):
+                d1_no_budget = v2cfg.live_no_budget_for_lead(lead_hours)
+                d1_no_city_budget = d1_no_budget * v2cfg.live_no_allocation_for_lead(
+                    city, lead_hours
+                )
+                if d1_no_pos_count >= D1_MAX_POSITIONS:
+                    self._cycle_metrics["budget_cap"] += 1
+                    blocked_rows.append(
+                        {
+                            "bucket": b["short"],
+                            "side": side,
+                            "reason": "d1_no_position_cap",
+                            "mkt_prob": mkt_prob,
+                            "our_prob": our_prob,
+                            "xgb_prob": None,
+                        }
+                    )
+                    continue
+                if d1_no_deployed >= d1_no_budget:
+                    self._cycle_metrics["budget_cap"] += 1
+                    blocked_rows.append(
+                        {
+                            "bucket": b["short"],
+                            "side": side,
+                            "reason": "d1_no_budget_cap",
+                            "mkt_prob": mkt_prob,
+                            "our_prob": our_prob,
+                            "xgb_prob": None,
+                        }
+                    )
+                    continue
+                if d1_no_city_deployed >= d1_no_city_budget:
+                    self._cycle_metrics["budget_cap"] += 1
+                    blocked_rows.append(
+                        {
+                            "bucket": b["short"],
+                            "side": side,
+                            "reason": "d1_no_city_budget_cap",
+                            "mkt_prob": mkt_prob,
+                            "our_prob": our_prob,
+                            "xgb_prob": None,
+                        }
+                    )
+                    continue
 
             # P3: Consensus filter — don't bet NO when market strongly prices YES
             if side == "NO" and mkt_prob > _CONSENSUS_THRESHOLD:
@@ -1935,6 +2065,8 @@ class SignalEngine:
 
             if side == "YES" and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
+            if is_live and side == "YES":
+                size = min(size, v2cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD)
 
             # CQR sizing: reduce size when XGB is overconfident (adj < 0.5)
             if cqr_sizing_mult < 1.0 and side == "NO":
@@ -1951,11 +2083,31 @@ class SignalEngine:
             # P5: Per-signal budget cap (tier-aware, match V1)
             per_signal_pct = _PER_SIGNAL_PCT.get(city_tier, 0.30)
             city_remaining = city_lead_budget - city_lead_deployed
-            max_signal = city_remaining * per_signal_pct
+            if is_live and side == "YES":
+                yes_city_remaining = max(0.0, d1_yes_lotto_city_budget - d1_yes_lotto_city_deployed)
+                yes_total_remaining = max(0.0, d1_yes_lotto_budget - d1_yes_lotto_deployed)
+                max_signal = min(yes_city_remaining, yes_total_remaining)
+            elif is_live and side == "NO" and v2cfg.is_d1_no_live_lead_hours(lead_hours):
+                d1_no_budget = v2cfg.live_no_budget_for_lead(lead_hours)
+                d1_no_city_budget = d1_no_budget * v2cfg.live_no_allocation_for_lead(
+                    city, lead_hours
+                )
+                d1_no_city_remaining = max(0.0, d1_no_city_budget - d1_no_city_deployed)
+                d1_no_total_remaining = max(0.0, d1_no_budget - d1_no_deployed)
+                max_signal = min(d1_no_city_remaining, d1_no_total_remaining) * per_signal_pct
+            else:
+                max_signal = city_remaining * per_signal_pct
             size = min(size, max_signal)
 
             # Track cumulative within-batch budget (prevents each signal claiming full %)
             city_lead_deployed += size
+            if is_live and side == "YES":
+                d1_yes_lotto_deployed += size
+                d1_yes_lotto_city_deployed += size
+            if is_live and side == "NO" and v2cfg.is_d1_no_live_lead_hours(lead_hours):
+                d1_no_deployed += size
+                d1_no_city_deployed += size
+                d1_no_pos_count += 1
 
             # P4: Minimum size/shares gate
             if size < _MIN_SIZE_USD:
@@ -3065,6 +3217,68 @@ class SignalEngine:
         except Exception:
             log.exception("Failed to load deployed capital")
             return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0
+        finally:
+            if conn:
+                conn.close()
+
+    @staticmethod
+    def _load_d1_yes_lotto_deployed(
+        city: str, target_date: str, mode: str | None = None
+    ) -> tuple[float, float, int]:
+        """Load open D1 YES lotto sleeve exposure independent of the D1 NO sleeve."""
+        conn = None
+        try:
+            from v2 import config as v2cfg
+
+            if mode is None:
+                mode = v2cfg.V2_TRADE_MODE
+            conn = get_conn("trading")
+
+            algos = ("passive_limit_yes_lotto", "d1_yes_lotto_limit_escalation")
+            roster = sorted(v2cfg.V2_D1_YES_LOTTO_LIVE_CITIES)
+            roster_placeholders = ", ".join("?" for _ in roster) or "''"
+            sleeve_filter = f"""
+                UPPER(COALESCE(o.side, '')) = 'YES'
+                AND o.lead_hours >= 12
+                AND o.lead_hours <= 24
+                AND (
+                    COALESCE(o.execution_algo, '') IN (?, ?)
+                    OR (
+                        o.price > 0
+                        AND o.price < ?
+                        AND LOWER(COALESCE(o.signal_source, '')) IN ('ols', 'xgb')
+                        AND o.city IN ({roster_placeholders})
+                    )
+                )
+            """
+            open_filter = """
+                o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                AND o.mode = ?
+                AND (p.status IS NULL OR p.status = 'open')
+            """
+            base_params = [
+                *algos,
+                v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE,
+                *roster,
+            ]
+            row = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0), COUNT(*) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE {sleeve_filter} AND {open_filter}""",
+                [*base_params, mode],
+            ).fetchone()
+            total, count = float(row[0] or 0.0), int(row[1] or 0)
+
+            city_total = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ? AND {sleeve_filter} AND {open_filter}""",
+                [city, target_date, *base_params, mode],
+            ).fetchone()[0]
+            return total, float(city_total or 0.0), count
+        except Exception:
+            log.exception("Failed to load D1 YES lotto deployed capital")
+            return 0.0, 0.0, 0
         finally:
             if conn:
                 conn.close()

@@ -141,6 +141,75 @@ async def test_yes_lotto_signal_to_order_live_mock(trading_db):
 
 
 @pytest.mark.asyncio
+async def test_d1_yes_lotto_sleeve_live_mock_routes_escalation(trading_db):
+    """D1 YES lotto live mock uses the short-TTL escalation tag without crossing ask."""
+    from v2.execution import D1_YES_LOTTO_ESCALATION_ALGO_NAME, select_algo
+
+    exchange = MagicMock()
+    exchange.place_order = AsyncMock(return_value={"orderID": "OID-D1-YES"})
+    exchange.get_order = AsyncMock(return_value={"size_matched": "0"})
+    exchange.cancel_order = AsyncMock(return_value=True)
+
+    order = {
+        "side": "YES",
+        "price": 0.08,
+        "size_usd": 75.0,
+        "edge": 0.06,
+        "mode": "live",
+        "city": "Austin",
+        "bucket": "99+",
+        "bid_depth": 0,
+        "clob_token_id": "TOK-D1-YES",
+        "execution_algo": D1_YES_LOTTO_ESCALATION_ALGO_NAME,
+        "lead_hours": 24,
+        "signal_source": "ols",
+    }
+
+    with patch("v2.execution.get_conn", return_value=trading_db):
+        algo = select_algo(order)
+        assert algo.name == D1_YES_LOTTO_ESCALATION_ALGO_NAME
+        assert algo.timeout_s == 30
+
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await algo.execute(exchange=exchange, order=order, bid=0.08, ask=0.09)
+
+    exchange.place_order.assert_called_once()
+    call_kwargs = exchange.place_order.call_args.kwargs
+    assert call_kwargs["side"] == "YES"
+    assert call_kwargs["price"] == pytest.approx(0.08)
+    assert call_kwargs["price"] < 0.09
+    exchange.cancel_order.assert_called_once_with("OID-D1-YES")
+
+
+@pytest.mark.asyncio
+async def test_d1_yes_lotto_sleeve_caps_rounded_target_below_ten_cents(trading_db):
+    """A 9.5c signal must not round up into a 10c live limit."""
+    from v2.execution import D1_YES_LOTTO_ESCALATION_ALGO_NAME, select_algo
+
+    order = {
+        "side": "YES",
+        "price": 0.095,
+        "size_usd": 10.0,
+        "edge": 0.06,
+        "mode": "live",
+        "city": "Shenzhen",
+        "bucket": "28°C",
+        "bid_depth": 0,
+        "clob_token_id": "TOK-D1-YES",
+        "execution_algo": D1_YES_LOTTO_ESCALATION_ALGO_NAME,
+        "lead_hours": 24,
+        "signal_source": "ols",
+    }
+
+    with patch("v2.execution.get_conn", return_value=trading_db):
+        algo = select_algo(order)
+        result = await algo.execute(exchange=None, order=order, bid=0.0, ask=0.0)
+
+    assert result["target_price"] == pytest.approx(0.09)
+    assert result["target_price"] < 0.10
+
+
+@pytest.mark.asyncio
 async def test_yes_lotto_dry_unaffected_by_live_kill(trading_db):
     """Even with live kill active, dry-mode YES lotto still routes to YES lotto branch."""
     # Seed 31 open live YES lotto orders → live kill triggers

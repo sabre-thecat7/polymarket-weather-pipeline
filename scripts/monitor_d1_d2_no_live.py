@@ -11,6 +11,7 @@ from db_router import get_conn
 from v2 import config as v2cfg
 
 OPEN_BUY_STATUSES = {"new", "sent", "acked", "partial"}
+POLICY_CHECK_STATUSES = OPEN_BUY_STATUSES | {"filled"}
 OPEN_EXPOSURE_STATUSES = {"new", "sent", "acked", "partial", "filled"}
 REJECT_WATCH_REASONS = ("below_min_shares", "clob_no_response")
 
@@ -39,6 +40,29 @@ def _entry_band(price: Any) -> str:
         return v2cfg.live_entry_band(float(price))
     except (TypeError, ValueError):
         return "unknown"
+
+
+def _numeric_price(value: Any) -> float | None:
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price):
+        return None
+    return price
+
+
+def _policy_price(row: dict[str, Any]) -> tuple[float | None, str | None]:
+    candidates = [
+        ("price", _numeric_price(row.get("price"))),
+        ("posted_price", _numeric_price(row.get("posted_price"))),
+        ("fill_price", _numeric_price(row.get("fill_price"))),
+    ]
+    present = [(source, price) for source, price in candidates if price is not None]
+    if not present:
+        return None, None
+    source, price = max(present, key=lambda item: item[1])
+    return price, source
 
 
 def _edge_abs(value: Any) -> float:
@@ -93,12 +117,29 @@ def _is_accepted_buy(row: dict[str, Any]) -> bool:
     return _is_live_buy(row) and str(row.get("status") or "") in OPEN_BUY_STATUSES
 
 
+def _is_policy_check_buy(row: dict[str, Any]) -> bool:
+    return _is_live_buy(row) and str(row.get("status") or "") in POLICY_CHECK_STATUSES
+
+
 def _classify_violation(row: dict[str, Any]) -> str | None:
-    if not _is_accepted_buy(row):
+    if not _is_policy_check_buy(row):
         return None
 
     side = str(row.get("side") or "").upper()
     if side != "NO":
+        if side == "YES":
+            reject_reason = v2cfg.live_yes_lotto_reject_reason(
+                city=str(row.get("city") or ""),
+                lead_hours=row.get("lead_hours"),
+                side=side,
+                price=row.get("price"),
+                edge=row.get("edge"),
+                signal_source=str(row.get("signal_source", "ols") or "ols"),
+                xgb_confirmed=row.get("xgb_confirmed"),
+                xgb_disagree=row.get("xgb_disagree"),
+            )
+            if reject_reason is None:
+                return None
         return "accepted_non_no_buy"
 
     try:
@@ -107,10 +148,14 @@ def _classify_violation(row: dict[str, Any]) -> str | None:
         return "accepted_unknown_lead"
 
     city = str(row.get("city") or "")
+    policy_price, policy_price_source = _policy_price(row)
+    row["policy_price"] = policy_price
+    row["policy_price_source"] = policy_price_source
+    entry_band = _entry_band(policy_price)
     if v2cfg.is_d1_no_live_lead_hours(lead_hours):
         if city not in v2cfg.V2_D1_NO_LIVE_CITIES:
             return "accepted_d1_off_roster"
-        if _entry_band(row.get("price")) in v2cfg.live_no_blocked_entry_bands_for_lead(lead_hours):
+        if entry_band in v2cfg.live_no_blocked_entry_bands_for_lead(lead_hours):
             return "accepted_d1_blocked_band"
         if _edge_abs(row.get("edge")) < v2cfg.V2_D1_NO_MIN_EDGE:
             return "accepted_d1_below_min_edge"
@@ -121,7 +166,7 @@ def _classify_violation(row: dict[str, Any]) -> str | None:
             return "accepted_d2_when_disabled"
         if city not in v2cfg.V2_D2_NO_LIVE_CITIES:
             return "accepted_d2_off_roster"
-        if _entry_band(row.get("price")) in v2cfg.live_no_blocked_entry_bands_for_lead(lead_hours):
+        if entry_band in v2cfg.live_no_blocked_entry_bands_for_lead(lead_hours):
             return "accepted_d2_blocked_band"
         if _edge_abs(row.get("edge")) < v2cfg.V2_D2_NO_MIN_EDGE:
             return "accepted_d2_below_min_edge"
@@ -138,17 +183,27 @@ def _fetch_recent_orders(hours: int) -> list[dict[str, Any]]:
         execution_algo_select = (
             "execution_algo" if "execution_algo" in columns else "NULL AS execution_algo"
         )
+        posted_price_select = (
+            "posted_price" if "posted_price" in columns else "NULL AS posted_price"
+        )
         order_ts = _sqlite_utc_expr("COALESCE(created_at, ts)")
         rows = conn.execute(
             f"""
+            WITH fill_max AS (
+                SELECT order_id, MAX(fill_price) AS fill_price
+                FROM v2_fills
+                GROUP BY order_id
+            )
             SELECT id, ts, signal_id, city, market_date, bucket, side, price, size_usd,
                    edge, signal_source, status, lead_hours, mode, order_action,
-                   reject_reason, {execution_algo_select}, created_at, updated_at
+                   reject_reason, {execution_algo_select}, {posted_price_select}, fill_max.fill_price,
+                   created_at, updated_at
             FROM v2_orders
+            LEFT JOIN fill_max ON fill_max.order_id = v2_orders.id
             WHERE mode = 'live'
               AND COALESCE(order_action, 'BUY') = 'BUY'
               AND {order_ts} > datetime('now', ?)
-            ORDER BY id DESC
+            ORDER BY v2_orders.id DESC
             """,
             [f"-{hours} hours"],
         ).fetchall()
@@ -170,6 +225,8 @@ def _fetch_recent_orders(hours: int) -> list[dict[str, Any]]:
             "order_action",
             "reject_reason",
             "execution_algo",
+            "posted_price",
+            "fill_price",
             "created_at",
             "updated_at",
         ]
@@ -313,6 +370,7 @@ def _fetch_same_key_over_cap() -> list[dict[str, Any]]:
 def collect_monitor(hours: int = 24) -> dict[str, Any]:
     orders = _fetch_recent_orders(hours)
     accepted = [row for row in orders if _is_accepted_buy(row)]
+    policy_checked = [row for row in orders if _is_policy_check_buy(row)]
     rejected = [row for row in orders if str(row.get("status") or "") == "rejected"]
     passive_rows = [
         row
@@ -326,7 +384,7 @@ def collect_monitor(hours: int = 24) -> dict[str, Any]:
     ]
 
     violation_rows = []
-    for row in accepted:
+    for row in policy_checked:
         reason = _classify_violation(row)
         if reason:
             violation_rows.append({**row, "violation": reason})
@@ -582,14 +640,18 @@ def render_markdown(summary: dict[str, Any]) -> str:
                 "",
                 "## Violations",
                 "",
-                "| Violation | Order | Lead | City | Bucket | Side | Price | Edge |",
-                "|---|---:|---:|---|---|---|---:|---:|",
+                "| Violation | Order | Lead | City | Bucket | Side | Price | Posted | Fill | Policy Price | Source | Edge |",
+                "|---|---:|---:|---|---|---|---:|---:|---:|---:|---|---:|",
             ]
         )
         for row in summary["violations"][:50]:
             lines.append(
                 f"| {row['violation']} | {row['id']} | {row['lead_hours']} | {row['city']} | "
                 f"{row['bucket']} | {row['side']} | {float(row.get('price') or 0.0):.3f} | "
+                f"{float(row.get('posted_price') or 0.0):.3f} | "
+                f"{float(row.get('fill_price') or 0.0):.3f} | "
+                f"{float(row.get('policy_price') or 0.0):.3f} | "
+                f"{row.get('policy_price_source') or ''} | "
                 f"{float(row.get('edge') or 0.0):.3f} |"
             )
 

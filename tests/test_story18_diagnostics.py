@@ -30,7 +30,7 @@ def _fixed_datetime_class(fixed_now: datetime):
 
 def _next_d1_runtime(tz: ZoneInfo) -> tuple[datetime, type[datetime], str]:
     local_now = datetime.now(tz)
-    fixed_local = local_now.replace(hour=14, minute=0, second=0, microsecond=0)
+    fixed_local = local_now.replace(hour=8, minute=0, second=0, microsecond=0)
     if fixed_local <= local_now:
         fixed_local += timedelta(days=1)
     fixed_now = fixed_local.astimezone(timezone.utc)
@@ -159,7 +159,7 @@ def test_story18_signal_rows_include_diagnostics_fields():
 
     city = "Taipei"
     tz = ZoneInfo("Asia/Taipei")
-    _, fixed_datetime, target_date = _next_d1_runtime(tz)
+    fixed_now, fixed_datetime, target_date = _next_d1_runtime(tz)
     bucket_label = "Will the high be between 30-31\u00b0C on March 12?"
 
     redis_mock = AsyncMock()
@@ -171,7 +171,7 @@ def test_story18_signal_rows_include_diagnostics_fields():
                 "icon_seamless": "28.1",
                 "gem_seamless": "27.9",
                 "metno_seamless": "28.3",
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": fixed_now.isoformat(),
             },
             {},
             {bucket_label: "0.60"},
@@ -261,7 +261,7 @@ def test_story18_block_reasons_are_persisted():
 
     city = "Taipei"
     tz = ZoneInfo("Asia/Taipei")
-    _, fixed_datetime, target_date = _next_d1_runtime(tz)
+    fixed_now, fixed_datetime, target_date = _next_d1_runtime(tz)
     bucket_label = "Will the high be between 30-31\u00b0C on March 12?"
 
     redis_mock = AsyncMock()
@@ -273,7 +273,7 @@ def test_story18_block_reasons_are_persisted():
                 "icon_seamless": "30.1",
                 "gem_seamless": "29.9",
                 "metno_seamless": "30.3",
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": fixed_now.isoformat(),
             },
             {},
             {bucket_label: "0.60"},
@@ -613,7 +613,8 @@ def test_positions_exposes_tp_note_fields_for_open_positions():
             """CREATE TABLE v2_orders (
                 id INTEGER PRIMARY KEY,
                 lead_hours INTEGER,
-                signal_source TEXT
+                signal_source TEXT,
+                execution_algo TEXT
             )"""
         )
         conn.execute(
