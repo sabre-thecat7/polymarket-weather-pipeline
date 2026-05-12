@@ -22,6 +22,14 @@ def test_max_executable_price_never_reaches_ten_cents():
     assert max_executable_price(model_prob=0.20, min_edge=0.015) == pytest.approx(0.09)
 
 
+def test_max_executable_price_uses_tick_grid():
+    assert max_executable_price(
+        model_prob=0.20,
+        min_edge=0.015,
+        tick=0.03,
+    ) == pytest.approx(0.09)
+
+
 def test_max_executable_price_requires_edge_floor():
     assert max_executable_price(model_prob=0.02, min_edge=0.015) is None
     assert max_executable_price(model_prob=0.095, min_edge=0.015) == pytest.approx(0.07)
@@ -77,6 +85,17 @@ def test_final_cross_allowed_only_when_ask_is_lotto_and_edge_pays():
 def test_final_cross_blocks_ten_cent_ask():
     decision = final_cross_decision(
         ask=0.10,
+        model_prob=0.20,
+        min_edge=0.015,
+    )
+
+    assert decision.action == "cancel"
+    assert decision.terminal_reason == "cancel_price_not_lotto"
+
+
+def test_final_cross_blocks_ask_that_rounds_to_ten_cents():
+    decision = final_cross_decision(
+        ask=0.095,
         model_prob=0.20,
         min_edge=0.015,
     )
