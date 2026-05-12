@@ -56,6 +56,35 @@ def test_oms_schema_adds_d1_yes_lotto_execution_metadata(monkeypatch):
     assert "terminal_reason" in columns
 
 
+def test_oms_schema_raises_non_duplicate_d1_yes_lotto_metadata_migration_error(monkeypatch):
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:")
+
+    class _ConnProxy:
+        def execute(self, sql, *args, **kwargs):
+            if str(sql).startswith("ALTER TABLE v2_orders ADD COLUMN attempt_started_at "):
+                raise sqlite3.OperationalError("database is locked")
+            return raw.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        OMS(redis=_Redis(), mode="live")
+
+    raw.close()
+
+
 # ── State Machine Transitions ────────────────────────────────
 
 

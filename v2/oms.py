@@ -772,6 +772,7 @@ class OMS:
     def _ensure_tables(self):
         """Create v2_orders/fills/positions tables if they don't exist."""
         conn = None
+        raise_metadata_migration_error = False
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -852,11 +853,14 @@ class OMS:
                     conn.execute(f"ALTER TABLE v2_orders ADD COLUMN {column_name} {column_sql}")
                 except sqlite3.OperationalError as e:
                     if "duplicate column" not in str(e).lower():
+                        raise_metadata_migration_error = True
                         log.error("Failed to add %s column: %s", column_name, e)
                         raise
             conn.commit()
         except Exception:
             log.exception("Failed to create OMS tables")
+            if raise_metadata_migration_error:
+                raise
         finally:
             if conn:
                 conn.close()
