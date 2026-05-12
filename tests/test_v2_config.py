@@ -152,7 +152,9 @@ def test_d1_yes_lotto_balanced_fill_defaults(monkeypatch):
     assert cfg.V2_D1_YES_LOTTO_MIN_TICKET_USD == pytest.approx(5.0)
     assert cfg.V2_D1_YES_LOTTO_PASSIVE_IMPROVEMENTS_BEFORE_CROSS == 4
     assert cfg.V2_D1_YES_LOTTO_STAGE_PASSIVE == "passive"
+    assert cfg.V2_D1_YES_LOTTO_STAGE_IMPROVE == "improve"
     assert cfg.V2_D1_YES_LOTTO_STAGE_CROSS == "cross"
+    assert cfg.V2_D1_YES_LOTTO_TERMINAL_FILLED == "filled"
     assert cfg.V2_D1_YES_LOTTO_TERMINAL_STALE == "cancel_stale"
     assert cfg.V2_D1_YES_LOTTO_TERMINAL_EDGE_GONE == "cancel_edge_gone"
     assert cfg.V2_D1_YES_LOTTO_TERMINAL_PRICE_NOT_LOTTO == "cancel_price_not_lotto"
