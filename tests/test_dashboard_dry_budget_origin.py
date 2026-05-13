@@ -290,6 +290,40 @@ def test_orders_include_reject_reason_for_oms_rows(tmp_path):
     assert row["lead_label"] == "D-1"
 
 
+def test_orders_include_cancelled_d1_yes_lotto_attempts(tmp_path):
+    import dashboard_v2_api
+
+    db_path = str(tmp_path / "trading.db")
+    conn = _connect(db_path)
+    _create_dashboard_tables(conn)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, city, market_date, bucket, side, price, shares, edge,
+            simulated_fill_price, status, size_usd, lead_hours, mode, signal_source,
+            reject_reason, order_action, ts, created_at, execution_algo
+        ) VALUES (
+            1, 'Shanghai', '2026-05-14', '≤22°C', 'YES', 0.049, 12.0, 0.11,
+            NULL, 'cancelled', 0.60, 19, 'live', 'ols',
+            NULL, 'BUY', ?, ?, 'd1_yes_lotto_limit_escalation'
+        )""",
+        [now, now],
+    )
+    conn.commit()
+    conn.close()
+
+    with patch("dashboard_v2_api._get_db", side_effect=lambda: _connect(db_path)):
+        payload = _run(dashboard_v2_api.orders(mode="live"))
+
+    assert len(payload["orders"]) == 1
+    row = payload["orders"][0]
+    assert row["side"] == "YES"
+    assert row["status"] == "cancelled"
+    assert row["lead_label"] == "D-1"
+    assert row["city"] == "Shanghai"
+    assert row["bucket"] == "≤22°C"
+
+
 def test_orders_mix_d0_shadow_rows_with_oms_rows_sorted_and_limited(tmp_path):
     import dashboard_v2_api
 

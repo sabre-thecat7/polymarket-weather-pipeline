@@ -1015,12 +1015,18 @@ async def orders(mode: str = "dry"):
         lead_select = _lead_select_expr(order_columns, "o")
         lead_expr = _lead_bucket_sql(order_columns, "o")
         reject_reason_expr = _reject_reason_expr(order_columns, "o")
+        execution_algo_select = _execution_algo_select_expr(order_columns, "o")
         rows = conn.execute(
             f"""SELECT o.ts, o.city, o.market_date, o.bucket, o.side, o.price, o.size_usd,
                       o.shares, o.edge, o.signal_source, o.status, o.mode, {lead_select},
-                      o.simulated_fill_price, {reject_reason_expr} AS reject_reason
+                      o.simulated_fill_price, {reject_reason_expr} AS reject_reason,
+                      {execution_algo_select}
             FROM v2_orders o
-            WHERE o.status IN ('filled', 'rejected') AND o.mode = ?
+            WHERE o.status IN (
+                'filled', 'rejected', 'cancelled', 'canceled',
+                'acked', 'sent', 'open', 'working', 'partial'
+            )
+            AND o.mode = ?
             AND o.market_date >= ?
             ORDER BY o.ts DESC LIMIT 100""",
             [mode, _epoch(mode)],
