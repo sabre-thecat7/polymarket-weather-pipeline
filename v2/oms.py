@@ -2819,7 +2819,8 @@ class OMS:
             rows = conn.execute(
                 """SELECT id, city, market_date, bucket, side, price, edge,
                       clob_order_id, status, created_at, lead_hours, size_usd,
-                      execution_algo, signal_source, condition_id, clob_token_id
+                      execution_algo, signal_source, condition_id, clob_token_id,
+                      posted_price, posted_shares
                 FROM v2_orders
                 WHERE status IN ('sent', 'acked', 'partial') AND mode = ?
                 ORDER BY created_at""",
@@ -2843,6 +2844,8 @@ class OMS:
                     "signal_source": r[13],
                     "condition_id": r[14],
                     "clob_token_id": r[15],
+                    "posted_price": r[16],
+                    "posted_shares": r[17],
                 }
                 for r in rows
             ]
@@ -3380,7 +3383,9 @@ class OMS:
                                     and current_edge > v2cfg.V2_D1_YES_LOTTO_MIN_EDGE
                                 ):
                                     depth = await self._read_book_depth(order.get("clob_token_id"))
-                                    current_price = float(order.get("price") or 0.0)
+                                    current_price = float(
+                                        order.get("posted_price") or order.get("price") or 0.0
+                                    )
                                     ask = float(depth.get("ask") or 0.0)
                                     bid = float(depth.get("bid") or 0.0)
                                     reference_price = ask if ask > 0 else current_price

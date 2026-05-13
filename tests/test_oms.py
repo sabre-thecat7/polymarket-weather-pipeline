@@ -2672,6 +2672,81 @@ class TestOrderRevalidation:
         assert stats["errors"] == 0
         mock_cancel.assert_not_called()
 
+    def test_live_d1_yes_lotto_generic_revalidation_uses_posted_price(self):
+        """Generic TTL revalidation uses actual posted price for D1 lotto reprices."""
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        old_time = (
+            datetime.now(timezone.utc) - timedelta(seconds=v2cfg.V2_D1_YES_LOTTO_PASSIVE_TTL_S + 60)
+        ).isoformat()
+        orders = [
+            {
+                "id": 12,
+                "city": "Toronto",
+                "market_date": "2099-02-05",
+                "bucket": "21°C",
+                "side": "YES",
+                "price": 0.07,
+                "posted_price": 0.06,
+                "edge": 0.12,
+                "clob_order_id": "clob-d1-lotto-posted",
+                "status": "partial",
+                "created_at": old_time,
+                "lead_hours": 18,
+                "size_usd": 10.0,
+                "execution_algo": "d1_yes_lotto_limit_escalation",
+                "signal_source": "ols",
+                "condition_id": "cond",
+                "clob_token_id": "token",
+                "attempt_started_at": old_time,
+                "repost_count": 0,
+            }
+        ]
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_open_unfilled_orders", return_value=orders),
+                patch.object(
+                    oms,
+                    "_get_current_edge_context",
+                    new_callable=AsyncMock,
+                    return_value={"edge": 0.12, "market_price": 0.06, "model_prob": 0.18},
+                ),
+                patch.object(
+                    oms,
+                    "_read_book_depth",
+                    new_callable=AsyncMock,
+                    return_value={"bid": 0.06, "ask": 0.09, "ask_depth": 100, "bid_depth": 100},
+                ),
+                patch.object(oms, "_get_recorded_cumulative_fill", return_value=25.0),
+                patch.object(oms, "_live_buy_policy_reject_reason", return_value=None),
+                patch.object(
+                    oms, "on_signal", new_callable=AsyncMock, return_value={"id": 13}
+                ) as mock_signal,
+                patch.object(
+                    oms, "_cancel_order", new_callable=AsyncMock, return_value=True
+                ) as mock_cancel,
+            ):
+                stats = await oms.revalidate_open_orders()
+            return stats, mock_signal, mock_cancel
+
+        stats, mock_signal, mock_cancel = asyncio.run(_run())
+
+        assert stats["reposted"] == 1
+        assert stats["cancelled"] == 0
+        assert stats["errors"] == 0
+        mock_cancel.assert_not_called()
+        replacement = mock_signal.await_args.args[0]
+        assert replacement["price"] == 0.07
+        assert replacement["size_usd"] == pytest.approx(8.5)
+
     def test_edge_gone_cancels(self):
         """Order with edge < MIN_EDGE gets cancelled."""
         from datetime import datetime, timezone
