@@ -3155,6 +3155,21 @@ class OMS:
                     stats["kept"] += 1
                     continue
 
+                filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
+                if self.exchange:
+                    clob_status = await self.exchange.get_order(clob_order_id)
+                    size_matched = _clob_size_matched(clob_status)
+                    if size_matched is not None and size_matched > filled_shares + 1e-6:
+                        log.info(
+                            "D1 YES lotto reval: keeping order %s because CLOB matched "
+                            "shares %.6f exceed DB %.6f",
+                            order.get("id"),
+                            size_matched,
+                            filled_shares,
+                        )
+                        stats["kept"] += 1
+                        continue
+
                 attempt_started = _parse_dt(
                     order.get("attempt_started_at") or order.get("created_at")
                 )
@@ -3178,21 +3193,6 @@ class OMS:
                 if model_prob is None:
                     await _cancel_and_count(order, v2cfg.V2_D1_YES_LOTTO_TERMINAL_EDGE_GONE)
                     continue
-
-                filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
-                if self.exchange:
-                    clob_status = await self.exchange.get_order(clob_order_id)
-                    size_matched = _clob_size_matched(clob_status)
-                    if size_matched is not None and size_matched > filled_shares + 1e-6:
-                        log.info(
-                            "D1 YES lotto reval: keeping order %s because CLOB matched "
-                            "shares %.6f exceed DB %.6f",
-                            order.get("id"),
-                            size_matched,
-                            filled_shares,
-                        )
-                        stats["kept"] += 1
-                        continue
 
                 depth = await self._read_book_depth(order.get("clob_token_id"))
                 bid = _float_or_none(depth.get("bid")) or 0.0
@@ -3226,6 +3226,16 @@ class OMS:
                         min_edge=v2cfg.V2_D1_YES_LOTTO_FINAL_CROSS_MIN_EDGE,
                     )
                     if decision.action == "cross" and decision.price is not None:
+                        if float(decision.price) <= current_price + 1e-9:
+                            log.info(
+                                "D1 YES lotto reval: keeping order %s because final cross "
+                                "price %.2f is not above current %.2f",
+                                order.get("id"),
+                                float(decision.price),
+                                current_price,
+                            )
+                            stats["kept"] += 1
+                            continue
                         replacement = self._build_d1_yes_lotto_replacement_signal(
                             order=order,
                             current_edge=float(current_edge),
