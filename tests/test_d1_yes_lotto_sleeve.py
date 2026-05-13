@@ -401,10 +401,14 @@ def test_d1_yes_lotto_metrics_counts_cancelled_partial_fill_as_passive_fill(tmp_
     payload = report_d1_yes_lotto_metrics.build_report(db_path, mode="live", hours=48)
 
     summary = payload["summary"]
+    assert summary["filled_count"] == 1
     assert summary["fill_count"] == 1
     assert summary["cross_fill_count"] == 0
     assert summary["passive_fill_count"] == 1
     assert summary["cancelled_unfilled_count"] == 0
+    assert summary["cap_used_usd"] == 2.0
+    assert payload["by_city"][0]["filled_count"] == 1
+    assert payload["by_city"][0]["cap_used_usd"] == 2.0
 
 
 def test_d1_yes_lotto_budget_loader_is_separate_from_d1_no(tmp_path):

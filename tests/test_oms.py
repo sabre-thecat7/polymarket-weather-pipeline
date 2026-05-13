@@ -224,6 +224,9 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'passive')""",
         [(now, *row, now, now, now) for row in rows],
     )
+    raw.execute(
+        "UPDATE v2_orders SET posted_price = 0.06, posted_shares = 83.3333 WHERE bucket = '18°C'"
+    )
     raw.commit()
 
     orders = oms._get_open_d1_yes_lotto_orders()
@@ -232,6 +235,8 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
     assert set(orders_by_bucket) == {"18°C", "19°C", "20°C"}
     assert orders_by_bucket["18°C"]["status"] == "acked"
     assert orders_by_bucket["18°C"]["execution_algo"] == "d1_yes_lotto_limit_escalation"
+    assert orders_by_bucket["18°C"]["posted_price"] == pytest.approx(0.06)
+    assert orders_by_bucket["18°C"]["posted_shares"] == pytest.approx(83.3333)
     assert orders_by_bucket["19°C"]["status"] == "sent"
     assert orders_by_bucket["19°C"]["execution_algo"] == "passive_limit_yes_lotto"
     assert orders_by_bucket["20°C"]["status"] == "partial"
@@ -370,6 +375,129 @@ async def test_d1_yes_lotto_revalidation_reposts_before_final_cross(monkeypatch)
     assert stats["reposted"] == 1
     assert posted[0]["price"] == 0.06
     assert posted[0]["_execution_stage"] == "improve_1"
+
+
+@pytest.mark.asyncio
+async def test_d1_yes_lotto_revalidation_uses_posted_price_to_avoid_same_price_repost(
+    monkeypatch,
+):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    oms = OMS(redis=_Redis(), mode="live")
+    old = (datetime.now(timezone.utc) - timedelta(seconds=130)).isoformat()
+    order = {
+        "id": 1,
+        "city": "Toronto",
+        "market_date": "2026-05-13",
+        "bucket": "18°C",
+        "side": "YES",
+        "price": 0.04,
+        "posted_price": 0.06,
+        "posted_shares": 166.6667,
+        "edge": 0.08,
+        "clob_order_id": "0xold",
+        "status": "acked",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 18,
+        "size_usd": 10.0,
+        "shares": 250.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    monkeypatch.setattr(oms, "_get_open_d1_yes_lotto_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 0.0)
+
+    async def edge_context(*args, **kwargs):
+        return {"edge": 0.09, "model_prob": 0.13, "market_price": 0.04}
+
+    async def depth(token_id):
+        return {"bid": 0.05, "ask": 0.07, "ask_depth": 100, "bid_depth": 100}
+
+    async def on_signal(signal):
+        raise AssertionError("same posted price must be kept, not reposted")
+
+    monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
+    monkeypatch.setattr(oms, "_read_book_depth", depth)
+    monkeypatch.setattr(oms, "on_signal", on_signal)
+
+    stats = await oms.revalidate_d1_yes_lotto_orders()
+
+    assert stats["kept"] == 1
+    assert stats["reposted"] == 0
+    assert stats["errors"] == 0
+
+
+@pytest.mark.asyncio
+async def test_d1_yes_lotto_revalidation_uses_posted_price_for_remaining_usd(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    oms = OMS(redis=_Redis(), mode="live")
+    old = (datetime.now(timezone.utc) - timedelta(seconds=130)).isoformat()
+    order = {
+        "id": 1,
+        "city": "Toronto",
+        "market_date": "2026-05-13",
+        "bucket": "18°C",
+        "side": "YES",
+        "price": 0.04,
+        "posted_price": 0.06,
+        "posted_shares": 166.6667,
+        "edge": 0.08,
+        "clob_order_id": "0xold",
+        "status": "partial",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 18,
+        "size_usd": 10.0,
+        "shares": 250.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    monkeypatch.setattr(oms, "_get_open_d1_yes_lotto_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 25.0)
+
+    async def edge_context(*args, **kwargs):
+        return {"edge": 0.12, "model_prob": 0.18, "market_price": 0.06}
+
+    async def depth(token_id):
+        return {"bid": 0.06, "ask": 0.09, "ask_depth": 100, "bid_depth": 100}
+
+    posted = []
+
+    async def on_signal(signal):
+        posted.append(signal)
+        return {"id": 2}
+
+    monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
+    monkeypatch.setattr(oms, "_read_book_depth", depth)
+    monkeypatch.setattr(oms, "on_signal", on_signal)
+
+    stats = await oms.revalidate_d1_yes_lotto_orders()
+
+    assert stats["reposted"] == 1
+    assert posted[0]["price"] == 0.07
+    assert posted[0]["size_usd"] == pytest.approx(8.5)
 
 
 @pytest.mark.asyncio

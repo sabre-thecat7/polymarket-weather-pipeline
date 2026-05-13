@@ -284,6 +284,29 @@ def _filled_order_ids_from_fills(conn: sqlite3.Connection, order_ids: list[Any])
     return filled_order_ids
 
 
+def _fill_cost_by_order(conn: sqlite3.Connection, order_ids: list[Any]) -> dict[Any, float]:
+    if not order_ids or not _table_exists(conn, "v2_fills"):
+        return {}
+    columns = _columns(conn, "v2_fills")
+    required = {"order_id", "shares_filled", "fill_price"}
+    if not required.issubset(columns):
+        return {}
+    costs: dict[Any, float] = defaultdict(float)
+    for chunk in _chunks(order_ids):
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""SELECT order_id, shares_filled, fill_price
+                FROM v2_fills
+                WHERE order_id IN ({placeholders})""",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            costs[row["order_id"]] += (_safe_float(row["shares_filled"], 0.0) or 0.0) * (
+                _safe_float(row["fill_price"], 0.0) or 0.0
+            )
+    return {order_id: round(cost, 2) for order_id, cost in costs.items()}
+
+
 def _profit_factor(gross_profit: float, gross_loss: float) -> float | None:
     if gross_loss <= 0:
         return None
@@ -313,12 +336,14 @@ def _add_order_metrics(
     *,
     pnl: float,
     has_size: bool,
+    is_filled: bool,
+    cap_used_usd: float,
 ) -> None:
     status = _status(order.get("status"))
     size_usd = _safe_float(order.get("size_usd"), 0.0) if has_size else 0.0
     group["order_count"] += 1
     group["size_usd"] = round(group["size_usd"] + (size_usd or 0.0), 2)
-    if status == "filled":
+    if is_filled:
         group["filled_count"] += 1
     if status == "rejected":
         group["rejected_count"] += 1
@@ -326,8 +351,7 @@ def _add_order_metrics(
         group["open_count"] += 1
     if status in {"cancelled", "canceled"}:
         group["cancel_count"] += 1
-    if status not in {"rejected", "cancelled", "canceled"}:
-        group["cap_used_usd"] = round(group["cap_used_usd"] + (size_usd or 0.0), 2)
+    group["cap_used_usd"] = round(group["cap_used_usd"] + cap_used_usd, 2)
     group["net_pnl"] = round(group["net_pnl"] + pnl, 2)
     if pnl > 0:
         group["gross_profit"] = round(group["gross_profit"] + pnl, 2)
@@ -347,6 +371,8 @@ def _group_orders(
     label_key: str,
     row_key: str,
     has_size: bool,
+    filled_order_ids: set[Any],
+    cap_used_by_order: dict[Any, float],
 ) -> list[dict[str, Any]]:
     groups: dict[str, dict[str, Any]] = {}
     for order in orders:
@@ -357,6 +383,8 @@ def _group_orders(
             order,
             pnl=pnl_by_order.get(order["order_key"], 0.0),
             has_size=has_size,
+            is_filled=order["order_key"] in filled_order_ids,
+            cap_used_usd=cap_used_by_order.get(order["order_key"], 0.0),
         )
     return sorted(
         (_finalize_group(group) for group in groups.values()),
@@ -428,7 +456,19 @@ def build_report_from_conn(
     pnl_by_order, open_position_count = _position_stats(position_rows)
 
     has_size = "size_usd" in order_columns
-    filled_count = sum(1 for order in orders if _status(order.get("status")) == "filled")
+    status_filled_order_ids = {
+        order["order_key"] for order in orders if _status(order.get("status")) == "filled"
+    }
+    fills_table_available = _table_exists(conn, "v2_fills") and "order_id" in _columns(
+        conn, "v2_fills"
+    )
+    filled_order_ids = (
+        _filled_order_ids_from_fills(conn, order_ids)
+        if fills_table_available
+        else status_filled_order_ids
+    )
+    fill_cost_by_order = _fill_cost_by_order(conn, order_ids)
+    filled_count = len(filled_order_ids)
     rejected_count = sum(1 for order in orders if _status(order.get("status")) == "rejected")
     open_count = sum(1 for order in orders if _status(order.get("status")) in OPEN_ORDER_STATUSES)
     cancel_count = sum(
@@ -451,17 +491,6 @@ def build_report_from_conn(
         if _safe_label(order.get("execution_stage"), "").lower()
         in {"passive", "improve", "improve_1", "improve_2", "improve_3", "improve_4"}
     }
-    status_filled_order_ids = {
-        order["order_key"] for order in orders if _status(order.get("status")) == "filled"
-    }
-    fills_table_available = _table_exists(conn, "v2_fills") and "order_id" in _columns(
-        conn, "v2_fills"
-    )
-    filled_order_ids = (
-        _filled_order_ids_from_fills(conn, order_ids)
-        if fills_table_available
-        else status_filled_order_ids
-    )
     cancel_ages = [
         _age_seconds(
             order.get("attempt_started_at") or order.get("created_at"),
@@ -485,15 +514,20 @@ def build_report_from_conn(
 
     cap_used_usd = None
     cap_usage_pct = None
+    cap_used_by_order: dict[Any, float] = {}
     if has_size:
-        cap_used_usd = round(
-            sum(
-                (_safe_float(order.get("size_usd"), 0.0) or 0.0)
-                for order in orders
-                if _status(order.get("status")) not in {"rejected", "cancelled", "canceled"}
-            ),
-            2,
-        )
+        for order in orders:
+            order_key = order["order_key"]
+            status = _status(order.get("status"))
+            if status == "rejected":
+                continue
+            size_usd = _safe_float(order.get("size_usd"), 0.0) or 0.0
+            if status in {"cancelled", "canceled"}:
+                if order_key in filled_order_ids:
+                    cap_used_by_order[order_key] = fill_cost_by_order.get(order_key, size_usd)
+                continue
+            cap_used_by_order[order_key] = size_usd
+        cap_used_usd = round(sum(cap_used_by_order.values()), 2)
         cap_usage_pct = round(cap_used_usd / D1_YES_LOTTO_CAP_USD * 100.0, 2)
 
     summary = {
@@ -521,7 +555,9 @@ def build_report_from_conn(
         "cap_limit_usd": D1_YES_LOTTO_CAP_USD,
         "cap_used_usd": cap_used_usd,
         "cap_usage_pct": cap_usage_pct,
-        "cap_usage_source": "v2_orders.size_usd" if has_size else None,
+        "cap_usage_source": (
+            "v2_orders.size_usd plus v2_fills for cancelled partials" if has_size else None
+        ),
     }
 
     return {
@@ -535,6 +571,8 @@ def build_report_from_conn(
             label_key="city",
             row_key="city",
             has_size=has_size,
+            filled_order_ids=filled_order_ids,
+            cap_used_by_order=cap_used_by_order,
         ),
         "by_source": _group_orders(
             orders,
@@ -542,6 +580,8 @@ def build_report_from_conn(
             label_key="source",
             row_key="signal_source",
             has_size=has_size,
+            filled_order_ids=filled_order_ids,
+            cap_used_by_order=cap_used_by_order,
         ),
         "reject_reasons": _reject_reasons(orders, has_size=has_size),
         "terminal_reasons": _group_label_counts(

@@ -2857,7 +2857,8 @@ class OMS:
             rows = conn.execute(
                 """SELECT id, city, market_date, bucket, side, price, edge,
                           clob_order_id, status, created_at, updated_at, lead_hours,
-                          size_usd, shares, execution_algo, signal_source, condition_id,
+                          size_usd, shares, posted_price, posted_shares,
+                          execution_algo, signal_source, condition_id,
                           clob_token_id, attempt_started_at, repost_count, execution_stage
                 FROM v2_orders
                 WHERE mode = 'live'
@@ -2886,13 +2887,15 @@ class OMS:
                     "lead_hours": r[11],
                     "size_usd": r[12],
                     "shares": r[13],
-                    "execution_algo": r[14],
-                    "signal_source": r[15],
-                    "condition_id": r[16],
-                    "clob_token_id": r[17],
-                    "attempt_started_at": r[18] or r[9],
-                    "repost_count": int(r[19] or 0),
-                    "execution_stage": r[20],
+                    "posted_price": r[14],
+                    "posted_shares": r[15],
+                    "execution_algo": r[16],
+                    "signal_source": r[17],
+                    "condition_id": r[18],
+                    "clob_token_id": r[19],
+                    "attempt_started_at": r[20] or r[9],
+                    "repost_count": int(r[21] or 0),
+                    "execution_stage": r[22],
                 }
                 if v2cfg.is_d1_yes_lotto_live_lead_hours(order["lead_hours"]):
                     orders.append(order)
@@ -3197,7 +3200,11 @@ class OMS:
                 depth = await self._read_book_depth(order.get("clob_token_id"))
                 bid = _float_or_none(depth.get("bid")) or 0.0
                 ask = _float_or_none(depth.get("ask")) or 0.0
-                current_price = _float_or_none(order.get("price")) or 0.0
+                current_price = (
+                    _float_or_none(order.get("posted_price"))
+                    or _float_or_none(order.get("price"))
+                    or 0.0
+                )
                 if current_edge is None:
                     current_edge = model_prob - current_price
 
