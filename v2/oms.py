@@ -2839,6 +2839,59 @@ class OMS:
         finally:
             conn.close()
 
+    def _get_open_d1_yes_lotto_orders(self) -> list[dict]:
+        """Return open live D1 YES lotto orders for fast revalidation."""
+        if self.mode != "live":
+            return []
+        conn = get_conn("trading")
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            rows = conn.execute(
+                """SELECT id, city, market_date, bucket, side, price, edge,
+                          clob_order_id, status, created_at, updated_at, lead_hours,
+                          size_usd, shares, execution_algo, signal_source, condition_id,
+                          clob_token_id, attempt_started_at, repost_count, execution_stage
+                FROM v2_orders
+                WHERE mode = 'live'
+                  AND side = 'YES'
+                  AND price > 0
+                  AND price < ?
+                  AND status IN ('sent', 'acked', 'partial')
+                  AND execution_algo IN ('passive_limit_yes_lotto', 'd1_yes_lotto_limit_escalation')
+                ORDER BY created_at""",
+                [v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE],
+            ).fetchall()
+            orders = []
+            for r in rows:
+                order = {
+                    "id": r[0],
+                    "city": r[1],
+                    "market_date": r[2],
+                    "bucket": r[3],
+                    "side": r[4],
+                    "price": r[5],
+                    "edge": r[6],
+                    "clob_order_id": r[7],
+                    "status": r[8],
+                    "created_at": r[9],
+                    "updated_at": r[10],
+                    "lead_hours": r[11],
+                    "size_usd": r[12],
+                    "shares": r[13],
+                    "execution_algo": r[14],
+                    "signal_source": r[15],
+                    "condition_id": r[16],
+                    "clob_token_id": r[17],
+                    "attempt_started_at": r[18] or r[9],
+                    "repost_count": int(r[19] or 0),
+                    "execution_stage": r[20],
+                }
+                if v2cfg.is_d1_yes_lotto_live_lead_hours(order["lead_hours"]):
+                    orders.append(order)
+            return orders
+        finally:
+            conn.close()
+
     async def _get_current_edge_context(
         self, city: str, market_date: str, bucket: str, side: str
     ) -> dict | None:

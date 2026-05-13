@@ -56,6 +56,127 @@ def test_oms_schema_adds_d1_yes_lotto_execution_metadata(monkeypatch):
     assert "terminal_reason" in columns
 
 
+def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:")
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    oms = OMS(redis=_Redis(), mode="live")
+    now = "2026-05-12T12:00:00+00:00"
+    rows = [
+        (
+            "Toronto",
+            "2026-05-13",
+            "18°C",
+            "YES",
+            0.05,
+            5.0,
+            0.08,
+            "acked",
+            "live",
+            "d1_yes_lotto_limit_escalation",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-13",
+            "19°C",
+            "NO",
+            0.05,
+            5.0,
+            0.08,
+            "acked",
+            "live",
+            "passive_limit",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-13",
+            "20°C",
+            "YES",
+            0.12,
+            5.0,
+            0.08,
+            "acked",
+            "live",
+            "passive_limit",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-13",
+            "21°C",
+            "YES",
+            0.05,
+            5.0,
+            0.08,
+            "filled",
+            "live",
+            "d1_yes_lotto_limit_escalation",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-13",
+            "22°C",
+            "YES",
+            0.05,
+            5.0,
+            0.08,
+            "acked",
+            "dry",
+            "d1_yes_lotto_limit_escalation",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-14",
+            "23°C",
+            "YES",
+            0.05,
+            5.0,
+            0.08,
+            "acked",
+            "live",
+            "d1_yes_lotto_limit_escalation",
+            42,
+        ),
+    ]
+    raw.executemany(
+        """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, shares, edge,
+            status, mode, execution_algo, lead_hours, created_at, updated_at,
+            attempt_started_at, repost_count, execution_stage
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'passive')""",
+        [(now, *row, now, now, now) for row in rows],
+    )
+    raw.commit()
+
+    orders = oms._get_open_d1_yes_lotto_orders()
+
+    assert len(orders) == 1
+    assert orders[0]["bucket"] == "18°C"
+    assert orders[0]["execution_stage"] == "passive"
+
+    raw.close()
+
+
 def test_oms_schema_raises_non_duplicate_d1_yes_lotto_metadata_migration_error(monkeypatch):
     from v2.oms import OMS
 
