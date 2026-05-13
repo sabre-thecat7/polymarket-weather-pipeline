@@ -3548,3 +3548,21 @@ class OMS:
                 log.exception(
                     "Order revalidation error (mode=%s) — will retry next cycle", self.mode
                 )
+
+    async def d1_yes_lotto_revalidation_loop(self, interval_s: int | None = None):
+        """Fast lifecycle loop for live D1 YES lotto orders."""
+        if self.mode != "live":
+            log.info("D1 YES lotto revalidation skipped (mode=%s)", self.mode)
+            return
+        if interval_s is None:
+            interval_s = v2cfg.V2_D1_YES_LOTTO_REVAL_INTERVAL_S
+        log.info("D1 YES lotto revalidation starting (interval=%ds)", interval_s)
+        while True:
+            try:
+                await asyncio.sleep(interval_s)
+                await self.revalidate_d1_yes_lotto_orders()
+            except asyncio.CancelledError:
+                log.info("D1 YES lotto revalidation cancelled")
+                break
+            except Exception:
+                log.exception("D1 YES lotto revalidation loop error — will retry")

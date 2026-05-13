@@ -16,6 +16,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from v2.oms import OrderState, transition
 
 
+def test_d1_yes_lotto_revalidation_interval_uses_config():
+    from v2 import config as v2cfg
+
+    assert v2cfg.V2_D1_YES_LOTTO_REVAL_INTERVAL_S == 30
+
+
 @pytest.fixture(autouse=True)
 def _enable_live_order_placement_for_existing_oms_tests(monkeypatch):
     """Existing live OMS tests predate the Apr 28 cutover freeze gate."""

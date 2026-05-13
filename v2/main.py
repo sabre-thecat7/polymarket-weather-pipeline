@@ -1152,6 +1152,13 @@ async def main(
 
     # Order revalidation — cancel stale/edge-gone orders every 15 min
     tasks.append(asyncio.create_task(oms.order_revalidation_loop(), name="order_reval"))
+    if trade_mode == "live":
+        tasks.append(
+            asyncio.create_task(
+                oms.d1_yes_lotto_revalidation_loop(),
+                name="order_reval_d1_yes_lotto",
+            )
+        )
     if dry_oms:
         tasks.append(asyncio.create_task(dry_oms.order_revalidation_loop(), name="order_reval_dry"))
 
@@ -1234,6 +1241,8 @@ async def main(
         task_factories["mm_loop"] = lambda: mm_loop_instance.run()
     task_factories["ops_monitor"] = lambda: ops_metrics_loop(redis=redis)
     task_factories["order_reval"] = lambda: oms.order_revalidation_loop()
+    if trade_mode == "live":
+        task_factories["order_reval_d1_yes_lotto"] = lambda: oms.d1_yes_lotto_revalidation_loop()
     if dry_oms:
         task_factories["order_reval_dry"] = lambda: dry_oms.order_revalidation_loop()
     if dry_pos_mgr:
