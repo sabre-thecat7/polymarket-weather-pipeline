@@ -1408,6 +1408,7 @@ class OMS:
             "ask": signal.get("ask", 0),
             "mode": self.mode,
             "execution_algo": execution_algo,
+            "model_prob": signal.get("model_prob"),
             "latency_ms": round((time.monotonic() - t0) * 1000, 1),
             "attempt_started_at": signal.get("_attempt_started_at") or now,
             "repost_count": int(signal.get("_repost_count") or 0),
@@ -2610,12 +2611,13 @@ class OMS:
         *,
         order: dict,
         current_edge: float,
+        model_prob: float | None,
         next_price: float,
         remaining_usd: float,
         execution_stage: str,
     ) -> dict:
         """Build a replacement signal that uses the existing OMS reprice path."""
-        return {
+        replacement = {
             "city": order["city"],
             "market_date": order["market_date"],
             "bucket": order["bucket"],
@@ -2635,6 +2637,9 @@ class OMS:
             "_reprice_cancel_clob_id": order.get("clob_order_id"),
             "_reprice_cancel_db_id": order.get("id"),
         }
+        if model_prob is not None and math.isfinite(float(model_prob)):
+            replacement["model_prob"] = float(model_prob)
+        return replacement
 
     def _insert_fill(
         self,
@@ -3498,6 +3503,7 @@ class OMS:
                         replacement = self._build_d1_yes_lotto_replacement_signal(
                             order=order,
                             current_edge=float(current_edge),
+                            model_prob=model_prob,
                             next_price=float(decision.price),
                             remaining_usd=remaining_usd,
                             execution_stage=v2cfg.V2_D1_YES_LOTTO_STAGE_CROSS,
@@ -3550,6 +3556,7 @@ class OMS:
                     replacement = self._build_d1_yes_lotto_replacement_signal(
                         order=order,
                         current_edge=float(current_edge),
+                        model_prob=model_prob,
                         next_price=float(decision.price),
                         remaining_usd=remaining_usd,
                         execution_stage=stage,

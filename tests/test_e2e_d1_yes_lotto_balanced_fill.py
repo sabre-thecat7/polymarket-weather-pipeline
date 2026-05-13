@@ -83,6 +83,7 @@ async def test_d1_yes_lotto_passive_reprice_cross_fill_flow(monkeypatch):
             "price": 0.09,
             "size_usd": 10.0,
             "edge": 0.08,
+            "model_prob": 0.13,
             "signal_source": "ols",
             "lead_hours": 18,
             "order_action": "BUY",
