@@ -2491,6 +2491,59 @@ class TestOrderRevalidation:
         mock_cancel.assert_called_once()
         assert "ttl_expired" in mock_cancel.call_args[0][1]
 
+    def test_live_d1_yes_lotto_sent_without_clob_id_is_kept(self):
+        """Unresolved live D1 YES lotto sent rows cannot be safely CLOB-cancelled."""
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        old_time = (
+            datetime.now(timezone.utc) - timedelta(seconds=v2cfg.V2_D1_YES_LOTTO_PASSIVE_TTL_S + 60)
+        ).isoformat()
+        orders = [
+            {
+                "id": 11,
+                "city": "Toronto",
+                "market_date": "2099-02-05",
+                "bucket": "20°C",
+                "side": "YES",
+                "price": 0.08,
+                "edge": 0.08,
+                "clob_order_id": None,
+                "status": "sent",
+                "created_at": old_time,
+                "lead_hours": 18,
+                "size_usd": 10.0,
+                "execution_algo": "d1_yes_lotto_limit_escalation",
+            }
+        ]
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_open_unfilled_orders", return_value=orders),
+                patch.object(
+                    oms, "_get_current_edge_context", new_callable=AsyncMock, return_value=None
+                ),
+                patch.object(oms, "_get_current_edge", new_callable=AsyncMock, return_value=None),
+                patch.object(
+                    oms, "_cancel_order", new_callable=AsyncMock, return_value=True
+                ) as mock_cancel,
+            ):
+                stats = await oms.revalidate_open_orders()
+            return stats, mock_cancel
+
+        stats, mock_cancel = asyncio.run(_run())
+
+        assert stats["kept"] == 1
+        assert stats["cancelled"] == 0
+        assert stats["errors"] == 0
+        mock_cancel.assert_not_called()
+
     def test_edge_gone_cancels(self):
         """Order with edge < MIN_EDGE gets cancelled."""
         from datetime import datetime, timezone

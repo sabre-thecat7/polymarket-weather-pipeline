@@ -3324,6 +3324,14 @@ class OMS:
             stats["checked"] += 1
 
             try:
+                if (
+                    self._is_live_d1_yes_lotto_order(order)
+                    and order.get("status") == OrderState.SENT.value
+                    and not order.get("clob_order_id")
+                ):
+                    stats["kept"] += 1
+                    continue
+
                 # 1. TTL check
                 created_str = order.get("created_at", "")
                 if created_str:
