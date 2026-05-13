@@ -3290,6 +3290,7 @@ class TestRepriceRaceCondition:
                 mode TEXT,
                 status TEXT,
                 price REAL,
+                posted_price REAL,
                 clob_order_id TEXT,
                 lead_hours INTEGER
             )"""
@@ -3304,10 +3305,10 @@ class TestRepriceRaceCondition:
         conn.execute(
             """INSERT INTO v2_orders (
                 id, city, market_date, bucket, side, mode, status,
-                price, clob_order_id, lead_hours
+                price, posted_price, clob_order_id, lead_hours
             ) VALUES (
                 91, 'Istanbul', '2099-02-04', 'test_partial_reprice',
-                'NO', 'live', 'partial', 0.04, 'old_partial_clob_24', 24
+                'NO', 'live', 'partial', 0.04, NULL, 'old_partial_clob_24', 24
             )"""
         )
         conn.commit()
@@ -3328,6 +3329,64 @@ class TestRepriceRaceCondition:
         assert result is False
         assert signal["_reprice_cancel_clob_id"] == "old_partial_clob_24"
         assert signal["_reprice_cancel_db_id"] == 91
+
+    def test_same_lead_reprice_uses_posted_price_not_original_signal_price(self):
+        """Reprice compares against actual posted price, not stale signal price."""
+        import sqlite3
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            """CREATE TABLE v2_orders (
+                id INTEGER PRIMARY KEY,
+                city TEXT,
+                market_date TEXT,
+                bucket TEXT,
+                side TEXT,
+                mode TEXT,
+                status TEXT,
+                price REAL,
+                posted_price REAL,
+                clob_order_id TEXT,
+                lead_hours INTEGER
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_positions (
+                id INTEGER PRIMARY KEY,
+                order_id INTEGER,
+                status TEXT
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO v2_orders (
+                id, city, market_date, bucket, side, mode, status,
+                price, posted_price, clob_order_id, lead_hours
+            ) VALUES (
+                92, 'Toronto', '2099-02-04', 'test_posted_reprice',
+                'YES', 'live', 'partial', 0.07, 0.06, 'old_posted_clob_24', 24
+            )"""
+        )
+        conn.commit()
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        signal = {
+            "city": "Toronto",
+            "market_date": "2099-02-04",
+            "bucket": "test_posted_reprice",
+            "side": "YES",
+            "price": 0.07,
+            "lead_hours": 24,
+        }
+
+        with patch("v2.oms.get_conn", return_value=conn):
+            result = oms._is_duplicate(signal)
+
+        assert result is False
+        assert signal["_reprice_cancel_clob_id"] == "old_posted_clob_24"
+        assert signal["_reprice_cancel_db_id"] == 92
 
 
 # ── Story 9: Hash validation gate ────────────────────────────────────

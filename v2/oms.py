@@ -620,7 +620,9 @@ class OMS:
             # Same side dedup (scoped to mode — dry and live are independent)
             # Exclude filled orders whose positions are already closed (allow re-entry)
             row = conn.execute(
-                """SELECT o.id, o.price, o.clob_order_id, o.status, o.lead_hours FROM v2_orders o
+                """SELECT o.id, o.price, o.clob_order_id, o.status, o.lead_hours,
+                          o.posted_price
+                FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
                 WHERE o.city = ? AND o.market_date = ? AND o.bucket = ? AND o.side = ?
                   AND o.mode = ?
@@ -647,7 +649,7 @@ class OMS:
                 # U5 reprice is only valid when lead_hours is identical.
                 # Different leads must stay blocked so same-key caps are enforced.
                 if existing_lead is not None and existing_lead == new_lead:
-                    old_price = row[1] or 0
+                    old_price = row[5] if len(row) > 5 and row[5] is not None else row[1] or 0
                     price_diff = abs(new_price - old_price) / old_price if old_price > 0 else 1
                     if price_diff > 0.01:  # >1% price change → flag for reprice
                         signal["_reprice_cancel_clob_id"] = row[2]  # CLOB order to cancel
