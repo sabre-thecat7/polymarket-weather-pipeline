@@ -3026,7 +3026,14 @@ class OMS:
 
         # Cancel on CLOB first (live only) — must succeed before DB update
         # CRITICAL: never mark DB cancelled if CLOB cancel fails (prevents ghost orders)
-        if self.mode == "live" and clob_oid and self.exchange:
+        if self.mode == "live" and clob_oid:
+            if not self.exchange:
+                log.warning(
+                    "Reval: no exchange for live CLOB cancel on order %d (%s) — retry next cycle",
+                    order_id,
+                    reason,
+                )
+                return False
             try:
                 cancelled = await self.exchange.cancel_order(clob_oid)
                 if not cancelled:
