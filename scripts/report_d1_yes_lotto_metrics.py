@@ -509,8 +509,10 @@ def build_report_from_conn(
     passive_order_ids = {
         order["order_key"]
         for order in orders
-        if _safe_label(order.get("execution_stage"), "").lower()
-        in {"passive", "improve", "improve_1", "improve_2", "improve_3", "improve_4"}
+        if (
+            _safe_label(order.get("execution_stage"), "").lower() == "passive"
+            or _safe_label(order.get("execution_stage"), "").lower().startswith("improve")
+        )
     }
     cancel_ages = [
         _age_seconds(

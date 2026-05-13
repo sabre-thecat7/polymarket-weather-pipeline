@@ -476,7 +476,7 @@ class PassiveLimit(ExecutionAlgo):
                     max_safe_price = (
                         max_executable_price(
                             model_prob=model_prob,
-                            min_edge=v2cfg.V2_D1_YES_LOTTO_MIN_EDGE,
+                            min_edge=v2cfg.V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE,
                             tick=DEFAULT_TICK,
                         )
                         if model_prob is not None

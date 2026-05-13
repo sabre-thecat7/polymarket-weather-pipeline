@@ -447,6 +447,34 @@ def test_d1_yes_lotto_metrics_unions_status_filled_and_fill_rows(tmp_path):
     assert summary["cap_used_usd"] == 12.0
 
 
+def test_d1_yes_lotto_metrics_counts_any_improve_stage_as_passive_fill(tmp_path):
+    from scripts import report_d1_yes_lotto_metrics
+
+    db_path = tmp_path / "trading.db"
+    conn = _connect(db_path)
+    _create_full_schema(conn)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    _insert_order(
+        conn,
+        id=1,
+        mode="live",
+        status="filled",
+        execution_stage="improve_5",
+        size_usd=10.0,
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price) VALUES (?, ?, ?, ?)",
+        (1, now.isoformat(), 100.0, 0.08),
+    )
+    conn.commit()
+    conn.close()
+
+    payload = report_d1_yes_lotto_metrics.build_report(db_path, mode="live", hours=48)
+
+    assert payload["summary"]["passive_fill_count"] == 1
+
+
 def test_d1_yes_lotto_budget_loader_is_separate_from_d1_no(tmp_path):
     from v2.signal_engine import SignalEngine
 

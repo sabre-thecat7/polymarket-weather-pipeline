@@ -48,6 +48,12 @@ def test_max_executable_price_requires_edge_floor():
     assert max_executable_price(model_prob=0.095, min_edge=0.015) == pytest.approx(0.07)
 
 
+def test_max_executable_price_requires_strictly_positive_all_in_edge():
+    breakeven_model_prob = 0.01 + taker_fee(0.01)
+
+    assert max_executable_price(model_prob=breakeven_model_prob, min_edge=0.0) is None
+
+
 def test_next_passive_price_improves_one_tick_below_ask():
     decision = next_passive_price(
         current_price=0.04,

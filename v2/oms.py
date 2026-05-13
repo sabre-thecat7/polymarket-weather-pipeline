@@ -3472,7 +3472,7 @@ class OMS:
                     bid=bid,
                     ask=ask,
                     model_prob=model_prob,
-                    min_edge=v2cfg.V2_D1_YES_LOTTO_MIN_EDGE,
+                    min_edge=v2cfg.V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE,
                     tick=v2cfg.V2_D1_YES_LOTTO_ESCALATION_TICK_STEP,
                     repost_count=repost_count,
                 )

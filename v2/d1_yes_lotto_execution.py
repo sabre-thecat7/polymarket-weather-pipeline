@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from math import isfinite
 
 LOTTO_PRICE_CEILING = 0.10
+EDGE_EPSILON = 1e-12
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ def max_executable_price(*, model_prob: float, min_edge: float, tick: float = 0.
         candidate = round(multiple * tick, 10)
         if candidate >= LOTTO_PRICE_CEILING:
             break
-        if all_in_edge(model_prob=model_prob, price=candidate) >= min_edge:
+        if all_in_edge(model_prob=model_prob, price=candidate) > min_edge + EDGE_EPSILON:
             best_price = candidate
         multiple += 1
     return best_price
