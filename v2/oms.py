@@ -506,7 +506,7 @@ class OMS:
         city: str,
         market_date: str,
         exclude_order_id: int | None,
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float] | None:
         """Load D1 YES lotto deployed sleeve and city-date capital, excluding old row."""
         conn = None
         try:
@@ -558,7 +558,44 @@ class OMS:
             return float(total or 0.0), float(city_total or 0.0)
         except Exception:
             log.exception("Failed to load D1 YES lotto replacement budget")
-            return 0.0, 0.0
+            return None
+        finally:
+            if conn:
+                conn.close()
+
+    def _d1_yes_lotto_retained_exposure_usd(self, order: dict) -> float | None:
+        """Return already-filled exposure on the order being replaced."""
+        try:
+            order_id = int(order.get("id"))
+        except (TypeError, ValueError):
+            return 0.0
+
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            row = conn.execute(
+                """SELECT COALESCE(SUM(shares_filled * fill_price), 0)
+                   FROM v2_fills
+                   WHERE order_id = ?""",
+                [order_id],
+            ).fetchone()
+            fill_cost = float((row[0] if row else 0.0) or 0.0)
+            if fill_cost > 0.0:
+                return round(fill_cost, 2)
+
+            row = conn.execute(
+                """SELECT COALESCE(SUM(cost_basis), 0)
+                   FROM v2_positions
+                   WHERE order_id = ?
+                     AND mode = 'live'
+                     AND status = 'open'""",
+                [order_id],
+            ).fetchone()
+            return round(float((row[0] if row else 0.0) or 0.0), 2)
+        except Exception:
+            log.exception("Failed to load retained D1 YES lotto exposure")
+            return None
         finally:
             if conn:
                 conn.close()
@@ -580,15 +617,22 @@ class OMS:
             exclude_order_id = int(order.get("id"))
         except (TypeError, ValueError):
             exclude_order_id = None
-        total_deployed, city_deployed = self._load_d1_yes_lotto_deployed_for_replacement(
+        deployed = self._load_d1_yes_lotto_deployed_for_replacement(
             city=str(order.get("city") or ""),
             market_date=str(order.get("market_date") or ""),
             exclude_order_id=exclude_order_id,
         )
-        remaining_usd = max(0.0, float(remaining_usd or 0.0))
-        if total_deployed + remaining_usd > total_budget + 1e-9:
+        if deployed is None:
             return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
-        if city_deployed + remaining_usd > city_budget + 1e-9:
+        total_deployed, city_deployed = deployed
+        retained_exposure = self._d1_yes_lotto_retained_exposure_usd(order)
+        if retained_exposure is None:
+            return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
+        remaining_usd = max(0.0, float(remaining_usd or 0.0))
+        replacement_exposure = retained_exposure + remaining_usd
+        if total_deployed + replacement_exposure > total_budget + 1e-9:
+            return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
+        if city_deployed + replacement_exposure > city_budget + 1e-9:
             return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
         return None
 
@@ -3524,6 +3568,12 @@ class OMS:
                     self._is_live_d1_yes_lotto_order(order)
                     and order.get("status") == OrderState.SENT.value
                     and not order.get("clob_order_id")
+                ):
+                    stats["kept"] += 1
+                    continue
+                if (
+                    self._is_live_d1_yes_lotto_order(order)
+                    and v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED
                 ):
                     stats["kept"] += 1
                     continue

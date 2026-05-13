@@ -113,7 +113,7 @@ def test_d1_yes_lotto_revalidation_ttl_uses_sleeve_ttl(monkeypatch):
     assert oms._revalidation_ttl_for_order(order, 21600) == 120
 
 
-def test_d1_yes_lotto_revalidation_reposts_stale_positive_edge_residual(monkeypatch):
+def test_d1_yes_lotto_generic_revalidation_skips_stale_positive_edge_residual(monkeypatch):
     from v2 import config as v2cfg
     from v2.oms import OMS
 
@@ -164,15 +164,12 @@ def test_d1_yes_lotto_revalidation_reposts_stale_positive_edge_residual(monkeypa
     stats, mock_on_signal = asyncio.run(_run())
 
     assert stats["checked"] == 1
-    assert stats["reposted"] == 1
-    replacement_signal = mock_on_signal.await_args.args[0]
-    assert replacement_signal["price"] == pytest.approx(0.08)
-    assert replacement_signal["size_usd"] == pytest.approx(10.0)
-    assert replacement_signal["_reprice_cancel_clob_id"] == "clob-d1-yes-lotto-stale-positive"
-    assert replacement_signal["_reprice_cancel_db_id"] == 9902
+    assert stats["kept"] == 1
+    assert stats["reposted"] == 0
+    mock_on_signal.assert_not_awaited()
 
 
-def test_d1_yes_lotto_revalidation_uses_market_price_for_all_in_edge(monkeypatch):
+def test_d1_yes_lotto_generic_revalidation_skips_market_price_all_in_edge(monkeypatch):
     from v2 import config as v2cfg
     from v2.oms import OMS
 
@@ -228,14 +225,15 @@ def test_d1_yes_lotto_revalidation_uses_market_price_for_all_in_edge(monkeypatch
     stats, mock_context, mock_cancel, mock_on_signal = asyncio.run(_run())
 
     assert stats["checked"] == 1
+    assert stats["kept"] == 1
     assert stats["reposted"] == 0
-    assert stats["cancelled"] == 1
-    mock_context.assert_awaited_once_with("Austin", "2099-01-02", "99+", "YES")
-    mock_cancel.assert_awaited_once()
+    assert stats["cancelled"] == 0
+    mock_context.assert_not_awaited()
+    mock_cancel.assert_not_awaited()
     mock_on_signal.assert_not_awaited()
 
 
-def test_d1_yes_lotto_revalidation_cancels_when_replacement_fails_policy(monkeypatch):
+def test_d1_yes_lotto_generic_revalidation_skips_replacement_policy(monkeypatch):
     from v2 import config as v2cfg
     from v2.oms import OMS
 
@@ -290,7 +288,8 @@ def test_d1_yes_lotto_revalidation_cancels_when_replacement_fails_policy(monkeyp
     stats, mock_cancel, mock_on_signal = asyncio.run(_run())
 
     assert stats["checked"] == 1
+    assert stats["kept"] == 1
     assert stats["reposted"] == 0
-    assert stats["cancelled"] == 1
-    mock_cancel.assert_awaited_once()
+    assert stats["cancelled"] == 0
+    mock_cancel.assert_not_awaited()
     mock_on_signal.assert_not_awaited()

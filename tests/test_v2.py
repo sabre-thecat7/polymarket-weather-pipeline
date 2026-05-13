@@ -2195,8 +2195,10 @@ class TestSignalEngine:
         from datetime import timedelta
         from zoneinfo import ZoneInfo
 
+        fixed_now = datetime(2026, 3, 10, 15, 0, tzinfo=timezone.utc)
+        fixed_datetime = _fixed_datetime_class(fixed_now)
         target_date = (
-            datetime.now(ZoneInfo("America/New_York")).date() + timedelta(days=2)
+            fixed_now.astimezone(ZoneInfo("America/New_York")).date() + timedelta(days=2)
         ).isoformat()
 
         redis_mock = AsyncMock()
@@ -2247,7 +2249,10 @@ class TestSignalEngine:
                     async def go():
                         await engine._generate_signals("NYC", target_date, "test")
 
-                    with patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12):
+                    with (
+                        patch("v2.signal_engine.datetime", fixed_datetime),
+                        patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12),
+                    ):
                         _run(go())
 
             server.predict.assert_called_once()

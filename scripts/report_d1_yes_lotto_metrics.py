@@ -483,11 +483,10 @@ def build_report_from_conn(
     fills_table_available = _table_exists(conn, "v2_fills") and "order_id" in _columns(
         conn, "v2_fills"
     )
-    filled_order_ids = (
-        _filled_order_ids_from_fills(conn, order_ids)
-        if fills_table_available
-        else status_filled_order_ids
+    fill_order_ids = (
+        _filled_order_ids_from_fills(conn, order_ids) if fills_table_available else set()
     )
+    filled_order_ids = status_filled_order_ids | fill_order_ids
     fill_cost_by_order = _fill_cost_by_order(conn, order_ids)
     fill_shares_by_order = _fill_shares_by_order(conn, order_ids)
     filled_count = len(filled_order_ids)

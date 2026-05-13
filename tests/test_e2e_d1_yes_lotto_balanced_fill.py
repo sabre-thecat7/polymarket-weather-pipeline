@@ -68,6 +68,7 @@ async def test_d1_yes_lotto_passive_reprice_cross_fill_flow(monkeypatch):
 
     monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
     monkeypatch.setattr(oms, "_read_book_depth", depth)
+    monkeypatch.setattr(oms, "_d1_yes_lotto_replacement_reject_reason", lambda *args: None)
     monkeypatch.setattr(oms, "on_signal", on_signal)
 
     stats = await oms.revalidate_d1_yes_lotto_orders()

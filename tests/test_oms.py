@@ -686,6 +686,39 @@ async def test_d1_yes_lotto_revalidation_cancels_when_budget_recheck_blocks(monk
     assert cancel.await_args.args[1] == "cancel_budget"
 
 
+def test_d1_yes_lotto_replacement_budget_fails_closed_when_load_fails(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    order = {"id": 12, "city": "Toronto", "market_date": "2099-02-05", "lead_hours": 18}
+
+    monkeypatch.setattr(v2cfg, "live_yes_lotto_budget_for_lead", lambda lead: 10.0)
+    monkeypatch.setattr(v2cfg, "live_yes_lotto_allocation_for_city", lambda city: 1.0)
+    monkeypatch.setattr(oms, "_load_d1_yes_lotto_deployed_for_replacement", lambda **kwargs: None)
+
+    assert oms._d1_yes_lotto_replacement_reject_reason(order, remaining_usd=1.0) == "cancel_budget"
+
+
+def test_d1_yes_lotto_replacement_budget_counts_retained_partial_exposure(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    order = {"id": 12, "city": "Toronto", "market_date": "2099-02-05", "lead_hours": 18}
+
+    monkeypatch.setattr(v2cfg, "live_yes_lotto_budget_for_lead", lambda lead: 10.0)
+    monkeypatch.setattr(v2cfg, "live_yes_lotto_allocation_for_city", lambda city: 1.0)
+    monkeypatch.setattr(
+        oms,
+        "_load_d1_yes_lotto_deployed_for_replacement",
+        lambda **kwargs: (0.0, 0.0),
+    )
+    monkeypatch.setattr(oms, "_d1_yes_lotto_retained_exposure_usd", lambda old_order: 2.01)
+
+    assert oms._d1_yes_lotto_replacement_reject_reason(order, remaining_usd=8.0) == "cancel_budget"
+
+
 @pytest.mark.asyncio
 async def test_d1_yes_lotto_revalidation_loop_noops_when_escalation_disabled(monkeypatch):
     from v2 import config as v2cfg
@@ -2893,8 +2926,8 @@ class TestOrderRevalidation:
         assert stats["errors"] == 0
         mock_cancel.assert_not_called()
 
-    def test_live_d1_yes_lotto_generic_revalidation_uses_posted_price(self):
-        """Generic TTL revalidation uses actual posted price for D1 lotto reprices."""
+    def test_live_d1_yes_lotto_generic_revalidation_skips_escalation_orders(self):
+        """Dedicated D1 YES lotto revalidation owns balanced-fill replacements."""
         from datetime import datetime, timedelta, timezone
         from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2960,16 +2993,15 @@ class TestOrderRevalidation:
 
         stats, mock_signal, mock_cancel = asyncio.run(_run())
 
-        assert stats["reposted"] == 1
+        assert stats["kept"] == 1
+        assert stats["reposted"] == 0
         assert stats["cancelled"] == 0
         assert stats["errors"] == 0
+        mock_signal.assert_not_awaited()
         mock_cancel.assert_not_called()
-        replacement = mock_signal.await_args.args[0]
-        assert replacement["price"] == 0.07
-        assert replacement["size_usd"] == pytest.approx(8.5)
 
-    def test_live_d1_yes_lotto_generic_revalidation_uses_posted_share_residual(self):
-        """Generic TTL revalidation caps residual by actual posted shares."""
+    def test_live_d1_yes_lotto_generic_revalidation_does_not_use_stale_fill_state(self):
+        """Generic TTL revalidation must not manage D1 YES lotto escalation orders."""
         from datetime import datetime, timedelta, timezone
         from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -3034,10 +3066,9 @@ class TestOrderRevalidation:
 
         stats, mock_signal = asyncio.run(_run())
 
-        assert stats["reposted"] == 1
-        replacement = mock_signal.await_args.args[0]
-        assert replacement["price"] == 0.07
-        assert replacement["size_usd"] == pytest.approx(5.25)
+        assert stats["kept"] == 1
+        assert stats["reposted"] == 0
+        mock_signal.assert_not_awaited()
 
     def test_edge_gone_cancels(self):
         """Order with edge < MIN_EDGE gets cancelled."""
