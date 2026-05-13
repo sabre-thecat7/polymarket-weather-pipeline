@@ -110,6 +110,10 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     exit_reason TEXT,
     reject_reason TEXT,
     latency_ms REAL,
+    attempt_started_at TEXT,
+    repost_count INTEGER DEFAULT 0,
+    execution_stage TEXT,
+    terminal_reason TEXT,
     simulated_fill_price REAL,
     order_hash TEXT,
     posted_price REAL,
@@ -473,6 +477,212 @@ class OMS:
             return None
         return next_price
 
+    def _d1_yes_lotto_remaining_usd(
+        self,
+        order: dict,
+        *,
+        filled_shares: float,
+        current_price: float,
+        target_price: float,
+    ) -> float:
+        """Return residual D1 YES lotto notional, capped by posted shares when known."""
+        size_usd = float(order.get("size_usd") or 0.0)
+        filled_shares = max(0.0, float(filled_shares or 0.0))
+        current_price = max(0.0, float(current_price or 0.0))
+        target_price = max(0.0, float(target_price or 0.0))
+        original_remaining = max(0.0, size_usd - filled_shares * current_price)
+        share_anchor = 0.0
+        for key in ("posted_shares", "shares"):
+            try:
+                candidate_shares = float(order.get(key))
+            except (TypeError, ValueError):
+                candidate_shares = 0.0
+            if candidate_shares > 0.0:
+                share_anchor = candidate_shares
+                break
+        is_partial_order = (
+            str(order.get("status") or "").lower() == "partial" or filled_shares > 0.0
+        )
+        if share_anchor <= 0.0 or target_price <= 0.0:
+            if is_partial_order:
+                return 0.0
+            return round(original_remaining, 2)
+        share_remaining = max(0.0, share_anchor - filled_shares) * target_price
+        return round(min(original_remaining, share_remaining), 2)
+
+    def _load_d1_yes_lotto_deployed_for_replacement(
+        self,
+        *,
+        city: str,
+        market_date: str,
+        exclude_order_id: int | None,
+    ) -> tuple[float, float] | None:
+        """Load D1 YES lotto deployed sleeve and city-date capital, excluding old row."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            algos = ("passive_limit_yes_lotto", "d1_yes_lotto_limit_escalation")
+            roster = sorted(v2cfg.V2_D1_YES_LOTTO_LIVE_CITIES)
+            roster_placeholders = ", ".join("?" for _ in roster) or "''"
+            exclude_clause = "AND o.id != ?" if exclude_order_id is not None else ""
+            sleeve_filter = f"""
+                UPPER(COALESCE(o.side, '')) = 'YES'
+                AND o.lead_hours >= 12
+                AND o.lead_hours <= 24
+                AND (
+                    COALESCE(o.execution_algo, '') IN (?, ?)
+                    OR (
+                        o.price > 0
+                        AND o.price < ?
+                        AND LOWER(COALESCE(o.signal_source, '')) IN ('ols', 'xgb')
+                        AND o.city IN ({roster_placeholders})
+                    )
+                )
+                AND o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                AND o.mode = 'live'
+                AND (p.status IS NULL OR p.status = 'open')
+                {exclude_clause}
+            """
+            cancelled_partial_filter = f"""
+                UPPER(COALESCE(o.side, '')) = 'YES'
+                AND o.lead_hours >= 12
+                AND o.lead_hours <= 24
+                AND (
+                    COALESCE(o.execution_algo, '') IN (?, ?)
+                    OR (
+                        o.price > 0
+                        AND o.price < ?
+                        AND LOWER(COALESCE(o.signal_source, '')) IN ('ols', 'xgb')
+                        AND o.city IN ({roster_placeholders})
+                    )
+                )
+                AND o.status IN ('cancelled', 'canceled')
+                AND o.mode = 'live'
+                AND (p.status IS NULL OR p.status = 'open')
+                {exclude_clause}
+            """
+            params = [
+                *algos,
+                v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE,
+                *roster,
+            ]
+            if exclude_order_id is not None:
+                params.append(exclude_order_id)
+            total = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE {sleeve_filter}""",
+                params,
+            ).fetchone()[0]
+
+            city_params = [city, market_date, *params]
+            city_total = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM v2_orders o
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ? AND {sleeve_filter}""",
+                city_params,
+            ).fetchone()[0]
+            cancelled_partial_total = conn.execute(
+                f"""SELECT COALESCE(SUM(f.shares_filled * f.fill_price), 0)
+                FROM v2_orders o
+                JOIN v2_fills f ON f.order_id = o.id
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE {cancelled_partial_filter}""",
+                params,
+            ).fetchone()[0]
+            cancelled_partial_city_total = conn.execute(
+                f"""SELECT COALESCE(SUM(f.shares_filled * f.fill_price), 0)
+                FROM v2_orders o
+                JOIN v2_fills f ON f.order_id = o.id
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ? AND {cancelled_partial_filter}""",
+                city_params,
+            ).fetchone()[0]
+            return (
+                float(total or 0.0) + float(cancelled_partial_total or 0.0),
+                float(city_total or 0.0) + float(cancelled_partial_city_total or 0.0),
+            )
+        except Exception:
+            log.exception("Failed to load D1 YES lotto replacement budget")
+            return None
+        finally:
+            if conn:
+                conn.close()
+
+    def _d1_yes_lotto_retained_exposure_usd(self, order: dict) -> float | None:
+        """Return already-filled exposure on the order being replaced."""
+        try:
+            order_id = int(order.get("id"))
+        except (TypeError, ValueError):
+            return 0.0
+
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            row = conn.execute(
+                """SELECT COALESCE(SUM(shares_filled * fill_price), 0)
+                   FROM v2_fills
+                   WHERE order_id = ?""",
+                [order_id],
+            ).fetchone()
+            fill_cost = float((row[0] if row else 0.0) or 0.0)
+            if fill_cost > 0.0:
+                return round(fill_cost, 2)
+
+            row = conn.execute(
+                """SELECT COALESCE(SUM(cost_basis), 0)
+                   FROM v2_positions
+                   WHERE order_id = ?
+                     AND mode = 'live'
+                     AND status = 'open'""",
+                [order_id],
+            ).fetchone()
+            return round(float((row[0] if row else 0.0) or 0.0), 2)
+        except Exception:
+            log.exception("Failed to load retained D1 YES lotto exposure")
+            return None
+        finally:
+            if conn:
+                conn.close()
+
+    def _d1_yes_lotto_replacement_reject_reason(
+        self, order: dict, remaining_usd: float
+    ) -> str | None:
+        """Return terminal reason if D1 YES lotto replacement would breach budget."""
+        if self.mode != "live":
+            return None
+        lead_hours = order.get("lead_hours")
+        total_budget = v2cfg.live_yes_lotto_budget_for_lead(lead_hours)
+        city_budget = total_budget * v2cfg.live_yes_lotto_allocation_for_city(
+            str(order.get("city") or "")
+        )
+        if total_budget <= 0.0 or city_budget <= 0.0:
+            return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
+        try:
+            exclude_order_id = int(order.get("id"))
+        except (TypeError, ValueError):
+            exclude_order_id = None
+        deployed = self._load_d1_yes_lotto_deployed_for_replacement(
+            city=str(order.get("city") or ""),
+            market_date=str(order.get("market_date") or ""),
+            exclude_order_id=exclude_order_id,
+        )
+        if deployed is None:
+            return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
+        total_deployed, city_deployed = deployed
+        retained_exposure = self._d1_yes_lotto_retained_exposure_usd(order)
+        if retained_exposure is None:
+            return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
+        remaining_usd = max(0.0, float(remaining_usd or 0.0))
+        replacement_exposure = retained_exposure + remaining_usd
+        if total_deployed + replacement_exposure > total_budget + 1e-9:
+            return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
+        if city_deployed + replacement_exposure > city_budget + 1e-9:
+            return v2cfg.V2_D1_YES_LOTTO_TERMINAL_BUDGET
+        return None
+
     def _is_no_empty_book_passive_candidate(self, signal: dict) -> bool:
         """Return True when a live NO candidate may use the empty-book passive pilot."""
         if self.mode != "live" or not v2cfg.V2_NO_EMPTY_BOOK_PASSIVE_ENABLED:
@@ -616,7 +826,9 @@ class OMS:
             # Same side dedup (scoped to mode — dry and live are independent)
             # Exclude filled orders whose positions are already closed (allow re-entry)
             row = conn.execute(
-                """SELECT o.id, o.price, o.clob_order_id, o.status, o.lead_hours FROM v2_orders o
+                """SELECT o.id, o.price, o.clob_order_id, o.status, o.lead_hours,
+                          o.posted_price
+                FROM v2_orders o
                 LEFT JOIN v2_positions p ON p.order_id = o.id
                 WHERE o.city = ? AND o.market_date = ? AND o.bucket = ? AND o.side = ?
                   AND o.mode = ?
@@ -632,7 +844,18 @@ class OMS:
             # H11: Only reprice if old order has a cancellable CLOB ID.
             # Orders in 'sent' state may not have clob_order_id yet (persisted on ack).
             # Without an ID, CLOB cancel is impossible — dedup blocks until ack arrives.
-            if row and self.mode == "live" and row[3] in ("sent", "acked") and row[2]:
+            is_d1_yes_lotto_replacement = (
+                str(signal.get("_execution_algo_hint") or "") == "d1_yes_lotto_limit_escalation"
+                and str(signal.get("side") or "").upper() == "YES"
+                and v2cfg.is_d1_yes_lotto_live_lead_hours(signal.get("lead_hours"))
+            )
+            reprice_status = None
+            if row:
+                reprice_status = row[3]
+            is_repriceable_status = reprice_status in ("sent", "acked") or (
+                reprice_status == "partial" and is_d1_yes_lotto_replacement
+            )
+            if row and self.mode == "live" and is_repriceable_status and row[2]:
                 try:
                     existing_lead = int(row[4]) if len(row) > 4 and row[4] is not None else None
                     new_lead = int(signal.get("lead_hours"))
@@ -643,7 +866,7 @@ class OMS:
                 # U5 reprice is only valid when lead_hours is identical.
                 # Different leads must stay blocked so same-key caps are enforced.
                 if existing_lead is not None and existing_lead == new_lead:
-                    old_price = row[1] or 0
+                    old_price = row[5] if len(row) > 5 and row[5] is not None else row[1] or 0
                     price_diff = abs(new_price - old_price) / old_price if old_price > 0 else 1
                     if price_diff > 0.01:  # >1% price change → flag for reprice
                         signal["_reprice_cancel_clob_id"] = row[2]  # CLOB order to cancel
@@ -757,6 +980,10 @@ class OMS:
             "mode": self.mode,
             "reject_reason": reject_reason,
             "execution_algo": signal.get("_execution_algo_hint"),
+            "attempt_started_at": signal.get("_attempt_started_at") or now,
+            "repost_count": int(signal.get("_repost_count") or 0),
+            "execution_stage": signal.get("_execution_stage"),
+            "terminal_reason": signal.get("_terminal_reason") or reject_reason,
             "created_at": now,
             "updated_at": now,
         }
@@ -764,6 +991,7 @@ class OMS:
     def _ensure_tables(self):
         """Create v2_orders/fills/positions tables if they don't exist."""
         conn = None
+        raise_metadata_migration_error = False
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -834,9 +1062,24 @@ class OMS:
                 if "duplicate column" not in str(e).lower():
                     log.error("Failed to add execution_algo column: %s", e)
                     raise
+            for column_name, column_sql in (
+                ("attempt_started_at", "TEXT"),
+                ("repost_count", "INTEGER DEFAULT 0"),
+                ("execution_stage", "TEXT"),
+                ("terminal_reason", "TEXT"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE v2_orders ADD COLUMN {column_name} {column_sql}")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():
+                        raise_metadata_migration_error = True
+                        log.error("Failed to add %s column: %s", column_name, e)
+                        raise
             conn.commit()
         except Exception:
             log.exception("Failed to create OMS tables")
+            if raise_metadata_migration_error:
+                raise
         finally:
             if conn:
                 conn.close()
@@ -1165,7 +1408,17 @@ class OMS:
             "ask": signal.get("ask", 0),
             "mode": self.mode,
             "execution_algo": execution_algo,
+            "model_prob": signal.get("model_prob"),
             "latency_ms": round((time.monotonic() - t0) * 1000, 1),
+            "attempt_started_at": signal.get("_attempt_started_at") or now,
+            "repost_count": int(signal.get("_repost_count") or 0),
+            "execution_stage": signal.get("_execution_stage")
+            or (
+                v2cfg.V2_D1_YES_LOTTO_STAGE_PASSIVE
+                if self.mode == "live" and self._is_d1_yes_lotto_signal(signal)
+                else None
+            ),
+            "terminal_reason": signal.get("_terminal_reason"),
             "created_at": now,
             "updated_at": now,
         }
@@ -1433,8 +1686,9 @@ class OMS:
                  shares, edge, signal_source, status, condition_id, clob_token_id,
                  lead_hours, local_hour, hours_to_peak, mode, order_action,
                  source_position_id, exit_reason, reject_reason, execution_algo, latency_ms,
+                 attempt_started_at, repost_count, execution_stage, terminal_reason,
                  created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -1460,6 +1714,10 @@ class OMS:
                     order.get("reject_reason"),
                     order.get("execution_algo"),
                     order.get("latency_ms"),
+                    order.get("attempt_started_at"),
+                    order.get("repost_count", 0),
+                    order.get("execution_stage"),
+                    order.get("terminal_reason"),
                     order["created_at"],
                     order["updated_at"],
                 ],
@@ -2174,9 +2432,23 @@ class OMS:
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
+            terminal_reason = None
+            if new_status == OrderState.FILLED:
+                terminal_reason = v2cfg.V2_D1_YES_LOTTO_TERMINAL_FILLED
+            elif new_status == OrderState.CANCELLED:
+                terminal_reason = "cancelled"
             conn.execute(
-                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
-                [new_status.value, datetime.now(timezone.utc).isoformat(), order_id],
+                """UPDATE v2_orders
+                   SET status = ?,
+                       terminal_reason = COALESCE(terminal_reason, ?),
+                       updated_at = ?
+                   WHERE id = ?""",
+                [
+                    new_status.value,
+                    terminal_reason,
+                    datetime.now(timezone.utc).isoformat(),
+                    order_id,
+                ],
             )
             conn.commit()
         except Exception:
@@ -2213,8 +2485,12 @@ class OMS:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
-                "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                [datetime.now(timezone.utc).isoformat(), order_id],
+                """UPDATE v2_orders
+                   SET status = 'cancelled',
+                       terminal_reason = COALESCE(?, terminal_reason),
+                       updated_at = ?
+                   WHERE id = ?""",
+                [reason, datetime.now(timezone.utc).isoformat(), order_id],
             )
             conn.commit()
             log.info("Marked order %d cancelled (reason=%s)", order_id, reason)
@@ -2335,11 +2611,13 @@ class OMS:
         *,
         order: dict,
         current_edge: float,
+        model_prob: float | None,
         next_price: float,
         remaining_usd: float,
+        execution_stage: str,
     ) -> dict:
         """Build a replacement signal that uses the existing OMS reprice path."""
-        return {
+        replacement = {
             "city": order["city"],
             "market_date": order["market_date"],
             "bucket": order["bucket"],
@@ -2353,9 +2631,15 @@ class OMS:
             "condition_id": order.get("condition_id"),
             "clob_token_id": order.get("clob_token_id"),
             "_execution_algo_hint": "d1_yes_lotto_limit_escalation",
+            "_attempt_started_at": order.get("attempt_started_at") or order.get("created_at"),
+            "_repost_count": int(order.get("repost_count") or 0) + 1,
+            "_execution_stage": execution_stage,
             "_reprice_cancel_clob_id": order.get("clob_order_id"),
             "_reprice_cancel_db_id": order.get("id"),
         }
+        if model_prob is not None and math.isfinite(float(model_prob)):
+            replacement["model_prob"] = float(model_prob)
+        return replacement
 
     def _insert_fill(
         self,
@@ -2771,7 +3055,8 @@ class OMS:
             rows = conn.execute(
                 """SELECT id, city, market_date, bucket, side, price, edge,
                       clob_order_id, status, created_at, lead_hours, size_usd,
-                      execution_algo, signal_source, condition_id, clob_token_id
+                      execution_algo, signal_source, condition_id, clob_token_id,
+                      posted_price, posted_shares
                 FROM v2_orders
                 WHERE status IN ('sent', 'acked', 'partial') AND mode = ?
                 ORDER BY created_at""",
@@ -2795,9 +3080,67 @@ class OMS:
                     "signal_source": r[13],
                     "condition_id": r[14],
                     "clob_token_id": r[15],
+                    "posted_price": r[16],
+                    "posted_shares": r[17],
                 }
                 for r in rows
             ]
+        finally:
+            conn.close()
+
+    def _get_open_d1_yes_lotto_orders(self) -> list[dict]:
+        """Return open live D1 YES lotto orders for fast revalidation."""
+        if self.mode != "live":
+            return []
+        conn = get_conn("trading")
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            rows = conn.execute(
+                """SELECT id, city, market_date, bucket, side, price, edge,
+                          clob_order_id, status, created_at, updated_at, lead_hours,
+                          size_usd, shares, posted_price, posted_shares,
+                          execution_algo, signal_source, condition_id,
+                          clob_token_id, attempt_started_at, repost_count, execution_stage
+                FROM v2_orders
+                WHERE mode = 'live'
+                  AND side = 'YES'
+                  AND price > 0
+                  AND price < ?
+                  AND status IN ('sent', 'acked', 'partial')
+                  AND execution_algo IN ('passive_limit_yes_lotto', 'd1_yes_lotto_limit_escalation')
+                ORDER BY created_at""",
+                [v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE],
+            ).fetchall()
+            orders = []
+            for r in rows:
+                order = {
+                    "id": r[0],
+                    "city": r[1],
+                    "market_date": r[2],
+                    "bucket": r[3],
+                    "side": r[4],
+                    "price": r[5],
+                    "edge": r[6],
+                    "clob_order_id": r[7],
+                    "status": r[8],
+                    "created_at": r[9],
+                    "updated_at": r[10],
+                    "lead_hours": r[11],
+                    "size_usd": r[12],
+                    "shares": r[13],
+                    "posted_price": r[14],
+                    "posted_shares": r[15],
+                    "execution_algo": r[16],
+                    "signal_source": r[17],
+                    "condition_id": r[18],
+                    "clob_token_id": r[19],
+                    "attempt_started_at": r[20] or r[9],
+                    "repost_count": int(r[21] or 0),
+                    "execution_stage": r[22],
+                }
+                if v2cfg.is_d1_yes_lotto_live_lead_hours(order["lead_hours"]):
+                    orders.append(order)
+            return orders
         finally:
             conn.close()
 
@@ -2927,7 +3270,14 @@ class OMS:
 
         # Cancel on CLOB first (live only) — must succeed before DB update
         # CRITICAL: never mark DB cancelled if CLOB cancel fails (prevents ghost orders)
-        if self.mode == "live" and clob_oid and self.exchange:
+        if self.mode == "live" and clob_oid:
+            if not self.exchange:
+                log.warning(
+                    "Reval: no exchange for live CLOB cancel on order %d (%s) — retry next cycle",
+                    order_id,
+                    reason,
+                )
+                return False
             try:
                 cancelled = await self.exchange.cancel_order(clob_oid)
                 if not cancelled:
@@ -2951,8 +3301,12 @@ class OMS:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
-                "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                [now, order_id],
+                """UPDATE v2_orders
+                   SET status = 'cancelled',
+                       terminal_reason = COALESCE(?, terminal_reason),
+                       updated_at = ?
+                   WHERE id = ?""",
+                [reason, now, order_id],
             )
             conn.commit()
         except Exception:
@@ -2974,6 +3328,265 @@ class OMS:
             reason,
         )
         return True
+
+    async def revalidate_d1_yes_lotto_orders(self) -> dict:
+        """Revalidate live D1 YES lotto orders with bounded reposts and final cross."""
+        from v2.d1_yes_lotto_execution import final_cross_decision, next_passive_price
+
+        stats = {
+            "checked": 0,
+            "reposted": 0,
+            "crossed": 0,
+            "cancelled": 0,
+            "kept": 0,
+            "errors": 0,
+        }
+        if self.mode != "live":
+            return stats
+        if not v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED:
+            return stats
+
+        try:
+            orders = await asyncio.to_thread(self._get_open_d1_yes_lotto_orders)
+        except Exception:
+            log.exception("D1 YES lotto reval: failed to load open orders")
+            stats["errors"] += 1
+            return stats
+
+        now = datetime.now(timezone.utc)
+
+        def _parse_dt(value: str | None) -> datetime | None:
+            if not value:
+                return None
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed
+
+        def _float_or_none(value) -> float | None:
+            try:
+                result = float(value)
+            except (TypeError, ValueError):
+                return None
+            return result if math.isfinite(result) else None
+
+        def _clob_size_matched(status: dict | None) -> float | None:
+            if not isinstance(status, dict):
+                return None
+            for key in ("size_matched", "sizeMatched", "matched_size", "matchedSize"):
+                matched = _float_or_none(status.get(key))
+                if matched is not None:
+                    return matched
+            return None
+
+        async def _cancel_and_count(order: dict, reason: str) -> None:
+            if await self._cancel_order(order, reason):
+                stats["cancelled"] += 1
+            else:
+                stats["errors"] += 1
+
+        for order in orders:
+            stats["checked"] += 1
+            try:
+                clob_order_id = order.get("clob_order_id")
+                if not clob_order_id:
+                    log.debug(
+                        "D1 YES lotto reval: keeping order %s without CLOB id (status=%s)",
+                        order.get("id"),
+                        order.get("status"),
+                    )
+                    stats["kept"] += 1
+                    continue
+
+                filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
+                if self.exchange:
+                    clob_status = await self.exchange.get_order(clob_order_id)
+                    size_matched = _clob_size_matched(clob_status)
+                    if size_matched is not None and size_matched > filled_shares + 1e-6:
+                        log.info(
+                            "D1 YES lotto reval: keeping order %s because CLOB matched "
+                            "shares %.6f exceed DB %.6f",
+                            order.get("id"),
+                            size_matched,
+                            filled_shares,
+                        )
+                        stats["kept"] += 1
+                        continue
+
+                attempt_started = _parse_dt(
+                    order.get("attempt_started_at") or order.get("created_at")
+                )
+                attempt_age_s = (now - attempt_started).total_seconds() if attempt_started else 0.0
+
+                edge_context = await self._get_current_edge_context(
+                    order["city"],
+                    order["market_date"],
+                    order["bucket"],
+                    order["side"],
+                )
+                current_edge = None
+                model_prob = None
+                if edge_context:
+                    current_edge = _float_or_none(edge_context.get("edge"))
+                    model_prob = _float_or_none(edge_context.get("model_prob"))
+                if model_prob is None and current_edge is not None:
+                    order_price = _float_or_none(order.get("price"))
+                    if order_price is not None:
+                        model_prob = order_price + current_edge
+                if model_prob is None:
+                    await _cancel_and_count(order, v2cfg.V2_D1_YES_LOTTO_TERMINAL_EDGE_GONE)
+                    continue
+
+                depth = await self._read_book_depth(order.get("clob_token_id"))
+                bid = _float_or_none(depth.get("bid")) or 0.0
+                ask = _float_or_none(depth.get("ask")) or 0.0
+                current_price = (
+                    _float_or_none(order.get("posted_price"))
+                    or _float_or_none(order.get("price"))
+                    or 0.0
+                )
+                if current_edge is None:
+                    current_edge = model_prob - current_price
+
+                remaining_usd_at_current = self._d1_yes_lotto_remaining_usd(
+                    order,
+                    filled_shares=filled_shares,
+                    current_price=current_price,
+                    target_price=current_price,
+                )
+
+                repost_count = int(order.get("repost_count") or 0)
+                should_cross = (
+                    attempt_age_s >= v2cfg.V2_D1_YES_LOTTO_MAX_ATTEMPT_AGE_S
+                    or repost_count >= v2cfg.V2_D1_YES_LOTTO_PASSIVE_IMPROVEMENTS_BEFORE_CROSS
+                )
+                if should_cross:
+                    decision = final_cross_decision(
+                        ask=ask,
+                        model_prob=model_prob,
+                        min_edge=v2cfg.V2_D1_YES_LOTTO_FINAL_CROSS_MIN_EDGE,
+                    )
+                    if decision.action == "cross" and decision.price is not None:
+                        if float(decision.price) <= current_price + 1e-9:
+                            log.info(
+                                "D1 YES lotto reval: cancelling stale order %s because final cross "
+                                "price %.2f is not above current %.2f",
+                                order.get("id"),
+                                float(decision.price),
+                                current_price,
+                            )
+                            await _cancel_and_count(order, v2cfg.V2_D1_YES_LOTTO_TERMINAL_STALE)
+                            continue
+                        remaining_usd = self._d1_yes_lotto_remaining_usd(
+                            order,
+                            filled_shares=filled_shares,
+                            current_price=current_price,
+                            target_price=float(decision.price),
+                        )
+                        if remaining_usd < v2cfg.V2_D1_YES_LOTTO_MIN_TICKET_USD:
+                            reason = (
+                                v2cfg.V2_D1_YES_LOTTO_TERMINAL_PARTIAL_THEN_CANCEL
+                                if filled_shares > 0
+                                else v2cfg.V2_D1_YES_LOTTO_TERMINAL_STALE
+                            )
+                            await _cancel_and_count(order, reason)
+                            continue
+                        replacement_reject = self._d1_yes_lotto_replacement_reject_reason(
+                            order, remaining_usd
+                        )
+                        if replacement_reject is not None:
+                            await _cancel_and_count(order, replacement_reject)
+                            continue
+                        replacement = self._build_d1_yes_lotto_replacement_signal(
+                            order=order,
+                            current_edge=float(current_edge),
+                            model_prob=model_prob,
+                            next_price=float(decision.price),
+                            remaining_usd=remaining_usd,
+                            execution_stage=v2cfg.V2_D1_YES_LOTTO_STAGE_CROSS,
+                        )
+                        replacement_order = await self.on_signal(replacement)
+                        if replacement_order is not None:
+                            stats["crossed"] += 1
+                        else:
+                            stats["errors"] += 1
+                        continue
+                    await _cancel_and_count(
+                        order,
+                        decision.terminal_reason or v2cfg.V2_D1_YES_LOTTO_TERMINAL_STALE,
+                    )
+                    continue
+
+                decision = next_passive_price(
+                    current_price=current_price,
+                    bid=bid,
+                    ask=ask,
+                    model_prob=model_prob,
+                    min_edge=v2cfg.V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE,
+                    tick=v2cfg.V2_D1_YES_LOTTO_ESCALATION_TICK_STEP,
+                    repost_count=repost_count,
+                )
+                if decision.action == "repost" and decision.price is not None:
+                    remaining_usd = self._d1_yes_lotto_remaining_usd(
+                        order,
+                        filled_shares=filled_shares,
+                        current_price=current_price,
+                        target_price=float(decision.price),
+                    )
+                    if remaining_usd < v2cfg.V2_D1_YES_LOTTO_MIN_TICKET_USD:
+                        reason = (
+                            v2cfg.V2_D1_YES_LOTTO_TERMINAL_PARTIAL_THEN_CANCEL
+                            if filled_shares > 0
+                            else v2cfg.V2_D1_YES_LOTTO_TERMINAL_STALE
+                        )
+                        await _cancel_and_count(order, reason)
+                        continue
+                    replacement_reject = self._d1_yes_lotto_replacement_reject_reason(
+                        order, remaining_usd
+                    )
+                    if replacement_reject is not None:
+                        await _cancel_and_count(order, replacement_reject)
+                        continue
+                    stage = decision.stage or (
+                        f"{v2cfg.V2_D1_YES_LOTTO_STAGE_IMPROVE}_{repost_count + 1}"
+                    )
+                    replacement = self._build_d1_yes_lotto_replacement_signal(
+                        order=order,
+                        current_edge=float(current_edge),
+                        model_prob=model_prob,
+                        next_price=float(decision.price),
+                        remaining_usd=remaining_usd,
+                        execution_stage=stage,
+                    )
+                    replacement_order = await self.on_signal(replacement)
+                    if replacement_order is not None:
+                        stats["reposted"] += 1
+                    else:
+                        stats["errors"] += 1
+                    continue
+                if decision.action == "cancel":
+                    await _cancel_and_count(
+                        order,
+                        decision.terminal_reason or v2cfg.V2_D1_YES_LOTTO_TERMINAL_STALE,
+                    )
+                    continue
+                if remaining_usd_at_current < v2cfg.V2_D1_YES_LOTTO_MIN_TICKET_USD:
+                    reason = (
+                        v2cfg.V2_D1_YES_LOTTO_TERMINAL_PARTIAL_THEN_CANCEL
+                        if filled_shares > 0
+                        else v2cfg.V2_D1_YES_LOTTO_TERMINAL_STALE
+                    )
+                    await _cancel_and_count(order, reason)
+                    continue
+                stats["kept"] += 1
+            except Exception:
+                log.exception("D1 YES lotto reval: error checking order %s", order.get("id"))
+                stats["errors"] += 1
+
+        return stats
 
     async def revalidate_open_orders(self) -> dict:
         """Revalidate all open unfilled orders. Cancel stale or edge-gone orders.
@@ -3005,6 +3618,20 @@ class OMS:
             stats["checked"] += 1
 
             try:
+                if (
+                    self._is_live_d1_yes_lotto_order(order)
+                    and order.get("status") == OrderState.SENT.value
+                    and not order.get("clob_order_id")
+                ):
+                    stats["kept"] += 1
+                    continue
+                if (
+                    self._is_live_d1_yes_lotto_order(order)
+                    and v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED
+                ):
+                    stats["kept"] += 1
+                    continue
+
                 # 1. TTL check
                 created_str = order.get("created_at", "")
                 if created_str:
@@ -3015,84 +3642,6 @@ class OMS:
                         age_s = (now - created).total_seconds()
                         order_ttl = self._revalidation_ttl_for_order(order, ttl)
                         if age_s > order_ttl:
-                            if (
-                                self._is_live_d1_yes_lotto_order(order)
-                                and v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED
-                            ):
-                                edge_context = await self._get_current_edge_context(
-                                    order["city"],
-                                    order["market_date"],
-                                    order["bucket"],
-                                    order["side"],
-                                )
-                                current_edge = None
-                                if edge_context is not None:
-                                    try:
-                                        current_edge = float(edge_context.get("edge"))
-                                    except (TypeError, ValueError):
-                                        current_edge = None
-                                if current_edge is None:
-                                    current_edge = await self._get_current_edge(
-                                        order["city"],
-                                        order["market_date"],
-                                        order["bucket"],
-                                        order["side"],
-                                    )
-                                if (
-                                    current_edge is not None
-                                    and math.isfinite(current_edge)
-                                    and current_edge > v2cfg.V2_D1_YES_LOTTO_MIN_EDGE
-                                ):
-                                    depth = await self._read_book_depth(order.get("clob_token_id"))
-                                    current_price = float(order.get("price") or 0.0)
-                                    ask = float(depth.get("ask") or 0.0)
-                                    bid = float(depth.get("bid") or 0.0)
-                                    reference_price = ask if ask > 0 else current_price
-                                    signal_for_price = {
-                                        "price": reference_price,
-                                        "edge": float(current_edge),
-                                    }
-                                    if edge_context is not None:
-                                        market_price = edge_context.get("market_price")
-                                        model_prob = edge_context.get("model_prob")
-                                        if market_price is not None:
-                                            signal_for_price["price"] = market_price
-                                        if model_prob is not None:
-                                            signal_for_price["model_prob"] = model_prob
-                                    next_price = self._d1_yes_lotto_next_limit_price(
-                                        signal=signal_for_price,
-                                        current_price=current_price,
-                                        bid=bid,
-                                        ask=ask,
-                                    )
-                                    if next_price is not None:
-                                        filled_shares = self._get_recorded_cumulative_fill(
-                                            int(order["id"])
-                                        )
-                                        remaining_usd = max(
-                                            0.0,
-                                            float(order.get("size_usd") or 0.0)
-                                            - filled_shares * current_price,
-                                        )
-                                        if remaining_usd >= 5.0:
-                                            replacement = (
-                                                self._build_d1_yes_lotto_replacement_signal(
-                                                    order=order,
-                                                    current_edge=float(current_edge),
-                                                    next_price=float(next_price),
-                                                    remaining_usd=remaining_usd,
-                                                )
-                                            )
-                                            replacement_reject = (
-                                                self._live_buy_policy_reject_reason(replacement)
-                                            )
-                                            if replacement_reject is None:
-                                                replacement_order = await self.on_signal(
-                                                    replacement
-                                                )
-                                                if replacement_order is not None:
-                                                    stats["reposted"] += 1
-                                                    continue
                             if await self._cancel_order(order, f"ttl_expired ({age_s / 60:.1f}m)"):
                                 stats["cancelled"] += 1
                             else:
@@ -3230,3 +3779,21 @@ class OMS:
                 log.exception(
                     "Order revalidation error (mode=%s) — will retry next cycle", self.mode
                 )
+
+    async def d1_yes_lotto_revalidation_loop(self, interval_s: int | None = None):
+        """Fast lifecycle loop for live D1 YES lotto orders."""
+        if self.mode != "live":
+            log.info("D1 YES lotto revalidation skipped (mode=%s)", self.mode)
+            return
+        if interval_s is None:
+            interval_s = v2cfg.V2_D1_YES_LOTTO_REVAL_INTERVAL_S
+        log.info("D1 YES lotto revalidation starting (interval=%ds)", interval_s)
+        while True:
+            try:
+                await asyncio.sleep(interval_s)
+                await self.revalidate_d1_yes_lotto_orders()
+            except asyncio.CancelledError:
+                log.info("D1 YES lotto revalidation cancelled")
+                break
+            except Exception:
+                log.exception("D1 YES lotto revalidation loop error — will retry")

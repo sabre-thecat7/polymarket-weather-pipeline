@@ -79,6 +79,28 @@ def _is_yes_lotto(order: dict) -> bool:
     return side == "YES" and 0 < price < 0.10
 
 
+def _d1_yes_lotto_model_prob(order: dict) -> float | None:
+    for key in ("model_prob", "prob", "yes_prob", "p_yes", "our_prob"):
+        value = order.get(key)
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    try:
+        return float(order.get("price")) + float(order.get("edge"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_d1_yes_lotto_balanced_order(order: dict) -> bool:
+    if order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME:
+        return True
+    if order.get("execution_algo") != YES_LOTTO_PASSIVE_ALGO_NAME:
+        return False
+    return v2cfg.is_d1_yes_lotto_live_lead_hours(order.get("lead_hours"))
+
+
 def _yes_lotto_open_count_for_city(city: str, mode: str) -> int:
     """Count open YES lotto orders (price < $0.10) in city + mode.
 
@@ -361,20 +383,59 @@ class PassiveLimit(ExecutionAlgo):
         self.name = name_override or self._DEFAULT_NAME
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
-        # YES lotto per-city cap pre-check (spec 2026-04-27).
-        # Only fires when this PassiveLimit was instantiated with the YES lotto
-        # name override — default-named instances bypass the check entirely.
-        if self.name == YES_LOTTO_PASSIVE_ALGO_NAME:
-            city = order.get("city", "")
-            mode = order.get("mode", "live")
-            open_count = _yes_lotto_open_count_for_city(city, mode)
-            if open_count >= YES_LOTTO_PER_CITY_CAP:
-                log.warning(
-                    "ALGO %s: skipping %s — %d open YES lotto already (cap=%d)",
+        bid_depth = order.get("bid_depth", 0)
+        is_d1_yes_lotto_cross = (
+            order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME
+            and order.get("execution_stage") == v2cfg.V2_D1_YES_LOTTO_STAGE_CROSS
+        )
+
+        if is_d1_yes_lotto_cross:
+            target_price = round_to_tick(order.get("price", 0))
+            if not (target_price > 0 and target_price < v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE):
+                return {
+                    "algo": self.name,
+                    "target_price": 0,
+                    "chunks": 0,
+                    "cancelled": False,
+                    "skipped": True,
+                    "skip_reason": "d1_yes_lotto_cross_price_out_of_bounds",
+                    "clob_response": None,
+                }
+        else:
+            # YES lotto per-city cap pre-check (spec 2026-04-27).
+            # Only fires when this PassiveLimit was instantiated with the YES lotto
+            # name override — default-named instances bypass the check entirely.
+            if self.name == YES_LOTTO_PASSIVE_ALGO_NAME:
+                city = order.get("city", "")
+                mode = order.get("mode", "live")
+                open_count = _yes_lotto_open_count_for_city(city, mode)
+                if open_count >= YES_LOTTO_PER_CITY_CAP:
+                    log.warning(
+                        "ALGO %s: skipping %s — %d open YES lotto already (cap=%d)",
+                        self.name,
+                        city,
+                        open_count,
+                        YES_LOTTO_PER_CITY_CAP,
+                    )
+                    return {
+                        "algo": self.name,
+                        "target_price": 0,
+                        "chunks": 0,
+                        "cancelled": False,
+                        "skipped": True,
+                        "skip_reason": "yes_lotto_per_city_cap",
+                        "clob_response": None,
+                    }
+
+            # Check bid-side queue depth — if too deep, fill probability is too low
+            if bid_depth > PASSIVE_MAX_QUEUE_USD:
+                log.info(
+                    "ALGO %s: skipping %s %s — bid queue $%.0f > $%d max (low fill probability)",
                     self.name,
-                    city,
-                    open_count,
-                    YES_LOTTO_PER_CITY_CAP,
+                    order.get("city"),
+                    order.get("bucket"),
+                    bid_depth,
+                    PASSIVE_MAX_QUEUE_USD,
                 )
                 return {
                     "algo": self.name,
@@ -382,53 +443,57 @@ class PassiveLimit(ExecutionAlgo):
                     "chunks": 0,
                     "cancelled": False,
                     "skipped": True,
-                    "skip_reason": "yes_lotto_per_city_cap",
+                    "skip_reason": f"bid_queue_depth ${bid_depth:.0f} > ${PASSIVE_MAX_QUEUE_USD}",
                     "clob_response": None,
                 }
 
-        # Check bid-side queue depth — if too deep, fill probability is too low
-        bid_depth = order.get("bid_depth", 0)
-        if bid_depth > PASSIVE_MAX_QUEUE_USD:
-            log.info(
-                "ALGO %s: skipping %s %s — bid queue $%.0f > $%d max (low fill probability)",
-                self.name,
-                order.get("city"),
-                order.get("bucket"),
-                bid_depth,
-                PASSIVE_MAX_QUEUE_USD,
-            )
-            return {
-                "algo": self.name,
-                "target_price": 0,
-                "chunks": 0,
-                "cancelled": False,
-                "skipped": True,
-                "skip_reason": f"bid_queue_depth ${bid_depth:.0f} > ${PASSIVE_MAX_QUEUE_USD}",
-                "clob_response": None,
-            }
+            if bid > 0:
+                target_price = round_to_tick(bid + DEFAULT_TICK)
+            else:
+                target_price = round_to_tick(order["price"])
+            if ask > 0 and target_price >= ask:
+                passive_ceiling = round_to_tick(ask - DEFAULT_TICK)
+                if passive_ceiling <= 0:
+                    return {
+                        "algo": self.name,
+                        "target_price": 0,
+                        "chunks": 0,
+                        "cancelled": False,
+                        "skipped": True,
+                        "skip_reason": "no_passive_price_below_ask",
+                        "clob_response": None,
+                    }
+                target_price = min(target_price, passive_ceiling)
+            if (
+                _is_yes_lotto(order)
+                or order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME
+            ):
+                lotto_cap = round_to_tick(v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE - DEFAULT_TICK)
+                if _is_d1_yes_lotto_balanced_order(order):
+                    from v2.d1_yes_lotto_execution import max_executable_price
 
-        if bid > 0:
-            target_price = round_to_tick(bid + DEFAULT_TICK)
-        else:
-            target_price = round_to_tick(order["price"])
-        if ask > 0 and target_price >= ask:
-            passive_ceiling = round_to_tick(ask - DEFAULT_TICK)
-            if passive_ceiling <= 0:
-                return {
-                    "algo": self.name,
-                    "target_price": 0,
-                    "chunks": 0,
-                    "cancelled": False,
-                    "skipped": True,
-                    "skip_reason": "no_passive_price_below_ask",
-                    "clob_response": None,
-                }
-            target_price = min(target_price, passive_ceiling)
-        if _is_yes_lotto(order) or order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME:
-            target_price = min(
-                target_price,
-                round_to_tick(v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE - DEFAULT_TICK),
-            )
+                    model_prob = _d1_yes_lotto_model_prob(order)
+                    max_safe_price = (
+                        max_executable_price(
+                            model_prob=model_prob,
+                            min_edge=v2cfg.V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE,
+                            tick=DEFAULT_TICK,
+                        )
+                        if model_prob is not None
+                        else None
+                    )
+                    if max_safe_price is None:
+                        return {
+                            "algo": self.name,
+                            "target_price": 0,
+                            "chunks": 0,
+                            "cancelled": False,
+                            "skipped": True,
+                            "skip_reason": "d1_yes_lotto_edge_gone",
+                            "clob_response": None,
+                        }
+                    lotto_cap = min(lotto_cap, round_to_tick(max_safe_price))
+                target_price = min(target_price, lotto_cap)
 
         size = order["size_usd"]
         token_id = order.get("clob_token_id")

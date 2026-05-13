@@ -38,7 +38,11 @@ def _create_full_schema(conn: sqlite3.Connection) -> None:
             reject_reason TEXT,
             execution_algo TEXT,
             lead_hours INTEGER,
-            repost_count INTEGER
+            repost_count INTEGER,
+            attempt_started_at TEXT,
+            updated_at TEXT,
+            execution_stage TEXT,
+            terminal_reason TEXT
         )"""
     )
     conn.execute(
@@ -88,17 +92,23 @@ def _insert_order(conn: sqlite3.Connection, **overrides) -> None:
         "execution_algo": "passive_limit_yes_lotto",
         "lead_hours": 18,
         "repost_count": 0,
+        "attempt_started_at": now,
+        "updated_at": now,
+        "execution_stage": "passive",
+        "terminal_reason": None,
     }
     row.update(overrides)
     conn.execute(
         """INSERT INTO v2_orders (
             id, ts, created_at, city, market_date, bucket, side, price, size_usd,
             shares, edge, signal_source, status, mode, reject_reason,
-            execution_algo, lead_hours, repost_count
+            execution_algo, lead_hours, repost_count, attempt_started_at, updated_at,
+            execution_stage, terminal_reason
         ) VALUES (
             :id, :ts, :created_at, :city, :market_date, :bucket, :side, :price,
             :size_usd, :shares, :edge, :signal_source, :status, :mode,
-            :reject_reason, :execution_algo, :lead_hours, :repost_count
+            :reject_reason, :execution_algo, :lead_hours, :repost_count,
+            :attempt_started_at, :updated_at, :execution_stage, :terminal_reason
         )""",
         row,
     )
@@ -296,6 +306,173 @@ def test_d1_yes_lotto_metrics_report_handles_missing_optional_columns(tmp_path):
     assert payload["by_city"] == []
     assert payload["by_source"] == []
     assert payload["reject_reasons"] == []
+    assert payload["terminal_reasons"] == []
+    assert payload["execution_stages"] == []
+
+
+def test_d1_yes_lotto_metrics_exposes_execution_quality(tmp_path):
+    from scripts import report_d1_yes_lotto_metrics
+
+    db_path = tmp_path / "trading.db"
+    conn = _connect(db_path)
+    _create_full_schema(conn)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old = now - timedelta(seconds=180)
+
+    _insert_order(
+        conn,
+        id=1,
+        mode="live",
+        status="cancelled",
+        execution_stage="improve_2",
+        terminal_reason="cancel_stale",
+        attempt_started_at=old.isoformat(),
+        updated_at=now.isoformat(),
+        repost_count=2,
+    )
+    _insert_order(
+        conn,
+        id=2,
+        mode="live",
+        status="filled",
+        execution_stage="cross",
+        terminal_reason="filled",
+        price=0.09,
+        size_usd=9.0,
+        attempt_started_at=old.isoformat(),
+        updated_at=now.isoformat(),
+    )
+    conn.execute(
+        """INSERT INTO v2_positions
+           (order_id, city, market_date, bucket, side, cost_basis, status, mode, pnl)
+           VALUES (2, 'Austin', '2026-05-12', '80-81', 'YES', 9.0, 'closed', 'live', 1.0)"""
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price) VALUES (?, ?, ?, ?)",
+        (2, now.isoformat(), 100.0, 0.09),
+    )
+    conn.commit()
+    conn.close()
+
+    payload = report_d1_yes_lotto_metrics.build_report(db_path, mode="live", hours=48)
+
+    summary = payload["summary"]
+    assert summary["cross_fill_count"] == 1
+    assert summary["passive_fill_count"] == 0
+    assert summary["cancelled_unfilled_count"] == 1
+    assert summary["avg_cancel_age_s"] == 180.0
+    assert payload["terminal_reasons"] == [
+        {"reason": "cancel_stale", "count": 1, "size_usd": 100.0},
+        {"reason": "filled", "count": 1, "size_usd": 9.0},
+    ]
+    assert payload["execution_stages"] == [
+        {"stage": "cross", "count": 1, "size_usd": 9.0},
+        {"stage": "improve_2", "count": 1, "size_usd": 100.0},
+    ]
+
+
+def test_d1_yes_lotto_metrics_counts_cancelled_partial_fill_as_passive_fill(tmp_path):
+    from scripts import report_d1_yes_lotto_metrics
+
+    db_path = tmp_path / "trading.db"
+    conn = _connect(db_path)
+    _create_full_schema(conn)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old = now - timedelta(seconds=180)
+
+    _insert_order(
+        conn,
+        id=1,
+        mode="live",
+        status="cancelled",
+        execution_stage="improve_2",
+        terminal_reason="partial_then_cancel",
+        attempt_started_at=old.isoformat(),
+        updated_at=now.isoformat(),
+        repost_count=2,
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price) VALUES (?, ?, ?, ?)",
+        (1, now.isoformat(), 25.0, 0.08),
+    )
+    conn.commit()
+    conn.close()
+
+    payload = report_d1_yes_lotto_metrics.build_report(db_path, mode="live", hours=48)
+
+    summary = payload["summary"]
+    assert summary["filled_count"] == 1
+    assert summary["fill_count"] == 1
+    assert summary["partial_fill_count"] == 1
+    assert summary["cancelled_partial_fill_count"] == 1
+    assert summary["cross_fill_count"] == 0
+    assert summary["passive_fill_count"] == 1
+    assert summary["cancelled_unfilled_count"] == 0
+    assert summary["cap_used_usd"] == 2.0
+    assert payload["by_city"][0]["filled_count"] == 1
+    assert payload["by_city"][0]["cap_used_usd"] == 2.0
+
+
+def test_d1_yes_lotto_metrics_unions_status_filled_and_fill_rows(tmp_path):
+    from scripts import report_d1_yes_lotto_metrics
+
+    db_path = tmp_path / "trading.db"
+    conn = _connect(db_path)
+    _create_full_schema(conn)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    _insert_order(conn, id=1, mode="live", status="filled", size_usd=10.0)
+    _insert_order(
+        conn,
+        id=2,
+        mode="live",
+        status="cancelled",
+        size_usd=10.0,
+        terminal_reason="partial_then_cancel",
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price) VALUES (?, ?, ?, ?)",
+        (2, now.isoformat(), 25.0, 0.08),
+    )
+    conn.commit()
+    conn.close()
+
+    payload = report_d1_yes_lotto_metrics.build_report(db_path, mode="live", hours=48)
+
+    summary = payload["summary"]
+    assert summary["filled_count"] == 2
+    assert summary["fill_count"] == 1
+    assert summary["partial_fill_count"] == 1
+    assert summary["cancelled_partial_fill_count"] == 1
+    assert summary["cap_used_usd"] == 12.0
+
+
+def test_d1_yes_lotto_metrics_counts_any_improve_stage_as_passive_fill(tmp_path):
+    from scripts import report_d1_yes_lotto_metrics
+
+    db_path = tmp_path / "trading.db"
+    conn = _connect(db_path)
+    _create_full_schema(conn)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    _insert_order(
+        conn,
+        id=1,
+        mode="live",
+        status="filled",
+        execution_stage="improve_5",
+        size_usd=10.0,
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price) VALUES (?, ?, ?, ?)",
+        (1, now.isoformat(), 100.0, 0.08),
+    )
+    conn.commit()
+    conn.close()
+
+    payload = report_d1_yes_lotto_metrics.build_report(db_path, mode="live", hours=48)
+
+    assert payload["summary"]["passive_fill_count"] == 1
 
 
 def test_d1_yes_lotto_budget_loader_is_separate_from_d1_no(tmp_path):
@@ -378,15 +555,71 @@ def test_dashboard_api_exposes_d1_yes_lotto_summary(tmp_path):
     import dashboard_v2_api
 
     db_path = tmp_path / "trading.db"
-    _seed_full_report_db(db_path)
+    conn = _connect(db_path)
+    _create_full_schema(conn)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old = now - timedelta(seconds=180)
+
+    _insert_order(
+        conn,
+        id=1,
+        mode="live",
+        status="cancelled",
+        execution_stage="improve_2",
+        terminal_reason="cancel_stale",
+        attempt_started_at=old.isoformat(),
+        updated_at=now.isoformat(),
+        repost_count=2,
+    )
+    _insert_order(
+        conn,
+        id=2,
+        mode="live",
+        status="filled",
+        execution_stage="cross",
+        terminal_reason="filled",
+        price=0.09,
+        size_usd=9.0,
+        attempt_started_at=old.isoformat(),
+        updated_at=now.isoformat(),
+    )
+    conn.execute(
+        """INSERT INTO v2_positions
+           (order_id, city, market_date, bucket, side, cost_basis, status, mode, pnl)
+           VALUES (2, 'Austin', '2026-05-12', '80-81', 'YES', 9.0, 'closed', 'live', 1.0)"""
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price) VALUES (?, ?, ?, ?)",
+        (2, now.isoformat(), 100.0, 0.09),
+    )
+    conn.commit()
+    conn.close()
 
     with patch("dashboard_v2_api._get_db", side_effect=lambda: _connect(db_path)):
-        payload = _run(dashboard_v2_api.d1_yes_lotto_metrics(mode="dry", hours=48))
+        payload = _run(dashboard_v2_api.d1_yes_lotto_metrics(mode="live", hours=48))
 
-    assert payload["summary"]["order_count"] == 5
-    assert payload["summary"]["open_count"] == 1
-    assert payload["summary"]["profit_factor"] == 1.6
-    assert payload["by_city"][0]["city"] == "Chicago"
+    assert payload["summary"]["order_count"] == 2
+    assert payload["summary"]["cross_fill_count"] == 1
+    assert payload["summary"]["passive_fill_count"] == 0
+    assert payload["summary"]["cancelled_unfilled_count"] == 1
+    assert payload["summary"]["avg_cancel_age_s"] == 180.0
+    assert payload["summary"]["partial_fill_count"] == 0
+    assert payload["summary"]["cancelled_partial_fill_count"] == 0
+    assert payload["terminal_reasons"][0]["reason"] == "cancel_stale"
+    assert payload["execution_stages"][0]["stage"] == "cross"
+
+
+def test_dashboard_d1_yes_lotto_empty_payload_matches_cap_source():
+    import dashboard_v2_api
+
+    payload = dashboard_v2_api._empty_d1_yes_lotto_payload(mode="live", hours=24)
+
+    assert (
+        payload["summary"]["cap_usage_source"]
+        == "v2_orders.size_usd plus v2_fills for cancelled partials"
+    )
+    assert payload["summary"]["partial_fill_count"] == 0
+    assert payload["summary"]["cancelled_partial_fill_count"] == 0
 
 
 def test_dashboard_static_labels_d1_yes_lotto_panel():

@@ -593,6 +593,103 @@ class TestSelectAlgoYesLottoRouting:
         assert algo.name == YES_LOTTO_PASSIVE_ALGO_NAME
         assert algo.timeout_s == 900
 
+    @pytest.mark.asyncio
+    async def test_d1_yes_lotto_cross_stage_posts_order_price(self):
+        from v2 import config as v2cfg
+        from v2.execution import D1_YES_LOTTO_ESCALATION_ALGO_NAME, select_algo
+
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.09,
+            "size_usd": 10.0,
+            "edge": 0.08,
+            "mode": "live",
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+            "execution_algo": D1_YES_LOTTO_ESCALATION_ALGO_NAME,
+            "execution_stage": v2cfg.V2_D1_YES_LOTTO_STAGE_CROSS,
+        }
+
+        algo = select_algo(order, book_slippage=0.0)
+        result = await algo.execute(exchange=None, order=order, bid=0.08, ask=0.09)
+
+        assert result["algo"] == D1_YES_LOTTO_ESCALATION_ALGO_NAME
+        assert result["target_price"] == 0.09
+
+    @pytest.mark.asyncio
+    async def test_d1_yes_lotto_cross_stage_ignores_passive_bid_queue_depth(self):
+        from v2 import config as v2cfg
+        from v2.execution import D1_YES_LOTTO_ESCALATION_ALGO_NAME, select_algo
+
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.09,
+            "size_usd": 10.0,
+            "edge": 0.08,
+            "mode": "live",
+            "clob_token_id": "TOK",
+            "bid_depth": 600,
+            "execution_algo": D1_YES_LOTTO_ESCALATION_ALGO_NAME,
+            "execution_stage": v2cfg.V2_D1_YES_LOTTO_STAGE_CROSS,
+        }
+
+        algo = select_algo(order, book_slippage=0.0)
+        result = await algo.execute(exchange=None, order=order, bid=0.08, ask=0.09)
+
+        assert result.get("skipped") is not True
+        assert result["target_price"] == 0.09
+
+    @pytest.mark.asyncio
+    async def test_d1_yes_lotto_initial_passive_caps_to_all_in_edge_safe_price(self):
+        from v2.execution import D1_YES_LOTTO_ESCALATION_ALGO_NAME, select_algo
+
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.04,
+            "size_usd": 10.0,
+            "edge": 0.015,
+            "mode": "live",
+            "lead_hours": 18,
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+            "execution_algo": D1_YES_LOTTO_ESCALATION_ALGO_NAME,
+        }
+
+        algo = select_algo(order, book_slippage=0.0)
+        result = await algo.execute(exchange=None, order=order, bid=0.08, ask=0.09)
+
+        assert result.get("skipped") is not True
+        assert result["target_price"] == 0.05
+
+    @pytest.mark.asyncio
+    async def test_d1_yes_lotto_initial_passive_uses_all_in_execution_edge_floor(self, monkeypatch):
+        from v2 import config as v2cfg
+        from v2.execution import D1_YES_LOTTO_ESCALATION_ALGO_NAME, select_algo
+
+        monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_MIN_EDGE", 0.0)
+        monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_MIN_EDGE", 0.02)
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.04,
+            "size_usd": 10.0,
+            "edge": 0.015,
+            "mode": "live",
+            "lead_hours": 18,
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+            "execution_algo": D1_YES_LOTTO_ESCALATION_ALGO_NAME,
+        }
+
+        algo = select_algo(order, book_slippage=0.0)
+        result = await algo.execute(exchange=None, order=order, bid=0.08, ask=0.09)
+
+        assert result.get("skipped") is not True
+        assert result["target_price"] == 0.03
+
     def test_yes_lotto_high_edge_still_passive(self, in_memory_trading_db):
         """Edge 20% — would normally be LimitWithEscalation (edge>5%), but YES lotto branch wins first."""
         from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
