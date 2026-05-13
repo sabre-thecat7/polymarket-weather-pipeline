@@ -2251,8 +2251,12 @@ class OMS:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute(
-                "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                [datetime.now(timezone.utc).isoformat(), order_id],
+                """UPDATE v2_orders
+                   SET status = 'cancelled',
+                       terminal_reason = COALESCE(?, terminal_reason),
+                       updated_at = ?
+                   WHERE id = ?""",
+                [reason, datetime.now(timezone.utc).isoformat(), order_id],
             )
             conn.commit()
             log.info("Marked order %d cancelled (reason=%s)", order_id, reason)
@@ -3116,6 +3120,15 @@ class OMS:
                 return None
             return result if math.isfinite(result) else None
 
+        def _clob_size_matched(status: dict | None) -> float | None:
+            if not isinstance(status, dict):
+                return None
+            for key in ("size_matched", "sizeMatched", "matched_size", "matchedSize"):
+                matched = _float_or_none(status.get(key))
+                if matched is not None:
+                    return matched
+            return None
+
         async def _cancel_and_count(order: dict, reason: str) -> None:
             if await self._cancel_order(order, reason):
                 stats["cancelled"] += 1
@@ -3125,6 +3138,16 @@ class OMS:
         for order in orders:
             stats["checked"] += 1
             try:
+                clob_order_id = order.get("clob_order_id")
+                if not clob_order_id:
+                    log.debug(
+                        "D1 YES lotto reval: keeping order %s without CLOB id (status=%s)",
+                        order.get("id"),
+                        order.get("status"),
+                    )
+                    stats["kept"] += 1
+                    continue
+
                 attempt_started = _parse_dt(
                     order.get("attempt_started_at") or order.get("created_at")
                 )
@@ -3149,6 +3172,21 @@ class OMS:
                     await _cancel_and_count(order, v2cfg.V2_D1_YES_LOTTO_TERMINAL_EDGE_GONE)
                     continue
 
+                filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
+                if self.exchange:
+                    clob_status = await self.exchange.get_order(clob_order_id)
+                    size_matched = _clob_size_matched(clob_status)
+                    if size_matched is not None and size_matched > filled_shares + 1e-6:
+                        log.info(
+                            "D1 YES lotto reval: keeping order %s because CLOB matched "
+                            "shares %.6f exceed DB %.6f",
+                            order.get("id"),
+                            size_matched,
+                            filled_shares,
+                        )
+                        stats["kept"] += 1
+                        continue
+
                 depth = await self._read_book_depth(order.get("clob_token_id"))
                 bid = _float_or_none(depth.get("bid")) or 0.0
                 ask = _float_or_none(depth.get("ask")) or 0.0
@@ -3156,7 +3194,6 @@ class OMS:
                 if current_edge is None:
                     current_edge = model_prob - current_price
 
-                filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
                 remaining_usd = max(
                     0.0,
                     float(order.get("size_usd") or 0.0) - filled_shares * current_price,
