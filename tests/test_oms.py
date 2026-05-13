@@ -128,7 +128,7 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
             0.08,
             "acked",
             "live",
-            "passive_limit",
+            "d1_yes_lotto_limit_escalation",
             18,
         ),
         (
@@ -141,7 +141,7 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
             0.08,
             "acked",
             "live",
-            "passive_limit",
+            "d1_yes_lotto_limit_escalation",
             18,
         ),
         (
