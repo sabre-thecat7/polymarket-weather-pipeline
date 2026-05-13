@@ -307,6 +307,27 @@ def _fill_cost_by_order(conn: sqlite3.Connection, order_ids: list[Any]) -> dict[
     return {order_id: round(cost, 2) for order_id, cost in costs.items()}
 
 
+def _fill_shares_by_order(conn: sqlite3.Connection, order_ids: list[Any]) -> dict[Any, float]:
+    if not order_ids or not _table_exists(conn, "v2_fills"):
+        return {}
+    columns = _columns(conn, "v2_fills")
+    required = {"order_id", "shares_filled"}
+    if not required.issubset(columns):
+        return {}
+    shares_by_order: dict[Any, float] = defaultdict(float)
+    for chunk in _chunks(order_ids):
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""SELECT order_id, shares_filled
+                FROM v2_fills
+                WHERE order_id IN ({placeholders})""",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            shares_by_order[row["order_id"]] += _safe_float(row["shares_filled"], 0.0) or 0.0
+    return {order_id: round(shares, 8) for order_id, shares in shares_by_order.items()}
+
+
 def _profit_factor(gross_profit: float, gross_loss: float) -> float | None:
     if gross_loss <= 0:
         return None
@@ -468,6 +489,7 @@ def build_report_from_conn(
         else status_filled_order_ids
     )
     fill_cost_by_order = _fill_cost_by_order(conn, order_ids)
+    fill_shares_by_order = _fill_shares_by_order(conn, order_ids)
     filled_count = len(filled_order_ids)
     rejected_count = sum(1 for order in orders if _status(order.get("status")) == "rejected")
     open_count = sum(1 for order in orders if _status(order.get("status")) in OPEN_ORDER_STATUSES)
@@ -506,6 +528,17 @@ def build_report_from_conn(
         if _status(order.get("status")) in {"cancelled", "canceled"}
         and order["order_key"] not in filled_order_ids
     )
+    partial_fill_count = sum(
+        1
+        for order in orders
+        if order["order_key"] in fill_shares_by_order and _status(order.get("status")) != "filled"
+    )
+    cancelled_partial_fill_count = sum(
+        1
+        for order in orders
+        if order["order_key"] in fill_shares_by_order
+        and _status(order.get("status")) in {"cancelled", "canceled"}
+    )
 
     pnl_values = [pnl_by_order.get(order["order_key"], 0.0) for order in orders]
     gross_profit = round(float(sum(value for value in pnl_values if value > 0)), 2)
@@ -543,6 +576,8 @@ def build_report_from_conn(
         "repost_count": repost_count,
         "cross_fill_count": len(filled_order_ids & crossed_order_ids),
         "passive_fill_count": len(filled_order_ids & passive_order_ids),
+        "partial_fill_count": partial_fill_count,
+        "cancelled_partial_fill_count": cancelled_partial_fill_count,
         "cancelled_unfilled_count": cancelled_unfilled_count,
         "avg_cancel_age_s": (
             round(sum(cancel_ages) / len(cancel_ages), 1) if cancel_ages else None
@@ -650,6 +685,8 @@ def render_markdown(payload: dict[str, Any]) -> str:
                 ["Repost count", summary["repost_count"]],
                 ["Cross fills", summary["cross_fill_count"]],
                 ["Passive fills", summary["passive_fill_count"]],
+                ["Partial fills", summary["partial_fill_count"]],
+                ["Cancelled partial fills", summary["cancelled_partial_fill_count"]],
                 ["Cancelled unfilled", summary["cancelled_unfilled_count"]],
                 ["Avg cancel age seconds", summary["avg_cancel_age_s"]],
                 ["Net PnL", summary["net_pnl"]],

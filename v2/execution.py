@@ -79,6 +79,28 @@ def _is_yes_lotto(order: dict) -> bool:
     return side == "YES" and 0 < price < 0.10
 
 
+def _d1_yes_lotto_model_prob(order: dict) -> float | None:
+    for key in ("model_prob", "prob", "yes_prob", "p_yes", "our_prob"):
+        value = order.get(key)
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+    try:
+        return float(order.get("price")) + float(order.get("edge"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_d1_yes_lotto_balanced_order(order: dict) -> bool:
+    if order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME:
+        return True
+    if order.get("execution_algo") != YES_LOTTO_PASSIVE_ALGO_NAME:
+        return False
+    return v2cfg.is_d1_yes_lotto_live_lead_hours(order.get("lead_hours"))
+
+
 def _yes_lotto_open_count_for_city(city: str, mode: str) -> int:
     """Count open YES lotto orders (price < $0.10) in city + mode.
 
@@ -446,10 +468,32 @@ class PassiveLimit(ExecutionAlgo):
                 _is_yes_lotto(order)
                 or order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME
             ):
-                target_price = min(
-                    target_price,
-                    round_to_tick(v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE - DEFAULT_TICK),
-                )
+                lotto_cap = round_to_tick(v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE - DEFAULT_TICK)
+                if _is_d1_yes_lotto_balanced_order(order):
+                    from v2.d1_yes_lotto_execution import max_executable_price
+
+                    model_prob = _d1_yes_lotto_model_prob(order)
+                    max_safe_price = (
+                        max_executable_price(
+                            model_prob=model_prob,
+                            min_edge=v2cfg.V2_D1_YES_LOTTO_MIN_EDGE,
+                            tick=DEFAULT_TICK,
+                        )
+                        if model_prob is not None
+                        else None
+                    )
+                    if max_safe_price is None:
+                        return {
+                            "algo": self.name,
+                            "target_price": 0,
+                            "chunks": 0,
+                            "cancelled": False,
+                            "skipped": True,
+                            "skip_reason": "d1_yes_lotto_edge_gone",
+                            "clob_response": None,
+                        }
+                    lotto_cap = min(lotto_cap, round_to_tick(max_safe_price))
+                target_price = min(target_price, lotto_cap)
 
         size = order["size_usd"]
         token_id = order.get("clob_token_id")

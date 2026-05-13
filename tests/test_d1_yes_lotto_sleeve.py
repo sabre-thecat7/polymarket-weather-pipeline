@@ -403,6 +403,8 @@ def test_d1_yes_lotto_metrics_counts_cancelled_partial_fill_as_passive_fill(tmp_
     summary = payload["summary"]
     assert summary["filled_count"] == 1
     assert summary["fill_count"] == 1
+    assert summary["partial_fill_count"] == 1
+    assert summary["cancelled_partial_fill_count"] == 1
     assert summary["cross_fill_count"] == 0
     assert summary["passive_fill_count"] == 1
     assert summary["cancelled_unfilled_count"] == 0
@@ -539,8 +541,23 @@ def test_dashboard_api_exposes_d1_yes_lotto_summary(tmp_path):
     assert payload["summary"]["passive_fill_count"] == 0
     assert payload["summary"]["cancelled_unfilled_count"] == 1
     assert payload["summary"]["avg_cancel_age_s"] == 180.0
+    assert payload["summary"]["partial_fill_count"] == 0
+    assert payload["summary"]["cancelled_partial_fill_count"] == 0
     assert payload["terminal_reasons"][0]["reason"] == "cancel_stale"
     assert payload["execution_stages"][0]["stage"] == "cross"
+
+
+def test_dashboard_d1_yes_lotto_empty_payload_matches_cap_source():
+    import dashboard_v2_api
+
+    payload = dashboard_v2_api._empty_d1_yes_lotto_payload(mode="live", hours=24)
+
+    assert (
+        payload["summary"]["cap_usage_source"]
+        == "v2_orders.size_usd plus v2_fills for cancelled partials"
+    )
+    assert payload["summary"]["partial_fill_count"] == 0
+    assert payload["summary"]["cancelled_partial_fill_count"] == 0
 
 
 def test_dashboard_static_labels_d1_yes_lotto_panel():

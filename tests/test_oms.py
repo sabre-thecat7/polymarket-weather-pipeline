@@ -501,6 +501,221 @@ async def test_d1_yes_lotto_revalidation_uses_posted_price_for_remaining_usd(mon
 
 
 @pytest.mark.asyncio
+async def test_d1_yes_lotto_revalidation_caps_remaining_usd_by_posted_shares(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    oms = OMS(redis=_Redis(), mode="live")
+    old = (datetime.now(timezone.utc) - timedelta(seconds=130)).isoformat()
+    order = {
+        "id": 1,
+        "city": "Toronto",
+        "market_date": "2026-05-13",
+        "bucket": "18°C",
+        "side": "YES",
+        "price": 0.04,
+        "posted_price": 0.06,
+        "posted_shares": 100.0,
+        "edge": 0.08,
+        "clob_order_id": "0xold",
+        "status": "partial",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 18,
+        "size_usd": 10.0,
+        "shares": 250.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    monkeypatch.setattr(oms, "_get_open_d1_yes_lotto_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 25.0)
+
+    async def edge_context(*args, **kwargs):
+        return {"edge": 0.12, "model_prob": 0.18, "market_price": 0.06}
+
+    async def depth(token_id):
+        return {"bid": 0.06, "ask": 0.09, "ask_depth": 100, "bid_depth": 100}
+
+    posted = []
+
+    async def on_signal(signal):
+        posted.append(signal)
+        return {"id": 2}
+
+    monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
+    monkeypatch.setattr(oms, "_read_book_depth", depth)
+    monkeypatch.setattr(oms, "on_signal", on_signal)
+
+    stats = await oms.revalidate_d1_yes_lotto_orders()
+
+    assert stats["reposted"] == 1
+    assert posted[0]["price"] == 0.07
+    assert posted[0]["size_usd"] == pytest.approx(5.25)
+
+
+@pytest.mark.asyncio
+async def test_d1_yes_lotto_revalidation_cancels_stale_when_cross_not_above_posted(
+    monkeypatch,
+):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    from v2.oms import OMS
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    oms = OMS(redis=_Redis(), mode="live")
+    old = (datetime.now(timezone.utc) - timedelta(seconds=330)).isoformat()
+    order = {
+        "id": 1,
+        "city": "Toronto",
+        "market_date": "2026-05-13",
+        "bucket": "18°C",
+        "side": "YES",
+        "price": 0.08,
+        "posted_price": 0.09,
+        "posted_shares": 111.1111,
+        "edge": 0.08,
+        "clob_order_id": "0xold",
+        "status": "acked",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 18,
+        "size_usd": 10.0,
+        "shares": 125.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 4,
+        "execution_stage": "improve_4",
+    }
+    monkeypatch.setattr(oms, "_get_open_d1_yes_lotto_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 0.0)
+
+    async def edge_context(*args, **kwargs):
+        return {"edge": 0.08, "model_prob": 0.13, "market_price": 0.08}
+
+    async def depth(token_id):
+        return {"bid": 0.08, "ask": 0.09, "ask_depth": 100, "bid_depth": 100}
+
+    cancel = AsyncMock(return_value=True)
+    monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
+    monkeypatch.setattr(oms, "_read_book_depth", depth)
+    monkeypatch.setattr(oms, "_cancel_order", cancel)
+
+    stats = await oms.revalidate_d1_yes_lotto_orders()
+
+    assert stats["cancelled"] == 1
+    assert stats["kept"] == 0
+    cancel.assert_awaited_once()
+    assert cancel.await_args.args[1] == "cancel_stale"
+
+
+@pytest.mark.asyncio
+async def test_d1_yes_lotto_revalidation_cancels_when_budget_recheck_blocks(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    from v2.oms import OMS
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    oms = OMS(redis=_Redis(), mode="live")
+    old = (datetime.now(timezone.utc) - timedelta(seconds=130)).isoformat()
+    order = {
+        "id": 1,
+        "city": "Toronto",
+        "market_date": "2026-05-13",
+        "bucket": "18°C",
+        "side": "YES",
+        "price": 0.04,
+        "posted_price": 0.06,
+        "posted_shares": 166.6667,
+        "edge": 0.08,
+        "clob_order_id": "0xold",
+        "status": "acked",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 18,
+        "size_usd": 10.0,
+        "shares": 250.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    monkeypatch.setattr(oms, "_get_open_d1_yes_lotto_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 0.0)
+    monkeypatch.setattr(
+        oms,
+        "_d1_yes_lotto_replacement_reject_reason",
+        lambda order, remaining_usd: "cancel_budget",
+    )
+
+    async def edge_context(*args, **kwargs):
+        return {"edge": 0.12, "model_prob": 0.18, "market_price": 0.06}
+
+    async def depth(token_id):
+        return {"bid": 0.06, "ask": 0.09, "ask_depth": 100, "bid_depth": 100}
+
+    cancel = AsyncMock(return_value=True)
+    monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
+    monkeypatch.setattr(oms, "_read_book_depth", depth)
+    monkeypatch.setattr(oms, "_cancel_order", cancel)
+
+    stats = await oms.revalidate_d1_yes_lotto_orders()
+
+    assert stats["cancelled"] == 1
+    cancel.assert_awaited_once()
+    assert cancel.await_args.args[1] == "cancel_budget"
+
+
+@pytest.mark.asyncio
+async def test_d1_yes_lotto_revalidation_loop_noops_when_escalation_disabled(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    oms = OMS(redis=_Redis(), mode="live")
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_ENABLED", False)
+
+    def load_orders():
+        raise AssertionError("disabled revalidation must not load orders")
+
+    monkeypatch.setattr(oms, "_get_open_d1_yes_lotto_orders", load_orders)
+
+    stats = await oms.revalidate_d1_yes_lotto_orders()
+
+    assert stats == {
+        "checked": 0,
+        "reposted": 0,
+        "crossed": 0,
+        "cancelled": 0,
+        "kept": 0,
+        "errors": 0,
+    }
+
+
+@pytest.mark.asyncio
 async def test_d1_yes_lotto_revalidation_crosses_after_attempt_window(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
@@ -753,8 +968,9 @@ async def test_d1_yes_lotto_revalidation_checks_clob_fill_before_edge_cancel(mon
 
 
 @pytest.mark.asyncio
-async def test_d1_yes_lotto_revalidation_keeps_already_crossed_active_order(monkeypatch):
+async def test_d1_yes_lotto_revalidation_cancels_stale_cross_when_price_not_improved(monkeypatch):
     from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
 
     from v2.oms import OMS
 
@@ -804,13 +1020,18 @@ async def test_d1_yes_lotto_revalidation_keeps_already_crossed_active_order(monk
     monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
     monkeypatch.setattr(oms, "_read_book_depth", depth)
     monkeypatch.setattr(oms, "on_signal", on_signal)
+    cancel_order = AsyncMock(return_value=True)
+    monkeypatch.setattr(oms, "_cancel_order", cancel_order)
 
     stats = await oms.revalidate_d1_yes_lotto_orders()
 
-    assert stats["kept"] == 1
+    assert stats["kept"] == 0
+    assert stats["cancelled"] == 1
     assert stats["crossed"] == 0
     assert stats["errors"] == 0
     assert posted == []
+    cancel_order.assert_awaited_once()
+    assert cancel_order.await_args.args[1] == "cancel_stale"
 
 
 def test_mark_order_cancelled_persists_terminal_reason(monkeypatch):
@@ -2747,6 +2968,77 @@ class TestOrderRevalidation:
         assert replacement["price"] == 0.07
         assert replacement["size_usd"] == pytest.approx(8.5)
 
+    def test_live_d1_yes_lotto_generic_revalidation_uses_posted_share_residual(self):
+        """Generic TTL revalidation caps residual by actual posted shares."""
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        old_time = (
+            datetime.now(timezone.utc) - timedelta(seconds=v2cfg.V2_D1_YES_LOTTO_PASSIVE_TTL_S + 60)
+        ).isoformat()
+        orders = [
+            {
+                "id": 12,
+                "city": "Toronto",
+                "market_date": "2099-02-05",
+                "bucket": "21°C",
+                "side": "YES",
+                "price": 0.07,
+                "posted_price": 0.06,
+                "posted_shares": 100.0,
+                "edge": 0.12,
+                "clob_order_id": "clob-d1-lotto-posted",
+                "status": "partial",
+                "created_at": old_time,
+                "lead_hours": 18,
+                "size_usd": 10.0,
+                "execution_algo": "d1_yes_lotto_limit_escalation",
+                "signal_source": "ols",
+                "condition_id": "cond",
+                "clob_token_id": "token",
+                "attempt_started_at": old_time,
+                "repost_count": 0,
+            }
+        ]
+
+        import asyncio
+
+        async def _run():
+            with (
+                patch.object(oms, "_get_open_unfilled_orders", return_value=orders),
+                patch.object(
+                    oms,
+                    "_get_current_edge_context",
+                    new_callable=AsyncMock,
+                    return_value={"edge": 0.12, "market_price": 0.06, "model_prob": 0.18},
+                ),
+                patch.object(
+                    oms,
+                    "_read_book_depth",
+                    new_callable=AsyncMock,
+                    return_value={"bid": 0.06, "ask": 0.09, "ask_depth": 100, "bid_depth": 100},
+                ),
+                patch.object(oms, "_get_recorded_cumulative_fill", return_value=25.0),
+                patch.object(oms, "_live_buy_policy_reject_reason", return_value=None),
+                patch.object(
+                    oms, "on_signal", new_callable=AsyncMock, return_value={"id": 13}
+                ) as mock_signal,
+                patch.object(oms, "_cancel_order", new_callable=AsyncMock, return_value=True),
+            ):
+                stats = await oms.revalidate_open_orders()
+            return stats, mock_signal
+
+        stats, mock_signal = asyncio.run(_run())
+
+        assert stats["reposted"] == 1
+        replacement = mock_signal.await_args.args[0]
+        assert replacement["price"] == 0.07
+        assert replacement["size_usd"] == pytest.approx(5.25)
+
     def test_edge_gone_cancels(self):
         """Order with edge < MIN_EDGE gets cancelled."""
         from datetime import datetime, timezone
@@ -2919,6 +3211,48 @@ class TestOrderRevalidation:
         stats = asyncio.run(_run())
         assert stats["cancelled"] == 0
         assert stats["errors"] == 1
+
+    def test_update_order_status_sets_filled_terminal_reason(self):
+        import sqlite3
+        from unittest.mock import patch
+
+        from v2.oms import OMS
+
+        raw = sqlite3.connect(":memory:")
+
+        class _ConnProxy:
+            def execute(self, *args, **kwargs):
+                return raw.execute(*args, **kwargs)
+
+            def commit(self):
+                return raw.commit()
+
+            def close(self):
+                pass
+
+        with patch("v2.oms.get_conn", lambda name="trading": _ConnProxy()):
+            oms = OMS(mode="live")
+            raw.execute(
+                "INSERT INTO v2_orders ("
+                "id, ts, city, market_date, bucket, side, price, size_usd, status, mode, "
+                "created_at, updated_at"
+                ") VALUES ("
+                "44, '2099-02-04T12:00:00+00:00', 'Toronto', '2099-02-05', "
+                "'21°C', 'YES', 0.04, 10.0, 'acked', 'live', "
+                "'2099-02-04T12:00:00+00:00', '2099-02-04T12:00:00+00:00'"
+                ")"
+            )
+            raw.commit()
+
+            oms._update_order_status(44, OrderState.FILLED)
+
+        status, terminal_reason = raw.execute(
+            "SELECT status, terminal_reason FROM v2_orders WHERE id = 44"
+        ).fetchone()
+        raw.close()
+
+        assert status == "filled"
+        assert terminal_reason == "filled"
 
     def test_no_orders_noop(self):
         """No open orders → zero stats."""
@@ -3348,7 +3682,7 @@ class TestRepriceRaceCondition:
         assert signal["_reprice_cancel_db_id"] == 82
 
     def test_same_lead_partial_with_clob_id_allows_reprice(self):
-        """Partial live order with same lead and >1% price drift should enter reprice path."""
+        """D1 YES lotto replacement can reprice a partial live order."""
         import sqlite3
         from unittest.mock import MagicMock, patch
 
@@ -3383,7 +3717,7 @@ class TestRepriceRaceCondition:
                 price, posted_price, clob_order_id, lead_hours
             ) VALUES (
                 91, 'Istanbul', '2099-02-04', 'test_partial_reprice',
-                'NO', 'live', 'partial', 0.04, NULL, 'old_partial_clob_24', 24
+                'YES', 'live', 'partial', 0.04, NULL, 'old_partial_clob_24', 18
             )"""
         )
         conn.commit()
@@ -3393,9 +3727,12 @@ class TestRepriceRaceCondition:
             "city": "Istanbul",
             "market_date": "2099-02-04",
             "bucket": "test_partial_reprice",
-            "side": "NO",
+            "side": "YES",
             "price": 0.06,
-            "lead_hours": 24,
+            "edge": 0.08,
+            "lead_hours": 18,
+            "signal_source": "ols",
+            "_execution_algo_hint": "d1_yes_lotto_limit_escalation",
         }
 
         with patch("v2.oms.get_conn", return_value=conn):
@@ -3404,6 +3741,65 @@ class TestRepriceRaceCondition:
         assert result is False
         assert signal["_reprice_cancel_clob_id"] == "old_partial_clob_24"
         assert signal["_reprice_cancel_db_id"] == 91
+
+    def test_same_lead_partial_no_still_blocks_reprice(self):
+        """Partial NO rows are outside D1 YES lotto balanced-fill scope."""
+        import sqlite3
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            """CREATE TABLE v2_orders (
+                id INTEGER PRIMARY KEY,
+                city TEXT,
+                market_date TEXT,
+                bucket TEXT,
+                side TEXT,
+                mode TEXT,
+                status TEXT,
+                price REAL,
+                posted_price REAL,
+                clob_order_id TEXT,
+                lead_hours INTEGER
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_positions (
+                id INTEGER PRIMARY KEY,
+                order_id INTEGER,
+                status TEXT
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO v2_orders (
+                id, city, market_date, bucket, side, mode, status,
+                price, posted_price, clob_order_id, lead_hours
+            ) VALUES (
+                93, 'Istanbul', '2099-02-04', 'test_partial_no_reprice',
+                'NO', 'live', 'partial', 0.04, NULL, 'old_no_partial_clob_24', 24
+            )"""
+        )
+        conn.commit()
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        signal = {
+            "city": "Istanbul",
+            "market_date": "2099-02-04",
+            "bucket": "test_partial_no_reprice",
+            "side": "NO",
+            "price": 0.06,
+            "lead_hours": 24,
+        }
+
+        with patch("v2.oms.get_conn", return_value=conn):
+            result = oms._is_duplicate(signal)
+
+        assert result is True
+        assert signal["_oms_skip_reason"] == "duplicate_order_exists"
+        assert "_reprice_cancel_clob_id" not in signal
+        assert "_reprice_cancel_db_id" not in signal
 
     def test_same_lead_reprice_uses_posted_price_not_original_signal_price(self):
         """Reprice compares against actual posted price, not stale signal price."""
@@ -3453,7 +3849,10 @@ class TestRepriceRaceCondition:
             "bucket": "test_posted_reprice",
             "side": "YES",
             "price": 0.07,
+            "edge": 0.08,
             "lead_hours": 24,
+            "signal_source": "ols",
+            "_execution_algo_hint": "d1_yes_lotto_limit_escalation",
         }
 
         with patch("v2.oms.get_conn", return_value=conn):
