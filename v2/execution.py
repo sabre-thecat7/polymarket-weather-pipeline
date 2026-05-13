@@ -407,28 +407,47 @@ class PassiveLimit(ExecutionAlgo):
                 "clob_response": None,
             }
 
-        if bid > 0:
-            target_price = round_to_tick(bid + DEFAULT_TICK)
-        else:
-            target_price = round_to_tick(order["price"])
-        if ask > 0 and target_price >= ask:
-            passive_ceiling = round_to_tick(ask - DEFAULT_TICK)
-            if passive_ceiling <= 0:
+        if (
+            order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME
+            and order.get("execution_stage") == v2cfg.V2_D1_YES_LOTTO_STAGE_CROSS
+        ):
+            target_price = round_to_tick(order.get("price", 0))
+            if not (target_price > 0 and target_price < v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE):
                 return {
                     "algo": self.name,
                     "target_price": 0,
                     "chunks": 0,
                     "cancelled": False,
                     "skipped": True,
-                    "skip_reason": "no_passive_price_below_ask",
+                    "skip_reason": "d1_yes_lotto_cross_price_out_of_bounds",
                     "clob_response": None,
                 }
-            target_price = min(target_price, passive_ceiling)
-        if _is_yes_lotto(order) or order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME:
-            target_price = min(
-                target_price,
-                round_to_tick(v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE - DEFAULT_TICK),
-            )
+        else:
+            if bid > 0:
+                target_price = round_to_tick(bid + DEFAULT_TICK)
+            else:
+                target_price = round_to_tick(order["price"])
+            if ask > 0 and target_price >= ask:
+                passive_ceiling = round_to_tick(ask - DEFAULT_TICK)
+                if passive_ceiling <= 0:
+                    return {
+                        "algo": self.name,
+                        "target_price": 0,
+                        "chunks": 0,
+                        "cancelled": False,
+                        "skipped": True,
+                        "skip_reason": "no_passive_price_below_ask",
+                        "clob_response": None,
+                    }
+                target_price = min(target_price, passive_ceiling)
+            if (
+                _is_yes_lotto(order)
+                or order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME
+            ):
+                target_price = min(
+                    target_price,
+                    round_to_tick(v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE - DEFAULT_TICK),
+                )
 
         size = order["size_usd"]
         token_id = order.get("clob_token_id")

@@ -636,7 +636,7 @@ class OMS:
             # H11: Only reprice if old order has a cancellable CLOB ID.
             # Orders in 'sent' state may not have clob_order_id yet (persisted on ack).
             # Without an ID, CLOB cancel is impossible — dedup blocks until ack arrives.
-            if row and self.mode == "live" and row[3] in ("sent", "acked") and row[2]:
+            if row and self.mode == "live" and row[3] in ("sent", "acked", "partial") and row[2]:
                 try:
                     existing_lead = int(row[4]) if len(row) > 4 and row[4] is not None else None
                     new_lead = int(signal.get("lead_hours"))

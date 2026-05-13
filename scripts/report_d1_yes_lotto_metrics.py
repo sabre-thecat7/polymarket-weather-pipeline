@@ -267,6 +267,23 @@ def _fill_count(
     return total
 
 
+def _filled_order_ids_from_fills(conn: sqlite3.Connection, order_ids: list[Any]) -> set[Any]:
+    if not order_ids or not _table_exists(conn, "v2_fills"):
+        return set()
+    columns = _columns(conn, "v2_fills")
+    if "order_id" not in columns:
+        return set()
+    filled_order_ids: set[Any] = set()
+    for chunk in _chunks(order_ids):
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT DISTINCT order_id FROM v2_fills WHERE order_id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        filled_order_ids.update(row["order_id"] for row in rows)
+    return filled_order_ids
+
+
 def _profit_factor(gross_profit: float, gross_loss: float) -> float | None:
     if gross_loss <= 0:
         return None
@@ -434,9 +451,17 @@ def build_report_from_conn(
         if _safe_label(order.get("execution_stage"), "").lower()
         in {"passive", "improve", "improve_1", "improve_2", "improve_3", "improve_4"}
     }
-    filled_order_ids = {
+    status_filled_order_ids = {
         order["order_key"] for order in orders if _status(order.get("status")) == "filled"
     }
+    fills_table_available = _table_exists(conn, "v2_fills") and "order_id" in _columns(
+        conn, "v2_fills"
+    )
+    filled_order_ids = (
+        _filled_order_ids_from_fills(conn, order_ids)
+        if fills_table_available
+        else status_filled_order_ids
+    )
     cancel_ages = [
         _age_seconds(
             order.get("attempt_started_at") or order.get("created_at"),

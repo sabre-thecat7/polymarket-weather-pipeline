@@ -3091,6 +3091,63 @@ class TestRepriceRaceCondition:
         assert signal["_reprice_cancel_clob_id"] == "old_clob_order_24"
         assert signal["_reprice_cancel_db_id"] == 82
 
+    def test_same_lead_partial_with_clob_id_allows_reprice(self):
+        """Partial live order with same lead and >1% price drift should enter reprice path."""
+        import sqlite3
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            """CREATE TABLE v2_orders (
+                id INTEGER PRIMARY KEY,
+                city TEXT,
+                market_date TEXT,
+                bucket TEXT,
+                side TEXT,
+                mode TEXT,
+                status TEXT,
+                price REAL,
+                clob_order_id TEXT,
+                lead_hours INTEGER
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_positions (
+                id INTEGER PRIMARY KEY,
+                order_id INTEGER,
+                status TEXT
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO v2_orders (
+                id, city, market_date, bucket, side, mode, status,
+                price, clob_order_id, lead_hours
+            ) VALUES (
+                91, 'Istanbul', '2099-02-04', 'test_partial_reprice',
+                'NO', 'live', 'partial', 0.04, 'old_partial_clob_24', 24
+            )"""
+        )
+        conn.commit()
+
+        oms = OMS(exchange=MagicMock(), mode="live")
+        signal = {
+            "city": "Istanbul",
+            "market_date": "2099-02-04",
+            "bucket": "test_partial_reprice",
+            "side": "NO",
+            "price": 0.06,
+            "lead_hours": 24,
+        }
+
+        with patch("v2.oms.get_conn", return_value=conn):
+            result = oms._is_duplicate(signal)
+
+        assert result is False
+        assert signal["_reprice_cancel_clob_id"] == "old_partial_clob_24"
+        assert signal["_reprice_cancel_db_id"] == 91
+
 
 # ── Story 9: Hash validation gate ────────────────────────────────────
 

@@ -593,6 +593,30 @@ class TestSelectAlgoYesLottoRouting:
         assert algo.name == YES_LOTTO_PASSIVE_ALGO_NAME
         assert algo.timeout_s == 900
 
+    @pytest.mark.asyncio
+    async def test_d1_yes_lotto_cross_stage_posts_order_price(self):
+        from v2 import config as v2cfg
+        from v2.execution import D1_YES_LOTTO_ESCALATION_ALGO_NAME, select_algo
+
+        order = {
+            "city": "Toronto",
+            "side": "YES",
+            "price": 0.09,
+            "size_usd": 10.0,
+            "edge": 0.08,
+            "mode": "live",
+            "clob_token_id": "TOK",
+            "bid_depth": 0,
+            "execution_algo": D1_YES_LOTTO_ESCALATION_ALGO_NAME,
+            "execution_stage": v2cfg.V2_D1_YES_LOTTO_STAGE_CROSS,
+        }
+
+        algo = select_algo(order, book_slippage=0.0)
+        result = await algo.execute(exchange=None, order=order, bid=0.08, ask=0.09)
+
+        assert result["algo"] == D1_YES_LOTTO_ESCALATION_ALGO_NAME
+        assert result["target_price"] == 0.09
+
     def test_yes_lotto_high_edge_still_passive(self, in_memory_trading_db):
         """Edge 20% — would normally be LimitWithEscalation (edge>5%), but YES lotto branch wins first."""
         from v2.execution import YES_LOTTO_PASSIVE_ALGO_NAME, PassiveLimit, select_algo
