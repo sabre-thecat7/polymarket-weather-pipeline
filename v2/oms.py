@@ -491,13 +491,23 @@ class OMS:
         current_price = max(0.0, float(current_price or 0.0))
         target_price = max(0.0, float(target_price or 0.0))
         original_remaining = max(0.0, size_usd - filled_shares * current_price)
-        try:
-            posted_shares = float(order.get("posted_shares"))
-        except (TypeError, ValueError):
-            posted_shares = 0.0
-        if posted_shares <= 0.0 or target_price <= 0.0:
+        share_anchor = 0.0
+        for key in ("posted_shares", "shares"):
+            try:
+                candidate_shares = float(order.get(key))
+            except (TypeError, ValueError):
+                candidate_shares = 0.0
+            if candidate_shares > 0.0:
+                share_anchor = candidate_shares
+                break
+        is_partial_order = (
+            str(order.get("status") or "").lower() == "partial" or filled_shares > 0.0
+        )
+        if share_anchor <= 0.0 or target_price <= 0.0:
+            if is_partial_order:
+                return 0.0
             return round(original_remaining, 2)
-        share_remaining = max(0.0, posted_shares - filled_shares) * target_price
+        share_remaining = max(0.0, share_anchor - filled_shares) * target_price
         return round(min(original_remaining, share_remaining), 2)
 
     def _load_d1_yes_lotto_deployed_for_replacement(
@@ -534,6 +544,24 @@ class OMS:
                 AND (p.status IS NULL OR p.status = 'open')
                 {exclude_clause}
             """
+            cancelled_partial_filter = f"""
+                UPPER(COALESCE(o.side, '')) = 'YES'
+                AND o.lead_hours >= 12
+                AND o.lead_hours <= 24
+                AND (
+                    COALESCE(o.execution_algo, '') IN (?, ?)
+                    OR (
+                        o.price > 0
+                        AND o.price < ?
+                        AND LOWER(COALESCE(o.signal_source, '')) IN ('ols', 'xgb')
+                        AND o.city IN ({roster_placeholders})
+                    )
+                )
+                AND o.status IN ('cancelled', 'canceled')
+                AND o.mode = 'live'
+                AND (p.status IS NULL OR p.status = 'open')
+                {exclude_clause}
+            """
             params = [
                 *algos,
                 v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE,
@@ -555,7 +583,26 @@ class OMS:
                 WHERE o.city = ? AND o.market_date = ? AND {sleeve_filter}""",
                 city_params,
             ).fetchone()[0]
-            return float(total or 0.0), float(city_total or 0.0)
+            cancelled_partial_total = conn.execute(
+                f"""SELECT COALESCE(SUM(f.shares_filled * f.fill_price), 0)
+                FROM v2_orders o
+                JOIN v2_fills f ON f.order_id = o.id
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE {cancelled_partial_filter}""",
+                params,
+            ).fetchone()[0]
+            cancelled_partial_city_total = conn.execute(
+                f"""SELECT COALESCE(SUM(f.shares_filled * f.fill_price), 0)
+                FROM v2_orders o
+                JOIN v2_fills f ON f.order_id = o.id
+                LEFT JOIN v2_positions p ON p.order_id = o.id
+                WHERE o.city = ? AND o.market_date = ? AND {cancelled_partial_filter}""",
+                city_params,
+            ).fetchone()[0]
+            return (
+                float(total or 0.0) + float(cancelled_partial_total or 0.0),
+                float(city_total or 0.0) + float(cancelled_partial_city_total or 0.0),
+            )
         except Exception:
             log.exception("Failed to load D1 YES lotto replacement budget")
             return None

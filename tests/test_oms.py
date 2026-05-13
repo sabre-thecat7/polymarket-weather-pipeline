@@ -624,6 +624,39 @@ async def test_d1_yes_lotto_revalidation_caps_remaining_usd_by_posted_shares(mon
     assert posted[0]["size_usd"] == pytest.approx(5.25)
 
 
+def test_d1_yes_lotto_remaining_usd_uses_legacy_shares_when_posted_missing():
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+
+    assert oms._d1_yes_lotto_remaining_usd(
+        {
+            "size_usd": 10.0,
+            "shares": 111.1111,
+            "status": "partial",
+        },
+        filled_shares=100.0,
+        current_price=0.04,
+        target_price=0.05,
+    ) == pytest.approx(0.56)
+
+
+def test_d1_yes_lotto_remaining_usd_fails_closed_for_partial_without_share_anchor():
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+
+    assert (
+        oms._d1_yes_lotto_remaining_usd(
+            {"size_usd": 10.0, "status": "partial"},
+            filled_shares=100.0,
+            current_price=0.04,
+            target_price=0.05,
+        )
+        == 0.0
+    )
+
+
 @pytest.mark.asyncio
 async def test_d1_yes_lotto_revalidation_cancels_stale_when_cross_not_above_posted(
     monkeypatch,
@@ -779,6 +812,92 @@ def test_d1_yes_lotto_replacement_budget_counts_retained_partial_exposure(monkey
     monkeypatch.setattr(oms, "_d1_yes_lotto_retained_exposure_usd", lambda old_order: 2.01)
 
     assert oms._d1_yes_lotto_replacement_reject_reason(order, remaining_usd=8.0) == "cancel_budget"
+
+
+def test_d1_yes_lotto_replacement_budget_counts_prior_cancelled_partial_fills(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:")
+    raw.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            status TEXT,
+            mode TEXT,
+            execution_algo TEXT,
+            signal_source TEXT,
+            lead_hours INTEGER
+        )"""
+    )
+    raw.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            cost_basis REAL,
+            mode TEXT,
+            status TEXT
+        )"""
+    )
+    raw.execute(
+        """CREATE TABLE v2_fills (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            shares_filled REAL,
+            fill_price REAL
+        )"""
+    )
+    raw.execute(
+        """INSERT INTO v2_orders (
+            id, city, market_date, bucket, side, price, size_usd, status, mode,
+            execution_algo, signal_source, lead_hours
+        ) VALUES (
+            11, 'Toronto', '2099-02-05', '21°C', 'YES', 0.08, 10.0,
+            'cancelled', 'live', 'd1_yes_lotto_limit_escalation', 'ols', 18
+        )"""
+    )
+    raw.execute(
+        """INSERT INTO v2_orders (
+            id, city, market_date, bucket, side, price, size_usd, status, mode,
+            execution_algo, signal_source, lead_hours
+        ) VALUES (
+            12, 'Toronto', '2099-02-05', '21°C', 'YES', 0.08, 8.0,
+            'acked', 'live', 'd1_yes_lotto_limit_escalation', 'ols', 18
+        )"""
+    )
+    raw.execute(
+        "INSERT INTO v2_fills (order_id, shares_filled, fill_price) VALUES (11, 25.125, 0.08)"
+    )
+    raw.commit()
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_CITIES", {"Toronto"})
+    monkeypatch.setattr(v2cfg, "live_yes_lotto_budget_for_lead", lambda lead: 10.0)
+    monkeypatch.setattr(v2cfg, "live_yes_lotto_allocation_for_city", lambda city: 1.0)
+    oms = OMS(mode="live")
+
+    reason = oms._d1_yes_lotto_replacement_reject_reason(
+        {"id": 12, "city": "Toronto", "market_date": "2099-02-05", "lead_hours": 18},
+        remaining_usd=8.0,
+    )
+    raw.close()
+
+    assert reason == "cancel_budget"
 
 
 @pytest.mark.asyncio
