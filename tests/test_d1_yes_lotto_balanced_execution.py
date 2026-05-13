@@ -160,3 +160,16 @@ def test_final_cross_blocks_weak_edge():
 
     assert decision.action == "cancel"
     assert decision.terminal_reason == "cancel_edge_gone"
+
+
+def test_final_cross_blocks_exact_edge_floor():
+    ask = 0.09
+    min_edge = 0.015
+    decision = final_cross_decision(
+        ask=ask,
+        model_prob=ask + taker_fee(ask) + min_edge,
+        min_edge=min_edge,
+    )
+
+    assert decision.action == "cancel"
+    assert decision.terminal_reason == "cancel_edge_gone"

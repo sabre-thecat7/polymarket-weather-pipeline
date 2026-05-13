@@ -92,6 +92,6 @@ def final_cross_decision(
     ask = round(ask, 2)
     if ask >= LOTTO_PRICE_CEILING:
         return D1YesLottoDecision("cancel", None, "cancel_price_not_lotto", None)
-    if all_in_edge(model_prob=model_prob, price=ask) < min_edge:
+    if all_in_edge(model_prob=model_prob, price=ask) <= min_edge + EDGE_EPSILON:
         return D1YesLottoDecision("cancel", None, "cancel_edge_gone", None)
     return D1YesLottoDecision("cross", ask, None, "cross")
