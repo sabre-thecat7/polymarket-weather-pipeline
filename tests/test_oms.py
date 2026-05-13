@@ -96,6 +96,32 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
             "Toronto",
             "2026-05-13",
             "19°C",
+            "YES",
+            0.05,
+            5.0,
+            0.08,
+            "sent",
+            "live",
+            "passive_limit_yes_lotto",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-13",
+            "20°C",
+            "YES",
+            0.05,
+            5.0,
+            0.08,
+            "partial",
+            "live",
+            "d1_yes_lotto_limit_escalation",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-13",
+            "21°C",
             "NO",
             0.05,
             5.0,
@@ -108,7 +134,7 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
         (
             "Toronto",
             "2026-05-13",
-            "20°C",
+            "22°C",
             "YES",
             0.12,
             5.0,
@@ -121,7 +147,33 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
         (
             "Toronto",
             "2026-05-13",
-            "21°C",
+            "23°C",
+            "YES",
+            0.0,
+            5.0,
+            0.08,
+            "acked",
+            "live",
+            "d1_yes_lotto_limit_escalation",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-13",
+            "24°C",
+            "YES",
+            0.05,
+            5.0,
+            0.08,
+            "acked",
+            "live",
+            "passive_limit",
+            18,
+        ),
+        (
+            "Toronto",
+            "2026-05-13",
+            "25°C",
             "YES",
             0.05,
             5.0,
@@ -134,7 +186,7 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
         (
             "Toronto",
             "2026-05-13",
-            "22°C",
+            "26°C",
             "YES",
             0.05,
             5.0,
@@ -147,7 +199,7 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
         (
             "Toronto",
             "2026-05-14",
-            "23°C",
+            "27°C",
             "YES",
             0.05,
             5.0,
@@ -170,9 +222,15 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
 
     orders = oms._get_open_d1_yes_lotto_orders()
 
-    assert len(orders) == 1
-    assert orders[0]["bucket"] == "18°C"
-    assert orders[0]["execution_stage"] == "passive"
+    orders_by_bucket = {order["bucket"]: order for order in orders}
+    assert set(orders_by_bucket) == {"18°C", "19°C", "20°C"}
+    assert orders_by_bucket["18°C"]["status"] == "acked"
+    assert orders_by_bucket["18°C"]["execution_algo"] == "d1_yes_lotto_limit_escalation"
+    assert orders_by_bucket["19°C"]["status"] == "sent"
+    assert orders_by_bucket["19°C"]["execution_algo"] == "passive_limit_yes_lotto"
+    assert orders_by_bucket["20°C"]["status"] == "partial"
+    assert orders_by_bucket["20°C"]["execution_algo"] == "d1_yes_lotto_limit_escalation"
+    assert {order["execution_stage"] for order in orders} == {"passive"}
 
     raw.close()
 
