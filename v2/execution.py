@@ -361,56 +361,13 @@ class PassiveLimit(ExecutionAlgo):
         self.name = name_override or self._DEFAULT_NAME
 
     async def execute(self, exchange, order, bid, ask, book_depth=0):
-        # YES lotto per-city cap pre-check (spec 2026-04-27).
-        # Only fires when this PassiveLimit was instantiated with the YES lotto
-        # name override — default-named instances bypass the check entirely.
-        if self.name == YES_LOTTO_PASSIVE_ALGO_NAME:
-            city = order.get("city", "")
-            mode = order.get("mode", "live")
-            open_count = _yes_lotto_open_count_for_city(city, mode)
-            if open_count >= YES_LOTTO_PER_CITY_CAP:
-                log.warning(
-                    "ALGO %s: skipping %s — %d open YES lotto already (cap=%d)",
-                    self.name,
-                    city,
-                    open_count,
-                    YES_LOTTO_PER_CITY_CAP,
-                )
-                return {
-                    "algo": self.name,
-                    "target_price": 0,
-                    "chunks": 0,
-                    "cancelled": False,
-                    "skipped": True,
-                    "skip_reason": "yes_lotto_per_city_cap",
-                    "clob_response": None,
-                }
-
-        # Check bid-side queue depth — if too deep, fill probability is too low
         bid_depth = order.get("bid_depth", 0)
-        if bid_depth > PASSIVE_MAX_QUEUE_USD:
-            log.info(
-                "ALGO %s: skipping %s %s — bid queue $%.0f > $%d max (low fill probability)",
-                self.name,
-                order.get("city"),
-                order.get("bucket"),
-                bid_depth,
-                PASSIVE_MAX_QUEUE_USD,
-            )
-            return {
-                "algo": self.name,
-                "target_price": 0,
-                "chunks": 0,
-                "cancelled": False,
-                "skipped": True,
-                "skip_reason": f"bid_queue_depth ${bid_depth:.0f} > ${PASSIVE_MAX_QUEUE_USD}",
-                "clob_response": None,
-            }
-
-        if (
+        is_d1_yes_lotto_cross = (
             order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME
             and order.get("execution_stage") == v2cfg.V2_D1_YES_LOTTO_STAGE_CROSS
-        ):
+        )
+
+        if is_d1_yes_lotto_cross:
             target_price = round_to_tick(order.get("price", 0))
             if not (target_price > 0 and target_price < v2cfg.V2_D1_YES_LOTTO_MAX_ENTRY_PRICE):
                 return {
@@ -423,6 +380,51 @@ class PassiveLimit(ExecutionAlgo):
                     "clob_response": None,
                 }
         else:
+            # YES lotto per-city cap pre-check (spec 2026-04-27).
+            # Only fires when this PassiveLimit was instantiated with the YES lotto
+            # name override — default-named instances bypass the check entirely.
+            if self.name == YES_LOTTO_PASSIVE_ALGO_NAME:
+                city = order.get("city", "")
+                mode = order.get("mode", "live")
+                open_count = _yes_lotto_open_count_for_city(city, mode)
+                if open_count >= YES_LOTTO_PER_CITY_CAP:
+                    log.warning(
+                        "ALGO %s: skipping %s — %d open YES lotto already (cap=%d)",
+                        self.name,
+                        city,
+                        open_count,
+                        YES_LOTTO_PER_CITY_CAP,
+                    )
+                    return {
+                        "algo": self.name,
+                        "target_price": 0,
+                        "chunks": 0,
+                        "cancelled": False,
+                        "skipped": True,
+                        "skip_reason": "yes_lotto_per_city_cap",
+                        "clob_response": None,
+                    }
+
+            # Check bid-side queue depth — if too deep, fill probability is too low
+            if bid_depth > PASSIVE_MAX_QUEUE_USD:
+                log.info(
+                    "ALGO %s: skipping %s %s — bid queue $%.0f > $%d max (low fill probability)",
+                    self.name,
+                    order.get("city"),
+                    order.get("bucket"),
+                    bid_depth,
+                    PASSIVE_MAX_QUEUE_USD,
+                )
+                return {
+                    "algo": self.name,
+                    "target_price": 0,
+                    "chunks": 0,
+                    "cancelled": False,
+                    "skipped": True,
+                    "skip_reason": f"bid_queue_depth ${bid_depth:.0f} > ${PASSIVE_MAX_QUEUE_USD}",
+                    "clob_response": None,
+                }
+
             if bid > 0:
                 target_price = round_to_tick(bid + DEFAULT_TICK)
             else:
