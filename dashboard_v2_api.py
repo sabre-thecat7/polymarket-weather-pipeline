@@ -2880,10 +2880,16 @@ def _empty_d1_yes_lotto_payload(mode: str, hours: int) -> dict:
             "cap_used_usd": 0.0,
             "cap_usage_pct": 0.0,
             "cap_usage_source": "v2_orders.size_usd",
+            "cross_fill_count": 0,
+            "passive_fill_count": 0,
+            "cancelled_unfilled_count": 0,
+            "avg_cancel_age_s": None,
         },
         "by_city": [],
         "by_source": [],
         "reject_reasons": [],
+        "terminal_reasons": [],
+        "execution_stages": [],
     }
 
 
