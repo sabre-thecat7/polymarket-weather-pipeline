@@ -308,6 +308,29 @@ def test_oms_applies_d0_xgb_proxy_source_size_downgrade():
     )
 
 
+def test_oms_applies_d0_xgb_min_post_notional_after_risk_sizing():
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    signal = d0_signal(side="YES", price=0.03, edge=0.08)
+
+    size = oms._apply_d0_xgb_live_min_post_notional(signal, 1.0)
+
+    assert size == pytest.approx(v2cfg.V2_D0_XGB_MIN_POST_NOTIONAL_USD)
+    rounded_price, shares, _ = oms._calculate_order_size_metrics(signal["price"], size, 5)
+    assert round(rounded_price * shares, 4) > 1.0
+
+
+def test_oms_d0_xgb_min_post_notional_leaves_larger_size_unchanged():
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+
+    size = oms._apply_d0_xgb_live_min_post_notional(d0_signal(side="NO"), 10.0)
+
+    assert size == pytest.approx(10.0)
+
+
 def test_oms_tags_live_d0_xgb_order_for_dashboard(monkeypatch):
     import asyncio
 

@@ -408,6 +408,11 @@ V2_D0_XGB_YES_EXPENSIVE_MAX_SIZE_USD = _env_float_strict(
     25.0,
     min_value=1.0,
 )
+V2_D0_XGB_MIN_POST_NOTIONAL_USD = _env_float_strict(
+    "V2_D0_XGB_MIN_POST_NOTIONAL_USD",
+    1.05,
+    min_value=1.0,
+)
 V2_D0_XGB_MIN_EDGE = _env_float_strict("V2_D0_XGB_MIN_EDGE", 0.05)
 V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN = _env_float_strict(
     "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN",

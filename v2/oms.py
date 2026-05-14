@@ -471,6 +471,20 @@ class OMS:
             capped *= v2cfg.V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER
         return round(capped, 2)
 
+    def _apply_d0_xgb_live_min_post_notional(self, signal: dict, size: float) -> float:
+        """Keep D0 XGB live posts above the CLOB marketable BUY notional floor."""
+        if self.mode != "live":
+            return size
+        if str(signal.get("order_action", "BUY") or "BUY").upper() != "BUY":
+            return size
+        if not self._is_d0_xgb_running_max_signal(signal):
+            return size
+
+        size = float(size or 0.0)
+        if size <= 0:
+            return round(size, 2)
+        return round(max(size, v2cfg.V2_D0_XGB_MIN_POST_NOTIONAL_USD), 2)
+
     def _is_d1_yes_lotto_signal(self, signal: dict) -> bool:
         """Return True when a signal is eligible for the D1 YES lotto sleeve."""
         return (
@@ -1636,6 +1650,8 @@ class OMS:
 
             # Apply size adjustment from risk gate (e.g., spread sizing)
             size = round(size * size_mult, 2)
+
+        size = self._apply_d0_xgb_live_min_post_notional(signal, size)
 
         min_order_shares = self._resolve_min_order_shares(signal)
         rounded_price, shares, min_size_usd = self._calculate_order_size_metrics(
