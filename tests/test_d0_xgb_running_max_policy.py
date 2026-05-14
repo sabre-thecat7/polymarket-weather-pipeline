@@ -769,12 +769,13 @@ def test_get_open_d0_xgb_orders_works_on_fresh_schema(tmp_path):
     conn.execute(
         """INSERT INTO v2_orders (
                ts, city, market_date, bucket, side, price, size_usd, shares,
-               edge, signal_source, status, condition_id, clob_token_id,
-               lead_hours, local_hour, hours_to_peak, mode, execution_algo,
-               model_prob, observed_max_source, observed_max_age_min,
-               created_at, updated_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           edge, signal_source, status, condition_id, clob_token_id,
+           lead_hours, local_hour, hours_to_peak, mode, execution_algo,
+           model_prob, observed_max_source, observed_max_age_min,
+           parent_order_id, root_signal_id, model_variant,
+           created_at, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             "2026-05-13T12:00:00+00:00",
             "NYC",
@@ -797,6 +798,9 @@ def test_get_open_d0_xgb_orders_works_on_fresh_schema(tmp_path):
             0.20,
             "metar",
             12.0,
+            10,
+            9001,
+            "xgb_base",
             "2026-05-13T12:00:00+00:00",
             "2026-05-13T12:00:00+00:00",
         ),
@@ -812,6 +816,66 @@ def test_get_open_d0_xgb_orders_works_on_fresh_schema(tmp_path):
     assert len(orders) == 1
     assert orders[0]["model_prob"] == pytest.approx(0.20)
     assert orders[0]["observed_max_source"] == "metar"
+    assert orders[0]["parent_order_id"] == 10
+    assert orders[0]["root_signal_id"] == 9001
+    assert orders[0]["model_variant"] == "xgb_base"
+
+
+def test_insert_order_persists_replacement_lineage(tmp_path):
+    import sqlite3
+
+    from v2.oms import OMS, OrderState
+
+    db_path = tmp_path / "d0_xgb_lineage_insert.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    oms = object.__new__(OMS)
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        oms._ensure_tables()
+        order_id = oms._insert_order(
+            {
+                "signal_id": 9002,
+                "parent_order_id": 10,
+                "root_signal_id": 9001,
+                "model_variant": "xgb_base",
+                "city": "NYC",
+                "market_date": "2026-05-13",
+                "bucket": "70-71",
+                "side": "NO",
+                "price": 0.27,
+                "size_usd": 25.0,
+                "shares": 92.59,
+                "edge": -0.08,
+                "signal_source": "xgb",
+                "status": OrderState.NEW.value,
+                "condition_id": "cond",
+                "clob_token_id": "token",
+                "lead_hours": 0,
+                "local_hour": 15,
+                "hours_to_peak": 1.0,
+                "mode": "live",
+                "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+                "created_at": "2026-05-13T12:00:00+00:00",
+                "updated_at": "2026-05-13T12:00:00+00:00",
+            }
+        )
+
+        conn = _conn()
+        row = conn.execute(
+            "SELECT parent_order_id, root_signal_id, model_variant FROM v2_orders WHERE id = ?",
+            (order_id,),
+        ).fetchone()
+        conn.close()
+
+    assert dict(row) == {
+        "parent_order_id": 10,
+        "root_signal_id": 9001,
+        "model_variant": "xgb_base",
+    }
 
 
 def test_oms_migrates_legacy_d0_xgb_order_metadata_columns(tmp_path):
@@ -835,6 +899,9 @@ def test_oms_migrates_legacy_d0_xgb_order_metadata_columns(tmp_path):
         "    model_prob REAL,\n",
         "    observed_max_source TEXT,\n",
         "    observed_max_age_min REAL,\n",
+        "    parent_order_id INTEGER,\n",
+        "    root_signal_id INTEGER,\n",
+        "    model_variant TEXT,\n",
     ):
         legacy_schema = legacy_schema.replace(line, "")
 
@@ -891,6 +958,9 @@ def test_oms_migrates_legacy_d0_xgb_order_metadata_columns(tmp_path):
         "model_prob",
         "observed_max_source",
         "observed_max_age_min",
+        "parent_order_id",
+        "root_signal_id",
+        "model_variant",
     } <= columns
     assert len(orders) == 1
     assert orders[0]["model_prob"] is None
@@ -1139,6 +1209,9 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
         "edge": -0.08,
         "signal_source": "xgb",
         "variant": "xgb_base",
+        "signal_id": 9002,
+        "root_signal_id": 9001,
+        "model_variant": "xgb_base",
         "lead_hours": 0,
         "condition_id": "cond",
         "clob_token_id": "token",
@@ -1164,6 +1237,10 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
     assert replacement["size_usd"] == 25.0
     assert replacement["signal_source"] == "xgb"
     assert replacement["variant"] == "xgb_base"
+    assert replacement["signal_id"] == 9002
+    assert replacement["parent_order_id"] == 10
+    assert replacement["root_signal_id"] == 9001
+    assert replacement["model_variant"] == "xgb_base"
     assert replacement["model_prob"] == 0.25
     assert replacement["_repost_count"] == 2
     assert replacement["_execution_stage"] == "improve_2"

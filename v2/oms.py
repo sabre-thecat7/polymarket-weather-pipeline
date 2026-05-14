@@ -88,6 +88,9 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
     signal_id INTEGER,
+    parent_order_id INTEGER,
+    root_signal_id INTEGER,
+    model_variant TEXT,
     city TEXT NOT NULL,
     market_date TEXT NOT NULL,
     bucket TEXT NOT NULL,
@@ -1309,6 +1312,9 @@ class OMS:
             audit_price = 0.0
         return {
             "signal_id": signal.get("signal_id"),
+            "parent_order_id": signal.get("parent_order_id"),
+            "root_signal_id": signal.get("root_signal_id"),
+            "model_variant": signal.get("model_variant") or signal.get("variant"),
             "city": signal.get("city", ""),
             "market_date": signal.get("market_date", ""),
             "bucket": signal.get("bucket", ""),
@@ -1420,6 +1426,9 @@ class OMS:
                 ("model_prob", "REAL"),
                 ("observed_max_source", "TEXT"),
                 ("observed_max_age_min", "REAL"),
+                ("parent_order_id", "INTEGER"),
+                ("root_signal_id", "INTEGER"),
+                ("model_variant", "TEXT"),
             ):
                 try:
                     conn.execute(f"ALTER TABLE v2_orders ADD COLUMN {column_name} {column_sql}")
@@ -1774,6 +1783,9 @@ class OMS:
         # Create order in NEW state
         order = {
             "signal_id": signal.get("signal_id"),
+            "parent_order_id": signal.get("parent_order_id"),
+            "root_signal_id": signal.get("root_signal_id"),
+            "model_variant": signal.get("model_variant") or signal.get("variant"),
             "city": signal["city"],
             "market_date": signal["market_date"],
             "bucket": signal["bucket"],
@@ -2064,17 +2076,21 @@ class OMS:
 
             cur = conn.execute(
                 f"""{insert_verb} INTO v2_orders
-                (ts, signal_id, city, market_date, bucket, side, price, size_usd,
+                (ts, signal_id, parent_order_id, root_signal_id, model_variant,
+                 city, market_date, bucket, side, price, size_usd,
                  shares, edge, signal_source, status, condition_id, clob_token_id,
                  lead_hours, local_hour, hours_to_peak, mode, order_action,
                  source_position_id, exit_reason, reject_reason, execution_algo, latency_ms,
                  attempt_started_at, repost_count, execution_stage, terminal_reason,
                  model_prob, observed_max_source, observed_max_age_min,
                  created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
+                    order.get("parent_order_id"),
+                    order.get("root_signal_id"),
+                    order.get("model_variant"),
                     order["city"],
                     order["market_date"],
                     order["bucket"],
@@ -3065,6 +3081,12 @@ class OMS:
         observed_max_source = order.get("observed_max_source")
         observed_max_age_min = order.get("observed_max_age_min")
         replacement = {
+            "signal_id": order.get("signal_id"),
+            "parent_order_id": order.get("id"),
+            "root_signal_id": order.get("root_signal_id")
+            or order.get("signal_id")
+            or order.get("id"),
+            "model_variant": order.get("model_variant") or order.get("variant") or "xgb_base",
             "city": order["city"],
             "market_date": order["market_date"],
             "bucket": order["bucket"],
@@ -3073,7 +3095,7 @@ class OMS:
             "size_usd": round(float(remaining_usd), 2),
             "edge": float(current_edge),
             "signal_source": "xgb",
-            "variant": order.get("variant") or "xgb_base",
+            "variant": order.get("model_variant") or order.get("variant") or "xgb_base",
             "lead_hours": order.get("lead_hours"),
             "order_action": "BUY",
             "condition_id": order.get("condition_id"),
@@ -3637,7 +3659,8 @@ class OMS:
         try:
             conn.execute("PRAGMA busy_timeout=5000")
             rows = conn.execute(
-                """SELECT id, city, market_date, bucket, side, price, edge,
+                """SELECT id, signal_id, parent_order_id, root_signal_id, model_variant,
+                          city, market_date, bucket, side, price, edge,
                           clob_order_id, status, created_at, updated_at, lead_hours,
                           size_usd, shares, posted_price, posted_shares,
                           execution_algo, signal_source, condition_id, clob_token_id,
@@ -3653,32 +3676,36 @@ class OMS:
             return [
                 {
                     "id": r[0],
-                    "city": r[1],
-                    "market_date": r[2],
-                    "bucket": r[3],
-                    "side": r[4],
-                    "price": r[5],
-                    "edge": r[6],
-                    "clob_order_id": r[7],
-                    "status": r[8],
-                    "created_at": r[9],
-                    "updated_at": r[10],
-                    "lead_hours": r[11],
-                    "size_usd": r[12],
-                    "shares": r[13],
-                    "posted_price": r[14],
-                    "posted_shares": r[15],
-                    "execution_algo": r[16],
-                    "signal_source": r[17],
-                    "condition_id": r[18],
-                    "clob_token_id": r[19],
-                    "attempt_started_at": r[20] or r[9],
-                    "repost_count": int(r[21] or 0),
-                    "execution_stage": r[22],
-                    "model_prob": r[23],
-                    "observed_max_source": r[24],
-                    "observed_max_age_min": r[25],
-                    "order_hash": r[26],
+                    "signal_id": r[1],
+                    "parent_order_id": r[2],
+                    "root_signal_id": r[3],
+                    "model_variant": r[4],
+                    "city": r[5],
+                    "market_date": r[6],
+                    "bucket": r[7],
+                    "side": r[8],
+                    "price": r[9],
+                    "edge": r[10],
+                    "clob_order_id": r[11],
+                    "status": r[12],
+                    "created_at": r[13],
+                    "updated_at": r[14],
+                    "lead_hours": r[15],
+                    "size_usd": r[16],
+                    "shares": r[17],
+                    "posted_price": r[18],
+                    "posted_shares": r[19],
+                    "execution_algo": r[20],
+                    "signal_source": r[21],
+                    "condition_id": r[22],
+                    "clob_token_id": r[23],
+                    "attempt_started_at": r[24] or r[13],
+                    "repost_count": int(r[25] or 0),
+                    "execution_stage": r[26],
+                    "model_prob": r[27],
+                    "observed_max_source": r[28],
+                    "observed_max_age_min": r[29],
+                    "order_hash": r[30],
                 }
                 for r in rows
             ]
