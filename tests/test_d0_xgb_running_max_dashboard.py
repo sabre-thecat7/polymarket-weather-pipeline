@@ -1,5 +1,9 @@
 import asyncio
+import re
+import shutil
 import sqlite3
+import subprocess
+import textwrap
 from unittest.mock import MagicMock, patch
 
 import dashboard_v2_api
@@ -377,3 +381,61 @@ def test_static_dashboard_knows_d0_xgb_strategy():
     assert "Dup Blocks" in html
     assert "Opp Blocks" in html
     assert "Ghost Rate" in html
+
+
+def test_static_dashboard_d0_xgb_updater_is_null_safe():
+    html = open("static/dashboard.html").read()
+    function_match = re.search(
+        r"function updateD0XgbRunningMaxMetrics\(payload\) \{.*?\n    \}",
+        html,
+        re.DOTALL,
+    )
+    assert function_match is not None
+
+    node = shutil.which("node")
+    if node is None:
+        assert "const summary = payload?.summary || {};" in html
+        assert "summary.mode || currentMode" in html
+        assert "summary.hours || 24" in html
+        return
+
+    script = textwrap.dedent(
+        f"""
+        const elements = {{}};
+        global.currentMode = 'live';
+        global.fmt = (value) => value.toFixed(2);
+        global.pnlClass = () => 'flat';
+        global.document = {{
+          getElementById(id) {{
+            if (!elements[id]) elements[id] = {{ textContent: '', className: '', title: '' }};
+            return elements[id];
+          }}
+        }};
+
+        {function_match.group(0)}
+
+        updateD0XgbRunningMaxMetrics(null);
+
+        const expected = {{
+          'd0-xgb-orders': 0,
+          'd0-xgb-working': 0,
+          'd0-xgb-hash-only': 0,
+          'd0-xgb-confirmed': 0,
+          'd0-xgb-dup-blocks': 0,
+          'd0-xgb-opp-blocks': 0,
+          'd0-xgb-ghost-rate': '0%',
+          'd0-xgb-pf': 'n/a',
+          'd0-xgb-source-age': 'n/a',
+          'd0-xgb-stale': 0,
+          'd0-xgb-pnl': '0.00',
+          'd0-xgb-meta': 'live | 24h | ghost 0% | confirmed 0%'
+        }};
+
+        for (const [id, value] of Object.entries(expected)) {{
+          if (elements[id].textContent !== value) {{
+            throw new Error(`${{id}} expected ${{value}} got ${{elements[id].textContent}}`);
+          }}
+        }}
+        """
+    )
+    subprocess.run([node, "-e", script], check=True, text=True)

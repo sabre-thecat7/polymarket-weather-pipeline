@@ -619,6 +619,54 @@ def test_report_counts_d0_xgb_order_health_and_ghost_blocks():
                 0,
                 None,
             ),
+            (
+                5,
+                "2026-05-13T12:05:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "YES",
+                0.27,
+                25,
+                93,
+                0.06,
+                "xgb",
+                "filled",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "cross",
+                "filled",
+                None,
+                "clob-terminal",
+                "0xterminal",
+                0,
+                None,
+            ),
+            (
+                6,
+                "2026-05-11T12:00:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "YES",
+                0.28,
+                25,
+                89,
+                0.05,
+                "xgb",
+                "sent",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                None,
+                None,
+                "",
+                "0xout-of-window",
+                0,
+                None,
+            ),
         ],
     )
     conn.commit()
@@ -626,6 +674,7 @@ def test_report_counts_d0_xgb_order_health_and_ghost_blocks():
     report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-13T13:00:00+00:00")
     summary = report["summary"]
 
+    assert summary["order_count"] == 5
     assert summary["working_count"] == 2
     assert summary["hash_only_working_count"] == 1
     assert summary["sent_without_clob_id_count"] == 1

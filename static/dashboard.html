@@ -931,7 +931,7 @@
     }
 
     function updateD0XgbRunningMaxMetrics(payload) {
-        const summary = payload.summary || {};
+        const summary = payload?.summary || {};
         const pf = summary.profit_factor == null ? 'n/a' : Number(summary.profit_factor).toFixed(2);
         const pnl = Number(summary.realized_pnl || 0);
         const sourceAge = summary.source_age_p95_min;
@@ -954,7 +954,7 @@
         pnlEl.className = `text-slate-100 font-mono text-base ${pnlClass(pnl)}`;
 
         document.getElementById('d0-xgb-meta').textContent =
-            `${payload.summary?.mode || currentMode} | ${payload.summary?.hours || 24}h | ghost ${Math.round(ghostRate * 100)}% | confirmed ${Math.round(confirmedRate * 100)}%`;
+            `${summary.mode || currentMode} | ${summary.hours || 24}h | ghost ${Math.round(ghostRate * 100)}% | confirmed ${Math.round(confirmedRate * 100)}%`;
     }
 
     async function loadD0XgbRunningMaxMetrics() {
