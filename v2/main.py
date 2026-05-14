@@ -1159,6 +1159,12 @@ async def main(
                 name="order_reval_d1_yes_lotto",
             )
         )
+        tasks.append(
+            asyncio.create_task(
+                oms.d0_xgb_revalidation_loop(),
+                name="order_reval_d0_xgb",
+            )
+        )
     if dry_oms:
         tasks.append(asyncio.create_task(dry_oms.order_revalidation_loop(), name="order_reval_dry"))
 
@@ -1243,6 +1249,7 @@ async def main(
     task_factories["order_reval"] = lambda: oms.order_revalidation_loop()
     if trade_mode == "live":
         task_factories["order_reval_d1_yes_lotto"] = lambda: oms.d1_yes_lotto_revalidation_loop()
+        task_factories["order_reval_d0_xgb"] = lambda: oms.d0_xgb_revalidation_loop()
     if dry_oms:
         task_factories["order_reval_dry"] = lambda: dry_oms.order_revalidation_loop()
     if dry_pos_mgr:

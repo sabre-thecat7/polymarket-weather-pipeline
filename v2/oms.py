@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     repost_count INTEGER DEFAULT 0,
     execution_stage TEXT,
     terminal_reason TEXT,
+    observed_max_source TEXT,
+    observed_max_age_min REAL,
     simulated_fill_price REAL,
     order_hash TEXT,
     posted_price REAL,
@@ -480,30 +482,37 @@ class OMS:
         city: str,
         market_date: str,
         side: str,
+        exclude_order_id: int | None = None,
     ) -> tuple[float, float, float]:
         """Return D0 XGB deployed total, city-day, and side live notional."""
         conn = get_conn("trading")
         try:
             conn.execute("PRAGMA busy_timeout=5000")
+            exclude_clause = "AND id != ?" if exclude_order_id is not None else ""
             base = """
                 mode = 'live'
                 AND COALESCE(order_action, 'BUY') = 'BUY'
                 AND execution_algo = ?
                 AND status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                {exclude_clause}
             """
+            base = base.format(exclude_clause=exclude_clause)
+            base_params = [v2cfg.V2_D0_XGB_ALGO_NAME]
+            if exclude_order_id is not None:
+                base_params.append(int(exclude_order_id))
             total = conn.execute(
                 f"SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders WHERE {base}",
-                [v2cfg.V2_D0_XGB_ALGO_NAME],
+                base_params,
             ).fetchone()[0]
             city_total = conn.execute(
                 f"""SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
                     WHERE city = ? AND market_date = ? AND {base}""",
-                [city, market_date, v2cfg.V2_D0_XGB_ALGO_NAME],
+                [city, market_date, *base_params],
             ).fetchone()[0]
             side_total = conn.execute(
                 f"""SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
                     WHERE UPPER(side) = ? AND {base}""",
-                [str(side or "").upper(), v2cfg.V2_D0_XGB_ALGO_NAME],
+                [str(side or "").upper(), *base_params],
             ).fetchone()[0]
             return float(total or 0.0), float(city_total or 0.0), float(side_total or 0.0)
         finally:
@@ -515,10 +524,15 @@ class OMS:
             return None
 
         side = str(signal.get("side") or "").upper()
+        try:
+            exclude_order_id = int(signal.get("_reprice_cancel_db_id"))
+        except (TypeError, ValueError):
+            exclude_order_id = None
         total, city_total, side_total = self._load_d0_xgb_deployed(
             city=str(signal.get("city") or ""),
             market_date=str(signal.get("market_date") or ""),
             side=side,
+            exclude_order_id=exclude_order_id,
         )
         size = max(0.0, float(next_size_usd or 0.0))
         if total + size > v2cfg.V2_D0_XGB_LIVE_BUDGET_USD + 1e-9:
@@ -529,6 +543,67 @@ class OMS:
         side_cap = v2cfg.V2_D0_XGB_NO_BUDGET_USD if side == "NO" else v2cfg.V2_D0_XGB_YES_BUDGET_USD
         if side_total + size > side_cap + 1e-9:
             return v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+        return None
+
+    def _d0_xgb_remaining_usd(
+        self,
+        order: dict,
+        *,
+        filled_shares: float,
+        current_price: float,
+        target_price: float,
+    ) -> float:
+        """Return residual D0 XGB notional, capped by posted shares when available."""
+        size_usd = float(order.get("size_usd") or 0.0)
+        filled_shares = max(0.0, float(filled_shares or 0.0))
+        current_price = max(0.0, float(current_price or 0.0))
+        target_price = max(0.0, float(target_price or 0.0))
+        original_remaining = max(0.0, size_usd - filled_shares * current_price)
+
+        share_anchor = 0.0
+        for key in ("posted_shares", "shares"):
+            try:
+                candidate_shares = float(order.get(key))
+            except (TypeError, ValueError):
+                candidate_shares = 0.0
+            if candidate_shares > 0.0:
+                share_anchor = candidate_shares
+                break
+
+        is_partial_order = (
+            str(order.get("status") or "").lower() == "partial" or filled_shares > 0.0
+        )
+        if share_anchor <= 0.0 or target_price <= 0.0:
+            if is_partial_order:
+                return 0.0
+            return round(original_remaining, 2)
+        share_remaining = max(0.0, share_anchor - filled_shares) * target_price
+        return round(min(original_remaining, share_remaining), 2)
+
+    def _d0_xgb_retained_edge_floor(self, side: str, current_price: float) -> float:
+        """Return retained-edge floor for D0 XGB side and price tier."""
+        normalized_side = str(side or "").upper()
+        if normalized_side == "YES":
+            return v2cfg.V2_D0_XGB_YES_RETAINED_EDGE_MIN
+        tier = v2cfg.d0_xgb_price_tier(current_price)
+        if tier == "expensive":
+            return v2cfg.V2_D0_XGB_NO_EXPENSIVE_RETAINED_EDGE_MIN
+        return v2cfg.V2_D0_XGB_NO_RETAINED_EDGE_MIN
+
+    def _d0_xgb_policy_edge(self, *, side: str, raw_edge: float | None) -> float | None:
+        """Normalize current-edge context to the D0 live policy sign convention."""
+        try:
+            edge = float(raw_edge)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(edge):
+            return None
+
+        normalized_side = str(side or "").upper()
+        if normalized_side == "YES":
+            return abs(edge)
+        if normalized_side == "NO":
+            return -abs(edge)
         return None
 
     def _d1_yes_lotto_implied_model_prob(self, signal: dict) -> float | None:
@@ -969,11 +1044,17 @@ class OMS:
                 and str(signal.get("side") or "").upper() == "YES"
                 and v2cfg.is_d1_yes_lotto_live_lead_hours(signal.get("lead_hours"))
             )
+            is_d0_xgb_replacement = str(
+                signal.get("_execution_algo_hint") or ""
+            ) == v2cfg.V2_D0_XGB_ALGO_NAME and v2cfg.is_d0_xgb_live_lead_hours(
+                signal.get("lead_hours")
+            )
             reprice_status = None
             if row:
                 reprice_status = row[3]
             is_repriceable_status = reprice_status in ("sent", "acked") or (
-                reprice_status == "partial" and is_d1_yes_lotto_replacement
+                reprice_status == "partial"
+                and (is_d1_yes_lotto_replacement or is_d0_xgb_replacement)
             )
             if row and self.mode == "live" and is_repriceable_status and row[2]:
                 try:
@@ -1104,6 +1185,8 @@ class OMS:
             "repost_count": int(signal.get("_repost_count") or 0),
             "execution_stage": signal.get("_execution_stage"),
             "terminal_reason": signal.get("_terminal_reason") or reject_reason,
+            "observed_max_source": signal.get("observed_max_source"),
+            "observed_max_age_min": signal.get("observed_max_age_min"),
             "created_at": now,
             "updated_at": now,
         }
@@ -1187,6 +1270,8 @@ class OMS:
                 ("repost_count", "INTEGER DEFAULT 0"),
                 ("execution_stage", "TEXT"),
                 ("terminal_reason", "TEXT"),
+                ("observed_max_source", "TEXT"),
+                ("observed_max_age_min", "REAL"),
             ):
                 try:
                     conn.execute(f"ALTER TABLE v2_orders ADD COLUMN {column_name} {column_sql}")
@@ -1559,6 +1644,8 @@ class OMS:
             "repost_count": int(signal.get("_repost_count") or 0),
             "execution_stage": execution_stage,
             "terminal_reason": signal.get("_terminal_reason"),
+            "observed_max_source": signal.get("observed_max_source"),
+            "observed_max_age_min": signal.get("observed_max_age_min"),
             "created_at": now,
             "updated_at": now,
         }
@@ -1827,8 +1914,9 @@ class OMS:
                  lead_hours, local_hour, hours_to_peak, mode, order_action,
                  source_position_id, exit_reason, reject_reason, execution_algo, latency_ms,
                  attempt_started_at, repost_count, execution_stage, terminal_reason,
+                 observed_max_source, observed_max_age_min,
                  created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -1858,6 +1946,8 @@ class OMS:
                     order.get("repost_count", 0),
                     order.get("execution_stage"),
                     order.get("terminal_reason"),
+                    order.get("observed_max_source"),
+                    order.get("observed_max_age_min"),
                     order["created_at"],
                     order["updated_at"],
                 ],
@@ -2746,6 +2836,50 @@ class OMS:
             "d1_yes_lotto_limit_escalation",
         )
 
+    def _is_live_d0_xgb_order(self, order: dict) -> bool:
+        """Return True for live D0 XGB running-max orders."""
+        return self.mode == "live" and order.get("execution_algo") == v2cfg.V2_D0_XGB_ALGO_NAME
+
+    def _build_d0_xgb_replacement_signal(
+        self,
+        *,
+        order: dict,
+        current_edge: float,
+        model_prob: float | None,
+        next_price: float,
+        remaining_usd: float,
+        execution_stage: str,
+    ) -> dict:
+        """Build a D0 XGB replacement signal that uses the existing OMS reprice path."""
+        observed_max_source = order.get("observed_max_source")
+        observed_max_age_min = order.get("observed_max_age_min")
+        replacement = {
+            "city": order["city"],
+            "market_date": order["market_date"],
+            "bucket": order["bucket"],
+            "side": str(order["side"]).upper(),
+            "price": float(next_price),
+            "size_usd": round(float(remaining_usd), 2),
+            "edge": float(current_edge),
+            "signal_source": "xgb",
+            "variant": order.get("variant") or "xgb_base",
+            "lead_hours": order.get("lead_hours"),
+            "order_action": "BUY",
+            "condition_id": order.get("condition_id"),
+            "clob_token_id": order.get("clob_token_id"),
+            "observed_max_source": observed_max_source,
+            "observed_max_age_min": observed_max_age_min,
+            "_execution_algo_hint": v2cfg.V2_D0_XGB_ALGO_NAME,
+            "_attempt_started_at": order.get("attempt_started_at") or order.get("created_at"),
+            "_repost_count": int(order.get("repost_count") or 0) + 1,
+            "_execution_stage": execution_stage,
+            "_reprice_cancel_clob_id": order.get("clob_order_id"),
+            "_reprice_cancel_db_id": order.get("id"),
+        }
+        if model_prob is not None and math.isfinite(float(model_prob)):
+            replacement["model_prob"] = float(model_prob)
+        return replacement
+
     def _build_d1_yes_lotto_replacement_signal(
         self,
         *,
@@ -3284,6 +3418,61 @@ class OMS:
         finally:
             conn.close()
 
+    def _get_open_d0_xgb_orders(self) -> list[dict]:
+        """Return open live D0 XGB running-max orders for fast revalidation."""
+        if self.mode != "live":
+            return []
+        conn = get_conn("trading")
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            rows = conn.execute(
+                """SELECT id, city, market_date, bucket, side, price, edge,
+                          clob_order_id, status, created_at, updated_at, lead_hours,
+                          size_usd, shares, posted_price, posted_shares,
+                          execution_algo, signal_source, condition_id, clob_token_id,
+                          attempt_started_at, repost_count, execution_stage, model_prob,
+                          observed_max_source, observed_max_age_min
+                   FROM v2_orders
+                   WHERE mode = 'live'
+                     AND execution_algo = ?
+                     AND status IN ('sent', 'acked', 'partial')
+                   ORDER BY created_at""",
+                [v2cfg.V2_D0_XGB_ALGO_NAME],
+            ).fetchall()
+            return [
+                {
+                    "id": r[0],
+                    "city": r[1],
+                    "market_date": r[2],
+                    "bucket": r[3],
+                    "side": r[4],
+                    "price": r[5],
+                    "edge": r[6],
+                    "clob_order_id": r[7],
+                    "status": r[8],
+                    "created_at": r[9],
+                    "updated_at": r[10],
+                    "lead_hours": r[11],
+                    "size_usd": r[12],
+                    "shares": r[13],
+                    "posted_price": r[14],
+                    "posted_shares": r[15],
+                    "execution_algo": r[16],
+                    "signal_source": r[17],
+                    "condition_id": r[18],
+                    "clob_token_id": r[19],
+                    "attempt_started_at": r[20] or r[9],
+                    "repost_count": int(r[21] or 0),
+                    "execution_stage": r[22],
+                    "model_prob": r[23],
+                    "observed_max_source": r[24],
+                    "observed_max_age_min": r[25],
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
     async def _get_current_edge_context(
         self, city: str, market_date: str, bucket: str, side: str
     ) -> dict | None:
@@ -3399,6 +3588,14 @@ class OMS:
         except (KeyError, TypeError, ValueError):
             return None
 
+    @staticmethod
+    def _float_or_none(value) -> float | None:
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return None
+        return result if math.isfinite(result) else None
+
     async def _cancel_order(self, order: dict, reason: str) -> bool:
         """Cancel an open order. Live: cancel on CLOB + DB. Dry: DB only.
 
@@ -3468,6 +3665,245 @@ class OMS:
             reason,
         )
         return True
+
+    async def revalidate_d0_xgb_orders(self) -> dict:
+        """Revalidate live D0 XGB running-max orders with bounded reposts and final cross."""
+        from v2.d0_xgb_running_max_execution import final_cross_decision, next_passive_price
+
+        stats = {
+            "checked": 0,
+            "reposted": 0,
+            "crossed": 0,
+            "cancelled": 0,
+            "kept": 0,
+            "errors": 0,
+        }
+        if self.mode != "live":
+            return stats
+        if not v2cfg.V2_D0_XGB_LIVE_ENABLED:
+            return stats
+
+        try:
+            orders = await asyncio.to_thread(self._get_open_d0_xgb_orders)
+        except Exception:
+            log.exception("D0 XGB reval: failed to load open orders")
+            stats["errors"] += 1
+            return stats
+
+        now = datetime.now(timezone.utc)
+
+        def _parse_dt(value: str | None) -> datetime | None:
+            if not value:
+                return None
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed
+
+        def _clob_size_matched(status: dict | None) -> float | None:
+            if not isinstance(status, dict):
+                return None
+            for key in ("size_matched", "sizeMatched", "matched_size", "matchedSize"):
+                matched = self._float_or_none(status.get(key))
+                if matched is not None:
+                    return matched
+            return None
+
+        async def _cancel_and_count(order: dict, reason: str) -> None:
+            if await self._cancel_order(order, reason):
+                stats["cancelled"] += 1
+            else:
+                stats["errors"] += 1
+
+        for order in orders:
+            stats["checked"] += 1
+            try:
+                clob_order_id = order.get("clob_order_id")
+                if not clob_order_id:
+                    log.debug(
+                        "D0 XGB reval: keeping order %s without CLOB id (status=%s)",
+                        order.get("id"),
+                        order.get("status"),
+                    )
+                    stats["kept"] += 1
+                    continue
+
+                filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
+                if self.exchange:
+                    clob_status = await self.exchange.get_order(clob_order_id)
+                    size_matched = _clob_size_matched(clob_status)
+                    if size_matched is not None and size_matched > filled_shares + 1e-6:
+                        log.info(
+                            "D0 XGB reval: keeping order %s because CLOB matched shares "
+                            "%.6f exceed DB %.6f",
+                            order.get("id"),
+                            size_matched,
+                            filled_shares,
+                        )
+                        stats["kept"] += 1
+                        continue
+
+                attempt_started = _parse_dt(
+                    order.get("attempt_started_at") or order.get("created_at")
+                )
+                attempt_age_s = (now - attempt_started).total_seconds() if attempt_started else 0.0
+
+                current_price = (
+                    self._float_or_none(order.get("posted_price"))
+                    or self._float_or_none(order.get("price"))
+                    or 0.0
+                )
+                if current_price <= 0.0:
+                    await _cancel_and_count(order, "cancel_price_invalid")
+                    continue
+
+                edge_context = await self._get_current_edge_context(
+                    order["city"],
+                    order["market_date"],
+                    order["bucket"],
+                    order["side"],
+                )
+                if edge_context is None:
+                    await _cancel_and_count(order, "cancel_edge_gone")
+                    continue
+
+                model_prob = self._float_or_none(edge_context.get("model_prob"))
+                context_edge = self._float_or_none(edge_context.get("edge"))
+                if model_prob is None or context_edge is None:
+                    await _cancel_and_count(order, "cancel_edge_gone")
+                    continue
+
+                policy_edge = self._d0_xgb_policy_edge(
+                    side=str(order.get("side") or ""),
+                    raw_edge=context_edge,
+                )
+                if policy_edge is None:
+                    await _cancel_and_count(order, "cancel_edge_gone")
+                    continue
+
+                if (
+                    v2cfg.d0_xgb_source_quality(
+                        order.get("observed_max_source"),
+                        order.get("observed_max_age_min"),
+                    )
+                    == "blocked"
+                ):
+                    await _cancel_and_count(order, v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON)
+                    continue
+
+                min_edge = self._d0_xgb_retained_edge_floor(
+                    str(order.get("side") or ""),
+                    current_price,
+                )
+                depth = await self._read_book_depth(order.get("clob_token_id"))
+                bid = self._float_or_none(depth.get("bid")) or 0.0
+                ask = self._float_or_none(depth.get("ask")) or 0.0
+
+                repost_count = int(order.get("repost_count") or 0)
+                should_cross = (
+                    attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S
+                    or repost_count >= v2cfg.V2_D0_XGB_PASSIVE_IMPROVEMENTS_BEFORE_CROSS
+                )
+                if should_cross:
+                    decision = final_cross_decision(
+                        side=str(order.get("side") or ""),
+                        bucket_yes_prob=model_prob,
+                        ask=ask,
+                        min_edge=min_edge,
+                    )
+                    if decision.action == "cross" and decision.price is not None:
+                        if float(decision.price) <= current_price + 1e-9:
+                            await _cancel_and_count(order, "cancel_stale")
+                            continue
+                        remaining_usd = self._d0_xgb_remaining_usd(
+                            order,
+                            filled_shares=filled_shares,
+                            current_price=current_price,
+                            target_price=float(decision.price),
+                        )
+                        min_ticket = self._resolve_min_order_shares(order) * float(decision.price)
+                        if remaining_usd < min_ticket:
+                            reason = "partial_then_cancel" if filled_shares > 0 else "cancel_stale"
+                            await _cancel_and_count(order, reason)
+                            continue
+                        replacement = self._build_d0_xgb_replacement_signal(
+                            order=order,
+                            current_edge=policy_edge,
+                            model_prob=model_prob,
+                            next_price=float(decision.price),
+                            remaining_usd=remaining_usd,
+                            execution_stage=v2cfg.V2_D0_XGB_STAGE_CROSS,
+                        )
+                        replacement_order = await self.on_signal(replacement)
+                        if replacement_order is not None:
+                            stats["crossed"] += 1
+                        else:
+                            stats["errors"] += 1
+                        continue
+                    await _cancel_and_count(order, decision.terminal_reason or "cancel_stale")
+                    continue
+
+                decision = next_passive_price(
+                    side=str(order.get("side") or ""),
+                    bucket_yes_prob=model_prob,
+                    current_price=current_price,
+                    bid=bid,
+                    ask=ask,
+                    min_edge=min_edge,
+                    tick=v2cfg.V2_D0_XGB_TICK_STEP,
+                    repost_count=repost_count,
+                )
+                if decision.action == "repost" and decision.price is not None:
+                    remaining_usd = self._d0_xgb_remaining_usd(
+                        order,
+                        filled_shares=filled_shares,
+                        current_price=current_price,
+                        target_price=float(decision.price),
+                    )
+                    min_ticket = self._resolve_min_order_shares(order) * float(decision.price)
+                    if remaining_usd < min_ticket:
+                        reason = "partial_then_cancel" if filled_shares > 0 else "cancel_stale"
+                        await _cancel_and_count(order, reason)
+                        continue
+                    replacement = self._build_d0_xgb_replacement_signal(
+                        order=order,
+                        current_edge=policy_edge,
+                        model_prob=model_prob,
+                        next_price=float(decision.price),
+                        remaining_usd=remaining_usd,
+                        execution_stage=decision.stage
+                        or f"{v2cfg.V2_D0_XGB_STAGE_IMPROVE}_{repost_count + 1}",
+                    )
+                    replacement_order = await self.on_signal(replacement)
+                    if replacement_order is not None:
+                        stats["reposted"] += 1
+                    else:
+                        stats["errors"] += 1
+                    continue
+                if decision.action == "cancel":
+                    await _cancel_and_count(order, decision.terminal_reason or "cancel_stale")
+                    continue
+
+                remaining_usd_at_current = self._d0_xgb_remaining_usd(
+                    order,
+                    filled_shares=filled_shares,
+                    current_price=current_price,
+                    target_price=current_price,
+                )
+                min_ticket = self._resolve_min_order_shares(order) * current_price
+                if remaining_usd_at_current < min_ticket:
+                    reason = "partial_then_cancel" if filled_shares > 0 else "cancel_stale"
+                    await _cancel_and_count(order, reason)
+                    continue
+                stats["kept"] += 1
+            except Exception:
+                log.exception("D0 XGB reval: error checking order %s", order.get("id"))
+                stats["errors"] += 1
+
+        return stats
 
     async def revalidate_d1_yes_lotto_orders(self) -> dict:
         """Revalidate live D1 YES lotto orders with bounded reposts and final cross."""
@@ -3758,6 +4194,9 @@ class OMS:
             stats["checked"] += 1
 
             try:
+                if self._is_live_d0_xgb_order(order):
+                    stats["kept"] += 1
+                    continue
                 if (
                     self._is_live_d1_yes_lotto_order(order)
                     and order.get("status") == OrderState.SENT.value
@@ -3937,3 +4376,21 @@ class OMS:
                 break
             except Exception:
                 log.exception("D1 YES lotto revalidation loop error — will retry")
+
+    async def d0_xgb_revalidation_loop(self, interval_s: int | None = None):
+        """Fast lifecycle loop for live D0 XGB running-max orders."""
+        if self.mode != "live":
+            log.info("D0 XGB revalidation skipped (mode=%s)", self.mode)
+            return
+        if interval_s is None:
+            interval_s = v2cfg.V2_D0_XGB_REVAL_INTERVAL_S
+        log.info("D0 XGB revalidation starting (interval=%ds)", interval_s)
+        while True:
+            try:
+                await asyncio.sleep(interval_s)
+                await self.revalidate_d0_xgb_orders()
+            except asyncio.CancelledError:
+                log.info("D0 XGB revalidation cancelled")
+                break
+            except Exception:
+                log.exception("D0 XGB revalidation loop error — will retry")
