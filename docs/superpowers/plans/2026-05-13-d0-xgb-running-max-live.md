@@ -210,7 +210,7 @@ import v2.config as v2cfg
 def reject_reason(**overrides):
     params = {
         "city": "NYC",
-        "lead_hours": 3,
+        "lead_hours": 0,
         "side": "YES",
         "price": 0.20,
         "edge": 0.08,
@@ -315,7 +315,7 @@ def is_d0_xgb_live_lead_hours(lead_hours: int | None) -> bool:
         lead = int(lead_hours)
     except (TypeError, ValueError):
         return False
-    return lead >= 0 and lead < 12
+    return lead == 0
 
 
 def d0_xgb_price_tier(price: float | None) -> str | None:
@@ -648,7 +648,7 @@ def d0_signal(**overrides):
         "edge": -0.08,
         "signal_source": "xgb",
         "variant": "xgb_base",
-        "lead_hours": 3,
+        "lead_hours": 0,
         "observed_max_source": "metar",
         "observed_max_age_min": 20,
         "order_action": "BUY",
@@ -926,7 +926,7 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
         "edge": -0.08,
         "signal_source": "xgb",
         "variant": "xgb_base",
-        "lead_hours": 3,
+        "lead_hours": 0,
         "condition_id": "cond",
         "clob_token_id": "token",
         "attempt_started_at": "2026-05-13T12:00:00+00:00",
@@ -1619,4 +1619,4 @@ Skip the commit if the worktree is clean.
 
 - Spec coverage: This plan covers strategy gates, all-city source downgrade, budget, limit escalation, dashboard visibility, recurring analytics, regression, smoke, and E2E.
 - Placeholder scan: No `TBD` or intentionally vague implementation steps remain. The E2E task is conditional on the existing fake-exchange harness because that is the only part that depends on current test infrastructure.
-- Type consistency: The strategy name is consistently `d0_xgb_running_max_limit_escalation`; model source is consistently `signal_source='xgb'` with `variant='xgb_base'`; D0 is consistently `lead_hours < 12`.
+- Type consistency: The strategy name is consistently `d0_xgb_running_max_limit_escalation`; model source is consistently `signal_source='xgb'` with `variant='xgb_base'`; D0 live eligibility is consistently exact `lead_hours == 0`.

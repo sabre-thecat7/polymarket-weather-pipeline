@@ -4,6 +4,14 @@ All notable changes to the Polymarket Weather Trading system.
 
 ---
 
+## [2026-05-14] — D0 XGB Caveat Hardening
+
+### Live gate and observability
+- D0 XGB live eligibility is now exact `lead_hours == 0`, not the legacy `<12h` or broad same-day bucket.
+- D0 XGB metrics now track exact-D0 violations, replacement lineage quality, and model variant coverage.
+- Added the D0 XGB ghost-order reconciler as the repeatable dry-run/apply path for hash-only working rows.
+- Restart and monitoring expectation: after rollout, restart V2/dashboard as needed, then watch D0 XGB metrics, lineage gaps, ghost reconciliation, and post-restart health before interpreting live PF.
+
 ## [2026-05-07] — D1/D2 NO Sleeve Roster Rebalance
 
 ### Live roster update
