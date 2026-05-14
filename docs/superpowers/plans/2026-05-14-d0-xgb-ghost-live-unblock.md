@@ -1628,6 +1628,18 @@ ORDER BY lead_hours;
 Expected:
 - Only `lead_hours = 0`.
 
+## Execution Record
+
+| Task | Status | Evidence |
+|---|---|---|
+| Task 1 emergency bounded reconciliation | Complete | Cleared 43 live D0 XGB hash-only working rows in bounded apply batches after stable dry-runs; final hash-only working count was `0`. |
+| Task 2 deterministic CLOB rejects | Complete | Region/auth/no-status auth/400-422 deterministic response failures become terminal rejects; timeout/network remains ambiguous. Focused exchange/OMS tests passed. |
+| Task 3 shared ghost proof helpers | Complete | `v2/d0_xgb_ghosts.py` now owns schema-safe hash-only lookup, open-order normalization, fingerprint matching, and absence proof helpers. Reconciler apply refreshes open orders before mutation. |
+| Task 4 runtime auto-reconcile | Complete | Live D0 XGB hash-only rows are auto-terminalized only after two absence proofs with age, open-order, fingerprint, proof-spacing, and scoped DB guards. Focused policy/E2E tests passed. |
+| Task 5 dashboard and metrics | Complete | D0 XGB report/dashboard now expose hash-only working, sent-without-CLOB, confirmed working, ghost-blocked duplicate/opposing rejects, ghost rate, and confirmed working rate. |
+| Task 6 verification | Complete | Focused regression passed; standalone D0 E2E passed; coverage run passed `103 passed`; full regression passed. Live metrics smoke exposed pre-restart unhealthy live state: `hash_only_working_count=17`, `sent_without_clob_id_count=17`, `confirmed_working_count=0`. |
+| Task 7 final review/restart | Pending | Three grumpy review agents, merge to `main`, V2/dashboard restart, one-process verification, health check, and live D0 order-health audit. |
+
 ---
 
 ## Self-Review
