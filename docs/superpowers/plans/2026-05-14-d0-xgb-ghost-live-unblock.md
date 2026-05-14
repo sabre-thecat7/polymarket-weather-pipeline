@@ -1315,11 +1315,11 @@ In `static/dashboard.html`, add D0 XGB panel fields:
 </div>
 <div class="metric">
   <span class="label">Confirmed working</span>
-  <span id="d0-xgb-confirmed-working">0</span>
+  <span id="d0-xgb-confirmed">0</span>
 </div>
 <div class="metric">
   <span class="label">Ghost dupes</span>
-  <span id="d0-xgb-ghost-dupes">0</span>
+  <span id="d0-xgb-dup-blocks">0</span>
 </div>
 <div class="metric">
   <span class="label">Ghost rate</span>

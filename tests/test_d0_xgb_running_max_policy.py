@@ -1828,6 +1828,66 @@ async def test_d0_xgb_revalidation_terminalize_guard_preserves_row_that_gained_c
     assert row["ghost_proof_count"] == 1
 
 
+def test_mark_d0_xgb_ghost_auto_terminalized_refuses_local_fill(tmp_path):
+    import sqlite3
+    from datetime import timedelta
+
+    from v2.oms import OMS
+
+    db_path = tmp_path / "d0_xgb_terminalize_fill_guard.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+    old = (now - timedelta(seconds=300)).isoformat()
+
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        oms = OMS(mode="live")
+        conn = _conn()
+        conn.execute(
+            """INSERT INTO v2_orders (
+                   ts, city, market_date, bucket, side, price, size_usd, shares,
+                   edge, signal_source, status, condition_id, clob_token_id,
+                   lead_hours, mode, execution_algo, order_hash, posted_price,
+                   posted_shares, attempt_started_at, ghost_proof_count,
+                   created_at, updated_at
+               ) VALUES (
+                   ?, 'NYC', '2026-05-13', '70-71', 'NO', 0.5, 10.0, 20.0,
+                   -0.1, 'xgb', 'sent', 'cond', 'token-no',
+                   0, 'live', ?, '0xmissing', 0.5,
+                   20.0, ?, 2, ?, ?
+               )""",
+            [old, v2cfg.V2_D0_XGB_ALGO_NAME, old, old, old],
+        )
+        conn.execute(
+            """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price)
+               VALUES (1, ?, 5, 0.5)""",
+            [now.isoformat()],
+        )
+        conn.commit()
+        conn.close()
+
+        result = oms._mark_d0_xgb_ghost_auto_terminalized(
+            1,
+            "0xmissing",
+            required_proofs=2,
+            reason=v2cfg.V2_D0_XGB_GHOST_AUTO_TERMINAL_REASON,
+        )
+        conn = _conn()
+        row = conn.execute(
+            "SELECT status, terminal_reason, ghost_proof_count FROM v2_orders WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+    assert result is False
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+    assert row["ghost_proof_count"] == 2
+
+
 def test_record_d0_xgb_ghost_proof_spacing_does_not_double_count(tmp_path):
     import sqlite3
     from datetime import timedelta
@@ -2205,7 +2265,9 @@ async def test_d0_xgb_revalidation_recovers_hash_before_local_date_cancel(monkey
     from v2.oms import OMS
 
     exchange = MagicMock()
-    exchange.get_order = AsyncMock(return_value={"status": "LIVE", "size_matched": "0"})
+    exchange.get_order = AsyncMock(
+        return_value={"orderID": "clob-real", "status": "LIVE", "size_matched": "0"}
+    )
     oms = OMS(exchange=exchange, mode="live")
     oms._hash_recovery_enabled = True
     old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
@@ -2242,9 +2304,10 @@ async def test_d0_xgb_revalidation_recovers_hash_before_local_date_cancel(monkey
     stats = await oms.revalidate_d0_xgb_orders()
 
     assert stats["cancelled"] == 1
-    assert order["clob_order_id"] == "0xhash"
+    assert order["clob_order_id"] == "clob-real"
+    oms._attach_d0_xgb_clob_id_if_current.assert_called_once_with(1, "0xhash", "clob-real")
     cancel.assert_awaited_once()
-    assert cancel.await_args.args[0]["clob_order_id"] == "0xhash"
+    assert cancel.await_args.args[0]["clob_order_id"] == "clob-real"
     assert cancel.await_args.args[1] == "cancel_local_date_mismatch"
 
 

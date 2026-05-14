@@ -57,6 +57,16 @@ def _setup_db(tmp_path):
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE v2_fills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER,
+            shares_filled REAL,
+            fill_price REAL
+        )
+        """
+    )
     return conn
 
 
@@ -162,6 +172,7 @@ async def test_reconcile_apply_marks_missing_order_terminal(tmp_path):
         conn,
         exchange=exchange,
         apply=True,
+        limit=20,
         now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
     )
 
@@ -176,6 +187,30 @@ async def test_reconcile_apply_marks_missing_order_terminal(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reconcile_apply_does_not_mark_missing_when_local_fill_exists(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xfilled-local")
+    conn.execute("INSERT INTO v2_fills (order_id, shares_filled, fill_price) VALUES (1, 10, 0.5)")
+    conn.commit()
+    exchange = FakeExchange({"0xfilled-local": {"status": "not found"}}, open_orders=[])
+
+    summary = await reconcile_ghost_orders(
+        conn,
+        exchange=exchange,
+        apply=True,
+        limit=20,
+        now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
+    )
+
+    row = conn.execute("SELECT status, terminal_reason FROM v2_orders WHERE id = 1").fetchone()
+    assert summary["missing_on_clob"] == 1
+    assert summary["mutated"] == 0
+    assert summary["skipped_race"] == 1
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
 async def test_reconcile_apply_does_not_mark_missing_when_hash_is_open(tmp_path):
     conn = _setup_db(tmp_path)
     _insert_order(conn, order_hash="0xopen")
@@ -184,7 +219,7 @@ async def test_reconcile_apply_does_not_mark_missing_when_hash_is_open(tmp_path)
         open_orders=[{"orderID": "0xopen", "status": "LIVE"}],
     )
 
-    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=20)
 
     row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
     assert summary["present_in_open_orders"] == 1
@@ -234,7 +269,7 @@ async def test_reconcile_apply_does_not_mark_missing_when_fingerprint_matches(tm
         ],
     )
 
-    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=20)
 
     row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
     assert summary["present_in_open_orders"] == 1
@@ -259,7 +294,7 @@ async def test_reconcile_apply_skips_race_when_row_changes_after_scan(tmp_path):
 
     exchange = FakeExchange({"0xrace": {}}, open_orders=[], on_get=attach_during_lookup)
 
-    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=20)
 
     row = conn.execute("SELECT status, clob_order_id, terminal_reason FROM v2_orders").fetchone()
     assert summary["missing_on_clob"] == 1
@@ -288,6 +323,7 @@ async def test_reconcile_apply_rechecks_open_orders_before_missing_mutation(tmp_
         conn,
         exchange=exchange,
         apply=True,
+        limit=20,
         now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
     )
 
@@ -320,6 +356,7 @@ async def test_reconcile_apply_rechecks_hash_status_before_missing_mutation(tmp_
         conn,
         exchange=exchange,
         apply=True,
+        limit=20,
         now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
     )
 
@@ -372,6 +409,7 @@ async def test_reconcile_apply_ignores_incompatible_side_fingerprint(tmp_path):
         conn,
         exchange=exchange,
         apply=True,
+        limit=20,
         now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
     )
 
@@ -394,7 +432,7 @@ async def test_reconcile_apply_attaches_live_clob_id(tmp_path):
         {"0xlive": {"orderID": "0xclob-live", "status": "LIVE"}}, open_orders=[]
     )
 
-    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=20)
 
     row = conn.execute("SELECT status, clob_order_id, terminal_reason FROM v2_orders").fetchone()
     assert summary["attached_clob_id"] == 1
@@ -410,7 +448,7 @@ async def test_reconcile_none_lookup_does_not_cancel(tmp_path):
     _insert_order(conn, order_hash="0xerror")
     exchange = FakeExchange({"0xerror": None}, open_orders=[])
 
-    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=20)
 
     row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
     assert summary["lookup_failed"] == 1
@@ -426,10 +464,29 @@ async def test_reconcile_apply_refuses_to_mutate_when_preflight_fails(tmp_path):
     exchange = FakeExchange({"0xmissing": {}}, open_orders=None)
 
     with pytest.raises(RuntimeError, match="preflight failed"):
-        await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+        await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=20)
 
     row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
     assert exchange.open_order_calls == 1
+    assert exchange.calls == []
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_requires_positive_limit(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xmissing")
+    exchange = FakeExchange({"0xmissing": {}}, open_orders=[])
+
+    with pytest.raises(ValueError, match="positive --limit"):
+        await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=None)
+
+    with pytest.raises(ValueError, match="positive --limit"):
+        await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=0)
+
+    row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
+    assert exchange.open_order_calls == 0
     assert exchange.calls == []
     assert row["status"] == "sent"
     assert row["terminal_reason"] is None
@@ -445,7 +502,7 @@ async def test_reconcile_apply_refuses_when_open_order_snapshot_unavailable(tmp_
     _insert_order(conn, order_hash="0xmissing")
 
     with pytest.raises(RuntimeError, match="preflight unavailable"):
-        await reconcile_ghost_orders(conn, exchange=NoOpenOrdersExchange(), apply=True)
+        await reconcile_ghost_orders(conn, exchange=NoOpenOrdersExchange(), apply=True, limit=20)
 
     row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
     assert row["status"] == "sent"

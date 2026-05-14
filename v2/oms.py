@@ -3145,7 +3145,13 @@ class OMS:
                      AND order_hash = ?
                      AND COALESCE(clob_order_id, '') = ''
                      AND status IN ('sent', 'acked', 'partial')
-                     AND COALESCE(ghost_proof_count, 0) >= ?""",
+                     AND COALESCE(ghost_proof_count, 0) >= ?
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM v2_fills f
+                         WHERE f.order_id = v2_orders.id
+                           AND COALESCE(f.shares_filled, 0) > 0
+                     )""",
                 [
                     reason,
                     datetime.now(timezone.utc).isoformat(),
@@ -4415,17 +4421,43 @@ class OMS:
                                 str(order_hash)[:16],
                             )
                         if hash_status:
-                            clob_order_id = order_hash
-                            attached = await asyncio.to_thread(
-                                self._attach_d0_xgb_clob_id_if_current,
-                                int(order["id"]),
-                                order_hash,
-                                clob_order_id,
+                            try:
+                                from v2.d0_xgb_ghosts import (
+                                    clob_order_id_from_status,
+                                    is_not_found_response,
+                                )
+                            except Exception:
+                                clob_order_id_from_status = None
+                                is_not_found_response = None
+                            recovered_clob_id = (
+                                None
+                                if is_not_found_response and is_not_found_response(hash_status)
+                                else (
+                                    clob_order_id_from_status(hash_status)
+                                    if clob_order_id_from_status
+                                    else None
+                                )
                             )
-                            if attached:
-                                order["clob_order_id"] = clob_order_id
+                            if recovered_clob_id:
+                                clob_order_id = recovered_clob_id
+                                attached = await asyncio.to_thread(
+                                    self._attach_d0_xgb_clob_id_if_current,
+                                    int(order["id"]),
+                                    order_hash,
+                                    clob_order_id,
+                                )
+                                if attached:
+                                    order["clob_order_id"] = clob_order_id
+                                else:
+                                    stats["errors"] += 1
+                                    continue
                             else:
-                                stats["errors"] += 1
+                                await asyncio.to_thread(
+                                    self._reset_d0_xgb_ghost_proof,
+                                    int(order["id"]),
+                                    order_hash,
+                                )
+                                stats["kept"] += 1
                                 continue
                         elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
                             try:

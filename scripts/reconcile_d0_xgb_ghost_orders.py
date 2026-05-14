@@ -50,6 +50,12 @@ def _mark_missing(
           AND order_hash = ?
           AND COALESCE(clob_order_id, '') = ''
           AND LOWER(status) IN ('sent', 'acked', 'partial')
+          AND NOT EXISTS (
+              SELECT 1
+              FROM v2_fills f
+              WHERE f.order_id = v2_orders.id
+                AND COALESCE(f.shares_filled, 0) > 0
+          )
         """,
         (TERMINAL_REASON, now_iso, order_id, v2cfg.V2_D0_XGB_ALGO_NAME, order_hash),
     )
@@ -103,6 +109,8 @@ async def reconcile_ghost_orders(
     limit: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    if apply and (limit is None or int(limit) <= 0):
+        raise ValueError("D0 XGB ghost --apply requires a positive --limit")
     orders = fetch_ghost_orders(conn, limit=limit)
     summary: dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
@@ -219,6 +227,8 @@ async def _async_main() -> None:
     parser.add_argument("--apply", action="store_true", help="Mutate rows. Default is dry-run.")
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args()
+    if args.apply and (args.limit is None or args.limit <= 0):
+        parser.error("--apply requires a positive --limit")
 
     conn = get_conn("trading")
     try:
