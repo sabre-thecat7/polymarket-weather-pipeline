@@ -131,12 +131,14 @@ def fetch_hash_only_orders(
 
 
 def is_not_found_response(status: Any) -> bool:
-    if status == {}:
-        return True
     if not isinstance(status, dict):
         return False
     text = " ".join(str(status.get(key, "")).lower() for key in ("status", "error", "message"))
     return "not found" in text or text.strip() in {"missing", "unknown", "404"}
+
+
+def is_empty_response(status: Any) -> bool:
+    return status == {}
 
 
 def clob_order_id_from_status(status: Any) -> str | None:
@@ -247,15 +249,17 @@ def prove_hash_only_order_absence(
     normalized_open_orders: list[dict[str, Any]],
 ) -> GhostProof:
     order_hash = str(order.get("order_hash") or "")
+    matches = fingerprint_matches(order, normalized_open_orders)
+    matched_open_order_id = matching_open_order_id(order, normalized_open_orders)
+    if matched_open_order_id:
+        return GhostProof(
+            "attach_clob_id",
+            clob_order_id=matched_open_order_id,
+            fingerprint_matches=len(matches),
+        )
+    if is_empty_response(get_order_status):
+        return GhostProof("lookup_failed")
     if is_not_found_response(get_order_status):
-        matches = fingerprint_matches(order, normalized_open_orders)
-        matched_open_order_id = matching_open_order_id(order, normalized_open_orders)
-        if matched_open_order_id:
-            return GhostProof(
-                "attach_clob_id",
-                clob_order_id=matched_open_order_id,
-                fingerprint_matches=len(matches),
-            )
         if order_hash in open_order_keys(normalized_open_orders) or matches:
             return GhostProof("present_without_id", fingerprint_matches=len(matches))
         return GhostProof("missing")

@@ -1635,7 +1635,7 @@ async def test_d0_xgb_revalidation_auto_terminalizes_hash_only_after_two_absence
     old = (now - timedelta(seconds=300)).isoformat()
     exchange = MagicMock()
     exchange.get_open_orders = AsyncMock(return_value=[])
-    exchange.get_order = AsyncMock(return_value={})
+    exchange.get_order = AsyncMock(return_value={"status": "not found"})
     exchange.cancel_order = AsyncMock(return_value=False)
 
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_MIN_AGE_S", 240)
@@ -1703,7 +1703,7 @@ async def test_d0_xgb_revalidation_first_absence_proof_increments_and_keeps(tmp_
     old = (now - timedelta(seconds=300)).isoformat()
     exchange = MagicMock()
     exchange.get_open_orders = AsyncMock(return_value=[])
-    exchange.get_order = AsyncMock(return_value={})
+    exchange.get_order = AsyncMock(return_value={"status": "not found"})
 
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_MIN_AGE_S", 240)
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS", 2)
@@ -1889,7 +1889,7 @@ async def test_d0_xgb_revalidation_terminalize_guard_preserves_row_that_gained_c
     old = (now - timedelta(seconds=300)).isoformat()
     exchange = MagicMock()
     exchange.get_open_orders = AsyncMock(return_value=[])
-    exchange.get_order = AsyncMock(return_value={})
+    exchange.get_order = AsyncMock(return_value={"status": "not found"})
 
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_MIN_AGE_S", 240)
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS", 2)
@@ -2204,7 +2204,7 @@ async def test_d0_xgb_revalidation_open_order_match_keeps_without_proof(tmp_path
             }
         ]
     )
-    exchange.get_order = AsyncMock(return_value={})
+    exchange.get_order = AsyncMock(return_value={"status": "not found"})
 
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_MIN_AGE_S", 240)
 
@@ -2268,8 +2268,8 @@ async def test_d0_xgb_revalidation_final_absence_proof_prevents_landed_order_can
     exchange.get_open_orders = AsyncMock(return_value=[])
     exchange.get_order = AsyncMock(
         side_effect=[
-            {},
-            {},
+            {"status": "not found"},
+            {"status": "not found"},
             {"orderID": "0xlanded"},
         ]
     )
@@ -2342,7 +2342,7 @@ async def test_d0_xgb_revalidation_hash_recovery_cancel_failure_enters_proof_pat
     old = (now - timedelta(seconds=300)).isoformat()
     exchange = MagicMock()
     exchange.get_open_orders = AsyncMock(return_value=[])
-    exchange.get_order = AsyncMock(return_value={})
+    exchange.get_order = AsyncMock(return_value={"status": "not found"})
     exchange.cancel_order = AsyncMock(return_value=False)
 
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_ATTEMPT_AGE_S", 240)
@@ -2496,7 +2496,7 @@ async def test_d0_xgb_revalidation_attach_clob_id_falls_through_to_local_date_ca
 
     exchange = MagicMock()
     exchange.get_open_orders = AsyncMock(return_value=[])
-    exchange.get_order = AsyncMock(return_value={})
+    exchange.get_order = AsyncMock(return_value={"status": "not found"})
     oms = OMS(exchange=exchange, mode="live")
     oms._hash_recovery_enabled = False
     old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()

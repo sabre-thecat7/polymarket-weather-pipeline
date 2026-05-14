@@ -144,10 +144,30 @@ def test_shared_fetch_hash_only_orders_supports_age_window(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reconcile_dry_run_does_not_mutate_missing_order(tmp_path):
+async def test_reconcile_dry_run_treats_empty_order_status_as_lookup_failed(tmp_path):
     conn = _setup_db(tmp_path)
     _insert_order(conn, order_hash="0xmissing")
     exchange = FakeExchange({"0xmissing": {}}, open_orders=[])
+
+    summary = await reconcile_ghost_orders(
+        conn,
+        exchange=exchange,
+        apply=False,
+        now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
+    )
+
+    row = conn.execute("SELECT status, terminal_reason, updated_at FROM v2_orders").fetchone()
+    assert summary["missing_on_clob"] == 0
+    assert summary["lookup_failed"] == 1
+    assert summary["mutated"] == 0
+    assert dict(row) == {"status": "sent", "terminal_reason": None, "updated_at": "old"}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_dry_run_does_not_mutate_explicit_missing_order(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xmissing")
+    exchange = FakeExchange({"0xmissing": {"status": "not found"}}, open_orders=[])
 
     summary = await reconcile_ghost_orders(
         conn,
@@ -208,6 +228,28 @@ async def test_reconcile_apply_does_not_mark_missing_when_local_fill_exists(tmp_
     assert summary["mutated"] == 0
     assert summary["skipped_race"] == 1
     assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_does_not_mark_missing_when_status_is_partial(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xpartial", status="partial")
+    exchange = FakeExchange({"0xpartial": {"status": "not found"}}, open_orders=[])
+
+    summary = await reconcile_ghost_orders(
+        conn,
+        exchange=exchange,
+        apply=True,
+        limit=20,
+        now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
+    )
+
+    row = conn.execute("SELECT status, terminal_reason FROM v2_orders WHERE id = 1").fetchone()
+    assert summary["missing_on_clob"] == 0
+    assert summary["mutated"] == 0
+    assert summary["skipped_race"] == 1
+    assert row["status"] == "partial"
     assert row["terminal_reason"] is None
 
 
@@ -304,7 +346,8 @@ async def test_reconcile_apply_skips_race_when_row_changes_after_scan(tmp_path):
     row = conn.execute("SELECT status, clob_order_id, terminal_reason FROM v2_orders").fetchone()
     assert summary["missing_on_clob"] == 0
     assert summary["order_ids"] == []
-    assert summary["skipped_race"] == 1
+    assert summary["lookup_failed"] == 1
+    assert summary["skipped_race"] == 0
     assert summary["mutated"] == 0
     assert row["status"] == "sent"
     assert row["clob_order_id"] == "0xattached"

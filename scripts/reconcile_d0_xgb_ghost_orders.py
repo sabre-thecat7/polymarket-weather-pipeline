@@ -51,7 +51,7 @@ def _mark_missing(
           AND execution_algo = ?
           AND order_hash = ?
           AND COALESCE(clob_order_id, '') = ''
-          AND LOWER(status) IN ('sent', 'acked', 'partial')
+          AND LOWER(status) IN ('sent', 'acked')
           AND NOT EXISTS (
               SELECT 1
               FROM v2_fills f

@@ -314,7 +314,7 @@ async def test_d0_xgb_hash_only_ghost_unblocks_fresh_signal_after_auto_reconcile
 
         async def get_order(self, order_id):
             if order_id == "0xghost":
-                return {}
+                return {"status": "not found"}
             return {"size_matched": "0", "status": "LIVE"}
 
         async def get_open_orders(self):
