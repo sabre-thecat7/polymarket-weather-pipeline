@@ -52,6 +52,21 @@ class FakeV2Client:
         return {"balance": "12345000"}
 
 
+class FakePostErrorClient(FakeV2Client):
+    def __init__(self, exc):
+        super().__init__()
+        self.exc = exc
+
+    def post_order(self, signed_order, order_type):
+        raise self.exc
+
+
+class FakeApiError(Exception):
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def test_exchange_v2_create_post_cancel_flow(monkeypatch):
     monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
     fake = FakeV2Client()
@@ -105,3 +120,35 @@ def test_exchange_v2_read_normalization_and_balance(monkeypatch):
     ]
 
     assert asyncio.run(exchange.get_collateral_balance_usdc()) == 12.345
+
+
+def test_post_signed_order_returns_terminal_reject_for_region_restriction(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    fake = FakePostErrorClient(FakeApiError("Trading restricted in your region", 403))
+    exchange = Exchange(client_factory=lambda: fake)
+
+    result = asyncio.run(
+        exchange.post_signed_order(
+            FakeSignedOrder(), side="NO", token_id="token", price=0.5, size=10
+        )
+    )
+
+    assert result == {
+        "rejected": True,
+        "reject_reason": "clob_region_restricted",
+        "status_code": 403,
+    }
+
+
+def test_post_signed_order_keeps_network_timeout_ambiguous(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    fake = FakePostErrorClient(TimeoutError("socket timed out"))
+    exchange = Exchange(client_factory=lambda: fake)
+
+    result = asyncio.run(
+        exchange.post_signed_order(
+            FakeSignedOrder(), side="NO", token_id="token", price=0.5, size=10
+        )
+    )
+
+    assert result is None

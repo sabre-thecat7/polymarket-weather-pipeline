@@ -25,6 +25,59 @@ def round_to_tick(price: float, tick: float = _DEFAULT_TICK_SIZE) -> float:
     return round(round(price / tick) * tick, 10)
 
 
+def _exception_status_code(exc: Exception) -> int | None:
+    for attr in ("status_code", "status"):
+        value = getattr(exc, attr, None)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+    response = getattr(exc, "response", None)
+    value = getattr(response, "status_code", None)
+    if value is not None:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _classify_post_reject(exc: Exception) -> dict[str, object] | None:
+    status_code = _exception_status_code(exc)
+    text = str(exc).lower()
+    if status_code == 403 and "trading restricted" in text:
+        return {
+            "rejected": True,
+            "reject_reason": "clob_region_restricted",
+            "status_code": status_code,
+        }
+    if status_code in {401, 403} and ("auth" in text or "api key" in text):
+        return {
+            "rejected": True,
+            "reject_reason": "clob_auth_rejected",
+            "status_code": status_code,
+        }
+    if status_code in {400, 422} and any(
+        marker in text
+        for marker in (
+            "invalid",
+            "insufficient",
+            "allowance",
+            "balance",
+            "minimum",
+            "tick",
+            "signature",
+        )
+    ):
+        return {
+            "rejected": True,
+            "reject_reason": "clob_deterministic_reject",
+            "status_code": status_code,
+        }
+    return None
+
+
 class Exchange:
     """Async wrapper for Polymarket CLOB API."""
 
@@ -201,9 +254,20 @@ class Exchange:
                 order_id,
             )
             return resp
-        except Exception:
+        except Exception as exc:
+            terminal_reject = _classify_post_reject(exc)
+            if terminal_reject is not None:
+                log.warning(
+                    "CLOB post_signed_order terminal reject: %s %s @ %.3f reason=%s status=%s",
+                    side,
+                    token_id[:8] if token_id else "?",
+                    price,
+                    terminal_reject["reject_reason"],
+                    terminal_reject["status_code"],
+                )
+                return terminal_reject
             log.exception(
-                "CLOB post_signed_order failed: %s %s @ %.3f",
+                "CLOB post_signed_order ambiguous failure: %s %s @ %.3f",
                 side,
                 token_id[:8] if token_id else "?",
                 price,
@@ -261,6 +325,8 @@ class Exchange:
                     size=size,
                 )
                 if resp is not None:
+                    if resp.get("rejected"):
+                        return None
                     return resp
                 # Post failed — fall through to retry with fresh create+post.
                 # Fresh create generates new salt/nonce which may resolve the failure.

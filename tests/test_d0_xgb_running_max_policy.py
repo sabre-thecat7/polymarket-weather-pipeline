@@ -1093,6 +1093,53 @@ def test_live_d0_xgb_placement_preserves_algo_and_posts_order_price(monkeypatch)
     assert acked[-1] == (77, "0xabc", v2cfg.V2_D0_XGB_ALGO_NAME)
 
 
+@pytest.mark.asyncio
+async def test_live_single_order_terminal_post_reject_does_not_leave_sent(monkeypatch):
+    from v2.oms import OMS
+
+    exchange = MagicMock()
+    exchange.create_signed_order.return_value = {
+        "signed_order": object(),
+        "order_hash": "0x" + "ab" * 32,
+        "rounded_price": 0.5,
+        "shares": 20.0,
+    }
+    exchange.post_signed_order = AsyncMock(
+        return_value={
+            "rejected": True,
+            "reject_reason": "clob_region_restricted",
+            "status_code": 403,
+        }
+    )
+    oms = OMS(mode="live", exchange=exchange)
+    order = {
+        "id": 777,
+        "city": "NYC",
+        "market_date": "2026-05-14",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.5,
+        "size_usd": 10.0,
+        "bid": 0.49,
+        "ask": 0.51,
+        "book_depth": 100.0,
+        "clob_token_id": "token-no",
+        "condition_id": "condition",
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+    }
+
+    with (
+        patch.object(oms, "_live_order_placement_enabled", return_value=True),
+        patch.object(oms, "_update_order_status", return_value=True),
+        patch.object(oms, "_persist_pre_post_order_identity", return_value=True),
+        patch.object(oms, "_mark_order_rejected", return_value=True) as mark_rejected,
+    ):
+        await oms._place_live_order(order)
+
+    mark_rejected.assert_called_once_with(777, "clob_region_restricted")
+    assert order["status"] == "rejected"
+
+
 def test_get_current_edge_context_uses_xgb_for_d0_revalidation():
     import asyncio
 

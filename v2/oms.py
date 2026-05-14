@@ -2571,6 +2571,17 @@ class OMS:
                     self._validate_order_hash(
                         order["order_hash"], clob_response["orderID"], order["id"]
                     )
+            elif clob_response and clob_response.get("rejected"):
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                reason = str(clob_response.get("reject_reason") or "clob_terminal_reject")
+                await asyncio.to_thread(self._mark_order_rejected, order["id"], reason)
+                log.warning(
+                    "Live order terminal CLOB reject: order=%s reason=%s status=%s",
+                    order["id"],
+                    reason,
+                    clob_response.get("status_code"),
+                )
             elif is_single_order_algo and order.get("order_hash"):
                 # Story 9: post failed or returned no response, but order_hash
                 # is persisted. Leave row in 'sent' so startup reconciliation
