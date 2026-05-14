@@ -14,14 +14,17 @@ from v2 import config as v2cfg
 
 
 class FakeExchange:
-    def __init__(self, responses, open_orders=None):
+    def __init__(self, responses, open_orders=None, on_get=None):
         self.responses = responses
         self.open_orders = open_orders
+        self.on_get = on_get
         self.calls = []
         self.open_order_calls = 0
 
     async def get_order(self, order_hash):
         self.calls.append(order_hash)
+        if self.on_get is not None:
+            self.on_get(order_hash)
         return self.responses.get(order_hash)
 
     async def get_open_orders(self):
@@ -135,6 +138,50 @@ async def test_reconcile_apply_marks_missing_order_terminal(tmp_path):
     assert row["status"] == "cancelled"
     assert row["terminal_reason"] == TERMINAL_REASON
     assert row["updated_at"] == "2026-05-14T12:00:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_does_not_mark_missing_when_hash_is_open(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xopen")
+    exchange = FakeExchange(
+        {"0xopen": {}},
+        open_orders=[{"orderID": "0xopen", "status": "LIVE"}],
+    )
+
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+
+    row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
+    assert summary["present_in_open_orders"] == 1
+    assert summary["missing_on_clob"] == 0
+    assert summary["mutated"] == 0
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_skips_race_when_row_changes_after_scan(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xrace")
+
+    def attach_during_lookup(order_hash):
+        conn.execute(
+            "UPDATE v2_orders SET clob_order_id = '0xattached' WHERE order_hash = ?",
+            (order_hash,),
+        )
+        conn.commit()
+
+    exchange = FakeExchange({"0xrace": {}}, open_orders=[], on_get=attach_during_lookup)
+
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+
+    row = conn.execute("SELECT status, clob_order_id, terminal_reason FROM v2_orders").fetchone()
+    assert summary["missing_on_clob"] == 1
+    assert summary["skipped_race"] == 1
+    assert summary["mutated"] == 0
+    assert row["status"] == "sent"
+    assert row["clob_order_id"] == "0xattached"
+    assert row["terminal_reason"] is None
 
 
 @pytest.mark.asyncio

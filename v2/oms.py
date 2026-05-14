@@ -4147,6 +4147,10 @@ class OMS:
                         stats["kept"] += 1
                         continue
 
+                if not v2cfg.is_d0_xgb_live_lead_hours(order.get("lead_hours")):
+                    await _cancel_and_count(order, v2cfg.V2_D0_XGB_NOT_D0_REJECT_REASON)
+                    continue
+
                 if not self._d0_xgb_order_matches_current_local_date(order):
                     await _cancel_and_count(order, "cancel_local_date_mismatch")
                     continue

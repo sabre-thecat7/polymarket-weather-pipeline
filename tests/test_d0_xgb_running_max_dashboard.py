@@ -74,6 +74,10 @@ def test_d0_xgb_metrics_endpoint_returns_empty_fallback_on_error():
     assert result["summary"]["hours"] == 1
     assert result["summary"]["order_count"] == 0
     assert result["summary"]["side_counts"] == {}
+    assert result["summary"]["replacement_count"] == 0
+    assert result["summary"]["lineage_missing_count"] == 0
+    assert result["summary"]["non_exact_d0_count"] == 0
+    assert result["summary"]["model_variant_counts"] == {}
     assert result["orders"] == []
     conn.close.assert_called_once()
 

@@ -68,35 +68,68 @@ def _clob_order_id(status: Any) -> str | None:
     return None
 
 
-def _mark_missing(conn: sqlite3.Connection, order_id: int, *, now_iso: str) -> None:
-    conn.execute(
+def _open_order_keys(open_orders: Any) -> set[str]:
+    keys: set[str] = set()
+    if not isinstance(open_orders, list):
+        return keys
+    for order in open_orders:
+        if not isinstance(order, dict):
+            continue
+        for key in ("id", "orderID", "order_id", "hash", "order_hash"):
+            value = order.get(key)
+            if value:
+                keys.add(str(value))
+    return keys
+
+
+def _mark_missing(
+    conn: sqlite3.Connection,
+    order_id: int,
+    order_hash: str,
+    *,
+    now_iso: str,
+) -> bool:
+    cur = conn.execute(
         """
         UPDATE v2_orders
         SET status = 'cancelled',
             terminal_reason = ?,
             updated_at = ?
         WHERE id = ?
+          AND mode = 'live'
+          AND execution_algo = ?
+          AND order_hash = ?
+          AND COALESCE(clob_order_id, '') = ''
+          AND LOWER(status) IN ('sent', 'acked', 'partial')
         """,
-        (TERMINAL_REASON, now_iso, order_id),
+        (TERMINAL_REASON, now_iso, order_id, v2cfg.V2_D0_XGB_ALGO_NAME, order_hash),
     )
+    return cur.rowcount > 0
 
 
 def _attach_clob_id(
     conn: sqlite3.Connection,
     order_id: int,
+    order_hash: str,
     clob_order_id: str,
     *,
     now_iso: str,
-) -> None:
-    conn.execute(
+) -> bool:
+    cur = conn.execute(
         """
         UPDATE v2_orders
         SET clob_order_id = ?,
             updated_at = ?
         WHERE id = ?
+          AND mode = 'live'
+          AND execution_algo = ?
+          AND order_hash = ?
+          AND COALESCE(clob_order_id, '') = ''
+          AND LOWER(status) IN ('sent', 'acked', 'partial')
         """,
-        (clob_order_id, now_iso, order_id),
+        (clob_order_id, now_iso, order_id, v2cfg.V2_D0_XGB_ALGO_NAME, order_hash),
     )
+    return cur.rowcount > 0
 
 
 async def reconcile_ghost_orders(
@@ -114,18 +147,22 @@ async def reconcile_ghost_orders(
         "scanned": len(orders),
         "missing_on_clob": 0,
         "attached_clob_id": 0,
+        "present_in_open_orders": 0,
         "present_without_id": 0,
         "lookup_failed": 0,
+        "skipped_race": 0,
         "mutated": 0,
         "order_ids": [],
     }
     now_iso = _utc_now_iso(now)
+    open_order_keys: set[str] = set()
 
     if apply and hasattr(exchange, "get_open_orders"):
         open_orders = await exchange.get_open_orders()
         summary["preflight_open_orders_ok"] = open_orders is not None
         if open_orders is None:
             raise RuntimeError("CLOB open-orders preflight failed; refusing to mutate ghost orders")
+        open_order_keys = _open_order_keys(open_orders)
 
     for order in orders:
         order_id = int(order["id"])
@@ -133,11 +170,16 @@ async def reconcile_ghost_orders(
         status = await exchange.get_order(order_hash)
 
         if _is_not_found_response(status):
+            if apply and order_hash in open_order_keys:
+                summary["present_in_open_orders"] += 1
+                continue
             summary["missing_on_clob"] += 1
             summary["order_ids"].append(order_id)
             if apply:
-                _mark_missing(conn, order_id, now_iso=now_iso)
-                summary["mutated"] += 1
+                if _mark_missing(conn, order_id, order_hash, now_iso=now_iso):
+                    summary["mutated"] += 1
+                else:
+                    summary["skipped_race"] += 1
             continue
 
         if status is None:
@@ -148,8 +190,10 @@ async def reconcile_ghost_orders(
         if clob_order_id:
             summary["attached_clob_id"] += 1
             if apply:
-                _attach_clob_id(conn, order_id, clob_order_id, now_iso=now_iso)
-                summary["mutated"] += 1
+                if _attach_clob_id(conn, order_id, order_hash, clob_order_id, now_iso=now_iso):
+                    summary["mutated"] += 1
+                else:
+                    summary["skipped_race"] += 1
         else:
             summary["present_without_id"] += 1
 

@@ -1,8 +1,10 @@
 # D0 XGB Caveat Hardening Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Fix the three D0 XGB caveats: strict exact-D0 lead gating, traceable replacement-order lineage, and repeatable ghost-order reconciliation.
+
+**Status:** Implemented on `feat/d0-xgb-caveat-hardening`; final verification/restart evidence belongs in the session summary and changelog.
 
 **Architecture:** Keep D0 XGB live routing narrow: exact `lead_hours == 0` plus city-local market date. Persist lineage directly on `v2_orders` so passive, improve, and cross attempts can be audited without log reconstruction. Add a focused reconciliation script that can prove whether hash-only live rows exist on CLOB before marking them terminal.
 
@@ -41,7 +43,7 @@
 - Modify: `tests/test_d0_xgb_running_max_policy.py`
 - Modify: `tests/test_signal_engine_d0_xgb_dispatch.py`
 
-- [ ] **Step 1: Write failing strict-lead tests**
+- [x] **Step 1: Write failing strict-lead tests**
 
 In `tests/test_d0_xgb_running_max_policy.py`, change the default helper to use exact D0:
 
@@ -168,7 +170,7 @@ assert (
 )
 ```
 
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 2: Run tests to verify failure**
 
 Run:
 
@@ -181,7 +183,7 @@ uv run pytest \
 
 Expected: FAIL because `lead_hours=1` is still accepted by `is_d0_xgb_live_lead_hours()`.
 
-- [ ] **Step 3: Implement strict lead gate**
+- [x] **Step 3: Implement strict lead gate**
 
 In `v2/config.py`, replace `is_d0_xgb_live_lead_hours` with:
 
@@ -194,7 +196,7 @@ def is_d0_xgb_live_lead_hours(lead_hours: int | None) -> bool:
     return lead == 0
 ```
 
-- [ ] **Step 4: Update D0 XGB tests that used lead `3` as D0**
+- [x] **Step 4: Update D0 XGB tests that used lead `3` as D0**
 
 In `tests/test_d0_xgb_running_max_policy.py`, replace D0 XGB fixture rows using:
 
@@ -212,7 +214,7 @@ Only replace D0 XGB order/signal fixtures in this file. Do not replace unrelated
 
 In `tests/test_signal_engine_d0_xgb_dispatch.py`, replace the D0 XGB bypass prefilter call with `lead_hours=0` as shown in Step 1.
 
-- [ ] **Step 5: Run focused strict-lead regression**
+- [x] **Step 5: Run focused strict-lead regression**
 
 Run:
 
@@ -226,7 +228,7 @@ uv run pytest \
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit strict lead gate**
+- [x] **Step 6: Commit strict lead gate**
 
 ```bash
 git add v2/config.py tests/test_d0_xgb_running_max_policy.py tests/test_signal_engine_d0_xgb_dispatch.py
@@ -241,7 +243,7 @@ git commit -m "fix: require exact d0 lead for xgb running max"
 - Modify: `v2/oms.py`
 - Modify: `tests/test_d0_xgb_running_max_policy.py`
 
-- [ ] **Step 1: Write failing lineage test for replacement signals**
+- [x] **Step 1: Write failing lineage test for replacement signals**
 
 In `tests/test_d0_xgb_running_max_policy.py`, replace `test_build_d0_xgb_replacement_signal_preserves_side_and_attempt` with this stronger version:
 
@@ -300,7 +302,7 @@ def test_build_d0_xgb_replacement_signal_preserves_side_attempt_and_lineage():
     assert replacement["_reprice_cancel_db_id"] == 10
 ```
 
-- [ ] **Step 2: Write failing insert-order lineage test**
+- [x] **Step 2: Write failing insert-order lineage test**
 
 Append this test to `tests/test_d0_xgb_running_max_policy.py`:
 
@@ -374,7 +376,7 @@ def test_oms_insert_order_persists_d0_xgb_lineage(tmp_path, monkeypatch):
     }
 ```
 
-- [ ] **Step 3: Run tests to verify failure**
+- [x] **Step 3: Run tests to verify failure**
 
 Run:
 
@@ -387,7 +389,7 @@ uv run pytest \
 
 Expected: FAIL because `v2_orders` does not have lineage columns and replacements do not populate lineage fields.
 
-- [ ] **Step 4: Add lineage columns to schema and migrations**
+- [x] **Step 4: Add lineage columns to schema and migrations**
 
 In `v2/oms.py`, add these columns to `_CREATE_V2_ORDERS` after `signal_id INTEGER,`:
 
@@ -413,7 +415,7 @@ In `_ensure_tables`, after existing `v2_orders` column migrations, add:
                         raise
 ```
 
-- [ ] **Step 5: Persist lineage in rejected and accepted order rows**
+- [x] **Step 5: Persist lineage in rejected and accepted order rows**
 
 In `_build_rejected_order`, add these fields to the returned dict:
 
@@ -452,7 +454,7 @@ Add the matching values directly after `order["signal_id"]`:
 
 Update the SQL placeholder count so the number of `?` placeholders matches the new column count.
 
-- [ ] **Step 6: Load lineage in open D0 XGB order query**
+- [x] **Step 6: Load lineage in open D0 XGB order query**
 
 In `_get_open_d0_xgb_orders`, add `signal_id`, `parent_order_id`, `root_signal_id`, and `model_variant` to the `SELECT` list:
 
@@ -479,7 +481,7 @@ Update the returned dict index mapping:
 
 Continue incrementing the remaining indices in order.
 
-- [ ] **Step 7: Propagate lineage into D0 XGB replacements**
+- [x] **Step 7: Propagate lineage into D0 XGB replacements**
 
 In `_build_d0_xgb_replacement_signal`, compute lineage before `replacement = { ... }`:
 
@@ -498,7 +500,7 @@ Add these fields to the replacement dict:
             "_model_variant": model_variant,
 ```
 
-- [ ] **Step 8: Run lineage tests**
+- [x] **Step 8: Run lineage tests**
 
 Run:
 
@@ -512,7 +514,7 @@ uv run pytest \
 
 Expected: PASS.
 
-- [ ] **Step 9: Commit lineage persistence**
+- [x] **Step 9: Commit lineage persistence**
 
 ```bash
 git add v2/oms.py tests/test_d0_xgb_running_max_policy.py
@@ -528,7 +530,7 @@ git commit -m "feat: persist d0 xgb order lineage"
 - Create: `tests/test_d0_xgb_ghost_reconcile.py`
 - Modify: `docs/TODO.md`
 
-- [ ] **Step 1: Write failing ghost reconciliation tests**
+- [x] **Step 1: Write failing ghost reconciliation tests**
 
 Create `tests/test_d0_xgb_ghost_reconcile.py`:
 
@@ -681,7 +683,7 @@ def test_reconcile_keeps_row_when_open_order_matches_token():
     assert row["terminal_reason"] is None
 ```
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run:
 
@@ -691,7 +693,7 @@ uv run pytest tests/test_d0_xgb_ghost_reconcile.py -q
 
 Expected: FAIL with `ModuleNotFoundError` because `scripts.reconcile_d0_xgb_ghost_orders` does not exist.
 
-- [ ] **Step 3: Create ghost reconciliation script**
+- [x] **Step 3: Create ghost reconciliation script**
 
 Create `scripts/reconcile_d0_xgb_ghost_orders.py`:
 
@@ -857,7 +859,7 @@ if __name__ == "__main__":
     raise SystemExit(main())
 ```
 
-- [ ] **Step 4: Fix the async helper bug before running**
+- [x] **Step 4: Fix the async helper bug before running**
 
 The `main()` code above nests `asyncio.run()` inside an event loop. Replace the `main()` run block with this synchronous CLOB wrapper:
 
@@ -901,7 +903,7 @@ def main(argv: list[str] | None = None) -> int:
 
 Remove the unused `_load_clob_state()` function if present.
 
-- [ ] **Step 5: Run ghost reconciliation tests**
+- [x] **Step 5: Run ghost reconciliation tests**
 
 Run:
 
@@ -911,7 +913,7 @@ uv run pytest tests/test_d0_xgb_ghost_reconcile.py -q
 
 Expected: PASS.
 
-- [ ] **Step 6: Add recurring ops command**
+- [x] **Step 6: Add recurring ops command**
 
 In `docs/TODO.md`, update the D0 XGB recurring analytics line to include:
 
@@ -919,7 +921,7 @@ In `docs/TODO.md`, update the D0 XGB recurring analytics line to include:
 `uv run python -m scripts.reconcile_d0_xgb_ghost_orders`; use `--fix` only after the dry-run output shows hash-only rows absent from CLOB open orders and `get_order(hash)` returns empty.
 ```
 
-- [ ] **Step 7: Run dry-run ghost reconciler**
+- [x] **Step 7: Run dry-run ghost reconciler**
 
 Run:
 
@@ -929,7 +931,7 @@ uv run python -m scripts.reconcile_d0_xgb_ghost_orders
 
 Expected: prints a stats dict and does not modify DB. If `checked > 0`, inspect every row before running `--fix`.
 
-- [ ] **Step 8: Commit ghost reconciler**
+- [x] **Step 8: Commit ghost reconciler**
 
 ```bash
 git add scripts/reconcile_d0_xgb_ghost_orders.py tests/test_d0_xgb_ghost_reconcile.py docs/TODO.md
@@ -944,7 +946,7 @@ git commit -m "feat: add d0 xgb ghost order reconciler"
 - Modify: `scripts/report_d0_xgb_running_max_metrics.py`
 - Modify: `tests/test_d0_xgb_running_max_metrics.py`
 
-- [ ] **Step 1: Write failing metrics test**
+- [x] **Step 1: Write failing metrics test**
 
 In `tests/test_d0_xgb_running_max_metrics.py`, update `setup_conn()` table schema to include:
 
@@ -1054,7 +1056,7 @@ def test_report_counts_lineage_and_non_exact_d0_rows():
     assert report["summary"]["model_variant_counts"] == {"xgb_base": 2, "unknown": 1}
 ```
 
-- [ ] **Step 2: Run test to verify failure**
+- [x] **Step 2: Run test to verify failure**
 
 Run:
 
@@ -1064,7 +1066,7 @@ uv run pytest tests/test_d0_xgb_running_max_metrics.py::test_report_counts_linea
 
 Expected: FAIL because metrics do not select or summarize lineage fields.
 
-- [ ] **Step 3: Select optional lineage columns**
+- [x] **Step 3: Select optional lineage columns**
 
 In `scripts/report_d0_xgb_running_max_metrics.py`, add these fields to the order query:
 
@@ -1080,7 +1082,7 @@ and add these format args:
                     model_variant=_select_column(order_columns, "model_variant"),
 ```
 
-- [ ] **Step 4: Add summary counters**
+- [x] **Step 4: Add summary counters**
 
 After existing counters in `build_report_from_conn`, add:
 
@@ -1105,7 +1107,7 @@ Add these fields to `summary`:
         "model_variant_counts": dict(model_variant_counts),
 ```
 
-- [ ] **Step 5: Run metrics tests**
+- [x] **Step 5: Run metrics tests**
 
 Run:
 
@@ -1115,7 +1117,7 @@ uv run pytest tests/test_d0_xgb_running_max_metrics.py -q
 
 Expected: PASS.
 
-- [ ] **Step 6: Run live metrics smoke**
+- [x] **Step 6: Run live metrics smoke**
 
 Run:
 
@@ -1128,7 +1130,7 @@ Expected:
 - `summary.non_exact_d0_count` is `0` after Task 1 is deployed.
 - `summary.lineage_missing_count` can be non-zero for pre-migration rows, but new rows after restart should trend to `0`.
 
-- [ ] **Step 7: Commit metrics diagnostics**
+- [x] **Step 7: Commit metrics diagnostics**
 
 ```bash
 git add scripts/report_d0_xgb_running_max_metrics.py tests/test_d0_xgb_running_max_metrics.py
@@ -1142,7 +1144,7 @@ git commit -m "feat: expose d0 xgb lineage metrics"
 **Files:**
 - No code changes expected.
 
-- [ ] **Step 1: Run focused regression suite**
+- [x] **Step 1: Run focused regression suite**
 
 Run:
 
@@ -1158,7 +1160,7 @@ uv run pytest \
 
 Expected: PASS.
 
-- [ ] **Step 2: Run E2E D0 XGB test**
+- [x] **Step 2: Run E2E D0 XGB test**
 
 Run:
 
@@ -1168,7 +1170,7 @@ uv run pytest tests/test_e2e_d0_xgb_running_max.py -q
 
 Expected: PASS.
 
-- [ ] **Step 3: Run smoke checks**
+- [x] **Step 3: Run smoke checks**
 
 Run:
 
@@ -1183,7 +1185,7 @@ Expected:
 - Ghost reconcile dry-run does not mutate DB.
 - Health check has no hard failures.
 
-- [ ] **Step 4: Final exact-D0 DB audit**
+- [x] **Step 4: Final exact-D0 DB audit**
 
 Run:
 
@@ -1201,7 +1203,7 @@ ORDER BY lead_hours;
 
 Expected: every newly created D0 XGB live order has `lead_hours = 0`. Older pre-change rows may appear until the 24h window rolls off; list them before restart if present.
 
-- [ ] **Step 5: Restart V2 and dashboard after merge**
+- [x] **Step 5: Restart V2 and dashboard after merge**
 
 Use the repo’s existing restart/runbook command. If using launchctl locally, run the same service restart used in the previous D0 rollout:
 
@@ -1212,7 +1214,7 @@ launchctl kickstart -k gui/$(id -u)/com.polymarket.dashboard
 
 Expected: one `v2.main` process and one dashboard process are running.
 
-- [ ] **Step 6: Post-restart verification**
+- [x] **Step 6: Post-restart verification**
 
 Run:
 
@@ -1228,7 +1230,7 @@ Expected:
 - Metrics endpoint/report works.
 - Ghost reconcile dry-run has `checked=0` or explainable rows.
 
-- [ ] **Step 7: Commit final docs if changed**
+- [x] **Step 7: Commit final docs if changed**
 
 ```bash
 git status --short

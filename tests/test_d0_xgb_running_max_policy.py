@@ -1304,6 +1304,52 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
 
 
 @pytest.mark.asyncio
+async def test_d0_xgb_revalidation_cancels_non_exact_d0_open_order(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-13",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.08,
+        "clob_order_id": "clob-1",
+        "status": "acked",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 3,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": "xgb",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    cancel = AsyncMock(return_value=True)
+    get_edge = AsyncMock(return_value={"edge": -0.20, "model_prob": 0.20})
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_cancel_order", cancel)
+    monkeypatch.setattr(oms, "_get_current_edge_context", get_edge)
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["checked"] == 1
+    assert stats["cancelled"] == 1
+    assert stats["reposted"] == 0
+    assert stats["crossed"] == 0
+    assert cancel.await_args.args[1] == v2cfg.V2_D0_XGB_NOT_D0_REJECT_REASON
+    get_edge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_d0_xgb_revalidation_cancels_old_sent_hash_without_clob_id(monkeypatch):
     from datetime import datetime, timedelta, timezone
 

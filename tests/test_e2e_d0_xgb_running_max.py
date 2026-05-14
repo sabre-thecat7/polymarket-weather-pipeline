@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from scripts.report_d0_xgb_running_max_metrics import build_report_from_conn
+
 
 @pytest.mark.asyncio
 async def test_d0_xgb_live_order_revalidates_with_xgb_and_reposts(tmp_path, monkeypatch):
@@ -206,21 +208,45 @@ async def test_d0_xgb_live_order_revalidates_with_xgb_and_reposts(tmp_path, monk
 
         conn = _conn()
         rows = conn.execute(
-            "SELECT execution_algo, execution_stage, price, status FROM v2_orders ORDER BY id"
+            """SELECT execution_algo, execution_stage, price, status, signal_id,
+                      parent_order_id, root_signal_id, model_variant
+               FROM v2_orders
+               ORDER BY id"""
         ).fetchall()
+        report = build_report_from_conn(
+            conn,
+            mode="live",
+            hours=24,
+            now=now + timedelta(minutes=1),
+        )
         conn.close()
 
     assert len(rows) == 3
     assert rows[0]["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
     assert rows[0]["status"] == "cancelled"
+    assert rows[0]["signal_id"] == 1
+    assert rows[0]["parent_order_id"] is None
+    assert rows[0]["root_signal_id"] == 1
+    assert rows[0]["model_variant"] == "xgb_base"
     assert rows[1]["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
     assert rows[1]["status"] == "cancelled"
     assert rows[1]["execution_stage"].startswith("improve_")
     assert rows[1]["price"] > rows[0]["price"]
+    assert rows[1]["signal_id"] == 1
+    assert rows[1]["parent_order_id"] == 1
+    assert rows[1]["root_signal_id"] == 1
+    assert rows[1]["model_variant"] == "xgb_base"
     assert rows[2]["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
     assert rows[2]["status"] == "acked"
     assert rows[2]["execution_stage"] == v2cfg.V2_D0_XGB_STAGE_CROSS
     assert rows[2]["price"] == pytest.approx(0.30)
+    assert rows[2]["signal_id"] == 1
+    assert rows[2]["parent_order_id"] == 2
+    assert rows[2]["root_signal_id"] == 1
+    assert rows[2]["model_variant"] == "xgb_base"
+    assert report["summary"]["replacement_count"] == 2
+    assert report["summary"]["lineage_missing_count"] == 0
+    assert report["summary"]["non_exact_d0_count"] == 0
     assert exchange.n == 3
     assert exchange.posts[2]["side"] == "NO"
     assert exchange.posts[2]["token_id"] == "token-no"
