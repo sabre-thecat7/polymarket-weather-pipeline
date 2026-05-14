@@ -2473,8 +2473,9 @@ class TestSignalEngine:
                     async def go():
                         await engine._generate_signals("NYC", target_date, "test")
 
-                    with patch("v2.signal_engine.datetime", fixed_datetime):
-                        _run(go())
+                    with patch("v2.signal_engine.v2cfg.V2_D0_XGB_LIVE_CITIES", set()):
+                        with patch("v2.signal_engine.datetime", fixed_datetime):
+                            _run(go())
 
             conn = sqlite3.connect(handle.name)
             rows = conn.execute(
