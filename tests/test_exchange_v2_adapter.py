@@ -140,6 +140,24 @@ def test_post_signed_order_returns_terminal_reject_for_region_restriction(monkey
     }
 
 
+def test_post_signed_order_returns_terminal_reject_for_local_auth_failure(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    fake = FakePostErrorClient(FakeApiError("Could not create api key"))
+    exchange = Exchange(client_factory=lambda: fake)
+
+    result = asyncio.run(
+        exchange.post_signed_order(
+            FakeSignedOrder(), side="NO", token_id="token", price=0.5, size=10
+        )
+    )
+
+    assert result == {
+        "rejected": True,
+        "reject_reason": "clob_auth_rejected",
+        "status_code": None,
+    }
+
+
 def test_post_signed_order_keeps_network_timeout_ambiguous(monkeypatch):
     monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
     fake = FakePostErrorClient(TimeoutError("socket timed out"))

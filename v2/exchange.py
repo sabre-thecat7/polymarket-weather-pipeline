@@ -52,7 +52,7 @@ def _classify_post_reject(exc: Exception) -> dict[str, object] | None:
             "reject_reason": "clob_region_restricted",
             "status_code": status_code,
         }
-    if status_code in {401, 403} and ("auth" in text or "api key" in text):
+    if (status_code in {None, 401, 403}) and ("auth" in text or "api key" in text):
         return {
             "rejected": True,
             "reject_reason": "clob_auth_rejected",
