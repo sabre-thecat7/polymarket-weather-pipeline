@@ -109,6 +109,30 @@ def test_fetch_ghost_orders_filters_to_hash_only_live_d0_xgb(tmp_path):
     assert [row["order_hash"] for row in rows] == ["0xghost"]
 
 
+def test_shared_fetch_hash_only_orders_supports_age_window(tmp_path):
+    from datetime import timedelta
+
+    from v2.d0_xgb_ghosts import fetch_hash_only_orders
+
+    conn = _setup_db(tmp_path)
+    now = datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc)
+    _insert_order(conn, order_hash="0xyoung")
+    conn.execute(
+        "UPDATE v2_orders SET updated_at = ? WHERE order_hash = ?",
+        ((now - timedelta(seconds=30)).isoformat(), "0xyoung"),
+    )
+    _insert_order(conn, order_hash="0xold")
+    conn.execute(
+        "UPDATE v2_orders SET updated_at = ? WHERE order_hash = ?",
+        ((now - timedelta(seconds=300)).isoformat(), "0xold"),
+    )
+    conn.commit()
+
+    rows = fetch_hash_only_orders(conn, min_age_s=120, now=now)
+
+    assert [row["order_hash"] for row in rows] == ["0xold"]
+
+
 @pytest.mark.asyncio
 async def test_reconcile_dry_run_does_not_mutate_missing_order(tmp_path):
     conn = _setup_db(tmp_path)
