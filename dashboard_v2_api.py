@@ -22,6 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import config
 from db_router import get_conn
+from scripts.report_d0_xgb_running_max_metrics import (
+    build_report_from_conn as build_d0_xgb_report,
+)
 from scripts.report_d1_yes_lotto_metrics import (
     build_report_from_conn as build_d1_yes_lotto_report,
 )
@@ -125,6 +128,8 @@ def _entry_strategy(signal_source: str | None, execution_algo: str | None) -> st
     passive_algo = (getattr(v2cfg, "V2_NO_EMPTY_BOOK_PASSIVE_ALGO_NAME", "") or "").strip().lower()
     if source in {"running_max", "d0_running_max", "d0_shadow", "d0_shadow_running_max"}:
         return "running_max"
+    if algo == "d0_xgb_running_max_limit_escalation":
+        return "d0_xgb_running_max"
     if passive_algo and algo == passive_algo:
         return "passive_no_empty_book"
     return source or "ols"
@@ -2913,6 +2918,50 @@ async def d1_yes_lotto_metrics(mode: str = "dry", hours: int = 48):
     except (sqlite3.Error, TypeError, ValueError):
         log.exception("d1-yes-lotto-metrics endpoint failed")
         return _empty_d1_yes_lotto_payload(mode, hours)
+    finally:
+        if conn:
+            conn.close()
+
+
+def _empty_d0_xgb_running_max_payload(mode: str, hours: int) -> dict:
+    return {
+        "summary": {
+            "mode": mode,
+            "hours": hours,
+            "order_count": 0,
+            "filled_count": 0,
+            "cancelled_count": 0,
+            "rejected_count": 0,
+            "working_count": 0,
+            "size_usd": 0.0,
+            "realized_pnl": 0.0,
+            "gross_profit": 0.0,
+            "gross_loss": 0.0,
+            "profit_factor": None,
+            "side_counts": {},
+            "status_counts": {},
+            "tier_counts": {},
+            "edge_bucket_counts": {},
+            "execution_stage_counts": {},
+            "terminal_reason_counts": {},
+            "pnl_by_side": {},
+        },
+        "orders": [],
+    }
+
+
+@app.get("/api/d0-xgb-running-max-metrics")
+async def d0_xgb_running_max_metrics(mode: str = "live", hours: int = 24):
+    """D0 XGB running-max order, P&L, and execution visibility."""
+    mode = mode if mode in {"dry", "live"} else "live"
+    hours = min(max(hours, 1), 168)
+    conn = None
+    try:
+        conn = _get_db()
+        return build_d0_xgb_report(conn, mode=mode, hours=hours)
+    except (sqlite3.Error, TypeError, ValueError):
+        log.exception("d0-xgb-running-max-metrics endpoint failed")
+        return _empty_d0_xgb_running_max_payload(mode, hours)
     finally:
         if conn:
             conn.close()
