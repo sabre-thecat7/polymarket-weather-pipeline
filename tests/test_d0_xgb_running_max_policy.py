@@ -1745,6 +1745,149 @@ async def test_d0_xgb_revalidation_first_absence_proof_increments_and_keeps(tmp_
 
 
 @pytest.mark.asyncio
+async def test_d0_xgb_revalidation_terminalize_guard_preserves_row_that_gained_clob_id(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+    from datetime import timedelta
+
+    from v2.oms import OMS
+
+    db_path = tmp_path / "d0_xgb_terminalize_guard.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+    old = (now - timedelta(seconds=300)).isoformat()
+    exchange = MagicMock()
+    exchange.get_open_orders = AsyncMock(return_value=[])
+    exchange.get_order = AsyncMock(return_value={})
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_MIN_AGE_S", 240)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS", 2)
+
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        oms = OMS(exchange=exchange, mode="live")
+        oms._hash_recovery_enabled = False
+        conn = _conn()
+        conn.execute(
+            """INSERT INTO v2_orders (
+                   ts, city, market_date, bucket, side, price, size_usd, shares,
+                   edge, signal_source, status, condition_id, clob_token_id,
+                   lead_hours, mode, execution_algo, order_hash, posted_price,
+                   posted_shares, attempt_started_at, ghost_proof_count,
+                   ghost_last_proof_at, created_at, updated_at
+               ) VALUES (
+                   ?, 'NYC', '2026-05-13', '70-71', 'NO', 0.5, 10.0, 20.0,
+                   -0.1, 'xgb', 'sent', 'cond', 'token-no',
+                   0, 'live', ?, '0xmissing', 0.5,
+                   20.0, ?, 1, ?, ?, ?
+               )""",
+            [
+                old,
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                old,
+                (now - timedelta(seconds=120)).isoformat(),
+                old,
+                old,
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        def record_and_attach(order_id, now_iso, min_spacing_s):
+            conn = _conn()
+            conn.execute(
+                "UPDATE v2_orders SET clob_order_id = 'clob-raced', updated_at = ? WHERE id = ?",
+                [now_iso, order_id],
+            )
+            conn.commit()
+            conn.close()
+            return v2cfg.V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS
+
+        monkeypatch.setattr(oms, "_record_d0_xgb_ghost_proof", record_and_attach)
+
+        stats = await oms.revalidate_d0_xgb_orders()
+        conn = _conn()
+        row = conn.execute(
+            "SELECT status, terminal_reason, clob_order_id, ghost_proof_count "
+            "FROM v2_orders WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+    assert stats["cancelled"] == 0
+    assert stats["errors"] == 1
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+    assert row["clob_order_id"] == "clob-raced"
+    assert row["ghost_proof_count"] == 1
+
+
+def test_record_d0_xgb_ghost_proof_spacing_does_not_double_count(tmp_path):
+    import sqlite3
+    from datetime import timedelta
+
+    from v2.oms import OMS
+
+    db_path = tmp_path / "d0_xgb_proof_spacing.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+    old = (now - timedelta(seconds=300)).isoformat()
+
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        oms = OMS(mode="live")
+        conn = _conn()
+        conn.execute(
+            """INSERT INTO v2_orders (
+                   ts, city, market_date, bucket, side, price, size_usd, shares,
+                   edge, signal_source, status, condition_id, clob_token_id,
+                   lead_hours, mode, execution_algo, order_hash, posted_price,
+                   posted_shares, attempt_started_at, ghost_proof_count,
+                   created_at, updated_at
+               ) VALUES (
+                   ?, 'NYC', '2026-05-13', '70-71', 'NO', 0.5, 10.0, 20.0,
+                   -0.1, 'xgb', 'sent', 'cond', 'token-no',
+                   0, 'live', ?, '0xmissing', 0.5,
+                   20.0, ?, 0, ?, ?
+               )""",
+            [old, v2cfg.V2_D0_XGB_ALGO_NAME, old, old, old],
+        )
+        conn.commit()
+        conn.close()
+
+        first_count = oms._record_d0_xgb_ghost_proof(1, now.isoformat(), min_spacing_s=10)
+        same_window_count = oms._record_d0_xgb_ghost_proof(
+            1,
+            now.isoformat(),
+            min_spacing_s=10,
+        )
+        later_count = oms._record_d0_xgb_ghost_proof(
+            1,
+            (now + timedelta(seconds=11)).isoformat(),
+            min_spacing_s=10,
+        )
+        conn = _conn()
+        row = conn.execute(
+            "SELECT ghost_proof_count, ghost_last_proof_at FROM v2_orders WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+    assert first_count == 1
+    assert same_window_count == 1
+    assert later_count == 2
+    assert row["ghost_proof_count"] == 2
+    assert row["ghost_last_proof_at"] == (now + timedelta(seconds=11)).isoformat()
+
+
+@pytest.mark.asyncio
 async def test_d0_xgb_revalidation_open_order_match_keeps_without_proof(tmp_path, monkeypatch):
     import sqlite3
     from datetime import timedelta
@@ -1900,6 +2043,65 @@ async def test_d0_xgb_revalidation_recovers_hash_before_local_date_cancel(monkey
     assert order["clob_order_id"] == "0xhash"
     cancel.assert_awaited_once()
     assert cancel.await_args.args[0]["clob_order_id"] == "0xhash"
+    assert cancel.await_args.args[1] == "cancel_local_date_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_revalidation_attach_clob_id_falls_through_to_local_date_cancel(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from v2.oms import OMS
+
+    exchange = MagicMock()
+    exchange.get_open_orders = AsyncMock(return_value=[])
+    exchange.get_order = AsyncMock(return_value={})
+    oms = OMS(exchange=exchange, mode="live")
+    oms._hash_recovery_enabled = False
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-12",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.08,
+        "clob_order_id": None,
+        "order_hash": "0xhash",
+        "status": "sent",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 0,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": "xgb",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    cancel = AsyncMock(return_value=True)
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: False)
+    monkeypatch.setattr(oms, "_update_order_acked", MagicMock())
+    monkeypatch.setattr(oms, "_cancel_order", cancel)
+
+    monkeypatch.setattr(
+        "v2.d0_xgb_ghosts.prove_hash_only_order_absence",
+        lambda *args, **kwargs: SimpleNamespace(
+            outcome="attach_clob_id",
+            clob_order_id="clob-attached",
+        ),
+    )
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["cancelled"] == 1
+    assert order["clob_order_id"] == "clob-attached"
+    cancel.assert_awaited_once()
+    assert cancel.await_args.args[0]["clob_order_id"] == "clob-attached"
     assert cancel.await_args.args[1] == "cancel_local_date_mismatch"
 
 

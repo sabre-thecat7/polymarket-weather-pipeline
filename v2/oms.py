@@ -2958,15 +2958,56 @@ class OMS:
             if conn:
                 conn.close()
 
-    def _record_d0_xgb_ghost_proof(self, order_id: int, now_iso: str) -> int:
+    def _record_d0_xgb_ghost_proof(
+        self,
+        order_id: int,
+        now_iso: str,
+        min_spacing_s: float,
+    ) -> int:
         """Record one D0 XGB hash-only absence proof if the row is still eligible."""
+
+        def _parse_iso(value: str | None) -> datetime | None:
+            if not value:
+                return None
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed
+
         conn = None
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT COALESCE(ghost_proof_count, 0), ghost_last_proof_at
+                   FROM v2_orders
+                   WHERE id = ?
+                     AND mode = 'live'
+                     AND execution_algo = ?
+                     AND COALESCE(order_hash, '') != ''
+                     AND COALESCE(clob_order_id, '') = ''
+                     AND status IN ('sent', 'acked', 'partial')""",
+                [order_id, v2cfg.V2_D0_XGB_ALGO_NAME],
+            ).fetchone()
+            if not row:
+                conn.commit()
+                return 0
+
+            current_count = int(row[0] or 0)
+            now_dt = _parse_iso(now_iso)
+            last_dt = _parse_iso(row[1])
+            if now_dt and last_dt and (now_dt - last_dt).total_seconds() < min_spacing_s:
+                conn.commit()
+                return current_count
+
+            next_count = current_count + 1
             cur = conn.execute(
                 """UPDATE v2_orders
-                   SET ghost_proof_count = COALESCE(ghost_proof_count, 0) + 1,
+                   SET ghost_proof_count = ?,
                        ghost_last_proof_at = ?,
                        updated_at = ?
                    WHERE id = ?
@@ -2975,19 +3016,65 @@ class OMS:
                      AND COALESCE(order_hash, '') != ''
                      AND COALESCE(clob_order_id, '') = ''
                      AND status IN ('sent', 'acked', 'partial')""",
-                [now_iso, now_iso, order_id, v2cfg.V2_D0_XGB_ALGO_NAME],
+                [next_count, now_iso, now_iso, order_id, v2cfg.V2_D0_XGB_ALGO_NAME],
             )
             conn.commit()
             if cur.rowcount <= 0:
                 return 0
-            row = conn.execute(
-                "SELECT COALESCE(ghost_proof_count, 0) FROM v2_orders WHERE id = ?",
-                [order_id],
-            ).fetchone()
-            return int(row[0] or 0) if row else 0
+            return next_count
         except Exception:
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             log.exception("Failed to record D0 XGB ghost proof for order %d", order_id)
             return 0
+        finally:
+            if conn:
+                conn.close()
+
+    def _mark_d0_xgb_ghost_auto_terminalized(
+        self,
+        order_id: int,
+        order_hash: str,
+        required_proofs: int,
+        reason: str,
+    ) -> bool:
+        """Cancel a D0 XGB hash ghost only if the row still matches the proof target."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            cur = conn.execute(
+                """UPDATE v2_orders
+                   SET status = 'cancelled',
+                       terminal_reason = ?,
+                       updated_at = ?
+                   WHERE id = ?
+                     AND mode = 'live'
+                     AND execution_algo = ?
+                     AND order_hash = ?
+                     AND COALESCE(clob_order_id, '') = ''
+                     AND status IN ('sent', 'acked', 'partial')
+                     AND COALESCE(ghost_proof_count, 0) >= ?""",
+                [
+                    reason,
+                    datetime.now(timezone.utc).isoformat(),
+                    order_id,
+                    v2cfg.V2_D0_XGB_ALGO_NAME,
+                    order_hash,
+                    required_proofs,
+                ],
+            )
+            conn.commit()
+            if cur.rowcount > 0:
+                log.info("Marked D0 XGB ghost order %d cancelled (reason=%s)", order_id, reason)
+                return True
+            return False
+        except Exception:
+            log.exception("Failed to mark D0 XGB ghost order %d cancelled", order_id)
+            return False
         finally:
             if conn:
                 conn.close()
@@ -4157,6 +4244,18 @@ class OMS:
             else:
                 stats["errors"] += 1
 
+        async def _mark_d0_xgb_ghost_terminalized_and_count(order: dict, reason: str) -> None:
+            if await asyncio.to_thread(
+                self._mark_d0_xgb_ghost_auto_terminalized,
+                int(order["id"]),
+                str(order.get("order_hash") or ""),
+                v2cfg.V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS,
+                reason,
+            ):
+                stats["cancelled"] += 1
+            else:
+                stats["errors"] += 1
+
         for order in orders:
             stats["checked"] += 1
             try:
@@ -4249,9 +4348,10 @@ class OMS:
                                 self._record_d0_xgb_ghost_proof,
                                 int(order["id"]),
                                 utc_now_iso(now),
+                                max(5.0, float(v2cfg.V2_D0_XGB_REVAL_INTERVAL_S) / 2.0),
                             )
                             if proof_count >= v2cfg.V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS:
-                                await _mark_cancelled_and_count(
+                                await _mark_d0_xgb_ghost_terminalized_and_count(
                                     order,
                                     v2cfg.V2_D0_XGB_GHOST_AUTO_TERMINAL_REASON,
                                 )
@@ -4260,7 +4360,7 @@ class OMS:
                             continue
                         else:
                             stats["kept"] += 1
-                        continue
+                            continue
                     elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
                         await _cancel_and_count(order, "cancel_missing_clob_id")
                         continue
