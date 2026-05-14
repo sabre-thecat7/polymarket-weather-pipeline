@@ -217,6 +217,7 @@ This is the live D-0 XGB running-max sleeve. It is separate from the research-on
 - Run `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24`.
 - Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders` as a dry-run; use `--apply` only when it reports CLOB-missing hash-only rows.
 - Record PF, ROI, PnL, order count, fill count, reject count, cancel count, and working count.
+- Record exact-D0 violations, replacement count, missing lineage count, and model variant counts.
 - Break down by side, price tier, edge bucket, city, source freshness, and execution stage.
 - Green: overall PF >= 1.5, NO PF >= 2.0, YES PF >= 1.2.
 - Yellow: overall PF 1.1-1.5 or sparse fill count.

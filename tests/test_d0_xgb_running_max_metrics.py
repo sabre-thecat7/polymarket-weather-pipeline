@@ -27,7 +27,10 @@ def setup_conn():
             terminal_reason TEXT,
             reject_reason TEXT,
             observed_max_source TEXT,
-            observed_max_age_min REAL
+            observed_max_age_min REAL,
+            parent_order_id INTEGER,
+            root_signal_id INTEGER,
+            model_variant TEXT
         )"""
     )
     conn.execute(
@@ -212,6 +215,103 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
     assert report["summary"]["source_counts"] == {"metar": 1, "open_meteo_proxy": 1, "unknown": 1}
     assert report["summary"]["source_quality_counts"] == {"full": 1, "reduced": 1, "blocked": 1}
     assert report["summary"]["source_age_p95_min"] == 40.0
+
+
+def test_report_counts_lineage_and_non_exact_d0_rows():
+    conn = setup_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
+            terminal_reason, reject_reason, observed_max_source, observed_max_age_min,
+            parent_order_id, root_signal_id, model_variant)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "2026-05-13T12:00:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "NO",
+                0.25,
+                25,
+                100,
+                -0.08,
+                "xgb",
+                "filled",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                "filled",
+                None,
+                "metar",
+                12.0,
+                None,
+                1749133,
+                "xgb_base",
+            ),
+            (
+                2,
+                "2026-05-13T12:01:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "NO",
+                0.27,
+                20,
+                74,
+                -0.08,
+                "xgb",
+                "cancelled",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "improve_1",
+                "reprice",
+                None,
+                "metar",
+                12.0,
+                1,
+                1749133,
+                "xgb_base",
+            ),
+            (
+                3,
+                "2026-05-13T12:02:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "72-73",
+                "YES",
+                0.20,
+                20,
+                100,
+                0.08,
+                "xgb",
+                "cancelled",
+                "live",
+                3,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                "cancel_stale",
+                None,
+                "metar",
+                12.0,
+                None,
+                None,
+                None,
+            ),
+        ],
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-13T13:00:00+00:00")
+
+    assert report["summary"]["replacement_count"] == 1
+    assert report["summary"]["lineage_missing_count"] == 1
+    assert report["summary"]["non_exact_d0_count"] == 1
+    assert report["summary"]["model_variant_counts"] == {"xgb_base": 2, "unknown": 1}
 
 
 def test_report_includes_pnl_and_profit_factor():

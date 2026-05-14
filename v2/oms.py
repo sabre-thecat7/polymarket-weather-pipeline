@@ -1313,7 +1313,7 @@ class OMS:
         return {
             "signal_id": signal.get("signal_id"),
             "parent_order_id": signal.get("parent_order_id"),
-            "root_signal_id": signal.get("root_signal_id"),
+            "root_signal_id": signal.get("root_signal_id") or signal.get("signal_id"),
             "model_variant": signal.get("model_variant") or signal.get("variant"),
             "city": signal.get("city", ""),
             "market_date": signal.get("market_date", ""),
@@ -1784,7 +1784,7 @@ class OMS:
         order = {
             "signal_id": signal.get("signal_id"),
             "parent_order_id": signal.get("parent_order_id"),
-            "root_signal_id": signal.get("root_signal_id"),
+            "root_signal_id": signal.get("root_signal_id") or signal.get("signal_id"),
             "model_variant": signal.get("model_variant") or signal.get("variant"),
             "city": signal["city"],
             "market_date": signal["market_date"],
@@ -2089,8 +2089,8 @@ class OMS:
                     order["created_at"],
                     order["signal_id"],
                     order.get("parent_order_id"),
-                    order.get("root_signal_id"),
-                    order.get("model_variant"),
+                    order.get("root_signal_id") or order.get("signal_id"),
+                    order.get("model_variant") or order.get("variant"),
                     order["city"],
                     order["market_date"],
                     order["bucket"],

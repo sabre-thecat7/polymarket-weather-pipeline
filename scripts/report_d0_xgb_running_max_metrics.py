@@ -59,6 +59,15 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _safe_int(value: Any, default: int = -999) -> int:
+    try:
+        if value is None:
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _price_tier(price: Any) -> str:
     return v2cfg.d0_xgb_price_tier(price) or "unknown"
 
@@ -138,7 +147,8 @@ def build_report_from_conn(
                 """SELECT id, created_at, city, market_date, bucket, side, price, size_usd,
                           shares, edge, signal_source, status, mode, lead_hours,
                           execution_algo, {execution_stage}, {terminal_reason}, {reject_reason},
-                          {observed_max_source}, {observed_max_age_min}
+                          {observed_max_source}, {observed_max_age_min},
+                          {parent_order_id}, {root_signal_id}, {model_variant}
                    FROM v2_orders
                    WHERE mode = ?
                      AND execution_algo = ?
@@ -148,6 +158,9 @@ def build_report_from_conn(
                     reject_reason=_select_column(order_columns, "reject_reason"),
                     observed_max_source=_select_column(order_columns, "observed_max_source"),
                     observed_max_age_min=_select_column(order_columns, "observed_max_age_min"),
+                    parent_order_id=_select_column(order_columns, "parent_order_id"),
+                    root_signal_id=_select_column(order_columns, "root_signal_id"),
+                    model_variant=_select_column(order_columns, "model_variant"),
                 ),
                 [mode, v2cfg.V2_D0_XGB_ALGO_NAME],
             ).fetchall()
@@ -165,6 +178,15 @@ def build_report_from_conn(
     edge_counts = Counter(_edge_bucket(row.get("edge")) for row in rows)
     stage_counts = Counter(str(row.get("execution_stage") or "unknown") for row in rows)
     city_counts = Counter(str(row.get("city") or "unknown") for row in rows)
+    model_variant_counts = Counter(str(row.get("model_variant") or "unknown") for row in rows)
+    replacement_count = sum(1 for row in rows if row.get("parent_order_id") is not None)
+    lineage_missing_count = sum(
+        1
+        for row in rows
+        if str(row.get("execution_algo") or "") == v2cfg.V2_D0_XGB_ALGO_NAME
+        and (row.get("root_signal_id") is None or not str(row.get("model_variant") or "").strip())
+    )
+    non_exact_d0_count = sum(1 for row in rows if _safe_int(row.get("lead_hours")) != 0)
     if source_metadata_available:
         source_counts = Counter(str(row.get("observed_max_source") or "unknown") for row in rows)
         source_quality_counts = Counter(
@@ -222,6 +244,10 @@ def build_report_from_conn(
         "edge_bucket_counts": dict(edge_counts),
         "execution_stage_counts": dict(stage_counts),
         "city_counts": dict(city_counts),
+        "replacement_count": replacement_count,
+        "lineage_missing_count": lineage_missing_count,
+        "non_exact_d0_count": non_exact_d0_count,
+        "model_variant_counts": dict(model_variant_counts),
         "source_counts": dict(source_counts),
         "source_quality_counts": dict(source_quality_counts),
         "source_age_p95_min": source_age_p95,

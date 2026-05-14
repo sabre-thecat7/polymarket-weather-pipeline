@@ -878,6 +878,61 @@ def test_insert_order_persists_replacement_lineage(tmp_path):
     }
 
 
+def test_insert_order_defaults_root_signal_id_from_signal_id(tmp_path):
+    import sqlite3
+
+    from v2.oms import OMS, OrderState
+
+    db_path = tmp_path / "d0_xgb_lineage_root_default.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    oms = object.__new__(OMS)
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        oms._ensure_tables()
+        order_id = oms._insert_order(
+            {
+                "signal_id": 9003,
+                "model_variant": "xgb_base",
+                "city": "NYC",
+                "market_date": "2026-05-13",
+                "bucket": "70-71",
+                "side": "NO",
+                "price": 0.27,
+                "size_usd": 25.0,
+                "shares": 92.59,
+                "edge": -0.08,
+                "signal_source": "xgb",
+                "status": OrderState.NEW.value,
+                "condition_id": "cond",
+                "clob_token_id": "token",
+                "lead_hours": 0,
+                "local_hour": 15,
+                "hours_to_peak": 1.0,
+                "mode": "live",
+                "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+                "created_at": "2026-05-13T12:00:00+00:00",
+                "updated_at": "2026-05-13T12:00:00+00:00",
+            }
+        )
+
+        conn = _conn()
+        row = conn.execute(
+            "SELECT signal_id, root_signal_id, model_variant FROM v2_orders WHERE id = ?",
+            (order_id,),
+        ).fetchone()
+        conn.close()
+
+    assert dict(row) == {
+        "signal_id": 9003,
+        "root_signal_id": 9003,
+        "model_variant": "xgb_base",
+    }
+
+
 def test_oms_migrates_legacy_d0_xgb_order_metadata_columns(tmp_path):
     import sqlite3
 
