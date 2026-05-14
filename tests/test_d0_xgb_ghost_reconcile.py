@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+
+import pytest
+
+from scripts.reconcile_d0_xgb_ghost_orders import (
+    TERMINAL_REASON,
+    fetch_ghost_orders,
+    reconcile_ghost_orders,
+)
+from v2 import config as v2cfg
+
+
+class FakeExchange:
+    def __init__(self, responses, open_orders=None):
+        self.responses = responses
+        self.open_orders = open_orders
+        self.calls = []
+        self.open_order_calls = 0
+
+    async def get_order(self, order_hash):
+        self.calls.append(order_hash)
+        return self.responses.get(order_hash)
+
+    async def get_open_orders(self):
+        self.open_order_calls += 1
+        return self.open_orders
+
+
+def _setup_db(tmp_path):
+    db_path = tmp_path / "ghost_orders.db"
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_hash TEXT,
+            clob_order_id TEXT,
+            status TEXT,
+            mode TEXT,
+            execution_algo TEXT,
+            terminal_reason TEXT,
+            updated_at TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT
+        )
+        """
+    )
+    return conn
+
+
+def _insert_order(
+    conn,
+    *,
+    order_hash="0xhash",
+    clob_order_id=None,
+    status="sent",
+    mode="live",
+    execution_algo=None,
+):
+    conn.execute(
+        """
+        INSERT INTO v2_orders (
+            order_hash, clob_order_id, status, mode, execution_algo,
+            city, market_date, bucket, side, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, 'NYC', '2026-05-14', '70-71', 'NO', 'old')
+        """,
+        (
+            order_hash,
+            clob_order_id,
+            status,
+            mode,
+            execution_algo or v2cfg.V2_D0_XGB_ALGO_NAME,
+        ),
+    )
+    conn.commit()
+
+
+def test_fetch_ghost_orders_filters_to_hash_only_live_d0_xgb(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xghost")
+    _insert_order(conn, order_hash="0xhas-clob", clob_order_id="0xclob")
+    _insert_order(conn, order_hash="", clob_order_id=None)
+    _insert_order(conn, order_hash="0xdry", mode="dry")
+    _insert_order(conn, order_hash="0xother", execution_algo="other_algo")
+    _insert_order(conn, order_hash="0xfilled", status="filled")
+
+    rows = fetch_ghost_orders(conn)
+
+    assert [row["order_hash"] for row in rows] == ["0xghost"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_dry_run_does_not_mutate_missing_order(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xmissing")
+    exchange = FakeExchange({"0xmissing": {}}, open_orders=[])
+
+    summary = await reconcile_ghost_orders(
+        conn,
+        exchange=exchange,
+        apply=False,
+        now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
+    )
+
+    row = conn.execute("SELECT status, terminal_reason, updated_at FROM v2_orders").fetchone()
+    assert summary["missing_on_clob"] == 1
+    assert summary["mutated"] == 0
+    assert dict(row) == {"status": "sent", "terminal_reason": None, "updated_at": "old"}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_marks_missing_order_terminal(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xmissing")
+    exchange = FakeExchange({"0xmissing": {"status": "not found"}}, open_orders=[])
+
+    summary = await reconcile_ghost_orders(
+        conn,
+        exchange=exchange,
+        apply=True,
+        now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
+    )
+
+    row = conn.execute("SELECT status, terminal_reason, updated_at FROM v2_orders").fetchone()
+    assert summary["preflight_open_orders_ok"] is True
+    assert summary["missing_on_clob"] == 1
+    assert summary["mutated"] == 1
+    assert row["status"] == "cancelled"
+    assert row["terminal_reason"] == TERMINAL_REASON
+    assert row["updated_at"] == "2026-05-14T12:00:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_attaches_live_clob_id(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xlive")
+    exchange = FakeExchange(
+        {"0xlive": {"orderID": "0xclob-live", "status": "LIVE"}}, open_orders=[]
+    )
+
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+
+    row = conn.execute("SELECT status, clob_order_id, terminal_reason FROM v2_orders").fetchone()
+    assert summary["attached_clob_id"] == 1
+    assert summary["mutated"] == 1
+    assert row["status"] == "sent"
+    assert row["clob_order_id"] == "0xclob-live"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_none_lookup_does_not_cancel(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xerror")
+    exchange = FakeExchange({"0xerror": None}, open_orders=[])
+
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+
+    row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
+    assert summary["lookup_failed"] == 1
+    assert summary["mutated"] == 0
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_refuses_to_mutate_when_preflight_fails(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xmissing")
+    exchange = FakeExchange({"0xmissing": {}}, open_orders=None)
+
+    with pytest.raises(RuntimeError, match="preflight failed"):
+        await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+
+    row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
+    assert exchange.open_order_calls == 1
+    assert exchange.calls == []
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None

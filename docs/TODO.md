@@ -56,6 +56,7 @@
 | Daily for first 7 live days, then weekly if stable | D1 YES lotto sleeve review: review PF/PnL, OLS vs XGB, overlap/disagreement, fill/cancel/repost, stale cancels, duplicate-key rejects, cap usage, and city/source concentration | `python -m scripts.report_d1_yes_lotto_metrics --trading-db-path data/trading.db --mode live --hours 24 --output reports/d1_yes_lotto_metrics_latest.md` |
 | Daily | D1 YES lotto balanced fill review: attempts, ACKs, fills, cross fills, passive fills, cancelled-unfilled, avg cancel age, terminal reasons, OLS/XGB split, city split, PF/PnL | `python -m scripts.report_d1_yes_lotto_metrics --mode live --hours 24`; dashboard D1 YES lotto panel |
 | Daily for first 7 live days, then weekly if stable | D0 XGB running-max review: PF, ROI/PnL, order/fill/reject/cancel/working counts, side split, price tier, edge bucket, city, source freshness, and execution stage | `/api/d0-xgb-running-max-metrics?mode=live&hours=24`; `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24` |
+| Daily during D0 XGB rollout, then after exchange/schema incidents | D0 XGB ghost-order reconciliation: hash-only working rows, missing CLOB orders, recovered CLOB ids, and rows marked terminal | Dry-run first: `uv run python -m scripts.reconcile_d0_xgb_ghost_orders`; apply only after review: `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --apply` |
 | Daily for 2 weeks after NO risk-gate update, then weekly | NO Gate Analytics: D1 vs D2 NO live performance, open NO exposure by lead/band, rejected-by-policy outcome replay, D2 OLS with/without XGB confirmation replay, and XGB shadow coverage/missingness | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports` |
 | Weekly | Simple D1/D2 roster review: use the May 5 tightened-gates window for city shuffles; compare current live roster vs all-city candidates, city winners/losers, tier, edge bucket, lead-hour uplift, and resolved-date count | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports`; use the weekly NO Gate Analytics rollup; no separate script needed unless this becomes too manual |
 | Weekly | NO calibration and XGB promotion review: bucket-hit calibration by price band, XGB disagreement audit, D2 XGB-confirmation promotion decision, and PF >= 1.5 sleeve check | `docs/XGB_RECURRING_ANALYTICS.md`, `docs/PF_1_5_MODEL_ONBOARDING.md`, NO Gate Analytics weekly rollup |
@@ -214,6 +215,7 @@ This is the live D-0 XGB running-max sleeve. It is separate from the research-on
 
 - Review `/api/d0-xgb-running-max-metrics?mode=live&hours=24`.
 - Run `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24`.
+- Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders` as a dry-run; use `--apply` only when it reports CLOB-missing hash-only rows.
 - Record PF, ROI, PnL, order count, fill count, reject count, cancel count, and working count.
 - Break down by side, price tier, edge bucket, city, source freshness, and execution stage.
 - Green: overall PF >= 1.5, NO PF >= 2.0, YES PF >= 1.2.
