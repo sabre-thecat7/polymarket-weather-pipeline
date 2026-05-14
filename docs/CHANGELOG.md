@@ -16,7 +16,7 @@ All notable changes to the Polymarket Weather Trading system.
 ### Operations
 - Restart V2 and dashboard after deployment.
 - Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` before any `--apply --limit 20`.
-- During rollout, review `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2` every 30 minutes. Treat persistent `sent_without_clob_id_count > 0`, any ghost-blocked rejects, or `confirmed_working_count == 0` during active D0 XGB firing as red.
+- During rollout, review `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2` every 30 minutes. Treat persistent `sent_without_clob_id_count > 0`, any ghost-blocked rejects, or `db_clob_id_working_count == 0` during active D0 XGB firing as red.
 
 ## [2026-05-14] — D0 XGB Caveat Hardening
 

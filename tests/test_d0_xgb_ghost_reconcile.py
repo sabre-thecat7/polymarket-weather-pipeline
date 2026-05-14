@@ -203,7 +203,8 @@ async def test_reconcile_apply_does_not_mark_missing_when_local_fill_exists(tmp_
     )
 
     row = conn.execute("SELECT status, terminal_reason FROM v2_orders WHERE id = 1").fetchone()
-    assert summary["missing_on_clob"] == 1
+    assert summary["missing_on_clob"] == 0
+    assert summary["order_ids"] == []
     assert summary["mutated"] == 0
     assert summary["skipped_race"] == 1
     assert row["status"] == "sent"
@@ -297,7 +298,8 @@ async def test_reconcile_apply_skips_race_when_row_changes_after_scan(tmp_path):
     summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=20)
 
     row = conn.execute("SELECT status, clob_order_id, terminal_reason FROM v2_orders").fetchone()
-    assert summary["missing_on_clob"] == 1
+    assert summary["missing_on_clob"] == 0
+    assert summary["order_ids"] == []
     assert summary["skipped_race"] == 1
     assert summary["mutated"] == 0
     assert row["status"] == "sent"
@@ -438,6 +440,24 @@ async def test_reconcile_apply_attaches_live_clob_id(tmp_path):
     assert summary["attached_clob_id"] == 1
     assert summary["mutated"] == 1
     assert row["status"] == "acked"
+    assert row["clob_order_id"] == "0xclob-live"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_attaches_live_clob_id_without_downgrading_partial(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xlive", status="partial")
+    exchange = FakeExchange(
+        {"0xlive": {"orderID": "0xclob-live", "status": "LIVE"}}, open_orders=[]
+    )
+
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True, limit=20)
+
+    row = conn.execute("SELECT status, clob_order_id, terminal_reason FROM v2_orders").fetchone()
+    assert summary["attached_clob_id"] == 1
+    assert summary["mutated"] == 1
+    assert row["status"] == "partial"
     assert row["clob_order_id"] == "0xclob-live"
     assert row["terminal_reason"] is None
 

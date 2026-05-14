@@ -332,7 +332,7 @@ async def test_d0_xgb_hash_only_ghost_unblocks_fresh_signal_after_auto_reconcile
 
     with patch("v2.oms.get_conn", side_effect=_conn):
         oms = OMS(exchange=exchange, redis=redis, model_server=None, mode="live")
-        oms._hash_recovery_enabled = False
+        oms._hash_recovery_enabled = True
         conn = _conn()
         conn.execute(
             """INSERT INTO v2_orders (

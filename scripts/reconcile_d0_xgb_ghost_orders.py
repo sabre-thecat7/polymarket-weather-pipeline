@@ -73,7 +73,7 @@ def _attach_clob_id(
     cur = conn.execute(
         """
         UPDATE v2_orders
-        SET status = 'acked',
+        SET status = CASE WHEN LOWER(status) = 'partial' THEN status ELSE 'acked' END,
             clob_order_id = ?,
             updated_at = ?
         WHERE id = ?
@@ -193,12 +193,16 @@ async def reconcile_ghost_orders(
                 summary["skipped_race"] += 1
                 continue
 
-            summary["missing_on_clob"] += 1
-            summary["order_ids"].append(order_id)
-            if _mark_missing(conn, order_id, order_hash, now_iso=now_iso):
-                summary["mutated"] += 1
+            if apply:
+                if _mark_missing(conn, order_id, order_hash, now_iso=now_iso):
+                    summary["missing_on_clob"] += 1
+                    summary["order_ids"].append(order_id)
+                    summary["mutated"] += 1
+                else:
+                    summary["skipped_race"] += 1
             else:
-                summary["skipped_race"] += 1
+                summary["missing_on_clob"] += 1
+                summary["order_ids"].append(order_id)
             continue
 
         if proof.outcome == "lookup_failed":

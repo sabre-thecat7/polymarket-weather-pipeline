@@ -3088,7 +3088,7 @@ class OMS:
             conn.execute("PRAGMA busy_timeout=5000")
             cur = conn.execute(
                 """UPDATE v2_orders
-                   SET status = ?,
+                   SET status = CASE WHEN LOWER(status) = 'partial' THEN status ELSE ? END,
                        clob_order_id = ?,
                        execution_algo = ?,
                        ghost_proof_count = 0,
@@ -4420,7 +4420,7 @@ class OMS:
                                 order.get("id"),
                                 str(order_hash)[:16],
                             )
-                        if hash_status:
+                        if hash_status is not None:
                             try:
                                 from v2.d0_xgb_ghosts import (
                                     clob_order_id_from_status,
@@ -4429,14 +4429,15 @@ class OMS:
                             except Exception:
                                 clob_order_id_from_status = None
                                 is_not_found_response = None
+                            hash_not_found = (
+                                bool(is_not_found_response(hash_status))
+                                if is_not_found_response
+                                else False
+                            )
                             recovered_clob_id = (
-                                None
-                                if is_not_found_response and is_not_found_response(hash_status)
-                                else (
-                                    clob_order_id_from_status(hash_status)
-                                    if clob_order_id_from_status
-                                    else None
-                                )
+                                clob_order_id_from_status(hash_status)
+                                if clob_order_id_from_status and not hash_not_found
+                                else None
                             )
                             if recovered_clob_id:
                                 clob_order_id = recovered_clob_id
@@ -4451,7 +4452,7 @@ class OMS:
                                 else:
                                     stats["errors"] += 1
                                     continue
-                            else:
+                            elif not hash_not_found:
                                 await asyncio.to_thread(
                                     self._reset_d0_xgb_ghost_proof,
                                     int(order["id"]),
@@ -4508,6 +4509,7 @@ class OMS:
                         elif (
                             proof
                             and proof.outcome == "missing"
+                            and self.hash_recovery_enabled
                             and v2cfg.V2_D0_XGB_GHOST_AUTO_RECONCILE_ENABLED
                             and attempt_age_s >= v2cfg.V2_D0_XGB_GHOST_AUTO_MIN_AGE_S
                             and attempt_age_s <= v2cfg.V2_D0_XGB_GHOST_AUTO_MAX_AGE_S

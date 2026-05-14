@@ -242,9 +242,10 @@ def build_report_from_conn(
     terminal_counts = Counter(
         str(row.get("terminal_reason") or row.get("reject_reason") or "unknown") for row in rows
     )
+    active_working_rows = [row for row in all_rows if _status(row) in WORKING_STATUSES]
     hash_only_working_rows = [
         row
-        for row in rows
+        for row in active_working_rows
         if _status(row) in WORKING_STATUSES
         and _has_text(row.get("order_hash"))
         and not _has_text(row.get("clob_order_id"))
@@ -256,13 +257,15 @@ def build_report_from_conn(
         and _has_text(row.get("order_hash"))
         and not _has_text(row.get("clob_order_id"))
     }
-    confirmed_working_count = sum(
+    db_clob_id_working_count = sum(
         1
-        for row in rows
+        for row in active_working_rows
         if _status(row) in WORKING_STATUSES and _has_text(row.get("clob_order_id"))
     )
     sent_without_clob_id_count = sum(
-        1 for row in rows if _status(row) == "sent" and not _has_text(row.get("clob_order_id"))
+        1
+        for row in active_working_rows
+        if _status(row) == "sent" and not _has_text(row.get("clob_order_id"))
     )
     ghost_blocked_duplicate_count = sum(
         1
@@ -311,7 +314,8 @@ def build_report_from_conn(
         idx = min(len(source_ages) - 1, int((len(source_ages) - 1) * 0.95 + 0.999999))
         source_age_p95 = round(source_ages[idx], 1)
 
-    working_count = sum(status_counts.get(s, 0) for s in WORKING_STATUSES)
+    window_working_count = sum(status_counts.get(s, 0) for s in WORKING_STATUSES)
+    working_count = len(active_working_rows)
     summary = {
         "mode": mode,
         "hours": hours,
@@ -320,13 +324,17 @@ def build_report_from_conn(
         "cancelled_count": status_counts.get("cancelled", 0) + status_counts.get("canceled", 0),
         "rejected_count": status_counts.get("rejected", 0),
         "working_count": working_count,
+        "window_working_count": window_working_count,
+        "active_working_count": working_count,
         "hash_only_working_count": len(hash_only_working_rows),
         "sent_without_clob_id_count": sent_without_clob_id_count,
-        "confirmed_working_count": confirmed_working_count,
+        "confirmed_working_count": db_clob_id_working_count,
+        "db_clob_id_working_count": db_clob_id_working_count,
+        "confirmed_working_source": "db_clob_id_present_not_clob_verified",
         "ghost_blocked_duplicate_count": ghost_blocked_duplicate_count,
         "ghost_blocked_opposing_count": ghost_blocked_opposing_count,
         "ghost_rate": round(len(hash_only_working_rows) / working_count, 3) if working_count else 0,
-        "confirmed_working_rate": round(confirmed_working_count / working_count, 3)
+        "confirmed_working_rate": round(db_clob_id_working_count / working_count, 3)
         if working_count
         else 0,
         "size_usd": round(sum(_safe_float(row.get("size_usd")) for row in rows), 2),

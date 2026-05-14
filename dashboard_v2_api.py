@@ -2938,6 +2938,8 @@ async def d1_yes_lotto_metrics(mode: str = "dry", hours: int = 48):
 def _empty_d0_xgb_running_max_payload(mode: str, hours: int) -> dict:
     return {
         "summary": {
+            "unavailable": True,
+            "error": "metrics_unavailable",
             "mode": mode,
             "hours": hours,
             "order_count": 0,
@@ -2945,9 +2947,13 @@ def _empty_d0_xgb_running_max_payload(mode: str, hours: int) -> dict:
             "cancelled_count": 0,
             "rejected_count": 0,
             "working_count": 0,
+            "window_working_count": 0,
+            "active_working_count": 0,
             "hash_only_working_count": 0,
             "sent_without_clob_id_count": 0,
             "confirmed_working_count": 0,
+            "db_clob_id_working_count": 0,
+            "confirmed_working_source": "unavailable",
             "ghost_blocked_duplicate_count": 0,
             "ghost_blocked_opposing_count": 0,
             "ghost_rate": 0,

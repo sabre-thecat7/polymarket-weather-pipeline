@@ -361,7 +361,7 @@
                 <div id="d0-xgb-hash-only" class="text-slate-100 font-mono text-base">0</div>
             </div>
             <div class="p-2 rounded" style="background:#111827;">
-                <div class="text-slate-500">Confirmed</div>
+                <div class="text-slate-500">DB CLOB ID</div>
                 <div id="d0-xgb-confirmed" class="text-slate-100 font-mono text-base">0</div>
             </div>
             <div class="p-2 rounded" style="background:#111827;">
@@ -944,6 +944,24 @@
 
     function updateD0XgbRunningMaxMetrics(payload) {
         const summary = payload?.summary || {};
+        if (summary.unavailable || payload?.unavailable) {
+            document.getElementById('d0-xgb-orders').textContent = 'ERR';
+            document.getElementById('d0-xgb-working').textContent = 'ERR';
+            document.getElementById('d0-xgb-filled').textContent = 'ERR';
+            document.getElementById('d0-xgb-rejected').textContent = 'ERR';
+            document.getElementById('d0-xgb-hash-only').textContent = 'ERR';
+            document.getElementById('d0-xgb-confirmed').textContent = 'ERR';
+            document.getElementById('d0-xgb-sent-no-clob').textContent = 'ERR';
+            document.getElementById('d0-xgb-dup-blocks').textContent = 'ERR';
+            document.getElementById('d0-xgb-opp-blocks').textContent = 'ERR';
+            document.getElementById('d0-xgb-ghost-rate').textContent = 'ERR';
+            document.getElementById('d0-xgb-pf').textContent = 'ERR';
+            document.getElementById('d0-xgb-source-age').textContent = 'ERR';
+            document.getElementById('d0-xgb-stale').textContent = 'ERR';
+            document.getElementById('d0-xgb-pnl').textContent = 'ERR';
+            document.getElementById('d0-xgb-meta').textContent = 'D0 XGB metrics unavailable';
+            return;
+        }
         const pf = summary.profit_factor == null ? 'n/a' : Number(summary.profit_factor).toFixed(2);
         const pnl = Number(summary.realized_pnl || 0);
         const sourceAge = summary.source_age_p95_min;
@@ -969,7 +987,7 @@
         pnlEl.className = `text-slate-100 font-mono text-base ${pnlClass(pnl)}`;
 
         document.getElementById('d0-xgb-meta').textContent =
-            `${summary.mode || currentMode} | ${summary.hours || 24}h | ghost ${Math.round(ghostRate * 100)}% | confirmed ${Math.round(confirmedRate * 100)}%`;
+            `${summary.mode || currentMode} | ${summary.hours || 24}h | ghost ${Math.round(ghostRate * 100)}% | db-id ${Math.round(confirmedRate * 100)}%`;
     }
 
     async function loadD0XgbRunningMaxMetrics() {

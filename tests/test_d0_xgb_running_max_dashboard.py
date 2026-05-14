@@ -65,7 +65,7 @@ def test_d0_xgb_metrics_endpoint_clamps_min_hours():
     conn.close.assert_called_once()
 
 
-def test_d0_xgb_metrics_endpoint_returns_empty_fallback_on_error():
+def test_d0_xgb_metrics_endpoint_returns_unavailable_fallback_on_error():
     conn = MagicMock()
 
     with (
@@ -76,6 +76,8 @@ def test_d0_xgb_metrics_endpoint_returns_empty_fallback_on_error():
 
     assert result["summary"]["mode"] == "live"
     assert result["summary"]["hours"] == 1
+    assert result["summary"]["unavailable"] is True
+    assert result["summary"]["error"] == "metrics_unavailable"
     assert result["summary"]["order_count"] == 0
     assert result["summary"]["side_counts"] == {}
     assert result["summary"]["replacement_count"] == 0
@@ -85,6 +87,7 @@ def test_d0_xgb_metrics_endpoint_returns_empty_fallback_on_error():
     assert result["summary"]["hash_only_working_count"] == 0
     assert result["summary"]["sent_without_clob_id_count"] == 0
     assert result["summary"]["confirmed_working_count"] == 0
+    assert result["summary"]["confirmed_working_source"] == "unavailable"
     assert result["summary"]["ghost_blocked_duplicate_count"] == 0
     assert result["summary"]["ghost_blocked_opposing_count"] == 0
     assert result["summary"]["ghost_rate"] == 0
@@ -382,7 +385,7 @@ def test_static_dashboard_knows_d0_xgb_strategy():
     assert "Hash-only" in html
     assert "Filled" in html
     assert "Rejected" in html
-    assert "Confirmed" in html
+    assert "DB CLOB ID" in html
     assert "Sent no CLOB" in html
     assert "Dup Blocks" in html
     assert "Opp Blocks" in html
@@ -437,7 +440,7 @@ def test_static_dashboard_d0_xgb_updater_is_null_safe():
           'd0-xgb-source-age': 'n/a',
           'd0-xgb-stale': 0,
           'd0-xgb-pnl': '0.00',
-          'd0-xgb-meta': 'live | 24h | ghost 0% | confirmed 0%'
+          'd0-xgb-meta': 'live | 24h | ghost 0% | db-id 0%'
         }};
 
         for (const [id, value] of Object.entries(expected)) {{
@@ -454,6 +457,19 @@ def test_static_dashboard_d0_xgb_updater_is_null_safe():
 
         if (elements['d0-xgb-sent-no-clob'].textContent !== 7) {{
           throw new Error(`d0-xgb-sent-no-clob expected 7 got ${{elements['d0-xgb-sent-no-clob'].textContent}}`);
+        }}
+
+        updateD0XgbRunningMaxMetrics({{
+          summary: {{
+            unavailable: true
+          }}
+        }});
+
+        if (elements['d0-xgb-meta'].textContent !== 'D0 XGB metrics unavailable') {{
+          throw new Error(`d0-xgb-meta unavailable got ${{elements['d0-xgb-meta'].textContent}}`);
+        }}
+        if (elements['d0-xgb-hash-only'].textContent !== 'ERR') {{
+          throw new Error(`d0-xgb-hash-only expected ERR got ${{elements['d0-xgb-hash-only'].textContent}}`);
         }}
         """
     )

@@ -675,14 +675,16 @@ def test_report_counts_d0_xgb_order_health_and_ghost_blocks():
     summary = report["summary"]
 
     assert summary["order_count"] == 5
-    assert summary["working_count"] == 2
-    assert summary["hash_only_working_count"] == 1
-    assert summary["sent_without_clob_id_count"] == 1
+    assert summary["working_count"] == 3
+    assert summary["window_working_count"] == 2
+    assert summary["active_working_count"] == 3
+    assert summary["hash_only_working_count"] == 2
+    assert summary["sent_without_clob_id_count"] == 2
     assert summary["confirmed_working_count"] == 1
     assert summary["ghost_blocked_duplicate_count"] == 1
     assert summary["ghost_blocked_opposing_count"] == 1
-    assert summary["ghost_rate"] == 0.5
-    assert summary["confirmed_working_rate"] == 0.5
+    assert summary["ghost_rate"] == 0.667
+    assert summary["confirmed_working_rate"] == 0.333
     first_order = next(row for row in report["orders"] if row["id"] == 1)
     assert first_order["clob_order_id"] == ""
     assert first_order["order_hash"] == "0xhash-only"
@@ -756,5 +758,10 @@ def test_report_counts_fresh_reject_blocked_by_old_hash_only_ghost():
     summary = report["summary"]
 
     assert summary["order_count"] == 1
-    assert summary["hash_only_working_count"] == 0
+    assert summary["working_count"] == 1
+    assert summary["window_working_count"] == 0
+    assert summary["active_working_count"] == 1
+    assert summary["hash_only_working_count"] == 1
+    assert summary["sent_without_clob_id_count"] == 1
+    assert summary["ghost_rate"] == 1.0
     assert summary["ghost_blocked_duplicate_count"] == 1

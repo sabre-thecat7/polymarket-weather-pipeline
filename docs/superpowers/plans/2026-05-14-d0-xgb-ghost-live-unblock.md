@@ -28,7 +28,7 @@
 | `v2/d0_xgb_ghosts.py` | Shared pure helpers for D0 XGB hash-only ghost detection, open-order normalization, fingerprint matching, proof recording, and safe terminalization. |
 | `scripts/reconcile_d0_xgb_ghost_orders.py` | CLI wrapper around shared ghost helpers; dry-run by default, guarded bounded `--apply --limit 20` for manual batches. |
 | `v2/oms.py` | Runtime hybrid auto-reconcile in D0 XGB revalidation; reject deterministic post failures immediately. |
-| `scripts/report_d0_xgb_running_max_metrics.py` | Metrics for hash-only working rows, confirmed working rows, ghost-blocked duplicates, and rates. |
+| `scripts/report_d0_xgb_running_max_metrics.py` | Metrics for hash-only working rows, DB rows with CLOB IDs, ghost-blocked duplicates, and rates. |
 | `dashboard_v2_api.py` | Empty/default fields for new D0 XGB order-health metrics. |
 | `static/dashboard.html` | D0 XGB panel fields for sent-without-CLOB, confirmed working, ghost duplicate blocks, and working health. |
 | `docs/TODO.md` | Recurring review thresholds and commands. |
@@ -1391,7 +1391,7 @@ git commit -m "feat: expose d0 xgb ghost order health"
 In `docs/TODO.md`, add this row to the recurring analytics table:
 
 ```markdown
-| Every 30 minutes during D0 XGB rollout, daily after stable | D0 XGB live order-health: hash-only working rows, confirmed working rows, ghost-blocked duplicates, deterministic CLOB rejects, and post-restart fills | `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2`; red if `sent_without_clob_id_count > 0` for two checks, `ghost_blocked_duplicate_count > 0`, or `confirmed_working_count == 0` while new D0 XGB signals are firing |
+| Every 30 minutes during D0 XGB rollout, daily after stable | D0 XGB live order-health: hash-only working rows, DB rows with CLOB IDs, ghost-blocked duplicates, deterministic CLOB rejects, and post-restart fills | `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2`; red if `sent_without_clob_id_count > 0` for two checks, `ghost_blocked_duplicate_count > 0`, or `db_clob_id_working_count == 0` while new D0 XGB signals are firing |
 ```
 
 - [x] **Step 2: Update changelog**

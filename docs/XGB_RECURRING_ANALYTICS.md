@@ -8,7 +8,7 @@ Use this workflow to answer three questions on a recurring basis:
 2. On resolved post-epoch data, does XGB beat OLS on the same keys?
 3. Does XGB add profitable new keys on top of the OLS baseline?
 4. Is the D-1 NO capped additive XGB live sleeve behaving within size, reject, and PF expectations?
-5. Is the approved exact-D0 XGB running-max live sleeve producing confirmed orders rather than hash-only blockers?
+5. Is the approved exact-D0 XGB running-max live sleeve producing DB rows with CLOB IDs rather than hash-only blockers?
 
 ## Cadence And Next Run
 
@@ -18,7 +18,7 @@ Treat this as the living schedule for the XGB recurring loop. When a run is comp
 | --- | --- | --- | --- | --- | --- |
 | XGB shadow coverage + `ScopeErr` drift check | Daily | 2026-04-23 | 2026-04-24 | `python -m scripts.validate_v2_execution --hours 168` or dashboard `/api/ops-xgb-shadow` | Confirms D-0/D-1/D-2 shadow is present and catches fresh scope drift before economics are interpreted. |
 | XGB capped-live D-1 NO watch | Daily after rollout | 2026-04-29 | First post-restart cycle | `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.reconcile_live --fills`, and dashboard live orders/rejects | Confirms capped XGB D-1 NO is additive live, not oversized, not in `70-85c`, and reconciles cleanly against CLOB. |
-| Exact-D0 XGB running-max order health | Every 30 minutes during rollout, then daily | 2026-05-14 | Next D0 XGB cycle | `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2`; dry-run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` | Confirms live D0 XGB orders are confirmed on CLOB, not blocked by hash-only rows, stale source gates, duplicate blockers, or sent-without-CLOB ghosts. |
+| Exact-D0 XGB running-max order health | Every 30 minutes during rollout, then daily | 2026-05-14 | Next D0 XGB cycle | `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2`; dry-run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` | Confirms live D0 XGB DB rows have CLOB IDs, not hash-only rows, stale source gates, duplicate blockers, or sent-without-CLOB ghosts. |
 | Fresh post-restart scope validation | Event-driven after every restart/reset | 2026-04-23 | Next service restart/reset | Fresh `v2_signal_blocks` slice plus `python -m scripts.health_check --post-restart`, `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.validate_v2_collectors --hours 48 --check`, and `python -m scripts.post_restart_gate` | Separates a real live-runtime regression from historical long-lookback residue. |
 | All-lead OLS vs XGB artifact refresh | Weekly | 2026-04-23 | 2026-04-30 | `python -m scripts.analyze_xgb_ols_definitive --min-market-date 2026-04-07 --leads D-0,D-1,D-2 --shadow-hours 168 --output-dir reports` | Refreshes the stamped artifact with the newest resolved sample and current shadow snapshot. |
 | Matched-key, additive-only, and Brier review | Weekly | 2026-04-23 | 2026-04-30 | Latest `reports/xgb_ols_post_epoch_*.md` artifact | Answers whether XGB beats OLS on the same keys, adds profitable new keys, or improves calibration enough to change governance. |
@@ -30,7 +30,7 @@ Treat this as the living schedule for the XGB recurring loop. When a run is comp
 2. Check `ScopeErr` first. `ScopeErr > 0` means non-D1 `xgb_disagree` rows are being logged as active blocks. Treat that as stale or mis-scoped runtime and restart V2 before using XGB coverage data for governance.
 3. Check `Coverage`, `missing_shadow_keys`, and `xgb_confirmed` / `xgb_disagree` counts by lead.
 4. For live D-1 NO, check XGB accepted/rejected counts, `xgb_live_pilot_disabled`, `live_no_70_85c_block`, and realized XGB notional against `V2_XGB_LIVE_SIZE_MULTIPLIER` / `V2_XGB_LIVE_MAX_SIZE_USD`.
-5. For exact-D0 XGB running max, check `confirmed_working_count`, `sent_without_clob_id_count`, `hash_only_working_count`, `ghost_blocked_duplicate_count`, and `ghost_blocked_opposing_count` before interpreting PF.
+5. For exact-D0 XGB running max, check `db_clob_id_working_count`, `sent_without_clob_id_count`, `hash_only_working_count`, `ghost_blocked_duplicate_count`, and `ghost_blocked_opposing_count` before interpreting PF. `confirmed_working_count` is a backward-compatible alias for DB rows with `clob_order_id`; it is not a live CLOB existence check.
 6. After a restart or scope fix, confirm with a short post-restart slice before escalating long-lookback `ScopeErr`. A 7-day or 24h window can retain historical pre-fix rows even when the fresh runtime is clean.
 
 ## Recurring Analysis Command

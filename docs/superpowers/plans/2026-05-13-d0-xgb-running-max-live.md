@@ -38,13 +38,13 @@ Expected measurement targets:
 
 ### 2026-05-14 Order-Health Caveat
 
-D0 XGB signals can be live while fills are blocked if hash-only `sent` rows lack `clob_order_id` and are absent from CLOB. Treat `working_count` as DB-working only. Use `confirmed_working_count`, `sent_without_clob_id_count`, `hash_only_working_count`, `ghost_blocked_duplicate_count`, `ghost_blocked_opposing_count`, and the ghost reconciler before judging live order health or live PF.
+D0 XGB signals can be live while fills are blocked if hash-only `sent` rows lack `clob_order_id` and are absent from CLOB. Treat `working_count` as DB-working only. Use `db_clob_id_working_count`, `sent_without_clob_id_count`, `hash_only_working_count`, `ghost_blocked_duplicate_count`, `ghost_blocked_opposing_count`, and the ghost reconciler before judging live order health or live PF.
 
 Rollout red checks:
 
 - `sent_without_clob_id_count > 0` for two consecutive 30-minute checks.
 - `ghost_blocked_duplicate_count > 0` or `ghost_blocked_opposing_count > 0`.
-- `confirmed_working_count == 0` while new D0 XGB signals are firing.
+- `db_clob_id_working_count == 0` while new D0 XGB signals are firing.
 - Reconciler dry-run shows missing rows that have not been manually reviewed.
 
 ## File Structure
