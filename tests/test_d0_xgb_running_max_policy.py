@@ -182,3 +182,136 @@ def test_oms_tags_live_d0_xgb_order_for_dashboard(monkeypatch):
     assert inserted["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
     assert inserted["execution_stage"] == v2cfg.V2_D0_XGB_STAGE_PASSIVE
     assert inserted["size_usd"] == pytest.approx(v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD)
+
+
+def test_d0_xgb_budget_rejects_when_total_cap_used(monkeypatch):
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    monkeypatch.setattr(oms, "_load_d0_xgb_deployed", lambda **kwargs: (2500.0, 0.0, 0.0))
+
+    assert (
+        oms._d0_xgb_budget_reject_reason(d0_signal(side="NO"), 10.0)
+        == v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+    )
+
+
+def test_d0_xgb_budget_rejects_when_city_cap_used(monkeypatch):
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    monkeypatch.setattr(oms, "_load_d0_xgb_deployed", lambda **kwargs: (100.0, 200.0, 0.0))
+
+    assert (
+        oms._d0_xgb_budget_reject_reason(d0_signal(side="NO"), 10.0)
+        == v2cfg.V2_D0_XGB_CITY_BUDGET_REJECT_REASON
+    )
+
+
+def test_d0_xgb_budget_rejects_when_side_cap_used(monkeypatch):
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    monkeypatch.setattr(
+        oms,
+        "_load_d0_xgb_deployed",
+        lambda **kwargs: (100.0, 0.0, v2cfg.V2_D0_XGB_NO_BUDGET_USD),
+    )
+
+    assert (
+        oms._d0_xgb_budget_reject_reason(d0_signal(side="NO"), 10.0)
+        == v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+    )
+
+
+def test_load_d0_xgb_deployed_filters_live_buy_algo_and_active_status(tmp_path):
+    import sqlite3
+
+    from v2.oms import OMS
+
+    db_path = tmp_path / "d0_xgb_budget.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = _conn()
+    conn.execute(
+        """CREATE TABLE v2_orders (
+               mode TEXT,
+               order_action TEXT,
+               execution_algo TEXT,
+               status TEXT,
+               size_usd REAL,
+               city TEXT,
+               market_date TEXT,
+               side TEXT
+           )"""
+    )
+    rows = [
+        ("live", "BUY", v2cfg.V2_D0_XGB_ALGO_NAME, "filled", 10.0, "NYC", "2026-05-13", "NO"),
+        ("live", None, v2cfg.V2_D0_XGB_ALGO_NAME, "new", 20.0, "NYC", "2026-05-13", "NO"),
+        ("live", "BUY", v2cfg.V2_D0_XGB_ALGO_NAME, "sent", 30.0, "NYC", "2026-05-13", "YES"),
+        ("live", "BUY", v2cfg.V2_D0_XGB_ALGO_NAME, "acked", 40.0, "Chicago", "2026-05-13", "NO"),
+        ("live", "BUY", v2cfg.V2_D0_XGB_ALGO_NAME, "partial", 50.0, "NYC", "2026-05-14", "NO"),
+        ("dry", "BUY", v2cfg.V2_D0_XGB_ALGO_NAME, "acked", 100.0, "NYC", "2026-05-13", "NO"),
+        ("live", "SELL", v2cfg.V2_D0_XGB_ALGO_NAME, "acked", 100.0, "NYC", "2026-05-13", "NO"),
+        ("live", "BUY", "other_algo", "acked", 100.0, "NYC", "2026-05-13", "NO"),
+        ("live", "BUY", v2cfg.V2_D0_XGB_ALGO_NAME, "cancelled", 100.0, "NYC", "2026-05-13", "NO"),
+        ("live", "BUY", v2cfg.V2_D0_XGB_ALGO_NAME, "resolved", 100.0, "NYC", "2026-05-13", "NO"),
+        ("live", "BUY", v2cfg.V2_D0_XGB_ALGO_NAME, "rejected", 100.0, "NYC", "2026-05-13", "NO"),
+    ]
+    conn.executemany(
+        """INSERT INTO v2_orders (
+               mode, order_action, execution_algo, status, size_usd,
+               city, market_date, side
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+
+    oms = object.__new__(OMS)
+    oms.mode = "live"
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        total, city_total, side_total = oms._load_d0_xgb_deployed(
+            city="NYC",
+            market_date="2026-05-13",
+            side="NO",
+        )
+
+    assert total == pytest.approx(150.0)
+    assert city_total == pytest.approx(60.0)
+    assert side_total == pytest.approx(120.0)
+
+
+def test_oms_persists_d0_xgb_budget_rejection(monkeypatch):
+    import asyncio
+
+    from v2.oms import OMS, OrderState
+
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    oms = OMS(exchange=MagicMock(), mode="live")
+
+    async def _run():
+        with (
+            patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+            patch.object(oms, "_is_duplicate", return_value=False),
+            patch.object(
+                oms,
+                "_d0_xgb_budget_reject_reason",
+                return_value=v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON,
+            ),
+            patch.object(oms, "_insert_order", return_value=4243) as mock_insert,
+        ):
+            result = await oms.on_signal(d0_signal())
+        return result, mock_insert
+
+    result, mock_insert = asyncio.run(_run())
+
+    assert result is None
+    inserted = mock_insert.call_args.args[0]
+    assert inserted["status"] == OrderState.REJECTED.value
+    assert inserted["reject_reason"] == v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
