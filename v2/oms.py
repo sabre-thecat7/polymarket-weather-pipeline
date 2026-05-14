@@ -281,6 +281,19 @@ class OMS:
         side = str(signal.get("side") or "").upper()
         if side not in {"YES", "NO"}:
             return v2cfg.V2_LIVE_BUY_INVALID_SIDE_REJECT_REASON
+        d0_xgb_reject = v2cfg.live_d0_xgb_reject_reason(
+            city=str(signal.get("city") or ""),
+            lead_hours=signal.get("lead_hours"),
+            side=side,
+            price=signal.get("price"),
+            edge=signal.get("edge"),
+            signal_source=str(signal.get("signal_source") or ""),
+            variant=signal.get("variant") or signal.get("model_variant"),
+            observed_max_source=signal.get("observed_max_source"),
+            observed_max_age_min=signal.get("observed_max_age_min"),
+        )
+        if d0_xgb_reject is None:
+            return None
         if side == "YES":
             return v2cfg.live_yes_lotto_reject_reason(
                 city=str(signal.get("city") or ""),
@@ -381,10 +394,60 @@ class OMS:
         signal_source = str(signal.get("signal_source", "ols") or "ols").lower()
         if self._is_d1_yes_lotto_signal(signal):
             return size
+        if self._is_d0_xgb_running_max_signal(signal):
+            return size
         if order_action != "BUY" or signal_source != "xgb":
             return size
         adjusted = float(size or 0.0) * v2cfg.V2_XGB_LIVE_SIZE_MULTIPLIER
         return round(min(adjusted, v2cfg.V2_XGB_LIVE_MAX_SIZE_USD), 2)
+
+    def _is_d0_xgb_running_max_signal(self, signal: dict) -> bool:
+        """Return True when a live signal belongs to the D0 XGB running-max sleeve."""
+        return (
+            v2cfg.live_d0_xgb_reject_reason(
+                city=str(signal.get("city") or ""),
+                lead_hours=signal.get("lead_hours"),
+                side=str(signal.get("side") or ""),
+                price=signal.get("price"),
+                edge=signal.get("edge"),
+                signal_source=str(signal.get("signal_source") or ""),
+                variant=signal.get("variant") or signal.get("model_variant"),
+                observed_max_source=signal.get("observed_max_source"),
+                observed_max_age_min=signal.get("observed_max_age_min"),
+            )
+            is None
+        )
+
+    def _d0_xgb_price_tier(self, signal: dict) -> str | None:
+        return v2cfg.d0_xgb_price_tier(signal.get("price"))
+
+    def _apply_d0_xgb_live_sizing_controls(self, signal: dict, size: float) -> float:
+        """Apply D0 XGB side/tier caps and source-quality downgrade."""
+        if self.mode != "live":
+            return size
+        if str(signal.get("order_action", "BUY") or "BUY").upper() != "BUY":
+            return size
+        if not self._is_d0_xgb_running_max_signal(signal):
+            return size
+
+        side = str(signal.get("side") or "").upper()
+        tier = self._d0_xgb_price_tier(signal)
+        if side == "NO":
+            capped = min(float(size or 0.0), v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD)
+        elif tier == "lotto":
+            capped = min(float(size or 0.0), v2cfg.V2_D0_XGB_YES_LOTTO_MAX_SIZE_USD)
+        elif tier == "core":
+            capped = min(float(size or 0.0), v2cfg.V2_D0_XGB_YES_CORE_MAX_SIZE_USD)
+        else:
+            capped = min(float(size or 0.0), v2cfg.V2_D0_XGB_YES_EXPENSIVE_MAX_SIZE_USD)
+
+        quality = v2cfg.d0_xgb_source_quality(
+            signal.get("observed_max_source"),
+            signal.get("observed_max_age_min"),
+        )
+        if quality == "reduced":
+            capped *= v2cfg.V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER
+        return round(capped, 2)
 
     def _is_d1_yes_lotto_signal(self, signal: dict) -> bool:
         """Return True when a signal is eligible for the D1 YES lotto sleeve."""
@@ -1228,6 +1291,7 @@ class OMS:
 
         size = self._apply_xgb_live_sizing_controls(signal, size)
         size = self._apply_d1_yes_lotto_live_sizing_controls(signal, size)
+        size = self._apply_d0_xgb_live_sizing_controls(signal, size)
         max_position = effective_bankroll(mode=self.mode) * 0.08
         if size > max_position:
             size = round(max_position, 2)
@@ -1305,6 +1369,10 @@ class OMS:
                 size,
                 min_order_shares,
             )
+
+        if self.mode == "live" and self._is_d0_xgb_running_max_signal(signal):
+            execution_algo = v2cfg.V2_D0_XGB_ALGO_NAME
+            signal["_execution_algo_hint"] = execution_algo
 
         if self.mode == "live" and self._is_d1_yes_lotto_signal(signal):
             execution_algo = (
@@ -1386,6 +1454,13 @@ class OMS:
                 await asyncio.to_thread(self._insert_order, reject_order)
                 return None
 
+        execution_stage = signal.get("_execution_stage")
+        if execution_stage is None and self.mode == "live":
+            if self._is_d0_xgb_running_max_signal(signal):
+                execution_stage = v2cfg.V2_D0_XGB_STAGE_PASSIVE
+            elif self._is_d1_yes_lotto_signal(signal):
+                execution_stage = v2cfg.V2_D1_YES_LOTTO_STAGE_PASSIVE
+
         # Create order in NEW state
         order = {
             "signal_id": signal.get("signal_id"),
@@ -1412,12 +1487,7 @@ class OMS:
             "latency_ms": round((time.monotonic() - t0) * 1000, 1),
             "attempt_started_at": signal.get("_attempt_started_at") or now,
             "repost_count": int(signal.get("_repost_count") or 0),
-            "execution_stage": signal.get("_execution_stage")
-            or (
-                v2cfg.V2_D1_YES_LOTTO_STAGE_PASSIVE
-                if self.mode == "live" and self._is_d1_yes_lotto_signal(signal)
-                else None
-            ),
+            "execution_stage": execution_stage,
             "terminal_reason": signal.get("_terminal_reason"),
             "created_at": now,
             "updated_at": now,
