@@ -187,6 +187,35 @@ def test_post_signed_order_returns_terminal_reject_for_response_body(monkeypatch
     assert fake.posted_order[1] == "GTC"
 
 
+def test_place_order_returns_none_for_terminal_rejected_post_response(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    fake = FakePostBodyRejectClient()
+    exchange = Exchange(client_factory=lambda: fake)
+
+    result = asyncio.run(exchange.place_order("token-no", "NO", 0.5, 10.0))
+
+    assert result is None
+    assert fake.posted_order[1] == "GTC"
+
+
+def test_post_signed_order_returns_terminal_reject_for_deterministic_400(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    fake = FakePostErrorClient(FakeApiError("insufficient balance", 400))
+    exchange = Exchange(client_factory=lambda: fake)
+
+    result = asyncio.run(
+        exchange.post_signed_order(
+            FakeSignedOrder(), side="NO", token_id="token", price=0.5, size=10
+        )
+    )
+
+    assert result == {
+        "rejected": True,
+        "reject_reason": "clob_deterministic_reject",
+        "status_code": 400,
+    }
+
+
 def test_post_signed_order_keeps_network_timeout_ambiguous(monkeypatch):
     monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
     fake = FakePostErrorClient(TimeoutError("socket timed out"))
