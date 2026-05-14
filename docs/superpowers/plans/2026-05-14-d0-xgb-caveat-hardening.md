@@ -1177,7 +1177,6 @@ Run:
 ```bash
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24
 uv run python -m scripts.reconcile_d0_xgb_ghost_orders
-uv run python -m scripts.health_check --post-restart
 ```
 
 Expected:
@@ -1222,6 +1221,7 @@ Run:
 ps aux | rg 'v2\\.main|dashboard_v2_api' | rg -v rg
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24
 uv run python -m scripts.reconcile_d0_xgb_ghost_orders
+uv run python -m scripts.health_check --post-restart
 ```
 
 Expected:
@@ -1229,6 +1229,7 @@ Expected:
 - Exactly one dashboard process.
 - Metrics endpoint/report works.
 - Ghost reconcile dry-run has `checked=0` or explainable rows.
+- Health check has no hard failures.
 
 - [x] **Step 7: Commit final docs if changed**
 
