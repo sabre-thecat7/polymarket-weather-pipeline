@@ -83,6 +83,39 @@ def _select_column(columns: set[str], column: str, default: str = "NULL") -> str
     return column if column in columns else f"{default} AS {column}"
 
 
+def _has_text(value: Any) -> bool:
+    return bool(str(value or "").strip())
+
+
+def _status(row: dict[str, Any]) -> str:
+    return str(row.get("status") or "").lower()
+
+
+def _reason(row: dict[str, Any]) -> str:
+    return str(row.get("terminal_reason") or row.get("reject_reason") or "").lower()
+
+
+def _order_key(row: dict[str, Any], *, include_side: bool = True) -> tuple[str, ...]:
+    parts = [
+        str(row.get("city") or ""),
+        str(row.get("market_date") or ""),
+        str(row.get("bucket") or ""),
+    ]
+    if include_side:
+        parts.append(str(row.get("side") or "").upper())
+    parts.append(str(row.get("mode") or ""))
+    return tuple(parts)
+
+
+def _opposite_side(side: Any) -> str | None:
+    value = str(side or "").upper()
+    if value == "YES":
+        return "NO"
+    if value == "NO":
+        return "YES"
+    return None
+
+
 def _edge_bucket(edge: Any) -> str:
     try:
         value = abs(float(edge))
@@ -148,7 +181,8 @@ def build_report_from_conn(
                           shares, edge, signal_source, status, mode, lead_hours,
                           execution_algo, {execution_stage}, {terminal_reason}, {reject_reason},
                           {observed_max_source}, {observed_max_age_min},
-                          {parent_order_id}, {root_signal_id}, {model_variant}
+                          {parent_order_id}, {root_signal_id}, {model_variant},
+                          {clob_order_id}, {order_hash}, {ghost_proof_count}, {ghost_last_proof_at}
                    FROM v2_orders
                    WHERE mode = ?
                      AND execution_algo = ?
@@ -161,6 +195,10 @@ def build_report_from_conn(
                     parent_order_id=_select_column(order_columns, "parent_order_id"),
                     root_signal_id=_select_column(order_columns, "root_signal_id"),
                     model_variant=_select_column(order_columns, "model_variant"),
+                    clob_order_id=_select_column(order_columns, "clob_order_id", "''"),
+                    order_hash=_select_column(order_columns, "order_hash", "''"),
+                    ghost_proof_count=_select_column(order_columns, "ghost_proof_count", "0"),
+                    ghost_last_proof_at=_select_column(order_columns, "ghost_last_proof_at"),
                 ),
                 [mode, v2cfg.V2_D0_XGB_ALGO_NAME],
             ).fetchall()
@@ -202,6 +240,46 @@ def build_report_from_conn(
     terminal_counts = Counter(
         str(row.get("terminal_reason") or row.get("reject_reason") or "unknown") for row in rows
     )
+    hash_only_working_rows = [
+        row
+        for row in rows
+        if _status(row) in WORKING_STATUSES
+        and _has_text(row.get("order_hash"))
+        and not _has_text(row.get("clob_order_id"))
+    ]
+    hash_only_working_keys = {_order_key(row) for row in hash_only_working_rows}
+    confirmed_working_count = sum(
+        1
+        for row in rows
+        if _status(row) in WORKING_STATUSES and _has_text(row.get("clob_order_id"))
+    )
+    sent_without_clob_id_count = sum(
+        1 for row in rows if _status(row) == "sent" and not _has_text(row.get("clob_order_id"))
+    )
+    ghost_blocked_duplicate_count = sum(
+        1
+        for row in rows
+        if _status(row) == "rejected"
+        and _reason(row) == "duplicate_order_exists"
+        and _order_key(row) in hash_only_working_keys
+    )
+    ghost_blocked_opposing_count = 0
+    for row in rows:
+        if _status(row) != "rejected" or _reason(row) != "opposing_order_exists":
+            continue
+        opposite_side = _opposite_side(row.get("side"))
+        if opposite_side is None:
+            continue
+        opposite_key = (
+            str(row.get("city") or ""),
+            str(row.get("market_date") or ""),
+            str(row.get("bucket") or ""),
+            opposite_side,
+            str(row.get("mode") or ""),
+        )
+        if opposite_key in hash_only_working_keys:
+            ghost_blocked_opposing_count += 1
+
     pnl_by_side: dict[str, float] = defaultdict(float)
     for row in rows:
         pnl_by_side[str(row.get("side") or "unknown").upper()] += _safe_float(
@@ -225,6 +303,7 @@ def build_report_from_conn(
         idx = min(len(source_ages) - 1, int((len(source_ages) - 1) * 0.95 + 0.999999))
         source_age_p95 = round(source_ages[idx], 1)
 
+    working_count = sum(status_counts.get(s, 0) for s in WORKING_STATUSES)
     summary = {
         "mode": mode,
         "hours": hours,
@@ -232,7 +311,16 @@ def build_report_from_conn(
         "filled_count": status_counts.get("filled", 0),
         "cancelled_count": status_counts.get("cancelled", 0) + status_counts.get("canceled", 0),
         "rejected_count": status_counts.get("rejected", 0),
-        "working_count": sum(status_counts.get(s, 0) for s in WORKING_STATUSES),
+        "working_count": working_count,
+        "hash_only_working_count": len(hash_only_working_rows),
+        "sent_without_clob_id_count": sent_without_clob_id_count,
+        "confirmed_working_count": confirmed_working_count,
+        "ghost_blocked_duplicate_count": ghost_blocked_duplicate_count,
+        "ghost_blocked_opposing_count": ghost_blocked_opposing_count,
+        "ghost_rate": round(len(hash_only_working_rows) / working_count, 3) if working_count else 0,
+        "confirmed_working_rate": round(confirmed_working_count / working_count, 3)
+        if working_count
+        else 0,
         "size_usd": round(sum(_safe_float(row.get("size_usd")) for row in rows), 2),
         "realized_pnl": round(sum(_safe_float(row.get("realized_pnl")) for row in rows), 2),
         "gross_profit": round(gross_profit, 2),

@@ -30,7 +30,11 @@ def setup_conn():
             observed_max_age_min REAL,
             parent_order_id INTEGER,
             root_signal_id INTEGER,
-            model_variant TEXT
+            model_variant TEXT,
+            clob_order_id TEXT,
+            order_hash TEXT,
+            ghost_proof_count INTEGER,
+            ghost_last_proof_at TEXT
         )"""
     )
     conn.execute(
@@ -452,6 +456,10 @@ def test_report_does_not_invent_stale_sources_for_legacy_schema():
     assert report["summary"]["source_quality_counts"] == {}
     assert report["summary"]["source_age_p95_min"] is None
     assert report["summary"]["stale_source_count"] == 0
+    assert report["summary"]["hash_only_working_count"] == 0
+    assert report["summary"]["confirmed_working_count"] == 0
+    assert report["summary"]["ghost_rate"] == 0
+    assert report["summary"]["confirmed_working_rate"] == 0
 
 
 def test_report_handles_legacy_schema_without_execution_algo():
@@ -503,3 +511,131 @@ def test_report_handles_legacy_schema_without_execution_algo():
 
     assert report["summary"]["order_count"] == 0
     assert report["orders"] == []
+
+
+def test_report_counts_d0_xgb_order_health_and_ghost_blocks():
+    conn = setup_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
+            terminal_reason, reject_reason, clob_order_id, order_hash, ghost_proof_count,
+            ghost_last_proof_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "2026-05-13T12:00:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "YES",
+                0.25,
+                25,
+                100,
+                0.08,
+                "xgb",
+                "sent",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                None,
+                None,
+                "",
+                "0xhash-only",
+                2,
+                "2026-05-13T12:04:00+00:00",
+            ),
+            (
+                2,
+                "2026-05-13T12:01:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "NO",
+                0.30,
+                30,
+                100,
+                -0.08,
+                "xgb",
+                "acked",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                None,
+                None,
+                "clob-123",
+                "0xconfirmed",
+                0,
+                None,
+            ),
+            (
+                3,
+                "2026-05-13T12:02:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "YES",
+                0.26,
+                25,
+                96,
+                0.07,
+                "xgb",
+                "rejected",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                "duplicate_order_exists",
+                None,
+                "",
+                "",
+                0,
+                None,
+            ),
+            (
+                4,
+                "2026-05-13T12:03:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "NO",
+                0.31,
+                25,
+                80,
+                -0.07,
+                "xgb",
+                "rejected",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                "opposing_order_exists",
+                None,
+                "",
+                "",
+                0,
+                None,
+            ),
+        ],
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-13T13:00:00+00:00")
+    summary = report["summary"]
+
+    assert summary["working_count"] == 2
+    assert summary["hash_only_working_count"] == 1
+    assert summary["sent_without_clob_id_count"] == 1
+    assert summary["confirmed_working_count"] == 1
+    assert summary["ghost_blocked_duplicate_count"] == 1
+    assert summary["ghost_blocked_opposing_count"] == 1
+    assert summary["ghost_rate"] == 0.5
+    assert summary["confirmed_working_rate"] == 0.5
+    first_order = next(row for row in report["orders"] if row["id"] == 1)
+    assert first_order["clob_order_id"] == ""
+    assert first_order["order_hash"] == "0xhash-only"
+    assert first_order["ghost_proof_count"] == 2
+    assert first_order["ghost_last_proof_at"] == "2026-05-13T12:04:00+00:00"

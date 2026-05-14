@@ -339,7 +339,7 @@
             <div class="card-header">D0 XGB Running Max</div>
             <div id="d0-xgb-meta" class="text-[11px] text-slate-500">Loading...</div>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-xs">
+        <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-11 gap-2 text-xs">
             <div class="p-2 rounded" style="background:#111827;">
                 <div class="text-slate-500">Orders</div>
                 <div id="d0-xgb-orders" class="text-slate-100 font-mono text-base">0</div>
@@ -349,12 +349,24 @@
                 <div id="d0-xgb-working" class="text-slate-100 font-mono text-base">0</div>
             </div>
             <div class="p-2 rounded" style="background:#111827;">
-                <div class="text-slate-500">Filled</div>
-                <div id="d0-xgb-filled" class="text-slate-100 font-mono text-base">0</div>
+                <div class="text-slate-500">Hash-only</div>
+                <div id="d0-xgb-hash-only" class="text-slate-100 font-mono text-base">0</div>
             </div>
             <div class="p-2 rounded" style="background:#111827;">
-                <div class="text-slate-500">Rejected</div>
-                <div id="d0-xgb-rejected" class="text-slate-100 font-mono text-base">0</div>
+                <div class="text-slate-500">Confirmed</div>
+                <div id="d0-xgb-confirmed" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Dup Blocks</div>
+                <div id="d0-xgb-dup-blocks" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Opp Blocks</div>
+                <div id="d0-xgb-opp-blocks" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Ghost Rate</div>
+                <div id="d0-xgb-ghost-rate" class="text-slate-100 font-mono text-base">0%</div>
             </div>
             <div class="p-2 rounded" style="background:#111827;">
                 <div class="text-slate-500">PF</div>
@@ -923,11 +935,16 @@
         const pf = summary.profit_factor == null ? 'n/a' : Number(summary.profit_factor).toFixed(2);
         const pnl = Number(summary.realized_pnl || 0);
         const sourceAge = summary.source_age_p95_min;
+        const ghostRate = Number(summary.ghost_rate || 0);
+        const confirmedRate = Number(summary.confirmed_working_rate || 0);
 
         document.getElementById('d0-xgb-orders').textContent = summary.order_count || 0;
         document.getElementById('d0-xgb-working').textContent = summary.working_count || 0;
-        document.getElementById('d0-xgb-filled').textContent = summary.filled_count || 0;
-        document.getElementById('d0-xgb-rejected').textContent = summary.rejected_count || 0;
+        document.getElementById('d0-xgb-hash-only').textContent = summary.hash_only_working_count || 0;
+        document.getElementById('d0-xgb-confirmed').textContent = summary.confirmed_working_count || 0;
+        document.getElementById('d0-xgb-dup-blocks').textContent = summary.ghost_blocked_duplicate_count || 0;
+        document.getElementById('d0-xgb-opp-blocks').textContent = summary.ghost_blocked_opposing_count || 0;
+        document.getElementById('d0-xgb-ghost-rate').textContent = `${Math.round(ghostRate * 100)}%`;
         document.getElementById('d0-xgb-pf').textContent = pf;
         document.getElementById('d0-xgb-source-age').textContent = sourceAge == null ? 'n/a' : `${sourceAge}m`;
         document.getElementById('d0-xgb-stale').textContent = summary.stale_source_count || 0;
@@ -937,7 +954,7 @@
         pnlEl.className = `text-slate-100 font-mono text-base ${pnlClass(pnl)}`;
 
         document.getElementById('d0-xgb-meta').textContent =
-            `${payload.summary?.mode || currentMode} | ${payload.summary?.hours || 24}h`;
+            `${payload.summary?.mode || currentMode} | ${payload.summary?.hours || 24}h | ghost ${Math.round(ghostRate * 100)}% | confirmed ${Math.round(confirmedRate * 100)}%`;
     }
 
     async function loadD0XgbRunningMaxMetrics() {

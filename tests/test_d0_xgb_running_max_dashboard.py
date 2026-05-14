@@ -78,6 +78,13 @@ def test_d0_xgb_metrics_endpoint_returns_empty_fallback_on_error():
     assert result["summary"]["lineage_missing_count"] == 0
     assert result["summary"]["non_exact_d0_count"] == 0
     assert result["summary"]["model_variant_counts"] == {}
+    assert result["summary"]["hash_only_working_count"] == 0
+    assert result["summary"]["sent_without_clob_id_count"] == 0
+    assert result["summary"]["confirmed_working_count"] == 0
+    assert result["summary"]["ghost_blocked_duplicate_count"] == 0
+    assert result["summary"]["ghost_blocked_opposing_count"] == 0
+    assert result["summary"]["ghost_rate"] == 0
+    assert result["summary"]["confirmed_working_rate"] == 0
     assert result["orders"] == []
     conn.close.assert_called_once()
 
@@ -360,3 +367,13 @@ def test_static_dashboard_knows_d0_xgb_strategy():
     assert "d0_xgb_running_max" in html
     assert "/api/d0-xgb-running-max-metrics?hours=24" in html
     assert "d0-xgb-orders" in html
+    assert "d0-xgb-hash-only" in html
+    assert "d0-xgb-confirmed" in html
+    assert "d0-xgb-dup-blocks" in html
+    assert "d0-xgb-opp-blocks" in html
+    assert "d0-xgb-ghost-rate" in html
+    assert "Hash-only" in html
+    assert "Confirmed" in html
+    assert "Dup Blocks" in html
+    assert "Opp Blocks" in html
+    assert "Ghost Rate" in html
