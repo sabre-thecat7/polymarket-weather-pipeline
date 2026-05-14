@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -33,7 +34,8 @@ def fetch_ghost_orders(
 ) -> list[dict[str, Any]]:
     conn.row_factory = sqlite3.Row
     sql = """
-        SELECT id, order_hash, clob_order_id, status, city, market_date, bucket, side
+        SELECT id, order_hash, clob_order_id, status, city, market_date, bucket, side,
+               clob_token_id, posted_price, posted_shares
         FROM v2_orders
         WHERE mode = 'live'
           AND execution_algo = ?
@@ -68,18 +70,101 @@ def _clob_order_id(status: Any) -> str | None:
     return None
 
 
-def _open_order_keys(open_orders: Any) -> set[str]:
-    keys: set[str] = set()
+def _safe_float(value: Any) -> float | None:
+    try:
+        if value in (None, ""):
+            return None
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _normalize_side(value: Any) -> str | None:
+    if value is None:
+        return None
+    side = str(value).strip().upper()
+    return side or None
+
+
+def _sides_compatible(order_side: Any, open_order_side: Any) -> bool:
+    side = _normalize_side(open_order_side)
+    if not side:
+        return True
+    if side in {"BUY", "BID"}:
+        return True
+    return side == _normalize_side(order_side)
+
+
+def _normalize_open_orders(open_orders: Any) -> list[dict[str, Any]]:
     if not isinstance(open_orders, list):
-        return keys
+        raise TypeError("CLOB open-orders payload must be a list")
+    normalized = []
     for order in open_orders:
         if not isinstance(order, dict):
             continue
-        for key in ("id", "orderID", "order_id", "hash", "order_hash"):
-            value = order.get(key)
-            if value:
-                keys.add(str(value))
-    return keys
+        order_id = order.get("id") or order.get("orderID") or order.get("order_id")
+        normalized.append(
+            {
+                "id": str(order_id) if order_id else None,
+                "token_id": (
+                    str(
+                        order.get("asset_id")
+                        or order.get("assetId")
+                        or order.get("token_id")
+                        or order.get("tokenID")
+                        or order.get("tokenId")
+                        or order.get("clob_token_id")
+                    )
+                    if (
+                        order.get("asset_id")
+                        or order.get("assetId")
+                        or order.get("token_id")
+                        or order.get("tokenID")
+                        or order.get("tokenId")
+                        or order.get("clob_token_id")
+                    )
+                    else None
+                ),
+                "side": _normalize_side(order.get("side") or order.get("side_type")),
+                "price": _safe_float(
+                    order.get("price") or order.get("limit_price") or order.get("limitPrice")
+                ),
+                "shares": _safe_float(
+                    order.get("original_size")
+                    or order.get("originalSize")
+                    or order.get("size")
+                    or order.get("quantity")
+                ),
+            }
+        )
+    return normalized
+
+
+def _open_order_keys(open_orders: list[dict[str, Any]]) -> set[str]:
+    return {str(order["id"]) for order in open_orders if order.get("id")}
+
+
+def _fingerprint_matches(order: dict[str, Any], open_orders: list[dict[str, Any]]) -> list[dict]:
+    token_id = str(order.get("clob_token_id") or "")
+    posted_price = _safe_float(order.get("posted_price"))
+    posted_shares = _safe_float(order.get("posted_shares"))
+    if not token_id or posted_price is None or posted_shares is None:
+        return []
+    matches = []
+    for open_order in open_orders:
+        if open_order.get("token_id") != token_id:
+            continue
+        if not _sides_compatible(order.get("side"), open_order.get("side")):
+            continue
+        if open_order.get("price") is None or open_order.get("shares") is None:
+            continue
+        if not math.isclose(open_order["price"], posted_price, abs_tol=1e-6):
+            continue
+        if not math.isclose(open_order["shares"], posted_shares, abs_tol=1e-6):
+            continue
+        matches.append(open_order)
+    return matches
 
 
 def _mark_missing(
@@ -148,6 +233,7 @@ async def reconcile_ghost_orders(
         "missing_on_clob": 0,
         "attached_clob_id": 0,
         "present_in_open_orders": 0,
+        "fingerprint_match_count": 0,
         "present_without_id": 0,
         "lookup_failed": 0,
         "skipped_race": 0,
@@ -155,14 +241,23 @@ async def reconcile_ghost_orders(
         "order_ids": [],
     }
     now_iso = _utc_now_iso(now)
+    normalized_open_orders: list[dict[str, Any]] | None = None
     open_order_keys: set[str] = set()
 
-    if apply and hasattr(exchange, "get_open_orders"):
+    if not hasattr(exchange, "get_open_orders"):
+        if apply:
+            raise RuntimeError("CLOB open-orders preflight unavailable; refusing to mutate")
+    else:
         open_orders = await exchange.get_open_orders()
         summary["preflight_open_orders_ok"] = open_orders is not None
         if open_orders is None:
-            raise RuntimeError("CLOB open-orders preflight failed; refusing to mutate ghost orders")
-        open_order_keys = _open_order_keys(open_orders)
+            if apply:
+                raise RuntimeError(
+                    "CLOB open-orders preflight failed; refusing to mutate ghost orders"
+                )
+        else:
+            normalized_open_orders = _normalize_open_orders(open_orders)
+            open_order_keys = _open_order_keys(normalized_open_orders)
 
     for order in orders:
         order_id = int(order["id"])
@@ -170,8 +265,14 @@ async def reconcile_ghost_orders(
         status = await exchange.get_order(order_hash)
 
         if _is_not_found_response(status):
-            if apply and order_hash in open_order_keys:
+            fingerprint_matches = (
+                _fingerprint_matches(order, normalized_open_orders)
+                if normalized_open_orders is not None
+                else []
+            )
+            if order_hash in open_order_keys or fingerprint_matches:
                 summary["present_in_open_orders"] += 1
+                summary["fingerprint_match_count"] += len(fingerprint_matches)
                 continue
             summary["missing_on_clob"] += 1
             summary["order_ids"].append(order_id)

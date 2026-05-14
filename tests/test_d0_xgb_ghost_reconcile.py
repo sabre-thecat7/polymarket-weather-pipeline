@@ -50,7 +50,10 @@ def _setup_db(tmp_path):
             city TEXT,
             market_date TEXT,
             bucket TEXT,
-            side TEXT
+            side TEXT,
+            clob_token_id TEXT,
+            posted_price REAL,
+            posted_shares REAL
         )
         """
     )
@@ -65,14 +68,18 @@ def _insert_order(
     status="sent",
     mode="live",
     execution_algo=None,
+    clob_token_id="token-no",
+    posted_price=0.25,
+    posted_shares=100.0,
 ):
     conn.execute(
         """
         INSERT INTO v2_orders (
             order_hash, clob_order_id, status, mode, execution_algo,
-            city, market_date, bucket, side, updated_at
+            city, market_date, bucket, side, updated_at,
+            clob_token_id, posted_price, posted_shares
         )
-        VALUES (?, ?, ?, ?, ?, 'NYC', '2026-05-14', '70-71', 'NO', 'old')
+        VALUES (?, ?, ?, ?, ?, 'NYC', '2026-05-14', '70-71', 'NO', 'old', ?, ?, ?)
         """,
         (
             order_hash,
@@ -80,6 +87,9 @@ def _insert_order(
             status,
             mode,
             execution_algo or v2cfg.V2_D0_XGB_ALGO_NAME,
+            clob_token_id,
+            posted_price,
+            posted_shares,
         ),
     )
     conn.commit()
@@ -160,6 +170,57 @@ async def test_reconcile_apply_does_not_mark_missing_when_hash_is_open(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_reconcile_dry_run_uses_open_order_snapshot(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xopen")
+    exchange = FakeExchange(
+        {"0xopen": {}},
+        open_orders=[{"orderID": "0xopen", "status": "LIVE"}],
+    )
+
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=False)
+
+    assert exchange.open_order_calls == 1
+    assert summary["present_in_open_orders"] == 1
+    assert summary["missing_on_clob"] == 0
+    assert summary["mutated"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_does_not_mark_missing_when_fingerprint_matches(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(
+        conn,
+        order_hash="0xhash",
+        clob_token_id="token-no",
+        posted_price=0.25,
+        posted_shares=100.0,
+    )
+    exchange = FakeExchange(
+        {"0xhash": {}},
+        open_orders=[
+            {
+                "orderID": "0xdifferent-order-id",
+                "asset_id": "token-no",
+                "side": "BUY",
+                "price": "0.25",
+                "originalSize": "100",
+            }
+        ],
+    )
+
+    summary = await reconcile_ghost_orders(conn, exchange=exchange, apply=True)
+
+    row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
+    assert summary["present_in_open_orders"] == 1
+    assert summary["fingerprint_match_count"] == 1
+    assert summary["missing_on_clob"] == 0
+    assert summary["mutated"] == 0
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
 async def test_reconcile_apply_skips_race_when_row_changes_after_scan(tmp_path):
     conn = _setup_db(tmp_path)
     _insert_order(conn, order_hash="0xrace")
@@ -229,5 +290,22 @@ async def test_reconcile_apply_refuses_to_mutate_when_preflight_fails(tmp_path):
     row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
     assert exchange.open_order_calls == 1
     assert exchange.calls == []
+    assert row["status"] == "sent"
+    assert row["terminal_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_refuses_when_open_order_snapshot_unavailable(tmp_path):
+    class NoOpenOrdersExchange:
+        async def get_order(self, order_hash):
+            return {}
+
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xmissing")
+
+    with pytest.raises(RuntimeError, match="preflight unavailable"):
+        await reconcile_ghost_orders(conn, exchange=NoOpenOrdersExchange(), apply=True)
+
+    row = conn.execute("SELECT status, terminal_reason FROM v2_orders").fetchone()
     assert row["status"] == "sent"
     assert row["terminal_reason"] is None

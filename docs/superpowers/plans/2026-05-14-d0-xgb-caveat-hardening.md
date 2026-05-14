@@ -1,10 +1,10 @@
 # D0 XGB Caveat Hardening Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox syntax for tracking.
 
 **Goal:** Fix the three D0 XGB caveats: strict exact-D0 lead gating, traceable replacement-order lineage, and repeatable ghost-order reconciliation.
 
-**Status:** Implemented on `feat/d0-xgb-caveat-hardening`; final verification/restart evidence belongs in the session summary and changelog.
+**Status:** Implemented on `feat/d0-xgb-caveat-hardening`; restart/post-restart evidence is recorded after merge, not in the pre-merge plan text.
 
 **Architecture:** Keep D0 XGB live routing narrow: exact `lead_hours == 0` plus city-local market date. Persist lineage directly on `v2_orders` so passive, improve, and cross attempts can be audited without log reconstruction. Add a focused reconciliation script that can prove whether hash-only live rows exist on CLOB before marking them terminal.
 
@@ -783,7 +783,7 @@ def reconcile_hash_only_d0_xgb_orders(
     *,
     open_orders: Iterable[dict[str, Any]],
     get_order: Callable[[str], dict[str, Any] | None],
-    fix: bool = False,
+    apply: bool = False,
 ) -> dict[str, int]:
     rows = find_hash_only_d0_xgb_orders(conn)
     open_order_list = list(open_orders)
@@ -798,16 +798,16 @@ def reconcile_hash_only_d0_xgb_orders(
 
         clob_status = get_order(order_hash) or {}
         if clob_status:
-            if fix:
+            if apply:
                 _update_acked(conn, int(row["id"]), order_hash)
             stats["updated_acked"] += 1
             continue
 
-        if fix:
+        if apply:
             _mark_reconciled_cancelled(conn, int(row["id"]))
         stats["cancelled"] += 1
 
-    if fix:
+    if apply:
         conn.commit()
     return stats
 
@@ -826,7 +826,7 @@ async def _load_clob_state():
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Reconcile hash-only D0 XGB live order rows.")
-    parser.add_argument("--fix", action="store_true", help="Apply safe DB updates.")
+    parser.add_argument("--apply", action="store_true", help="Apply safe DB updates.")
     args = parser.parse_args(argv)
 
     conn = get_conn("trading")
@@ -842,7 +842,7 @@ def main(argv: list[str] | None = None) -> int:
             conn,
             open_orders=open_orders,
             get_order=get_order,
-            fix=args.fix,
+            apply=args.apply,
         )
 
     try:
@@ -850,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         conn.close()
 
-    action = "fixed" if args.fix else "dry-run"
+    action = "fixed" if args.apply else "dry-run"
     print(f"D0 XGB ghost reconcile ({action}): {stats}")
     return 0
 
@@ -866,7 +866,7 @@ The `main()` code above nests `asyncio.run()` inside an event loop. Replace the 
 ```python
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Reconcile hash-only D0 XGB live order rows.")
-    parser.add_argument("--fix", action="store_true", help="Apply safe DB updates.")
+    parser.add_argument("--apply", action="store_true", help="Apply safe DB updates.")
     args = parser.parse_args(argv)
 
     from v2.exchange import Exchange
@@ -891,12 +891,12 @@ def main(argv: list[str] | None = None) -> int:
             conn,
             open_orders=open_orders,
             get_order=get_order,
-            fix=args.fix,
+            apply=args.apply,
         )
     finally:
         conn.close()
 
-    action = "fixed" if args.fix else "dry-run"
+    action = "fixed" if args.apply else "dry-run"
     print(f"D0 XGB ghost reconcile ({action}): {stats}")
     return 0
 ```
@@ -918,7 +918,7 @@ Expected: PASS.
 In `docs/TODO.md`, update the D0 XGB recurring analytics line to include:
 
 ```markdown
-`uv run python -m scripts.reconcile_d0_xgb_ghost_orders`; use `--fix` only after the dry-run output shows hash-only rows absent from CLOB open orders and `get_order(hash)` returns empty.
+`uv run python -m scripts.reconcile_d0_xgb_ghost_orders`; use `--apply` only after the dry-run output shows hash-only rows absent from CLOB open orders and `get_order(hash)` returns empty.
 ```
 
 - [x] **Step 7: Run dry-run ghost reconciler**
@@ -929,7 +929,7 @@ Run:
 uv run python -m scripts.reconcile_d0_xgb_ghost_orders
 ```
 
-Expected: prints a stats dict and does not modify DB. If `checked > 0`, inspect every row before running `--fix`.
+Expected: prints a stats dict and does not modify DB. If `scanned > 0`, inspect every row before running `--apply`.
 
 - [x] **Step 8: Commit ghost reconciler**
 
@@ -1203,7 +1203,7 @@ ORDER BY lead_hours;
 
 Expected: every newly created D0 XGB live order has `lead_hours = 0`. Older pre-change rows may appear until the 24h window rolls off; list them before restart if present.
 
-- [x] **Step 5: Restart V2 and dashboard after merge**
+- [ ] **Step 5: Restart V2 and dashboard after merge**
 
 Use the repo’s existing restart/runbook command. If using launchctl locally, run the same service restart used in the previous D0 rollout:
 
@@ -1214,7 +1214,7 @@ launchctl kickstart -k gui/$(id -u)/com.polymarket.dashboard
 
 Expected: one `v2.main` process and one dashboard process are running.
 
-- [x] **Step 6: Post-restart verification**
+- [ ] **Step 6: Post-restart verification**
 
 Run:
 
