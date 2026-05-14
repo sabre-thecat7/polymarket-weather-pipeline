@@ -168,6 +168,7 @@ async def test_reconcile_apply_marks_missing_order_terminal(tmp_path):
     row = conn.execute("SELECT status, terminal_reason, updated_at FROM v2_orders").fetchone()
     assert summary["preflight_open_orders_ok"] is True
     assert summary["missing_on_clob"] == 1
+    assert summary["order_ids"] == [1]
     assert summary["mutated"] == 1
     assert row["status"] == "cancelled"
     assert row["terminal_reason"] == TERMINAL_REASON
@@ -292,7 +293,9 @@ async def test_reconcile_apply_rechecks_open_orders_before_missing_mutation(tmp_
 
     row = conn.execute("SELECT status, terminal_reason, updated_at FROM v2_orders").fetchone()
     assert exchange.open_order_calls == 2
-    assert summary["missing_on_clob"] == 1
+    assert summary["present_in_open_orders"] == 1
+    assert summary["missing_on_clob"] == 0
+    assert summary["order_ids"] == []
     assert summary["skipped_race"] == 1
     assert summary["mutated"] == 0
     assert dict(row) == {"status": "sent", "terminal_reason": None, "updated_at": "old"}

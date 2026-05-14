@@ -150,28 +150,33 @@ async def reconcile_ghost_orders(
             continue
 
         if proof.outcome == "missing":
+            if not apply:
+                summary["missing_on_clob"] += 1
+                summary["order_ids"].append(order_id)
+                continue
+
+            refreshed_open_orders = await _refresh_normalized_open_orders(exchange)
+            if refreshed_open_orders is None:
+                summary["skipped_race"] += 1
+                continue
+            refreshed_proof = prove_hash_only_order_absence(
+                order,
+                get_order_status=status,
+                normalized_open_orders=refreshed_open_orders,
+            )
+            if refreshed_proof.outcome != "missing":
+                if refreshed_proof.outcome == "present_in_open_orders":
+                    summary["present_in_open_orders"] += 1
+                    summary["fingerprint_match_count"] += refreshed_proof.fingerprint_matches
+                summary["skipped_race"] += 1
+                continue
+
             summary["missing_on_clob"] += 1
             summary["order_ids"].append(order_id)
-            if apply:
-                refreshed_open_orders = await _refresh_normalized_open_orders(exchange)
-                if refreshed_open_orders is None:
-                    summary["skipped_race"] += 1
-                    continue
-                refreshed_proof = prove_hash_only_order_absence(
-                    order,
-                    get_order_status=status,
-                    normalized_open_orders=refreshed_open_orders,
-                )
-                if refreshed_proof.outcome != "missing":
-                    if refreshed_proof.outcome == "present_in_open_orders":
-                        summary["present_in_open_orders"] += 1
-                        summary["fingerprint_match_count"] += refreshed_proof.fingerprint_matches
-                    summary["skipped_race"] += 1
-                    continue
-                if _mark_missing(conn, order_id, order_hash, now_iso=now_iso):
-                    summary["mutated"] += 1
-                else:
-                    summary["skipped_race"] += 1
+            if _mark_missing(conn, order_id, order_hash, now_iso=now_iso):
+                summary["mutated"] += 1
+            else:
+                summary["skipped_race"] += 1
             continue
 
         if proof.outcome == "lookup_failed":
