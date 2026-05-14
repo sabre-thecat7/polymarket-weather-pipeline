@@ -131,7 +131,7 @@ async def test_d0_xgb_live_order_revalidates_with_xgb_and_reposts(tmp_path, monk
                     "edge": -0.08,
                     "signal_source": "xgb",
                     "variant": "xgb_base",
-                    "lead_hours": 3,
+                    "lead_hours": 0,
                     "observed_max_source": "metar",
                     "observed_max_age_min": 5.0,
                     "order_action": "BUY",
@@ -160,7 +160,7 @@ async def test_d0_xgb_live_order_revalidates_with_xgb_and_reposts(tmp_path, monk
         assert stats["reposted"] == 1
         assert exchange.cancelled == ["0xhash1"]
         assert model_server.calls
-        assert model_server.calls[-1][2] == 3
+        assert model_server.calls[-1][2] == 0
         assert model_server.calls[-1][3]
 
         for _ in range(20):

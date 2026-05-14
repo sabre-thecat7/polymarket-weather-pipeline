@@ -34,7 +34,7 @@ def _pin_oms_datetime_for_d0_policy_tests(monkeypatch):
 def reject_reason(**overrides):
     params = {
         "city": "NYC",
-        "lead_hours": 3,
+        "lead_hours": 0,
         "side": "YES",
         "price": 0.20,
         "edge": 0.08,
@@ -70,10 +70,16 @@ def test_d0_xgb_accepts_no_all_tiers_at_five_percent_edge():
     assert reject_reason(side="NO", price=0.75, edge=-0.05) is None
 
 
-def test_d0_xgb_blocks_non_xgb_or_non_d0():
+def test_d0_xgb_accepts_only_exact_lead_zero():
+    assert reject_reason(lead_hours=0) is None
+    assert reject_reason(lead_hours=1) == v2cfg.V2_D0_XGB_NOT_D0_REJECT_REASON
+    assert reject_reason(lead_hours=11) == v2cfg.V2_D0_XGB_NOT_D0_REJECT_REASON
+    assert reject_reason(lead_hours=12) == v2cfg.V2_D0_XGB_NOT_D0_REJECT_REASON
+
+
+def test_d0_xgb_blocks_non_xgb_or_non_base_variant():
     assert reject_reason(signal_source="ols") == v2cfg.V2_D0_XGB_SOURCE_REJECT_REASON
     assert reject_reason(variant="xgb_cqr") == v2cfg.V2_D0_XGB_SOURCE_REJECT_REASON
-    assert reject_reason(lead_hours=12) == v2cfg.V2_D0_XGB_NOT_D0_REJECT_REASON
 
 
 def test_d0_xgb_requires_fresh_observation_source():
@@ -101,7 +107,7 @@ def test_oms_live_d0_xgb_rejects_non_current_local_date(monkeypatch):
     signal = d0_signal()
     signal["signal_source"] = "xgb"
     signal["variant"] = "xgb_base"
-    signal["lead_hours"] = 3
+    signal["lead_hours"] = 0
     signal["observed_max_source"] = "metar"
     signal["observed_max_age_min"] = 5.0
 
@@ -203,7 +209,7 @@ def d0_signal(**overrides):
         "edge": -0.08,
         "signal_source": "xgb",
         "variant": "xgb_base",
-        "lead_hours": 3,
+        "lead_hours": 0,
         "observed_max_source": "metar",
         "observed_max_age_min": 20,
         "order_action": "BUY",
@@ -783,7 +789,7 @@ def test_get_open_d0_xgb_orders_works_on_fresh_schema(tmp_path):
             "acked",
             "cond",
             "token",
-            3,
+            0,
             15,
             1.0,
             "live",
@@ -856,7 +862,7 @@ def test_oms_migrates_legacy_d0_xgb_order_metadata_columns(tmp_path):
             "acked",
             "cond",
             "token",
-            3,
+            0,
             15,
             1.0,
             "live",
@@ -1006,13 +1012,13 @@ def test_get_current_edge_context_uses_xgb_for_d0_revalidation():
             "NO",
             signal_source="xgb",
             variant="xgb_base",
-            lead_hours=3,
+            lead_hours=0,
         )
     )
 
     assert context["edge"] == pytest.approx(0.20)
     assert context["model_prob"] == pytest.approx(0.40)
-    assert model_server.called[:4] == ("xgb", "NYC", "2026-05-13", 3)
+    assert model_server.called[:4] == ("xgb", "NYC", "2026-05-13", 0)
 
 
 def test_get_current_edge_context_matches_full_market_labels():
@@ -1057,7 +1063,7 @@ def test_get_current_edge_context_matches_full_market_labels():
             "NO",
             signal_source="xgb",
             variant="xgb_base",
-            lead_hours=3,
+            lead_hours=0,
         )
     )
 
@@ -1133,7 +1139,7 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
         "edge": -0.08,
         "signal_source": "xgb",
         "variant": "xgb_base",
-        "lead_hours": 3,
+        "lead_hours": 0,
         "condition_id": "cond",
         "clob_token_id": "token",
         "attempt_started_at": "2026-05-13T12:00:00+00:00",
@@ -1194,7 +1200,7 @@ async def test_d0_xgb_revalidation_cancels_old_sent_hash_without_clob_id(monkeyp
         "status": "sent",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
@@ -1245,7 +1251,7 @@ async def test_d0_xgb_revalidation_keeps_hash_row_when_hash_cancel_fails(monkeyp
         "status": "sent",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
@@ -1287,7 +1293,7 @@ async def test_d0_xgb_revalidation_cancels_when_market_date_is_not_local_today(m
         "status": "acked",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
@@ -1332,7 +1338,7 @@ async def test_d0_xgb_revalidation_recovers_hash_before_local_date_cancel(monkey
         "status": "sent",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
@@ -1379,7 +1385,7 @@ async def test_d0_xgb_revalidation_reposts_no_before_final_cross(monkeypatch):
         "status": "acked",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
@@ -1451,7 +1457,7 @@ async def test_d0_xgb_revalidation_crosses_after_attempt_age(monkeypatch):
         "status": "acked",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
@@ -1517,7 +1523,7 @@ async def test_d0_xgb_revalidation_fails_closed_without_current_edge_context(mon
         "status": "acked",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
@@ -1567,7 +1573,7 @@ async def test_d0_xgb_revalidation_fails_closed_without_running_max_source(monke
         "status": "acked",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
@@ -1619,7 +1625,7 @@ async def test_d0_xgb_revalidation_cancels_old_order_when_replacement_rejected(m
         "status": "acked",
         "created_at": old,
         "attempt_started_at": old,
-        "lead_hours": 3,
+        "lead_hours": 0,
         "size_usd": 75.0,
         "shares": 300.0,
         "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,

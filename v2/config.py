@@ -702,7 +702,7 @@ def is_d0_xgb_live_lead_hours(lead_hours: int | None) -> bool:
         lead = int(lead_hours)
     except (TypeError, ValueError):
         return False
-    return lead >= 0 and lead < 12
+    return lead == 0
 
 
 def d0_xgb_price_tier(price: float | None) -> str | None:

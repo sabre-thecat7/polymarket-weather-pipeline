@@ -20,7 +20,7 @@ def test_d0_xgb_live_cycle_uses_all_city_roster(monkeypatch):
     assert (
         SignalEngine._is_d0_xgb_live_cycle(
             "Tokyo",
-            3,
+            0,
             "xgb",
             "xgb_base",
             target_date="2026-05-13",
@@ -31,7 +31,18 @@ def test_d0_xgb_live_cycle_uses_all_city_roster(monkeypatch):
     assert (
         SignalEngine._is_d0_xgb_live_cycle(
             "Tokyo",
-            3,
+            1,
+            "xgb",
+            "xgb_base",
+            target_date="2026-05-13",
+            local_date="2026-05-13",
+        )
+        is False
+    )
+    assert (
+        SignalEngine._is_d0_xgb_live_cycle(
+            "Tokyo",
+            0,
             "xgb",
             "xgb_base",
             target_date="2026-05-14",
@@ -42,7 +53,7 @@ def test_d0_xgb_live_cycle_uses_all_city_roster(monkeypatch):
     assert (
         SignalEngine._is_d0_xgb_live_cycle(
             "NYC",
-            3,
+            0,
             "xgb",
             "xgb_base",
             target_date="2026-05-13",
@@ -64,7 +75,7 @@ def test_d0_xgb_live_cycle_uses_all_city_roster(monkeypatch):
     assert (
         SignalEngine._is_d0_xgb_live_cycle(
             "Tokyo",
-            3,
+            0,
             "ols",
             "ols_base",
             target_date="2026-05-13",
@@ -287,7 +298,7 @@ def test_d0_xgb_live_cycle_bypasses_d1_yes_lotto_prefilter(monkeypatch):
     assert (
         SignalEngine._should_apply_d1_yes_lotto_live_prefilter(
             city="NYC",
-            lead_hours=3,
+            lead_hours=0,
             signal_source="xgb",
             variant="xgb_base",
             target_date="2026-05-13",
@@ -334,7 +345,7 @@ def test_d0_xgb_live_cycle_allows_bbo_rest_fallback(monkeypatch):
 
     assert engine._should_allow_live_bbo_fallback(
         "NYC",
-        3,
+        0,
         "YES",
         target_date="2026-05-13",
     )
