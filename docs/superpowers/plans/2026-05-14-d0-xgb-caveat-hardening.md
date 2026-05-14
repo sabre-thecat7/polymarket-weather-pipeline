@@ -4,7 +4,7 @@
 
 **Goal:** Fix the three D0 XGB caveats: strict exact-D0 lead gating, traceable replacement-order lineage, and repeatable ghost-order reconciliation.
 
-**Status:** Implemented on `feat/d0-xgb-caveat-hardening`; restart/post-restart evidence is recorded after merge, not in the pre-merge plan text.
+**Status:** Implemented, merged to `main`, and restarted. Post-restart evidence recorded on 2026-05-14.
 
 **Architecture:** Keep D0 XGB live routing narrow: exact `lead_hours == 0` plus city-local market date. Persist lineage directly on `v2_orders` so passive, improve, and cross attempts can be audited without log reconstruction. Add a focused reconciliation script that can prove whether hash-only live rows exist on CLOB before marking them terminal.
 
@@ -1202,7 +1202,7 @@ ORDER BY lead_hours;
 
 Expected: every newly created D0 XGB live order has `lead_hours = 0`. Older pre-change rows may appear until the 24h window rolls off; list them before restart if present.
 
-- [ ] **Step 5: Restart V2 and dashboard after merge**
+- [x] **Step 5: Restart V2 and dashboard after merge**
 
 Use the repo’s existing restart/runbook command. If using launchctl locally, run the same service restart used in the previous D0 rollout:
 
@@ -1213,7 +1213,7 @@ launchctl kickstart -k gui/$(id -u)/com.polymarket.dashboard
 
 Expected: one `v2.main` process and one dashboard process are running.
 
-- [ ] **Step 6: Post-restart verification**
+- [x] **Step 6: Post-restart verification**
 
 Run:
 
@@ -1228,8 +1228,20 @@ Expected:
 - Exactly one active v2 process.
 - Exactly one dashboard process.
 - Metrics endpoint/report works.
-- Ghost reconcile dry-run has `checked=0` or explainable rows.
+- Ghost reconcile dry-run has `mutated=0` and explainable rows.
 - Health check has no hard failures.
+
+Observed on 2026-05-14:
+
+| Check | Result |
+|---|---|
+| V2 process count | One `v2.main` process running, PID `15520`. |
+| Dashboard process count | One `dashboard_v2_api` process running, PID `15506`; unrelated `mm_dashboard_api` remains on port `8071`. |
+| Post-restart health | `uv run python -m scripts.health_check --post-restart` returned `Overall: GO`; V2 heartbeat was 1s old. |
+| Exact D0 audit | Last-24h D0 XGB live rows grouped only under `lead_hours = 0`; count `328`. |
+| Post-restart lineage | Rows created after restart: `56`; exact D0 rows `56`; `xgb_base` rows `56`; rows with `root_signal_id` `56`. |
+| D0 XGB metrics | `order_count=328`, `filled_count=29`, `working_count=16`, `non_exact_d0_count=0`, `model_variant_counts={"unknown":272,"xgb_base":56}`. |
+| Ghost dry-run | Scanned `10`; `mutated=0`; `preflight_open_orders_ok=true`; rows were hash-only and not present in open orders. |
 
 - [x] **Step 7: Commit final docs if changed**
 
