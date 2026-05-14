@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from db_router import get_conn  # noqa: E402
+from v2 import config as v2cfg  # noqa: E402
+
+WORKING_STATUSES = frozenset({"new", "sent", "acked", "partial"})
+TERMINAL_POSITION_STATUSES = frozenset({"closed", "resolved", "settled"})
+
+
+def _row_dict(row) -> dict[str, Any]:
+    return dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _now(value: datetime | str | None) -> datetime:
+    if value is None:
+        return datetime.now(timezone.utc)
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    parsed = _parse_ts(value)
+    if parsed is None:
+        raise ValueError(f"Invalid now timestamp: {value}")
+    return parsed
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None:
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _price_tier(price: Any) -> str:
+    return v2cfg.d0_xgb_price_tier(price) or "unknown"
+
+
+def _edge_bucket(edge: Any) -> str:
+    try:
+        value = abs(float(edge))
+    except (TypeError, ValueError):
+        return "unknown"
+    if value < 0.05:
+        return "0-5%"
+    if value < 0.10:
+        return "5-10%"
+    if value < 0.15:
+        return "10-15%"
+    return "15%+"
+
+
+def _fetch_position_pnl(
+    conn: sqlite3.Connection, order_ids: list[Any], mode: str
+) -> dict[Any, float]:
+    if not order_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in order_ids)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(v2_positions)").fetchall()}
+    if not columns or "order_id" not in columns:
+        return {}
+    pnl_expr = "realized_pnl" if "realized_pnl" in columns else "pnl" if "pnl" in columns else None
+    if pnl_expr is None:
+        return {}
+    where = [f"order_id IN ({placeholders})"]
+    params: list[Any] = list(order_ids)
+    if "mode" in columns:
+        where.append("mode = ?")
+        params.append(mode)
+    if "status" in columns:
+        placeholders_status = ", ".join("?" for _ in TERMINAL_POSITION_STATUSES)
+        where.append(f"LOWER(status) IN ({placeholders_status})")
+        params.extend(sorted(TERMINAL_POSITION_STATUSES))
+    rows = conn.execute(
+        f"SELECT order_id, COALESCE(SUM({pnl_expr}), 0) AS pnl FROM v2_positions WHERE {' AND '.join(where)} GROUP BY order_id",
+        params,
+    ).fetchall()
+    return {row["order_id"]: _safe_float(row["pnl"]) for row in rows}
+
+
+def build_report_from_conn(
+    conn: sqlite3.Connection,
+    *,
+    mode: str = "live",
+    hours: int = 24,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
+    conn.row_factory = sqlite3.Row
+    cutoff = _now(now) - timedelta(hours=hours)
+    rows = [
+        _row_dict(row)
+        for row in conn.execute(
+            """SELECT id, created_at, city, market_date, bucket, side, price, size_usd,
+                      shares, edge, signal_source, status, mode, lead_hours,
+                      execution_algo, execution_stage, terminal_reason, reject_reason
+               FROM v2_orders
+               WHERE mode = ?
+                 AND execution_algo = ?
+               ORDER BY created_at DESC""",
+            [mode, v2cfg.V2_D0_XGB_ALGO_NAME],
+        ).fetchall()
+    ]
+    rows = [row for row in rows if (_parse_ts(row.get("created_at")) or cutoff) >= cutoff]
+
+    order_ids = [row.get("id") for row in rows if row.get("id") is not None]
+    pnl_by_order = _fetch_position_pnl(conn, order_ids, mode)
+    for row in rows:
+        row["realized_pnl"] = round(pnl_by_order.get(row.get("id"), 0.0), 2)
+
+    side_counts = Counter(str(row.get("side") or "unknown").upper() for row in rows)
+    status_counts = Counter(str(row.get("status") or "unknown").lower() for row in rows)
+    tier_counts = Counter(_price_tier(row.get("price")) for row in rows)
+    edge_counts = Counter(_edge_bucket(row.get("edge")) for row in rows)
+    stage_counts = Counter(str(row.get("execution_stage") or "unknown") for row in rows)
+    terminal_counts = Counter(
+        str(row.get("terminal_reason") or row.get("reject_reason") or "unknown") for row in rows
+    )
+    pnl_by_side: dict[str, float] = defaultdict(float)
+    for row in rows:
+        pnl_by_side[str(row.get("side") or "unknown").upper()] += _safe_float(
+            row.get("realized_pnl")
+        )
+
+    gross_profit = sum(max(0.0, _safe_float(row.get("realized_pnl"))) for row in rows)
+    gross_loss = abs(sum(min(0.0, _safe_float(row.get("realized_pnl"))) for row in rows))
+    profit_factor = None if gross_loss == 0.0 else round(gross_profit / gross_loss, 3)
+
+    summary = {
+        "mode": mode,
+        "hours": hours,
+        "order_count": len(rows),
+        "filled_count": status_counts.get("filled", 0),
+        "cancelled_count": status_counts.get("cancelled", 0) + status_counts.get("canceled", 0),
+        "rejected_count": status_counts.get("rejected", 0),
+        "working_count": sum(status_counts.get(s, 0) for s in WORKING_STATUSES),
+        "size_usd": round(sum(_safe_float(row.get("size_usd")) for row in rows), 2),
+        "realized_pnl": round(sum(_safe_float(row.get("realized_pnl")) for row in rows), 2),
+        "gross_profit": round(gross_profit, 2),
+        "gross_loss": round(gross_loss, 2),
+        "profit_factor": profit_factor,
+        "side_counts": dict(side_counts),
+        "status_counts": dict(status_counts),
+        "tier_counts": dict(tier_counts),
+        "edge_bucket_counts": dict(edge_counts),
+        "execution_stage_counts": dict(stage_counts),
+        "terminal_reason_counts": dict(terminal_counts),
+        "pnl_by_side": {side: round(pnl, 2) for side, pnl in pnl_by_side.items()},
+    }
+    return {"summary": summary, "orders": rows}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", default="live", choices=["live", "dry"])
+    parser.add_argument("--hours", type=int, default=24)
+    args = parser.parse_args()
+    conn = get_conn("trading")
+    try:
+        report = build_report_from_conn(conn, mode=args.mode, hours=args.hours)
+    finally:
+        conn.close()
+    print(json.dumps(report, indent=2, sort_keys=True, default=str))
+
+
+if __name__ == "__main__":
+    main()

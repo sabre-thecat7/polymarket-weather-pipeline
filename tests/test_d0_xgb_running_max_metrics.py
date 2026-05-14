@@ -1,0 +1,263 @@
+import sqlite3
+
+from scripts.report_d0_xgb_running_max_metrics import build_report_from_conn
+
+
+def setup_conn():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            created_at TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            shares REAL,
+            edge REAL,
+            signal_source TEXT,
+            status TEXT,
+            mode TEXT,
+            lead_hours INTEGER,
+            execution_algo TEXT,
+            execution_stage TEXT,
+            terminal_reason TEXT,
+            reject_reason TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            status TEXT,
+            realized_pnl REAL,
+            pnl REAL,
+            mode TEXT
+        )"""
+    )
+    return conn
+
+
+def test_report_counts_d0_xgb_orders_by_status_and_side():
+    conn = setup_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
+            terminal_reason, reject_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "2026-05-13T12:00:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "NO",
+                0.25,
+                25,
+                100,
+                -0.08,
+                "xgb",
+                "filled",
+                "live",
+                3,
+                "d0_xgb_running_max_limit_escalation",
+                "cross",
+                "filled",
+                None,
+            ),
+            (
+                2,
+                "2026-05-13T12:01:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "72-73",
+                "YES",
+                0.12,
+                20,
+                166,
+                0.10,
+                "xgb",
+                "cancelled",
+                "live",
+                3,
+                "d0_xgb_running_max_limit_escalation",
+                "improve_1",
+                "cancel_stale",
+                None,
+            ),
+            (
+                3,
+                "2026-05-13T12:02:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "74-75",
+                "YES",
+                0.08,
+                0,
+                0,
+                0.16,
+                "xgb",
+                "rejected",
+                "live",
+                3,
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                None,
+                "d0_xgb_yes_lotto_15_plus_block",
+            ),
+            (
+                4,
+                "2026-05-13T12:03:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "76-77",
+                "NO",
+                0.60,
+                40,
+                67,
+                -0.04,
+                "xgb",
+                "acked",
+                "dry",
+                3,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                None,
+                None,
+            ),
+            (
+                5,
+                "2026-05-13T12:04:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "78-79",
+                "NO",
+                0.60,
+                40,
+                67,
+                -0.04,
+                "xgb",
+                "acked",
+                "live",
+                3,
+                "other_algo",
+                "passive",
+                None,
+                None,
+            ),
+            (
+                6,
+                "2026-05-11T12:00:00+00:00",
+                "NYC",
+                "2026-05-11",
+                "80-81",
+                "NO",
+                0.60,
+                40,
+                67,
+                -0.04,
+                "xgb",
+                "acked",
+                "live",
+                3,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                None,
+                None,
+            ),
+        ],
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-13T13:00:00+00:00")
+
+    assert report["summary"]["order_count"] == 3
+    assert report["summary"]["filled_count"] == 1
+    assert report["summary"]["cancelled_count"] == 1
+    assert report["summary"]["rejected_count"] == 1
+    assert report["summary"]["side_counts"]["NO"] == 1
+    assert report["summary"]["side_counts"]["YES"] == 2
+    assert report["summary"]["tier_counts"] == {"lotto": 1, "core": 2}
+    assert report["summary"]["edge_bucket_counts"] == {"5-10%": 1, "10-15%": 1, "15%+": 1}
+    assert report["summary"]["execution_stage_counts"] == {
+        "cross": 1,
+        "improve_1": 1,
+        "unknown": 1,
+    }
+    assert report["summary"]["terminal_reason_counts"] == {
+        "filled": 1,
+        "cancel_stale": 1,
+        "d0_xgb_yes_lotto_15_plus_block": 1,
+    }
+
+
+def test_report_includes_pnl_and_profit_factor():
+    conn = setup_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
+            terminal_reason, reject_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "2026-05-13T12:00:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "NO",
+                0.25,
+                25,
+                100,
+                -0.08,
+                "xgb",
+                "filled",
+                "live",
+                3,
+                "d0_xgb_running_max_limit_escalation",
+                "cross",
+                "filled",
+                None,
+            ),
+            (
+                2,
+                "2026-05-13T12:01:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "72-73",
+                "YES",
+                0.12,
+                20,
+                166,
+                0.10,
+                "xgb",
+                "filled",
+                "live",
+                3,
+                "d0_xgb_running_max_limit_escalation",
+                "cross",
+                "filled",
+                None,
+            ),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO v2_positions (order_id, status, realized_pnl, pnl, mode) VALUES (?, ?, ?, ?, ?)",
+        [
+            (1, "closed", 12.0, 12.0, "live"),
+            (1, "open", 100.0, 100.0, "live"),
+            (2, "closed", -4.0, -4.0, "live"),
+        ],
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-13T13:00:00+00:00")
+
+    assert report["summary"]["realized_pnl"] == 8.0
+    assert report["summary"]["profit_factor"] == 3.0
