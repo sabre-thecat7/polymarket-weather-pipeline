@@ -1331,8 +1331,8 @@ In the D0 XGB render function, set:
 
 ```javascript
 setText('d0-xgb-sent-no-clob', summary.sent_without_clob_id_count || 0);
-setText('d0-xgb-confirmed-working', summary.confirmed_working_count || 0);
-setText('d0-xgb-ghost-dupes', summary.ghost_blocked_duplicate_count || 0);
+setText('d0-xgb-confirmed', summary.confirmed_working_count || 0);
+setText('d0-xgb-dup-blocks', summary.ghost_blocked_duplicate_count || 0);
 setText('d0-xgb-ghost-rate', `${(((summary.ghost_rate || 0) * 100).toFixed(1))}%`);
 ```
 
@@ -1342,8 +1342,8 @@ In `tests/test_d0_xgb_running_max_dashboard.py`, add assertions that the static 
 
 ```python
 assert "d0-xgb-sent-no-clob" in html
-assert "d0-xgb-confirmed-working" in html
-assert "d0-xgb-ghost-dupes" in html
+assert "d0-xgb-confirmed" in html
+assert "d0-xgb-dup-blocks" in html
 assert "d0-xgb-ghost-rate" in html
 ```
 
