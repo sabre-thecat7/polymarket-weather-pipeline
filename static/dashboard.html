@@ -339,7 +339,7 @@
             <div class="card-header">D0 XGB Running Max</div>
             <div id="d0-xgb-meta" class="text-[11px] text-slate-500">Loading...</div>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-11 gap-2 text-xs">
+        <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-12 gap-2 text-xs">
             <div class="p-2 rounded" style="background:#111827;">
                 <div class="text-slate-500">Orders</div>
                 <div id="d0-xgb-orders" class="text-slate-100 font-mono text-base">0</div>
@@ -355,6 +355,10 @@
             <div class="p-2 rounded" style="background:#111827;">
                 <div class="text-slate-500">Confirmed</div>
                 <div id="d0-xgb-confirmed" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Sent no CLOB</div>
+                <div id="d0-xgb-sent-no-clob" class="text-slate-100 font-mono text-base">0</div>
             </div>
             <div class="p-2 rounded" style="background:#111827;">
                 <div class="text-slate-500">Dup Blocks</div>
@@ -942,6 +946,7 @@
         document.getElementById('d0-xgb-working').textContent = summary.working_count || 0;
         document.getElementById('d0-xgb-hash-only').textContent = summary.hash_only_working_count || 0;
         document.getElementById('d0-xgb-confirmed').textContent = summary.confirmed_working_count || 0;
+        document.getElementById('d0-xgb-sent-no-clob').textContent = summary.sent_without_clob_id_count || 0;
         document.getElementById('d0-xgb-dup-blocks').textContent = summary.ghost_blocked_duplicate_count || 0;
         document.getElementById('d0-xgb-opp-blocks').textContent = summary.ghost_blocked_opposing_count || 0;
         document.getElementById('d0-xgb-ghost-rate').textContent = `${Math.round(ghostRate * 100)}%`;

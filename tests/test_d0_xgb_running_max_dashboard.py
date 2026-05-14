@@ -373,11 +373,13 @@ def test_static_dashboard_knows_d0_xgb_strategy():
     assert "d0-xgb-orders" in html
     assert "d0-xgb-hash-only" in html
     assert "d0-xgb-confirmed" in html
+    assert "d0-xgb-sent-no-clob" in html
     assert "d0-xgb-dup-blocks" in html
     assert "d0-xgb-opp-blocks" in html
     assert "d0-xgb-ghost-rate" in html
     assert "Hash-only" in html
     assert "Confirmed" in html
+    assert "Sent no CLOB" in html
     assert "Dup Blocks" in html
     assert "Opp Blocks" in html
     assert "Ghost Rate" in html
@@ -421,6 +423,7 @@ def test_static_dashboard_d0_xgb_updater_is_null_safe():
           'd0-xgb-working': 0,
           'd0-xgb-hash-only': 0,
           'd0-xgb-confirmed': 0,
+          'd0-xgb-sent-no-clob': 0,
           'd0-xgb-dup-blocks': 0,
           'd0-xgb-opp-blocks': 0,
           'd0-xgb-ghost-rate': '0%',
@@ -435,6 +438,16 @@ def test_static_dashboard_d0_xgb_updater_is_null_safe():
           if (elements[id].textContent !== value) {{
             throw new Error(`${{id}} expected ${{value}} got ${{elements[id].textContent}}`);
           }}
+        }}
+
+        updateD0XgbRunningMaxMetrics({{
+          summary: {{
+            sent_without_clob_id_count: 7
+          }}
+        }});
+
+        if (elements['d0-xgb-sent-no-clob'].textContent !== 7) {{
+          throw new Error(`d0-xgb-sent-no-clob expected 7 got ${{elements['d0-xgb-sent-no-clob'].textContent}}`);
         }}
         """
     )
