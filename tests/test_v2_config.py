@@ -276,6 +276,23 @@ def test_d1_d2_budget_overrides_validate(monkeypatch):
         _reload_v2_config()
 
 
+def test_d0_xgb_side_budgets_must_fit_total_budget(monkeypatch):
+    monkeypatch.setenv("V2_D0_XGB_LIVE_BUDGET_USD", "100")
+    monkeypatch.setenv("V2_D0_XGB_NO_BUDGET_USD", "70")
+    monkeypatch.setenv("V2_D0_XGB_YES_BUDGET_USD", "30")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D0_XGB_LIVE_BUDGET_USD == pytest.approx(100.0)
+    assert cfg.V2_D0_XGB_NO_BUDGET_USD == pytest.approx(70.0)
+    assert cfg.V2_D0_XGB_YES_BUDGET_USD == pytest.approx(30.0)
+
+    monkeypatch.setenv("V2_D0_XGB_NO_BUDGET_USD", "80")
+    monkeypatch.setenv("V2_D0_XGB_YES_BUDGET_USD", "30")
+    with pytest.raises(ValueError, match="D0 XGB side budgets"):
+        _reload_v2_config()
+
+
 def test_no_risk_tightening_config_overrides(monkeypatch):
     monkeypatch.setenv("V2_D2_NO_MIN_EDGE", "0.12")
     monkeypatch.setenv("V2_NO_BLOCK_85C_PLUS", "false")

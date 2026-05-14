@@ -1,5 +1,6 @@
 """V2-specific configuration: Redis, streams, TTLs."""
 
+import math
 import os
 
 from config import CITIES as ROOT_CITIES
@@ -350,6 +351,115 @@ V2_D1_YES_LOTTO_PASSIVE_IMPROVEMENTS_BEFORE_CROSS = _env_int_strict(
     4,
     min_value=0,
 )
+V2_D0_XGB_LIVE_ENABLED = _env_bool("V2_D0_XGB_LIVE_ENABLED", True)
+V2_D0_XGB_LIVE_BUDGET_USD = _env_float_strict(
+    "V2_D0_XGB_LIVE_BUDGET_USD",
+    2500.0,
+    min_value=1.0,
+)
+V2_D0_XGB_NO_BUDGET_USD = _env_float_strict(
+    "V2_D0_XGB_NO_BUDGET_USD",
+    1750.0,
+    min_value=0.0,
+)
+V2_D0_XGB_YES_BUDGET_USD = _env_float_strict(
+    "V2_D0_XGB_YES_BUDGET_USD",
+    750.0,
+    min_value=0.0,
+)
+_d0_xgb_side_budget_sum = V2_D0_XGB_NO_BUDGET_USD + V2_D0_XGB_YES_BUDGET_USD
+if _d0_xgb_side_budget_sum > V2_D0_XGB_LIVE_BUDGET_USD + 1e-9:
+    raise ValueError(
+        "D0 XGB side budgets must sum to <= live budget, got "
+        f"{_d0_xgb_side_budget_sum} > {V2_D0_XGB_LIVE_BUDGET_USD}"
+    )
+V2_D0_XGB_MAX_CITY_DAY_USD = _env_float_strict(
+    "V2_D0_XGB_MAX_CITY_DAY_USD",
+    200.0,
+    min_value=1.0,
+)
+V2_D0_XGB_NO_MAX_CITY_DAY_USD = _env_float_strict(
+    "V2_D0_XGB_NO_MAX_CITY_DAY_USD",
+    150.0,
+    min_value=1.0,
+)
+V2_D0_XGB_YES_MAX_CITY_DAY_USD = _env_float_strict(
+    "V2_D0_XGB_YES_MAX_CITY_DAY_USD",
+    75.0,
+    min_value=1.0,
+)
+V2_D0_XGB_NO_MAX_SIZE_USD = _env_float_strict(
+    "V2_D0_XGB_NO_MAX_SIZE_USD",
+    75.0,
+    min_value=1.0,
+)
+V2_D0_XGB_YES_CORE_MAX_SIZE_USD = _env_float_strict(
+    "V2_D0_XGB_YES_CORE_MAX_SIZE_USD",
+    50.0,
+    min_value=1.0,
+)
+V2_D0_XGB_YES_LOTTO_MAX_SIZE_USD = _env_float_strict(
+    "V2_D0_XGB_YES_LOTTO_MAX_SIZE_USD",
+    30.0,
+    min_value=1.0,
+)
+V2_D0_XGB_YES_EXPENSIVE_MAX_SIZE_USD = _env_float_strict(
+    "V2_D0_XGB_YES_EXPENSIVE_MAX_SIZE_USD",
+    25.0,
+    min_value=1.0,
+)
+V2_D0_XGB_MIN_EDGE = _env_float_strict("V2_D0_XGB_MIN_EDGE", 0.05)
+V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN = _env_float_strict(
+    "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN",
+    75.0,
+)
+V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER = _env_float_strict(
+    "V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER",
+    0.50,
+)
+V2_D0_XGB_REVAL_INTERVAL_S = _env_int_strict(
+    "V2_D0_XGB_REVAL_INTERVAL_S",
+    20,
+    min_value=10,
+)
+V2_D0_XGB_MAX_ATTEMPT_AGE_S = _env_int_strict(
+    "V2_D0_XGB_MAX_ATTEMPT_AGE_S",
+    240,
+    min_value=60,
+)
+V2_D0_XGB_PASSIVE_IMPROVEMENTS_BEFORE_CROSS = _env_int_strict(
+    "V2_D0_XGB_PASSIVE_IMPROVEMENTS_BEFORE_CROSS",
+    4,
+    min_value=0,
+)
+V2_D0_XGB_TICK_STEP = _env_float_strict("V2_D0_XGB_TICK_STEP", 0.01)
+V2_D0_XGB_YES_RETAINED_EDGE_MIN = _env_float_strict(
+    "V2_D0_XGB_YES_RETAINED_EDGE_MIN",
+    0.05,
+)
+V2_D0_XGB_NO_RETAINED_EDGE_MIN = _env_float_strict(
+    "V2_D0_XGB_NO_RETAINED_EDGE_MIN",
+    0.03,
+)
+V2_D0_XGB_NO_EXPENSIVE_RETAINED_EDGE_MIN = _env_float_strict(
+    "V2_D0_XGB_NO_EXPENSIVE_RETAINED_EDGE_MIN",
+    0.02,
+)
+
+V2_D0_XGB_ALGO_NAME = "d0_xgb_running_max_limit_escalation"
+V2_D0_XGB_STAGE_PASSIVE = "passive"
+V2_D0_XGB_STAGE_IMPROVE = "improve"
+V2_D0_XGB_STAGE_CROSS = "cross"
+
+V2_D0_XGB_DISABLED_REJECT_REASON = "d0_xgb_disabled"
+V2_D0_XGB_NOT_D0_REJECT_REASON = "d0_xgb_not_d0"
+V2_D0_XGB_SOURCE_REJECT_REASON = "d0_xgb_unsupported_source"
+V2_D0_XGB_PRICE_REJECT_REASON = "d0_xgb_invalid_price"
+V2_D0_XGB_EDGE_REJECT_REASON = "d0_xgb_edge_below_min"
+V2_D0_XGB_YES_LOTTO_15_PLUS_REJECT_REASON = "d0_xgb_yes_lotto_15_plus_block"
+V2_D0_XGB_SOURCE_STALE_REJECT_REASON = "d0_xgb_running_max_source_stale"
+V2_D0_XGB_BUDGET_REJECT_REASON = "d0_xgb_budget_cap"
+V2_D0_XGB_CITY_BUDGET_REJECT_REASON = "d0_xgb_city_budget_cap"
 
 V2_D1_YES_LOTTO_STAGE_PASSIVE = "passive"
 V2_D1_YES_LOTTO_STAGE_IMPROVE = "improve"
@@ -574,6 +684,98 @@ def live_yes_lotto_budget_for_lead(lead_hours: int | None) -> float:
     if is_d1_yes_lotto_live_lead_hours(lead_hours):
         return V2_D1_YES_LOTTO_LIVE_BUDGET_USD
     return 0.0
+
+
+def is_d0_xgb_live_lead_hours(lead_hours: int | None) -> bool:
+    try:
+        lead = int(lead_hours)
+    except (TypeError, ValueError):
+        return False
+    return lead >= 0 and lead < 12
+
+
+def d0_xgb_price_tier(price: float | None) -> str | None:
+    try:
+        px = float(price)
+    except (TypeError, ValueError):
+        return None
+    if not (px > 0.0 and px < 1.0):
+        return None
+    if px < 0.10:
+        return "lotto"
+    if px < 0.50:
+        return "core"
+    return "expensive"
+
+
+def d0_xgb_source_quality(
+    observed_max_source: str | None,
+    observed_max_age_min: float | None,
+) -> str:
+    source = str(observed_max_source or "").strip().lower()
+    try:
+        age = float(observed_max_age_min)
+    except (TypeError, ValueError):
+        return "blocked"
+    if not math.isfinite(age):
+        return "blocked"
+    if not source or age < 0 or age > V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN:
+        return "blocked"
+    if source in {"wu_intraday", "metar", "iem_asos", "nws_latest"}:
+        return "full"
+    if source in {"open_meteo_proxy", "open_meteo"}:
+        return "reduced"
+    return "blocked"
+
+
+def live_d0_xgb_reject_reason(
+    *,
+    city: str,
+    lead_hours: int | None,
+    side: str,
+    price: float | None,
+    edge: float | None,
+    signal_source: str,
+    variant: str | None,
+    observed_max_source: str | None,
+    observed_max_age_min: float | None,
+) -> str | None:
+    if not V2_D0_XGB_LIVE_ENABLED:
+        return V2_D0_XGB_DISABLED_REJECT_REASON
+    if not is_d0_xgb_live_lead_hours(lead_hours):
+        return V2_D0_XGB_NOT_D0_REJECT_REASON
+    if str(signal_source or "").lower() != "xgb" or str(variant or "") != "xgb_base":
+        return V2_D0_XGB_SOURCE_REJECT_REASON
+
+    normalized_side = str(side or "").upper()
+    if normalized_side not in {"YES", "NO"}:
+        return V2_LIVE_BUY_INVALID_SIDE_REJECT_REASON
+
+    tier = d0_xgb_price_tier(price)
+    if tier is None:
+        return V2_D0_XGB_PRICE_REJECT_REASON
+
+    try:
+        raw_edge = float(edge)
+    except (TypeError, ValueError):
+        return V2_LIVE_NO_MISSING_EDGE_REJECT_REASON
+    if not math.isfinite(raw_edge):
+        return V2_LIVE_NO_MISSING_EDGE_REJECT_REASON
+
+    if normalized_side == "YES":
+        if raw_edge < V2_D0_XGB_MIN_EDGE:
+            return V2_D0_XGB_EDGE_REJECT_REASON
+    elif raw_edge > -V2_D0_XGB_MIN_EDGE:
+        return V2_D0_XGB_EDGE_REJECT_REASON
+
+    abs_edge = abs(raw_edge)
+    if normalized_side == "YES" and tier == "lotto" and abs_edge >= 0.15:
+        return V2_D0_XGB_YES_LOTTO_15_PLUS_REJECT_REASON
+
+    if d0_xgb_source_quality(observed_max_source, observed_max_age_min) == "blocked":
+        return V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+
+    return None
 
 
 def live_yes_lotto_reject_reason(
