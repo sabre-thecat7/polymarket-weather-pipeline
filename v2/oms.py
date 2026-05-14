@@ -125,6 +125,8 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     posted_price REAL,
     posted_shares REAL,
     execution_algo TEXT,
+    ghost_proof_count INTEGER DEFAULT 0,
+    ghost_last_proof_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (signal_id) REFERENCES v2_signals(id)
@@ -1429,6 +1431,8 @@ class OMS:
                 ("parent_order_id", "INTEGER"),
                 ("root_signal_id", "INTEGER"),
                 ("model_variant", "TEXT"),
+                ("ghost_proof_count", "INTEGER DEFAULT 0"),
+                ("ghost_last_proof_at", "TEXT"),
             ):
                 try:
                     conn.execute(f"ALTER TABLE v2_orders ADD COLUMN {column_name} {column_sql}")
@@ -2954,6 +2958,40 @@ class OMS:
             if conn:
                 conn.close()
 
+    def _record_d0_xgb_ghost_proof(self, order_id: int, now_iso: str) -> int:
+        """Record one D0 XGB hash-only absence proof if the row is still eligible."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            cur = conn.execute(
+                """UPDATE v2_orders
+                   SET ghost_proof_count = COALESCE(ghost_proof_count, 0) + 1,
+                       ghost_last_proof_at = ?,
+                       updated_at = ?
+                   WHERE id = ?
+                     AND mode = 'live'
+                     AND execution_algo = ?
+                     AND COALESCE(order_hash, '') != ''
+                     AND COALESCE(clob_order_id, '') = ''
+                     AND status IN ('sent', 'acked', 'partial')""",
+                [now_iso, now_iso, order_id, v2cfg.V2_D0_XGB_ALGO_NAME],
+            )
+            conn.commit()
+            if cur.rowcount <= 0:
+                return 0
+            row = conn.execute(
+                "SELECT COALESCE(ghost_proof_count, 0) FROM v2_orders WHERE id = ?",
+                [order_id],
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+        except Exception:
+            log.exception("Failed to record D0 XGB ghost proof for order %d", order_id)
+            return 0
+        finally:
+            if conn:
+                conn.close()
+
     def _update_simulated_fill_price(self, order_id: int, simulated_price: float | None):
         """Write simulated_fill_price to v2_orders (#31b)."""
         if simulated_price is None:
@@ -3688,7 +3726,8 @@ class OMS:
                           size_usd, shares, posted_price, posted_shares,
                           execution_algo, signal_source, condition_id, clob_token_id,
                           attempt_started_at, repost_count, execution_stage, model_prob,
-                          observed_max_source, observed_max_age_min, order_hash
+                          observed_max_source, observed_max_age_min, order_hash,
+                          COALESCE(ghost_proof_count, 0), ghost_last_proof_at
                    FROM v2_orders
                    WHERE mode = 'live'
                      AND execution_algo = ?
@@ -3729,6 +3768,8 @@ class OMS:
                     "observed_max_source": r[28],
                     "observed_max_age_min": r[29],
                     "order_hash": r[30],
+                    "ghost_proof_count": int(r[31] or 0),
+                    "ghost_last_proof_at": r[32],
                 }
                 for r in rows
             ]
@@ -4073,6 +4114,16 @@ class OMS:
             return stats
 
         now = datetime.now(timezone.utc)
+        normalized_open_orders = None
+        if self.exchange:
+            try:
+                from v2.d0_xgb_ghosts import normalize_open_orders
+
+                open_orders_payload = await self.exchange.get_open_orders()
+                if open_orders_payload is not None:
+                    normalized_open_orders = normalize_open_orders(open_orders_payload)
+            except Exception:
+                normalized_open_orders = None
 
         def _parse_dt(value: str | None) -> datetime | None:
             if not value:
@@ -4156,12 +4207,59 @@ class OMS:
                             stats["kept"] += 1
                             continue
                     elif order_hash:
-                        log.warning(
-                            "D0 XGB reval: order %s has hash but recovery is unavailable; "
-                            "keeping to avoid ghost order",
-                            order.get("id"),
-                        )
-                        stats["errors"] += 1
+                        proof = None
+                        if self.exchange and normalized_open_orders is not None:
+                            try:
+                                from v2.d0_xgb_ghosts import (
+                                    prove_hash_only_order_absence,
+                                    utc_now_iso,
+                                )
+
+                                hash_status = await self.exchange.get_order(order_hash)
+                                proof = prove_hash_only_order_absence(
+                                    order,
+                                    get_order_status=hash_status,
+                                    normalized_open_orders=normalized_open_orders,
+                                )
+                            except Exception:
+                                proof = None
+                                log.warning(
+                                    "D0 XGB reval: ghost proof lookup failed for order %s hash=%s",
+                                    order.get("id"),
+                                    str(order_hash)[:16],
+                                )
+
+                        if proof and proof.outcome == "attach_clob_id" and proof.clob_order_id:
+                            clob_order_id = proof.clob_order_id
+                            order["clob_order_id"] = clob_order_id
+                            await asyncio.to_thread(
+                                self._update_order_acked,
+                                int(order["id"]),
+                                clob_order_id,
+                                v2cfg.V2_D0_XGB_ALGO_NAME,
+                            )
+                        elif (
+                            proof
+                            and proof.outcome == "missing"
+                            and v2cfg.V2_D0_XGB_GHOST_AUTO_RECONCILE_ENABLED
+                            and attempt_age_s >= v2cfg.V2_D0_XGB_GHOST_AUTO_MIN_AGE_S
+                            and attempt_age_s <= v2cfg.V2_D0_XGB_GHOST_AUTO_MAX_AGE_S
+                        ):
+                            proof_count = await asyncio.to_thread(
+                                self._record_d0_xgb_ghost_proof,
+                                int(order["id"]),
+                                utc_now_iso(now),
+                            )
+                            if proof_count >= v2cfg.V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS:
+                                await _mark_cancelled_and_count(
+                                    order,
+                                    v2cfg.V2_D0_XGB_GHOST_AUTO_TERMINAL_REASON,
+                                )
+                            else:
+                                stats["kept"] += 1
+                            continue
+                        else:
+                            stats["kept"] += 1
                         continue
                     elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
                         await _cancel_and_count(order, "cancel_missing_clob_id")

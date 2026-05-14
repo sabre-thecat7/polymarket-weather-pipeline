@@ -252,3 +252,152 @@ async def test_d0_xgb_live_order_revalidates_with_xgb_and_reposts(tmp_path, monk
     assert exchange.posts[2]["token_id"] == "token-no"
     assert exchange.posts[2]["price"] == pytest.approx(0.30)
     assert exchange.posts[2]["size"] > 0
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_hash_only_ghost_unblocks_fresh_signal_after_auto_reconcile(
+    tmp_path, monkeypatch
+):
+    import v2.oms as oms_module
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    db_path = tmp_path / "d0_xgb_ghost_unblock.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    now = datetime(2026, 5, 14, 14, 0, tzinfo=timezone.utc)
+    market_date = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz else now.replace(tzinfo=None)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+    class Redis:
+        async def hgetall(self, key):
+            if "pm:market" in key:
+                return {"Will the high be between 70-71°F on May 14?": "0.50"}
+            if "pm:forecast" in key:
+                return {"gfs": "70.0", "ecmwf": "70.0", "ts": now.isoformat()}
+            if key == "pm:obs:NYC":
+                return {
+                    "observed_max_source": "metar",
+                    "latest_source": "metar",
+                    "latest_time": (now - timedelta(minutes=5)).isoformat(),
+                    "observed_market_local_date": market_date,
+                }
+            return {}
+
+    class Exchange:
+        def __init__(self):
+            self.posts = []
+
+        def create_signed_order(self, token_id, side, price, size, condition_id=None):
+            return {
+                "order_hash": "0xnewhash",
+                "rounded_price": price,
+                "shares": size / price,
+                "signed_order": {"hash": "0xnewhash"},
+            }
+
+        async def post_signed_order(self, signed_order, side, token_id, price, size):
+            self.posts.append({"side": side, "token_id": token_id, "price": price, "size": size})
+            return {"orderID": "0xnewclob"}
+
+        async def get_order(self, order_id):
+            if order_id == "0xghost":
+                return {}
+            return {"size_matched": "0", "status": "LIVE"}
+
+        async def get_open_orders(self):
+            return []
+
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_CITIES", {"NYC"})
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_MIN_AGE_S", 120)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS", 2)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_GHOST_AUTO_MAX_AGE_S", 6 * 60 * 60)
+    monkeypatch.setattr(oms_module, "datetime", FixedDateTime)
+
+    exchange = Exchange()
+    redis = Redis()
+
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        oms = OMS(exchange=exchange, redis=redis, model_server=None, mode="live")
+        oms._hash_recovery_enabled = False
+        conn = _conn()
+        conn.execute(
+            """INSERT INTO v2_orders (
+                   ts, city, market_date, bucket, side, price, size_usd, shares,
+                   edge, signal_source, status, mode, lead_hours, execution_algo,
+                   condition_id, clob_token_id, order_hash, posted_price,
+                   posted_shares, attempt_started_at, ghost_proof_count,
+                   ghost_last_proof_at, created_at, updated_at, order_action
+               ) VALUES (
+                   ?, 'NYC', ?, '70-71', 'NO', 0.50, 10.0, 20.0,
+                   -0.10, 'xgb', 'sent', 'live', 0, ?,
+                   'cond', 'token-no', '0xghost', 0.50,
+                   20.0, ?, 1, ?, ?, ?, 'BUY'
+               )""",
+            (
+                (now - timedelta(seconds=300)).isoformat(),
+                market_date,
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                (now - timedelta(seconds=300)).isoformat(),
+                (now - timedelta(seconds=180)).isoformat(),
+                (now - timedelta(seconds=300)).isoformat(),
+                (now - timedelta(seconds=300)).isoformat(),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        stats = await oms.revalidate_d0_xgb_orders()
+
+        conn = _conn()
+        ghost_row = conn.execute(
+            "SELECT status, terminal_reason FROM v2_orders WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+        async def depth(token_id):
+            return {"bid": 0.48, "ask": 0.52, "ask_depth": 100, "bid_depth": 100}
+
+        with (
+            patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+            patch.object(oms, "_read_book_depth", side_effect=depth),
+        ):
+            fresh_order = await oms.on_signal(
+                {
+                    "signal_id": 2,
+                    "city": "NYC",
+                    "market_date": market_date,
+                    "bucket": "70-71",
+                    "side": "NO",
+                    "price": 0.50,
+                    "size_usd": 10.0,
+                    "edge": -0.10,
+                    "signal_source": "xgb",
+                    "variant": "xgb_base",
+                    "lead_hours": 0,
+                    "observed_max_source": "metar",
+                    "observed_max_age_min": 5.0,
+                    "order_action": "BUY",
+                    "condition_id": "cond",
+                    "clob_token_id": "token-no",
+                }
+            )
+
+    assert stats["cancelled"] == 1
+    assert ghost_row["status"] == "cancelled"
+    assert ghost_row["terminal_reason"] == v2cfg.V2_D0_XGB_GHOST_AUTO_TERMINAL_REASON
+    assert fresh_order is not None
+    assert fresh_order.get("reject_reason") != "duplicate_order_exists"
