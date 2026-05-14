@@ -34,9 +34,9 @@
 
 | Priority | Item | Done When | Status |
 |---|---|---|---|
-| 1 | Finish NO-only live roster + D1/D2 risk-gate rollout validation | Story NR-6 validators, exact-policy replay, frozen-live observation, capped-live reconcile, NRT-1 gates, and daily NO Gate Analytics are complete | Restart complete; NRT-1 gates are live. Continue policy watch for 0 accepted/filled YES, D0, D1 `70-85c`, live NO `85c+`, D2 below 10% edge, and duplicate same-key BUYs. |
+| 1 | Finish NO-only live roster + D1/D2 risk-gate rollout validation | Story NR-6 validators, exact-policy replay, frozen-live observation, capped-live reconcile, NRT-1 gates, and daily NO Gate Analytics are complete | Restart complete; NRT-1 gates are live. Continue policy watch for 0 accepted/filled unauthorized YES, 0 accepted/filled D0 outside the approved D0 XGB running-max sleeve, 0 D1 `70-85c`, 0 live NO `85c+`, 0 D2 below 10% edge, and 0 duplicate same-key BUYs. |
 | 2 | Set probation readiness env during rollout | `V2_LIVE_PROBATION_READY_CITIES` is explicitly set for Lagos, Guangzhou, and Kuala Lumpur only after the rollout checklist accepts them | Readiness checker passes for all three cities; env gate remains fail-closed by default |
-| 3 | Run NO-only risk-gate watch and two-week D1/D2 monitor | Zero accepted/filled YES BUYs, zero accepted/filled D0 BUYs, zero accepted/filled D1 `70-85c` NO BUYs, zero accepted/filled live NO `85c+`, zero accepted D2 NO below 10% edge, capped XGB D1 NO accepted/rejected counts visible, clean CLOB/DB reconcile, and daily live PF/reject telemetry reported | Active in Story NR-6 and NRT-1; continue daily monitoring and add the NO Gate Analytics bundle below. |
+| 3 | Run NO-only risk-gate watch and two-week D1/D2 monitor | Zero accepted/filled unauthorized YES BUYs, zero accepted/filled D0 BUYs outside the approved D0 XGB running-max sleeve, zero accepted/filled D1 `70-85c` NO BUYs, zero accepted/filled live NO `85c+`, zero accepted D2 NO below 10% edge, capped XGB D1 NO accepted/rejected counts visible, clean CLOB/DB reconcile, and daily live PF/reject telemetry reported | Active in Story NR-6 and NRT-1; continue daily monitoring and add the NO Gate Analytics bundle below. |
 | 4 | Patch stale Strategy G / XGB-primary language in `ARCHITECTURE_V2.md` | V2 doc no longer contradicts OLS live anchor and XGB shadow-only posture | Done |
 | 5 | Add `docs/README.md` source-of-truth index | New contributors know which docs are current vs archived | Done |
 | 6 | Run a docs link/stale-term sanity pass | Active docs do not point to moved strategy/Wave 9 files except as archive references | Done |
@@ -50,15 +50,16 @@
 
 | Cadence | Check | Source |
 |---|---|---|
-| Each signal cycle during first day after any NO-policy restart | Confirm 0 accepted/filled YES BUYs, 0 accepted/filled D0 BUYs, 0 accepted/filled D1 `70-85c` NO BUYs, 0 accepted/filled live NO `85c+`, 0 accepted D2 NO below 10% edge, 0 duplicate active same-key BUYs, and capped-XGB counts visible | `docs/STORIES.md` Story NR-6/NRT-1 and `scripts.validate_v2_execution` |
+| Each signal cycle during first day after any NO-policy restart | Confirm 0 accepted/filled unauthorized YES BUYs, 0 accepted/filled D0 BUYs outside the approved D0 XGB running-max sleeve, 0 accepted/filled D1 `70-85c` NO BUYs, 0 accepted/filled live NO `85c+`, 0 accepted D2 NO below 10% edge, 0 duplicate active same-key BUYs, and capped-XGB counts visible | `docs/STORIES.md` Story NR-6/NRT-1 and `scripts.validate_v2_execution` |
 | Daily | V2 ops health bundle: health, post-reset gate after any restart, collector freshness, CLOB/live reconcile, wallet drift, and TP SELL chain | `docs/POST_RESTART_RUNBOOK.md`, `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.reconcile_live --fills` |
 | Daily | Live PF and policy telemetry: PF, dry/live gap, reject reasons, same-key cap pressure, TP chain, XGB capped-live counts, and XGB D0/D1/D2 shadow coverage | `scripts.validate_v2_execution`, dashboard ops panels, `scripts.monitor_d1_d2_no_live` |
 | Daily for first 7 live days, then weekly if stable | D1 YES lotto sleeve review: review PF/PnL, OLS vs XGB, overlap/disagreement, fill/cancel/repost, stale cancels, duplicate-key rejects, cap usage, and city/source concentration | `python -m scripts.report_d1_yes_lotto_metrics --trading-db-path data/trading.db --mode live --hours 24 --output reports/d1_yes_lotto_metrics_latest.md` |
 | Daily | D1 YES lotto balanced fill review: attempts, ACKs, fills, cross fills, passive fills, cancelled-unfilled, avg cancel age, terminal reasons, OLS/XGB split, city split, PF/PnL | `python -m scripts.report_d1_yes_lotto_metrics --mode live --hours 24`; dashboard D1 YES lotto panel |
+| Daily for first 7 live days, then weekly if stable | D0 XGB running-max review: PF, ROI/PnL, order/fill/reject/cancel/working counts, side split, price tier, edge bucket, city, source freshness, and execution stage | `/api/d0-xgb-running-max-metrics?mode=live&hours=24`; `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24` |
 | Daily for 2 weeks after NO risk-gate update, then weekly | NO Gate Analytics: D1 vs D2 NO live performance, open NO exposure by lead/band, rejected-by-policy outcome replay, D2 OLS with/without XGB confirmation replay, and XGB shadow coverage/missingness | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports` |
 | Weekly | Simple D1/D2 roster review: use the May 5 tightened-gates window for city shuffles; compare current live roster vs all-city candidates, city winners/losers, tier, edge bucket, lead-hour uplift, and resolved-date count | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports`; use the weekly NO Gate Analytics rollup; no separate script needed unless this becomes too manual |
 | Weekly | NO calibration and XGB promotion review: bucket-hit calibration by price band, XGB disagreement audit, D2 XGB-confirmation promotion decision, and PF >= 1.5 sleeve check | `docs/XGB_RECURRING_ANALYTICS.md`, `docs/PF_1_5_MODEL_ONBOARDING.md`, NO Gate Analytics weekly rollup |
-| During active rollout window | D1/D2 NO live rollout monitor: accepted/rejected D1/D2 BUYs, off-roster/YES/D0 violations, blocked-band violations, same-key groups, exposure by city/lead, reject reasons, and `$2,200` cap usage | `python -m scripts.monitor_d1_d2_no_live --hours 24 --fail-on-violation` |
+| During active rollout window | D1/D2 NO live rollout monitor: accepted/rejected D1/D2 BUYs, off-roster/unauthorized-YES/non-D0-XGB D0 violations, blocked-band violations, same-key groups, exposure by city/lead, reject reasons, and `$2,200` cap usage | `python -m scripts.monitor_d1_d2_no_live --hours 24 --fail-on-violation` |
 | Daily for 2 weeks after D2 live promotion or gate change | D1/D2 rollout success criteria: D2 config on, reviewed roster cardinality, `$2,200` total budget split `$1,100`/`$1,100`, zero policy violations, zero same-key over-cap groups, exposure within cap, reject telemetry present | `python -m scripts.check_d1_d2_success_criteria --hours 24` |
 | Each signal cycle during passive pilot | NO empty-book passive pilot: open orders, open notional, fills/cancels, cap usage, stale-order cleanup, and whether zero fired means no qualifying candidate vs. a gated candidate | `python -m scripts.monitor_d1_d2_no_live --hours 24 --fail-on-violation` |
 | Daily for first 7 pilot days, then weekly | Passive pilot recurring analytics: candidate funnel, fill/cancel/timeout mix, realized and unrealized P&L, adverse selection by lead/city/bucket/edge band, and comparison against skipped `algo_skip: empty_book` candidates | Save summary to `reports/no_empty_book_passive_YYYYMMDD.md` until a dedicated report script exists |
@@ -157,7 +158,7 @@ Initial decision rules: keep the pilot unchanged while there are fewer than 20 f
 
 ### Two-Week Expansion Gate
 
-Do not expand to top-15 until the monitor has two clean weeks with zero accepted YES BUYs, zero accepted D0 BUYs, zero off-roster accepted D1/D2 BUYs, zero same-key over-cap groups, no unexplained wallet drift, and both sleeves remain above PF 1.5 in refreshed resolved evidence.
+Do not expand to top-15 until the monitor has two clean weeks with zero accepted unauthorized YES BUYs, zero accepted D0 BUYs outside the approved D0 XGB running-max sleeve, zero off-roster accepted D1/D2 BUYs, zero same-key over-cap groups, no unexplained wallet drift, and both sleeves remain above PF 1.5 in refreshed resolved evidence.
 
 ---
 
@@ -177,7 +178,7 @@ The May 8 public position review changes the wallet-intelligence priority. Sidec
 
 ### D-0 Tail Nowcast Requirements
 
-Goal: rank same-day tail candidates by expected value, not by wallet copy alone. This remains shadow/research-only while D-0 live BUYs are blocked.
+Goal: rank same-day tail candidates by expected value, not by wallet copy alone. The shadow/research lanes remain analytics-only; the approved D0 XGB running-max live sleeve is tracked separately below.
 
 | Need | Details | Decision Use |
 |---|---|---|
@@ -207,6 +208,29 @@ This is our weather-first D-0 strategy. `wallet_594e` and watched-wallet timing 
 | Weekly | Weather-first candidate replay independent of wallet actions | Prove the strategy can find D-0 candidates without wallet participation | Replay all eligible running-max / nowcast candidates from observation and market snapshots, then compare wallet overlap as a separate field |
 | Monthly | Promotion review before any canary | Prevent shadow research from drifting into live routing | Require an operator-signed D-0 evidence package with replay/shadow metrics, monitor history, known source gaps, loss clusters, and proposed tiny-canary limits before any implementation plan is drafted |
 
+### Daily D0 XGB Running Max Review
+
+This is the live D-0 XGB running-max sleeve. It is separate from the research-only D-0 shadow monitor above.
+
+- Review `/api/d0-xgb-running-max-metrics?mode=live&hours=24`.
+- Run `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24`.
+- Record PF, ROI, PnL, order count, fill count, reject count, cancel count, and working count.
+- Break down by side, price tier, edge bucket, city, source freshness, and execution stage.
+- Green: overall PF >= 1.5, NO PF >= 2.0, YES PF >= 1.2.
+- Yellow: overall PF 1.1-1.5 or sparse fill count.
+- Red: overall PF < 1.1, stale-source rejects spike, or retained edge at fill is below floor.
+
+### D0 XGB Live Safety Boundary
+
+| Boundary | Rule |
+|---|---|
+| Scope | XGB-only, D-0 only, fresh running-max source required. |
+| Budget | `$2,500` total, `$1,750` NO, `$750` YES. |
+| Source downgrade | Proxy sources are size-reduced; stale or missing sources fail closed. |
+| Execution | Mostly limit orders with bounded improvements, then final cross only if retained edge remains above floor. |
+| Revalidation | Must recompute current edge context before repost/cross; never escalate from original signal edge alone. |
+| Visibility | Orders must carry `execution_algo=d0_xgb_running_max_limit_escalation` and show in open orders, recent orders, tradebooks, and the D0 XGB metrics endpoint. |
+
 ### Cheap YES Convexity Investigation Requirements
 
 Goal: test the lotto thesis with price, edge, and sizing, using public position P&L as the profitability source and sidecar trades as the timing/source clue.
@@ -226,7 +250,7 @@ Minimum YES research output: a wallet-by-wallet table for `original_friend` and 
 
 | Priority | Item | Script / Artifact | Why | How | Done When |
 |---:|---|---|---|---|---|
-| 0 | XGB D-0 shadow coverage | `v2/signal_engine.py`; tests in `tests/test_v2.py` | Wallet D-0 analysis needs real XGB D-0 research rows, not just D-1/D-2 fallback context | Keep live D-0 blocked, but persist registered XGB D-0 shadow rows when fresh forecast and market data exist | Done; focused and full V2 tests pass |
+| 0 | XGB D-0 shadow coverage | `v2/signal_engine.py`; tests in `tests/test_v2.py` | Wallet D-0 analysis needs real XGB D-0 research rows, not just D-1/D-2 fallback context | Keep non-approved live D-0 blocked, persist registered XGB D-0 shadow rows when fresh forecast and market data exist, and track the approved D0 XGB running-max live sleeve separately | Done; focused and full V2 tests pass |
 | 1 | Daily wallet intelligence report | `scripts/build_wallet_intelligence_report.py`; output `reports/wallet_intelligence_daily_YYYYMMDD.{md,json}` plus `reports/wallet_intelligence_watchlist_YYYYMMDD.json` | Reproduce the current three-wallet analysis without ad hoc SQL snippets | Read `data/wallet_analytics/wallet_intel.sqlite`; render wallet/lead/side/bucket-shape/model-alignment sections and ranked watchlists | Initial script exists; next iteration should add WU-resolved PF tables and richer OLS/XGB adjacent-bucket decomposition |
 | 2 | XGB/OLS coverage decomposition | Planned report section and JSON fields | Show whether a model agreed, missed the bucket, or did not produce the right lead | Split labels into simple reasons: no city/date, wrong lead only, no exact bucket, adjacent bucket, exact bucket opposite side, exact same-side support | Report says in plain language why each wallet trade was or was not explainable by OLS/XGB |
 | 3 | `wallet_594e` high-confidence sleeves | Daily report section in `scripts/build_wallet_intelligence_report.py` | Track the strongest current competitor signal across both dead-bucket NO and threshold-tail certainty | Break down D-0 NO elimination separately from 95c+ `>=` / `<=` threshold YES/NO locks by lead, shape, side, price band, and cluster | Report distinguishes exact/range bucket elimination from upper/lower tail threshold certainty and highlights pre-lock candidates |
