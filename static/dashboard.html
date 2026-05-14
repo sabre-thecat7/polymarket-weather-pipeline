@@ -943,6 +943,9 @@
     }
 
     function updateD0XgbRunningMaxMetrics(payload) {
+        if (!payload || !payload.summary) {
+            payload = {summary: {unavailable: true}};
+        }
         const summary = payload?.summary || {};
         if (summary.unavailable || payload?.unavailable) {
             document.getElementById('d0-xgb-orders').textContent = 'ERR';
@@ -992,10 +995,12 @@
 
     async function loadD0XgbRunningMaxMetrics() {
         try {
-            const payload = await fetch(mq('/api/d0-xgb-running-max-metrics?hours=24')).then(r => r.json());
+            const response = await fetch(mq('/api/d0-xgb-running-max-metrics?hours=24'));
+            if (!response.ok) throw new Error(`D0 XGB metrics HTTP ${response.status}`);
+            const payload = await response.json();
             updateD0XgbRunningMaxMetrics(payload);
         } catch(e) {
-            document.getElementById('d0-xgb-meta').textContent = 'D0 XGB unavailable';
+            updateD0XgbRunningMaxMetrics({summary: {unavailable: true}});
         }
     }
 

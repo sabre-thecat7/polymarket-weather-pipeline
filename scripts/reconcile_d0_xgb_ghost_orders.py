@@ -24,6 +24,8 @@ from v2.d0_xgb_ghosts import (  # noqa: E402
 )
 from v2.exchange import Exchange  # noqa: E402
 
+MAX_APPLY_LIMIT = 20
+
 
 def fetch_ghost_orders(
     conn: sqlite3.Connection, *, limit: int | None = None
@@ -111,6 +113,8 @@ async def reconcile_ghost_orders(
 ) -> dict[str, Any]:
     if apply and (limit is None or int(limit) <= 0):
         raise ValueError("D0 XGB ghost --apply requires a positive --limit")
+    if apply and int(limit) > MAX_APPLY_LIMIT:
+        raise ValueError(f"D0 XGB ghost --apply limit must be <= {MAX_APPLY_LIMIT}")
     orders = fetch_ghost_orders(conn, limit=limit)
     summary: dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
@@ -146,11 +150,15 @@ async def reconcile_ghost_orders(
     for order in orders:
         order_id = int(order["id"])
         order_hash = str(order["order_hash"])
+        if normalized_open_orders is None:
+            summary["lookup_failed"] += 1
+            continue
+
         status = await exchange.get_order(order_hash)
         proof = prove_hash_only_order_absence(
             order,
             get_order_status=status,
-            normalized_open_orders=normalized_open_orders or [],
+            normalized_open_orders=normalized_open_orders,
         )
 
         if proof.outcome == "present_in_open_orders":
@@ -180,6 +188,7 @@ async def reconcile_ghost_orders(
                     summary["fingerprint_match_count"] += refreshed_proof.fingerprint_matches
                 elif refreshed_proof.outcome == "attach_clob_id" and refreshed_proof.clob_order_id:
                     summary["attached_clob_id"] += 1
+                    summary["fingerprint_match_count"] += refreshed_proof.fingerprint_matches
                     if _attach_clob_id(
                         conn, order_id, order_hash, refreshed_proof.clob_order_id, now_iso=now_iso
                     ):
@@ -211,6 +220,7 @@ async def reconcile_ghost_orders(
 
         if proof.outcome == "attach_clob_id" and proof.clob_order_id:
             summary["attached_clob_id"] += 1
+            summary["fingerprint_match_count"] += proof.fingerprint_matches
             if apply:
                 if _attach_clob_id(
                     conn, order_id, order_hash, proof.clob_order_id, now_iso=now_iso
@@ -233,6 +243,8 @@ async def _async_main() -> None:
     args = parser.parse_args()
     if args.apply and (args.limit is None or args.limit <= 0):
         parser.error("--apply requires a positive --limit")
+    if args.apply and args.limit > MAX_APPLY_LIMIT:
+        parser.error(f"--apply requires --limit <= {MAX_APPLY_LIMIT}")
 
     conn = get_conn("trading")
     try:

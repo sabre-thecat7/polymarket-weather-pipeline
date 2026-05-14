@@ -2981,6 +2981,7 @@ def _empty_d0_xgb_running_max_payload(mode: str, hours: int) -> dict:
             "pnl_by_side": {},
         },
         "orders": [],
+        "active_hash_only_orders": [],
     }
 
 

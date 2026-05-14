@@ -425,6 +425,15 @@ def test_static_dashboard_d0_xgb_updater_is_null_safe():
 
         updateD0XgbRunningMaxMetrics(null);
 
+        if (elements['d0-xgb-meta'].textContent !== 'D0 XGB metrics unavailable') {{
+          throw new Error(`d0-xgb-meta null got ${{elements['d0-xgb-meta'].textContent}}`);
+        }}
+        if (elements['d0-xgb-hash-only'].textContent !== 'ERR') {{
+          throw new Error(`d0-xgb-hash-only null expected ERR got ${{elements['d0-xgb-hash-only'].textContent}}`);
+        }}
+
+        updateD0XgbRunningMaxMetrics({{summary: {{}}}});
+
         const expected = {{
           'd0-xgb-orders': 0,
           'd0-xgb-working': 0,

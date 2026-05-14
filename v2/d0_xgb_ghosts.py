@@ -204,6 +204,18 @@ def open_order_keys(open_orders: list[dict[str, Any]]) -> set[str]:
     return {str(order["id"]) for order in open_orders if order.get("id")}
 
 
+def matching_open_order_id(order: dict[str, Any], open_orders: list[dict[str, Any]]) -> str | None:
+    order_hash = str(order.get("order_hash") or "")
+    for open_order in open_orders:
+        open_id = open_order.get("id")
+        if open_id and str(open_id) == order_hash:
+            return str(open_id)
+    matches = fingerprint_matches(order, open_orders)
+    if len(matches) == 1 and matches[0].get("id"):
+        return str(matches[0]["id"])
+    return None
+
+
 def fingerprint_matches(
     order: dict[str, Any], open_orders: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -237,8 +249,15 @@ def prove_hash_only_order_absence(
     order_hash = str(order.get("order_hash") or "")
     if is_not_found_response(get_order_status):
         matches = fingerprint_matches(order, normalized_open_orders)
+        matched_open_order_id = matching_open_order_id(order, normalized_open_orders)
+        if matched_open_order_id:
+            return GhostProof(
+                "attach_clob_id",
+                clob_order_id=matched_open_order_id,
+                fingerprint_matches=len(matches),
+            )
         if order_hash in open_order_keys(normalized_open_orders) or matches:
-            return GhostProof("present_in_open_orders", fingerprint_matches=len(matches))
+            return GhostProof("present_without_id", fingerprint_matches=len(matches))
         return GhostProof("missing")
     if get_order_status is None:
         return GhostProof("lookup_failed")

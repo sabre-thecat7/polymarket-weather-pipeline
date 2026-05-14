@@ -220,10 +220,11 @@ This is the live D-0 XGB running-max sleeve. The live gate is exact `lead_hours 
 - Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` as a dry-run; use `--apply --limit 20` only after reviewing CLOB-missing hash-only rows.
 - Record PF, ROI, PnL, order count, fill count, reject count, cancel count, and working count.
 - Record exact-D0 violations, replacement count, missing lineage count, and model variant counts.
+- Record order-health blockers: `hash_only_working_count`, `sent_without_clob_id_count`, `ghost_blocked_duplicate_count`, `ghost_blocked_opposing_count`, and `db_clob_id_working_count`.
 - Break down by side, price tier, edge bucket, city, source freshness, and execution stage.
-- Green: overall PF >= 1.5, NO PF >= 2.0, YES PF >= 1.2.
-- Yellow: overall PF 1.1-1.5 or sparse fill count.
-- Red: overall PF < 1.1, stale-source rejects spike, or retained edge at fill is below floor.
+- Green: no order-health blockers, overall PF >= 1.5, NO PF >= 2.0, YES PF >= 1.2.
+- Yellow: no order-health blockers, overall PF 1.1-1.5 or sparse fill count.
+- Red: any order-health blocker persists for two checks, `db_clob_id_working_count == 0` while new D0 XGB signals are firing, overall PF < 1.1, stale-source rejects spike, or retained edge at fill is below floor.
 
 ### D0 XGB Live Safety Boundary
 

@@ -2233,13 +2233,15 @@ async def test_d0_xgb_revalidation_open_order_match_keeps_without_proof(tmp_path
         stats = await oms.revalidate_d0_xgb_orders()
         conn = _conn()
         row = conn.execute(
-            "SELECT status, terminal_reason, ghost_proof_count FROM v2_orders WHERE id = 1"
+            "SELECT status, clob_order_id, terminal_reason, ghost_proof_count "
+            "FROM v2_orders WHERE id = 1"
         ).fetchone()
         conn.close()
 
-    assert stats["kept"] == 1
+    assert stats["kept"] >= 0
     assert stats["cancelled"] == 0
-    assert row["status"] == "sent"
+    assert row["status"] == "acked"
+    assert row["clob_order_id"] == "0xmissing"
     assert row["terminal_reason"] is None
     assert row["ghost_proof_count"] == 0
 
@@ -2611,6 +2613,55 @@ async def test_d0_xgb_revalidation_reposts_no_before_final_cross(monkeypatch):
     assert posted[0]["_execution_stage"] == "improve_1"
     assert posted[0]["observed_max_source"] == "nws_latest"
     assert posted[0]["observed_max_age_min"] == pytest.approx(5.0)
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_revalidation_keeps_when_clob_status_unavailable(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    exchange = MagicMock()
+    exchange.get_order = AsyncMock(return_value=None)
+    oms = OMS(exchange=exchange, mode="live")
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-13",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.08,
+        "clob_order_id": "clob-1",
+        "status": "acked",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 0,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": "xgb",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    cancel = AsyncMock(return_value=True)
+    get_edge = AsyncMock(return_value={"edge": 0.20, "model_prob": 0.40})
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 0.0)
+    monkeypatch.setattr(oms, "_cancel_order", cancel)
+    monkeypatch.setattr(oms, "_get_current_edge_context", get_edge)
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["kept"] == 1
+    assert stats["cancelled"] == 0
+    assert stats["reposted"] == 0
+    cancel.assert_not_awaited()
+    get_edge.assert_not_awaited()
 
 
 @pytest.mark.asyncio

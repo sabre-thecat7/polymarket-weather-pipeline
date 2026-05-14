@@ -206,6 +206,15 @@ def build_report_from_conn(
     else:
         all_rows = []
     rows = [row for row in all_rows if (_parse_ts(row.get("created_at")) or cutoff) >= cutoff]
+    row_ids = {row.get("id") for row in rows}
+    active_hash_only_context_rows = [
+        row
+        for row in all_rows
+        if row.get("id") not in row_ids
+        and _status(row) in WORKING_STATUSES
+        and _has_text(row.get("order_hash"))
+        and not _has_text(row.get("clob_order_id"))
+    ]
 
     order_ids = [row.get("id") for row in rows if row.get("id") is not None]
     pnl_by_order = _fetch_position_pnl(conn, order_ids, mode)
@@ -359,7 +368,11 @@ def build_report_from_conn(
         "terminal_reason_counts": dict(terminal_counts),
         "pnl_by_side": {side: round(pnl, 2) for side, pnl in pnl_by_side.items()},
     }
-    return {"summary": summary, "orders": rows}
+    return {
+        "summary": summary,
+        "orders": rows,
+        "active_hash_only_orders": active_hash_only_context_rows,
+    }
 
 
 def main() -> None:

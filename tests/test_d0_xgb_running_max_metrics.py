@@ -765,3 +765,6 @@ def test_report_counts_fresh_reject_blocked_by_old_hash_only_ghost():
     assert summary["sent_without_clob_id_count"] == 1
     assert summary["ghost_rate"] == 1.0
     assert summary["ghost_blocked_duplicate_count"] == 1
+    assert [row["id"] for row in report["orders"]] == [2]
+    assert [row["id"] for row in report["active_hash_only_orders"]] == [1]
+    assert report["active_hash_only_orders"][0]["order_hash"] == "0xold-ghost"
