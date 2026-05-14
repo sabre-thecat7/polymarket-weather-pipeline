@@ -2729,6 +2729,18 @@ class OMS:
                     self._validate_order_hash(
                         order["order_hash"], clob_response["orderID"], order["id"]
                     )
+            elif clob_response and clob_response.get("rejected"):
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                reason = str(clob_response.get("reject_reason") or "clob_terminal_reject")
+                await asyncio.to_thread(self._mark_order_rejected, order["id"], reason)
+                log.warning(
+                    "Live exit order terminal CLOB reject: order=%s pos=%s reason=%s status=%s",
+                    order["id"],
+                    order.get("source_position_id"),
+                    reason,
+                    clob_response.get("status_code"),
+                )
             elif order.get("order_hash"):
                 log.warning(
                     "Live exit order post unclear (hash=%s): pos=%s %s — leaving sent for reconciliation",

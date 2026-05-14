@@ -1140,6 +1140,65 @@ async def test_live_single_order_terminal_post_reject_does_not_leave_sent(monkey
     assert order["status"] == "rejected"
 
 
+@pytest.mark.asyncio
+async def test_live_exit_terminal_post_reject_does_not_leave_sent():
+    from v2.oms import OMS
+
+    exchange = MagicMock()
+    exchange.create_signed_order.return_value = {
+        "signed_order": object(),
+        "order_hash": "0x" + "cd" * 32,
+        "rounded_price": 0.5,
+        "shares": 20.0,
+    }
+    exchange.post_signed_order = AsyncMock(
+        return_value={
+            "rejected": True,
+            "reject_reason": "clob_auth_rejected",
+            "status_code": 401,
+        }
+    )
+    oms = OMS(mode="live", exchange=exchange)
+    order = {
+        "id": 778,
+        "source_position_id": 42,
+        "city": "NYC",
+        "market_date": "2026-05-14",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.5,
+        "size_usd": 10.0,
+        "clob_token_id": "token-no",
+        "condition_id": "condition",
+        "status": "new",
+    }
+
+    def set_status(order_id, new_status):
+        assert order_id == 778
+        order["status"] = new_status.value
+        return True
+
+    def mark_rejected(order_id, reason):
+        assert order_id == 778
+        order["status"] = "rejected"
+        order["reject_reason"] = reason
+        return True
+
+    with (
+        patch.object(oms, "_live_order_placement_enabled", return_value=True),
+        patch.object(oms, "_update_order_status", side_effect=set_status),
+        patch.object(oms, "_persist_pre_post_order_identity", return_value=True),
+        patch.object(oms, "_mark_order_rejected", side_effect=mark_rejected) as mark_rejected,
+        patch.object(oms, "_update_order_acked") as update_acked,
+    ):
+        await oms._place_live_exit_order(order)
+
+    mark_rejected.assert_called_once_with(778, "clob_auth_rejected")
+    update_acked.assert_not_called()
+    assert order["reject_reason"] == "clob_auth_rejected"
+    assert order["status"] == "rejected"
+
+
 def test_get_current_edge_context_uses_xgb_for_d0_revalidation():
     import asyncio
 
