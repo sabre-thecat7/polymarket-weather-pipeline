@@ -12,6 +12,16 @@ log = logging.getLogger(__name__)
 
 # Default tick size (Polymarket standard)
 _DEFAULT_TICK_SIZE = 0.01
+_AUTH_REJECT_MARKERS = ("auth", "api key")
+_DETERMINISTIC_REJECT_MARKERS = (
+    "invalid",
+    "insufficient",
+    "allowance",
+    "balance",
+    "minimum",
+    "tick",
+    "signature",
+)
 
 
 def _live_order_placement_enabled() -> bool:
@@ -43,39 +53,64 @@ def _exception_status_code(exc: Exception) -> int | None:
     return None
 
 
-def _classify_post_reject(exc: Exception) -> dict[str, object] | None:
-    status_code = _exception_status_code(exc)
-    text = str(exc).lower()
-    if status_code == 403 and "trading restricted" in text:
-        return {
-            "rejected": True,
-            "reject_reason": "clob_region_restricted",
-            "status_code": status_code,
-        }
-    if (status_code in {None, 401, 403}) and ("auth" in text or "api key" in text):
-        return {
-            "rejected": True,
-            "reject_reason": "clob_auth_rejected",
-            "status_code": status_code,
-        }
-    if status_code in {400, 422} and any(
-        marker in text
-        for marker in (
-            "invalid",
-            "insufficient",
-            "allowance",
-            "balance",
-            "minimum",
-            "tick",
-            "signature",
-        )
+def _terminal_post_reject(reason: str, status_code: int | None) -> dict[str, object]:
+    return {
+        "rejected": True,
+        "reject_reason": reason,
+        "status_code": status_code,
+    }
+
+
+def _classify_reject_text(
+    text: str,
+    status_code: int | None,
+    *,
+    allow_no_status_region: bool = False,
+    allow_no_status_deterministic: bool = False,
+) -> dict[str, object] | None:
+    normalized = text.lower()
+    if (status_code == 403 or (allow_no_status_region and status_code is None)) and (
+        "trading restricted" in normalized or "region restricted" in normalized
     ):
-        return {
-            "rejected": True,
-            "reject_reason": "clob_deterministic_reject",
-            "status_code": status_code,
-        }
+        return _terminal_post_reject("clob_region_restricted", status_code)
+    if (status_code in {None, 401, 403}) and any(
+        marker in normalized for marker in _AUTH_REJECT_MARKERS
+    ):
+        return _terminal_post_reject("clob_auth_rejected", status_code)
+    deterministic_status = status_code in {400, 422} or (
+        allow_no_status_deterministic and status_code is None
+    )
+    if deterministic_status and any(
+        marker in normalized for marker in _DETERMINISTIC_REJECT_MARKERS
+    ):
+        return _terminal_post_reject("clob_deterministic_reject", status_code)
     return None
+
+
+def _classify_post_reject(exc: Exception) -> dict[str, object] | None:
+    return _classify_reject_text(str(exc), _exception_status_code(exc))
+
+
+def _classify_post_response_reject(response: dict[str, Any]) -> dict[str, object] | None:
+    if response.get("orderID") or response.get("id"):
+        return None
+
+    error_values = [
+        response.get("errorMsg"),
+        response.get("error"),
+        response.get("message"),
+    ]
+    text = " ".join(str(value) for value in error_values if value not in (None, ""))
+    success = response.get("success")
+    success_false = success is False or str(success).lower() == "false"
+    if not text or not success_false:
+        return None
+    return _classify_reject_text(
+        text,
+        None,
+        allow_no_status_region=True,
+        allow_no_status_deterministic=True,
+    )
 
 
 class Exchange:
@@ -244,6 +279,18 @@ class Exchange:
 
         try:
             resp = await asyncio.to_thread(_post)
+            terminal_reject = _classify_post_response_reject(resp)
+            if terminal_reject is not None:
+                log.warning(
+                    "CLOB post_signed_order terminal response reject: %s %s @ %.3f "
+                    "reason=%s status=%s",
+                    side,
+                    token_id[:8] if token_id else "?",
+                    price,
+                    terminal_reject["reject_reason"],
+                    terminal_reject["status_code"],
+                )
+                return terminal_reject
             order_id = resp.get("orderID", resp.get("id"))
             log.info(
                 "Order posted: %s %s @ %.3f, $%.0f → %s",

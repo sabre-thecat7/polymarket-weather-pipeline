@@ -61,6 +61,16 @@ class FakePostErrorClient(FakeV2Client):
         raise self.exc
 
 
+class FakePostBodyRejectClient(FakeV2Client):
+    def post_order(self, signed_order, order_type):
+        self.posted_order = (signed_order, order_type)
+        return {
+            "success": False,
+            "orderID": "",
+            "errorMsg": "not enough balance / allowance",
+        }
+
+
 class FakeApiError(Exception):
     def __init__(self, message, status_code=None):
         super().__init__(message)
@@ -156,6 +166,25 @@ def test_post_signed_order_returns_terminal_reject_for_local_auth_failure(monkey
         "reject_reason": "clob_auth_rejected",
         "status_code": None,
     }
+
+
+def test_post_signed_order_returns_terminal_reject_for_response_body(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    fake = FakePostBodyRejectClient()
+    exchange = Exchange(client_factory=lambda: fake)
+
+    result = asyncio.run(
+        exchange.post_signed_order(
+            FakeSignedOrder(), side="NO", token_id="token", price=0.5, size=10
+        )
+    )
+
+    assert result == {
+        "rejected": True,
+        "reject_reason": "clob_deterministic_reject",
+        "status_code": None,
+    }
+    assert fake.posted_order[1] == "GTC"
 
 
 def test_post_signed_order_keeps_network_timeout_ambiguous(monkeypatch):
