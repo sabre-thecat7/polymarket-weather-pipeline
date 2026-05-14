@@ -270,6 +270,81 @@ async def test_reconcile_apply_skips_race_when_row_changes_after_scan(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reconcile_apply_rechecks_open_orders_before_missing_mutation(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xrace-open")
+
+    def open_order_appears_during_lookup(order_hash):
+        exchange.open_orders = [{"orderID": order_hash, "status": "LIVE"}]
+
+    exchange = FakeExchange(
+        {"0xrace-open": {"status": "not found"}},
+        open_orders=[],
+        on_get=open_order_appears_during_lookup,
+    )
+
+    summary = await reconcile_ghost_orders(
+        conn,
+        exchange=exchange,
+        apply=True,
+        now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
+    )
+
+    row = conn.execute("SELECT status, terminal_reason, updated_at FROM v2_orders").fetchone()
+    assert exchange.open_order_calls == 2
+    assert summary["missing_on_clob"] == 1
+    assert summary["skipped_race"] == 1
+    assert summary["mutated"] == 0
+    assert dict(row) == {"status": "sent", "terminal_reason": None, "updated_at": "old"}
+
+
+@pytest.mark.asyncio
+async def test_reconcile_apply_ignores_incompatible_side_fingerprint(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(
+        conn,
+        order_hash="0xincompatible-side",
+        clob_token_id="token-no",
+        posted_price=0.25,
+        posted_shares=100.0,
+    )
+    exchange = FakeExchange(
+        {"0xincompatible-side": {"status": "not found"}},
+        open_orders=[
+            {
+                "orderID": "0xdifferent-order-id",
+                "asset_id": "token-no",
+                "side": "SELL",
+                "price": "0.25",
+                "originalSize": "100",
+            }
+        ],
+    )
+
+    def clear_incompatible_order_before_apply(order_hash):
+        exchange.open_orders = []
+
+    exchange.on_get = clear_incompatible_order_before_apply
+
+    summary = await reconcile_ghost_orders(
+        conn,
+        exchange=exchange,
+        apply=True,
+        now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
+    )
+
+    row = conn.execute("SELECT status, terminal_reason, updated_at FROM v2_orders").fetchone()
+    assert exchange.open_order_calls == 2
+    assert summary["present_in_open_orders"] == 0
+    assert summary["fingerprint_match_count"] == 0
+    assert summary["missing_on_clob"] == 1
+    assert summary["mutated"] == 1
+    assert row["status"] == "cancelled"
+    assert row["terminal_reason"] == TERMINAL_REASON
+    assert row["updated_at"] == "2026-05-14T12:00:00+00:00"
+
+
+@pytest.mark.asyncio
 async def test_reconcile_apply_attaches_live_clob_id(tmp_path):
     conn = _setup_db(tmp_path)
     _insert_order(conn, order_hash="0xlive")
