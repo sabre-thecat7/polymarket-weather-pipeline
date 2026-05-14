@@ -63,6 +63,17 @@ def _price_tier(price: Any) -> str:
     return v2cfg.d0_xgb_price_tier(price) or "unknown"
 
 
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def _select_column(columns: set[str], column: str, default: str = "NULL") -> str:
+    return column if column in columns else f"{default} AS {column}"
+
+
 def _edge_bucket(edge: Any) -> str:
     try:
         value = abs(float(edge))
@@ -114,19 +125,33 @@ def build_report_from_conn(
 ) -> dict[str, Any]:
     conn.row_factory = sqlite3.Row
     cutoff = _now(now) - timedelta(hours=hours)
-    rows = [
-        _row_dict(row)
-        for row in conn.execute(
-            """SELECT id, created_at, city, market_date, bucket, side, price, size_usd,
-                      shares, edge, signal_source, status, mode, lead_hours,
-                      execution_algo, execution_stage, terminal_reason, reject_reason
-               FROM v2_orders
-               WHERE mode = ?
-                 AND execution_algo = ?
-               ORDER BY created_at DESC""",
-            [mode, v2cfg.V2_D0_XGB_ALGO_NAME],
-        ).fetchall()
-    ]
+    order_columns = _columns(conn, "v2_orders")
+    source_metadata_available = {
+        "observed_max_source",
+        "observed_max_age_min",
+    }.issubset(order_columns)
+    rows = []
+    if "execution_algo" in order_columns:
+        rows = [
+            _row_dict(row)
+            for row in conn.execute(
+                """SELECT id, created_at, city, market_date, bucket, side, price, size_usd,
+                          shares, edge, signal_source, status, mode, lead_hours,
+                          execution_algo, {execution_stage}, {terminal_reason}, {reject_reason},
+                          {observed_max_source}, {observed_max_age_min}
+                   FROM v2_orders
+                   WHERE mode = ?
+                     AND execution_algo = ?
+                   ORDER BY created_at DESC""".format(
+                    execution_stage=_select_column(order_columns, "execution_stage"),
+                    terminal_reason=_select_column(order_columns, "terminal_reason"),
+                    reject_reason=_select_column(order_columns, "reject_reason"),
+                    observed_max_source=_select_column(order_columns, "observed_max_source"),
+                    observed_max_age_min=_select_column(order_columns, "observed_max_age_min"),
+                ),
+                [mode, v2cfg.V2_D0_XGB_ALGO_NAME],
+            ).fetchall()
+        ]
     rows = [row for row in rows if (_parse_ts(row.get("created_at")) or cutoff) >= cutoff]
 
     order_ids = [row.get("id") for row in rows if row.get("id") is not None]
@@ -139,6 +164,19 @@ def build_report_from_conn(
     tier_counts = Counter(_price_tier(row.get("price")) for row in rows)
     edge_counts = Counter(_edge_bucket(row.get("edge")) for row in rows)
     stage_counts = Counter(str(row.get("execution_stage") or "unknown") for row in rows)
+    city_counts = Counter(str(row.get("city") or "unknown") for row in rows)
+    if source_metadata_available:
+        source_counts = Counter(str(row.get("observed_max_source") or "unknown") for row in rows)
+        source_quality_counts = Counter(
+            v2cfg.d0_xgb_source_quality(
+                row.get("observed_max_source"),
+                row.get("observed_max_age_min"),
+            )
+            for row in rows
+        )
+    else:
+        source_counts = Counter()
+        source_quality_counts = Counter()
     terminal_counts = Counter(
         str(row.get("terminal_reason") or row.get("reject_reason") or "unknown") for row in rows
     )
@@ -151,6 +189,19 @@ def build_report_from_conn(
     gross_profit = sum(max(0.0, _safe_float(row.get("realized_pnl"))) for row in rows)
     gross_loss = abs(sum(min(0.0, _safe_float(row.get("realized_pnl"))) for row in rows))
     profit_factor = None if gross_loss == 0.0 else round(gross_profit / gross_loss, 3)
+    source_ages = (
+        sorted(
+            _safe_float(row.get("observed_max_age_min"))
+            for row in rows
+            if row.get("observed_max_age_min") is not None
+        )
+        if source_metadata_available
+        else []
+    )
+    source_age_p95 = None
+    if source_ages:
+        idx = min(len(source_ages) - 1, int((len(source_ages) - 1) * 0.95 + 0.999999))
+        source_age_p95 = round(source_ages[idx], 1)
 
     summary = {
         "mode": mode,
@@ -170,6 +221,11 @@ def build_report_from_conn(
         "tier_counts": dict(tier_counts),
         "edge_bucket_counts": dict(edge_counts),
         "execution_stage_counts": dict(stage_counts),
+        "city_counts": dict(city_counts),
+        "source_counts": dict(source_counts),
+        "source_quality_counts": dict(source_quality_counts),
+        "source_age_p95_min": source_age_p95,
+        "stale_source_count": source_quality_counts.get("blocked", 0),
         "terminal_reason_counts": dict(terminal_counts),
         "pnl_by_side": {side: round(pnl, 2) for side, pnl in pnl_by_side.items()},
     }

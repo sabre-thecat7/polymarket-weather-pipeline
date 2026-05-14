@@ -334,6 +334,47 @@
         </div>
     </div>
 
+    <div class="card p-4 mb-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div class="card-header">D0 XGB Running Max</div>
+            <div id="d0-xgb-meta" class="text-[11px] text-slate-500">Loading...</div>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-xs">
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Orders</div>
+                <div id="d0-xgb-orders" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Working</div>
+                <div id="d0-xgb-working" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Filled</div>
+                <div id="d0-xgb-filled" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Rejected</div>
+                <div id="d0-xgb-rejected" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">PF</div>
+                <div id="d0-xgb-pf" class="text-slate-100 font-mono text-base">n/a</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">P&L</div>
+                <div id="d0-xgb-pnl" class="text-slate-100 font-mono text-base">$0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Source p95</div>
+                <div id="d0-xgb-source-age" class="text-slate-100 font-mono text-base">n/a</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Stale</div>
+                <div id="d0-xgb-stale" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+        </div>
+    </div>
+
     <!-- Equity Curve + Risk Gate -->
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 mb-6">
         <div class="card p-4 lg:col-span-2">
@@ -877,6 +918,37 @@
         }
     }
 
+    function updateD0XgbRunningMaxMetrics(payload) {
+        const summary = payload.summary || {};
+        const pf = summary.profit_factor == null ? 'n/a' : Number(summary.profit_factor).toFixed(2);
+        const pnl = Number(summary.realized_pnl || 0);
+        const sourceAge = summary.source_age_p95_min;
+
+        document.getElementById('d0-xgb-orders').textContent = summary.order_count || 0;
+        document.getElementById('d0-xgb-working').textContent = summary.working_count || 0;
+        document.getElementById('d0-xgb-filled').textContent = summary.filled_count || 0;
+        document.getElementById('d0-xgb-rejected').textContent = summary.rejected_count || 0;
+        document.getElementById('d0-xgb-pf').textContent = pf;
+        document.getElementById('d0-xgb-source-age').textContent = sourceAge == null ? 'n/a' : `${sourceAge}m`;
+        document.getElementById('d0-xgb-stale').textContent = summary.stale_source_count || 0;
+
+        const pnlEl = document.getElementById('d0-xgb-pnl');
+        pnlEl.textContent = fmt(pnl);
+        pnlEl.className = `text-slate-100 font-mono text-base ${pnlClass(pnl)}`;
+
+        document.getElementById('d0-xgb-meta').textContent =
+            `${payload.summary?.mode || currentMode} | ${payload.summary?.hours || 24}h`;
+    }
+
+    async function loadD0XgbRunningMaxMetrics() {
+        try {
+            const payload = await fetch(mq('/api/d0-xgb-running-max-metrics?hours=24')).then(r => r.json());
+            updateD0XgbRunningMaxMetrics(payload);
+        } catch(e) {
+            document.getElementById('d0-xgb-meta').textContent = 'D0 XGB unavailable';
+        }
+    }
+
     function updateEquity(data) {
         const labels = data.curve.filter(p => p.date !== 'start').map(p => p.date.slice(5));
         const dailyPnl = data.curve.filter(p => p.date !== 'start').map(p => p.pnl);
@@ -973,6 +1045,8 @@
             let srcPill = '<span class="pill pill-ols">OLS</span>';
             if (entryStrategy === 'xgb') {
                 srcPill = '<span class="pill pill-xgb">XGB</span>';
+            } else if (entryStrategy === 'd0_xgb_running_max') {
+                srcPill = '<span class="pill pill-running-max">D0 XGB RUNNING MAX</span>';
             } else if (entryStrategy === 'running_max') {
                 srcPill = '<span class="pill pill-running-max">RUNNING MAX</span>';
             } else if (entryStrategy === 'passive_no_empty_book') {
@@ -1265,10 +1339,12 @@
 
         const tbody = document.getElementById('orders-body');
         tbody.innerHTML = filtered.map(o => {
-            const source = (o.signal_source || '').toLowerCase();
+            const source = (o.entry_strategy || o.signal_source || '').toLowerCase();
             let srcPill = '<span class="pill pill-ols">OLS</span>';
             if (source === 'xgb') {
                 srcPill = '<span class="pill pill-xgb">XGB</span>';
+            } else if (source === 'd0_xgb_running_max') {
+                srcPill = '<span class="pill pill-running-max">D0 XGB RUNNING MAX</span>';
             } else if (source === 'running_max') {
                 srcPill = '<span class="pill pill-running-max">RUNNING MAX</span>';
             }
@@ -1390,10 +1466,12 @@
         const tbody = document.getElementById('trades-body');
         tbody.innerHTML = trades.map(t => {
             const isSkipped = (t.status || '').toLowerCase() === 'skipped';
-            const source = (t.signal_source || t.entry_strategy || '').toLowerCase();
+            const source = (t.entry_strategy || t.signal_source || '').toLowerCase();
             let srcPill = '<span class="pill pill-ols">OLS</span>';
             if (source === 'xgb') {
                 srcPill = '<span class="pill pill-xgb">XGB</span>';
+            } else if (source === 'd0_xgb_running_max') {
+                srcPill = '<span class="pill pill-running-max">D0 XGB RUNNING MAX</span>';
             } else if (source === 'running_max') {
                 srcPill = '<span class="pill pill-running-max">RUNNING MAX</span>';
             }
@@ -1406,7 +1484,7 @@
             const mtm = isSkipped ? 'SKIPPED' : fmt(t.unrealized_pnl || 0);
             const total = isSkipped ? escapeHtml(reason || 'skipped') : fmt(t.total_pnl || 0);
             return `<tr class="table-row border-b border-dark-700">
-                <td class="p-2 text-white">${t.city}${source === 'running_max' ? `<div class="mt-1">${srcPill}</div>` : ''}</td>
+                <td class="p-2 text-white">${t.city}${source === 'running_max' || source === 'd0_xgb_running_max' ? `<div class="mt-1">${srcPill}</div>` : ''}</td>
                 <td class="p-2">${marketDate}</td>
                 <td class="p-2 text-center"><span class="${t.side === 'YES' ? 'positive' : 'text-blue-400'}">${t.side}</span></td>
                 <td class="p-2 text-center">${lead}</td>
@@ -1995,7 +2073,7 @@
         }
     }
 
-    function refreshAll() { refresh(); loadHealth(); loadD1YesLottoMetrics(); loadOpsMetrics(); loadOpsAlerts(); loadOpsSegmentGap(); loadOpsXgbShadow(); }
+    function refreshAll() { refresh(); loadHealth(); loadD1YesLottoMetrics(); loadD0XgbRunningMaxMetrics(); loadOpsMetrics(); loadOpsAlerts(); loadOpsSegmentGap(); loadOpsXgbShadow(); }
 
     // ── Live Health Check ─────────────────────────────────────
     async function loadHealth() {
@@ -2288,6 +2366,7 @@
     refresh();
     loadHealth();
     loadD1YesLottoMetrics();
+    loadD0XgbRunningMaxMetrics();
     loadOpsMetrics();
     loadOpsAlerts();
     loadOpsSegmentGap();
@@ -2296,6 +2375,7 @@
     setInterval(refresh, 30000);
     setInterval(loadHealth, 30000);
     setInterval(loadD1YesLottoMetrics, 60000);
+    setInterval(loadD0XgbRunningMaxMetrics, 60000);
     setInterval(loadOpsMetrics, 60000);  // OPS metrics refresh every 60s
     setInterval(loadOpsAlerts, 30000);
     setInterval(loadOpsSegmentGap, 60000);

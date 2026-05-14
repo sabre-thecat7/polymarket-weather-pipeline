@@ -293,6 +293,14 @@ def test_d0_xgb_side_budgets_must_fit_total_budget(monkeypatch):
         _reload_v2_config()
 
 
+def test_d0_xgb_live_cities_default_to_all_root_cities(monkeypatch):
+    import config as root_config
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D0_XGB_LIVE_CITIES == set(root_config.CITIES)
+
+
 def test_no_risk_tightening_config_overrides(monkeypatch):
     monkeypatch.setenv("V2_D2_NO_MIN_EDGE", "0.12")
     monkeypatch.setenv("V2_NO_BLOCK_85C_PLUS", "false")

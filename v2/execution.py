@@ -550,6 +550,44 @@ class PassiveLimit(ExecutionAlgo):
         return result
 
 
+class FixedLimit(ExecutionAlgo):
+    """Post exactly at the order price under a named single-order strategy."""
+
+    name = "fixed_limit"
+
+    def __init__(self, name_override: str | None = None):
+        if name_override:
+            self.name = name_override
+
+    async def execute(self, exchange, order, bid, ask, book_depth=0):
+        target_price = round_to_tick(order["price"])
+        size = order["size_usd"]
+        log.info(
+            "ALGO %s: %s %s @ %.3f fixed limit, $%.0f",
+            self.name,
+            order.get("side"),
+            order.get("bucket"),
+            target_price,
+            size,
+        )
+        result = {
+            "algo": self.name,
+            "target_price": target_price,
+            "chunks": 1,
+            "cancelled": False,
+            "clob_response": None,
+        }
+        if exchange is not None:
+            result["clob_response"] = await exchange.place_order(
+                token_id=order.get("clob_token_id"),
+                side=order.get("side"),
+                price=target_price,
+                size=size,
+                condition_id=order.get("condition_id"),
+            )
+        return result
+
+
 class IcebergOrder(ExecutionAlgo):
     """Split into depth-aware chunks, drip-feed with pacing."""
 
@@ -685,9 +723,10 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
     Edge determines WHAT to trade (signal quality).
 
     Priority (first match wins):
-      size > $200                                 → IcebergOrder
-    YES + price < $0.10 (kill inactive)         → PassiveLimit (900s, "passive_limit_yes_lotto")
-    explicit NO empty-book pilot hint           → PassiveLimit (short TTL, "passive_no_empty_book")
+      D0 XGB running-max hint                   → FixedLimit (preserve strategy tag)
+      size > $200                               → IcebergOrder
+      YES + price < $0.10 (kill inactive)       → PassiveLimit (900s, "passive_limit_yes_lotto")
+      explicit NO empty-book pilot hint         → PassiveLimit (short TTL, "passive_no_empty_book")
       book_slippage > 10%                         → PassiveLimit (passive-wide)
       book_slippage 4-10%                         → PassiveLimit
       book_slippage 2-4%                          → LimitWithEscalation
@@ -703,12 +742,23 @@ def select_algo(order: dict, book_slippage: float | None = None) -> ExecutionAlg
         ExecutionAlgo instance.
     """
     size = order.get("size_usd", 0)
+    mode = order.get("mode", "live")
+
+    if order.get("execution_algo") == v2cfg.V2_D0_XGB_ALGO_NAME:
+        log.info(
+            "ALGO d0_xgb_running_max: %s %s @ %.3f edge=%.3f mode=%s",
+            order.get("city"),
+            order.get("bucket"),
+            order.get("price"),
+            order.get("edge", 0),
+            mode,
+        )
+        return FixedLimit(name_override=v2cfg.V2_D0_XGB_ALGO_NAME)
 
     # Size-triggered: large orders use iceberg regardless (preserves existing behavior)
     if size > ICEBERG_TRIGGER_USD:
         return IcebergOrder()
 
-    mode = order.get("mode", "live")
     if order.get("execution_algo") == D1_YES_LOTTO_ESCALATION_ALGO_NAME:
         log.info(
             "ALGO d1_yes_lotto_limit_escalation: %s %s @ %.3f edge=%.3f mode=%s",

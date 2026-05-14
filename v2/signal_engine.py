@@ -431,10 +431,19 @@ class SignalEngine:
 
         return bid, ask
 
-    def _should_allow_live_bbo_fallback(self, city: str, lead_hours: int, side: str) -> bool:
+    def _should_allow_live_bbo_fallback(
+        self, city: str, lead_hours: int, side: str, *, target_date: str | None = None
+    ) -> bool:
         """Allow REST fallback only for routable live D1/D2 NO candidates."""
         if not self.oms or getattr(self.oms, "mode", None) != "live":
             return False
+        local_today = datetime.now(ZoneInfo(config.CITIES[city]["tz"])).date().isoformat()
+        if (
+            v2cfg.is_d0_xgb_live_lead_hours(lead_hours)
+            and city in v2cfg.V2_D0_XGB_LIVE_CITIES
+            and target_date == local_today
+        ):
+            return True
         if str(side or "").upper() != "NO":
             return False
         if v2cfg.is_d1_no_live_lead_hours(lead_hours):
@@ -442,6 +451,120 @@ class SignalEngine:
         if v2cfg.is_d2_no_live_lead_hours(lead_hours):
             return bool(v2cfg.V2_D2_LIVE_ENABLED) and city in v2cfg.V2_D2_NO_LIVE_CITIES
         return False
+
+    @staticmethod
+    def _is_d0_xgb_live_cycle(
+        city: str,
+        lead_hours: int,
+        signal_source: str | None,
+        variant: str | None,
+        *,
+        target_date: str | None = None,
+        local_date: str | None = None,
+    ) -> bool:
+        return (
+            target_date is not None
+            and local_date is not None
+            and target_date == local_date
+            and v2cfg.is_d0_xgb_live_lead_hours(lead_hours)
+            and str(signal_source or "").lower() == "xgb"
+            and str(variant or "") == "xgb_base"
+            and city in v2cfg.V2_D0_XGB_LIVE_CITIES
+        )
+
+    @classmethod
+    def _should_apply_d1_yes_lotto_live_prefilter(
+        cls,
+        *,
+        city: str,
+        lead_hours: int,
+        signal_source: str | None,
+        variant: str | None,
+        target_date: str | None = None,
+        local_date: str | None = None,
+    ) -> bool:
+        return not cls._is_d0_xgb_live_cycle(
+            city,
+            lead_hours,
+            signal_source,
+            variant,
+            target_date=target_date,
+            local_date=local_date,
+        )
+
+    @staticmethod
+    def _decode_redis_value(value):
+        return value.decode() if isinstance(value, bytes) else value
+
+    @classmethod
+    def _normalize_obs_source(cls, source: str | None) -> str | None:
+        normalized = str(source or "").strip().lower()
+        if normalized in {"wu_intraday", "metar", "iem_asos", "nws_latest", "open_meteo_proxy"}:
+            return normalized
+        if normalized in {"iem", "asos"}:
+            return "iem_asos"
+        if normalized in {"nws"}:
+            return "nws_latest"
+        if normalized in {"current", "open_meteo"}:
+            return "open_meteo_proxy"
+        return None
+
+    async def _d0_observation_metadata(
+        self,
+        city: str,
+        target_date: str | None = None,
+        obs_data: dict | None = None,
+    ) -> dict:
+        if obs_data is None:
+            obs_key = v2cfg.KEY_OBS.format(city=city)
+            obs_data = await self.redis.hgetall(obs_key)
+        if not obs_data:
+            return {"observed_max_source": None, "observed_max_age_min": None}
+
+        def _get(*keys):
+            for key in keys:
+                if key in obs_data:
+                    return self._decode_redis_value(obs_data[key])
+                bkey = key.encode()
+                if bkey in obs_data:
+                    return self._decode_redis_value(obs_data[bkey])
+            return None
+
+        raw_source = _get("observed_max_source")
+        latest_time = _get("latest_time", "last_obs_utc")
+        recorded_local_date = _get("observed_market_local_date")
+        latest_source = self._normalize_obs_source(_get("latest_source"))
+        source = self._normalize_obs_source(raw_source)
+        if latest_time and (not source or latest_source != source):
+            return {"observed_max_source": None, "observed_max_age_min": None}
+
+        age_min = None
+        obs_dt = None
+        if latest_time:
+            try:
+                obs_dt = datetime.fromisoformat(str(latest_time).replace("Z", "+00:00"))
+                if obs_dt.tzinfo is None:
+                    if latest_source == "open_meteo_proxy":
+                        obs_dt = obs_dt.replace(tzinfo=ZoneInfo(config.CITIES[city]["tz"]))
+                    else:
+                        obs_dt = obs_dt.replace(tzinfo=timezone.utc)
+                age_min = round(
+                    (datetime.now(timezone.utc) - obs_dt.astimezone(timezone.utc)).total_seconds()
+                    / 60.0,
+                    1,
+                )
+            except (TypeError, ValueError):
+                age_min = None
+                obs_dt = None
+        if target_date and recorded_local_date and str(recorded_local_date) != target_date:
+            return {"observed_max_source": None, "observed_max_age_min": age_min}
+        if target_date and obs_dt is not None:
+            local_obs_date = (
+                obs_dt.astimezone(ZoneInfo(config.CITIES[city]["tz"])).date().isoformat()
+            )
+            if local_obs_date != target_date:
+                return {"observed_max_source": None, "observed_max_age_min": age_min}
+        return {"observed_max_source": source, "observed_max_age_min": age_min}
 
     @staticmethod
     def _live_oms_candidate_key(
@@ -1130,6 +1253,7 @@ class SignalEngine:
         # Compute lead hours from city's local time
         tz = ZoneInfo(config.CITIES[city]["tz"])
         now_local = datetime.now(tz)
+        city_local_date = now_local.date().isoformat()
         try:
             target_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=tz)
         except ValueError:
@@ -1337,10 +1461,38 @@ class SignalEngine:
         primary_cfg = self.model_server.registry.get_primary(city, lead_hours)
         signal_source = primary_cfg.name if primary_cfg else "ols"
         variant = primary_cfg.variant if primary_cfg else "ols_base"
+        d0_xgb_target_today = (
+            target_date == city_local_date
+            and v2cfg.is_d0_xgb_live_lead_hours(lead_hours)
+            and city in v2cfg.V2_D0_XGB_LIVE_CITIES
+        )
+        if d0_xgb_target_today and self.model_server.xgb_loaded():
+            signal_source = "xgb"
+            variant = "xgb_base"
         # XGB fallback to OLS if not loaded
         if signal_source == "xgb" and not self.model_server.xgb_loaded():
             signal_source = "ols"
             variant = "ols_base"
+
+        is_d0_xgb_live_cycle = self._is_d0_xgb_live_cycle(
+            city,
+            lead_hours,
+            signal_source,
+            variant,
+            target_date=target_date,
+            local_date=city_local_date,
+        )
+        if primary_suppressed_reason and is_d0_xgb_live_cycle:
+            log.info(
+                "D0 XGB live override: %s %s lead=%s clears legacy shadow gate %s",
+                city,
+                target_date,
+                lead_hours,
+                primary_suppressed_reason,
+            )
+            primary_suppressed_reason = None
+        if is_d0_xgb_live_cycle:
+            min_edge = v2cfg.V2_D0_XGB_MIN_EDGE
 
         # CQR sizing multiplier: adj < 0.5 → 0.5x (overconfident), adj ≥ 0.5 → 1.0x
         _CQR_CAUTION_THRESHOLD = 0.5
@@ -1601,7 +1753,9 @@ class SignalEngine:
         # Pillar 4: concentration caps (live tighter than dry)
         is_live = (self.oms.mode if self.oms else "dry") == "live"
         max_portfolio = (
-            v2cfg.V2_D1_D2_NO_LIVE_BUDGET_USD + v2cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD
+            v2cfg.V2_D1_D2_NO_LIVE_BUDGET_USD
+            + v2cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD
+            + (v2cfg.V2_D0_XGB_LIVE_BUDGET_USD if is_d0_xgb_live_cycle else 0.0)
             if is_live
             else bankroll * MAX_PORTFOLIO_EXPOSURE
         )
@@ -1616,7 +1770,7 @@ class SignalEngine:
             )
             D1_BUDGET_PCT = v2cfg.V2_D1_NO_LIVE_SLEEVE_BUDGET_PCT
             D2_BUDGET_PCT = v2cfg.V2_D2_NO_LIVE_SLEEVE_BUDGET_PCT
-            D0_LIVE_BUDGET_USD = 0.0
+            D0_LIVE_BUDGET_USD = v2cfg.V2_D0_XGB_LIVE_BUDGET_USD if is_d0_xgb_live_cycle else 0.0
             D1_LIVE_BUDGET_USD = v2cfg.live_no_budget_for_lead(24)
             D2_LIVE_BUDGET_USD = v2cfg.live_no_budget_for_lead(48)
         elif is_intl:
@@ -1740,7 +1894,10 @@ class SignalEngine:
 
         # City budget — also split by lead (30/70 D-0/D-1)
         # Live mode uses the reviewed per-city weighted allocations.
-        if self.oms and self.oms.mode == "live" and hasattr(v2cfg, "V2_LIVE_ALLOCATIONS"):
+        if is_live and is_d0_xgb_live_cycle:
+            city_alloc = 1.0
+            live_city_budget_total = v2cfg.V2_D0_XGB_MAX_CITY_DAY_USD
+        elif self.oms and self.oms.mode == "live" and hasattr(v2cfg, "V2_LIVE_ALLOCATIONS"):
             city_alloc = v2cfg.live_no_allocation_for_lead(city, lead_hours)
             live_city_budget_total = v2cfg.live_no_budget_for_lead(lead_hours) * city_alloc
         else:
@@ -1808,11 +1965,22 @@ class SignalEngine:
                 continue
 
             # P9: YES edge cap — YES >20% is -EV (17% WR, -$225 on 82 trades)
-            if side == "YES" and edge > MAX_EDGE_YES:
+            if side == "YES" and edge > MAX_EDGE_YES and not is_d0_xgb_live_cycle:
                 self._cycle_metrics["yes_edge_cap"] += 1
                 continue
 
-            if is_live and side == "YES":
+            if (
+                is_live
+                and side == "YES"
+                and self._should_apply_d1_yes_lotto_live_prefilter(
+                    city=city,
+                    lead_hours=lead_hours,
+                    signal_source=signal_source,
+                    variant=variant,
+                    target_date=target_date,
+                    local_date=city_local_date,
+                )
+            ):
                 yes_reject_reason = v2cfg.live_yes_lotto_reject_reason(
                     city=city,
                     lead_hours=lead_hours,
@@ -1908,7 +2076,7 @@ class SignalEngine:
                     continue
 
             # P3: Consensus filter — don't bet NO when market strongly prices YES
-            if side == "NO" and mkt_prob > _CONSENSUS_THRESHOLD:
+            if side == "NO" and mkt_prob > _CONSENSUS_THRESHOLD and not is_d0_xgb_live_cycle:
                 continue
 
             # Story 14 P0-a: block INTL OLS NO when posterior is too cold vs panel
@@ -2006,7 +2174,7 @@ class SignalEngine:
                 continue
 
             # Apply tier side policy
-            if side == "YES":
+            if side == "YES" and not is_d0_xgb_live_cycle:
                 if policy["yes_factor"] == 0.0:
                     continue
                 yes_min = policy.get("yes_min_edge")
@@ -2063,9 +2231,22 @@ class SignalEngine:
             raw_size = abs(kelly) * bankroll
             size = tier_cap(side, entry_cost, raw_size, bankroll)
 
-            if side == "YES" and policy["yes_factor"] < 1.0:
+            if side == "YES" and not is_d0_xgb_live_cycle and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
-            if is_live and side == "YES":
+            is_d1_yes_lotto_sleeve = (
+                is_live
+                and side == "YES"
+                and self._should_apply_d1_yes_lotto_live_prefilter(
+                    city=city,
+                    lead_hours=lead_hours,
+                    signal_source=signal_source,
+                    variant=variant,
+                    target_date=target_date,
+                    local_date=city_local_date,
+                )
+            )
+
+            if is_d1_yes_lotto_sleeve:
                 size = min(size, v2cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD)
 
             # CQR sizing: reduce size when XGB is overconfident (adj < 0.5)
@@ -2083,7 +2264,14 @@ class SignalEngine:
             # P5: Per-signal budget cap (tier-aware, match V1)
             per_signal_pct = _PER_SIGNAL_PCT.get(city_tier, 0.30)
             city_remaining = city_lead_budget - city_lead_deployed
-            if is_live and side == "YES":
+            if is_live and is_d0_xgb_live_cycle:
+                d0_side_budget = (
+                    v2cfg.V2_D0_XGB_YES_BUDGET_USD
+                    if side == "YES"
+                    else v2cfg.V2_D0_XGB_NO_BUDGET_USD
+                )
+                max_signal = min(max(0.0, city_remaining), d0_side_budget) * per_signal_pct
+            elif is_d1_yes_lotto_sleeve:
                 yes_city_remaining = max(0.0, d1_yes_lotto_city_budget - d1_yes_lotto_city_deployed)
                 yes_total_remaining = max(0.0, d1_yes_lotto_budget - d1_yes_lotto_deployed)
                 max_signal = min(yes_city_remaining, yes_total_remaining)
@@ -2101,7 +2289,7 @@ class SignalEngine:
 
             # Track cumulative within-batch budget (prevents each signal claiming full %)
             city_lead_deployed += size
-            if is_live and side == "YES":
+            if is_d1_yes_lotto_sleeve:
                 d1_yes_lotto_deployed += size
                 d1_yes_lotto_city_deployed += size
             if is_live and side == "NO" and v2cfg.is_d1_no_live_lead_hours(lead_hours):
@@ -2150,7 +2338,7 @@ class SignalEngine:
             )
 
         # International lotto NO filter: 0/7 win rate, structurally -EV on 1°C buckets
-        if is_intl:
+        if is_intl and not is_d0_xgb_live_cycle:
             for s in signals:
                 entry_cost = s["mkt_prob"] if s["side"] == "YES" else (1.0 - s["mkt_prob"])
                 if s["side"] == "NO" and entry_cost < 0.10:
@@ -2287,6 +2475,12 @@ class SignalEngine:
                 and self.oms.mode == "live"
                 and v2cfg.V2_LIVE_CITIES
                 and city not in v2cfg.V2_LIVE_CITIES
+                and not is_d0_xgb_live_cycle
+            )
+            d0_obs_metadata = (
+                await self._d0_observation_metadata(city, target_date=target_date)
+                if is_d0_xgb_live_cycle
+                else {}
             )
             if self.oms is not None and not is_killed and not _d2_shadow and not _skip_live:
                 # Look up token IDs from Redis (fast) with SQLite fallback
@@ -2315,6 +2509,7 @@ class SignalEngine:
                         city,
                         lead_hours,
                         signal["side"],
+                        target_date=target_date,
                     )
                     bid, ask = await self._read_token_bbo(
                         tok_id,
@@ -2337,6 +2532,13 @@ class SignalEngine:
                                 "size_usd": signal["size_usd"],
                                 "edge": signal["edge"],
                                 "signal_source": signal_source_for_dispatch,
+                                "variant": signal.get("variant") or variant,
+                                "model_prob": signal.get("model_prob", signal.get("our_prob")),
+                                "observed_max_source": signal.get("observed_max_source")
+                                or d0_obs_metadata.get("observed_max_source"),
+                                "observed_max_age_min": signal.get("observed_max_age_min")
+                                if signal.get("observed_max_age_min") is not None
+                                else d0_obs_metadata.get("observed_max_age_min"),
                                 "xgb_confirmed": signal.get("xgb_confirmed"),
                                 "xgb_disagree": signal.get("xgb_disagree"),
                                 "lead_hours": lead_hours,
@@ -2387,6 +2589,13 @@ class SignalEngine:
                                 "size_usd": s["size_usd"],
                                 "edge": s["edge"],
                                 "signal_source": signal_source,
+                                "variant": s.get("variant") or variant,
+                                "model_prob": s.get("model_prob", s.get("our_prob")),
+                                "observed_max_source": s.get("observed_max_source")
+                                or d0_obs_metadata.get("observed_max_source"),
+                                "observed_max_age_min": s.get("observed_max_age_min")
+                                if s.get("observed_max_age_min") is not None
+                                else d0_obs_metadata.get("observed_max_age_min"),
                                 "xgb_confirmed": s.get("xgb_confirmed"),
                                 "xgb_disagree": s.get("xgb_disagree"),
                                 "lead_hours": lead_hours,
@@ -2607,6 +2816,27 @@ class SignalEngine:
         obs_key = v2cfg.KEY_OBS.format(city=city)
         obs_data = await self.redis.hgetall(obs_key)
         if not obs_data or not obs_data.get("max_so_far"):
+            return
+
+        obs_metadata = await self._d0_observation_metadata(
+            city,
+            target_date=target_date,
+            obs_data=obs_data,
+        )
+        if (
+            v2cfg.d0_xgb_source_quality(
+                obs_metadata.get("observed_max_source"),
+                obs_metadata.get("observed_max_age_min"),
+            )
+            == "blocked"
+        ):
+            log.debug(
+                "Intraday skip: %s %s blocked obs source=%s age=%s",
+                city,
+                target_date,
+                obs_metadata.get("observed_max_source"),
+                obs_metadata.get("observed_max_age_min"),
+            )
             return
 
         try:

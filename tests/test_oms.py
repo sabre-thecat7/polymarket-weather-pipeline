@@ -22,6 +22,90 @@ def test_d1_yes_lotto_revalidation_interval_uses_config():
     assert v2cfg.V2_D1_YES_LOTTO_REVAL_INTERVAL_S == 30
 
 
+@pytest.mark.asyncio
+async def test_d0_xgb_source_metadata_blocks_stale_recorded_market_local_date(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    import v2.oms as oms_module
+    from v2.oms import OMS
+
+    now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+    market_date = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    stale_date = (datetime.fromisoformat(market_date) - timedelta(days=1)).date().isoformat()
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz else now.replace(tzinfo=None)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {
+                "observed_max_source": "metar",
+                "latest_source": "metar",
+                "latest_time": (now - timedelta(minutes=5)).isoformat(),
+                "observed_market_local_date": stale_date,
+            }
+
+    monkeypatch.setattr(oms_module, "datetime", _FixedDateTime)
+    oms = object.__new__(OMS)
+    oms.mode = "live"
+    oms.redis = _Redis()
+
+    metadata = await oms._d0_xgb_current_source_metadata(
+        {"city": "NYC", "market_date": market_date}
+    )
+
+    assert metadata == {"observed_max_source": None, "observed_max_age_min": None}
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_source_metadata_allows_matching_recorded_market_local_date(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    import v2.oms as oms_module
+    from v2.oms import OMS
+
+    now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+    market_date = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz else now.replace(tzinfo=None)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {
+                "observed_max_source": "metar",
+                "latest_source": "metar",
+                "latest_time": (now - timedelta(minutes=5)).isoformat(),
+                "observed_market_local_date": market_date,
+            }
+
+    monkeypatch.setattr(oms_module, "datetime", _FixedDateTime)
+    oms = object.__new__(OMS)
+    oms.mode = "live"
+    oms.redis = _Redis()
+
+    metadata = await oms._d0_xgb_current_source_metadata(
+        {"city": "NYC", "market_date": market_date}
+    )
+
+    assert metadata["observed_max_source"] == "metar"
+    assert metadata["observed_max_age_min"] == pytest.approx(5.0)
+
+
 @pytest.fixture(autouse=True)
 def _enable_live_order_placement_for_existing_oms_tests(monkeypatch):
     """Existing live OMS tests predate the Apr 28 cutover freeze gate."""
@@ -4469,6 +4553,73 @@ class TestPrePostOrderIdentity:
         assert "order_hash" not in order
         assert "posted_price" not in order
         assert "posted_shares" not in order
+
+    @pytest.mark.asyncio
+    async def test_single_order_path_rejects_missing_order_hash_before_post(self):
+        """Live single-order BUYs need a pre-post hash for restart recovery."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        class DummyPassiveAlgo:
+            name = "passive_limit"
+
+            async def execute(self, exchange, order, bid, ask, book_depth=0):
+                del exchange, order, bid, ask, book_depth
+                return {
+                    "algo": self.name,
+                    "target_price": 0.41,
+                    "chunks": 1,
+                    "clob_response": None,
+                }
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        exchange = MagicMock()
+        exchange.create_signed_order = MagicMock(
+            return_value={
+                "signed_order": object(),
+                "order_hash": None,
+                "rounded_price": 0.41,
+                "shares": 24.3902439024,
+            }
+        )
+        exchange.post_signed_order = AsyncMock()
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=exchange)
+
+        order = {
+            "id": 904,
+            "city": "Taipei",
+            "market_date": "2099-01-01",
+            "bucket": "31°C",
+            "side": "YES",
+            "price": 0.40,
+            "size_usd": 10.0,
+            "clob_token_id": "token-904",
+            "bid": 0.10,
+            "ask": 0.50,
+            "status": OrderState.NEW.value,
+        }
+
+        with patch("v2.execution.select_algo", return_value=DummyPassiveAlgo()):
+            with (
+                patch.object(oms, "_persist_pre_post_order_identity") as mock_persist,
+                patch.object(oms, "_update_order_status") as mock_update_status,
+                patch.object(oms, "_mark_order_rejected") as mock_mark_rejected,
+                patch.object(oms, "_update_order_acked"),
+                patch.object(oms, "_validate_order_hash"),
+            ):
+                await oms._place_live_order(order)
+
+        mock_persist.assert_not_called()
+        exchange.post_signed_order.assert_not_awaited()
+        mock_update_status.assert_any_call(904, OrderState.SENT)
+        mock_mark_rejected.assert_called_once_with(904, "missing_order_hash")
+        assert order["status"] == OrderState.REJECTED.value
+        assert "order_hash" not in order
 
 
 class TestTrackedExitOrders:

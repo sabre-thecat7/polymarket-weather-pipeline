@@ -25,7 +25,9 @@ def setup_conn():
             execution_algo TEXT,
             execution_stage TEXT,
             terminal_reason TEXT,
-            reject_reason TEXT
+            reject_reason TEXT,
+            observed_max_source TEXT,
+            observed_max_age_min REAL
         )"""
     )
     conn.execute(
@@ -47,8 +49,8 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
         """INSERT INTO v2_orders
            (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
             edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
-            terminal_reason, reject_reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            terminal_reason, reject_reason, observed_max_source, observed_max_age_min)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
             (
                 1,
@@ -69,6 +71,8 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
                 "cross",
                 "filled",
                 None,
+                "metar",
+                12.0,
             ),
             (
                 2,
@@ -89,6 +93,8 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
                 "improve_1",
                 "cancel_stale",
                 None,
+                "open_meteo_proxy",
+                40.0,
             ),
             (
                 3,
@@ -109,6 +115,8 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
                 None,
                 None,
                 "d0_xgb_yes_lotto_15_plus_block",
+                None,
+                None,
             ),
             (
                 4,
@@ -129,6 +137,8 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
                 "passive",
                 None,
                 None,
+                "metar",
+                12.0,
             ),
             (
                 5,
@@ -149,6 +159,8 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
                 "passive",
                 None,
                 None,
+                "metar",
+                12.0,
             ),
             (
                 6,
@@ -169,6 +181,8 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
                 "passive",
                 None,
                 None,
+                "metar",
+                12.0,
             ),
         ],
     )
@@ -194,6 +208,10 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
         "cancel_stale": 1,
         "d0_xgb_yes_lotto_15_plus_block": 1,
     }
+    assert report["summary"]["city_counts"] == {"NYC": 3}
+    assert report["summary"]["source_counts"] == {"metar": 1, "open_meteo_proxy": 1, "unknown": 1}
+    assert report["summary"]["source_quality_counts"] == {"full": 1, "reduced": 1, "blocked": 1}
+    assert report["summary"]["source_age_p95_min"] == 40.0
 
 
 def test_report_includes_pnl_and_profit_factor():
@@ -261,3 +279,127 @@ def test_report_includes_pnl_and_profit_factor():
 
     assert report["summary"]["realized_pnl"] == 8.0
     assert report["summary"]["profit_factor"] == 3.0
+
+
+def test_report_does_not_invent_stale_sources_for_legacy_schema():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            created_at TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            shares REAL,
+            edge REAL,
+            signal_source TEXT,
+            status TEXT,
+            mode TEXT,
+            lead_hours INTEGER,
+            execution_algo TEXT,
+            execution_stage TEXT,
+            terminal_reason TEXT,
+            reject_reason TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            status TEXT,
+            realized_pnl REAL,
+            pnl REAL,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
+            terminal_reason, reject_reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            1,
+            "2026-05-13T12:00:00+00:00",
+            "NYC",
+            "2026-05-13",
+            "70-71",
+            "NO",
+            0.25,
+            25,
+            100,
+            -0.08,
+            "xgb",
+            "acked",
+            "live",
+            3,
+            "d0_xgb_running_max_limit_escalation",
+            "passive",
+            None,
+            None,
+        ),
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-13T13:00:00+00:00")
+
+    assert report["summary"]["order_count"] == 1
+    assert report["summary"]["source_counts"] == {}
+    assert report["summary"]["source_quality_counts"] == {}
+    assert report["summary"]["source_age_p95_min"] is None
+    assert report["summary"]["stale_source_count"] == 0
+
+
+def test_report_handles_legacy_schema_without_execution_algo():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            created_at TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            shares REAL,
+            edge REAL,
+            signal_source TEXT,
+            status TEXT,
+            mode TEXT,
+            lead_hours INTEGER
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            1,
+            "2026-05-13T12:00:00+00:00",
+            "NYC",
+            "2026-05-13",
+            "70-71",
+            "NO",
+            0.25,
+            25,
+            100,
+            -0.08,
+            "xgb",
+            "acked",
+            "live",
+            3,
+        ),
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-13T13:00:00+00:00")
+
+    assert report["summary"]["order_count"] == 0
+    assert report["orders"] == []

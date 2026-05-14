@@ -445,6 +445,16 @@ V2_D0_XGB_NO_EXPENSIVE_RETAINED_EDGE_MIN = _env_float_strict(
     "V2_D0_XGB_NO_EXPENSIVE_RETAINED_EDGE_MIN",
     0.02,
 )
+_d0_xgb_live_cities_env = os.environ.get("V2_D0_XGB_LIVE_CITIES", "")
+_env_d0_xgb_live_cities = {
+    city.strip() for city in _d0_xgb_live_cities_env.split(",") if city.strip()
+}
+if _d0_xgb_live_cities_env and not _env_d0_xgb_live_cities:
+    raise ValueError("V2_D0_XGB_LIVE_CITIES override parsed to an empty city set")
+_validate_city_names("V2_D0_XGB_LIVE_CITIES", _env_d0_xgb_live_cities)
+V2_D0_XGB_LIVE_CITIES: set[str] = (
+    _env_d0_xgb_live_cities if _d0_xgb_live_cities_env else set(ROOT_CITIES)
+)
 
 V2_D0_XGB_ALGO_NAME = "d0_xgb_running_max_limit_escalation"
 V2_D0_XGB_STAGE_PASSIVE = "passive"
@@ -460,6 +470,7 @@ V2_D0_XGB_YES_LOTTO_15_PLUS_REJECT_REASON = "d0_xgb_yes_lotto_15_plus_block"
 V2_D0_XGB_SOURCE_STALE_REJECT_REASON = "d0_xgb_running_max_source_stale"
 V2_D0_XGB_BUDGET_REJECT_REASON = "d0_xgb_budget_cap"
 V2_D0_XGB_CITY_BUDGET_REJECT_REASON = "d0_xgb_city_budget_cap"
+V2_D0_XGB_CITY_REJECT_REASON = "d0_xgb_city_not_enabled"
 
 V2_D1_YES_LOTTO_STAGE_PASSIVE = "passive"
 V2_D1_YES_LOTTO_STAGE_IMPROVE = "improve"
@@ -746,6 +757,8 @@ def live_d0_xgb_reject_reason(
         return V2_D0_XGB_NOT_D0_REJECT_REASON
     if str(signal_source or "").lower() != "xgb" or str(variant or "") != "xgb_base":
         return V2_D0_XGB_SOURCE_REJECT_REASON
+    if city not in V2_D0_XGB_LIVE_CITIES:
+        return V2_D0_XGB_CITY_REJECT_REASON
 
     normalized_side = str(side or "").upper()
     if normalized_side not in {"YES", "NO"}:

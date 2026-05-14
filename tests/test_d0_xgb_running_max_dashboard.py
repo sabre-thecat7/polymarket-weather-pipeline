@@ -76,3 +76,283 @@ def test_d0_xgb_metrics_endpoint_returns_empty_fallback_on_error():
     assert result["summary"]["side_counts"] == {}
     assert result["orders"] == []
     conn.close.assert_called_once()
+
+
+def test_orders_endpoint_labels_d0_xgb_and_includes_new_status():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            shares REAL,
+            edge REAL,
+            signal_source TEXT,
+            status TEXT,
+            mode TEXT,
+            lead_hours INTEGER,
+            simulated_fill_price REAL,
+            reject_reason TEXT,
+            execution_algo TEXT
+        )"""
+    )
+    conn.executemany(
+        """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, shares, edge,
+            signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                "2026-05-13T12:00:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "NO",
+                0.25,
+                25.0,
+                100.0,
+                -0.08,
+                "xgb",
+                "new",
+                "live",
+                3,
+                None,
+                None,
+                "d0_xgb_running_max_limit_escalation",
+            ),
+            (
+                "2026-05-13T12:01:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "72-73",
+                "NO",
+                0.25,
+                25.0,
+                100.0,
+                -0.08,
+                "xgb",
+                "rejected",
+                "live",
+                3,
+                None,
+                "d0_xgb_budget_cap",
+                "d0_xgb_running_max_limit_escalation",
+            ),
+            (
+                "2026-05-13T12:02:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "74-75",
+                "NO",
+                0.25,
+                25.0,
+                100.0,
+                -0.08,
+                "xgb",
+                "cancelled",
+                "live",
+                3,
+                None,
+                None,
+                "d0_xgb_running_max_limit_escalation",
+            ),
+        ],
+    )
+    conn.commit()
+
+    with patch("dashboard_v2_api._get_db", return_value=conn):
+        result = _run(dashboard_v2_api.orders(mode="live"))
+
+    assert len(result["orders"]) == 3
+    statuses = {row["status"] for row in result["orders"]}
+    assert {"new", "rejected", "cancelled"} <= statuses
+    assert {row["entry_strategy"] for row in result["orders"]} == {"d0_xgb_running_max"}
+
+
+def test_trades_endpoint_labels_d0_xgb_tradebook_rows():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            price REAL,
+            simulated_fill_price REAL,
+            lead_hours INTEGER,
+            signal_source TEXT,
+            edge REAL,
+            execution_algo TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_activated INTEGER,
+            trail_peak REAL,
+            status TEXT,
+            exit_price REAL,
+            pnl REAL,
+            resolution_source TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, price, simulated_fill_price, lead_hours, signal_source, edge, execution_algo
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            1,
+            "2026-05-13T12:00:00+00:00",
+            0.25,
+            0.25,
+            3,
+            "xgb",
+            -0.08,
+            "d0_xgb_running_max_limit_escalation",
+        ),
+    )
+    conn.execute(
+        """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_activated, trail_peak,
+            status, exit_price, pnl, resolution_source, mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            1,
+            1,
+            "NYC",
+            "2026-05-13",
+            "70-71",
+            "NO",
+            0.25,
+            100.0,
+            25.0,
+            "hold",
+            None,
+            0,
+            None,
+            "open",
+            None,
+            0.0,
+            None,
+            "live",
+        ),
+    )
+    conn.commit()
+    redis = MagicMock()
+    redis.hgetall.return_value = {}
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=conn),
+        patch("dashboard_v2_api._get_redis", return_value=redis),
+    ):
+        result = _run(dashboard_v2_api.trades(mode="live"))
+
+    assert len(result["trades"]) == 1
+    assert result["trades"][0]["entry_strategy"] == "d0_xgb_running_max"
+    assert result["trades"][0]["source"] == "d0_xgb_running_max"
+
+
+def test_trades_endpoint_handles_legacy_orders_without_execution_algo():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            price REAL,
+            simulated_fill_price REAL,
+            lead_hours INTEGER,
+            signal_source TEXT,
+            edge REAL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_activated INTEGER,
+            trail_peak REAL,
+            status TEXT,
+            exit_price REAL,
+            pnl REAL,
+            resolution_source TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        "INSERT INTO v2_orders (id, ts, price, lead_hours, signal_source, edge) VALUES (?, ?, ?, ?, ?, ?)",
+        (1, "2026-05-13T12:00:00+00:00", 0.25, 3, "xgb", -0.08),
+    )
+    conn.execute(
+        """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_activated, trail_peak,
+            status, exit_price, pnl, resolution_source, mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            1,
+            1,
+            "NYC",
+            "2026-05-13",
+            "70-71",
+            "NO",
+            0.25,
+            100,
+            25,
+            "hold",
+            None,
+            0,
+            None,
+            "open",
+            None,
+            0,
+            None,
+            "live",
+        ),
+    )
+    conn.commit()
+    redis = MagicMock()
+    redis.hgetall.return_value = {}
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=conn),
+        patch("dashboard_v2_api._get_redis", return_value=redis),
+    ):
+        result = _run(dashboard_v2_api.trades(mode="live"))
+
+    assert result["trades"][0]["source"] == "xgb"
+
+
+def test_static_dashboard_knows_d0_xgb_strategy():
+    html = open("static/dashboard.html").read()
+
+    assert "d0_xgb_running_max" in html
+    assert "/api/d0-xgb-running-max-metrics?hours=24" in html
+    assert "d0-xgb-orders" in html

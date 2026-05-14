@@ -1,9 +1,34 @@
 import math
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import v2.config as v2cfg
+
+
+@pytest.fixture(autouse=True)
+def _pin_oms_datetime_for_d0_policy_tests(monkeypatch):
+    import v2.oms as oms_mod
+
+    fixed_now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+        @classmethod
+        def strptime(cls, value, fmt):
+            return datetime.strptime(value, fmt)
+
+    monkeypatch.setattr(oms_mod, "datetime", FixedDateTime)
 
 
 def reject_reason(**overrides):
@@ -69,6 +94,103 @@ def test_d0_xgb_requires_side_consistent_edge_sign():
     assert reject_reason(side="NO", edge=0.08) == v2cfg.V2_D0_XGB_EDGE_REJECT_REASON
 
 
+def test_oms_live_d0_xgb_rejects_non_current_local_date(monkeypatch):
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    signal = d0_signal()
+    signal["signal_source"] = "xgb"
+    signal["variant"] = "xgb_base"
+    signal["lead_hours"] = 3
+    signal["observed_max_source"] = "metar"
+    signal["observed_max_age_min"] = 5.0
+
+    monkeypatch.setattr(oms, "_d0_xgb_signal_matches_current_local_date", lambda signal: False)
+
+    assert oms._live_buy_policy_reject_reason(signal) == v2cfg.V2_D0_XGB_NOT_D0_REJECT_REASON
+
+
+def test_d0_xgb_signal_local_date_helper_uses_city_timezone(monkeypatch):
+    import v2.oms as oms_mod
+    from v2.oms import OMS
+
+    fixed_now = datetime(2026, 5, 14, 3, 30, tzinfo=timezone.utc)  # May 13 in New York
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+    oms = OMS(mode="live")
+    monkeypatch.setattr(oms_mod, "datetime", FixedDateTime)
+
+    assert oms._d0_xgb_signal_matches_current_local_date(
+        {"city": "NYC", "market_date": "2026-05-13"}
+    )
+    assert not oms._d0_xgb_signal_matches_current_local_date(
+        {"city": "NYC", "market_date": "2026-05-14"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_source_metadata_blocks_latest_source_mismatch(monkeypatch):
+    from v2.oms import OMS
+
+    class Redis:
+        async def hgetall(self, key):
+            return {
+                "observed_max_source": "metar",
+                "latest_source": "open_meteo_proxy",
+                "latest_time": "2026-05-13T15:45:00+00:00",
+            }
+
+    oms = OMS(mode="live")
+    oms.redis = Redis()
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+
+    result = await oms._d0_xgb_current_source_metadata({"city": "NYC", "market_date": "2026-05-13"})
+
+    assert result == {"observed_max_source": None, "observed_max_age_min": None}
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_source_metadata_blocks_wrong_obs_local_date(monkeypatch):
+    import v2.oms as oms_mod
+    from v2.oms import OMS
+
+    fixed_now = datetime(2026, 5, 14, 5, 0, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+    class Redis:
+        async def hgetall(self, key):
+            return {
+                "observed_max_source": "metar",
+                "latest_source": "metar",
+                "latest_time": "2026-05-14T04:30:00+00:00",
+            }
+
+    oms = OMS(mode="live")
+    oms.redis = Redis()
+    monkeypatch.setattr(oms_mod, "datetime", FixedDateTime)
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+
+    result = await oms._d0_xgb_current_source_metadata({"city": "NYC", "market_date": "2026-05-13"})
+
+    assert result == {"observed_max_source": None, "observed_max_age_min": None}
+
+
 def d0_signal(**overrides):
     signal = {
         "signal_id": 9001,
@@ -113,6 +235,35 @@ def test_oms_live_policy_allows_d0_xgb_yes_and_no():
     oms = OMS(mode="live")
     assert oms._live_buy_policy_reject_reason(d0_signal(side="NO", edge=-0.08)) is None
     assert oms._live_buy_policy_reject_reason(d0_signal(side="YES", price=0.20, edge=0.08)) is None
+
+
+def test_oms_live_policy_keeps_d0_xgb_specific_reject_reasons():
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    assert (
+        oms._live_buy_policy_reject_reason(d0_signal(observed_max_age_min=999))
+        == v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+    )
+    assert (
+        oms._live_buy_policy_reject_reason(d0_signal(edge=-0.01))
+        == v2cfg.V2_D0_XGB_EDGE_REJECT_REASON
+    )
+    assert (
+        oms._live_buy_policy_reject_reason(d0_signal(side="YES", price=0.08, edge=0.16))
+        == v2cfg.V2_D0_XGB_YES_LOTTO_15_PLUS_REJECT_REASON
+    )
+
+
+def test_d0_xgb_policy_edge_rejects_wrong_side_direction():
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+
+    assert oms._d0_xgb_policy_edge(side="YES", raw_edge=0.08) == pytest.approx(0.08)
+    assert oms._d0_xgb_policy_edge(side="YES", raw_edge=-0.08) is None
+    assert oms._d0_xgb_policy_edge(side="NO", raw_edge=0.08) == pytest.approx(-0.08)
+    assert oms._d0_xgb_policy_edge(side="NO", raw_edge=-0.08) is None
 
 
 def test_oms_d0_xgb_skips_generic_xgb_live_size_cap(monkeypatch):
@@ -188,7 +339,7 @@ def test_d0_xgb_budget_rejects_when_total_cap_used(monkeypatch):
     from v2.oms import OMS
 
     oms = OMS(mode="live")
-    monkeypatch.setattr(oms, "_load_d0_xgb_deployed", lambda **kwargs: (2500.0, 0.0, 0.0))
+    monkeypatch.setattr(oms, "_load_d0_xgb_deployed", lambda **kwargs: (2500.0, 0.0, 0.0, 0.0))
 
     assert (
         oms._d0_xgb_budget_reject_reason(d0_signal(side="NO"), 10.0)
@@ -200,7 +351,7 @@ def test_d0_xgb_budget_rejects_when_city_cap_used(monkeypatch):
     from v2.oms import OMS
 
     oms = OMS(mode="live")
-    monkeypatch.setattr(oms, "_load_d0_xgb_deployed", lambda **kwargs: (100.0, 200.0, 0.0))
+    monkeypatch.setattr(oms, "_load_d0_xgb_deployed", lambda **kwargs: (100.0, 200.0, 0.0, 0.0))
 
     assert (
         oms._d0_xgb_budget_reject_reason(d0_signal(side="NO"), 10.0)
@@ -215,12 +366,69 @@ def test_d0_xgb_budget_rejects_when_side_cap_used(monkeypatch):
     monkeypatch.setattr(
         oms,
         "_load_d0_xgb_deployed",
-        lambda **kwargs: (100.0, 0.0, v2cfg.V2_D0_XGB_NO_BUDGET_USD),
+        lambda **kwargs: (100.0, 0.0, v2cfg.V2_D0_XGB_NO_BUDGET_USD, 0.0),
     )
 
     assert (
         oms._d0_xgb_budget_reject_reason(d0_signal(side="NO"), 10.0)
         == v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+    )
+
+
+def test_d0_xgb_budget_rejects_reprice_when_retained_exposure_breaches_total(monkeypatch):
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    monkeypatch.setattr(oms, "_load_d0_xgb_deployed", lambda **kwargs: (2490.0, 0.0, 0.0, 0.0))
+    monkeypatch.setattr(oms, "_d0_xgb_retained_exposure_usd", lambda order_id: 15.0)
+
+    assert (
+        oms._d0_xgb_budget_reject_reason(d0_signal(_reprice_cancel_db_id=17), 1.0)
+        == v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+    )
+
+
+def test_d0_xgb_budget_rejects_when_city_side_cap_used(monkeypatch):
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    monkeypatch.setattr(
+        oms,
+        "_load_d0_xgb_deployed",
+        lambda **kwargs: (100.0, 0.0, 0.0, v2cfg.V2_D0_XGB_NO_MAX_CITY_DAY_USD),
+    )
+
+    assert (
+        oms._d0_xgb_budget_reject_reason(d0_signal(side="NO"), 10.0)
+        == v2cfg.V2_D0_XGB_CITY_BUDGET_REJECT_REASON
+    )
+
+
+def test_d0_xgb_budget_rejects_when_yes_city_side_cap_used(monkeypatch):
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    monkeypatch.setattr(
+        oms,
+        "_load_d0_xgb_deployed",
+        lambda **kwargs: (100.0, 0.0, 0.0, v2cfg.V2_D0_XGB_YES_MAX_CITY_DAY_USD),
+    )
+
+    assert (
+        oms._d0_xgb_budget_reject_reason(d0_signal(side="YES", price=0.20, edge=0.08), 10.0)
+        == v2cfg.V2_D0_XGB_CITY_BUDGET_REJECT_REASON
+    )
+
+
+def test_d0_xgb_live_policy_rejects_city_outside_d0_roster(monkeypatch):
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_CITIES", {"Tokyo"})
+    oms = OMS(mode="live")
+
+    assert (
+        oms._live_buy_policy_reject_reason(d0_signal(city="NYC"))
+        == v2cfg.V2_D0_XGB_CITY_REJECT_REASON
     )
 
 
@@ -276,7 +484,7 @@ def test_load_d0_xgb_deployed_filters_live_buy_algo_and_active_status(tmp_path):
     oms = object.__new__(OMS)
     oms.mode = "live"
     with patch("v2.oms.get_conn", side_effect=_conn):
-        total, city_total, side_total = oms._load_d0_xgb_deployed(
+        total, city_total, side_total, city_side_total = oms._load_d0_xgb_deployed(
             city="NYC",
             market_date="2026-05-13",
             side="NO",
@@ -285,6 +493,577 @@ def test_load_d0_xgb_deployed_filters_live_buy_algo_and_active_status(tmp_path):
     assert total == pytest.approx(150.0)
     assert city_total == pytest.approx(60.0)
     assert side_total == pytest.approx(120.0)
+    assert city_side_total == pytest.approx(30.0)
+
+
+def test_load_d0_xgb_deployed_counts_cancelled_partial_fills(tmp_path):
+    import sqlite3
+
+    from v2.oms import OMS
+
+    db_path = tmp_path / "d0_xgb_cancelled_partial_budget.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = _conn()
+    conn.execute(
+        """CREATE TABLE v2_orders (
+               id INTEGER PRIMARY KEY,
+               mode TEXT,
+               order_action TEXT,
+               execution_algo TEXT,
+               status TEXT,
+               size_usd REAL,
+               city TEXT,
+               market_date TEXT,
+               side TEXT
+           )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_fills (
+               order_id INTEGER,
+               shares_filled REAL,
+               fill_price REAL
+           )"""
+    )
+    conn.executemany(
+        """INSERT INTO v2_orders (
+               id, mode, order_action, execution_algo, status, size_usd,
+               city, market_date, side
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "live",
+                "BUY",
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                "acked",
+                50.0,
+                "NYC",
+                "2026-05-13",
+                "NO",
+            ),
+            (
+                2,
+                "live",
+                "BUY",
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                "cancelled",
+                100.0,
+                "NYC",
+                "2026-05-13",
+                "NO",
+            ),
+            (
+                3,
+                "live",
+                "BUY",
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                "cancelled",
+                100.0,
+                "Chicago",
+                "2026-05-13",
+                "YES",
+            ),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO v2_fills (order_id, shares_filled, fill_price) VALUES (?, ?, ?)",
+        [(2, 20.0, 0.25), (3, 10.0, 0.30)],
+    )
+    conn.commit()
+    conn.close()
+
+    oms = object.__new__(OMS)
+    oms.mode = "live"
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        total, city_total, side_total, city_side_total = oms._load_d0_xgb_deployed(
+            city="NYC",
+            market_date="2026-05-13",
+            side="NO",
+        )
+
+    assert total == pytest.approx(58.0)
+    assert city_total == pytest.approx(55.0)
+    assert side_total == pytest.approx(55.0)
+    assert city_side_total == pytest.approx(55.0)
+
+
+def test_load_d0_xgb_deployed_excludes_closed_positions(tmp_path):
+    import sqlite3
+
+    from v2.oms import OMS
+
+    db_path = tmp_path / "d0_xgb_closed_positions_budget.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = _conn()
+    conn.execute(
+        """CREATE TABLE v2_orders (
+               id INTEGER PRIMARY KEY,
+               mode TEXT,
+               order_action TEXT,
+               execution_algo TEXT,
+               status TEXT,
+               size_usd REAL,
+               city TEXT,
+               market_date TEXT,
+               side TEXT
+           )"""
+    )
+    conn.execute("CREATE TABLE v2_positions (order_id INTEGER, status TEXT)")
+    conn.executemany(
+        """INSERT INTO v2_orders (
+               id, mode, order_action, execution_algo, status, size_usd,
+               city, market_date, side
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "live",
+                "BUY",
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                "filled",
+                100.0,
+                "NYC",
+                "2026-05-13",
+                "NO",
+            ),
+            (
+                2,
+                "live",
+                "BUY",
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                "acked",
+                25.0,
+                "NYC",
+                "2026-05-13",
+                "NO",
+            ),
+        ],
+    )
+    conn.execute("INSERT INTO v2_positions (order_id, status) VALUES (?, ?)", (1, "closed"))
+    conn.commit()
+    conn.close()
+
+    oms = object.__new__(OMS)
+    oms.mode = "live"
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        total, city_total, side_total, city_side_total = oms._load_d0_xgb_deployed(
+            city="NYC",
+            market_date="2026-05-13",
+            side="NO",
+        )
+
+    assert total == pytest.approx(25.0)
+    assert city_total == pytest.approx(25.0)
+    assert side_total == pytest.approx(25.0)
+    assert city_side_total == pytest.approx(25.0)
+
+
+def test_load_d0_xgb_deployed_respects_exclude_order_id(tmp_path):
+    import sqlite3
+
+    from v2.oms import OMS
+
+    db_path = tmp_path / "d0_xgb_exclude_budget.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = _conn()
+    conn.execute(
+        """CREATE TABLE v2_orders (
+               id INTEGER PRIMARY KEY,
+               mode TEXT,
+               order_action TEXT,
+               execution_algo TEXT,
+               status TEXT,
+               size_usd REAL,
+               city TEXT,
+               market_date TEXT,
+               side TEXT
+           )"""
+    )
+    conn.executemany(
+        """INSERT INTO v2_orders (
+               id, mode, order_action, execution_algo, status, size_usd,
+               city, market_date, side
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "live",
+                "BUY",
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                "acked",
+                100.0,
+                "NYC",
+                "2026-05-13",
+                "NO",
+            ),
+            (
+                2,
+                "live",
+                "BUY",
+                v2cfg.V2_D0_XGB_ALGO_NAME,
+                "acked",
+                25.0,
+                "NYC",
+                "2026-05-13",
+                "NO",
+            ),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    oms = object.__new__(OMS)
+    oms.mode = "live"
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        total, city_total, side_total, city_side_total = oms._load_d0_xgb_deployed(
+            city="NYC",
+            market_date="2026-05-13",
+            side="NO",
+            exclude_order_id=1,
+        )
+
+    assert total == pytest.approx(25.0)
+    assert city_total == pytest.approx(25.0)
+    assert side_total == pytest.approx(25.0)
+    assert city_side_total == pytest.approx(25.0)
+
+
+def test_get_open_d0_xgb_orders_works_on_fresh_schema(tmp_path):
+    import sqlite3
+
+    from v2.oms import _CREATE_V2_ORDERS, OMS
+
+    db_path = tmp_path / "d0_xgb_fresh_schema.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = _conn()
+    conn.execute(_CREATE_V2_ORDERS)
+    conn.execute(
+        """INSERT INTO v2_orders (
+               ts, city, market_date, bucket, side, price, size_usd, shares,
+               edge, signal_source, status, condition_id, clob_token_id,
+               lead_hours, local_hour, hours_to_peak, mode, execution_algo,
+               model_prob, observed_max_source, observed_max_age_min,
+               created_at, updated_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            "2026-05-13T12:00:00+00:00",
+            "NYC",
+            "2026-05-13",
+            "70-71",
+            "NO",
+            0.25,
+            50.0,
+            200.0,
+            -0.08,
+            "xgb",
+            "acked",
+            "cond",
+            "token",
+            3,
+            15,
+            1.0,
+            "live",
+            v2cfg.V2_D0_XGB_ALGO_NAME,
+            0.20,
+            "metar",
+            12.0,
+            "2026-05-13T12:00:00+00:00",
+            "2026-05-13T12:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    oms = object.__new__(OMS)
+    oms.mode = "live"
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        orders = oms._get_open_d0_xgb_orders()
+
+    assert len(orders) == 1
+    assert orders[0]["model_prob"] == pytest.approx(0.20)
+    assert orders[0]["observed_max_source"] == "metar"
+
+
+def test_oms_migrates_legacy_d0_xgb_order_metadata_columns(tmp_path):
+    import sqlite3
+
+    from v2.oms import _CREATE_V2_ORDERS, OMS
+
+    db_path = tmp_path / "d0_xgb_legacy_schema.db"
+
+    def _conn(name="trading"):
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    legacy_schema = _CREATE_V2_ORDERS
+    for line in (
+        "    attempt_started_at TEXT,\n",
+        "    repost_count INTEGER DEFAULT 0,\n",
+        "    execution_stage TEXT,\n",
+        "    terminal_reason TEXT,\n",
+        "    model_prob REAL,\n",
+        "    observed_max_source TEXT,\n",
+        "    observed_max_age_min REAL,\n",
+    ):
+        legacy_schema = legacy_schema.replace(line, "")
+
+    conn = _conn()
+    conn.execute(legacy_schema)
+    conn.execute(
+        """INSERT INTO v2_orders (
+               ts, city, market_date, bucket, side, price, size_usd, shares,
+               edge, signal_source, status, condition_id, clob_token_id,
+               lead_hours, local_hour, hours_to_peak, mode, execution_algo,
+               created_at, updated_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            "2026-05-13T12:00:00+00:00",
+            "NYC",
+            "2026-05-13",
+            "70-71",
+            "NO",
+            0.25,
+            50.0,
+            200.0,
+            -0.08,
+            "xgb",
+            "acked",
+            "cond",
+            "token",
+            3,
+            15,
+            1.0,
+            "live",
+            v2cfg.V2_D0_XGB_ALGO_NAME,
+            "2026-05-13T12:00:00+00:00",
+            "2026-05-13T12:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    oms = object.__new__(OMS)
+    oms.mode = "live"
+    with patch("v2.oms.get_conn", side_effect=_conn):
+        oms._ensure_tables()
+        columns_conn = _conn()
+        columns = {row["name"] for row in columns_conn.execute("PRAGMA table_info(v2_orders)")}
+        columns_conn.close()
+        orders = oms._get_open_d0_xgb_orders()
+
+    assert {
+        "attempt_started_at",
+        "repost_count",
+        "execution_stage",
+        "terminal_reason",
+        "model_prob",
+        "observed_max_source",
+        "observed_max_age_min",
+    } <= columns
+    assert len(orders) == 1
+    assert orders[0]["model_prob"] is None
+
+
+def test_live_d0_xgb_placement_preserves_algo_and_posts_order_price(monkeypatch):
+    import asyncio
+
+    from v2.oms import OMS
+
+    class Exchange:
+        def __init__(self):
+            self.created = None
+            self.posted = None
+
+        def create_signed_order(self, token_id, side, price, size, condition_id=None):
+            self.created = {
+                "token_id": token_id,
+                "side": side,
+                "price": price,
+                "size": size,
+                "condition_id": condition_id,
+            }
+            return {
+                "order_hash": "0xabc",
+                "rounded_price": price,
+                "shares": size / price,
+                "signed_order": {"hash": "0xabc"},
+            }
+
+        async def post_signed_order(self, signed_order, *, side, token_id, price, size):
+            self.posted = {
+                "signed_order": signed_order,
+                "side": side,
+                "token_id": token_id,
+                "price": price,
+                "size": size,
+            }
+            return {"orderID": "0xabc"}
+
+    exchange = Exchange()
+    oms = OMS(exchange=exchange, mode="live")
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+
+    acked = []
+    with (
+        patch.object(oms, "_update_order_status"),
+        patch.object(oms, "_persist_pre_post_order_identity", return_value=True),
+        patch.object(oms, "_update_order_acked", side_effect=lambda *args: acked.append(args)),
+        patch.object(oms, "_validate_order_hash"),
+    ):
+        asyncio.run(
+            oms._place_live_order(
+                {
+                    "id": 77,
+                    "city": "NYC",
+                    "market_date": "2026-05-13",
+                    "bucket": "70-71",
+                    "side": "NO",
+                    "price": 0.47,
+                    "size_usd": 47.0,
+                    "bid": 0.45,
+                    "ask": 0.50,
+                    "book_depth": 25.0,
+                    "mode": "live",
+                    "condition_id": "cond",
+                    "clob_token_id": "token",
+                    "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+                }
+            )
+        )
+
+    assert exchange.created["price"] == pytest.approx(0.47)
+    assert exchange.posted["price"] == pytest.approx(0.47)
+    assert acked[-1] == (77, "0xabc", v2cfg.V2_D0_XGB_ALGO_NAME)
+
+
+def test_get_current_edge_context_uses_xgb_for_d0_revalidation():
+    import asyncio
+
+    from v2.oms import OMS
+
+    class Redis:
+        async def hgetall(self, key):
+            if "market" in key:
+                return {"70-71": "0.60"}
+            if "forecast" in key:
+                return {"gfs": "70", "ts": "2026-05-13T12:00:00+00:00"}
+            return {}
+
+    class ModelServer:
+        def __init__(self):
+            self.called = None
+
+        def predict_xgb(
+            self,
+            city,
+            forecasts,
+            market_date,
+            lead_hours,
+            ensemble_spread=None,
+            buckets=None,
+        ):
+            self.called = ("xgb", city, market_date, lead_hours, dict(forecasts))
+            self.buckets = buckets
+            return {"bucket_probs": {"70-71": 0.40}}
+
+        def predict(self, *args, **kwargs):
+            raise AssertionError("D0 XGB revalidation must not use OLS predict")
+
+    model_server = ModelServer()
+    oms = OMS(mode="live", redis_client=Redis(), model_server=model_server)
+
+    context = asyncio.run(
+        oms._get_current_edge_context(
+            "NYC",
+            "2026-05-13",
+            "70-71",
+            "NO",
+            signal_source="xgb",
+            variant="xgb_base",
+            lead_hours=3,
+        )
+    )
+
+    assert context["edge"] == pytest.approx(0.20)
+    assert context["model_prob"] == pytest.approx(0.40)
+    assert model_server.called[:4] == ("xgb", "NYC", "2026-05-13", 3)
+
+
+def test_get_current_edge_context_matches_full_market_labels():
+    import asyncio
+
+    from v2.oms import OMS
+
+    full_label = "Will the high be between 70-71°F on May 13?"
+
+    class Redis:
+        async def hgetall(self, key):
+            if "market" in key:
+                return {full_label: "0.60"}
+            if "forecast" in key:
+                return {"gfs": "70"}
+            return {}
+
+    class ModelServer:
+        def __init__(self):
+            self.buckets = None
+
+        def predict_xgb(
+            self,
+            city,
+            forecasts,
+            market_date,
+            lead_hours,
+            ensemble_spread=None,
+            buckets=None,
+        ):
+            self.buckets = buckets
+            return {"bucket_probs": {full_label: 0.40}}
+
+    model_server = ModelServer()
+    oms = OMS(mode="live", redis_client=Redis(), model_server=model_server)
+
+    context = asyncio.run(
+        oms._get_current_edge_context(
+            "NYC",
+            "2026-05-13",
+            "70-71",
+            "NO",
+            signal_source="xgb",
+            variant="xgb_base",
+            lead_hours=3,
+        )
+    )
+
+    assert context["market_price"] == pytest.approx(0.60)
+    assert context["model_prob"] == pytest.approx(0.40)
+    assert model_server.buckets == [(full_label, 70.0, 72.0)]
 
 
 def test_oms_persists_d0_xgb_budget_rejection(monkeypatch):
@@ -315,6 +1094,29 @@ def test_oms_persists_d0_xgb_budget_rejection(monkeypatch):
     inserted = mock_insert.call_args.args[0]
     assert inserted["status"] == OrderState.REJECTED.value
     assert inserted["reject_reason"] == v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+
+
+def test_oms_persists_d0_xgb_policy_rejection_with_strategy_tag(monkeypatch):
+    import asyncio
+
+    from v2.oms import OMS, OrderState
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_CITIES", {"NYC"})
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    oms = OMS(exchange=MagicMock(), mode="live")
+
+    async def _run():
+        with patch.object(oms, "_insert_order", return_value=4244) as mock_insert:
+            result = await oms.on_signal(d0_signal(observed_max_source=None))
+        return result, mock_insert
+
+    result, mock_insert = asyncio.run(_run())
+
+    assert result is None
+    inserted = mock_insert.call_args.args[0]
+    assert inserted["status"] == OrderState.REJECTED.value
+    assert inserted["reject_reason"] == v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+    assert inserted["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
 
 
 def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
@@ -364,13 +1166,207 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
 
 
 @pytest.mark.asyncio
+async def test_d0_xgb_revalidation_cancels_old_sent_hash_without_clob_id(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    exchange = MagicMock()
+    exchange.get_order = AsyncMock(return_value=None)
+    exchange.cancel_order = AsyncMock(return_value=True)
+    oms = OMS(exchange=exchange, mode="live")
+    oms._hash_recovery_enabled = True
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+    old = (
+        datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+        - timedelta(seconds=v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S + 5)
+    ).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-13",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.08,
+        "clob_order_id": None,
+        "order_hash": "0xhash",
+        "status": "sent",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 3,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": "xgb",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    mark_cancelled = MagicMock(return_value=True)
+    monkeypatch.setattr(oms, "_mark_order_cancelled", mark_cancelled)
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["cancelled"] == 1
+    exchange.get_order.assert_awaited_once_with("0xhash")
+    exchange.cancel_order.assert_awaited_once_with("0xhash")
+    mark_cancelled.assert_called_once_with(1, "cancel_hash_cancelled")
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_revalidation_keeps_hash_row_when_hash_cancel_fails(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    exchange = MagicMock()
+    exchange.get_order = AsyncMock(return_value=None)
+    exchange.cancel_order = AsyncMock(return_value=False)
+    oms = OMS(exchange=exchange, mode="live")
+    oms._hash_recovery_enabled = True
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+    old = (
+        datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+        - timedelta(seconds=v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S + 5)
+    ).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-13",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.08,
+        "clob_order_id": None,
+        "order_hash": "0xhash",
+        "status": "sent",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 3,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": "xgb",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    mark_cancelled = MagicMock(return_value=True)
+    monkeypatch.setattr(oms, "_mark_order_cancelled", mark_cancelled)
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["cancelled"] == 0
+    assert stats["errors"] == 1
+    exchange.cancel_order.assert_awaited_once_with("0xhash")
+    mark_cancelled.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_revalidation_cancels_when_market_date_is_not_local_today(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-12",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.08,
+        "clob_order_id": "clob-1",
+        "status": "acked",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 3,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": "xgb",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    cancel = AsyncMock(return_value=True)
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: False)
+    monkeypatch.setattr(oms, "_cancel_order", cancel)
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["cancelled"] == 1
+    assert cancel.await_args.args[1] == "cancel_local_date_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_revalidation_recovers_hash_before_local_date_cancel(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    exchange = MagicMock()
+    exchange.get_order = AsyncMock(return_value={"status": "LIVE", "size_matched": "0"})
+    oms = OMS(exchange=exchange, mode="live")
+    oms._hash_recovery_enabled = True
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-12",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.08,
+        "clob_order_id": None,
+        "order_hash": "0xhash",
+        "status": "sent",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 3,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": "xgb",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    cancel = AsyncMock(return_value=True)
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: False)
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 0.0)
+    monkeypatch.setattr(oms, "_update_order_acked", MagicMock())
+    monkeypatch.setattr(oms, "_cancel_order", cancel)
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["cancelled"] == 1
+    assert order["clob_order_id"] == "0xhash"
+    cancel.assert_awaited_once()
+    assert cancel.await_args.args[0]["clob_order_id"] == "0xhash"
+    assert cancel.await_args.args[1] == "cancel_local_date_mismatch"
+
+
+@pytest.mark.asyncio
 async def test_d0_xgb_revalidation_reposts_no_before_final_cross(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     from v2.oms import OMS
 
     oms = OMS(mode="live")
-    old = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
     order = {
         "id": 1,
         "city": "NYC",
@@ -412,6 +1408,11 @@ async def test_d0_xgb_revalidation_reposts_no_before_final_cross(monkeypatch):
         return {"id": 2}
 
     monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
+    monkeypatch.setattr(
+        oms,
+        "_d0_xgb_current_source_metadata",
+        AsyncMock(return_value={"observed_max_source": "nws_latest", "observed_max_age_min": 5.0}),
+    )
     monkeypatch.setattr(oms, "_read_book_depth", depth)
     monkeypatch.setattr(oms, "on_signal", on_signal)
 
@@ -422,6 +1423,8 @@ async def test_d0_xgb_revalidation_reposts_no_before_final_cross(monkeypatch):
     assert posted[0]["price"] == 0.27
     assert posted[0]["edge"] == pytest.approx(-0.20)
     assert posted[0]["_execution_stage"] == "improve_1"
+    assert posted[0]["observed_max_source"] == "nws_latest"
+    assert posted[0]["observed_max_age_min"] == pytest.approx(5.0)
 
 
 @pytest.mark.asyncio
@@ -431,8 +1434,10 @@ async def test_d0_xgb_revalidation_crosses_after_attempt_age(monkeypatch):
     from v2.oms import OMS
 
     oms = OMS(mode="live")
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
     old = (
-        datetime.now(timezone.utc) - timedelta(seconds=v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S + 5)
+        datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+        - timedelta(seconds=v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S + 5)
     ).isoformat()
     order = {
         "id": 1,
@@ -475,6 +1480,11 @@ async def test_d0_xgb_revalidation_crosses_after_attempt_age(monkeypatch):
         return {"id": 2}
 
     monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
+    monkeypatch.setattr(
+        oms,
+        "_d0_xgb_current_source_metadata",
+        AsyncMock(return_value={"observed_max_source": "metar", "observed_max_age_min": 5.0}),
+    )
     monkeypatch.setattr(oms, "_read_book_depth", depth)
     monkeypatch.setattr(oms, "on_signal", on_signal)
 
@@ -493,7 +1503,8 @@ async def test_d0_xgb_revalidation_fails_closed_without_current_edge_context(mon
     from v2.oms import OMS
 
     oms = OMS(mode="live")
-    old = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
     order = {
         "id": 1,
         "city": "NYC",
@@ -542,7 +1553,8 @@ async def test_d0_xgb_revalidation_fails_closed_without_running_max_source(monke
     from v2.oms import OMS
 
     oms = OMS(mode="live")
-    old = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
     order = {
         "id": 1,
         "city": "NYC",
@@ -587,6 +1599,75 @@ async def test_d0_xgb_revalidation_fails_closed_without_running_max_source(monke
 
 
 @pytest.mark.asyncio
+async def test_d0_xgb_revalidation_cancels_old_order_when_replacement_rejected(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    oms = OMS(mode="live")
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+    old = (datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc) - timedelta(seconds=30)).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-13",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.08,
+        "clob_order_id": "clob-1",
+        "status": "acked",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 3,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": None,
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+        "model_prob": 0.40,
+        "observed_max_source": "metar",
+        "observed_max_age_min": 20,
+    }
+    cancelled = []
+    edge_kwargs = []
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 0.0)
+
+    async def edge_context(*args, **kwargs):
+        edge_kwargs.append(kwargs)
+        return {"edge": 0.20, "model_prob": 0.40, "market_price": 0.60}
+
+    monkeypatch.setattr(oms, "_get_current_edge_context", edge_context)
+    monkeypatch.setattr(
+        oms,
+        "_d0_xgb_current_source_metadata",
+        AsyncMock(return_value={"observed_max_source": "metar", "observed_max_age_min": 5.0}),
+    )
+    monkeypatch.setattr(
+        oms,
+        "_read_book_depth",
+        AsyncMock(return_value={"bid": 0.26, "ask": 0.30, "ask_depth": 100, "bid_depth": 100}),
+    )
+    monkeypatch.setattr(oms, "on_signal", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        oms,
+        "_cancel_order",
+        AsyncMock(side_effect=lambda order, reason: cancelled.append(reason) or True),
+    )
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["cancelled"] == 1
+    assert cancelled == ["cancel_reprice_rejected"]
+    assert edge_kwargs[0]["signal_source"] == "xgb"
+    assert edge_kwargs[0]["variant"] == "xgb_base"
+
+
+@pytest.mark.asyncio
 async def test_d0_xgb_live_signal_then_revalidation_reposts_replacement(monkeypatch):
     from v2.oms import OMS
 
@@ -595,6 +1676,7 @@ async def test_d0_xgb_live_signal_then_revalidation_reposts_replacement(monkeypa
     exchange.cancel_order = AsyncMock(return_value=True)
     exchange.get_order = AsyncMock(return_value={"size_matched": 0.0})
     oms = OMS(exchange=exchange, mode="live")
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
     inserted = []
 
     def insert_order(order):
@@ -636,6 +1718,12 @@ async def test_d0_xgb_live_signal_then_revalidation_reposts_replacement(monkeypa
         patch.object(oms, "_get_open_d0_xgb_orders", return_value=[open_order]),
         patch.object(oms, "_get_recorded_cumulative_fill", return_value=0.0),
         patch.object(oms, "_get_current_edge_context", side_effect=edge_context),
+        patch.object(
+            oms,
+            "_d0_xgb_current_source_metadata",
+            new_callable=AsyncMock,
+            return_value={"observed_max_source": "metar", "observed_max_age_min": 5.0},
+        ),
         patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
         patch.object(oms, "_is_duplicate", return_value=False),
         patch.object(oms, "_insert_order", side_effect=insert_order),

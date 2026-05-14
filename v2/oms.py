@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     repost_count INTEGER DEFAULT 0,
     execution_stage TEXT,
     terminal_reason TEXT,
+    model_prob REAL,
     observed_max_source TEXT,
     observed_max_age_min REAL,
     simulated_fill_price REAL,
@@ -196,6 +197,7 @@ class OMS:
         risk_gate=None,
         position_manager=None,
         redis=None,
+        redis_client=None,
         books=None,
         model_server=None,
     ):
@@ -213,7 +215,7 @@ class OMS:
         self.mode = mode
         self.risk_gate = risk_gate
         self.position_manager = position_manager
-        self.redis = redis
+        self.redis = redis if redis is not None else redis_client
         self.books = books or {}
         self.model_server = model_server
         # Story 9: hash validation gate — tracks whether order_hash == CLOB orderID.
@@ -283,6 +285,9 @@ class OMS:
         side = str(signal.get("side") or "").upper()
         if side not in {"YES", "NO"}:
             return v2cfg.V2_LIVE_BUY_INVALID_SIDE_REJECT_REASON
+        d0_xgb_intent = self._is_d0_xgb_signal_intent(signal)
+        if d0_xgb_intent and not self._d0_xgb_signal_matches_current_local_date(signal):
+            return v2cfg.V2_D0_XGB_NOT_D0_REJECT_REASON
         d0_xgb_reject = v2cfg.live_d0_xgb_reject_reason(
             city=str(signal.get("city") or ""),
             lead_hours=signal.get("lead_hours"),
@@ -296,6 +301,8 @@ class OMS:
         )
         if d0_xgb_reject is None:
             return None
+        if d0_xgb_intent:
+            return d0_xgb_reject
         if side == "YES":
             return v2cfg.live_yes_lotto_reject_reason(
                 city=str(signal.get("city") or ""),
@@ -387,6 +394,14 @@ class OMS:
             return None
 
         return v2cfg.V2_LIVE_BUY_UNSUPPORTED_SOURCE_REJECT_REASON
+
+    def _is_d0_xgb_signal_intent(self, signal: dict) -> bool:
+        """Return True for D0 XGB candidate signals before freshness/edge gates."""
+        if not v2cfg.is_d0_xgb_live_lead_hours(signal.get("lead_hours")):
+            return False
+        if str(signal.get("signal_source") or "").lower() != "xgb":
+            return False
+        return str(signal.get("variant") or signal.get("model_variant") or "") == "xgb_base"
 
     def _apply_xgb_live_sizing_controls(self, signal: dict, size: float) -> float:
         """Apply XGB-only live pilot sizing without changing shadow/dry sizing."""
@@ -483,40 +498,158 @@ class OMS:
         market_date: str,
         side: str,
         exclude_order_id: int | None = None,
-    ) -> tuple[float, float, float]:
+    ) -> tuple[float, float, float, float]:
         """Return D0 XGB deployed total, city-day, and side live notional."""
         conn = get_conn("trading")
         try:
             conn.execute("PRAGMA busy_timeout=5000")
+            positions_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'v2_positions'"
+            ).fetchone()
+            order_source = "v2_orders o"
+            position_filter = ""
+            if positions_exists:
+                order_source = "v2_orders o LEFT JOIN v2_positions p ON p.order_id = o.id"
+                position_filter = "AND (p.status IS NULL OR p.status = 'open')"
             exclude_clause = "AND id != ?" if exclude_order_id is not None else ""
             base = """
-                mode = 'live'
-                AND COALESCE(order_action, 'BUY') = 'BUY'
-                AND execution_algo = ?
-                AND status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                o.mode = 'live'
+                AND COALESCE(o.order_action, 'BUY') = 'BUY'
+                AND o.execution_algo = ?
+                AND o.status IN ('filled', 'new', 'sent', 'acked', 'partial')
+                {position_filter}
                 {exclude_clause}
             """
-            base = base.format(exclude_clause=exclude_clause)
+            base = base.format(
+                position_filter=position_filter,
+                exclude_clause=exclude_clause.replace("id", "o.id"),
+            )
             base_params = [v2cfg.V2_D0_XGB_ALGO_NAME]
             if exclude_order_id is not None:
                 base_params.append(int(exclude_order_id))
             total = conn.execute(
-                f"SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders WHERE {base}",
+                f"SELECT COALESCE(SUM(o.size_usd), 0) FROM {order_source} WHERE {base}",
                 base_params,
             ).fetchone()[0]
             city_total = conn.execute(
-                f"""SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
-                    WHERE city = ? AND market_date = ? AND {base}""",
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM {order_source}
+                    WHERE o.city = ? AND o.market_date = ? AND {base}""",
                 [city, market_date, *base_params],
             ).fetchone()[0]
             side_total = conn.execute(
-                f"""SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders
-                    WHERE UPPER(side) = ? AND {base}""",
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM {order_source}
+                    WHERE UPPER(o.side) = ? AND {base}""",
                 [str(side or "").upper(), *base_params],
             ).fetchone()[0]
-            return float(total or 0.0), float(city_total or 0.0), float(side_total or 0.0)
+            city_side_total = conn.execute(
+                f"""SELECT COALESCE(SUM(o.size_usd), 0) FROM {order_source}
+                    WHERE o.city = ? AND o.market_date = ? AND UPPER(o.side) = ? AND {base}""",
+                [city, market_date, str(side or "").upper(), *base_params],
+            ).fetchone()[0]
+
+            fills_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'v2_fills'"
+            ).fetchone()
+            if not fills_exists:
+                return (
+                    float(total or 0.0),
+                    float(city_total or 0.0),
+                    float(side_total or 0.0),
+                    float(city_side_total or 0.0),
+                )
+
+            cancelled_base = """
+                o.mode = 'live'
+                AND COALESCE(o.order_action, 'BUY') = 'BUY'
+                AND o.execution_algo = ?
+                AND o.status IN ('cancelled', 'canceled')
+                {position_filter}
+                {exclude_clause}
+            """.format(
+                position_filter=position_filter,
+                exclude_clause=exclude_clause.replace("id", "o.id"),
+            )
+            cancelled_params = [v2cfg.V2_D0_XGB_ALGO_NAME]
+            if exclude_order_id is not None:
+                cancelled_params.append(int(exclude_order_id))
+            fill_expr = "COALESCE(SUM(f.shares_filled * f.fill_price), 0)"
+            cancelled_total = conn.execute(
+                f"""SELECT {fill_expr}
+                    FROM v2_orders o
+                    JOIN v2_fills f ON f.order_id = o.id
+                    {"LEFT JOIN v2_positions p ON p.order_id = o.id" if positions_exists else ""}
+                    WHERE {cancelled_base}""",
+                cancelled_params,
+            ).fetchone()[0]
+            cancelled_city_total = conn.execute(
+                f"""SELECT {fill_expr}
+                    FROM v2_orders o
+                    JOIN v2_fills f ON f.order_id = o.id
+                    {"LEFT JOIN v2_positions p ON p.order_id = o.id" if positions_exists else ""}
+                    WHERE o.city = ? AND o.market_date = ? AND {cancelled_base}""",
+                [city, market_date, *cancelled_params],
+            ).fetchone()[0]
+            cancelled_side_total = conn.execute(
+                f"""SELECT {fill_expr}
+                    FROM v2_orders o
+                    JOIN v2_fills f ON f.order_id = o.id
+                    {"LEFT JOIN v2_positions p ON p.order_id = o.id" if positions_exists else ""}
+                    WHERE UPPER(o.side) = ? AND {cancelled_base}""",
+                [str(side or "").upper(), *cancelled_params],
+            ).fetchone()[0]
+            cancelled_city_side_total = conn.execute(
+                f"""SELECT {fill_expr}
+                    FROM v2_orders o
+                    JOIN v2_fills f ON f.order_id = o.id
+                    {"LEFT JOIN v2_positions p ON p.order_id = o.id" if positions_exists else ""}
+                    WHERE o.city = ? AND o.market_date = ? AND UPPER(o.side) = ? AND {cancelled_base}""",
+                [city, market_date, str(side or "").upper(), *cancelled_params],
+            ).fetchone()[0]
+            return (
+                float(total or 0.0) + float(cancelled_total or 0.0),
+                float(city_total or 0.0) + float(cancelled_city_total or 0.0),
+                float(side_total or 0.0) + float(cancelled_side_total or 0.0),
+                float(city_side_total or 0.0) + float(cancelled_city_side_total or 0.0),
+            )
         finally:
             conn.close()
+
+    def _d0_xgb_retained_exposure_usd(self, order_id: int) -> float | None:
+        """Return already-filled D0 XGB exposure on the order being replaced."""
+        try:
+            parsed_order_id = int(order_id)
+        except (TypeError, ValueError):
+            return 0.0
+
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            row = conn.execute(
+                """SELECT COALESCE(SUM(shares_filled * fill_price), 0)
+                   FROM v2_fills
+                   WHERE order_id = ?""",
+                [parsed_order_id],
+            ).fetchone()
+            fill_cost = float((row[0] if row else 0.0) or 0.0)
+            if fill_cost > 0.0:
+                return round(fill_cost, 2)
+
+            row = conn.execute(
+                """SELECT COALESCE(SUM(cost_basis), 0)
+                   FROM v2_positions
+                   WHERE order_id = ?
+                     AND mode = 'live'
+                     AND status = 'open'""",
+                [parsed_order_id],
+            ).fetchone()
+            return round(float((row[0] if row else 0.0) or 0.0), 2)
+        except Exception:
+            log.exception("Failed to load retained D0 XGB exposure")
+            return None
+        finally:
+            if conn:
+                conn.close()
 
     def _d0_xgb_budget_reject_reason(self, signal: dict, next_size_usd: float) -> str | None:
         """Return D0 XGB budget reject reason, or None when the order fits."""
@@ -528,16 +661,29 @@ class OMS:
             exclude_order_id = int(signal.get("_reprice_cancel_db_id"))
         except (TypeError, ValueError):
             exclude_order_id = None
-        total, city_total, side_total = self._load_d0_xgb_deployed(
+        total, city_total, side_total, city_side_total = self._load_d0_xgb_deployed(
             city=str(signal.get("city") or ""),
             market_date=str(signal.get("market_date") or ""),
             side=side,
             exclude_order_id=exclude_order_id,
         )
-        size = max(0.0, float(next_size_usd or 0.0))
+        retained_exposure = 0.0
+        if exclude_order_id is not None:
+            retained = self._d0_xgb_retained_exposure_usd(exclude_order_id)
+            if retained is None:
+                return v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+            retained_exposure = max(0.0, float(retained or 0.0))
+        size = max(0.0, float(next_size_usd or 0.0)) + retained_exposure
         if total + size > v2cfg.V2_D0_XGB_LIVE_BUDGET_USD + 1e-9:
             return v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
         if city_total + size > v2cfg.V2_D0_XGB_MAX_CITY_DAY_USD + 1e-9:
+            return v2cfg.V2_D0_XGB_CITY_BUDGET_REJECT_REASON
+        side_city_cap = (
+            v2cfg.V2_D0_XGB_NO_MAX_CITY_DAY_USD
+            if side == "NO"
+            else v2cfg.V2_D0_XGB_YES_MAX_CITY_DAY_USD
+        )
+        if city_side_total + size > side_city_cap + 1e-9:
             return v2cfg.V2_D0_XGB_CITY_BUDGET_REJECT_REASON
 
         side_cap = v2cfg.V2_D0_XGB_NO_BUDGET_USD if side == "NO" else v2cfg.V2_D0_XGB_YES_BUDGET_USD
@@ -601,9 +747,9 @@ class OMS:
 
         normalized_side = str(side or "").upper()
         if normalized_side == "YES":
-            return abs(edge)
+            return edge if edge > 0 else None
         if normalized_side == "NO":
-            return -abs(edge)
+            return -edge if edge > 0 else None
         return None
 
     def _d1_yes_lotto_implied_model_prob(self, signal: dict) -> float | None:
@@ -1181,6 +1327,7 @@ class OMS:
             "mode": self.mode,
             "reject_reason": reject_reason,
             "execution_algo": signal.get("_execution_algo_hint"),
+            "model_prob": signal.get("model_prob"),
             "attempt_started_at": signal.get("_attempt_started_at") or now,
             "repost_count": int(signal.get("_repost_count") or 0),
             "execution_stage": signal.get("_execution_stage"),
@@ -1270,6 +1417,7 @@ class OMS:
                 ("repost_count", "INTEGER DEFAULT 0"),
                 ("execution_stage", "TEXT"),
                 ("terminal_reason", "TEXT"),
+                ("model_prob", "REAL"),
                 ("observed_max_source", "TEXT"),
                 ("observed_max_age_min", "REAL"),
             ):
@@ -1355,10 +1503,17 @@ class OMS:
         size = signal.get("size_usd", 0)
         city = signal.get("city", "")
         lead_hours = signal.get("lead_hours", 0)
+        if self.mode == "live" and self._is_d0_xgb_signal_intent(signal):
+            signal["_execution_algo_hint"] = v2cfg.V2_D0_XGB_ALGO_NAME
 
         # Live mode city + lead whitelist
         if self.mode == "live":
-            if v2cfg.V2_LIVE_CITIES and city not in v2cfg.V2_LIVE_CITIES:
+            d0_xgb_city_allowed = self._is_d0_xgb_signal_intent(signal)
+            if (
+                v2cfg.V2_LIVE_CITIES
+                and city not in v2cfg.V2_LIVE_CITIES
+                and not d0_xgb_city_allowed
+            ):
                 return None  # Not in live whitelist — skip silently (dry mode still processes)
             policy_reject_reason = self._live_buy_policy_reject_reason(signal)
             if policy_reject_reason:
@@ -1914,9 +2069,9 @@ class OMS:
                  lead_hours, local_hour, hours_to_peak, mode, order_action,
                  source_position_id, exit_reason, reject_reason, execution_algo, latency_ms,
                  attempt_started_at, repost_count, execution_stage, terminal_reason,
-                 observed_max_source, observed_max_age_min,
+                 model_prob, observed_max_source, observed_max_age_min,
                  created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -1946,6 +2101,7 @@ class OMS:
                     order.get("repost_count", 0),
                     order.get("execution_stage"),
                     order.get("terminal_reason"),
+                    order.get("model_prob"),
                     order.get("observed_max_source"),
                     order.get("observed_max_age_min"),
                     order["created_at"],
@@ -2247,6 +2403,7 @@ class OMS:
                 "passive_limit_yes_lotto",
                 "d1_yes_lotto_limit_escalation",
                 "passive_no_empty_book",
+                v2cfg.V2_D0_XGB_ALGO_NAME,
             )
 
             if is_single_order_algo:
@@ -2290,6 +2447,19 @@ class OMS:
                         self._mark_order_rejected, order["id"], "create_signed_order_failed"
                     )
                     log.warning("Live order create failed: %s %s", order["city"], order["bucket"])
+                    return
+
+                if not created.get("order_hash"):
+                    transition(OrderState.SENT, OrderState.REJECTED)
+                    order["status"] = OrderState.REJECTED.value
+                    await asyncio.to_thread(
+                        self._mark_order_rejected, order["id"], "missing_order_hash"
+                    )
+                    log.error(
+                        "Live order rejected before post: missing order_hash for %s %s",
+                        order["city"],
+                        order["bucket"],
+                    )
                     return
 
                 # Step 3: persist pre-post identity before the first post.
@@ -2362,12 +2532,13 @@ class OMS:
                 transition(OrderState.SENT, OrderState.ACKED)
                 order["clob_order_id"] = clob_response["orderID"]
                 order["status"] = OrderState.ACKED.value
-                order["algo"] = algo.name
+                persisted_algo = order.get("execution_algo") or algo.name
+                order["algo"] = persisted_algo
                 await asyncio.to_thread(
                     self._update_order_acked,
                     order["id"],
                     clob_response["orderID"],
-                    algo.name,
+                    persisted_algo,
                 )
                 log.info(
                     "Live order ACKED: %s %s %s %s $%.0f algo=%s → %s",
@@ -2376,7 +2547,7 @@ class OMS:
                     order["bucket"],
                     order["side"],
                     order["size_usd"],
-                    algo.name,
+                    persisted_algo,
                     clob_response["orderID"],
                 )
                 # Story 9: validate order_hash == CLOB orderID on single-order path.
@@ -2464,6 +2635,18 @@ class OMS:
                     order.get("source_position_id"),
                     order.get("city", ""),
                     order.get("bucket", ""),
+                )
+                return
+
+            if not created.get("order_hash"):
+                transition(OrderState.SENT, OrderState.REJECTED)
+                order["status"] = OrderState.REJECTED.value
+                await asyncio.to_thread(
+                    self._mark_order_rejected, order["id"], "missing_order_hash"
+                )
+                log.error(
+                    "Live exit order rejected before post: missing order_hash for pos=%s",
+                    order.get("source_position_id"),
                 )
                 return
 
@@ -2839,6 +3022,34 @@ class OMS:
     def _is_live_d0_xgb_order(self, order: dict) -> bool:
         """Return True for live D0 XGB running-max orders."""
         return self.mode == "live" and order.get("execution_algo") == v2cfg.V2_D0_XGB_ALGO_NAME
+
+    def _d0_xgb_signal_matches_current_local_date(self, signal: dict) -> bool:
+        """D0 signals may only place against the current city-local market date."""
+        try:
+            from zoneinfo import ZoneInfo
+
+            import config as app_cfg
+
+            city_cfg = app_cfg.CITIES.get(str(signal.get("city") or ""), {})
+            tz = ZoneInfo(city_cfg.get("tz", "UTC"))
+            local_today = datetime.now(timezone.utc).astimezone(tz).date().isoformat()
+            return str(signal.get("market_date") or "") == local_today
+        except Exception:
+            return False
+
+    def _d0_xgb_order_matches_current_local_date(self, order: dict) -> bool:
+        """D0 orders may only revalidate against the same city-local market date."""
+        try:
+            from zoneinfo import ZoneInfo
+
+            import config as app_cfg
+
+            city_cfg = app_cfg.CITIES.get(str(order.get("city") or ""), {})
+            tz = ZoneInfo(city_cfg.get("tz", "UTC"))
+            local_today = datetime.now(timezone.utc).astimezone(tz).date().isoformat()
+            return str(order.get("market_date") or "") == local_today
+        except Exception:
+            return False
 
     def _build_d0_xgb_replacement_signal(
         self,
@@ -3431,7 +3642,7 @@ class OMS:
                           size_usd, shares, posted_price, posted_shares,
                           execution_algo, signal_source, condition_id, clob_token_id,
                           attempt_started_at, repost_count, execution_stage, model_prob,
-                          observed_max_source, observed_max_age_min
+                          observed_max_source, observed_max_age_min, order_hash
                    FROM v2_orders
                    WHERE mode = 'live'
                      AND execution_algo = ?
@@ -3467,14 +3678,103 @@ class OMS:
                     "model_prob": r[23],
                     "observed_max_source": r[24],
                     "observed_max_age_min": r[25],
+                    "order_hash": r[26],
                 }
                 for r in rows
             ]
         finally:
             conn.close()
 
+    async def _d0_xgb_current_source_metadata(self, order: dict) -> dict:
+        """Refresh D0 running-max source metadata from Redis; fail closed when unavailable."""
+        blocked = {"observed_max_source": None, "observed_max_age_min": None}
+        if not self._d0_xgb_order_matches_current_local_date(order):
+            return blocked
+        if not self.redis:
+            return blocked
+
+        try:
+            obs_key = v2cfg.KEY_OBS.format(city=order.get("city"))
+            obs_data = await self.redis.hgetall(obs_key)
+        except Exception:
+            log.warning("D0 XGB reval: failed to refresh running-max source metadata")
+            return blocked
+        if not obs_data:
+            return {"observed_max_source": None, "observed_max_age_min": None}
+
+        def _decode(value):
+            return value.decode() if isinstance(value, bytes) else value
+
+        def _get(*keys):
+            for key in keys:
+                if key in obs_data:
+                    return _decode(obs_data[key])
+                bkey = key.encode()
+                if bkey in obs_data:
+                    return _decode(obs_data[bkey])
+            return None
+
+        raw_source = str(_get("observed_max_source") or "").strip().lower()
+        source_map = {
+            "wu_intraday": "wu_intraday",
+            "metar": "metar",
+            "iem": "iem_asos",
+            "asos": "iem_asos",
+            "iem_asos": "iem_asos",
+            "nws": "nws_latest",
+            "nws_latest": "nws_latest",
+            "current": "open_meteo_proxy",
+            "open_meteo": "open_meteo_proxy",
+            "open_meteo_proxy": "open_meteo_proxy",
+        }
+        source = source_map.get(raw_source)
+
+        latest_time = _get("latest_time", "last_obs_utc")
+        latest_source = source_map.get(str(_get("latest_source") or "").strip().lower())
+        if latest_time and (not source or latest_source != source):
+            return blocked
+
+        from zoneinfo import ZoneInfo
+
+        import config as app_cfg
+
+        city_cfg = app_cfg.CITIES.get(str(order.get("city") or ""), {})
+        city_tz = ZoneInfo(city_cfg.get("tz", "UTC"))
+        market_date = str(order.get("market_date") or "")
+        recorded_local_date = _get("observed_market_local_date")
+        if recorded_local_date and str(recorded_local_date) != market_date:
+            return blocked
+        age_min = None
+        if latest_time:
+            try:
+                obs_dt = datetime.fromisoformat(str(latest_time).replace("Z", "+00:00"))
+                if obs_dt.tzinfo is None:
+                    if latest_source == "open_meteo_proxy":
+                        obs_dt = obs_dt.replace(tzinfo=city_tz)
+                    else:
+                        obs_dt = obs_dt.replace(tzinfo=timezone.utc)
+                if obs_dt.astimezone(city_tz).date().isoformat() != market_date:
+                    return blocked
+                age_min = round(
+                    (datetime.now(timezone.utc) - obs_dt.astimezone(timezone.utc)).total_seconds()
+                    / 60.0,
+                    1,
+                )
+            except (TypeError, ValueError):
+                age_min = None
+
+        return {"observed_max_source": source, "observed_max_age_min": age_min}
+
     async def _get_current_edge_context(
-        self, city: str, market_date: str, bucket: str, side: str
+        self,
+        city: str,
+        market_date: str,
+        bucket: str,
+        side: str,
+        *,
+        signal_source: str | None = None,
+        variant: str | None = None,
+        lead_hours: int | None = None,
     ) -> dict | None:
         """Compute current edge context from latest model + market price.
 
@@ -3491,17 +3791,33 @@ class OMS:
             if not market_prices:
                 return None
 
+            from models.signals import _short_label, parse_bucket_boundaries
+
+            short = _short_label(bucket)
+            model_buckets = []
+
             # Find the YES price for this bucket (try exact match and common variants)
             yes_price = None
+            matched_label = None
             for label, price_str in market_prices.items():
                 label_str = label.decode() if isinstance(label, bytes) else label
                 price_val = price_str.decode() if isinstance(price_str, bytes) else price_str
-                if label_str == bucket:
-                    try:
-                        yes_price = float(price_val)
-                    except (ValueError, TypeError):
-                        continue
-                    break
+                label_short = _short_label(str(label_str))
+                lo, hi = parse_bucket_boundaries(str(label_str), None)
+                if not (lo == 0 and hi == 0):
+                    model_buckets.append((str(label_str), lo, hi))
+                if yes_price is None:
+                    if (
+                        label_str == bucket
+                        or label_short == short
+                        or label_short == bucket
+                        or short in str(label_str)
+                    ):
+                        try:
+                            yes_price = float(price_val)
+                            matched_label = str(label_str)
+                        except (ValueError, TypeError):
+                            continue
 
             if yes_price is None:
                 log.debug("Reval: no market price for %s %s %s", city, market_date, bucket)
@@ -3527,38 +3843,54 @@ class OMS:
                 return None
 
             # 3. Get model prediction (all buckets — no boundary parsing needed)
-            from models.signals import _short_label
+            current_lead_hours = lead_hours
+            if current_lead_hours is None:
+                # Determine lead hours using city local time (matches signal_engine)
+                import config as app_cfg
 
-            short = _short_label(bucket)
+                city_cfg = app_cfg.CITIES.get(city, {})
+                tz_str = city_cfg.get("tz", "UTC")
+                try:
+                    from zoneinfo import ZoneInfo
 
-            # Determine lead hours using city local time (matches signal_engine)
-            import config as app_cfg
+                    local_now = datetime.now(timezone.utc).astimezone(ZoneInfo(tz_str))
+                    mdate = datetime.strptime(market_date, "%Y-%m-%d").date()
+                    current_lead_hours = max(0, (mdate - local_now.date()).days * 24)
+                except (ValueError, Exception):
+                    current_lead_hours = 0
 
-            city_cfg = app_cfg.CITIES.get(city, {})
-            tz_str = city_cfg.get("tz", "UTC")
-            try:
-                from zoneinfo import ZoneInfo
-
-                local_now = datetime.now(timezone.utc).astimezone(ZoneInfo(tz_str))
-                mdate = datetime.strptime(market_date, "%Y-%m-%d").date()
-                lead_hours = max(0, (mdate - local_now.date()).days * 24)
-            except (ValueError, Exception):
-                lead_hours = 0
+            if str(signal_source or "").lower() == "xgb" and str(variant or "") == "xgb_base":
+                predictor = getattr(self.model_server, "predict_xgb", None)
+                if predictor is None:
+                    return None
+            else:
+                predictor = getattr(self.model_server, "predict", None)
+                if predictor is None:
+                    return None
 
             prediction = await asyncio.to_thread(
-                self.model_server.predict,
+                predictor,
                 city,
                 forecasts_f,
                 market_date,
-                lead_hours,
+                current_lead_hours,
+                None,
+                model_buckets or None,
             )
 
-            # Look up bucket prob by short label (matches signal_engine keying)
-            our_prob = prediction.get("bucket_probs", {}).get(short, 0.0)
-            if our_prob == 0.0:
-                # Fallback: try original bucket label
-                our_prob = prediction.get("bucket_probs", {}).get(bucket, 0.0)
-            if our_prob == 0.0:
+            # Look up bucket prob by short or full market label.
+            bucket_probs = prediction.get("bucket_probs", {})
+            our_prob = None
+            for prob_key in (matched_label, short, bucket):
+                if prob_key is not None and prob_key in bucket_probs:
+                    our_prob = bucket_probs[prob_key]
+                    break
+            if our_prob is None:
+                for prob_key, prob_value in bucket_probs.items():
+                    if _short_label(str(prob_key)) == short:
+                        our_prob = prob_value
+                        break
+            if our_prob is None:
                 log.debug(
                     "Reval: no prob for %s %s %s (short=%s)", city, market_date, bucket, short
                 )
@@ -3718,17 +4050,78 @@ class OMS:
             else:
                 stats["errors"] += 1
 
+        async def _mark_cancelled_and_count(order: dict, reason: str) -> None:
+            if await asyncio.to_thread(self._mark_order_cancelled, int(order["id"]), reason):
+                stats["cancelled"] += 1
+            else:
+                stats["errors"] += 1
+
         for order in orders:
             stats["checked"] += 1
             try:
+                attempt_started = _parse_dt(
+                    order.get("attempt_started_at") or order.get("created_at")
+                )
+                attempt_age_s = (now - attempt_started).total_seconds() if attempt_started else 0.0
+
                 clob_order_id = order.get("clob_order_id")
                 if not clob_order_id:
-                    log.debug(
-                        "D0 XGB reval: keeping order %s without CLOB id (status=%s)",
-                        order.get("id"),
-                        order.get("status"),
-                    )
-                    stats["kept"] += 1
+                    order_hash = order.get("order_hash")
+                    if order_hash and self.exchange and self.hash_recovery_enabled:
+                        try:
+                            hash_status = await self.exchange.get_order(order_hash)
+                        except Exception:
+                            hash_status = None
+                            log.warning(
+                                "D0 XGB reval: hash lookup failed for order %s hash=%s",
+                                order.get("id"),
+                                str(order_hash)[:16],
+                            )
+                        if hash_status:
+                            clob_order_id = order_hash
+                            order["clob_order_id"] = clob_order_id
+                            await asyncio.to_thread(
+                                self._update_order_acked,
+                                int(order["id"]),
+                                clob_order_id,
+                                v2cfg.V2_D0_XGB_ALGO_NAME,
+                            )
+                        elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
+                            try:
+                                cancelled_by_hash = await self.exchange.cancel_order(order_hash)
+                            except Exception:
+                                cancelled_by_hash = False
+                            if cancelled_by_hash:
+                                await _mark_cancelled_and_count(order, "cancel_hash_cancelled")
+                            else:
+                                log.warning(
+                                    "D0 XGB reval: cannot confirm/cancel hash for order %s "
+                                    "hash=%s; keeping to avoid ghost order",
+                                    order.get("id"),
+                                    str(order_hash)[:16],
+                                )
+                                stats["errors"] += 1
+                            continue
+                        else:
+                            stats["kept"] += 1
+                            continue
+                    elif order_hash:
+                        log.warning(
+                            "D0 XGB reval: order %s has hash but recovery is unavailable; "
+                            "keeping to avoid ghost order",
+                            order.get("id"),
+                        )
+                        stats["errors"] += 1
+                        continue
+                    elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
+                        await _cancel_and_count(order, "cancel_missing_clob_id")
+                        continue
+                    else:
+                        stats["kept"] += 1
+                        continue
+
+                if not self._d0_xgb_order_matches_current_local_date(order):
+                    await _cancel_and_count(order, "cancel_local_date_mismatch")
                     continue
 
                 filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
@@ -3746,11 +4139,6 @@ class OMS:
                         stats["kept"] += 1
                         continue
 
-                attempt_started = _parse_dt(
-                    order.get("attempt_started_at") or order.get("created_at")
-                )
-                attempt_age_s = (now - attempt_started).total_seconds() if attempt_started else 0.0
-
                 current_price = (
                     self._float_or_none(order.get("posted_price"))
                     or self._float_or_none(order.get("price"))
@@ -3765,6 +4153,9 @@ class OMS:
                     order["market_date"],
                     order["bucket"],
                     order["side"],
+                    signal_source="xgb",
+                    variant="xgb_base",
+                    lead_hours=order.get("lead_hours"),
                 )
                 if edge_context is None:
                     await _cancel_and_count(order, "cancel_edge_gone")
@@ -3784,6 +4175,9 @@ class OMS:
                     await _cancel_and_count(order, "cancel_edge_gone")
                     continue
 
+                source_metadata = await self._d0_xgb_current_source_metadata(order)
+                order["observed_max_source"] = source_metadata.get("observed_max_source")
+                order["observed_max_age_min"] = source_metadata.get("observed_max_age_min")
                 if (
                     v2cfg.d0_xgb_source_quality(
                         order.get("observed_max_source"),
@@ -3841,7 +4235,7 @@ class OMS:
                         if replacement_order is not None:
                             stats["crossed"] += 1
                         else:
-                            stats["errors"] += 1
+                            await _cancel_and_count(order, "cancel_reprice_rejected")
                         continue
                     await _cancel_and_count(order, decision.terminal_reason or "cancel_stale")
                     continue
@@ -3881,7 +4275,7 @@ class OMS:
                     if replacement_order is not None:
                         stats["reposted"] += 1
                     else:
-                        stats["errors"] += 1
+                        await _cancel_and_count(order, "cancel_reprice_rejected")
                     continue
                 if decision.action == "cancel":
                     await _cancel_and_count(order, decision.terminal_reason or "cancel_stale")

@@ -458,7 +458,7 @@ class AsyncStationCollector(AsyncCollector):
     def store_sqlite(self, conn: sqlite3.Connection, records: list[ParsedRecord]) -> int:
         """Write observation records to station_obs_hourly."""
         rows = []
-        for rec in records:
+        for seq, rec in enumerate(records):
             f = rec.fields
             m = rec.meta
             rows.append(
@@ -499,52 +499,182 @@ class AsyncStationCollector(AsyncCollector):
         """Update Redis obs cache with latest max temp for this city."""
         city_cfg = self.get_cities()[city]
         is_celsius = city_cfg.get("temperature_unit") == "celsius"
+        city_tz = ZoneInfo(city_cfg.get("tz", "UTC"))
+        local_today = datetime.now(timezone.utc).astimezone(city_tz).date().isoformat()
 
-        max_temp = None
-        latest_obs_time = None
-        latest_obs_temp = None
-        latest_obs_dt = None
-        for rec in records:
+        source_map = {
+            "wu_intraday": "wu_intraday",
+            "metar": "metar",
+            "iem": "iem_asos",
+            "asos": "iem_asos",
+            "iem_asos": "iem_asos",
+            "nws": "nws_latest",
+            "nws_latest": "nws_latest",
+            "current": "open_meteo_proxy",
+            "open_meteo": "open_meteo_proxy",
+            "open_meteo_proxy": "open_meteo_proxy",
+        }
+        source_rank = {
+            "wu_intraday": 0,
+            "metar": 1,
+            "iem_asos": 1,
+            "nws_latest": 1,
+            "open_meteo_proxy": 2,
+        }
+
+        def _mapped_source(source: str | None) -> str | None:
+            return source_map.get(str(source or "").strip().lower())
+
+        def _obs_dt(obs_time: str | None, source: str | None) -> datetime | None:
+            text = str(obs_time or "").strip()
+            if not text:
+                return None
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                if str(source or "").strip().lower() in {
+                    "current",
+                    "open_meteo",
+                    "open_meteo_proxy",
+                }:
+                    parsed = parsed.replace(tzinfo=city_tz)
+                else:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+
+        obs_items = []
+        for seq, rec in enumerate(records):
             temp_f = rec.fields["temp_f"]
             temp_c = rec.meta.get("temp_c")
             native = temp_c if (is_celsius and temp_c is not None) else temp_f
-            if native is not None:
-                if max_temp is None or native > max_temp:
-                    max_temp = native
+            if native is None:
+                continue
 
-                obs_time = rec.fields["obs_time"]
-                try:
-                    obs_dt = datetime.fromisoformat(obs_time.replace("Z", "+00:00"))
-                    if obs_dt.tzinfo is None:
-                        obs_dt = obs_dt.replace(tzinfo=timezone.utc)
-                except ValueError:
-                    obs_dt = None
-                if latest_obs_dt is None or (obs_dt is not None and obs_dt > latest_obs_dt):
-                    latest_obs_dt = obs_dt
-                    latest_obs_time = obs_time
-                    latest_obs_temp = native
+            obs_time = rec.fields["obs_time"]
+            raw_source = rec.fields.get("source")
+            obs_dt = _obs_dt(obs_time, raw_source)
+            if obs_dt is not None and obs_dt.astimezone(city_tz).date().isoformat() != local_today:
+                continue
+            obs_items.append(
+                {
+                    "temp": native,
+                    "obs_time": obs_time,
+                    "obs_dt": obs_dt,
+                    "source": _mapped_source(raw_source),
+                    "seq": seq,
+                }
+            )
 
-        if max_temp is not None:
+        if obs_items:
             key = v2cfg.KEY_OBS.format(city=city)
-            # Merge with existing max (don't overwrite if existing is higher)
-            existing = await redis.hget(key, "max_so_far")
-            if existing is not None:
+
+            ranked_items = [
+                item
+                for item in obs_items
+                if item["source"] is not None and item["source"] in source_rank
+            ]
+            if ranked_items:
+                best_rank = min(source_rank[item["source"]] for item in ranked_items)
+                max_candidates = [
+                    item for item in ranked_items if source_rank[item["source"]] == best_rank
+                ]
+            else:
+                max_candidates = obs_items
+
+            max_item = max(max_candidates, key=lambda item: item["temp"])
+            max_temp = max_item["temp"]
+            observed_source = max_item["source"]
+
+            latest_candidates = (
+                [item for item in obs_items if item["source"] == observed_source]
+                if observed_source
+                else obs_items
+            )
+            latest_item = max(
+                latest_candidates,
+                key=lambda item: (
+                    item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
+                    item["seq"],
+                ),
+            )
+
+            existing_data = await redis.hgetall(key)
+
+            def _decode(value):
+                return value.decode() if isinstance(value, bytes) else value
+
+            def _get_existing(field: str):
+                if not existing_data:
+                    return None
+                if field in existing_data:
+                    return _decode(existing_data[field])
+                bfield = field.encode()
+                if bfield in existing_data:
+                    return _decode(existing_data[bfield])
+                return None
+
+            existing_date = _get_existing("observed_market_local_date")
+            existing_source = _mapped_source(_get_existing("observed_max_source"))
+            existing_max = _get_existing("max_so_far")
+            use_existing_latest = False
+            new_source = observed_source
+            existing_rank = source_rank.get(existing_source, 999)
+            observed_rank = source_rank.get(observed_source, 999)
+            if (
+                existing_date == local_today
+                and existing_source
+                and existing_rank <= observed_rank
+                and existing_max is not None
+            ):
                 try:
-                    existing_max = float(existing)
-                    if existing_max > max_temp:
-                        max_temp = existing_max
+                    existing_max_f = float(existing_max)
+                    if existing_rank < observed_rank or existing_max_f > max_temp:
+                        max_temp = existing_max_f
+                        observed_source = existing_source
+                        use_existing_latest = (
+                            existing_rank < observed_rank or existing_source != new_source
+                        )
                 except (ValueError, TypeError):
                     pass
 
+            latest_time = (
+                latest_item["obs_dt"].isoformat()
+                if latest_item["obs_dt"]
+                else latest_item["obs_time"]
+            )
+            latest_temp = str(latest_item["temp"])
+            latest_source = observed_source
+            if use_existing_latest:
+                latest_time = _get_existing("latest_time") or ""
+                latest_temp = _get_existing("latest_temp") or ""
+                latest_source = existing_source
+
+            mapping = {
+                "city": city,
+                "observed_market_local_date": local_today,
+                "max_so_far": str(max_temp),
+                "latest_temp": latest_temp,
+                "latest_time": latest_time,
+            }
+            if observed_source:
+                mapping["observed_max_source"] = observed_source
+            if latest_source and latest_time:
+                mapping["latest_source"] = latest_source
+
+            await redis.hdel(
+                key,
+                "observed_max_source",
+                "latest_source",
+                "latest_time",
+                "latest_temp",
+                "observed_market_local_date",
+                "max_so_far",
+            )
             await redis.hset(
                 key,
-                mapping={
-                    "max_so_far": str(max_temp),
-                    "latest_temp": str(
-                        latest_obs_temp if latest_obs_temp is not None else max_temp
-                    ),
-                    "latest_time": latest_obs_time or "",
-                },
+                mapping=mapping,
             )
             await redis.expire(key, v2cfg.TTL_OBS)
 

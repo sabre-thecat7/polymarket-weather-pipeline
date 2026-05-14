@@ -859,55 +859,12 @@ Expected: FAIL because budget helpers do not exist.
 
 - [ ] **Step 3: Implement budget helpers**
 
-In `v2/oms.py`, add:
+In `v2/oms.py`, add budget helpers with the current production contract:
 
-```python
-    def _load_d0_xgb_deployed(self, *, city: str, market_date: str, side: str) -> tuple[float, float, float]:
-        """Return D0 XGB deployed total, city-day, and side deployed live notional."""
-        conn = get_conn("trading")
-        try:
-            conn.execute("PRAGMA busy_timeout=5000")
-            base = """
-                mode = 'live'
-                AND COALESCE(order_action, 'BUY') = 'BUY'
-                AND execution_algo = ?
-                AND status IN ('filled', 'new', 'sent', 'acked', 'partial')
-            """
-            total = conn.execute(
-                f"SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders WHERE {base}",
-                [v2cfg.V2_D0_XGB_ALGO_NAME],
-            ).fetchone()[0]
-            city_total = conn.execute(
-                f"SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders WHERE city = ? AND market_date = ? AND {base}",
-                [city, market_date, v2cfg.V2_D0_XGB_ALGO_NAME],
-            ).fetchone()[0]
-            side_total = conn.execute(
-                f"SELECT COALESCE(SUM(size_usd), 0) FROM v2_orders WHERE UPPER(side) = ? AND {base}",
-                [str(side or "").upper(), v2cfg.V2_D0_XGB_ALGO_NAME],
-            ).fetchone()[0]
-            return float(total or 0.0), float(city_total or 0.0), float(side_total or 0.0)
-        finally:
-            conn.close()
-
-    def _d0_xgb_budget_reject_reason(self, signal: dict, next_size_usd: float) -> str | None:
-        if self.mode != "live" or not self._is_d0_xgb_running_max_signal(signal):
-            return None
-        side = str(signal.get("side") or "").upper()
-        total, city_total, side_total = self._load_d0_xgb_deployed(
-            city=str(signal.get("city") or ""),
-            market_date=str(signal.get("market_date") or ""),
-            side=side,
-        )
-        size = max(0.0, float(next_size_usd or 0.0))
-        if total + size > v2cfg.V2_D0_XGB_LIVE_BUDGET_USD + 1e-9:
-            return v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
-        if city_total + size > v2cfg.V2_D0_XGB_MAX_CITY_DAY_USD + 1e-9:
-            return v2cfg.V2_D0_XGB_CITY_BUDGET_REJECT_REASON
-        side_cap = v2cfg.V2_D0_XGB_NO_BUDGET_USD if side == "NO" else v2cfg.V2_D0_XGB_YES_BUDGET_USD
-        if side_total + size > side_cap + 1e-9:
-            return v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
-        return None
-```
+- `_load_d0_xgb_deployed(...) -> tuple[float, float, float, float]` returns total, city-day, side, and city-side live notional.
+- The loader must filter live BUY D0 XGB orders only, include active statuses, include cancelled partial fill notional, support `exclude_order_id` for replacement orders, and exclude closed/resolved positions through `v2_positions`.
+- `_d0_xgb_budget_reject_reason(...)` must check total sleeve, city-day cap, side cap, city-side cap, replacement retained exposure, and return the specific configured reject reason.
+- Regression tests must cover total/city/side/city-side caps, replacement exclusion, retained exposure, cancelled partial fill accounting, and closed-position exclusion.
 
 In `on_signal`, after size is finalized and before order insertion, add:
 
@@ -1550,6 +1507,8 @@ uv run pytest \
   tests/test_d0_xgb_running_max_policy.py \
   tests/test_d0_xgb_running_max_metrics.py \
   tests/test_d0_xgb_running_max_dashboard.py \
+  tests/test_signal_engine_d0_xgb_dispatch.py \
+  tests/test_async_station_collector.py \
   tests/test_d1_yes_lotto_balanced_execution.py \
   tests/test_oms.py \
   tests/test_dashboard_dry_budget_origin.py \
@@ -1578,10 +1537,11 @@ Run:
 
 ```bash
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24
+uv run python -m scripts.report_d0_xgb_running_max_metrics --mode dry --hours 24
 uv run python -m scripts.report_d1_yes_lotto_metrics --mode live --hours 24
 ```
 
-Expected: both commands exit `0`. D0 report may show zero orders before deployment; that is acceptable.
+Expected: all commands exit `0`. D0 report may show zero orders before deployment; that is acceptable.
 
 - [ ] **Step 4: Run dashboard smoke endpoint locally**
 
@@ -1593,9 +1553,17 @@ curl -s 'http://127.0.0.1:8000/api/d0-xgb-running-max-metrics?mode=live&hours=24
 
 Expected: JSON containing `"summary"` and `"orders"`.
 
-- [ ] **Step 5: Run E2E dry/simulated OMS test**
+- [ ] **Step 5: Run E2E dry/simulated OMS tests**
 
-Add an E2E test only if existing OMS test harness supports fake exchange injection. Test flow:
+Run:
+
+```bash
+uv run pytest tests/test_e2e*.py -q --no-cov
+```
+
+This must include `tests/test_e2e_d0_xgb_running_max.py`.
+
+Required D0 XGB E2E coverage:
 
 1. Build a live OMS with fake exchange.
 2. Submit a qualifying XGB D-0 NO signal with fresh source metadata.

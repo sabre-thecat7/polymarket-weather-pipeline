@@ -1029,7 +1029,7 @@ async def orders(mode: str = "dry"):
             FROM v2_orders o
             WHERE o.status IN (
                 'filled', 'rejected', 'cancelled', 'canceled',
-                'acked', 'sent', 'open', 'working', 'partial'
+                'new', 'acked', 'sent', 'open', 'working', 'partial'
             )
             AND o.mode = ?
             AND o.market_date >= ?
@@ -1041,6 +1041,10 @@ async def orders(mode: str = "dry"):
         for row in rows:
             item = dict(row)
             item["lead_label"] = _lead_label(item.get("lead_hours"))
+            item["entry_strategy"] = _entry_strategy(
+                item.get("signal_source"),
+                item.get("execution_algo"),
+            )
             orders.append(item)
         d0_shadow_order_rows = [
             _d0_shadow_order_row(row) for row in _load_d0_shadow_overlay_candidates(conn, mode=mode)
@@ -1541,18 +1545,23 @@ async def trades(mode: str = "dry"):
     conn = _get_db()
     r = _get_redis()
     try:
+        order_columns = _v2_order_columns(conn)
+        execution_algo_select = _execution_algo_select_expr(order_columns, "o")
         rows = conn.execute(
             """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
                       p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
                       p.tp_activation, p.tp_activated, p.trail_peak,
                       p.status, p.exit_price, p.pnl, p.resolution_source,
                       o.lead_hours, o.signal_source, o.edge, o.ts as order_ts,
-                      o.price as target_price, o.simulated_fill_price
+                      o.price as target_price, o.simulated_fill_price,
+                      {execution_algo_select}
             FROM v2_positions p
             LEFT JOIN v2_orders o ON p.order_id = o.id
             WHERE p.status IN ('open', 'closed') AND p.mode = ?
             AND p.market_date >= ?
-            ORDER BY p.status ASC, p.market_date DESC, p.city""",
+            ORDER BY p.status ASC, p.market_date DESC, p.city""".format(
+                execution_algo_select=execution_algo_select
+            ),
             [mode, _epoch(mode)],
         ).fetchall()
 
@@ -1598,6 +1607,7 @@ async def trades(mode: str = "dry"):
             slippage = round(sim_fill - target, 4) if sim_fill and target else None
             slippage_pct = round(slippage / target * 100, 2) if slippage and target else None
 
+            entry_strategy = _entry_strategy(pos["signal_source"], pos["execution_algo"])
             all_trades.append(
                 {
                     "id": pos["id"],
@@ -1606,7 +1616,9 @@ async def trades(mode: str = "dry"):
                     "bucket": pos["bucket"],
                     "side": pos["side"],
                     "lead": lead,
-                    "source": pos["signal_source"] or "ols",
+                    "source": entry_strategy,
+                    "entry_strategy": entry_strategy,
+                    "signal_source": pos["signal_source"] or "ols",
                     "entry_price": round(entry, 3),
                     "target_price": round(target, 3) if target else None,
                     "simulated_fill": round(sim_fill, 4) if sim_fill else None,
@@ -2943,6 +2955,11 @@ def _empty_d0_xgb_running_max_payload(mode: str, hours: int) -> dict:
             "tier_counts": {},
             "edge_bucket_counts": {},
             "execution_stage_counts": {},
+            "city_counts": {},
+            "source_counts": {},
+            "source_quality_counts": {},
+            "source_age_p95_min": None,
+            "stale_source_count": 0,
             "terminal_reason_counts": {},
             "pnl_by_side": {},
         },
