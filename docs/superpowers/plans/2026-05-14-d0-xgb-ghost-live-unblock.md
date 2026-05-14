@@ -26,7 +26,7 @@
 |---|---|
 | `v2/exchange.py` | Classify deterministic CLOB post rejects separately from ambiguous post failures. |
 | `v2/d0_xgb_ghosts.py` | Shared pure helpers for D0 XGB hash-only ghost detection, open-order normalization, fingerprint matching, proof recording, and safe terminalization. |
-| `scripts/reconcile_d0_xgb_ghost_orders.py` | CLI wrapper around shared ghost helpers; dry-run by default, guarded `--apply`. |
+| `scripts/reconcile_d0_xgb_ghost_orders.py` | CLI wrapper around shared ghost helpers; dry-run by default, guarded bounded `--apply --limit 20` for manual batches. |
 | `v2/oms.py` | Runtime hybrid auto-reconcile in D0 XGB revalidation; reject deterministic post failures immediately. |
 | `scripts/report_d0_xgb_running_max_metrics.py` | Metrics for hash-only working rows, confirmed working rows, ghost-blocked duplicates, and rates. |
 | `dashboard_v2_api.py` | Empty/default fields for new D0 XGB order-health metrics. |
@@ -47,7 +47,7 @@
 - Do not auto-terminalize if `get_open_orders()` fails or returns `None`.
 - Do not auto-terminalize if `get_order(order_hash)` returns `None`; treat that as lookup failure, not absence proof.
 - Do not auto-terminalize if open-orders contains the hash or a matching fingerprint.
-- Do not auto-terminalize rows older than `V2_D0_XGB_GHOST_AUTO_MAX_AGE_S`; leave them for explicit `--apply`.
+- Do not auto-terminalize rows older than `V2_D0_XGB_GHOST_AUTO_MAX_AGE_S`; leave them for explicit reviewed `--apply --limit 20` batches.
 - Do not run CodeRabbit.
 
 ---
@@ -1386,7 +1386,7 @@ git commit -m "feat: expose d0 xgb ghost order health"
 - Modify: `docs/superpowers/plans/2026-05-13-d0-xgb-running-max-live.md`
 - Modify: `docs/superpowers/plans/2026-05-14-d0-xgb-ghost-live-unblock.md`
 
-- [ ] **Step 1: Update recurring analytics**
+- [x] **Step 1: Update recurring analytics**
 
 In `docs/TODO.md`, add this row to the recurring analytics table:
 
@@ -1394,7 +1394,7 @@ In `docs/TODO.md`, add this row to the recurring analytics table:
 | Every 30 minutes during D0 XGB rollout, daily after stable | D0 XGB live order-health: hash-only working rows, confirmed working rows, ghost-blocked duplicates, deterministic CLOB rejects, and post-restart fills | `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2`; red if `sent_without_clob_id_count > 0` for two checks, `ghost_blocked_duplicate_count > 0`, or `confirmed_working_count == 0` while new D0 XGB signals are firing |
 ```
 
-- [ ] **Step 2: Update changelog**
+- [x] **Step 2: Update changelog**
 
 At the top of `docs/CHANGELOG.md`, add:
 
@@ -1408,10 +1408,10 @@ At the top of `docs/CHANGELOG.md`, add:
 
 ### Operations
 - Restart V2 and dashboard after deployment.
-- Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` before any `--apply`.
+- Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` before any `--apply --limit 20`.
 ```
 
-- [ ] **Step 3: Update D0 XGB live plan caveat section**
+- [x] **Step 3: Update D0 XGB live plan caveat section**
 
 In `docs/superpowers/plans/2026-05-13-d0-xgb-running-max-live.md`, add a status note:
 
@@ -1421,7 +1421,7 @@ In `docs/superpowers/plans/2026-05-13-d0-xgb-running-max-live.md`, add a status 
 D0 XGB signals can be live while fills are blocked if hash-only `sent` rows lack `clob_order_id` and are absent from CLOB. Treat `working_count` as DB-working only. Use `confirmed_working_count`, `sent_without_clob_id_count`, `ghost_blocked_duplicate_count`, and the ghost reconciler before judging live order health.
 ```
 
-- [ ] **Step 4: Run focused regression, E2E, smoke, and coverage**
+- [x] **Step 4: Run focused regression, E2E, smoke, and coverage**
 
 Run:
 
@@ -1475,7 +1475,7 @@ Expected:
 - PASS.
 - Coverage report prints.
 
-- [ ] **Step 5: Run full regression**
+- [x] **Step 5: Run full regression**
 
 Run:
 
@@ -1486,7 +1486,7 @@ uv run pytest -q --no-cov
 Expected:
 - PASS.
 
-- [ ] **Step 6: Commit docs**
+- [x] **Step 6: Commit docs**
 
 Run:
 
@@ -1502,7 +1502,7 @@ git commit -m "docs: add d0 xgb ghost order runbook"
 **Files:**
 - No source edits unless review finds a defect.
 
-- [ ] **Step 1: Run grumpy engineer review agents**
+- [x] **Step 1: Run grumpy engineer review agents**
 
 Spawn three review agents with read-only instructions:
 
@@ -1638,7 +1638,7 @@ Expected:
 | Task 4 runtime auto-reconcile | Complete | Live D0 XGB hash-only rows are auto-terminalized only after two absence proofs with age, open-order, fingerprint, proof-spacing, and scoped DB guards. Focused policy/E2E tests passed. |
 | Task 5 dashboard and metrics | Complete | D0 XGB report/dashboard now expose hash-only working, sent-without-CLOB, confirmed working, ghost-blocked duplicate/opposing rejects, ghost rate, and confirmed working rate. |
 | Task 6 verification | Complete | Focused regression passed; standalone D0 E2E passed; coverage run passed `103 passed`; full regression passed. Live metrics smoke exposed pre-restart unhealthy live state: `hash_only_working_count=17`, `sent_without_clob_id_count=17`, `confirmed_working_count=0`. |
-| Task 7 final review/restart | Pending | Three grumpy review agents, merge to `main`, V2/dashboard restart, one-process verification, health check, and live D0 order-health audit. |
+| Task 7 final review/restart | In progress | Four read-only reviewers ran with no CodeRabbit. Actionable findings are being fixed: final `get_order()` proof before manual apply mutation, hash-guarded consecutive runtime proofs, guarded CLOB id attachment, old-ghost blocker metrics, dashboard filled/rejected visibility, and docs/runbook cleanup. Merge/restart still pending. |
 
 ---
 
@@ -1649,15 +1649,9 @@ Expected:
 | Spec coverage | Covers emergency unblock, deterministic reject classification, shared ghost proof, runtime hybrid auto-reconcile, metrics/dashboard visibility, recurring analytics, review, restart, and live verification. |
 | Placeholder scan | No `TBD`; no open-ended “add tests”; every task has concrete files, commands, and expected results. |
 | Type consistency | Uses `order_hash`, `clob_order_id`, `posted_price`, `posted_shares`, `ghost_proof_count`, `ghost_last_proof_at`, `sent_without_clob_id_count`, `confirmed_working_count`, `ghost_blocked_duplicate_count`, and `ghost_rate` consistently. |
-| Safety | Auto-terminalization requires two proofs, successful open-order preflight, no fingerprint match, recent row age, exact D0 XGB algo, and guarded DB update. |
+| Safety | Auto-terminalization requires consecutive hash-matched proofs, fresh open-order and `get_order()` checks before proof/terminalization, no fingerprint match, local no-fill check, recent row age, exact D0 XGB algo, and guarded DB update. |
 | Live risk | The plan keeps hash recovery disabled, avoids CLOB calls inside dedup, and treats deterministic 4xx rejects as terminal before they create ghosts. |
 
-## Execution Options
+## Execution Mode
 
-Plan complete and saved to `docs/superpowers/plans/2026-05-14-d0-xgb-ghost-live-unblock.md`.
-
-**1. Subagent-Driven (recommended)** - Dispatch a fresh subagent per task, review between tasks, fast iteration.
-
-**2. Inline Execution** - Execute tasks in this session using executing-plans, batch execution with checkpoints.
-
-Which approach?
+Subagent-driven execution was selected. Review findings are being tracked in Task 7 and fixed before merge/restart.

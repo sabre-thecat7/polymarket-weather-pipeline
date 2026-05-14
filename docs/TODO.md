@@ -57,7 +57,7 @@
 | Daily | D1 YES lotto balanced fill review: attempts, ACKs, fills, cross fills, passive fills, cancelled-unfilled, avg cancel age, terminal reasons, OLS/XGB split, city split, PF/PnL | `python -m scripts.report_d1_yes_lotto_metrics --mode live --hours 24`; dashboard D1 YES lotto panel |
 | Every 30 minutes during D0 XGB rollout, daily after stable | D0 XGB live order-health: hash-only working rows, sent-without-CLOB rows, confirmed working rows, ghost-blocked duplicates/opposing rejects, deterministic CLOB rejects, and post-restart fills | `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2`; red if `sent_without_clob_id_count > 0` for two checks, `ghost_blocked_duplicate_count > 0`, `ghost_blocked_opposing_count > 0`, or `confirmed_working_count == 0` while new D0 XGB signals are firing |
 | Daily for first 7 live days, then weekly if stable | D0 XGB running-max review: exact-D0 violations, PF, ROI/PnL, order/fill/reject/cancel/working counts, side split, price tier, edge bucket, city, source freshness, execution stage, lineage gaps, model variant counts, and confirmed-vs-hash-only working health | `/api/d0-xgb-running-max-metrics?mode=live&hours=24`; `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24` |
-| Daily during D0 XGB rollout, then after exchange/schema incidents | D0 XGB ghost-order reconciliation: hash-only working rows, missing CLOB orders, recovered CLOB ids, and rows marked terminal | Dry-run first: `uv run python -m scripts.reconcile_d0_xgb_ghost_orders`; apply only after review: `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --apply` |
+| Daily during D0 XGB rollout, then after exchange/schema incidents | D0 XGB ghost-order reconciliation: hash-only working rows, missing CLOB orders, recovered CLOB ids, and rows marked terminal | Dry-run first: `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20`; apply only after review in bounded batches: `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --apply --limit 20` |
 | Daily for 2 weeks after NO risk-gate update, then weekly | NO Gate Analytics: D1 vs D2 NO live performance, open NO exposure by lead/band, rejected-by-policy outcome replay, D2 OLS with/without XGB confirmation replay, and XGB shadow coverage/missingness | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports` |
 | Weekly | Simple D1/D2 roster review: use the May 5 tightened-gates window for city shuffles; compare current live roster vs all-city candidates, city winners/losers, tier, edge bucket, lead-hour uplift, and resolved-date count | `python -m scripts.build_no_gate_analytics --window tightened_gates --output-dir reports`; use the weekly NO Gate Analytics rollup; no separate script needed unless this becomes too manual |
 | Weekly | NO calibration and XGB promotion review: bucket-hit calibration by price band, XGB disagreement audit, D2 XGB-confirmation promotion decision, and PF >= 1.5 sleeve check | `docs/XGB_RECURRING_ANALYTICS.md`, `docs/PF_1_5_MODEL_ONBOARDING.md`, NO Gate Analytics weekly rollup |
@@ -110,12 +110,13 @@ Purpose: make the new NO risk gates measurable without turning every slice into 
 
 ### Recurring Analytics Load Review
 
-Keep recurring work grouped by operator question, not by every metric. The current target is at most three daily bundles and two weekly reviews:
+Keep recurring work grouped by operator question, not by every metric. Active rollout checks may temporarily exceed the steady-state target; collapse them back once the rollout is stable. The steady-state target is three daily bundles plus the active strategy-specific rollout checks, then two weekly reviews:
 
 | Keep / Change | Item | Reason |
 |---|---|---|
 | Keep daily | V2 ops health bundle | Safety and production correctness; this is the live system heartbeat. |
 | Keep daily during rollout, then weekly | NO Gate Analytics bundle | Directly tied to new live risk gates and D2 promotion decisions. |
+| Keep every 30 minutes during D0 XGB rollout, then daily | D0 XGB order-health bundle | Live D0 XGB can fire while CLOB health is broken; this is the fastest way to catch hash-only blockers and confirmed-fill failures. |
 | Keep daily as one report | Wallet intelligence report | Research-only; `wallet_594e`, `original_friend`, and `wallet_a49b` should be report sections, not separate operator tasks. |
 | Keep weekly | NO calibration/XGB promotion review | Weekly is enough for resolved evidence and avoids overreacting to tiny samples. |
 | Keep weekly | PF >= 1.5 governance | Promotion/retirement gate for sleeves and models. |
@@ -216,7 +217,7 @@ This is the live D-0 XGB running-max sleeve. The live gate is exact `lead_hours 
 
 - Review `/api/d0-xgb-running-max-metrics?mode=live&hours=24`.
 - Run `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24`.
-- Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders` as a dry-run; use `--apply` only when it reports CLOB-missing hash-only rows.
+- Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` as a dry-run; use `--apply --limit 20` only after reviewing CLOB-missing hash-only rows.
 - Record PF, ROI, PnL, order count, fill count, reject count, cancel count, and working count.
 - Record exact-D0 violations, replacement count, missing lineage count, and model variant counts.
 - Break down by side, price tier, edge bucket, city, source freshness, and execution stage.
@@ -324,7 +325,7 @@ D-1 is the current live anchor, but D-1 and D-2 should remain active research la
 
 | Finding | Evidence | Meaning | Action |
 |---|---|---|---|
-| Best signal | D-0 NO: $62.6k notional, $735 scored P&L, PF 3.14 | wallet_594e is mainly a same-day NO trader | Keep shadow-only |
+| Best signal | D-0 NO: $62.6k notional, $735 scored P&L, PF 3.14 | wallet_594e is mainly a same-day NO trader | Keep wallet-copying shadow-only; the separate exact-D0 XGB live sleeve has its own gates |
 | Best slice | 95c+ NO: $61.9k notional, $996 scored P&L | Edge is high-priced bucket elimination | Add high-price NO watch |
 | Best time | 15-17 local: $47.1k notional, $865 scored P&L, PF 30.31 | They likely wait for same-day evidence | Weight local afternoon higher |
 | Avoid | D-0 NO below 85c lost money | Cheap NO is not the useful pattern | Filter cheap NO |

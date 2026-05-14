@@ -114,7 +114,7 @@ If optional fields are null, the overlay should use safe defaults:
 
 - Do not insert D0 paper fills into `v2_orders` or `v2_positions`.
 - Do not modify OMS, risk gates, execution, bankroll, or live routing.
-- Do not make D0 running-max eligible for live orders.
+- Do not make this paper overlay eligible for live orders. The later approved exact-D0 XGB running-max live sleeve is separate and governed by its own implementation/runbook docs.
 - Do not settle unresolved rows using WU daily data in this dashboard-overlay task.
 - Do not change the D0 shadow candidate generation rules.
 

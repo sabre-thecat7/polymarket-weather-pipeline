@@ -4,6 +4,8 @@
 
 **Goal:** Enable the strongest XGB D-0 YES and NO signals live under a $2,500 sleeve, with fresh running-max source gating, all-city coverage, and mostly-limit order escalation.
 
+**Status:** Implemented as the approved exact-D0 XGB running-max live sleeve. This file is now historical implementation context plus measurement targets. Current order-health unblock and restart instructions live in `docs/superpowers/plans/2026-05-14-d0-xgb-ghost-live-unblock.md`, `docs/TODO.md`, and `docs/POST_RESTART_RUNBOOK.md`.
+
 **Architecture:** Add a focused D0 XGB strategy layer beside the existing D1 YES lotto balanced-fill path. The OMS owns live eligibility, sizing, budget, and order lifecycle; a small execution helper owns retained-edge and limit-escalation decisions; dashboard and recurring analytics expose live, cancelled, rejected, and filled D0 XGB orders by side/tier/edge/source quality.
 
 **Tech Stack:** Python, SQLite via `db_router`, existing `v2.oms.OMS`, `v2.config`, CLOB client/exchange adapter, FastAPI dashboard in `dashboard_v2_api.py`, pytest.

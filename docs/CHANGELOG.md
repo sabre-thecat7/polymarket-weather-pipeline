@@ -11,10 +11,11 @@ All notable changes to the Polymarket Weather Trading system.
 - Added shared D0 XGB ghost proof helpers and a guarded reconciler path that refreshes open orders before any manual apply.
 - Added runtime D0 XGB ghost auto-reconciliation: hash-only rows are terminalized only after two CLOB absence proofs, a successful open-order/fingerprint preflight, an eligible age window, and a scoped DB guard.
 - Added D0 XGB dashboard order-health metrics for hash-only working, sent-without-CLOB, confirmed working, ghost-blocked duplicate/opposing rejects, ghost rate, and confirmed working rate.
+- Hardened review findings: manual apply rechecks `get_order()` before mutation, runtime proof counts are hash-guarded and consecutive, recovered CLOB id attachment is scoped to the same live D0 XGB row, and ghost-block metrics count old active hash-only blockers.
 
 ### Operations
 - Restart V2 and dashboard after deployment.
-- Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` before any `--apply`.
+- Run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` before any `--apply --limit 20`.
 - During rollout, review `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2` every 30 minutes. Treat persistent `sent_without_clob_id_count > 0`, any ghost-blocked rejects, or `confirmed_working_count == 0` during active D0 XGB firing as red.
 
 ## [2026-05-14] — D0 XGB Caveat Hardening

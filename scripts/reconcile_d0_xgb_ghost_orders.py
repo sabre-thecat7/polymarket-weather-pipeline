@@ -67,7 +67,8 @@ def _attach_clob_id(
     cur = conn.execute(
         """
         UPDATE v2_orders
-        SET clob_order_id = ?,
+        SET status = 'acked',
+            clob_order_id = ?,
             updated_at = ?
         WHERE id = ?
           AND mode = 'live'
@@ -159,15 +160,28 @@ async def reconcile_ghost_orders(
             if refreshed_open_orders is None:
                 summary["skipped_race"] += 1
                 continue
+            refreshed_status = await exchange.get_order(order_hash)
             refreshed_proof = prove_hash_only_order_absence(
                 order,
-                get_order_status=status,
+                get_order_status=refreshed_status,
                 normalized_open_orders=refreshed_open_orders,
             )
             if refreshed_proof.outcome != "missing":
                 if refreshed_proof.outcome == "present_in_open_orders":
                     summary["present_in_open_orders"] += 1
                     summary["fingerprint_match_count"] += refreshed_proof.fingerprint_matches
+                elif refreshed_proof.outcome == "attach_clob_id" and refreshed_proof.clob_order_id:
+                    summary["attached_clob_id"] += 1
+                    if _attach_clob_id(
+                        conn, order_id, order_hash, refreshed_proof.clob_order_id, now_iso=now_iso
+                    ):
+                        summary["mutated"] += 1
+                    else:
+                        summary["present_without_id"] += 1
+                elif refreshed_proof.outcome == "lookup_failed":
+                    summary["lookup_failed"] += 1
+                else:
+                    summary["present_without_id"] += 1
                 summary["skipped_race"] += 1
                 continue
 

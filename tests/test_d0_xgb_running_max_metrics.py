@@ -688,3 +688,73 @@ def test_report_counts_d0_xgb_order_health_and_ghost_blocks():
     assert first_order["order_hash"] == "0xhash-only"
     assert first_order["ghost_proof_count"] == 2
     assert first_order["ghost_last_proof_at"] == "2026-05-13T12:04:00+00:00"
+
+
+def test_report_counts_fresh_reject_blocked_by_old_hash_only_ghost():
+    conn = setup_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
+            terminal_reason, reject_reason, clob_order_id, order_hash, ghost_proof_count,
+            ghost_last_proof_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "2026-05-11T12:00:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "YES",
+                0.25,
+                25,
+                100,
+                0.08,
+                "xgb",
+                "sent",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                None,
+                None,
+                "",
+                "0xold-ghost",
+                0,
+                None,
+            ),
+            (
+                2,
+                "2026-05-13T12:10:00+00:00",
+                "NYC",
+                "2026-05-13",
+                "70-71",
+                "YES",
+                0.26,
+                25,
+                96,
+                0.07,
+                "xgb",
+                "rejected",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                "duplicate_order_exists",
+                None,
+                "",
+                "",
+                0,
+                None,
+            ),
+        ],
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=2, now="2026-05-13T13:00:00+00:00")
+    summary = report["summary"]
+
+    assert summary["order_count"] == 1
+    assert summary["hash_only_working_count"] == 0
+    assert summary["ghost_blocked_duplicate_count"] == 1

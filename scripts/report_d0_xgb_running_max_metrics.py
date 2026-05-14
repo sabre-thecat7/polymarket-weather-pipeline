@@ -174,7 +174,7 @@ def build_report_from_conn(
     }.issubset(order_columns)
     rows = []
     if "execution_algo" in order_columns:
-        rows = [
+        all_rows = [
             _row_dict(row)
             for row in conn.execute(
                 """SELECT id, created_at, city, market_date, bucket, side, price, size_usd,
@@ -203,7 +203,9 @@ def build_report_from_conn(
                 [mode, v2cfg.V2_D0_XGB_ALGO_NAME],
             ).fetchall()
         ]
-    rows = [row for row in rows if (_parse_ts(row.get("created_at")) or cutoff) >= cutoff]
+    else:
+        all_rows = []
+    rows = [row for row in all_rows if (_parse_ts(row.get("created_at")) or cutoff) >= cutoff]
 
     order_ids = [row.get("id") for row in rows if row.get("id") is not None]
     pnl_by_order = _fetch_position_pnl(conn, order_ids, mode)
@@ -247,7 +249,13 @@ def build_report_from_conn(
         and _has_text(row.get("order_hash"))
         and not _has_text(row.get("clob_order_id"))
     ]
-    hash_only_working_keys = {_order_key(row) for row in hash_only_working_rows}
+    active_hash_only_working_keys = {
+        _order_key(row)
+        for row in all_rows
+        if _status(row) in WORKING_STATUSES
+        and _has_text(row.get("order_hash"))
+        and not _has_text(row.get("clob_order_id"))
+    }
     confirmed_working_count = sum(
         1
         for row in rows
@@ -261,7 +269,7 @@ def build_report_from_conn(
         for row in rows
         if _status(row) == "rejected"
         and _reason(row) == "duplicate_order_exists"
-        and _order_key(row) in hash_only_working_keys
+        and _order_key(row) in active_hash_only_working_keys
     )
     ghost_blocked_opposing_count = 0
     for row in rows:
@@ -277,7 +285,7 @@ def build_report_from_conn(
             opposite_side,
             str(row.get("mode") or ""),
         )
-        if opposite_key in hash_only_working_keys:
+        if opposite_key in active_hash_only_working_keys:
             ghost_blocked_opposing_count += 1
 
     pnl_by_side: dict[str, float] = defaultdict(float)

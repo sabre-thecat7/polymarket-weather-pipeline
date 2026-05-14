@@ -2961,6 +2961,7 @@ class OMS:
     def _record_d0_xgb_ghost_proof(
         self,
         order_id: int,
+        order_hash: str,
         now_iso: str,
         min_spacing_s: float,
     ) -> int:
@@ -2988,10 +2989,10 @@ class OMS:
                    WHERE id = ?
                      AND mode = 'live'
                      AND execution_algo = ?
-                     AND COALESCE(order_hash, '') != ''
+                     AND order_hash = ?
                      AND COALESCE(clob_order_id, '') = ''
                      AND status IN ('sent', 'acked', 'partial')""",
-                [order_id, v2cfg.V2_D0_XGB_ALGO_NAME],
+                [order_id, v2cfg.V2_D0_XGB_ALGO_NAME, order_hash],
             ).fetchone()
             if not row:
                 conn.commit()
@@ -3013,10 +3014,17 @@ class OMS:
                    WHERE id = ?
                      AND mode = 'live'
                      AND execution_algo = ?
-                     AND COALESCE(order_hash, '') != ''
+                     AND order_hash = ?
                      AND COALESCE(clob_order_id, '') = ''
                      AND status IN ('sent', 'acked', 'partial')""",
-                [next_count, now_iso, now_iso, order_id, v2cfg.V2_D0_XGB_ALGO_NAME],
+                [
+                    next_count,
+                    now_iso,
+                    now_iso,
+                    order_id,
+                    v2cfg.V2_D0_XGB_ALGO_NAME,
+                    order_hash,
+                ],
             )
             conn.commit()
             if cur.rowcount <= 0:
@@ -3030,6 +3038,86 @@ class OMS:
                     pass
             log.exception("Failed to record D0 XGB ghost proof for order %d", order_id)
             return 0
+        finally:
+            if conn:
+                conn.close()
+
+    def _reset_d0_xgb_ghost_proof(self, order_id: int, order_hash: str) -> bool:
+        """Reset D0 XGB absence proofs when a non-missing signal breaks consecutiveness."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            cur = conn.execute(
+                """UPDATE v2_orders
+                   SET ghost_proof_count = 0,
+                       ghost_last_proof_at = NULL,
+                       updated_at = ?
+                   WHERE id = ?
+                     AND mode = 'live'
+                     AND execution_algo = ?
+                     AND order_hash = ?
+                     AND COALESCE(clob_order_id, '') = ''
+                     AND status IN ('sent', 'acked', 'partial')""",
+                [
+                    datetime.now(timezone.utc).isoformat(),
+                    order_id,
+                    v2cfg.V2_D0_XGB_ALGO_NAME,
+                    order_hash,
+                ],
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        except Exception:
+            log.exception("Failed to reset D0 XGB ghost proof for order %d", order_id)
+            return False
+        finally:
+            if conn:
+                conn.close()
+
+    def _attach_d0_xgb_clob_id_if_current(
+        self,
+        order_id: int,
+        order_hash: str,
+        clob_order_id: str,
+    ) -> bool:
+        """Attach a recovered CLOB id only if the D0 XGB hash-only row still matches."""
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            cur = conn.execute(
+                """UPDATE v2_orders
+                   SET status = ?,
+                       clob_order_id = ?,
+                       execution_algo = ?,
+                       ghost_proof_count = 0,
+                       ghost_last_proof_at = NULL,
+                       updated_at = ?
+                   WHERE id = ?
+                     AND mode = 'live'
+                     AND execution_algo = ?
+                     AND order_hash = ?
+                     AND COALESCE(clob_order_id, '') = ''
+                     AND status IN ('sent', 'acked', 'partial')""",
+                [
+                    OrderState.ACKED.value,
+                    clob_order_id,
+                    v2cfg.V2_D0_XGB_ALGO_NAME,
+                    datetime.now(timezone.utc).isoformat(),
+                    order_id,
+                    v2cfg.V2_D0_XGB_ALGO_NAME,
+                    order_hash,
+                ],
+            )
+            conn.commit()
+            if cur.rowcount > 0:
+                log.info("Attached recovered CLOB id for D0 XGB order %d", order_id)
+                return True
+            return False
+        except Exception:
+            log.exception("Failed to attach recovered CLOB id for D0 XGB order %d", order_id)
+            return False
         finally:
             if conn:
                 conn.close()
@@ -4256,6 +4344,55 @@ class OMS:
             else:
                 stats["errors"] += 1
 
+        async def _fresh_d0_xgb_hash_proof(order: dict):
+            if not self.exchange:
+                return None
+            order_hash = str(order.get("order_hash") or "")
+            if not order_hash:
+                return None
+            try:
+                from v2.d0_xgb_ghosts import normalize_open_orders, prove_hash_only_order_absence
+
+                open_orders_payload = await self.exchange.get_open_orders()
+                if open_orders_payload is None:
+                    return None
+                hash_status = await self.exchange.get_order(order_hash)
+                return prove_hash_only_order_absence(
+                    order,
+                    get_order_status=hash_status,
+                    normalized_open_orders=normalize_open_orders(open_orders_payload),
+                )
+            except Exception:
+                log.warning(
+                    "D0 XGB reval: fresh ghost proof lookup failed for order %s hash=%s",
+                    order.get("id"),
+                    order_hash[:16],
+                )
+                return None
+
+        async def _handle_non_missing_hash_proof(order: dict, proof) -> bool:
+            """Return True when a recovered CLOB id lets normal validation continue."""
+            order_hash = str(order.get("order_hash") or "")
+            if proof and proof.outcome == "attach_clob_id" and proof.clob_order_id:
+                attached = await asyncio.to_thread(
+                    self._attach_d0_xgb_clob_id_if_current,
+                    int(order["id"]),
+                    order_hash,
+                    proof.clob_order_id,
+                )
+                if attached:
+                    order["clob_order_id"] = proof.clob_order_id
+                    return True
+                stats["errors"] += 1
+                return False
+            if order_hash:
+                await asyncio.to_thread(
+                    self._reset_d0_xgb_ghost_proof,
+                    int(order["id"]),
+                    order_hash,
+                )
+            return False
+
         for order in orders:
             stats["checked"] += 1
             try:
@@ -4266,7 +4403,7 @@ class OMS:
 
                 clob_order_id = order.get("clob_order_id")
                 if not clob_order_id:
-                    order_hash = order.get("order_hash")
+                    order_hash = str(order.get("order_hash") or "")
                     if order_hash and self.exchange and self.hash_recovery_enabled:
                         try:
                             hash_status = await self.exchange.get_order(order_hash)
@@ -4279,13 +4416,17 @@ class OMS:
                             )
                         if hash_status:
                             clob_order_id = order_hash
-                            order["clob_order_id"] = clob_order_id
-                            await asyncio.to_thread(
-                                self._update_order_acked,
+                            attached = await asyncio.to_thread(
+                                self._attach_d0_xgb_clob_id_if_current,
                                 int(order["id"]),
+                                order_hash,
                                 clob_order_id,
-                                v2cfg.V2_D0_XGB_ALGO_NAME,
                             )
+                            if attached:
+                                order["clob_order_id"] = clob_order_id
+                            else:
+                                stats["errors"] += 1
+                                continue
                         elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
                             try:
                                 cancelled_by_hash = await self.exchange.cancel_order(order_hash)
@@ -4293,19 +4434,18 @@ class OMS:
                                 cancelled_by_hash = False
                             if cancelled_by_hash:
                                 await _mark_cancelled_and_count(order, "cancel_hash_cancelled")
+                                continue
                             else:
                                 log.warning(
                                     "D0 XGB reval: cannot confirm/cancel hash for order %s "
-                                    "hash=%s; keeping to avoid ghost order",
+                                    "hash=%s; attempting guarded ghost proof",
                                     order.get("id"),
                                     str(order_hash)[:16],
                                 )
-                                stats["errors"] += 1
-                            continue
                         else:
                             stats["kept"] += 1
                             continue
-                    elif order_hash:
+                    if order_hash and not order.get("clob_order_id"):
                         proof = None
                         if self.exchange and normalized_open_orders is not None:
                             try:
@@ -4329,14 +4469,10 @@ class OMS:
                                 )
 
                         if proof and proof.outcome == "attach_clob_id" and proof.clob_order_id:
-                            clob_order_id = proof.clob_order_id
-                            order["clob_order_id"] = clob_order_id
-                            await asyncio.to_thread(
-                                self._update_order_acked,
-                                int(order["id"]),
-                                clob_order_id,
-                                v2cfg.V2_D0_XGB_ALGO_NAME,
-                            )
+                            if await _handle_non_missing_hash_proof(order, proof):
+                                clob_order_id = order.get("clob_order_id")
+                            else:
+                                continue
                         elif (
                             proof
                             and proof.outcome == "missing"
@@ -4344,13 +4480,44 @@ class OMS:
                             and attempt_age_s >= v2cfg.V2_D0_XGB_GHOST_AUTO_MIN_AGE_S
                             and attempt_age_s <= v2cfg.V2_D0_XGB_GHOST_AUTO_MAX_AGE_S
                         ):
+                            fresh_proof = await _fresh_d0_xgb_hash_proof(order)
+                            if not fresh_proof:
+                                await asyncio.to_thread(
+                                    self._reset_d0_xgb_ghost_proof,
+                                    int(order["id"]),
+                                    order_hash,
+                                )
+                                stats["kept"] += 1
+                                continue
+                            if fresh_proof.outcome != "missing":
+                                if await _handle_non_missing_hash_proof(order, fresh_proof):
+                                    clob_order_id = order.get("clob_order_id")
+                                else:
+                                    stats["kept"] += 1
+                                    continue
+                                if not clob_order_id:
+                                    stats["kept"] += 1
+                                    continue
+
                             proof_count = await asyncio.to_thread(
                                 self._record_d0_xgb_ghost_proof,
                                 int(order["id"]),
+                                order_hash,
                                 utc_now_iso(now),
                                 max(5.0, float(v2cfg.V2_D0_XGB_REVAL_INTERVAL_S) / 2.0),
                             )
                             if proof_count >= v2cfg.V2_D0_XGB_GHOST_AUTO_REQUIRED_PROOFS:
+                                if self._get_recorded_cumulative_fill(int(order["id"])) > 0:
+                                    stats["kept"] += 1
+                                    continue
+                                final_proof = await _fresh_d0_xgb_hash_proof(order)
+                                if not final_proof:
+                                    stats["kept"] += 1
+                                    continue
+                                if final_proof.outcome != "missing":
+                                    await _handle_non_missing_hash_proof(order, final_proof)
+                                    stats["kept"] += 1
+                                    continue
                                 await _mark_d0_xgb_ghost_terminalized_and_count(
                                     order,
                                     v2cfg.V2_D0_XGB_GHOST_AUTO_TERMINAL_REASON,
@@ -4359,12 +4526,20 @@ class OMS:
                                 stats["kept"] += 1
                             continue
                         else:
+                            if proof:
+                                await _handle_non_missing_hash_proof(order, proof)
+                            elif order_hash:
+                                await asyncio.to_thread(
+                                    self._reset_d0_xgb_ghost_proof,
+                                    int(order["id"]),
+                                    order_hash,
+                                )
                             stats["kept"] += 1
                             continue
-                    elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
-                        await _cancel_and_count(order, "cancel_missing_clob_id")
-                        continue
-                    else:
+                    if not order_hash:
+                        if attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
+                            await _cancel_and_count(order, "cancel_missing_clob_id")
+                            continue
                         stats["kept"] += 1
                         continue
 

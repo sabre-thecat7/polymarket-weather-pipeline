@@ -37,6 +37,8 @@ uv run python -m scripts.health_check --post-restart
 uv run python -m scripts.validate_v2_execution --hours 24
 uv run python -m scripts.validate_v2_collectors --hours 48 --check
 uv run python -m scripts.post_restart_gate
+uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2
+uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20
 ```
 
 For CLOB V2 cutover restarts, also run the focused adapter smoke before considering live orders:
@@ -193,6 +195,7 @@ Use this only after the normal post-reset checks are green. Tiny-live caps are a
 After BUY and SELL proof are complete, keep live operations running unless a critical gate fails. Avoid restarting while unfilled GTC orders are open unless the intended action is to let startup reconciliation inspect and possibly cancel stale open orders.
 
 - D1 YES lotto balanced fill: after restart, confirm `order_reval_d1_yes_lotto` is running, `python -m scripts.report_d1_yes_lotto_metrics --mode live --hours 24 --json` returns the fill-quality fields, and CLOB open orders match active DB rows.
+- D0 XGB running max: after restart, confirm `python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2` exposes `confirmed_working_count`, `sent_without_clob_id_count`, `hash_only_working_count`, and ghost-blocked counts. Dry-run `python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20`; apply only as `--apply --limit 20` after review.
 
 Daily for the first three days after CLOB V2 cutover:
 

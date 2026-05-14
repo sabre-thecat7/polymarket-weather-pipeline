@@ -8,6 +8,7 @@ Use this workflow to answer three questions on a recurring basis:
 2. On resolved post-epoch data, does XGB beat OLS on the same keys?
 3. Does XGB add profitable new keys on top of the OLS baseline?
 4. Is the D-1 NO capped additive XGB live sleeve behaving within size, reject, and PF expectations?
+5. Is the approved exact-D0 XGB running-max live sleeve producing confirmed orders rather than hash-only blockers?
 
 ## Cadence And Next Run
 
@@ -17,6 +18,7 @@ Treat this as the living schedule for the XGB recurring loop. When a run is comp
 | --- | --- | --- | --- | --- | --- |
 | XGB shadow coverage + `ScopeErr` drift check | Daily | 2026-04-23 | 2026-04-24 | `python -m scripts.validate_v2_execution --hours 168` or dashboard `/api/ops-xgb-shadow` | Confirms D-0/D-1/D-2 shadow is present and catches fresh scope drift before economics are interpreted. |
 | XGB capped-live D-1 NO watch | Daily after rollout | 2026-04-29 | First post-restart cycle | `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.reconcile_live --fills`, and dashboard live orders/rejects | Confirms capped XGB D-1 NO is additive live, not oversized, not in `70-85c`, and reconciles cleanly against CLOB. |
+| Exact-D0 XGB running-max order health | Every 30 minutes during rollout, then daily | 2026-05-14 | Next D0 XGB cycle | `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2`; dry-run `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20` | Confirms live D0 XGB orders are confirmed on CLOB, not blocked by hash-only rows, stale source gates, duplicate blockers, or sent-without-CLOB ghosts. |
 | Fresh post-restart scope validation | Event-driven after every restart/reset | 2026-04-23 | Next service restart/reset | Fresh `v2_signal_blocks` slice plus `python -m scripts.health_check --post-restart`, `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.validate_v2_collectors --hours 48 --check`, and `python -m scripts.post_restart_gate` | Separates a real live-runtime regression from historical long-lookback residue. |
 | All-lead OLS vs XGB artifact refresh | Weekly | 2026-04-23 | 2026-04-30 | `python -m scripts.analyze_xgb_ols_definitive --min-market-date 2026-04-07 --leads D-0,D-1,D-2 --shadow-hours 168 --output-dir reports` | Refreshes the stamped artifact with the newest resolved sample and current shadow snapshot. |
 | Matched-key, additive-only, and Brier review | Weekly | 2026-04-23 | 2026-04-30 | Latest `reports/xgb_ols_post_epoch_*.md` artifact | Answers whether XGB beats OLS on the same keys, adds profitable new keys, or improves calibration enough to change governance. |
@@ -28,7 +30,8 @@ Treat this as the living schedule for the XGB recurring loop. When a run is comp
 2. Check `ScopeErr` first. `ScopeErr > 0` means non-D1 `xgb_disagree` rows are being logged as active blocks. Treat that as stale or mis-scoped runtime and restart V2 before using XGB coverage data for governance.
 3. Check `Coverage`, `missing_shadow_keys`, and `xgb_confirmed` / `xgb_disagree` counts by lead.
 4. For live D-1 NO, check XGB accepted/rejected counts, `xgb_live_pilot_disabled`, `live_no_70_85c_block`, and realized XGB notional against `V2_XGB_LIVE_SIZE_MULTIPLIER` / `V2_XGB_LIVE_MAX_SIZE_USD`.
-5. After a restart or scope fix, confirm with a short post-restart slice before escalating long-lookback `ScopeErr`. A 7-day or 24h window can retain historical pre-fix rows even when the fresh runtime is clean.
+5. For exact-D0 XGB running max, check `confirmed_working_count`, `sent_without_clob_id_count`, `hash_only_working_count`, `ghost_blocked_duplicate_count`, and `ghost_blocked_opposing_count` before interpreting PF.
+6. After a restart or scope fix, confirm with a short post-restart slice before escalating long-lookback `ScopeErr`. A 7-day or 24h window can retain historical pre-fix rows even when the fresh runtime is clean.
 
 ## Recurring Analysis Command
 
@@ -54,7 +57,7 @@ Use the existing governance thresholds for any routing decision:
 1. Segment-level conclusions: at least 6 resolved dates and 30 positions.
 2. City-level conclusions: at least 10 resolved dates and 20 trades.
 3. Kill or disable decisions: at least 10 resolved dates with `p < 0.05`.
-4. For XGB additive promotion, require both matched-key and additive-only evidence to be positive on decision-grade sample. Do not promote D-0 or D-2 on unresolved or thin XGB sample.
+4. For XGB additive promotion, require both matched-key and additive-only evidence to be positive on decision-grade sample. Do not promote D-2 on unresolved or thin XGB sample. Exact-D0 XGB running max is a separate approved live sleeve with its own order-health gate and PF review.
 
 ## Current Apr 23 Read
 
@@ -75,9 +78,17 @@ Source artifact: `reports/no_only_policy_replay_20260429_234246.md`
 1. Active live strategy is OLS-confirmed D-1 NO plus capped additive XGB D-1 NO.
 2. Active combined strategy cleared the go-live gate: 462 rows, 21 resolved dates, PF 1.67, ROI 15.7%.
 3. Standalone capped XGB D-1 NO sleeve was the highest PF live sleeve: 438 rows, 21 resolved dates, PF 1.88, ROI 18.1%.
-4. Keep D-0 and D-2 XGB in shadow until those leads have decision-grade resolved sample.
+4. Superseded for exact-D0 XGB running max by the May 14 live sleeve decision below. Keep D-2 XGB in shadow until it has decision-grade resolved sample.
 5. If XGB live behavior violates size, price-band, or reconcile expectations, disable additive XGB with `V2_XGB_LIVE_PILOT_ENABLED=false` and keep OLS-confirmed NO live as rollback.
+
+## Current May 14 D0 XGB Live Decision
+
+Source artifacts: `docs/superpowers/plans/2026-05-13-d0-xgb-running-max-live.md` and `docs/superpowers/plans/2026-05-14-d0-xgb-ghost-live-unblock.md`
+
+1. Exact-D0 XGB running max is approved for live YES/NO routing under its dedicated source freshness, exact lead, and order-health gates.
+2. D0 XGB order-health must be reviewed before PF: `working_count` is DB-working only; use confirmed working, sent-without-CLOB, hash-only, and ghost-blocked metrics.
+3. Manual ghost reconciliation must be bounded: dry-run first, then `--apply --limit 20` only after review.
 
 ## Previous Apr 23 Conclusion
 
-At the Apr 23 review, OLS remained primary and XGB stayed shadow. That conclusion is superseded for D-1 NO by the Apr 29 capped additive live decision above; it still applies to D-0 and D-2 until those leads have decision-grade resolved sample.
+At the Apr 23 review, OLS remained primary and XGB stayed shadow. That conclusion is superseded for D-1 NO by the Apr 29 capped additive live decision and for exact-D0 XGB running max by the May 14 live decision above; it still applies to D-2 until that lead has decision-grade resolved sample.

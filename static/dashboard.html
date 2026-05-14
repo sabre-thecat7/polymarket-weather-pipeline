@@ -349,6 +349,14 @@
                 <div id="d0-xgb-working" class="text-slate-100 font-mono text-base">0</div>
             </div>
             <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Filled</div>
+                <div id="d0-xgb-filled" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
+                <div class="text-slate-500">Rejected</div>
+                <div id="d0-xgb-rejected" class="text-slate-100 font-mono text-base">0</div>
+            </div>
+            <div class="p-2 rounded" style="background:#111827;">
                 <div class="text-slate-500">Hash-only</div>
                 <div id="d0-xgb-hash-only" class="text-slate-100 font-mono text-base">0</div>
             </div>
@@ -944,6 +952,8 @@
 
         document.getElementById('d0-xgb-orders').textContent = summary.order_count || 0;
         document.getElementById('d0-xgb-working').textContent = summary.working_count || 0;
+        document.getElementById('d0-xgb-filled').textContent = summary.filled_count || 0;
+        document.getElementById('d0-xgb-rejected').textContent = summary.rejected_count || 0;
         document.getElementById('d0-xgb-hash-only').textContent = summary.hash_only_working_count || 0;
         document.getElementById('d0-xgb-confirmed').textContent = summary.confirmed_working_count || 0;
         document.getElementById('d0-xgb-sent-no-clob').textContent = summary.sent_without_clob_id_count || 0;

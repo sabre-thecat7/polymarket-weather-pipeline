@@ -22,7 +22,7 @@ Current wallet analytics makes D-0 running max a first-class research input, not
 
 Treat wallet analytics as external evidence, a timing reference, and a benchmark. The D-0 research layer must decide whether a trade has enough weather evidence, executable yield, and remaining-day risk control without requiring wallet participation. A 98-99c wallet entry can confirm that the market eventually noticed the lock, but it may be too late to produce useful ROI. The plan should therefore make weather-first candidates primary, compare them against wallet behavior, and report whether the candidate was visible before 95c, 98c, and 99c.
 
-Immediate research implication: D-0 running max should be accounted for in the wallet intelligence report and replay before any D-0 strategy discussion. Wallet participation is a comparison field, not a trigger requirement. This does not change live policy; D-0 BUYs remain blocked.
+Immediate research implication: D-0 running max should be accounted for in the wallet intelligence report and replay before any D-0 strategy discussion. Wallet participation is a comparison field, not a trigger requirement. Original research-only D-0 BUYs remain blocked. Exception: the later approved exact-D0 XGB running-max live sleeve is governed separately by `docs/superpowers/plans/2026-05-13-d0-xgb-running-max-live.md` and the May 14 ghost-order unblock runbook.
 
 ## Source Tiers
 

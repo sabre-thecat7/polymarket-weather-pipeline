@@ -371,6 +371,8 @@ def test_static_dashboard_knows_d0_xgb_strategy():
     assert "d0_xgb_running_max" in html
     assert "/api/d0-xgb-running-max-metrics?hours=24" in html
     assert "d0-xgb-orders" in html
+    assert "d0-xgb-filled" in html
+    assert "d0-xgb-rejected" in html
     assert "d0-xgb-hash-only" in html
     assert "d0-xgb-confirmed" in html
     assert "d0-xgb-sent-no-clob" in html
@@ -378,6 +380,8 @@ def test_static_dashboard_knows_d0_xgb_strategy():
     assert "d0-xgb-opp-blocks" in html
     assert "d0-xgb-ghost-rate" in html
     assert "Hash-only" in html
+    assert "Filled" in html
+    assert "Rejected" in html
     assert "Confirmed" in html
     assert "Sent no CLOB" in html
     assert "Dup Blocks" in html
@@ -421,6 +425,8 @@ def test_static_dashboard_d0_xgb_updater_is_null_safe():
         const expected = {{
           'd0-xgb-orders': 0,
           'd0-xgb-working': 0,
+          'd0-xgb-filled': 0,
+          'd0-xgb-rejected': 0,
           'd0-xgb-hash-only': 0,
           'd0-xgb-confirmed': 0,
           'd0-xgb-sent-no-clob': 0,

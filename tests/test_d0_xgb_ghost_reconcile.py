@@ -302,6 +302,45 @@ async def test_reconcile_apply_rechecks_open_orders_before_missing_mutation(tmp_
 
 
 @pytest.mark.asyncio
+async def test_reconcile_apply_rechecks_hash_status_before_missing_mutation(tmp_path):
+    conn = _setup_db(tmp_path)
+    _insert_order(conn, order_hash="0xrace-get")
+
+    def order_appears_during_apply_recheck(order_hash):
+        if len(exchange.calls) == 2:
+            exchange.responses[order_hash] = {"orderID": "0xrace-get"}
+
+    exchange = FakeExchange(
+        {"0xrace-get": {"status": "not found"}},
+        open_orders=[],
+        on_get=order_appears_during_apply_recheck,
+    )
+
+    summary = await reconcile_ghost_orders(
+        conn,
+        exchange=exchange,
+        apply=True,
+        now=datetime(2026, 5, 14, 12, 0, tzinfo=timezone.utc),
+    )
+
+    row = conn.execute(
+        "SELECT status, clob_order_id, terminal_reason, updated_at FROM v2_orders"
+    ).fetchone()
+    assert exchange.calls == ["0xrace-get", "0xrace-get"]
+    assert summary["attached_clob_id"] == 1
+    assert summary["missing_on_clob"] == 0
+    assert summary["order_ids"] == []
+    assert summary["skipped_race"] == 1
+    assert summary["mutated"] == 1
+    assert dict(row) == {
+        "status": "acked",
+        "clob_order_id": "0xrace-get",
+        "terminal_reason": None,
+        "updated_at": "2026-05-14T12:00:00+00:00",
+    }
+
+
+@pytest.mark.asyncio
 async def test_reconcile_apply_ignores_incompatible_side_fingerprint(tmp_path):
     conn = _setup_db(tmp_path)
     _insert_order(
@@ -360,7 +399,7 @@ async def test_reconcile_apply_attaches_live_clob_id(tmp_path):
     row = conn.execute("SELECT status, clob_order_id, terminal_reason FROM v2_orders").fetchone()
     assert summary["attached_clob_id"] == 1
     assert summary["mutated"] == 1
-    assert row["status"] == "sent"
+    assert row["status"] == "acked"
     assert row["clob_order_id"] == "0xclob-live"
     assert row["terminal_reason"] is None
 
