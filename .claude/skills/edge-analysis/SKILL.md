@@ -1,11 +1,14 @@
 ---
 name: edge-analysis
-description: Backtest edge analysis, P&L calibration, model vs market comparison, V2 Strategy J performance, shadow filter review, TP optimization
+description: Backtest edge analysis, P&L calibration, model vs market comparison, D0 XGB live review, shadow filter review, TP optimization
 user-invocable: true
 ---
 
 Run a comprehensive edge analysis. This skill produces the definitive assessment of
 whether the system has real edge, where it comes from, and how to optimize it.
+
+Canonical operator reference: `docs/OPS_COMMANDS.md`. Prefer the commands there when
+this skill conflicts with older inline notes.
 
 ## CRITICAL RULES
 
@@ -25,17 +28,16 @@ If data is insufficient, report "INSUFFICIENT DATA — N resolved dates, need M"
 make recommendations. Premature conclusions on 2-3 days of data are worse than no conclusion.
 
 When running analysis, ALWAYS split and report:
-1. **Post-epoch only** (`market_date >= '2026-04-07'`): This is the ONLY reliable data for Strategy J.
+1. **Post-epoch only** (`market_date >= '2026-04-07'`): This is the ONLY reliable data for current V2 performance.
 2. **Pre-epoch reference** (`market_date < '2026-04-07'`): Different config (mixed OLS+XGB, different
    edge thresholds). Label clearly as "LEGACY — different strategy config, reference only."
 3. **Report resolved date count** prominently at the top of every analysis section.
 
-As of Apr 7, Strategy J has only 2 resolved dates (Apr 7-8). The Apr 13 go-live decision
-requires 6+ dates. Do NOT extrapolate from <6 dates.
-
-**Strategy J / current V2 posture**:
-- OLS primary for ALL 44 cities, D-0 + D-1 (no XGB in production yet)
-- XGB backtesting in progress (12/38 cities complete as of Apr 7)
+**Current V2 posture**:
+- D0 XGB running-max is live for exact `lead_hours == 0` and must be reviewed through `scripts.report_d0_xgb_running_max_metrics`.
+- D1 YES lotto is live with balanced fill behavior.
+- May 20 includes rollout and 5-share min-floor residue. Prefer May 21 or May 22 before drawing clean D0 XGB PF conclusions.
+- OLS and XGB both require sliced review by lead, side, tier, edge bucket, city, and source quality.
 - **Current TP posture**:
   - Live tracked TP sells are enabled only for INTL YES `yes_lotto` (4x / 15% / 75%) and `yes_edge_5_plus` (2x / 15% / 75%)
   - NO trailing TP is disabled across all segments
@@ -44,9 +46,8 @@ requires 6+ dates. Do NOT extrapolate from <6 dates.
   - Runtime TP audit path is `v2_tp_events` plus `python -m scripts.audit_yes_tp_sells --mode live`
 - SL disabled (validated — destroys value on binary markets)
 - CQR dropped (zero effect in backtest)
-- US D-0 killed (PF 0.48). INTL D-0 noon-gated only.
-- D-2 shadow only (signals not yet dispatched to OMS)
-- MM engine dry-run active (separate $2K bankroll, 44 cities)
+- Non-approved live D0 routing remains blocked outside the approved D0 XGB running-max sleeve.
+- MM engine dry-run active (separate bankroll, configured city set)
 
 **Bankroll**: $5,000 (config.BANKROLL), V2_COMPOUNDING=True
 
@@ -76,7 +77,7 @@ Legacy shadow data may still exist in v2_signals where `variant = 'xgb_cqr'`.
 
 This PF scenario table is legacy planning context. Do not use it for current TP routing or runtime TP audit decisions without recomputing it from the current Apr 20 posture and current reports.
 
-Track these scenarios on every `/edge-analysis` run. Compare actual vs expected.
+Do not track this table on current `/edge-analysis` runs unless the operator explicitly asks for archived Strategy J context.
 
 ```
 ┌──────────────────────────────┬──────┬──────────┬─────────────────────┐
@@ -118,9 +119,8 @@ from scipy.stats import mannwhitneyu, ttest_ind
 # Monitor threshold: p < 0.10 (directional)
 ```
 
-**Review gate**: Apr 20 (2 weeks of shadow data). Re-run stat tests.
-If p < 0.05 → implement the filter (convert shadow to block).
-If p > 0.10 → drop the filter (remove shadow logging).
+**Current review gate**: use `docs/OPS_COMMANDS.md` and the current recurring analytics reports.
+Do not use old calendar gates without recomputing the window and live configuration.
 
 ## Trailing TP Analysis
 
@@ -158,6 +158,19 @@ When reporting TP execution quality, include:
 - Filled vs unfilled live TP SELL orders from `v2_orders` / `v2_fills`
 
 ## Core Analysis (run every time)
+
+## Current Live D0 XGB Review
+
+Run these before making D0 XGB conclusions:
+
+```bash
+uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
+uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
+uv run python -m scripts.validate_v2_execution --hours 24
+```
+
+Use `scripts.agents.edge_analysis --json` as broad historical context only unless it has
+been updated to use current D0 XGB live tables.
 
 ### 1. Post-Seasonal Performance
 ```sql
@@ -231,7 +244,7 @@ From v2_orders + v2_positions (market_date >= '2026-04-06'):
 ## Recommendations
 
 Produce actionable recommendations:
-- Update Strategy J scenario PF table with actual data
+- Update current PF/action tables with actual data
 - Shadow filter promotion/demotion decisions
 - Cities to disable/add
 - TP activation rate validation (3x lotto target >90%)

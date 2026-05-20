@@ -6,6 +6,9 @@ user-invocable: true
 
 Run a health check on the V2 weather trading pipeline.
 
+Canonical operator reference: `docs/OPS_COMMANDS.md`. Prefer the commands there when
+this skill conflicts with older inline notes.
+
 ## DB Split Health
 
 0. **Verify split DBs exist and are being written to**:
@@ -134,7 +137,7 @@ Run a health check on the V2 weather trading pipeline.
 
 ## Collectors + API
 
-14. **Forecast cycle time**: `grep "forecast.*cycle complete" logs/v2_error.log | tail -3` — should be 50-80s with API key, 37/37 cities. If >200s, API key may not be loading.
+14. **Forecast cycle time**: `grep "forecast.*cycle complete" logs/v2_error.log | tail -3` — should be 50-80s with API key and the configured city count. If >200s, API key may not be loading.
 
 ## Credentials Health (added 2026-04-26)
 
@@ -172,12 +175,12 @@ Then restart scheduler: `launchctl stop com.polymarket.weather` (KeepAlive resta
 
 15b. **API key active (legacy check)**: `python -c "from config import OPEN_METEO_API_KEY, OPEN_METEO_BASE; print(f'Key loaded: {bool(OPEN_METEO_API_KEY)}'); print(f'URL: {OPEN_METEO_BASE}')"` — should show `customer-api.open-meteo.com`.
 16. **429 errors**: `grep -c "HTTP 429" logs/v2_error.log` — should be 0 with Professional API key.
-17. **All collectors**: `grep "cycle complete" logs/v2_error.log | tail -5` — forecast (37/37), station (37/37), ensemble, market should all show recent completions.
+17. **All collectors**: `grep "cycle complete" logs/v2_error.log | tail -5` — forecast, station, ensemble, and market should all show recent completions against the configured city count.
 
 ## Station Obs + METAR
 
 18. **METAR batch health**: `grep "METAR batch" logs/v2_error.log | tail -3` — should NOT show errors. If "METAR batch fetch failed", check traceback.
-19. **METAR data freshness**: Check all 37 cities have recent METAR:
+19. **METAR data freshness**: Check configured cities with METAR coverage have recent observations:
     ```python
     python -c "
     from db_router import get_conn
@@ -199,7 +202,7 @@ Then restart scheduler: `launchctl stop com.polymarket.weather` (KeepAlive resta
         print(f'Stale METAR ({len(stale)} cities):')
         for s in stale: print(f'  {s}')
     else:
-        print('METAR: all 37 cities fresh (<2h)')
+        print('METAR: all configured METAR cities fresh (<2h)')
     "
     ```
 20. **Obs data sources per city**: Verify all sources flowing:
@@ -211,7 +214,7 @@ Then restart scheduler: `launchctl stop com.polymarket.weather` (KeepAlive resta
     for s, c in sources: print(f'  {s}: {c} obs')
     "
     ```
-    Expected: `metar` (all 37 cities), `iem` (US), `nws` (US), `current` (INTL), `open_meteo` (INTL).
+    Expected: `metar` for configured airport-backed cities, `iem` (US), `nws` (US), `current` (INTL), `open_meteo` (INTL).
 21. **Running max freshness**: `redis-cli HGETALL pm:obs:Istanbul` and `redis-cli HGETALL "pm:obs:Mexico City"` — `latest_time` should be within 60 min. `max_so_far` should be reasonable temp for the city.
 
 ## V1 Scheduler (minimal — collectors disabled)
