@@ -26,6 +26,8 @@
 | V3 Phase 0 contract freeze | `docs/V3_PHASE0_CONTRACT_FREEZE.md` |
 | V3 Phase 1 implementation plan | `docs/superpowers/plans/2026-04-30-v3-phase1-skeleton-core-types.md` |
 | Wallet intelligence sidecar | `docs/STORIES.md` Stories WI-1/WI-2 and `scripts/sync_wallet_intelligence.py` |
+| Recurring analytics catalog | `docs/RECURRING_ANALYTICS.md` |
+| Script/report cleanup policy | `docs/SCRIPT_REPORT_CLEANUP.md` |
 | Active implementation log | `docs/STORIES.md` |
 
 ---
@@ -47,6 +49,8 @@
 ---
 
 ## Operating Watch List
+
+Primary recurring analytics commands and report locations now live in `docs/RECURRING_ANALYTICS.md`. Keep this watch list focused on active rollout exceptions and escalation notes.
 
 | Cadence | Check | Source |
 |---|---|---|
@@ -221,8 +225,10 @@ This is the live D-0 XGB running-max sleeve. The live gate is exact `lead_hours 
 - Record PF, ROI, PnL, order count, fill count, reject count, cancel count, and working count.
 - Record exact-D0 violations, replacement count, missing lineage count, and model variant counts.
 - Record order-health blockers: `hash_only_working_count`, `sent_without_clob_id_count`, `ghost_blocked_duplicate_count`, `ghost_blocked_opposing_count`, and `db_clob_id_working_count`.
+- Record `below_min_shares_count`, `open_meteo_block_count`, `accepted_open_meteo_live_d0_xgb_count`, `accepted_edge_5_10_live_d0_xgb_count`, `accepted_policy_violation_count`, and reject reasons grouped by source, edge bucket, and side.
 - Break down by side, price tier, edge bucket, city, source freshness, and execution stage.
-- Green: no order-health blockers, overall PF >= 1.5, NO PF >= 2.0, YES PF >= 1.2.
+- Treat `5-10%` live blocks and Open-Meteo live blocks as expected policy rejects unless a qualifying row bypasses the new gates.
+- Green: no order-health blockers, overall PF >= 1.5, NO PF >= 2.0, YES PF >= 1.2, zero accepted Open-Meteo live D0 XGB BUYs, and zero accepted D0 XGB `5-10%` absolute-edge BUYs.
 - Yellow: no order-health blockers, overall PF 1.1-1.5 or sparse fill count.
 - Red: any order-health blocker persists for two checks, `db_clob_id_working_count == 0` while new D0 XGB signals are firing, overall PF < 1.1, stale-source rejects spike, or retained edge at fill is below floor.
 

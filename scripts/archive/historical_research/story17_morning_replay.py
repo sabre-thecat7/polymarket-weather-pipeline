@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
-import os
 import sqlite3
 import sys
 import tempfile
@@ -25,12 +24,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import config as app_config
-from models.signals import _short_label
-from v2 import config as v2cfg
-from v2.signal_engine import SignalEngine
+import config as app_config  # noqa: E402
+from models.signals import _short_label  # noqa: E402
+from v2 import config as v2cfg  # noqa: E402
+from v2.signal_engine import SignalEngine  # noqa: E402
 
 
 @dataclass

@@ -130,7 +130,7 @@ async def test_d0_xgb_live_order_revalidates_with_xgb_and_reposts(tmp_path, monk
                     "side": "NO",
                     "price": 0.25,
                     "size_usd": 75.0,
-                    "edge": -0.08,
+                    "edge": -0.10,
                     "signal_source": "xgb",
                     "variant": "xgb_base",
                     "lead_hours": 0,

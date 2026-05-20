@@ -13,12 +13,17 @@ from __future__ import annotations
 import argparse
 import csv
 import statistics
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import config
-from models.bayesian_temp import BayesianTempModel
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import config  # noqa: E402
+from models.bayesian_temp import BayesianTempModel  # noqa: E402
 
 CANONICAL_LEADS = [0, 24, 48, 72]
 
