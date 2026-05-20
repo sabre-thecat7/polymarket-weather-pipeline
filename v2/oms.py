@@ -471,7 +471,13 @@ class OMS:
             capped *= v2cfg.V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER
         return round(capped, 2)
 
-    def _apply_d0_xgb_live_min_post_notional(self, signal: dict, size: float) -> float:
+    def _apply_d0_xgb_live_min_post_notional(
+        self,
+        signal: dict,
+        size: float,
+        *,
+        max_size_usd: float | None = None,
+    ) -> float:
         """Keep D0 XGB live posts above the CLOB marketable BUY notional floor."""
         if self.mode != "live":
             return size
@@ -483,7 +489,51 @@ class OMS:
         size = float(size or 0.0)
         if size <= 0:
             return round(size, 2)
-        return round(max(size, v2cfg.V2_D0_XGB_MIN_POST_NOTIONAL_USD), 2)
+        required_size = float(v2cfg.V2_D0_XGB_MIN_POST_NOTIONAL_USD)
+        if max_size_usd is not None and required_size > round(float(max_size_usd), 2):
+            return round(size, 2)
+        return round(max(size, required_size), 2)
+
+    def _d0_xgb_live_config_size_cap(self, signal: dict) -> float | None:
+        """Return the configured per-order cap for a D0 XGB live BUY signal."""
+        if not self._is_d0_xgb_running_max_signal(signal):
+            return None
+        side = str(signal.get("side") or "").upper()
+        tier = self._d0_xgb_price_tier(signal)
+        if side == "NO":
+            return float(v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD)
+        if tier == "lotto":
+            return float(v2cfg.V2_D0_XGB_YES_LOTTO_MAX_SIZE_USD)
+        if tier == "core":
+            return float(v2cfg.V2_D0_XGB_YES_CORE_MAX_SIZE_USD)
+        return float(v2cfg.V2_D0_XGB_YES_EXPENSIVE_MAX_SIZE_USD)
+
+    def _apply_d0_xgb_live_min_shares(
+        self,
+        signal: dict,
+        *,
+        size: float,
+        rounded_price: float,
+        min_order_shares: float,
+        max_size_usd: float | None = None,
+    ) -> float:
+        """Top up qualifying D0 XGB live BUYs to the configured CLOB share floor."""
+        if self.mode != "live":
+            return size
+        if str(signal.get("order_action", "BUY") or "BUY").upper() != "BUY":
+            return size
+        if not self._is_d0_xgb_running_max_signal(signal):
+            return size
+        if rounded_price <= 0:
+            return size
+
+        required_shares = max(float(min_order_shares or 0.0), v2cfg.V2_D0_XGB_MIN_ORDER_SHARES)
+        required_size = round(required_shares * rounded_price, 2)
+        if required_size <= 0:
+            return round(float(size or 0.0), 2)
+        if max_size_usd is not None and required_size > round(float(max_size_usd), 2):
+            return round(float(size or 0.0), 2)
+        return round(max(float(size or 0.0), required_size), 2)
 
     def _is_d1_yes_lotto_signal(self, signal: dict) -> bool:
         """Return True when a signal is eligible for the D1 YES lotto sleeve."""
@@ -1619,6 +1669,11 @@ class OMS:
         max_position = effective_bankroll(mode=self.mode) * 0.08
         if size > max_position:
             size = round(max_position, 2)
+        d0_xgb_hard_size_cap = None
+        if self.mode == "live" and self._is_d0_xgb_running_max_signal(signal):
+            configured_cap = self._d0_xgb_live_config_size_cap(signal)
+            if configured_cap is not None:
+                d0_xgb_hard_size_cap = round(min(float(configured_cap), float(max_position)), 2)
 
         # Pre-trade risk gate
         if self.risk_gate is not None:
@@ -1649,9 +1704,19 @@ class OMS:
                 return None
 
             # Apply size adjustment from risk gate (e.g., spread sizing)
+            size_before_risk_mult = size
             size = round(size * size_mult, 2)
+            if d0_xgb_hard_size_cap is not None and size_mult < 1:
+                d0_xgb_hard_size_cap = round(
+                    min(float(d0_xgb_hard_size_cap), float(size_before_risk_mult) * size_mult),
+                    2,
+                )
 
-        size = self._apply_d0_xgb_live_min_post_notional(signal, size)
+        size = self._apply_d0_xgb_live_min_post_notional(
+            signal,
+            size,
+            max_size_usd=d0_xgb_hard_size_cap,
+        )
 
         min_order_shares = self._resolve_min_order_shares(signal)
         rounded_price, shares, min_size_usd = self._calculate_order_size_metrics(
@@ -1659,6 +1724,20 @@ class OMS:
             size,
             min_order_shares,
         )
+        topped_size = self._apply_d0_xgb_live_min_shares(
+            signal,
+            size=size,
+            rounded_price=rounded_price,
+            min_order_shares=min_order_shares,
+            max_size_usd=d0_xgb_hard_size_cap,
+        )
+        if topped_size != size:
+            size = topped_size
+            rounded_price, shares, min_size_usd = self._calculate_order_size_metrics(
+                entry_price,
+                size,
+                min_order_shares,
+            )
 
         execution_algo = None
         if self._is_no_empty_book_passive_candidate(signal):

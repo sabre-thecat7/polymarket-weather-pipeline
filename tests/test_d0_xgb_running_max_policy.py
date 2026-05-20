@@ -37,7 +37,7 @@ def reject_reason(**overrides):
         "lead_hours": 0,
         "side": "YES",
         "price": 0.20,
-        "edge": 0.08,
+        "edge": 0.10,
         "signal_source": "xgb",
         "variant": "xgb_base",
         "observed_max_source": "metar",
@@ -47,13 +47,13 @@ def reject_reason(**overrides):
     return v2cfg.live_d0_xgb_reject_reason(**params)
 
 
-def test_d0_xgb_accepts_yes_core_five_to_fifteen_percent_edge():
-    assert reject_reason(side="YES", price=0.20, edge=0.05) is None
+def test_d0_xgb_accepts_yes_core_ten_to_fifteen_percent_edge():
+    assert reject_reason(side="YES", price=0.20, edge=0.10) is None
     assert reject_reason(side="YES", price=0.20, edge=0.149) is None
 
 
-def test_d0_xgb_accepts_yes_lotto_below_fifteen_percent_edge():
-    assert reject_reason(side="YES", price=0.08, edge=0.05) is None
+def test_d0_xgb_accepts_yes_lotto_ten_to_fifteen_percent_edge():
+    assert reject_reason(side="YES", price=0.08, edge=0.10) is None
     assert reject_reason(side="YES", price=0.08, edge=0.149) is None
 
 
@@ -64,10 +64,45 @@ def test_d0_xgb_blocks_yes_lotto_fifteen_percent_plus_edge():
     )
 
 
-def test_d0_xgb_accepts_no_all_tiers_at_five_percent_edge():
-    assert reject_reason(side="NO", price=0.08, edge=-0.05) is None
-    assert reject_reason(side="NO", price=0.25, edge=-0.05) is None
-    assert reject_reason(side="NO", price=0.75, edge=-0.05) is None
+def test_d0_xgb_accepts_no_all_tiers_at_ten_percent_edge():
+    assert reject_reason(side="NO", price=0.08, edge=-0.10) is None
+    assert reject_reason(side="NO", price=0.25, edge=-0.10) is None
+    assert reject_reason(side="NO", price=0.75, edge=-0.10) is None
+
+
+def test_d0_xgb_blocks_open_meteo_live_source_by_default(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_BLOCK_OPEN_METEO_LIVE", True)
+
+    assert (
+        reject_reason(observed_max_source="open_meteo_proxy", observed_max_age_min=10)
+        == v2cfg.V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="open_meteo", observed_max_age_min=10)
+        == v2cfg.V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
+    )
+
+
+def test_d0_xgb_can_keep_open_meteo_shadow_quality_when_live_block_disabled(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_BLOCK_OPEN_METEO_LIVE", False)
+
+    assert v2cfg.d0_xgb_source_quality("open_meteo_proxy", 10) == "reduced"
+    assert reject_reason(observed_max_source="open_meteo_proxy", observed_max_age_min=10) is None
+
+
+def test_d0_xgb_blocks_five_to_ten_percent_edge_live_by_default(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_BLOCK_EDGE_5_TO_10_LIVE", True)
+
+    assert (
+        reject_reason(side="YES", price=0.20, edge=0.05)
+        == v2cfg.V2_D0_XGB_EDGE_5_TO_10_REJECT_REASON
+    )
+    assert (
+        reject_reason(side="NO", price=0.75, edge=-0.099)
+        == v2cfg.V2_D0_XGB_EDGE_5_TO_10_REJECT_REASON
+    )
+    assert reject_reason(side="YES", price=0.20, edge=0.10) is None
+    assert reject_reason(side="NO", price=0.75, edge=-0.10) is None
 
 
 def test_d0_xgb_accepts_only_exact_lead_zero():
@@ -206,7 +241,7 @@ def d0_signal(**overrides):
         "side": "NO",
         "price": 0.25,
         "size_usd": 500.0,
-        "edge": -0.08,
+        "edge": -0.10,
         "signal_source": "xgb",
         "variant": "xgb_base",
         "lead_hours": 0,
@@ -239,8 +274,8 @@ def test_oms_live_policy_allows_d0_xgb_yes_and_no():
     from v2.oms import OMS
 
     oms = OMS(mode="live")
-    assert oms._live_buy_policy_reject_reason(d0_signal(side="NO", edge=-0.08)) is None
-    assert oms._live_buy_policy_reject_reason(d0_signal(side="YES", price=0.20, edge=0.08)) is None
+    assert oms._live_buy_policy_reject_reason(d0_signal(side="NO", edge=-0.10)) is None
+    assert oms._live_buy_policy_reject_reason(d0_signal(side="YES", price=0.20, edge=0.10)) is None
 
 
 def test_oms_live_policy_keeps_d0_xgb_specific_reject_reasons():
@@ -295,9 +330,10 @@ def test_oms_applies_d0_xgb_no_size_cap():
     ) == pytest.approx(v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD)
 
 
-def test_oms_applies_d0_xgb_proxy_source_size_downgrade():
+def test_oms_applies_d0_xgb_proxy_source_size_downgrade_when_open_meteo_block_disabled(monkeypatch):
     from v2.oms import OMS
 
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_BLOCK_OPEN_METEO_LIVE", False)
     oms = OMS(mode="live")
     size = oms._apply_d0_xgb_live_sizing_controls(
         d0_signal(side="NO", observed_max_source="open_meteo_proxy"),
@@ -312,7 +348,7 @@ def test_oms_applies_d0_xgb_min_post_notional_after_risk_sizing():
     from v2.oms import OMS
 
     oms = OMS(mode="live")
-    signal = d0_signal(side="YES", price=0.03, edge=0.08)
+    signal = d0_signal(side="YES", price=0.03, edge=0.10)
 
     size = oms._apply_d0_xgb_live_min_post_notional(signal, 1.0)
 
@@ -329,6 +365,86 @@ def test_oms_d0_xgb_min_post_notional_leaves_larger_size_unchanged():
     size = oms._apply_d0_xgb_live_min_post_notional(d0_signal(side="NO"), 10.0)
 
     assert size == pytest.approx(10.0)
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_live_order_tops_up_to_five_shares_before_below_min_reject(monkeypatch):
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_MIN_ORDER_SHARES", 5.0)
+    oms = OMS(exchange=MagicMock(), mode="live")
+
+    with (
+        patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+        patch.object(oms, "_is_duplicate", return_value=False),
+        patch.object(oms, "_d0_xgb_budget_reject_reason", return_value=None),
+        patch.object(oms, "_insert_order", return_value=4242) as mock_insert,
+        patch.object(
+            oms,
+            "_read_book_depth",
+            new_callable=AsyncMock,
+            return_value={"ask_depth": 0, "bid_depth": 0},
+        ),
+        patch.object(oms, "_place_live_order", new_callable=AsyncMock),
+    ):
+        order = await oms.on_signal(d0_signal(side="NO", price=0.60, edge=-0.10, size_usd=1.20))
+
+    assert order is not None
+    inserted = mock_insert.call_args.args[0]
+    assert inserted.get("reject_reason") is None
+    assert inserted["size_usd"] == pytest.approx(3.0)
+    assert inserted["shares"] == pytest.approx(5.0)
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_min_share_top_up_still_respects_budget_caps(monkeypatch):
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_MIN_ORDER_SHARES", 5.0)
+    oms = OMS(exchange=MagicMock(), mode="live")
+
+    def budget_reject(signal, next_size_usd):
+        assert next_size_usd == pytest.approx(3.0)
+        return v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+
+    with (
+        patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+        patch.object(oms, "_is_duplicate", return_value=False),
+        patch.object(oms, "_d0_xgb_budget_reject_reason", side_effect=budget_reject),
+        patch.object(oms, "_insert_order", return_value=4243) as mock_insert,
+    ):
+        result = await oms.on_signal(d0_signal(side="NO", price=0.60, edge=-0.10, size_usd=1.20))
+
+    assert result is None
+    inserted = mock_insert.call_args.args[0]
+    assert inserted["reject_reason"] == v2cfg.V2_D0_XGB_BUDGET_REJECT_REASON
+    assert inserted["size_usd"] == pytest.approx(3.0)
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_min_share_top_up_does_not_bypass_risk_size_cap(monkeypatch):
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_MIN_ORDER_SHARES", 5.0)
+    risk_gate = MagicMock()
+    risk_gate.check.return_value = (True, None, 0.4)
+    oms = OMS(exchange=MagicMock(), mode="live", risk_gate=risk_gate)
+
+    with (
+        patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+        patch.object(oms, "_is_duplicate", return_value=False),
+        patch.object(oms, "_insert_order", return_value=4244) as mock_insert,
+    ):
+        result = await oms.on_signal(d0_signal(side="NO", price=0.60, edge=-0.10, size_usd=5.0))
+
+    assert result is None
+    inserted = mock_insert.call_args.args[0]
+    assert inserted["reject_reason"] == "below_min_shares"
+    assert inserted["size_usd"] == pytest.approx(2.0)
+    assert inserted["shares"] == pytest.approx(2.0 / 0.60)
 
 
 def test_oms_tags_live_d0_xgb_order_for_dashboard(monkeypatch):
@@ -444,7 +560,7 @@ def test_d0_xgb_budget_rejects_when_yes_city_side_cap_used(monkeypatch):
     )
 
     assert (
-        oms._d0_xgb_budget_reject_reason(d0_signal(side="YES", price=0.20, edge=0.08), 10.0)
+        oms._d0_xgb_budget_reject_reason(d0_signal(side="YES", price=0.20, edge=0.10), 10.0)
         == v2cfg.V2_D0_XGB_CITY_BUDGET_REJECT_REASON
     )
 
@@ -872,7 +988,7 @@ def test_insert_order_persists_replacement_lineage(tmp_path):
                 "price": 0.27,
                 "size_usd": 25.0,
                 "shares": 92.59,
-                "edge": -0.08,
+                "edge": -0.10,
                 "signal_source": "xgb",
                 "status": OrderState.NEW.value,
                 "condition_id": "cond",
@@ -927,7 +1043,7 @@ def test_insert_order_defaults_root_signal_id_from_signal_id(tmp_path):
                 "price": 0.27,
                 "size_usd": 25.0,
                 "shares": 92.59,
-                "edge": -0.08,
+                "edge": -0.10,
                 "signal_source": "xgb",
                 "status": OrderState.NEW.value,
                 "condition_id": "cond",
@@ -1447,7 +1563,7 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "signal_source": "xgb",
         "variant": "xgb_base",
         "signal_id": 9002,
@@ -1466,7 +1582,7 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
 
     replacement = oms._build_d0_xgb_replacement_signal(
         order=order,
-        current_edge=-0.08,
+        current_edge=-0.10,
         model_prob=0.25,
         next_price=0.27,
         remaining_usd=25.0,
@@ -1504,7 +1620,7 @@ async def test_d0_xgb_revalidation_cancels_non_exact_d0_open_order(monkeypatch):
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": "clob-1",
         "status": "acked",
         "created_at": old,
@@ -1558,7 +1674,7 @@ async def test_d0_xgb_revalidation_cancels_old_sent_hash_without_clob_id(monkeyp
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": None,
         "order_hash": "0xhash",
         "status": "sent",
@@ -1609,7 +1725,7 @@ async def test_d0_xgb_revalidation_keeps_hash_row_when_hash_cancel_fails(monkeyp
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": None,
         "order_hash": "0xhash",
         "status": "sent",
@@ -2431,7 +2547,7 @@ async def test_d0_xgb_revalidation_cancels_when_market_date_is_not_local_today(m
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": "clob-1",
         "status": "acked",
         "created_at": old,
@@ -2477,7 +2593,7 @@ async def test_d0_xgb_revalidation_recovers_hash_before_local_date_cancel(monkey
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": None,
         "order_hash": "0xhash",
         "status": "sent",
@@ -2530,7 +2646,7 @@ async def test_d0_xgb_revalidation_attach_clob_id_falls_through_to_local_date_ca
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": None,
         "order_hash": "0xhash",
         "status": "sent",
@@ -2585,7 +2701,7 @@ async def test_d0_xgb_revalidation_reposts_no_before_final_cross(monkeypatch):
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": "clob-1",
         "status": "acked",
         "created_at": old,
@@ -2656,7 +2772,7 @@ async def test_d0_xgb_revalidation_keeps_when_clob_status_unavailable(monkeypatc
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": "clob-1",
         "status": "acked",
         "created_at": old,
@@ -2706,7 +2822,7 @@ async def test_d0_xgb_revalidation_crosses_after_attempt_age(monkeypatch):
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": "clob-1",
         "status": "acked",
         "created_at": old,
@@ -2772,7 +2888,7 @@ async def test_d0_xgb_revalidation_fails_closed_without_current_edge_context(mon
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": "clob-1",
         "status": "acked",
         "created_at": old,
@@ -2822,7 +2938,7 @@ async def test_d0_xgb_revalidation_fails_closed_without_running_max_source(monke
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": "clob-1",
         "status": "acked",
         "created_at": old,
@@ -2874,7 +2990,7 @@ async def test_d0_xgb_revalidation_cancels_old_order_when_replacement_rejected(m
         "bucket": "70-71",
         "side": "NO",
         "price": 0.25,
-        "edge": -0.08,
+        "edge": -0.10,
         "clob_order_id": "clob-1",
         "status": "acked",
         "created_at": old,
@@ -2955,7 +3071,7 @@ async def test_d0_xgb_live_signal_then_revalidation_reposts_replacement(monkeypa
         patch.object(oms, "_read_book_depth", side_effect=depth),
         patch.object(oms, "_place_live_order", new_callable=AsyncMock),
     ):
-        initial = await oms.on_signal(d0_signal(side="NO", edge=-0.08, size_usd=500.0))
+        initial = await oms.on_signal(d0_signal(side="NO", edge=-0.10, size_usd=500.0))
 
     assert initial is not None
     assert inserted[0]["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME

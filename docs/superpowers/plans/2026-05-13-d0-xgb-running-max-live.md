@@ -40,6 +40,10 @@ Expected measurement targets:
 
 D0 XGB signals can be live while fills are blocked if hash-only `sent` rows lack `clob_order_id` and are absent from CLOB. Treat `working_count` as DB-working only. Use `db_clob_id_working_count`, `sent_without_clob_id_count`, `hash_only_working_count`, `ghost_blocked_duplicate_count`, `ghost_blocked_opposing_count`, and the ghost reconciler before judging live order health or live PF.
 
+### 2026-05-20 PF-Max Hardening
+
+Live routing now blocks Open-Meteo proxy sources and `5-10%` absolute-edge entries until recurring analytics show decision-grade positive PF. Qualifying live D0 XGB BUYs are topped up to at least 5 shares after policy/risk gates pass and before budget caps are checked.
+
 Rollout red checks:
 
 - `sent_without_clob_id_count > 0` for two consecutive 30-minute checks.
@@ -1620,7 +1624,7 @@ Skip the commit if the worktree is clean.
 | Live eligibility | XGB D-0 YES and NO can pass, OLS cannot pass |
 | Main exclusion | XGB D-0 YES lotto `edge >= 15%` is blocked |
 | City coverage | All cities can pass if source quality is fresh |
-| Source downgrade | Open-Meteo proxy gets reduced size, stale/missing source blocks |
+| Source quality | Open-Meteo proxy is blocked live, stale/missing source blocks |
 | Budget | Total D0 XGB cap `$2,500`, NO `$1,750`, YES `$750` |
 | Order style | Initial and replacement orders are limit orders |
 | Final cross | Marketable limit only, with retained edge floor |

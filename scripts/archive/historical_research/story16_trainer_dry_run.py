@@ -11,7 +11,6 @@ import argparse
 import asyncio
 import csv
 import json
-import os
 import sys
 import time
 from collections import Counter
@@ -19,12 +18,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import config as app_config
-from models.bayesian_temp import BayesianTempModel
-from v2 import config as v2cfg
-from v2.model_trainer import train_city
+import config as app_config  # noqa: E402
+from models.bayesian_temp import BayesianTempModel  # noqa: E402
+from v2 import config as v2cfg  # noqa: E402
+from v2.model_trainer import train_city  # noqa: E402
 
 
 @dataclass

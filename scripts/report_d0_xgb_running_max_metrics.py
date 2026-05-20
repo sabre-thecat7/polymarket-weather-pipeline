@@ -18,6 +18,7 @@ from v2 import config as v2cfg  # noqa: E402
 
 WORKING_STATUSES = frozenset({"new", "sent", "acked", "partial"})
 TERMINAL_POSITION_STATUSES = frozenset({"closed", "resolved", "settled"})
+OPEN_METEO_SOURCES = frozenset({"open_meteo", "open_meteo_proxy"})
 
 
 def _row_dict(row) -> dict[str, Any]:
@@ -95,6 +96,14 @@ def _reason(row: dict[str, Any]) -> str:
     return str(row.get("terminal_reason") or row.get("reject_reason") or "").lower()
 
 
+def _accepted_by_policy(row: dict[str, Any]) -> bool:
+    return _status(row) != "rejected"
+
+
+def _is_open_meteo_source(row: dict[str, Any]) -> bool:
+    return str(row.get("observed_max_source") or "").strip().lower() in OPEN_METEO_SOURCES
+
+
 def _order_key(row: dict[str, Any], *, include_side: bool = True) -> tuple[str, ...]:
     parts = [
         str(row.get("city") or ""),
@@ -128,6 +137,22 @@ def _edge_bucket(edge: Any) -> str:
     if value < 0.15:
         return "10-15%"
     return "15%+"
+
+
+def _pf_summary(rows: list[dict[str, Any]]) -> dict[str, float | int | None]:
+    gross_profit = round(sum(max(0.0, _safe_float(row.get("realized_pnl"))) for row in rows), 2)
+    gross_loss = round(
+        abs(sum(min(0.0, _safe_float(row.get("realized_pnl"))) for row in rows)),
+        2,
+    )
+    pf = None if gross_loss == 0.0 else round(gross_profit / gross_loss, 3)
+    return {
+        "count": len(rows),
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "pf": pf,
+        "pnl": round(sum(_safe_float(row.get("realized_pnl")) for row in rows), 2),
+    }
 
 
 def _fetch_position_pnl(
@@ -323,6 +348,38 @@ def build_report_from_conn(
         idx = min(len(source_ages) - 1, int((len(source_ages) - 1) * 0.95 + 0.999999))
         source_age_p95 = round(source_ages[idx], 1)
 
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        key = "|".join(
+            [
+                str(row.get("side") or "unknown").upper(),
+                _edge_bucket(row.get("edge")),
+                _price_tier(row.get("price")),
+                str(row.get("observed_max_source") or "unknown"),
+            ]
+        )
+        grouped[key].append(row)
+    pf_by_side_edge_tier_source = {
+        key: _pf_summary(group_rows) for key, group_rows in sorted(grouped.items())
+    }
+    reject_reason_counts = Counter(
+        str(row.get("reject_reason") or row.get("terminal_reason") or "unknown")
+        for row in rows
+        if _status(row) == "rejected"
+    )
+    accepted_open_meteo_count = sum(
+        1 for row in rows if _accepted_by_policy(row) and _is_open_meteo_source(row)
+    )
+    accepted_edge_5_10_count = sum(
+        1 for row in rows if _accepted_by_policy(row) and _edge_bucket(row.get("edge")) == "5-10%"
+    )
+    accepted_policy_violation_count = sum(
+        1
+        for row in rows
+        if _accepted_by_policy(row)
+        and (_is_open_meteo_source(row) or _edge_bucket(row.get("edge")) == "5-10%")
+    )
+
     window_working_count = sum(status_counts.get(s, 0) for s in WORKING_STATUSES)
     working_count = len(active_working_rows)
     summary = {
@@ -366,6 +423,20 @@ def build_report_from_conn(
         "source_age_p95_min": source_age_p95,
         "stale_source_count": source_quality_counts.get("blocked", 0),
         "terminal_reason_counts": dict(terminal_counts),
+        "reject_reason_counts": dict(reject_reason_counts),
+        "below_min_shares_count": reject_reason_counts.get("below_min_shares", 0),
+        "open_meteo_block_count": reject_reason_counts.get(
+            getattr(
+                v2cfg,
+                "V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON",
+                "d0_xgb_open_meteo_live_block",
+            ),
+            0,
+        ),
+        "accepted_open_meteo_live_d0_xgb_count": accepted_open_meteo_count,
+        "accepted_edge_5_10_live_d0_xgb_count": accepted_edge_5_10_count,
+        "accepted_policy_violation_count": accepted_policy_violation_count,
+        "pf_by_side_edge_tier_source": pf_by_side_edge_tier_source,
         "pnl_by_side": {side: round(pnl, 2) for side, pnl in pnl_by_side.items()},
     }
     return {
@@ -375,18 +446,27 @@ def build_report_from_conn(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Report D0 XGB running-max metrics.")
     parser.add_argument("--mode", default="live", choices=["live", "dry"])
     parser.add_argument("--hours", type=int, default=24)
-    args = parser.parse_args()
+    parser.add_argument("--output", default=None)
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    args = parser.parse_args(argv)
     conn = get_conn("trading")
     try:
         report = build_report_from_conn(conn, mode=args.mode, hours=args.hours)
     finally:
         conn.close()
-    print(json.dumps(report, indent=2, sort_keys=True, default=str))
+    text = json.dumps(report, indent=2, sort_keys=True, default=str)
+    if args.output:
+        output_path = Path(args.output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(text, encoding="utf-8")
+    else:
+        print(text)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

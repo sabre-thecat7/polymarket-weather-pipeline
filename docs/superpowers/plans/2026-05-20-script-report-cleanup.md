@@ -505,3 +505,11 @@ git status --short
 
 Expected: only intended docs, tests, inventory script, archive moves, and report moves are present.
 
+## Implementation Closeout
+
+Implemented in `feat/d0-xgb-recurring-cleanup-20260520`.
+
+- Added reusable script/report inventory classification.
+- Archived historical Story 15, Story 16, and Story 17 scripts under `scripts/archive/historical_research/` and preserved direct script runnability.
+- Archived tracked Story 21 candidate-vs-published report artifacts under `reports/archive/story21_candidate_vs_published/`.
+- Updated active docs so canonical recurring/live scripts stay in stable paths.

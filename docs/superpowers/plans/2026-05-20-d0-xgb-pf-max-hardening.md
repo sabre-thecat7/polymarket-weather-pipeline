@@ -4,7 +4,7 @@
 
 **Goal:** Tighten the live D0 XGB running-max sleeve to the highest-confidence slices and remove avoidable live-order rejects.
 
-**Architecture:** Keep the live sleeve exact-D0 only (`lead_hours == 0`) and XGB-only. Add explicit live blocks for weak slices and proxy running-max sources in `v2/config.py`, apply a 5-share minimum top-up in `v2/oms.py` after all signal gates pass, and expose the new reject/performance slices through the existing D0 XGB metrics report.
+**Architecture:** Keep the live sleeve exact-D0 only (`lead_hours == 0`) and XGB-only. Add explicit live blocks for weak slices and proxy running-max sources in `v2/config.py`, apply a 5-share minimum top-up in `v2/oms.py` after all signal gates pass without bypassing hard per-position or risk sizing caps, and expose the new reject/performance slices through the existing D0 XGB metrics report.
 
 **Tech Stack:** Python 3, SQLite, pytest, existing `v2.config`, `v2.OMS`, and `scripts.report_d0_xgb_running_max_metrics`.
 
@@ -29,13 +29,14 @@ Session findings this plan implements:
 | Open-Meteo proxy has negative live contribution so far. | Block Open-Meteo D0 XGB live; keep it available for shadow/research. |
 | D0 XGB `5-10%` live slices were weak in current live read. | Block live D0 XGB orders with `0.05 <= abs(edge) < 0.10`. |
 | YES lotto `15%+` was already blocked. | Keep the existing block and add reporting so it remains visible. |
-| `below_min_shares` rejects are wasting otherwise valid signals. | Top up qualifying D0 XGB live BUYs to at least 5 shares after all gates pass, subject to budget caps. |
+| `below_min_shares` rejects are wasting otherwise valid signals. | Top up qualifying D0 XGB live BUYs to at least 5 shares after all gates pass, subject to hard sizing and budget caps. |
 
 ## Files
 
 - Modify: `v2/config.py`
   - Add D0 XGB block flags and reject reasons.
-  - Change Open-Meteo source quality from live `reduced` to live `blocked` behind a feature flag.
+  - Keep Open-Meteo source quality as `reduced` for shadow/research paths.
+  - Add a separate live policy block for Open-Meteo D0 XGB order placement.
   - Add an edge-bucket reject for the weak `5-10%` live slice.
 - Modify: `v2/oms.py`
   - Add a D0 XGB 5-share minimum top-up helper.
@@ -43,7 +44,7 @@ Session findings this plan implements:
   - Keep budget caps authoritative after the top-up.
 - Modify: `scripts/report_d0_xgb_running_max_metrics.py`
   - Add side/edge/tier/source performance summaries.
-  - Add explicit counts for Open-Meteo blocks and `below_min_shares`.
+  - Add explicit counts for Open-Meteo blocks, accepted Open-Meteo violations, accepted `5-10%` violations, and `below_min_shares`.
 - Modify: `docs/TODO.md`
   - Update D0 XGB recurring review thresholds and new live blocks.
 - Test: `tests/test_d0_xgb_running_max_policy.py`
@@ -194,14 +195,14 @@ def d0_xgb_edge_bucket(edge: float | None) -> str:
     return "15%+"
 ```
 
-Change the Open-Meteo branch in `d0_xgb_source_quality` to:
+Keep the Open-Meteo branch in `d0_xgb_source_quality` as a shadow/research downgrade:
 
 ```python
     if source in {"open_meteo_proxy", "open_meteo"}:
-        return "blocked" if V2_D0_XGB_BLOCK_OPEN_METEO_LIVE else "reduced"
+        return "reduced"
 ```
 
-In `live_d0_xgb_reject_reason`, after `abs_edge = abs(raw_edge)`, add:
+In `live_d0_xgb_reject_reason`, after `abs_edge = abs(raw_edge)`, add the live-only Open-Meteo block:
 
 ```python
     source_name = str(observed_max_source or "").strip().lower()
@@ -598,7 +599,7 @@ In `docs/superpowers/plans/2026-05-13-d0-xgb-running-max-live.md`, add this note
 In `docs/TODO.md`, update the `Daily D0 XGB Running Max Review` section with these bullets:
 
 ```markdown
-- Record `below_min_shares_count`, `open_meteo_block_count`, and reject reasons grouped by source, edge bucket, and side.
+- Record `below_min_shares_count`, `open_meteo_block_count`, `accepted_open_meteo_live_d0_xgb_count`, `accepted_edge_5_10_live_d0_xgb_count`, `accepted_policy_violation_count`, and reject reasons grouped by source, edge bucket, and side.
 - Treat `5-10%` live blocks and Open-Meteo live blocks as expected policy rejects unless a qualifying row bypasses the new gates.
 - Green also requires zero accepted Open-Meteo live D0 XGB BUYs and zero accepted D0 XGB `5-10%` absolute-edge BUYs.
 ```
@@ -668,3 +669,13 @@ uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2
 ```
 
 Expected: exactly one `v2.main` process; health GO or known warnings; D0 XGB report exits 0.
+
+## Implementation Closeout
+
+Implemented in `feat/d0-xgb-recurring-cleanup-20260520`.
+
+- D0 XGB live remains exact `lead_hours == 0`, XGB-only, and live BUY-only.
+- Open-Meteo is blocked only at the live policy layer; `d0_xgb_source_quality()` keeps Open-Meteo as `reduced` for shadow/research consumers.
+- `5-10%` absolute-edge D0 XGB live BUYs are blocked by policy.
+- 5-share top-up is applied only when it does not exceed the configured D0 XGB per-order cap, bankroll max-position cap, or risk-gate size-reduction cap.
+- D0 metrics now include reject counts, PF by side/edge/tier/source, and explicit accepted-policy violation counters for Open-Meteo and `5-10%` edge rows.

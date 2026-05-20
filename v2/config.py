@@ -413,6 +413,11 @@ V2_D0_XGB_MIN_POST_NOTIONAL_USD = _env_float_strict(
     1.05,
     min_value=1.0,
 )
+V2_D0_XGB_MIN_ORDER_SHARES = _env_float_strict(
+    "V2_D0_XGB_MIN_ORDER_SHARES",
+    5.0,
+    min_value=0.0,
+)
 V2_D0_XGB_MIN_EDGE = _env_float_strict("V2_D0_XGB_MIN_EDGE", 0.05)
 V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN = _env_float_strict(
     "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN",
@@ -422,6 +427,8 @@ V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER = _env_float_strict(
     "V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER",
     0.50,
 )
+V2_D0_XGB_BLOCK_OPEN_METEO_LIVE = _env_bool("V2_D0_XGB_BLOCK_OPEN_METEO_LIVE", True)
+V2_D0_XGB_BLOCK_EDGE_5_TO_10_LIVE = _env_bool("V2_D0_XGB_BLOCK_EDGE_5_TO_10_LIVE", True)
 V2_D0_XGB_REVAL_INTERVAL_S = _env_int_strict(
     "V2_D0_XGB_REVAL_INTERVAL_S",
     20,
@@ -476,6 +483,8 @@ V2_D0_XGB_NOT_D0_REJECT_REASON = "d0_xgb_not_d0"
 V2_D0_XGB_SOURCE_REJECT_REASON = "d0_xgb_unsupported_source"
 V2_D0_XGB_PRICE_REJECT_REASON = "d0_xgb_invalid_price"
 V2_D0_XGB_EDGE_REJECT_REASON = "d0_xgb_edge_below_min"
+V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON = "d0_xgb_open_meteo_live_block"
+V2_D0_XGB_EDGE_5_TO_10_REJECT_REASON = "d0_xgb_edge_5_10_block"
 V2_D0_XGB_YES_LOTTO_15_PLUS_REJECT_REASON = "d0_xgb_yes_lotto_15_plus_block"
 V2_D0_XGB_SOURCE_STALE_REJECT_REASON = "d0_xgb_running_max_source_stale"
 V2_D0_XGB_BUDGET_REJECT_REASON = "d0_xgb_budget_cap"
@@ -729,6 +738,22 @@ def d0_xgb_price_tier(price: float | None) -> str | None:
     return "expensive"
 
 
+def d0_xgb_edge_bucket(edge: float | None) -> str:
+    try:
+        value = abs(float(edge))
+    except (TypeError, ValueError):
+        return "unknown"
+    if not math.isfinite(value):
+        return "unknown"
+    if value < 0.05:
+        return "0-5%"
+    if value < 0.10:
+        return "5-10%"
+    if value < 0.15:
+        return "10-15%"
+    return "15%+"
+
+
 def d0_xgb_source_quality(
     observed_max_source: str | None,
     observed_max_age_min: float | None,
@@ -792,11 +817,16 @@ def live_d0_xgb_reject_reason(
         return V2_D0_XGB_EDGE_REJECT_REASON
 
     abs_edge = abs(raw_edge)
-    if normalized_side == "YES" and tier == "lotto" and abs_edge >= 0.15:
-        return V2_D0_XGB_YES_LOTTO_15_PLUS_REJECT_REASON
-
+    source_name = str(observed_max_source or "").strip().lower()
+    if V2_D0_XGB_BLOCK_OPEN_METEO_LIVE and source_name in {"open_meteo_proxy", "open_meteo"}:
+        return V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
     if d0_xgb_source_quality(observed_max_source, observed_max_age_min) == "blocked":
         return V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+
+    if V2_D0_XGB_BLOCK_EDGE_5_TO_10_LIVE and d0_xgb_edge_bucket(raw_edge) == "5-10%":
+        return V2_D0_XGB_EDGE_5_TO_10_REJECT_REASON
+    if normalized_side == "YES" and tier == "lotto" and abs_edge >= 0.15:
+        return V2_D0_XGB_YES_LOTTO_15_PLUS_REJECT_REASON
 
     return None
 

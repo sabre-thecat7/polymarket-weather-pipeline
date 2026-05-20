@@ -1709,7 +1709,7 @@ Implementation notes (2026-04-15):
 - Focused validation: `pytest tests/test_wave2.py -k RidgeAlphaSelection --override-ini addopts=''` and `pytest tests/test_v2.py::TestModelTrainer::test_fit_city_returns_redis_data --override-ini addopts=''` passed.
 
 Comparison artifact + INTL-first review (2026-04-16):
-- Generated offline all-city comparison artifact with `scripts/story15_alpha_comparison.py` using max eval rows 180:
+- Generated offline all-city comparison artifact with `scripts/archive/historical_research/story15_alpha_comparison.py` using max eval rows 180:
       `reports/story15_alpha_comparison_20260415_234702.csv` and `reports/story15_alpha_comparison_20260415_234702.md`.
 - Coverage: 44/44 cities succeeded, 0 failures, elapsed 1749s.
 - Headline results: 13/44 improved worst negative weight, 17/44 improved p95(panel - posterior) divergence.
@@ -1756,7 +1756,7 @@ Implementation notes (2026-04-16):
 - Validation run: `pytest tests/test_model_publish_audit.py tests/test_v2.py::TestModelTrainer tests/test_v2_config.py --override-ini addopts=''` passed.
 
 Trainer dry-run validation (2026-04-16):
-- Ran reproducible trainer dry-run script: `python -m scripts.story16_trainer_dry_run --scope intl`.
+- Ran reproducible trainer dry-run script: `python scripts/archive/historical_research/story16_trainer_dry_run.py --scope intl`.
 - Validation artifacts: `reports/story16_trainer_dry_run_intl_20260416_012927.csv` and `reports/story16_trainer_dry_run_intl_20260416_012927.md`.
 - Scope/result: 33 INTL cities evaluated, 13 publish-pass, 20 publish-block, 13 model_refit events emitted.
 - Dominant block reasons in dry-run: `coef_negative_weight_count` (19), `coef_worst_weight` (4), `behavior_panel_gap_p95` (2).
@@ -1799,7 +1799,7 @@ Implementation notes (2026-04-16):
 - Added add-block enforcement in signal generation for flagged city/date/bucket/side combinations (log/block only, no auto-exit path).
 - Added focused Story 17 tests in `tests/test_v2.py` for carried detection, divergence flagging, and blocked-add behavior.
 - Validation run: `pytest tests/test_v2.py::TestSignalEngine::test_story17_carried_position_detection tests/test_v2.py::TestSignalEngine::test_story17_morning_divergence_flags_and_blocks tests/test_v2.py::TestSignalEngine::test_story17_blocked_combo_skips_new_add_signal tests/test_v2_config.py::test_story17_morning_reeval_config_defaults_and_overrides tests/test_v2.py::TestV2Config::test_key_format_strings --override-ini addopts=''` passed.
-- Added reproducible targeted replay harness `scripts/story17_morning_replay.py` to run synthetic carried INTL NO scenarios through real morning re-eval + add-block paths without touching production DB/Redis.
+- Added reproducible targeted replay harness `scripts/archive/historical_research/story17_morning_replay.py` to run synthetic carried INTL NO scenarios through real morning re-eval + add-block paths without touching production DB/Redis.
 - Replay validation artifacts: `reports/story17_morning_replay_intl_20260416_024826.csv` and `reports/story17_morning_replay_intl_20260416_024826.md`.
 - Replay result: 33/33 INTL cities passed (`status=flagged`, `morning_reval_blocked_adds>=1`, and zero `story17_replay` signal rows for blocked combos).
 
@@ -1930,7 +1930,7 @@ Implementation notes (2026-04-16):
 - Reworked `v2/model_publish_audit.py` so the hard block now evaluates the D-0/D-1 dispatched scope only, keeps the existing worst-weight and panel-gap protections, replaces the old count gate with aggregate negative-ratio + negative-mass checks, and emits shadow-only D-2+ warnings instead of blocking publish.
 - Added new Story 20 config knobs in `v2/config.py`: `MODEL_AUDIT_MAX_NEGATIVE_RATIO_PCT` (final default `50.0`), `MODEL_AUDIT_MAX_NEGATIVE_SUM_ABS` (`3.0`), and `MODEL_AUDIT_BLOCK_MAX_LEAD_HOURS` (`24`). The old count knob is still retained for comparison artifacts only.
 - Updated `v2/model_trainer.py` logging so blocked publishes report dispatched-scope magnitude metrics and successful publishes report warning-only shadow pathologies when present.
-- Updated `scripts/story16_trainer_dry_run.py` to emit Story 20 comparison artifacts with legacy-count comparisons, dispatched-scope metrics, shadow-warning summaries, and city flip lists.
+- Updated `scripts/archive/historical_research/story16_trainer_dry_run.py` to emit Story 20 comparison artifacts with legacy-count comparisons, dispatched-scope metrics, shadow-warning summaries, and city flip lists.
 - Added shadow-warning surfacing in `v2/ops_monitor.py` and `dashboard_v2_api.py`: `ops_metrics` now persists `model_audit_shadow_warning_cities` and `model_audit_shadow_warning_live_cities`, and `ops_alerts` raises a warning when live cities carry shadow-only audit warnings.
 - Expanded focused tests in `tests/test_model_publish_audit.py`, `tests/test_v2_config.py`, and `tests/test_ops_monitor.py` for dispatched ratio/mass blocks, warning-only shadow pathologies, new config knobs, and ops-metric persistence.
 
@@ -2009,7 +2009,7 @@ Closeout summary (2026-04-17):
 - Operational checks passed: `python -m scripts.validate_v2_execution --hours 24` PASS, `python -m scripts.validate_v2_collectors --hours 48` PASS, `python -m scripts.agents.code_audit --verbose` CLEAN.
 - Broader regression and direct e2e were executed per closeout request; remaining failures are outside Story 21 scope (`tests/test_analytics.py`, `tests/test_bucket_calibrator.py`, `tests/test_intraday.py`, `tests/test_wave1.py`, and `tests/test_e2e.py` fixture/schema path).
 - Integration suite returned WARN-only (`74 pass, 18 warn, 0 fail`) with stale-data warnings.
-- Candidate-vs-published reporting is now steady-state trainer output. Use the latest `reports/story21_candidate_vs_published_*.md` artifact for current state, and only add doc history when publish counts, live-city state, or retain reasons materially change.
+- Candidate-vs-published reporting is now steady-state trainer output. Legacy artifacts live under `reports/archive/story21_candidate_vs_published/`; use the newest file there only for historical Story 21 review, and only add doc history when publish counts, live-city state, or retain reasons materially change.
 
 E2e tests: trainer cycle observation complete (report artifacts on disk); direct e2e pytest executed with known unrelated fixture/schema failure in `tests/test_e2e.py`
 Docs updated: yes

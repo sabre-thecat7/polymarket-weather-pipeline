@@ -4,7 +4,7 @@
 
 **Goal:** Create one reusable recurring analytics system so daily/weekly performance reviews use canonical scripts instead of new ad hoc scripts.
 
-**Architecture:** Add a small runner that executes existing analytics commands, writes timestamped output under `reports/recurring/`, maintains stable latest files, and records every run in `reports/recurring/index.jsonl`. Add a source-of-truth doc that lists cadence, command, outputs, thresholds, and action owner.
+**Architecture:** Add a small runner that executes existing analytics commands, writes timestamped output under `reports/recurring/`, maintains stable latest successful files, and records every run in `reports/recurring/index.jsonl`. Failed runs keep timestamped output for debugging but do not overwrite the operator-facing latest file. Add a source-of-truth doc that lists cadence, command, outputs, thresholds, and action owner.
 
 **Tech Stack:** Python 3 standard library, subprocess, JSONL manifest, pathlib, pytest, existing scripts under `scripts/`.
 
@@ -17,7 +17,7 @@
 - Create: `scripts/run_recurring_analytics.py`
   - CLI entrypoint for daily/weekly/event/monthly analytics bundles.
 - Create: `tests/test_recurring_analytics.py`
-  - Unit tests for catalog filtering, path creation, latest-file writes, and manifest writes.
+  - Unit tests for catalog filtering, path creation, latest-file writes, failed-run latest preservation, and manifest writes.
 - Create: `docs/RECURRING_ANALYTICS.md`
   - Operator-facing source of truth.
 - Modify: `docs/TODO.md`
@@ -624,7 +624,7 @@ New recurring outputs go under `reports/recurring/`.
 | Path | Meaning |
 |---|---|
 | `reports/recurring/<cadence>/<report_name>/<YYYYMMDD_HHMMSS>.<ext>` | Timestamped immutable report output |
-| `reports/recurring/latest/<report_name>.<ext>` | Stable latest report for operator/dashboard links |
+| `reports/recurring/latest/<report_name>.<ext>` | Stable latest successful report for operator/dashboard links |
 | `reports/recurring/index.jsonl` | Manifest of every run with command, status, output path, latest path, duration, and git SHA |
 
 Existing flat files under `reports/` are legacy/ad hoc artifacts unless a current doc points to them.
@@ -721,3 +721,11 @@ git commit -m "ops: consolidate recurring analytics"
 
 If the earlier task commits already exist, skip this commit.
 
+## Implementation Closeout
+
+Implemented in `feat/d0-xgb-recurring-cleanup-20260520`.
+
+- Added a reusable recurring analytics catalog and runner.
+- Added `docs/RECURRING_ANALYTICS.md` as the canonical schedule, command, output, and green/action source of truth.
+- Timestamped reports are always preserved; `latest` is promoted only on successful runs.
+- D0 XGB metrics CLI now supports reusable `--json` and `--output` behavior.

@@ -1,0 +1,35 @@
+# Recurring Analytics
+
+Purpose: one source of truth for repeatable analytics, frequency, commands, output paths, and action thresholds. Do not create a new analytics script until this page proves no canonical script already covers the question.
+
+## Report Store
+
+New recurring outputs go under `reports/recurring/`.
+
+| Path | Meaning |
+|---|---|
+| `reports/recurring/<cadence>/<report_name>/<YYYYMMDD_HHMMSS>.<ext>` | Timestamped immutable report output |
+| `reports/recurring/latest/<report_name>.<ext>` | Stable latest successful report for operator/dashboard links; failed runs keep timestamped output but do not replace latest |
+| `reports/recurring/index.jsonl` | Manifest of every run with command, status, output path, latest path, duration, and git SHA |
+
+Existing flat files under `reports/` are legacy/ad hoc artifacts unless a current doc points to them.
+
+## Canonical Commands
+
+| Frequency | Report | Command | Output | Green / Action |
+|---|---|---|---|---|
+| Event-driven after restart or D0 XGB issue | D0 XGB order health | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_2h` | `reports/recurring/event/d0_xgb_live_2h/` | No hash-only blockers, no sent-without-CLOB rows, no ghost-blocked duplicate/opposing rows |
+| Daily | D0 XGB live PF-max review | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h` | `reports/recurring/daily/d0_xgb_live_24h/` | PF >= 1.5, zero accepted Open-Meteo live D0 XGB, zero accepted `5-10%` edge D0 XGB, source freshness healthy |
+| Daily | D1 YES lotto live review | `uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h` | `reports/recurring/daily/d1_yes_lotto_live_24h/` | Fill quality, stale cancels, PF/PnL, OLS/XGB split, and city concentration reviewed |
+| Daily | Execution validation | `uv run python -m scripts.run_recurring_analytics --name execution_validate_24h` | `reports/recurring/daily/execution_validate_24h/` | No policy violations, no unexplained dry/live gaps, reject reasons understood |
+| Daily | Wallet intelligence | `uv run python -m scripts.run_recurring_analytics --name wallet_intelligence_daily` | `reports/recurring/daily/wallet_intelligence_daily/` | Research-only wallet behavior reviewed; no direct routing changes |
+| Weekly | NO gate analytics | `uv run python -m scripts.run_recurring_analytics --name no_gate_analytics` | `reports/recurring/weekly/no_gate_analytics/` | D1/D2 NO PF, rejected-policy replay, and XGB shadow coverage reviewed |
+| Weekly | OLS vs XGB all-lead review | `uv run python -m scripts.run_recurring_analytics --name xgb_ols_weekly` | `reports/recurring/weekly/xgb_ols_weekly/` | Matched-key, additive-only, Brier, lead, side, tier, and edge bucket reviewed |
+| Monthly | Report/catalog cleanup | `uv run python -m scripts.run_recurring_analytics --list` plus script/report inventory | `reports/recurring/monthly/` after cleanup runner exists | Retire stale ad hoc scripts only after refs/tests/runtime checks |
+
+## Rules
+
+- Prefer extending a canonical report over creating a new script.
+- Every recurring report must have a stable command, output path, frequency, and decision use.
+- Live-routing changes require D0/D1/D2 segment evidence and a separate implementation plan.
+- Research-only reports must not route orders, change OMS/risk, mutate live DB rows, or restart services.
