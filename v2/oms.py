@@ -1802,7 +1802,7 @@ class OMS:
             await asyncio.to_thread(self._insert_order, reject_order)
             return None
 
-        if shares < min_order_shares:
+        if shares + 1e-9 < min_order_shares:
             log.info(
                 "OMS reject: %s %s %s %.2f shares below %.0f-share minimum after sizing ($%.2f < $%.2f required @ %.3f)",
                 signal.get("city", ""),
