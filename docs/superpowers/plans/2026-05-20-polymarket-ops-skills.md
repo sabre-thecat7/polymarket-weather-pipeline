@@ -1,6 +1,6 @@
 # Polymarket Ops Skills Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Create repo-owned Codex and Claude operator skills for `/health`, `/validate`, `/edge-analysis`, `/post-reset`, and `/new-market`, backed by one current ops command reference.
 
@@ -42,7 +42,7 @@
 **Files:**
 - Create: `tests/test_ops_skills_docs.py`
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Create `tests/test_ops_skills_docs.py`:
 
@@ -120,7 +120,7 @@ def test_codex_skill_installer_has_safe_default_copy_mode():
     assert "copytree" in text
 ```
 
-- [ ] **Step 2: Run the tests and verify failure**
+- [x] **Step 2: Run the tests and verify failure**
 
 Run:
 
@@ -130,7 +130,7 @@ uv run python -m pytest tests/test_ops_skills_docs.py -q -o addopts=''
 
 Expected: FAIL because `.codex/skills/polymarket-ops/SKILL.md`, `docs/OPS_COMMANDS.md`, and `scripts/install_codex_ops_skill.py` do not exist yet.
 
-- [ ] **Step 3: Commit the failing tests**
+- [x] **Step 3: Commit the failing tests**
 
 Run:
 
@@ -151,7 +151,7 @@ Expected: commit succeeds with only the failing static test file.
 - Modify: `docs/TODO.md`
 - Test: `tests/test_ops_skills_docs.py`
 
-- [ ] **Step 1: Create `docs/OPS_COMMANDS.md`**
+- [x] **Step 1: Create `docs/OPS_COMMANDS.md`**
 
 Create `docs/OPS_COMMANDS.md`:
 
@@ -280,7 +280,7 @@ Research and readiness gates:
 | Probation analytics | New city should not immediately get full capital | Run readiness and edge reports before live allocation |
 ```
 
-- [ ] **Step 2: Update recurring analytics docs**
+- [x] **Step 2: Update recurring analytics docs**
 
 Add this section near the top of `docs/RECURRING_ANALYTICS.md`:
 
@@ -294,7 +294,7 @@ For D0 XGB live PF, prefer reports generated on May 21 or May 22 onward because
 May 20 includes rollout residue from the hard 5-share floor and float-tolerance fixes.
 ```
 
-- [ ] **Step 3: Update `docs/TODO.md`**
+- [x] **Step 3: Update `docs/TODO.md`**
 
 Add or update the recurring analytics row:
 
@@ -302,7 +302,7 @@ Add or update the recurring analytics row:
 | Daily | Run canonical ops commands and review recurring outputs | `docs/OPS_COMMANDS.md`; `/health`; `/validate`; `/edge-analysis`; latest files under `reports/recurring/latest/` |
 ```
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 
 Run:
 
@@ -312,7 +312,7 @@ uv run python -m pytest tests/test_ops_skills_docs.py -q -o addopts=''
 
 Expected: still FAIL because the Codex skill and installer do not exist yet.
 
-- [ ] **Step 5: Commit docs**
+- [x] **Step 5: Commit docs**
 
 Run:
 
@@ -330,7 +330,7 @@ git commit -m "docs: add canonical ops command reference"
 - Create: `scripts/install_codex_ops_skill.py`
 - Test: `tests/test_ops_skills_docs.py`
 
-- [ ] **Step 1: Add `.codex/skills/polymarket-ops/SKILL.md`**
+- [x] **Step 1: Add `.codex/skills/polymarket-ops/SKILL.md`**
 
 Create `.codex/skills/polymarket-ops/SKILL.md`:
 
@@ -436,7 +436,7 @@ Minimum gates:
 - Run readiness and edge analysis before live allocation.
 ```
 
-- [ ] **Step 2: Add installer script**
+- [x] **Step 2: Add installer script**
 
 Create `scripts/install_codex_ops_skill.py`:
 
@@ -487,7 +487,7 @@ if __name__ == "__main__":
     raise SystemExit(main())
 ```
 
-- [ ] **Step 3: Run static tests**
+- [x] **Step 3: Run static tests**
 
 Run:
 
@@ -497,7 +497,7 @@ uv run python -m pytest tests/test_ops_skills_docs.py -q -o addopts=''
 
 Expected: FAIL only on Claude skills not yet referencing `docs/OPS_COMMANDS.md` and stale `edge-analysis` text.
 
-- [ ] **Step 4: Dry-run installer**
+- [x] **Step 4: Dry-run installer**
 
 Run:
 
@@ -511,7 +511,7 @@ Expected output includes:
 Would install /Users/sabre/polymarket/.codex/skills/polymarket-ops -> /Users/sabre/.codex/skills/polymarket-ops
 ```
 
-- [ ] **Step 5: Commit Codex skill source**
+- [x] **Step 5: Commit Codex skill source**
 
 Run:
 
@@ -532,7 +532,7 @@ git commit -m "feat: add polymarket codex ops skill"
 - Modify: `.claude/skills/new-market/SKILL.md`
 - Test: `tests/test_ops_skills_docs.py`
 
-- [ ] **Step 1: Add source-of-truth reference to each Claude skill**
+- [x] **Step 1: Add source-of-truth reference to each Claude skill**
 
 Near the top of each listed skill, after the opening description, add:
 
@@ -541,7 +541,7 @@ Canonical operator reference: `docs/OPS_COMMANDS.md`.
 Prefer the commands there when this skill conflicts with older inline notes.
 ```
 
-- [ ] **Step 2: Replace stale edge-analysis posture**
+- [x] **Step 2: Replace stale edge-analysis posture**
 
 In `.claude/skills/edge-analysis/SKILL.md`, replace the stale “Strategy J / current V2 posture” block with:
 
@@ -555,7 +555,7 @@ In `.claude/skills/edge-analysis/SKILL.md`, replace the stale “Strategy J / cu
 - Open-Meteo running max is a proxy observation source; downgrade confidence when WU/METAR/IEM is unavailable or stale.
 ```
 
-- [ ] **Step 3: Replace edge-analysis command section**
+- [x] **Step 3: Replace edge-analysis command section**
 
 In `.claude/skills/edge-analysis/SKILL.md`, add this under “Core Analysis”:
 
@@ -573,7 +573,7 @@ uv run python -m scripts.validate_v2_execution --hours 24
 Use `scripts.agents.edge_analysis --json` as broad historical context only unless it has been updated to use current D0 XGB live tables.
 ```
 
-- [ ] **Step 4: Add D0 XGB checks to validate skill**
+- [x] **Step 4: Add D0 XGB checks to validate skill**
 
 In `.claude/skills/validate/SKILL.md`, add under “V2 Execution Layer Validation”:
 
@@ -594,7 +594,7 @@ Check:
 - Source confidence is downgraded when `observed_max_source` is `open_meteo_proxy` or stale.
 ```
 
-- [ ] **Step 5: Add API reconcile to post-reset skill**
+- [x] **Step 5: Add API reconcile to post-reset skill**
 
 In `.claude/skills/post-reset/SKILL.md`, add:
 
@@ -611,7 +611,7 @@ uv run python -m scripts.reconcile_live --api-check
 Use `--fix-fills` or `--fix-api` only after inspecting the exact order, position, city, bucket, and share mismatch.
 ```
 
-- [ ] **Step 6: Add D0 running-max readiness to new-market skill**
+- [x] **Step 6: Add D0 running-max readiness to new-market skill**
 
 In `.claude/skills/new-market/SKILL.md`, add under “Research available data sources”:
 
@@ -627,7 +627,7 @@ Before enabling live D0 for a new city:
 - Do not treat NWP or HRRR as the observed running max; models estimate remaining-day risk only.
 ```
 
-- [ ] **Step 7: Run static tests**
+- [x] **Step 7: Run static tests**
 
 Run:
 
@@ -637,7 +637,7 @@ uv run python -m pytest tests/test_ops_skills_docs.py -q -o addopts=''
 
 Expected: PASS.
 
-- [ ] **Step 8: Commit Claude skill refresh**
+- [x] **Step 8: Commit Claude skill refresh**
 
 Run:
 
@@ -655,7 +655,7 @@ git commit -m "docs: refresh polymarket claude ops skills"
 - Run: `scripts/install_codex_ops_skill.py`
 - Test: operational commands
 
-- [ ] **Step 1: Install into the active Codex skill root**
+- [x] **Step 1: Install into the active Codex skill root**
 
 Run:
 
@@ -669,7 +669,7 @@ Expected output:
 Installed /Users/sabre/polymarket/.codex/skills/polymarket-ops -> /Users/sabre/.codex/skills/polymarket-ops
 ```
 
-- [ ] **Step 2: Verify installed file**
+- [x] **Step 2: Verify installed file**
 
 Run:
 
@@ -679,7 +679,7 @@ diff -u .codex/skills/polymarket-ops/SKILL.md /Users/sabre/.codex/skills/polymar
 
 Expected: no diff.
 
-- [ ] **Step 3: Run `/health` backing command**
+- [x] **Step 3: Run `/health` backing command**
 
 Run:
 
@@ -689,7 +689,7 @@ uv run python -m scripts.health_check --post-restart
 
 Expected: `Overall: GO`.
 
-- [ ] **Step 4: Run `/validate` backing commands**
+- [x] **Step 4: Run `/validate` backing commands**
 
 Run:
 
@@ -704,7 +704,7 @@ Expected:
 - `reconcile_live --fills` prints `Discrepancies: 0`.
 - `reconcile_live --api-check` prints `Discrepancies: 0`.
 
-- [ ] **Step 5: Run `/edge-analysis` backing command**
+- [x] **Step 5: Run `/edge-analysis` backing command**
 
 Run:
 
@@ -714,7 +714,7 @@ uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
 
 Expected: writes an artifact under `reports/recurring/daily/d0_xgb_live_24h/` and updates `reports/recurring/latest/d0_xgb_live_24h.json` if successful.
 
-- [ ] **Step 6: Commit install verification docs if changed**
+- [x] **Step 6: Commit install verification docs if changed**
 
 If installation changes only `/Users/sabre/.codex/skills`, do not commit that global copy. Commit only repo changes:
 
@@ -733,7 +733,7 @@ Expected: no new repo changes from the install command.
 - Test: existing D0 XGB and recurring analytics tests
 - Test: ops commands
 
-- [ ] **Step 1: Run focused static tests**
+- [x] **Step 1: Run focused static tests**
 
 Run:
 
@@ -743,7 +743,7 @@ uv run python -m pytest tests/test_ops_skills_docs.py tests/test_recurring_analy
 
 Expected: PASS.
 
-- [ ] **Step 2: Run D0 XGB regression tests**
+- [x] **Step 2: Run D0 XGB regression tests**
 
 Run:
 
@@ -753,7 +753,7 @@ uv run python -m pytest tests/test_d0_xgb_running_max_policy.py tests/test_d0_xg
 
 Expected: PASS.
 
-- [ ] **Step 3: Run health and validate smoke**
+- [x] **Step 3: Run health and validate smoke**
 
 Run:
 
@@ -766,7 +766,7 @@ Expected:
 - Health returns `Overall: GO`.
 - Validate returns `VERDICT: PASS`.
 
-- [ ] **Step 4: Run recurring analytics smoke**
+- [x] **Step 4: Run recurring analytics smoke**
 
 Run:
 
@@ -776,7 +776,7 @@ uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_2h
 
 Expected: `OK d0_xgb_live_2h ...`.
 
-- [ ] **Step 5: Run full regression**
+- [x] **Step 5: Run full regression**
 
 Run:
 
@@ -786,7 +786,7 @@ uv run python -m pytest -q
 
 Expected: exit code 0.
 
-- [ ] **Step 6: Self-review stale skill text**
+- [x] **Step 6: Self-review stale skill text**
 
 Run:
 
@@ -796,7 +796,7 @@ rg -n "no XGB in production yet|XGB backtesting in progress|Strategy J has only 
 
 Expected: no matches unless the text is explicitly labeled as historical archive context outside active skill instructions.
 
-- [ ] **Step 7: Commit any final docs fixes**
+- [x] **Step 7: Commit any final docs fixes**
 
 Run:
 
@@ -808,7 +808,7 @@ git commit -m "docs: align ops skills and commands"
 
 Expected: commit succeeds if there are uncommitted changes. If earlier task commits already covered everything, skip this commit and report clean status.
 
-- [ ] **Step 8: Final report**
+- [x] **Step 8: Final report**
 
 Summarize with:
 
@@ -824,10 +824,10 @@ Summarize with:
 
 ## Self-Review Checklist
 
-- [ ] Every requested workflow is covered: `/health`, `/validate`, `/edge-analysis`, `/post-reset`, `/new-market`.
-- [ ] Codex behavior is explicit: repo source plus installer into `~/.codex/skills`.
-- [ ] Claude skills remain repo-local and are refreshed instead of replaced blindly.
-- [ ] Current D0 XGB live posture is represented and stale “no XGB production” text is removed.
-- [ ] Recurring analytics clean-window caveat is documented for May 21 or May 22.
-- [ ] Tests exist to keep skills and docs from drifting again.
-- [ ] No CodeRabbit review is required or referenced.
+- [x] Every requested workflow is covered: `/health`, `/validate`, `/edge-analysis`, `/post-reset`, `/new-market`.
+- [x] Codex behavior is explicit: repo source plus installer into `~/.codex/skills`.
+- [x] Claude skills remain repo-local and are refreshed instead of replaced blindly.
+- [x] Current D0 XGB live posture is represented and stale “no XGB production” text is removed.
+- [x] Recurring analytics clean-window caveat is documented for May 21 or May 22.
+- [x] Tests exist to keep skills and docs from drifting again.
+- [x] No CodeRabbit review is required or referenced.

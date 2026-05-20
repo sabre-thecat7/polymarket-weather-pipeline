@@ -47,7 +47,7 @@ When running analysis, ALWAYS split and report:
 - SL disabled (validated — destroys value on binary markets)
 - CQR dropped (zero effect in backtest)
 - Non-approved live D0 routing remains blocked outside the approved D0 XGB running-max sleeve.
-- MM engine dry-run active (separate $2K bankroll, 44 cities)
+- MM engine dry-run active (separate bankroll, configured city set)
 
 **Bankroll**: $5,000 (config.BANKROLL), V2_COMPOUNDING=True
 
@@ -77,7 +77,7 @@ Legacy shadow data may still exist in v2_signals where `variant = 'xgb_cqr'`.
 
 This PF scenario table is legacy planning context. Do not use it for current TP routing or runtime TP audit decisions without recomputing it from the current Apr 20 posture and current reports.
 
-Track these scenarios on every `/edge-analysis` run. Compare actual vs expected.
+Do not track this table on current `/edge-analysis` runs unless the operator explicitly asks for archived Strategy J context.
 
 ```
 ┌──────────────────────────────┬──────┬──────────┬─────────────────────┐
@@ -119,9 +119,8 @@ from scipy.stats import mannwhitneyu, ttest_ind
 # Monitor threshold: p < 0.10 (directional)
 ```
 
-**Review gate**: Apr 20 (2 weeks of shadow data). Re-run stat tests.
-If p < 0.05 → implement the filter (convert shadow to block).
-If p > 0.10 → drop the filter (remove shadow logging).
+**Current review gate**: use `docs/OPS_COMMANDS.md` and the current recurring analytics reports.
+Do not use old calendar gates without recomputing the window and live configuration.
 
 ## Trailing TP Analysis
 
@@ -159,6 +158,19 @@ When reporting TP execution quality, include:
 - Filled vs unfilled live TP SELL orders from `v2_orders` / `v2_fills`
 
 ## Core Analysis (run every time)
+
+## Current Live D0 XGB Review
+
+Run these before making D0 XGB conclusions:
+
+```bash
+uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
+uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
+uv run python -m scripts.validate_v2_execution --hours 24
+```
+
+Use `scripts.agents.edge_analysis --json` as broad historical context only unless it has
+been updated to use current D0 XGB live tables.
 
 ### 1. Post-Seasonal Performance
 ```sql
@@ -232,7 +244,7 @@ From v2_orders + v2_positions (market_date >= '2026-04-06'):
 ## Recommendations
 
 Produce actionable recommendations:
-- Update Strategy J scenario PF table with actual data
+- Update current PF/action tables with actual data
 - Shadow filter promotion/demotion decisions
 - Cities to disable/add
 - TP activation rate validation (3x lotto target >90%)

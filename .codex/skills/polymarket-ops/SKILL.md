@@ -17,7 +17,7 @@ Primary reference: `docs/OPS_COMMANDS.md`.
 | `/validate` | `uv run python -m scripts.validate_v2_execution --hours 24` | Execution lifecycle, dry/live gap, XGB coverage, rejects |
 | `/edge-analysis` | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h` | Current live D0 XGB performance and order health |
 | `/post-reset` | `uv run python -m scripts.post_restart_recover` | Recovery after restart, reboot, DB maintenance, or process reset |
-| `/new-market` | `uv run python -m scripts.check_probation_city_readiness --city "<CityName>"` | City onboarding readiness and data coverage |
+| `/new-market` | Read `.claude/skills/new-market/SKILL.md`, then run `uv run python -m scripts.agents.research_city --city "<CityName>" --lat <LAT> --lon <LON>` after coordinates are known | City source mapping before config/backfill |
 
 ## Required Summary Format
 

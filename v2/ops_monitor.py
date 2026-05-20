@@ -496,6 +496,7 @@ def _compute_exit_fallback_metrics() -> dict:
     }
 
     conn = None
+    open_yes_tokens: set[str] = set()
     try:
         conn = get_conn("trading")
         row = conn.execute(
@@ -511,6 +512,22 @@ def _compute_exit_fallback_metrics() -> dict:
             "AND ts > datetime('now', '-1 hour')"
         ).fetchone()
         out["exit_fallback_peaks_1h"] = int(row[0]) if row else 0
+
+        try:
+            open_yes_tokens = {
+                str(row[0])
+                for row in conn.execute(
+                    """SELECT DISTINCT clob_token_id
+                       FROM v2_positions
+                       WHERE mode='live'
+                         AND status='open'
+                         AND side='YES'
+                         AND clob_token_id IS NOT NULL
+                         AND clob_token_id != ''"""
+                ).fetchall()
+            }
+        except Exception:
+            log.debug("OPS: exit stale token open-position lookup skipped", exc_info=True)
     finally:
         if conn is not None:
             conn.close()
@@ -523,10 +540,12 @@ def _compute_exit_fallback_metrics() -> dict:
 
         r = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
         last_rt = r.hgetall(LAST_RT_TS_REDIS_KEY)
-        if last_rt:
+        if last_rt and open_yes_tokens:
             now_mono = _time.monotonic()
             ages_min = []
             for token, ts_str in last_rt.items():
+                if str(token) not in open_yes_tokens:
+                    continue
                 try:
                     age_s = now_mono - float(ts_str)
                     if age_s > 600:

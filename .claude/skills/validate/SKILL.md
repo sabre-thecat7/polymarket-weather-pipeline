@@ -74,6 +74,22 @@ this skill conflicts with older inline notes.
    - Signal → order latency (should be <1s in dry mode)
    - Orphan check: orders without positions, positions without orders
    - Position lifecycle status (open/closed counts by exit strategy)
+
+### D0 XGB Live Validation
+
+Run:
+
+```bash
+uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
+```
+
+Check:
+- `non_exact_d0_count` is 0 for live D0 XGB.
+- `accepted_policy_violation_count` is 0.
+- Fresh `below_min_shares` is 0 after the 5-share-floor fix.
+- Cancelled D0 XGB rows have `terminal_reason` or `reject_reason`.
+- Source confidence is downgraded when `observed_max_source` is `open_meteo_proxy` or stale.
+
 6. V2 schema validation (all V2 tables live in trading.db):
    - Verify tables exist: `v2_orders` (23 cols), `v2_fills` (6 cols), `v2_positions` (21 cols), `v2_signals` (19 cols), `v2_tp_events`
    - Check for orphan orders: `SELECT id FROM v2_orders WHERE status='filled' AND id NOT IN (SELECT order_id FROM v2_positions WHERE order_id IS NOT NULL)`

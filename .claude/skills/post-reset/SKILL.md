@@ -78,8 +78,8 @@ For the first 1-3 days after a disruptive reset, keep these recurring:
 
 ```bash
 uv run python -m scripts.story23_daily_validation
-uv run python -m scripts.edge_analysis
-python -m scripts.reconcile_live --fills
+uv run python -m scripts.run_recurring_analytics --name execution_validate_24h
+uv run python -m scripts.reconcile_live --fills
 ```
 
 ## Important Caveats

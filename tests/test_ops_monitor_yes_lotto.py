@@ -476,6 +476,53 @@ def test_exit_stale_token_metrics_zero_when_no_positions(tmp_path):
     raw.close()
 
 
+def test_exit_stale_token_metrics_only_count_open_live_yes_tokens(tmp_path):
+    """Redis stale-token metrics are scoped to open live YES positions."""
+    from v2.ops_monitor import _compute_exit_fallback_metrics
+
+    class FakeRedis:
+        def hgetall(self, _key):
+            return {
+                "open_yes": "300.0",
+                "closed_yes": "100.0",
+                "open_no": "50.0",
+            }
+
+    db = tmp_path / "trading.db"
+    raw = sqlite3.connect(db)
+    raw.execute("""CREATE TABLE v2_tp_events (id INTEGER PRIMARY KEY, ts TEXT,
+        event_type TEXT, trigger_source TEXT, side TEXT)""")
+    raw.execute("""CREATE TABLE v2_positions (id INTEGER PRIMARY KEY, city TEXT,
+        side TEXT, entry_price REAL, cost_basis REAL, status TEXT, mode TEXT,
+        pnl REAL, exit_ts TEXT, clob_token_id TEXT, market_date TEXT)""")
+    raw.execute(
+        """INSERT INTO v2_positions
+           (city, side, status, mode, clob_token_id)
+           VALUES ('NYC', 'YES', 'open', 'live', 'open_yes')"""
+    )
+    raw.execute(
+        """INSERT INTO v2_positions
+           (city, side, status, mode, clob_token_id)
+           VALUES ('NYC', 'YES', 'closed', 'live', 'closed_yes')"""
+    )
+    raw.execute(
+        """INSERT INTO v2_positions
+           (city, side, status, mode, clob_token_id)
+           VALUES ('NYC', 'NO', 'open', 'live', 'open_no')"""
+    )
+    raw.commit()
+    with (
+        patch("v2.ops_monitor.get_conn", return_value=_TradingDB(raw)),
+        patch("redis.Redis", return_value=FakeRedis()),
+        patch("time.monotonic", return_value=1000.0),
+    ):
+        metrics = _compute_exit_fallback_metrics()
+
+    assert metrics["exit_stale_token_count"] == 1
+    assert metrics["exit_stale_token_max_age_min"] == 11
+    raw.close()
+
+
 def test_warn_stale_yes_positions_fires_above_5(caplog):
     """exit_stale_token_count > 5 → log warning."""
     from v2.ops_monitor import _check_exit_fallback_warnings
