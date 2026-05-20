@@ -6,6 +6,9 @@ user-invocable: true
 
 Run a health check on the V2 weather trading pipeline.
 
+Canonical operator reference: `docs/OPS_COMMANDS.md`. Prefer the commands there when
+this skill conflicts with older inline notes.
+
 ## DB Split Health
 
 0. **Verify split DBs exist and are being written to**:

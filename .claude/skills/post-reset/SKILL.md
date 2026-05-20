@@ -12,6 +12,9 @@ This skill complements:
 - `/validate`
 - `/edge-analysis`
 
+Canonical operator reference: `docs/OPS_COMMANDS.md`. Prefer the commands there when
+this skill conflicts with older inline notes.
+
 Primary purpose: make post-reset checks repeatable and consistent so the system is not
 trusted just because the main process came back up.
 
@@ -30,6 +33,8 @@ uv run python -m scripts.health_check --post-restart
 uv run python -m scripts.validate_v2_execution --hours 24
 uv run python -m scripts.validate_v2_collectors --hours 48 --check
 uv run python -m scripts.post_restart_gate
+uv run python -m scripts.reconcile_live --api-check
+uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2 --json
 ```
 
 Optional machine-readable mode:

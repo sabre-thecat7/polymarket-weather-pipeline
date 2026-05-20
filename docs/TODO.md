@@ -16,6 +16,7 @@
 | Current PF/model promotion plan | `docs/PF_1_5_MODEL_ONBOARDING.md` |
 | NO-only live roster + D1/D2 routing + risk gates | `docs/STORIES.md` |
 | Restart / post-reset operations | `docs/POST_RESTART_RUNBOOK.md` |
+| Canonical ops commands | `docs/OPS_COMMANDS.md` |
 | V3 resilience | `docs/V3_RESILIENCE_RUNBOOK.md` |
 | V3 Valkey hot cache | `docs/V3_HOT_CACHE_CONTRACT.md` |
 | V3 Postgres approval | `docs/V3_POSTGRES_APPROVAL.md` |
@@ -56,6 +57,7 @@ Primary recurring analytics commands and report locations now live in `docs/RECU
 |---|---|---|
 | Each signal cycle during first day after any NO-policy restart | Confirm 0 accepted/filled unauthorized YES BUYs, 0 accepted/filled D0 BUYs outside the approved D0 XGB running-max sleeve, 0 accepted/filled D1 `70-85c` NO BUYs, 0 accepted/filled live NO `85c+`, 0 accepted D2 NO below 10% edge, 0 duplicate active same-key BUYs, and capped-XGB counts visible | `docs/STORIES.md` Story NR-6/NRT-1 and `scripts.validate_v2_execution` |
 | Daily | V2 ops health bundle: health, post-reset gate after any restart, collector freshness, CLOB/live reconcile, wallet drift, and TP SELL chain | `docs/POST_RESTART_RUNBOOK.md`, `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.reconcile_live --fills` |
+| Daily and after restart | Canonical operator command bundle for `/health`, `/validate`, `/edge-analysis`, `/post-reset`, and `/new-market` | `docs/OPS_COMMANDS.md`; use its `What | Why | How` summary format and prefer May 21 or May 22 for clean D0 XGB PF review |
 | Daily | Live PF and policy telemetry: PF, dry/live gap, reject reasons, same-key cap pressure, TP chain, XGB capped-live counts, and XGB D0/D1/D2 shadow coverage | `scripts.validate_v2_execution`, dashboard ops panels, `scripts.monitor_d1_d2_no_live` |
 | Daily for first 7 live days, then weekly if stable | D1 YES lotto sleeve review: review PF/PnL, OLS vs XGB, overlap/disagreement, fill/cancel/repost, stale cancels, duplicate-key rejects, cap usage, and city/source concentration | `python -m scripts.report_d1_yes_lotto_metrics --trading-db-path data/trading.db --mode live --hours 24 --output reports/d1_yes_lotto_metrics_latest.md` |
 | Daily | D1 YES lotto balanced fill review: attempts, ACKs, fills, cross fills, passive fills, cancelled-unfilled, avg cancel age, terminal reasons, OLS/XGB split, city split, PF/PnL | `python -m scripts.report_d1_yes_lotto_metrics --mode live --hours 24`; dashboard D1 YES lotto panel |

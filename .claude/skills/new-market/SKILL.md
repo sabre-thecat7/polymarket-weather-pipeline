@@ -6,6 +6,9 @@ user-invocable: true
 
 Onboard a new city for the polymarket weather trading system. This skill handles the full pipeline from detection to edge analysis.
 
+Canonical operator reference: `docs/OPS_COMMANDS.md`. Prefer the commands there when
+this skill conflicts with older inline notes.
+
 **Usage**: `/new-market [city_name]` or triggered when health check detects an unknown city in market_snapshots.
 
 ## Steps
@@ -25,6 +28,8 @@ Onboard a new city for the polymarket weather trading system. This skill handles
    - Check if the city is US (has IEM/ASOS station) or international (Open-Meteo obs only)
    - Determine temperature unit (°F for US, °C for international)
    - Find the nearest major airport ICAO code for station data
+   - For D0 running-max readiness, validate WU intraday first, then METAR/IEM, then Open-Meteo proxy. Keep the source label and observation age in every report.
+   - Confirm WU country/station mapping before any live or shadow D0 enablement. If WU rejects the configured airport code, test the nearest resolver-aligned airport before changing config.
 
 3. **Add city to config.py**
    - Add full city entry to `config.CITIES` with: lat, lon, tz, temperature_unit, primary_station, nwp_models (only those confirmed working), bias_direction, trade_enabled

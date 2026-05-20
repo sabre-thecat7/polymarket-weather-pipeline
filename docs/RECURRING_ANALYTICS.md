@@ -16,6 +16,13 @@ Existing flat files under `reports/` are legacy/ad hoc artifacts unless a curren
 
 ## Canonical Commands
 
+Operator command bundles for `/health`, `/validate`, `/edge-analysis`, `/post-reset`, and `/new-market`
+live in `docs/OPS_COMMANDS.md`. Use that file for the exact command sequence before
+inventing a one-off terminal checklist.
+
+May 20 has D0 XGB rollout and min-share fix residue. Prefer May 21 or May 22 for the
+first cleaner post-change D0 XGB PF review.
+
 | Frequency | Report | Command | Output | Green / Action |
 |---|---|---|---|---|
 | Event-driven after restart or D0 XGB issue | D0 XGB order health | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_2h` | `reports/recurring/event/d0_xgb_live_2h/` | No hash-only blockers, no sent-without-CLOB rows, no ghost-blocked duplicate/opposing rows, `below_min_shares_count == 0`, and `accepted_below_min_share_count == 0` |

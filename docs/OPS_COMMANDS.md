@@ -1,0 +1,118 @@
+# Polymarket Ops Commands
+
+This is the source of truth for operator commands used by Claude and Codex skills.
+Skills should point here instead of duplicating long, stale command lists.
+
+Use concise summaries in this format:
+
+| What | Why | How |
+|---|---|---|
+
+## Current Live Posture
+
+| What | Why | How |
+|---|---|---|
+| D0 XGB running-max | Live for exact `lead_hours = 0` signals | Review with D0 XGB recurring analytics and `v2_orders` |
+| D1 YES lotto | Live with balanced fill behavior | Review with D1 YES lotto recurring analytics |
+| Recurring analytics clean window | May 20 contains rollout and min-share fix residue | Prefer May 21 or May 22 for cleaner D0 XGB PF review |
+| Minimum CLOB size | Live D0 XGB BUYs must submit at least 5 shares | Check `shares` and `posted_shares`, not only `size_usd / signal_price` |
+| Observation quality | Open-Meteo is a proxy source for D0 running max | Downgrade or block when source freshness/confidence is poor |
+
+## /health
+
+Run:
+
+```bash
+uv run python -m scripts.health_check --post-restart
+pgrep -fl 'v2\.main|scheduler\.py'
+launchctl list | rg 'com\.polymarket\.weather|com\.polymarket\.v2'
+```
+
+Expected:
+
+| What | Why | How |
+|---|---|---|
+| Health status | System is safe to observe or trade | `Overall: GO` or only known non-trading warnings |
+| Process count | Avoid duplicate live placers | Exactly one `v2.main` and one scheduler process |
+| Collector freshness | D0 decisions need current weather and market state | Forecast, station, and market snapshots fresh |
+| D0 XGB posture | Live D0 XGB should be routable | No current CLOB, ghost, stale-source, or min-share blocker |
+
+## /validate
+
+Run:
+
+```bash
+uv run python -m scripts.validate_v2_execution --hours 24
+uv run python -m scripts.reconcile_live --fills
+uv run python -m scripts.reconcile_live --api-check
+uv run python -m scripts.run_recurring_analytics --name execution_validate_24h
+```
+
+Expected:
+
+| What | Why | How |
+|---|---|---|
+| Execution verdict | Order lifecycle must be coherent | `VERDICT: PASS` or explicit investigated warnings |
+| Orphans | Filled orders must have positions | 0 filled entry orders without positions |
+| CLOB reconcile | DB position shares must match exchange order fills | `Discrepancies: 0` |
+| API reconcile | DB holdings must match wallet Data API | `Discrepancies: 0` |
+| Reject attribution | Live misses need clear reasons | No unexplained D0 XGB or D1 YES lotto reject cluster |
+
+## /edge-analysis
+
+Run:
+
+```bash
+uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
+uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h
+uv run python -m scripts.run_recurring_analytics --name xgb_ols_weekly
+uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
+uv run python -m scripts.agents.edge_analysis --json
+```
+
+Interpretation rules:
+
+| What | Why | How |
+|---|---|---|
+| D0 XGB live PF | This is the live D0 strategy being evaluated | Use `scripts.report_d0_xgb_running_max_metrics`, not legacy `order_log` alone |
+| Clean window | May 20 includes rollout residue | Prefer May 21 or May 22 before drawing PF conclusions |
+| Segment conclusions | Avoid overreacting to small samples | Require resolved-date and closed-position counts before kill/enable decisions |
+| Legacy edge script | Useful background, not current D0 XGB truth | Treat `scripts.agents.edge_analysis` as broad context unless updated to current live tables |
+| Side/source slices | PF can differ sharply by side and source | Split by YES/NO, edge bucket, city, tier, source, and observation freshness |
+
+## /post-reset
+
+Run:
+
+```bash
+uv run python -m scripts.post_restart_recover
+uv run python -m scripts.post_restart_gate --json
+uv run python -m scripts.health_check --post-restart
+uv run python -m scripts.validate_v2_execution --hours 24
+uv run python -m scripts.validate_v2_collectors --hours 48 --check
+uv run python -m scripts.reconcile_live --fills
+uv run python -m scripts.reconcile_live --api-check
+uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2 --json
+```
+
+Escalate when:
+
+| What | Why | How |
+|---|---|---|
+| Duplicate v2 | Could place duplicate or stale live orders | More than one `v2.main` PID |
+| Fill mismatch | DB risk is wrong | Any unresolved `reconcile_live` discrepancy |
+| No signals | Model or collector loop may be stuck | No fresh `v2_signals` after first cycle |
+| D0 XGB min-share rejects | Live sizing floor is broken | Fresh `below_min_shares` after restart |
+| CLOB/API block | Model can fire but placement cannot clear | Fresh 403, auth, region, or unavailable-market rejects |
+
+## /new-market
+
+Use this checklist before enabling a city:
+
+| What | Why | How |
+|---|---|---|
+| Polymarket resolver match | Buckets resolve against a specific city/station/date | Confirm market city, local timezone, unit, and resolver source |
+| WU daily and intraday | WU is the settlement anchor where available | Probe WU station/country code and daily row availability |
+| Running-max source | D0 live needs fresh observed state | Validate WU intraday, then METAR/IEM, then Open-Meteo proxy with label |
+| NWP coverage | D1/D2 and remaining-day D0 need forecast context | Confirm Open-Meteo/NWP model availability and backfill |
+| Analytics handoff | New city should not trade blind | Add recurring slices for city, tier, lead, side, edge bucket, source, PF, and reject reasons |

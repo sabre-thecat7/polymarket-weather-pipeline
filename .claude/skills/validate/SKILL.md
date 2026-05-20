@@ -6,6 +6,9 @@ user-invocable: true
 
 Run validation for the polymarket trading pipeline (V1 + V2).
 
+Canonical operator reference: `docs/OPS_COMMANDS.md`. Prefer the commands there when
+this skill conflicts with older inline notes.
+
 ## DB Split Validation
 
 0. **Verify split DBs exist and are populated**:
