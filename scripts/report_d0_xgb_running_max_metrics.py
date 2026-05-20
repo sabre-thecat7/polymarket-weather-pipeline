@@ -379,6 +379,14 @@ def build_report_from_conn(
         if _accepted_by_policy(row)
         and (_is_open_meteo_source(row) or _edge_bucket(row.get("edge")) == "5-10%")
     )
+    min_order_shares_floor = round(float(v2cfg.V2_D0_XGB_MIN_ORDER_SHARES), 3)
+    accepted_below_min_share_count = sum(
+        1
+        for row in rows
+        if _accepted_by_policy(row)
+        and _safe_float(row.get("shares")) > 0
+        and _safe_float(row.get("shares")) + 1e-9 < min_order_shares_floor
+    )
 
     window_working_count = sum(status_counts.get(s, 0) for s in WORKING_STATUSES)
     working_count = len(active_working_rows)
@@ -424,7 +432,9 @@ def build_report_from_conn(
         "stale_source_count": source_quality_counts.get("blocked", 0),
         "terminal_reason_counts": dict(terminal_counts),
         "reject_reason_counts": dict(reject_reason_counts),
+        "min_order_shares_floor": min_order_shares_floor,
         "below_min_shares_count": reject_reason_counts.get("below_min_shares", 0),
+        "accepted_below_min_share_count": accepted_below_min_share_count,
         "open_meteo_block_count": reject_reason_counts.get(
             getattr(
                 v2cfg,

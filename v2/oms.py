@@ -1704,13 +1704,9 @@ class OMS:
                 return None
 
             # Apply size adjustment from risk gate (e.g., spread sizing)
-            size_before_risk_mult = size
             size = round(size * size_mult, 2)
-            if d0_xgb_hard_size_cap is not None and size_mult < 1:
-                d0_xgb_hard_size_cap = round(
-                    min(float(d0_xgb_hard_size_cap), float(size_before_risk_mult) * size_mult),
-                    2,
-                )
+            # D0 XGB treats a passing risk gate as permission to post the CLOB
+            # minimum ticket. Budget gates below still bound the topped-up size.
 
         size = self._apply_d0_xgb_live_min_post_notional(
             signal,

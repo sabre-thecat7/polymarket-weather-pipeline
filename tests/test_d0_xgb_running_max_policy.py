@@ -424,7 +424,7 @@ async def test_d0_xgb_min_share_top_up_still_respects_budget_caps(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_d0_xgb_min_share_top_up_does_not_bypass_risk_size_cap(monkeypatch):
+async def test_d0_xgb_min_share_top_up_bypasses_risk_size_shrink_after_gate_passes(monkeypatch):
     from v2.oms import OMS
 
     monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
@@ -436,15 +436,66 @@ async def test_d0_xgb_min_share_top_up_does_not_bypass_risk_size_cap(monkeypatch
     with (
         patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
         patch.object(oms, "_is_duplicate", return_value=False),
+        patch.object(oms, "_d0_xgb_budget_reject_reason", return_value=None),
         patch.object(oms, "_insert_order", return_value=4244) as mock_insert,
+        patch.object(
+            oms,
+            "_read_book_depth",
+            new_callable=AsyncMock,
+            return_value={"ask_depth": 0, "bid_depth": 0},
+        ),
+        patch.object(oms, "_place_live_order", new_callable=AsyncMock),
     ):
         result = await oms.on_signal(d0_signal(side="NO", price=0.60, edge=-0.10, size_usd=5.0))
 
-    assert result is None
+    assert result is not None
     inserted = mock_insert.call_args.args[0]
-    assert inserted["reject_reason"] == "below_min_shares"
-    assert inserted["size_usd"] == pytest.approx(2.0)
-    assert inserted["shares"] == pytest.approx(2.0 / 0.60)
+    assert inserted.get("reject_reason") is None
+    assert inserted["size_usd"] == pytest.approx(3.0)
+    assert inserted["shares"] == pytest.approx(5.0)
+
+
+def test_d0_xgb_min_share_top_up_does_not_apply_to_sell_actions(monkeypatch):
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_MIN_ORDER_SHARES", 5.0)
+    oms = OMS(mode="live")
+
+    size = oms._apply_d0_xgb_live_min_shares(
+        d0_signal(order_action="SELL", side="NO", price=0.60, edge=-0.10),
+        size=1.20,
+        rounded_price=0.60,
+        min_order_shares=5.0,
+    )
+
+    assert size == pytest.approx(1.20)
+
+
+@pytest.mark.parametrize(
+    ("mode", "signal_overrides"),
+    [
+        ("dry", {}),
+        ("live", {"signal_source": "ols"}),
+    ],
+)
+def test_d0_xgb_min_share_top_up_does_not_apply_outside_live_xgb_sleeve(
+    monkeypatch,
+    mode,
+    signal_overrides,
+):
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_MIN_ORDER_SHARES", 5.0)
+    oms = OMS(mode=mode)
+
+    size = oms._apply_d0_xgb_live_min_shares(
+        d0_signal(side="NO", price=0.60, edge=-0.10, **signal_overrides),
+        size=1.20,
+        rounded_price=0.60,
+        min_order_shares=5.0,
+    )
+
+    assert size == pytest.approx(1.20)
 
 
 def test_oms_tags_live_d0_xgb_order_for_dashboard(monkeypatch):

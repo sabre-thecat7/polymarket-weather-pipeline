@@ -18,8 +18,8 @@ Existing flat files under `reports/` are legacy/ad hoc artifacts unless a curren
 
 | Frequency | Report | Command | Output | Green / Action |
 |---|---|---|---|---|
-| Event-driven after restart or D0 XGB issue | D0 XGB order health | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_2h` | `reports/recurring/event/d0_xgb_live_2h/` | No hash-only blockers, no sent-without-CLOB rows, no ghost-blocked duplicate/opposing rows |
-| Daily | D0 XGB live PF-max review | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h` | `reports/recurring/daily/d0_xgb_live_24h/` | PF >= 1.5, zero accepted Open-Meteo live D0 XGB, zero accepted `5-10%` edge D0 XGB, source freshness healthy |
+| Event-driven after restart or D0 XGB issue | D0 XGB order health | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_2h` | `reports/recurring/event/d0_xgb_live_2h/` | No hash-only blockers, no sent-without-CLOB rows, no ghost-blocked duplicate/opposing rows, `below_min_shares_count == 0`, and `accepted_below_min_share_count == 0` |
+| Daily | D0 XGB live PF-max review | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h` | `reports/recurring/daily/d0_xgb_live_24h/` | PF >= 1.5, zero accepted Open-Meteo live D0 XGB, zero accepted `5-10%` edge D0 XGB, `below_min_shares_count == 0`, `accepted_below_min_share_count == 0`, source freshness healthy |
 | Daily | D1 YES lotto live review | `uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h` | `reports/recurring/daily/d1_yes_lotto_live_24h/` | Fill quality, stale cancels, PF/PnL, OLS/XGB split, and city concentration reviewed |
 | Daily | Execution validation | `uv run python -m scripts.run_recurring_analytics --name execution_validate_24h` | `reports/recurring/daily/execution_validate_24h/` | No policy violations, no unexplained dry/live gaps, reject reasons understood |
 | Daily | Wallet intelligence | `uv run python -m scripts.run_recurring_analytics --name wallet_intelligence_daily` | `reports/recurring/daily/wallet_intelligence_daily/` | Research-only wallet behavior reviewed; no direct routing changes |
