@@ -455,6 +455,45 @@ async def test_d0_xgb_min_share_top_up_bypasses_risk_size_shrink_after_gate_pass
     assert inserted["shares"] == pytest.approx(5.0)
 
 
+@pytest.mark.asyncio
+async def test_d0_xgb_min_share_top_up_allows_float_near_share_floor(monkeypatch):
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_MIN_ORDER_SHARES", 5.0)
+    oms = OMS(exchange=MagicMock(), mode="live")
+
+    with (
+        patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
+        patch.object(oms, "_is_duplicate", return_value=False),
+        patch.object(oms, "_d0_xgb_budget_reject_reason", return_value=None),
+        patch.object(oms, "_insert_order", return_value=4245) as mock_insert,
+        patch.object(
+            oms,
+            "_read_book_depth",
+            new_callable=AsyncMock,
+            return_value={"ask_depth": 0, "bid_depth": 0},
+        ),
+        patch.object(oms, "_place_live_order", new_callable=AsyncMock),
+    ):
+        result = await oms.on_signal(
+            d0_signal(
+                city="Moscow",
+                bucket="29°C",
+                side="NO",
+                price=0.665,
+                edge=-0.2357,
+                size_usd=3.3,
+            )
+        )
+
+    assert result is not None
+    inserted = mock_insert.call_args.args[0]
+    assert inserted.get("reject_reason") is None
+    assert inserted["size_usd"] == pytest.approx(3.3)
+    assert inserted["shares"] == pytest.approx(5.0)
+
+
 def test_d0_xgb_min_share_top_up_does_not_apply_to_sell_actions(monkeypatch):
     from v2.oms import OMS
 
