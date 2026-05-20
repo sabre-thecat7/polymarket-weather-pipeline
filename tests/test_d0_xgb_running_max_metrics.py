@@ -219,6 +219,8 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
     assert report["summary"]["source_counts"] == {"metar": 1, "open_meteo_proxy": 1, "unknown": 1}
     assert report["summary"]["source_quality_counts"] == {"full": 1, "reduced": 1, "blocked": 1}
     assert report["summary"]["source_age_p95_min"] == 40.0
+    assert report["summary"]["min_order_shares_floor"] == 5.0
+    assert report["summary"]["accepted_below_min_share_count"] == 0
     assert report["summary"]["accepted_open_meteo_live_d0_xgb_count"] == 1
     assert report["summary"]["accepted_edge_5_10_live_d0_xgb_count"] == 1
     assert report["summary"]["accepted_policy_violation_count"] == 2
@@ -358,6 +360,8 @@ def test_report_summarizes_d0_xgb_pf_by_side_edge_tier_and_source():
     report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-20T13:00:00+00:00")
 
     assert report["summary"]["below_min_shares_count"] == 1
+    assert report["summary"]["min_order_shares_floor"] == 5.0
+    assert report["summary"]["accepted_below_min_share_count"] == 0
     assert report["summary"]["open_meteo_block_count"] == 1
     assert report["summary"]["accepted_open_meteo_live_d0_xgb_count"] == 0
     assert report["summary"]["accepted_edge_5_10_live_d0_xgb_count"] == 0
@@ -371,6 +375,70 @@ def test_report_summarizes_d0_xgb_pf_by_side_edge_tier_and_source():
         "pf": 2.0,
         "pnl": 6.0,
     }
+
+
+def test_report_flags_accepted_rows_below_configured_min_share_floor():
+    conn = setup_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
+            terminal_reason, reject_reason, observed_max_source, observed_max_age_min)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "2026-05-20T12:00:00+00:00",
+                "NYC",
+                "2026-05-20",
+                "70-71",
+                "NO",
+                0.60,
+                2.94,
+                4.9,
+                -0.12,
+                "xgb",
+                "acked",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                None,
+                None,
+                "metar",
+                12.0,
+            ),
+            (
+                2,
+                "2026-05-20T12:01:00+00:00",
+                "NYC",
+                "2026-05-20",
+                "72-73",
+                "NO",
+                0.60,
+                1.8,
+                3.0,
+                -0.12,
+                "xgb",
+                "rejected",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                None,
+                "below_min_shares",
+                "metar",
+                12.0,
+            ),
+        ],
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-20T13:00:00+00:00")
+
+    assert report["summary"]["min_order_shares_floor"] == 5.0
+    assert report["summary"]["below_min_shares_count"] == 1
+    assert report["summary"]["accepted_below_min_share_count"] == 1
 
 
 def test_report_counts_lineage_and_non_exact_d0_rows():
