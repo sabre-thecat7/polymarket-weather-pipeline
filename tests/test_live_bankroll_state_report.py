@@ -24,6 +24,8 @@ def _make_conn(*, algo_column: str = "algo"):
             mode TEXT,
             market_date TEXT,
             exit_ts TEXT,
+            updated_at TEXT,
+            created_at TEXT,
             pnl REAL
         )"""
     )
@@ -92,6 +94,36 @@ def test_build_report_counts_live_order_blockers(monkeypatch):
     assert payload["working_live_with_clob_count"] == 1
 
 
+def test_build_report_counts_old_active_d0_blockers(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = _make_conn()
+    conn.execute(
+        """INSERT INTO v2_orders(status, mode, algo, clob_order_id, order_hash, reject_reason, created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        (
+            "sent",
+            "live",
+            "d0_xgb_running_max_limit_escalation",
+            "",
+            "0xoldhash",
+            None,
+            "2026-05-19T04:00:00Z",
+        ),
+    )
+    monkeypatch.setattr(report, "get_conn", lambda tier: conn)
+    monkeypatch.setattr(report, "effective_bankroll", lambda mode: 2500.0)
+    monkeypatch.setattr(report, "drawdown_multiplier", lambda mode: 1.0)
+    monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+
+    payload = report.build_report(hours=24)
+
+    assert payload["live_order_count"] == 0
+    assert payload["d0_xgb_hash_only_live_count"] == 1
+    assert payload["d0_xgb_sent_without_clob_count"] == 1
+    assert payload["green"] is False
+
+
 def test_build_report_uses_execution_algo_when_present(monkeypatch):
     import scripts.report_live_bankroll_state as report
 
@@ -136,3 +168,21 @@ def test_main_json_output(monkeypatch, capsys):
     assert report.main(["--hours", "2", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out == {"bankroll_live": 2500.0, "hours": 2}
+
+
+def test_build_report_degrades_on_missing_schema(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE v2_orders (status TEXT, mode TEXT)")
+    conn.execute("CREATE TABLE v2_positions (status TEXT, mode TEXT)")
+    monkeypatch.setattr(report, "get_conn", lambda tier: conn)
+
+    payload = report.build_report(hours=24)
+
+    assert payload["schema_ok"] is False
+    assert payload["bankroll_read_ok"] is False
+    assert payload["green"] is False
+    assert "v2_orders.created_at" in payload["schema_missing"]
+    assert "v2_positions.pnl" in payload["schema_missing"]

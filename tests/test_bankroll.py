@@ -164,10 +164,19 @@ class TestLiveBankrollEpoch:
                     "closed",
                     "live",
                     "2026-05-21",
-                    "2026-05-21T05:00:00Z",
-                    "2026-05-21T05:00:00Z",
-                    "2026-05-21T04:30:00Z",
+                    "2026-05-21T05:00:00+00:00",
+                    "2026-05-21T05:00:00+00:00",
+                    "2026-05-21T04:30:00+00:00",
                     25.0,
+                ),
+                (
+                    "closed",
+                    "live",
+                    "2026-05-21",
+                    "not-a-timestamp",
+                    "2026-05-21T05:10:00Z",
+                    "2026-05-21T04:30:00Z",
+                    3.0,
                 ),
                 (
                     "closed",
@@ -196,7 +205,68 @@ class TestLiveBankrollEpoch:
             "2026-05-21T04:00:00Z",
         )
 
-        assert bankroll._get_realized_pnl(mode="live") == 25.0
+        assert bankroll._get_realized_pnl(mode="live") == 28.0
+
+    def test_dry_realized_pnl_keeps_date_only_epoch(self, monkeypatch):
+        from v2 import bankroll
+
+        conn = self._conn()
+        conn.executemany(
+            """INSERT INTO v2_positions(status, mode, market_date, exit_ts, updated_at, created_at, pnl)
+               VALUES (?,?,?,?,?,?,?)""",
+            [
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-20",
+                    "2026-05-20T23:00:00Z",
+                    "2026-05-20T23:00:00Z",
+                    "2026-05-20T23:00:00Z",
+                    99.0,
+                ),
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-21",
+                    "2000-01-01T00:00:00Z",
+                    "2000-01-01T00:00:00Z",
+                    "2000-01-01T00:00:00Z",
+                    42.0,
+                ),
+            ],
+        )
+        monkeypatch.setattr(bankroll, "get_conn", lambda tier: conn)
+        monkeypatch.setattr(bankroll.v2cfg, "DRY_EPOCH_DATE", "2026-05-21")
+
+        assert bankroll._get_realized_pnl(mode="dry") == 42.0
+
+        conn = self._conn()
+        conn.executemany(
+            """INSERT INTO v2_positions(status, mode, market_date, exit_ts, updated_at, created_at, pnl)
+               VALUES (?,?,?,?,?,?,?)""",
+            [
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-20",
+                    "2026-05-20T23:00:00Z",
+                    "2026-05-20T23:00:00Z",
+                    "2026-05-20T23:00:00Z",
+                    99.0,
+                ),
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-21",
+                    "2000-01-01T00:00:00Z",
+                    "2000-01-01T00:00:00Z",
+                    "2000-01-01T00:00:00Z",
+                    42.0,
+                ),
+            ],
+        )
+        monkeypatch.setattr(bankroll, "get_conn", lambda tier: conn)
+        assert bankroll._get_peak_equity(mode="dry", base=1000.0) == 1042.0
 
     def test_live_effective_bankroll_resets_to_base_when_no_post_epoch_closed_pnl(
         self,
