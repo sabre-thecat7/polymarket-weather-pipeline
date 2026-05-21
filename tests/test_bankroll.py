@@ -6,8 +6,11 @@ compound adds realized P&L.
 """
 
 import os
+import sqlite3
 import sys
 from unittest.mock import patch
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -123,3 +126,238 @@ class TestDrawdownMultiplier:
 
         result = drawdown_multiplier(mode="dry")
         assert result == 1.0
+
+
+class TestLiveBankrollEpoch:
+    def _conn(self):
+        conn = sqlite3.connect(":memory:")
+        conn.execute(
+            """CREATE TABLE v2_positions (
+                id INTEGER PRIMARY KEY,
+                status TEXT,
+                mode TEXT,
+                market_date TEXT,
+                exit_ts TEXT,
+                updated_at TEXT,
+                created_at TEXT,
+                pnl REAL
+            )"""
+        )
+        return conn
+
+    def test_live_realized_pnl_uses_exit_ts_epoch(self, monkeypatch):
+        from v2 import bankroll
+
+        conn = self._conn()
+        conn.executemany(
+            """INSERT INTO v2_positions(status, mode, market_date, exit_ts, updated_at, created_at, pnl)
+               VALUES (?,?,?,?,?,?,?)""",
+            [
+                (
+                    "closed",
+                    "live",
+                    "2026-05-20",
+                    "2026-05-20T12:00:00Z",
+                    "2026-05-20T12:00:00Z",
+                    "2026-05-20T11:00:00Z",
+                    -600.0,
+                ),
+                (
+                    "closed",
+                    "live",
+                    "2026-05-20",
+                    "2026-05-21T04:30:00Z",
+                    "2026-05-21T04:30:00Z",
+                    "2026-05-20T23:30:00Z",
+                    7.0,
+                ),
+                (
+                    "closed",
+                    "live",
+                    "2026-05-21",
+                    "2026-05-21T05:00:00+00:00",
+                    "2026-05-21T05:00:00+00:00",
+                    "2026-05-21T04:30:00+00:00",
+                    25.0,
+                ),
+                (
+                    "closed",
+                    "live",
+                    "2026-05-21",
+                    "not-a-timestamp",
+                    "2026-05-21T05:10:00Z",
+                    "2026-05-21T04:30:00Z",
+                    3.0,
+                ),
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-21",
+                    "2026-05-21T05:00:00Z",
+                    "2026-05-21T05:00:00Z",
+                    "2026-05-21T04:30:00Z",
+                    999.0,
+                ),
+                (
+                    "open",
+                    "live",
+                    "2026-05-21",
+                    None,
+                    "2026-05-21T05:00:00Z",
+                    "2026-05-21T04:30:00Z",
+                    100.0,
+                ),
+            ],
+        )
+        monkeypatch.setattr(bankroll, "get_conn", lambda tier: conn)
+        monkeypatch.setattr(
+            bankroll.v2cfg,
+            "V2_LIVE_BANKROLL_EPOCH_TS",
+            "2026-05-21T04:00:00Z",
+        )
+
+        assert bankroll._get_realized_pnl(mode="live") == 35.0
+
+    def test_dry_realized_pnl_keeps_date_only_epoch(self, monkeypatch):
+        from v2 import bankroll
+
+        conn = self._conn()
+        conn.executemany(
+            """INSERT INTO v2_positions(status, mode, market_date, exit_ts, updated_at, created_at, pnl)
+               VALUES (?,?,?,?,?,?,?)""",
+            [
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-20",
+                    "2026-05-20T23:00:00Z",
+                    "2026-05-20T23:00:00Z",
+                    "2026-05-20T23:00:00Z",
+                    99.0,
+                ),
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-21",
+                    "2000-01-01T00:00:00Z",
+                    "2000-01-01T00:00:00Z",
+                    "2000-01-01T00:00:00Z",
+                    42.0,
+                ),
+            ],
+        )
+        monkeypatch.setattr(bankroll, "get_conn", lambda tier: conn)
+        monkeypatch.setattr(bankroll.v2cfg, "DRY_EPOCH_DATE", "2026-05-21")
+
+        assert bankroll._get_realized_pnl(mode="dry") == 42.0
+
+        conn = self._conn()
+        conn.executemany(
+            """INSERT INTO v2_positions(status, mode, market_date, exit_ts, updated_at, created_at, pnl)
+               VALUES (?,?,?,?,?,?,?)""",
+            [
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-20",
+                    "2026-05-20T23:00:00Z",
+                    "2026-05-20T23:00:00Z",
+                    "2026-05-20T23:00:00Z",
+                    99.0,
+                ),
+                (
+                    "closed",
+                    "dry",
+                    "2026-05-21",
+                    "2000-01-01T00:00:00Z",
+                    "2000-01-01T00:00:00Z",
+                    "2000-01-01T00:00:00Z",
+                    42.0,
+                ),
+            ],
+        )
+        monkeypatch.setattr(bankroll, "get_conn", lambda tier: conn)
+        assert bankroll._get_peak_equity(mode="dry", base=1000.0) == 1042.0
+
+    def test_live_effective_bankroll_resets_to_base_when_no_post_epoch_closed_pnl(
+        self,
+        monkeypatch,
+    ):
+        from v2 import bankroll
+
+        conn = self._conn()
+        conn.execute(
+            """INSERT INTO v2_positions(status, mode, market_date, exit_ts, updated_at, created_at, pnl)
+               VALUES (?,?,?,?,?,?,?)""",
+            (
+                "closed",
+                "live",
+                "2026-05-20",
+                "2026-05-20T12:00:00Z",
+                "2026-05-20T12:00:00Z",
+                "2026-05-20T11:00:00Z",
+                -600.0,
+            ),
+        )
+        monkeypatch.setattr(bankroll, "get_conn", lambda tier: conn)
+        monkeypatch.setattr(bankroll.config, "LIVE_BANKROLL_START", 2500.0)
+        monkeypatch.setattr(
+            bankroll.v2cfg,
+            "V2_LIVE_BANKROLL_EPOCH_TS",
+            "2026-05-21T04:00:00Z",
+        )
+
+        assert bankroll.effective_bankroll(compounding=True, mode="live") == 2500.0
+
+    def test_live_drawdown_multiplier_uses_post_epoch_peak(self, monkeypatch):
+        from v2 import bankroll
+
+        conn = self._conn()
+        conn.executemany(
+            """INSERT INTO v2_positions(status, mode, market_date, exit_ts, updated_at, created_at, pnl)
+               VALUES (?,?,?,?,?,?,?)""",
+            [
+                (
+                    "closed",
+                    "live",
+                    "2026-05-20",
+                    "2026-05-20T12:00:00Z",
+                    "2026-05-20T12:00:00Z",
+                    "2026-05-20T11:00:00Z",
+                    -600.0,
+                ),
+                (
+                    "closed",
+                    "live",
+                    "2026-05-21",
+                    "2026-05-21T05:00:00Z",
+                    "2026-05-21T05:00:00Z",
+                    "2026-05-21T04:30:00Z",
+                    10.0,
+                ),
+            ],
+        )
+        monkeypatch.setattr(bankroll, "get_conn", lambda tier: conn)
+        monkeypatch.setattr(bankroll.config, "LIVE_BANKROLL_START", 2500.0)
+        monkeypatch.setattr(bankroll.v2cfg, "V2_COMPOUNDING", True)
+        monkeypatch.setattr(
+            bankroll.v2cfg,
+            "V2_LIVE_BANKROLL_EPOCH_TS",
+            "2026-05-21T04:00:00Z",
+        )
+
+        assert bankroll.drawdown_multiplier(mode="live") == 1.0
+
+    def test_live_invalid_epoch_raises_before_sizing(self, monkeypatch):
+        from v2 import bankroll
+
+        monkeypatch.setattr(
+            bankroll.v2cfg,
+            "V2_LIVE_BANKROLL_EPOCH_TS",
+            "not-a-date",
+        )
+
+        with pytest.raises(ValueError, match="V2_LIVE_BANKROLL_EPOCH_TS"):
+            bankroll._get_realized_pnl(mode="live")
+        with pytest.raises(ValueError, match="V2_LIVE_BANKROLL_EPOCH_TS"):
+            bankroll.effective_bankroll(compounding=True, mode="live")

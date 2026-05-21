@@ -190,6 +190,13 @@ DRY_EPOCH_DATE = "2026-04-07"
 
 V2_TRADE_MODE = os.environ.get("V2_TRADE_MODE", "dry")  # "dry" or "live"
 V2_COMPOUNDING = os.environ.get("V2_COMPOUNDING", "true").lower() == "true"  # True/False
+# Live bankroll clean-slate timestamp. Closed live PnL before this timestamp is
+# excluded from V2 live compounding so old order-state residue does not throttle
+# the current deployment bankroll.
+V2_LIVE_BANKROLL_EPOCH_TS = os.environ.get(
+    "V2_LIVE_BANKROLL_EPOCH_TS",
+    "2000-01-01T00:00:00Z",
+)
 
 # ── Live mode constraints ────────────────────────────────────────────
 V2_LIVE_ORDER_PLACEMENT_ENABLED = _env_bool("V2_LIVE_ORDER_PLACEMENT_ENABLED", False)

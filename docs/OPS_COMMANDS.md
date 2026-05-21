@@ -24,6 +24,7 @@ Run:
 
 ```bash
 uv run python -m scripts.health_check --post-restart
+uv run python -m scripts.report_live_bankroll_state --hours 24 --json
 pgrep -fl 'v2\.main|scheduler\.py'
 launchctl list | rg 'com\.polymarket\.weather|com\.polymarket\.v2'
 ```
@@ -35,6 +36,7 @@ Expected:
 | Health status | System is safe to observe or trade | `Overall: GO` or only known non-trading warnings |
 | Process count | Avoid duplicate live placers | Exactly one `v2.main` and one scheduler process |
 | Collector freshness | D0 decisions need current weather and market state | Forecast, station, and market snapshots fresh |
+| Live bankroll basis | Order sizing should use the clean `$2,500` deployment base | `bankroll_live >= 2500` and `drawdown_multiplier_live == 1.0` after reset |
 | D0 XGB posture | Live D0 XGB should be routable | No current CLOB, ghost, stale-source, or min-share blocker |
 
 ## /validate
@@ -43,6 +45,7 @@ Run:
 
 ```bash
 uv run python -m scripts.validate_v2_execution --hours 24
+uv run python -m scripts.report_live_bankroll_state --hours 24 --json
 uv run python -m scripts.reconcile_live --fills
 uv run python -m scripts.reconcile_live --api-check
 uv run python -m scripts.run_recurring_analytics --name execution_validate_24h
@@ -56,6 +59,7 @@ Expected:
 | Orphans | Filled orders must have positions | 0 filled entry orders without positions |
 | CLOB reconcile | DB position shares must match exchange order fills | `Discrepancies: 0` |
 | API reconcile | DB holdings must match wallet Data API | `Discrepancies: 0` |
+| Live bankroll order state | Sizing and D0 XGB order state must be safe before unattended trading | `green: true` in `scripts.report_live_bankroll_state` output |
 | Reject attribution | Live misses need clear reasons | No unexplained D0 XGB or D1 YES lotto reject cluster |
 
 ## /edge-analysis
@@ -92,6 +96,7 @@ uv run python -m scripts.validate_v2_execution --hours 24
 uv run python -m scripts.validate_v2_collectors --hours 48 --check
 uv run python -m scripts.reconcile_live --fills
 uv run python -m scripts.reconcile_live --api-check
+uv run python -m scripts.report_live_bankroll_state --hours 24 --json
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2 --json
 ```
 
@@ -101,6 +106,7 @@ Escalate when:
 |---|---|---|
 | Duplicate v2 | Could place duplicate or stale live orders | More than one `v2.main` PID |
 | Fill mismatch | DB risk is wrong | Any unresolved `reconcile_live` discrepancy |
+| Live bankroll epoch | Live sizing must use the intended reset point | `live_bankroll_epoch_configured: true`, expected reset timestamp, and `green: true` |
 | No signals | Model or collector loop may be stuck | No fresh `v2_signals` after first cycle |
 | D0 XGB min-share rejects | Live sizing floor is broken | Fresh `below_min_shares` after restart |
 | CLOB/API block | Model can fire but placement cannot clear | Fresh 403, auth, region, or unavailable-market rejects |

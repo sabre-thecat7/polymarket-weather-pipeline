@@ -14,6 +14,7 @@ Config: v2/config.py V2_COMPOUNDING, main config.py BANKROLL
 import logging
 import os
 import sys
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -22,6 +23,48 @@ from db_router import get_conn
 from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
+
+
+def _parse_epoch_ts(ts_epoch: str) -> str:
+    try:
+        parsed = datetime.fromisoformat(ts_epoch.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid V2_LIVE_BANKROLL_EPOCH_TS: {ts_epoch!r}") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"V2_LIVE_BANKROLL_EPOCH_TS must include timezone: {ts_epoch!r}")
+    return ts_epoch
+
+
+def _epoch_for_mode(mode: str) -> tuple[str, str | None]:
+    """Return (date_epoch, ts_epoch) for bankroll PnL filters.
+
+    Dry mode intentionally keeps the historical date-only filter. Live mode gets
+    an additional timestamp filter so old live PnL before a reset does not
+    throttle the current bankroll.
+    """
+    if mode == "live":
+        ts_epoch = getattr(v2cfg, "V2_LIVE_BANKROLL_EPOCH_TS", "2000-01-01T00:00:00Z")
+        _parse_epoch_ts(ts_epoch)
+        return ts_epoch[:10], ts_epoch
+    return v2cfg.DRY_EPOCH_DATE, None
+
+
+def _position_ts_expr() -> str:
+    return (
+        "COALESCE("
+        "datetime(replace(exit_ts, 'Z', '+00:00')), "
+        "datetime(replace(updated_at, 'Z', '+00:00')), "
+        "datetime(replace(created_at, 'Z', '+00:00')), "
+        "datetime(market_date || 'T00:00:00+00:00'))"
+    )
+
+
+def _live_ts_filter() -> tuple[str, list[str]]:
+    _, ts_epoch = _epoch_for_mode("live")
+    return (
+        f"AND {_position_ts_expr()} >= datetime(replace(?, 'Z', '+00:00'))",
+        [ts_epoch or "2000-01-01T00:00:00Z"],
+    )
 
 
 def effective_bankroll(compounding: bool = None, mode: str = None) -> float:
@@ -117,15 +160,40 @@ def _get_peak_equity(mode: str = "dry", base: float = 0) -> float:
     conn = None
     try:
         conn = get_conn("trading")
-        epoch = v2cfg.DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
+        date_epoch, ts_epoch = _epoch_for_mode(mode)
+
+        if ts_epoch:
+            ts_filter, ts_params = _live_ts_filter()
+            rows = conn.execute(
+                f"""SELECT pnl
+                   FROM v2_positions
+                   WHERE status='closed'
+                     AND mode=?
+                     {ts_filter}
+                   ORDER BY {_position_ts_expr()}, id""",
+                [mode, *ts_params],
+            ).fetchall()
+
+            cum = base
+            peak = base
+            for (pnl,) in rows:
+                cum += pnl or 0
+                peak = max(peak, cum)
+
+            return peak
+
+        where = """status='closed'
+                 AND mode=?
+                 AND market_date >= ?"""
+        params = [mode, date_epoch]
 
         # Running max of (base + cumulative P&L) across resolved dates
         rows = conn.execute(
-            """SELECT market_date, SUM(pnl) as day_pnl
+            f"""SELECT market_date, SUM(pnl) as day_pnl
                FROM v2_positions
-               WHERE status='closed' AND mode=? AND market_date >= ?
+               WHERE {where}
                GROUP BY market_date ORDER BY market_date""",
-            [mode, epoch],
+            params,
         ).fetchall()
 
         if not rows:
@@ -138,7 +206,9 @@ def _get_peak_equity(mode: str = "dry", base: float = 0) -> float:
             peak = max(peak, cum)
 
         return peak
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, ValueError) and "V2_LIVE_BANKROLL_EPOCH_TS" in str(exc):
+            raise
         log.debug("Failed to compute peak equity — returning base")
         return base
     finally:
@@ -152,19 +222,38 @@ def _get_realized_pnl(mode: str = "dry") -> float:
     For dry mode, only counts positions created after Strategy J clean slate
     (DRY_EPOCH) so the bankroll computation starts fresh.
     """
-    # Strategy J clean slate — single source of truth in v2/config.py
-    DRY_EPOCH_DATE = v2cfg.DRY_EPOCH_DATE
     conn = None
     try:
         conn = get_conn("trading")
         conn.execute("PRAGMA busy_timeout=5000")
-        epoch = DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
+        date_epoch, ts_epoch = _epoch_for_mode(mode)
+        if ts_epoch:
+            ts_filter, ts_params = _live_ts_filter()
+            row = conn.execute(
+                f"""SELECT COALESCE(SUM(pnl), 0)
+                   FROM v2_positions
+                   WHERE status = 'closed'
+                     AND mode = ?
+                     {ts_filter}""",
+                [mode, *ts_params],
+            ).fetchone()
+            return row[0] if row else 0.0
+
+        where = """status = 'closed'
+                 AND mode = ?
+                 AND market_date >= ?"""
+        params = [mode, date_epoch]
+
         row = conn.execute(
-            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status = 'closed' AND mode = ? AND market_date >= ?",
-            [mode, epoch],
+            f"""SELECT COALESCE(SUM(pnl), 0)
+               FROM v2_positions
+               WHERE {where}""",
+            params,
         ).fetchone()
         return row[0] if row else 0.0
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, ValueError) and "V2_LIVE_BANKROLL_EPOCH_TS" in str(exc):
+            raise
         log.exception("Failed to read realized P&L — using 0")
         return 0.0
     finally:

@@ -519,3 +519,10 @@ def test_story17_morning_reeval_config_defaults_and_overrides(monkeypatch):
     assert cfg.MORNING_REEVAL_BLOCK_HOUR_LOCAL == 11
     assert cfg.MORNING_REEVAL_DEBOUNCE_S == 420
     assert cfg.MORNING_REEVAL_MAX_FORECAST_AGE_S == 7200
+
+
+def test_live_bankroll_epoch_ts_configured():
+    from v2 import config as v2cfg
+
+    assert isinstance(v2cfg.V2_LIVE_BANKROLL_EPOCH_TS, str)
+    assert v2cfg.V2_LIVE_BANKROLL_EPOCH_TS
