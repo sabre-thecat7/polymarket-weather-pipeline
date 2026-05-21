@@ -84,6 +84,12 @@ def _position_ts_expr() -> str:
     )
 
 
+def _order_activity_ts_expr(columns: set[str]) -> str:
+    if "updated_at" in columns:
+        return "COALESCE(updated_at, created_at)"
+    return "created_at"
+
+
 def _live_epoch_ts() -> str:
     epoch_ts = v2cfg.V2_LIVE_BANKROLL_EPOCH_TS
     if epoch_ts != DEFAULT_LIVE_BANKROLL_EPOCH_TS:
@@ -188,6 +194,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
         active_status_sql = _active_status_sql()
         active_status_params = list(ACTIVE_ORDER_STATUSES)
         d0_hash_only_stale_cutoff = _d0_hash_only_stale_cutoff()
+        order_activity_ts = _order_activity_ts_expr(order_columns)
         live_epoch_ts = _live_epoch_ts()
         issue_cutoff_ts = _issue_cutoff_ts(cutoff, live_epoch_ts)
 
@@ -256,7 +263,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
                       AND status IN ({active_status_sql})
                       AND COALESCE(clob_order_id, '') = ''
                       AND COALESCE(order_hash, '') != ''
-                      AND datetime(replace(created_at, 'Z', '+00:00')) < datetime(replace(?, 'Z', '+00:00'))""",
+                      AND datetime(replace({order_activity_ts}, 'Z', '+00:00')) < datetime(replace(?, 'Z', '+00:00'))""",
                     d0_algo_params + active_status_params + [d0_hash_only_stale_cutoff],
                 ),
                 "d0_xgb_hash_only_recent_count": _scalar(
@@ -267,7 +274,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
                       AND status IN ({active_status_sql})
                       AND COALESCE(clob_order_id, '') = ''
                       AND COALESCE(order_hash, '') != ''
-                      AND datetime(replace(created_at, 'Z', '+00:00')) >= datetime(replace(?, 'Z', '+00:00'))""",
+                      AND datetime(replace({order_activity_ts}, 'Z', '+00:00')) >= datetime(replace(?, 'Z', '+00:00'))""",
                     d0_algo_params + active_status_params + [d0_hash_only_stale_cutoff],
                 ),
                 "d0_xgb_sent_without_clob_count": _scalar(
@@ -277,7 +284,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
                       AND {d0_algo_sql}
                       AND status = 'sent'
                       AND COALESCE(clob_order_id, '') = ''
-                      AND datetime(replace(created_at, 'Z', '+00:00')) < datetime(replace(?, 'Z', '+00:00'))""",
+                      AND datetime(replace({order_activity_ts}, 'Z', '+00:00')) < datetime(replace(?, 'Z', '+00:00'))""",
                     d0_algo_params + [d0_hash_only_stale_cutoff],
                 ),
                 "d0_xgb_sent_without_clob_recent_count": _scalar(
@@ -287,7 +294,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
                       AND {d0_algo_sql}
                       AND status = 'sent'
                       AND COALESCE(clob_order_id, '') = ''
-                      AND datetime(replace(created_at, 'Z', '+00:00')) >= datetime(replace(?, 'Z', '+00:00'))""",
+                      AND datetime(replace({order_activity_ts}, 'Z', '+00:00')) >= datetime(replace(?, 'Z', '+00:00'))""",
                     d0_algo_params + [d0_hash_only_stale_cutoff],
                 ),
                 "below_min_shares_reject_count": _scalar(

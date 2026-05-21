@@ -14,7 +14,8 @@ def _make_conn(*, algo_column: str = "algo"):
             clob_order_id TEXT,
             order_hash TEXT,
             reject_reason TEXT,
-            created_at TEXT
+            created_at TEXT,
+            updated_at TEXT
         )"""
     )
     conn.execute(
@@ -145,6 +146,38 @@ def test_build_report_does_not_block_on_recent_hash_only_order(monkeypatch):
     monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
     monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
     monkeypatch.setattr(report, "_d0_hash_only_stale_cutoff", lambda: "2026-05-21T04:00:00Z")
+    monkeypatch.setattr(report, "_live_epoch_ts", lambda: "2026-05-21T00:00:00Z")
+
+    payload = report.build_report(hours=24)
+
+    assert payload["d0_xgb_hash_only_live_count"] == 0
+    assert payload["d0_xgb_hash_only_recent_count"] == 1
+    assert payload["d0_xgb_sent_without_clob_count"] == 0
+    assert payload["d0_xgb_sent_without_clob_recent_count"] == 1
+    assert payload["green"] is True
+
+
+def test_build_report_uses_updated_at_for_hash_only_staleness(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = _make_conn()
+    conn.execute(
+        """INSERT INTO v2_orders(status, mode, algo, clob_order_id, order_hash, reject_reason, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (
+            "sent",
+            "live",
+            "d0_xgb_running_max_limit_escalation",
+            "",
+            "0xactivehash",
+            None,
+            "2026-05-21T04:00:00Z",
+            "2026-05-21T04:06:00Z",
+        ),
+    )
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
+    monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+    monkeypatch.setattr(report, "_d0_hash_only_stale_cutoff", lambda: "2026-05-21T04:05:00Z")
     monkeypatch.setattr(report, "_live_epoch_ts", lambda: "2026-05-21T00:00:00Z")
 
     payload = report.build_report(hours=24)
