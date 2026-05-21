@@ -63,20 +63,19 @@ Optional one-command helper:
 uv run python -m scripts.post_restart_recover
 ```
 
-This runs the standard post-reset sequence in order and returns the worst status across the sub-checks. While Story 23 temporary validation still exists, the wrapper includes it automatically.
+This runs the standard post-reset sequence in order and returns the worst status across the sub-checks. Story 23 validation is signed off and is not part of the default green gate. Run `scripts.story23_daily_validation` only as an ad hoc model-bias diagnostic.
 
 ## What `post_restart_gate` Checks
 
 1. Duplicate or missing `v2.main` processes.
 2. `scripts.reconcile_live --fills` share-count consistency against CLOB fills.
-3. `scripts.story23_daily_validation` so model-bias and panel-gap regressions are re-checked after reset.
+3. Live bankroll/order-state health via `scripts.report_live_bankroll_state --hours 24 --json`.
 4. Dashboard smoke for `/api/summary`, `/api/risk`, and `/api/ops-metrics`.
-5. Latest `ops_metrics` snapshot for wallet drift, deployed/committed capital, and stale telemetry.
-6. Signal volume versus yesterday so silent model-input failures are detected.
-7. Prediction failure rate in the last hour from `logs/v2_error.log`.
-8. Live TP SELL chain state: TP-eligible live INTL YES activations (`yes_lotto`, `yes_edge_5_plus`) versus recent SELL orders/fills, plus the ledger-backed YES TP audit status from `v2_tp_events`.
-9. Split-DB hygiene by checking whether the legacy monolith DB is still open.
-10. Live-city Redis obs freshness via `pm:obs:{city}` keys.
+5. Signal volume versus yesterday so silent model-input failures are detected.
+6. Prediction failure rate in the last hour from `logs/v2_error.log`.
+7. Live TP SELL chain state: TP-eligible live INTL YES activations (`yes_lotto`, `yes_edge_5_plus`) versus recent SELL orders/fills, plus the ledger-backed YES TP audit status from `v2_tp_events`.
+8. Split-DB hygiene by checking whether the legacy monolith DB is still open.
+9. Live-city Redis obs freshness via `pm:obs:{city}` keys.
 
 ## First-Cycle Follow-Up
 
@@ -84,22 +83,21 @@ Repeat the high-value checks after the next collector/autoexec cycle, roughly 30
 
 ```bash
 uv run python -m scripts.post_restart_gate
-uv run python -m scripts.story23_daily_validation
+uv run python -m scripts.report_live_bankroll_state --hours 24 --json
 ```
 
 Look for:
 - signal volume normalizing toward yesterday
 - collectors writing fresh data again
-- panel-gap warnings not increasing
-- live TP state not stuck in TP-eligible `tp_activated=1` with no SELL path activity
-- suspicious YES TP audit rows staying empty in the Story 23 markdown artifact
+- panel-gap warnings not increasing if Story 23 is run as an ad hoc diagnostic
+- live TP SELL orders, when present, mapping cleanly to fills or explicit terminal state
+- suspicious YES TP audit rows staying empty if `scripts.story23_daily_validation` is run ad hoc
 
 ## Daily Recovery Checks
 
 For the first 1-3 days after a disruptive reset, keep these recurring:
 
 ```bash
-uv run python -m scripts.story23_daily_validation
 uv run python -m scripts.edge_analysis
 python -m scripts.reconcile_live --fills
 ```

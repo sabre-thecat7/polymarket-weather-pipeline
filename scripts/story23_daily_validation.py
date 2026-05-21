@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -43,6 +44,38 @@ LIVE_PANEL_GAP_WARN_C = 5.0
 OUTLIER_WARN_C = 5.0
 LOG_TAIL_BYTES = 2_000_000
 TP_ELIGIBLE_SEGMENTS = frozenset(v2cfg.TP_SHADOW_EXECUTE_SEGMENTS)
+
+
+def _launchctl_getenv(name: str) -> str | None:
+    try:
+        completed = subprocess.run(
+            ["launchctl", "getenv", name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except Exception:
+        return None
+    value = completed.stdout.strip()
+    return value or None
+
+
+def _runtime_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name) or _launchctl_getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _runtime_int(name: str, default: int) -> int:
+    raw = os.environ.get(name) or _launchctl_getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
 
 
 def _run_query(conn, query: str, params: list | tuple | None = None) -> pd.DataFrame:
@@ -118,7 +151,7 @@ def collect_story23_summary(base_date: str | None = None) -> dict:
         base_date = (datetime.now().date() - timedelta(days=1)).isoformat()
 
     live_cities = sorted(v2cfg.V2_LIVE_CITIES)
-    live_max_lead_hours = int(v2cfg.V2_LIVE_MAX_LEAD_HOURS)
+    live_max_lead_hours = _runtime_int("V2_LIVE_MAX_LEAD_HOURS", int(v2cfg.V2_LIVE_MAX_LEAD_HOURS))
     summary = {
         "run_date": run_date,
         "base_date": base_date,
@@ -126,7 +159,10 @@ def collect_story23_summary(base_date: str | None = None) -> dict:
         "weather_db": DB_PATHS["weather"],
         "live_cities": live_cities,
         "live_max_lead_hours": live_max_lead_hours,
-        "live_order_placement_enabled": bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED),
+        "live_order_placement_enabled": _runtime_bool(
+            "V2_LIVE_ORDER_PLACEMENT_ENABLED",
+            bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED),
+        ),
         "remove_after": "Remove after Story 23 validation closes.",
     }
 

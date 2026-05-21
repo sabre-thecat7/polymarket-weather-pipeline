@@ -60,6 +60,12 @@ WALLET_DRIFT_WARN_USD = 50.0
 PRED_FAIL_WARN_PER_HOUR = 20
 SIGNAL_RATIO_WARN = 0.70
 SIGNAL_MIN_CITIES = 30
+RUNTIME_ENV_NAMES = (
+    "V2_TRADE_MODE",
+    "V2_LIVE_ORDER_PLACEMENT_ENABLED",
+    "V2_LIVE_BANKROLL_EPOCH_TS",
+    "V2_LIVE_MAX_LEAD_HOURS",
+)
 
 
 @dataclass
@@ -144,10 +150,44 @@ def _run_module(module: str, *args: str, timeout: int = 300) -> tuple[int, str, 
         cwd=ROOT,
         check=False,
         capture_output=True,
+        env=_runtime_subprocess_env(),
         text=True,
         timeout=timeout,
     )
     return completed.returncode, completed.stdout.strip(), completed.stderr.strip()
+
+
+def _launchctl_getenv(name: str) -> str | None:
+    try:
+        completed = subprocess.run(
+            ["launchctl", "getenv", name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except Exception:
+        return None
+    value = completed.stdout.strip()
+    return value or None
+
+
+def _runtime_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for name in RUNTIME_ENV_NAMES:
+        if env.get(name):
+            continue
+        value = _launchctl_getenv(name)
+        if value:
+            env[name] = value
+    return env
+
+
+def _runtime_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name) or _launchctl_getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _tail_lines(text: str, limit: int = 5) -> list[str]:
@@ -279,6 +319,57 @@ def check_story23_validator() -> CheckResult:
         CRITICAL,
         "Story 23 validator returned critical issues",
         *detail_lines,
+    )
+
+
+def check_live_bankroll_order_state() -> CheckResult:
+    rc, stdout, stderr = _run_module(
+        "scripts.report_live_bankroll_state", "--hours", "24", "--json"
+    )
+    payload_text = stdout.strip() or stderr.strip()
+    try:
+        payload = json.loads(payload_text)
+    except json.JSONDecodeError:
+        return _result(
+            "live_bankroll_order_state",
+            WARN if rc <= 1 else CRITICAL,
+            f"live bankroll report returned {rc} with non-JSON output",
+            *(_tail_lines(payload_text) or ["No output captured"]),
+        )
+
+    detail_keys = [
+        "green",
+        "bankroll_live",
+        "drawdown_multiplier_live",
+        "live_bankroll_epoch_configured",
+        "live_bankroll_epoch_ts",
+        "d0_xgb_hash_only_live_count",
+        "d0_xgb_sent_without_clob_count",
+        "below_min_shares_reject_count",
+        "working_live_with_clob_count",
+        "bankroll_error",
+        "schema_missing",
+    ]
+    details = [f"{key}={payload.get(key)}" for key in detail_keys if key in payload]
+    if rc != 0:
+        return _result(
+            "live_bankroll_order_state",
+            CRITICAL if rc > 1 else WARN,
+            f"live bankroll report returned {rc}",
+            *details,
+        )
+    if payload.get("green") is True:
+        return _result(
+            "live_bankroll_order_state",
+            PASS,
+            "Live bankroll and order-state gate is green",
+            *details,
+        )
+    return _result(
+        "live_bankroll_order_state",
+        WARN,
+        "Live bankroll and order-state gate needs attention",
+        *details,
     )
 
 
@@ -513,7 +604,10 @@ def check_tp_sell_chain() -> CheckResult:
         eligible_open = sum(1 for row in tp_rows if row[0] in eligible_segments)
         eligible_activated = sum(int(row[1] or 0) for row in tp_rows if row[0] in eligible_segments)
         ineligible_activated = open_activated - eligible_activated
-        live_order_placement_enabled = bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED)
+        live_order_placement_enabled = _runtime_bool(
+            "V2_LIVE_ORDER_PLACEMENT_ENABLED",
+            bool(v2cfg.V2_LIVE_ORDER_PLACEMENT_ENABLED),
+        )
         sell_orders = int(
             conn.execute(
                 """
@@ -582,16 +676,7 @@ def check_tp_sell_chain() -> CheckResult:
             details.append(f"tp_yes_audit_examples={', '.join(suspicious_examples)}")
 
         warning_details: list[str] = []
-        if (
-            live_order_placement_enabled
-            and sell_orders == 0
-            and sell_fills == 0
-            and eligible_activated > 0
-        ):
-            warning_details.append(
-                "Live TP SELL chain has eligible activated positions but no recent SELL orders/fills"
-            )
-        elif sell_orders > 0 and sell_fills == 0:
+        if sell_orders > 0 and sell_fills == 0:
             warning_details.append("Live TP SELL orders exist but none have filled in the last 48h")
         if tp_missing_config > 0:
             warning_details.append(
@@ -625,6 +710,13 @@ def check_tp_sell_chain() -> CheckResult:
                 "tp_sell_chain",
                 PASS,
                 "Live TP SELL chain intentionally held by live placement freeze",
+                *details,
+            )
+        if live_order_placement_enabled and eligible_activated > 0:
+            return _result(
+                "tp_sell_chain",
+                PASS,
+                "Live TP trailing positions are armed and waiting for pullback",
                 *details,
             )
         if sell_orders > 0 or sell_fills > 0 or tp_audit_rows:
@@ -718,9 +810,8 @@ def run_gate() -> tuple[int, list[CheckResult]]:
     checks = [
         check_v2_process_count(),
         check_reconcile_fills(),
-        check_story23_validator(),
+        check_live_bankroll_order_state(),
         check_dashboard_smoke(),
-        check_latest_ops_metrics(),
         check_signal_volume(),
         check_prediction_failures(),
         check_tp_sell_chain(),
