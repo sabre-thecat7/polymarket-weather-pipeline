@@ -78,9 +78,7 @@ def test_build_report_counts_live_order_blockers(monkeypatch):
             ),
         ],
     )
-    monkeypatch.setattr(report, "get_conn", lambda tier: conn)
-    monkeypatch.setattr(report, "effective_bankroll", lambda mode: 2500.0)
-    monkeypatch.setattr(report, "drawdown_multiplier", lambda mode: 1.0)
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
     monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
 
     payload = report.build_report(hours=24)
@@ -111,9 +109,7 @@ def test_build_report_counts_old_active_d0_blockers(monkeypatch):
             "2026-05-19T04:00:00Z",
         ),
     )
-    monkeypatch.setattr(report, "get_conn", lambda tier: conn)
-    monkeypatch.setattr(report, "effective_bankroll", lambda mode: 2500.0)
-    monkeypatch.setattr(report, "drawdown_multiplier", lambda mode: 1.0)
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
     monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
 
     payload = report.build_report(hours=24)
@@ -144,9 +140,7 @@ def test_build_report_uses_execution_algo_when_present(monkeypatch):
             ("sent", "live", "other_algo", "", "0xother", None, "2026-05-21T04:00:00Z"),
         ],
     )
-    monkeypatch.setattr(report, "get_conn", lambda tier: conn)
-    monkeypatch.setattr(report, "effective_bankroll", lambda mode: 2500.0)
-    monkeypatch.setattr(report, "drawdown_multiplier", lambda mode: 1.0)
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
     monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
 
     payload = report.build_report(hours=24)
@@ -177,7 +171,7 @@ def test_build_report_degrades_on_missing_schema(monkeypatch):
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE v2_orders (status TEXT, mode TEXT)")
     conn.execute("CREATE TABLE v2_positions (status TEXT, mode TEXT)")
-    monkeypatch.setattr(report, "get_conn", lambda tier: conn)
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
 
     payload = report.build_report(hours=24)
 
@@ -186,3 +180,68 @@ def test_build_report_degrades_on_missing_schema(monkeypatch):
     assert payload["green"] is False
     assert "v2_orders.created_at" in payload["schema_missing"]
     assert "v2_positions.pnl" in payload["schema_missing"]
+
+
+def test_build_report_degrades_when_algo_identity_column_missing(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            status TEXT,
+            mode TEXT,
+            clob_order_id TEXT,
+            order_hash TEXT,
+            reject_reason TEXT,
+            created_at TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            status TEXT,
+            mode TEXT,
+            market_date TEXT,
+            exit_ts TEXT,
+            updated_at TEXT,
+            created_at TEXT,
+            pnl REAL
+        )"""
+    )
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
+
+    payload = report.build_report(hours=24)
+
+    assert payload["schema_ok"] is False
+    assert payload["green"] is False
+    assert "v2_orders.execution_algo_or_algo" in payload["schema_missing"]
+
+
+def test_strict_live_bankroll_counts_post_epoch_close_for_prior_market_date(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = _make_conn()
+    conn.execute(
+        """INSERT INTO v2_positions(status, mode, market_date, exit_ts, updated_at, created_at, pnl)
+           VALUES (?,?,?,?,?,?,?)""",
+        (
+            "closed",
+            "live",
+            "2026-05-20",
+            "2026-05-21T05:00:00Z",
+            "2026-05-21T05:00:00Z",
+            "2026-05-20T23:00:00Z",
+            -100.0,
+        ),
+    )
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
+    monkeypatch.setattr(report.v2cfg, "V2_LIVE_BANKROLL_EPOCH_TS", "2026-05-21T04:00:00Z")
+
+    payload = report.build_report(hours=24)
+
+    assert payload["bankroll_read_ok"] is True
+    assert payload["bankroll_live"] == 2400.0
+    assert payload["drawdown_multiplier_live"] == 1.0
+    assert payload["green"] is False

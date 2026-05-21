@@ -5,10 +5,11 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
-from db_router import get_conn
+import config
+from db_router import get_path
 from v2 import config as v2cfg
-from v2.bankroll import drawdown_multiplier, effective_bankroll
 
 ACTIVE_ORDER_STATUSES = ("new", "sent", "acked", "partial", "working")
 REQUIRED_ORDER_COLUMNS = {
@@ -55,6 +56,10 @@ def _d0_algo_where(columns: set[str]) -> tuple[str, list[Any]]:
     return "1 = 0", []
 
 
+def _has_d0_algo_column(columns: set[str]) -> bool:
+    return "execution_algo" in columns or "algo" in columns
+
+
 def _active_status_sql() -> str:
     return ",".join("?" for _ in ACTIVE_ORDER_STATUSES)
 
@@ -76,19 +81,63 @@ def _check_live_bankroll_query(conn: sqlite3.Connection) -> None:
             FROM v2_positions
             WHERE status = 'closed'
               AND mode = 'live'
-              AND market_date >= ?
               AND {_position_ts_expr()} >= datetime(replace(?, 'Z', '+00:00'))""",
-        [epoch_ts[:10], epoch_ts],
+        [epoch_ts],
     ).fetchone()
+
+
+def _strict_live_bankroll_state(conn: sqlite3.Connection) -> tuple[float, float]:
+    base = float(config.LIVE_BANKROLL_START)
+    if not v2cfg.V2_COMPOUNDING:
+        return base, 1.0
+
+    epoch_ts = v2cfg.V2_LIVE_BANKROLL_EPOCH_TS
+    rows = conn.execute(
+        f"""SELECT pnl
+            FROM v2_positions
+            WHERE status = 'closed'
+              AND mode = 'live'
+              AND {_position_ts_expr()} >= datetime(replace(?, 'Z', '+00:00'))
+            ORDER BY {_position_ts_expr()}, id""",
+        [epoch_ts],
+    ).fetchall()
+
+    current = base
+    peak = base
+    for (pnl,) in rows:
+        current += pnl or 0.0
+        peak = max(peak, current)
+
+    floor = base * 0.10
+    bankroll_live = max(current, floor)
+
+    if peak <= 0 or current >= peak:
+        return bankroll_live, 1.0
+
+    dd_pct = (peak - current) / peak
+    if dd_pct >= 0.15:
+        return bankroll_live, 0.25
+    if dd_pct >= 0.10:
+        return bankroll_live, 0.50
+    if dd_pct >= 0.05:
+        return bankroll_live, 0.80
+    return bankroll_live, 1.0
 
 
 def _missing_columns(columns: set[str], required: set[str], table: str) -> list[str]:
     return [f"{table}.{column}" for column in sorted(required - columns)]
 
 
+def _open_trading_conn() -> sqlite3.Connection:
+    path = quote(get_path("trading"), safe="/:")
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def build_report(hours: int = 24) -> dict[str, Any]:
     cutoff = _cutoff(hours)
-    conn = get_conn("trading")
+    conn = _open_trading_conn()
     try:
         order_columns = _columns(conn, "v2_orders")
         position_columns = _columns(conn, "v2_positions")
@@ -96,6 +145,8 @@ def build_report(hours: int = 24) -> dict[str, Any]:
         schema_missing += _missing_columns(
             position_columns, REQUIRED_POSITION_COLUMNS, "v2_positions"
         )
+        if not _has_d0_algo_column(order_columns):
+            schema_missing.append("v2_orders.execution_algo_or_algo")
         d0_algo_sql, d0_algo_params = _d0_algo_where(order_columns)
         active_status_sql = _active_status_sql()
         active_status_params = list(ACTIVE_ORDER_STATUSES)
@@ -107,8 +158,9 @@ def build_report(hours: int = 24) -> dict[str, Any]:
         if not schema_missing:
             try:
                 _check_live_bankroll_query(conn)
-                bankroll_live = round(float(effective_bankroll(mode="live")), 2)
-                drawdown_live = float(drawdown_multiplier(mode="live"))
+                strict_bankroll_live, strict_drawdown_live = _strict_live_bankroll_state(conn)
+                bankroll_live = round(float(strict_bankroll_live), 2)
+                drawdown_live = float(strict_drawdown_live)
                 bankroll_read_ok = True
             except Exception as exc:
                 bankroll_error = exc.__class__.__name__

@@ -163,6 +163,15 @@ class TestLiveBankrollEpoch:
                 (
                     "closed",
                     "live",
+                    "2026-05-20",
+                    "2026-05-21T04:30:00Z",
+                    "2026-05-21T04:30:00Z",
+                    "2026-05-20T23:30:00Z",
+                    7.0,
+                ),
+                (
+                    "closed",
+                    "live",
                     "2026-05-21",
                     "2026-05-21T05:00:00+00:00",
                     "2026-05-21T05:00:00+00:00",
@@ -205,7 +214,7 @@ class TestLiveBankrollEpoch:
             "2026-05-21T04:00:00Z",
         )
 
-        assert bankroll._get_realized_pnl(mode="live") == 28.0
+        assert bankroll._get_realized_pnl(mode="live") == 35.0
 
     def test_dry_realized_pnl_keeps_date_only_epoch(self, monkeypatch):
         from v2 import bankroll

@@ -47,6 +47,14 @@ def _position_ts_expr() -> str:
     )
 
 
+def _live_ts_filter() -> tuple[str, list[str]]:
+    _, ts_epoch = _epoch_for_mode("live")
+    return (
+        f"AND {_position_ts_expr()} >= datetime(replace(?, 'Z', '+00:00'))",
+        [ts_epoch or "2000-01-01T00:00:00Z"],
+    )
+
+
 def effective_bankroll(compounding: bool = None, mode: str = None) -> float:
     """Compute effective bankroll based on compounding mode.
 
@@ -142,13 +150,30 @@ def _get_peak_equity(mode: str = "dry", base: float = 0) -> float:
         conn = get_conn("trading")
         date_epoch, ts_epoch = _epoch_for_mode(mode)
 
+        if ts_epoch:
+            ts_filter, ts_params = _live_ts_filter()
+            rows = conn.execute(
+                f"""SELECT pnl
+                   FROM v2_positions
+                   WHERE status='closed'
+                     AND mode=?
+                     {ts_filter}
+                   ORDER BY {_position_ts_expr()}, id""",
+                [mode, *ts_params],
+            ).fetchall()
+
+            cum = base
+            peak = base
+            for (pnl,) in rows:
+                cum += pnl or 0
+                peak = max(peak, cum)
+
+            return peak
+
         where = """status='closed'
                  AND mode=?
                  AND market_date >= ?"""
         params = [mode, date_epoch]
-        if ts_epoch:
-            where += f"\n                 AND {_position_ts_expr()} >= datetime(replace(?, 'Z', '+00:00'))"
-            params.append(ts_epoch)
 
         # Running max of (base + cumulative P&L) across resolved dates
         rows = conn.execute(
@@ -188,13 +213,22 @@ def _get_realized_pnl(mode: str = "dry") -> float:
         conn = get_conn("trading")
         conn.execute("PRAGMA busy_timeout=5000")
         date_epoch, ts_epoch = _epoch_for_mode(mode)
+        if ts_epoch:
+            ts_filter, ts_params = _live_ts_filter()
+            row = conn.execute(
+                f"""SELECT COALESCE(SUM(pnl), 0)
+                   FROM v2_positions
+                   WHERE status = 'closed'
+                     AND mode = ?
+                     {ts_filter}""",
+                [mode, *ts_params],
+            ).fetchone()
+            return row[0] if row else 0.0
+
         where = """status = 'closed'
                  AND mode = ?
                  AND market_date >= ?"""
         params = [mode, date_epoch]
-        if ts_epoch:
-            where += f"\n                 AND {_position_ts_expr()} >= datetime(replace(?, 'Z', '+00:00'))"
-            params.append(ts_epoch)
 
         row = conn.execute(
             f"""SELECT COALESCE(SUM(pnl), 0)
