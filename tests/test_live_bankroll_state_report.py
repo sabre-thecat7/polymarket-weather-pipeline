@@ -80,6 +80,7 @@ def test_build_report_counts_live_order_blockers(monkeypatch):
     )
     monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
     monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+    monkeypatch.setattr(report, "_live_epoch_ts", lambda: "2026-05-21T00:00:00Z")
 
     payload = report.build_report(hours=24)
 
@@ -252,6 +253,7 @@ def test_build_report_rejects_default_or_invalid_live_epoch(monkeypatch):
 
     conn = _make_conn()
     monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
+    monkeypatch.setattr(report, "_live_epoch_ts", lambda: report.DEFAULT_LIVE_BANKROLL_EPOCH_TS)
     monkeypatch.setattr(
         report.v2cfg,
         "V2_LIVE_BANKROLL_EPOCH_TS",
@@ -266,7 +268,7 @@ def test_build_report_rejects_default_or_invalid_live_epoch(monkeypatch):
 
     conn = _make_conn()
     monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
-    monkeypatch.setattr(report.v2cfg, "V2_LIVE_BANKROLL_EPOCH_TS", "not-a-date")
+    monkeypatch.setattr(report, "_live_epoch_ts", lambda: "not-a-date")
 
     invalid_payload = report.build_report(hours=24)
 
@@ -274,3 +276,57 @@ def test_build_report_rejects_default_or_invalid_live_epoch(monkeypatch):
     assert invalid_payload["bankroll_read_ok"] is False
     assert invalid_payload["bankroll_error"] == "ValueError"
     assert invalid_payload["green"] is False
+
+
+def test_below_min_reject_count_starts_at_live_epoch(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = _make_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders(status, mode, algo, clob_order_id, order_hash, reject_reason, created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        [
+            (
+                "rejected",
+                "live",
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                None,
+                "below_min_shares",
+                "2026-05-21T04:00:00Z",
+            ),
+            (
+                "rejected",
+                "live",
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                None,
+                "below_min_shares",
+                "2026-05-21T06:00:00Z",
+            ),
+        ],
+    )
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
+    monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-20T05:00:00Z")
+    monkeypatch.setattr(report, "_live_epoch_ts", lambda: "2026-05-21T05:37:25Z")
+
+    payload = report.build_report(hours=24)
+
+    assert payload["issue_cutoff_ts"] == "2026-05-21T05:37:25Z"
+    assert payload["below_min_shares_reject_count"] == 1
+
+
+def test_live_epoch_uses_launchctl_fallback_when_env_default(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    class Completed:
+        stdout = "2026-05-21T05:37:25Z\n"
+
+    monkeypatch.setattr(
+        report.v2cfg,
+        "V2_LIVE_BANKROLL_EPOCH_TS",
+        report.DEFAULT_LIVE_BANKROLL_EPOCH_TS,
+    )
+    monkeypatch.setattr(report.subprocess, "run", lambda *args, **kwargs: Completed())
+
+    assert report._live_epoch_ts() == "2026-05-21T05:37:25Z"

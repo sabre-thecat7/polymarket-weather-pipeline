@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import subprocess
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -76,8 +77,35 @@ def _position_ts_expr() -> str:
     )
 
 
-def _check_live_bankroll_query(conn: sqlite3.Connection) -> None:
-    epoch_ts = _parse_epoch_ts(v2cfg.V2_LIVE_BANKROLL_EPOCH_TS)
+def _live_epoch_ts() -> str:
+    epoch_ts = v2cfg.V2_LIVE_BANKROLL_EPOCH_TS
+    if epoch_ts != DEFAULT_LIVE_BANKROLL_EPOCH_TS:
+        return epoch_ts
+    try:
+        proc = subprocess.run(
+            ["launchctl", "getenv", "V2_LIVE_BANKROLL_EPOCH_TS"],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=2,
+        )
+    except Exception:
+        return epoch_ts
+    launchctl_epoch = proc.stdout.strip()
+    return launchctl_epoch or epoch_ts
+
+
+def _issue_cutoff_ts(cutoff: str, epoch_ts: str) -> str:
+    cutoff_dt = datetime.fromisoformat(cutoff.replace("Z", "+00:00"))
+    try:
+        epoch_dt = datetime.fromisoformat(epoch_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return cutoff
+    return max(cutoff_dt, epoch_dt).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _check_live_bankroll_query(conn: sqlite3.Connection, epoch_ts: str) -> None:
+    epoch_ts = _parse_epoch_ts(epoch_ts)
     conn.execute(
         f"""SELECT COALESCE(SUM(pnl), 0)
             FROM v2_positions
@@ -88,12 +116,12 @@ def _check_live_bankroll_query(conn: sqlite3.Connection) -> None:
     ).fetchone()
 
 
-def _strict_live_bankroll_state(conn: sqlite3.Connection) -> tuple[float, float]:
+def _strict_live_bankroll_state(conn: sqlite3.Connection, epoch_ts: str) -> tuple[float, float]:
     base = float(config.LIVE_BANKROLL_START)
     if not v2cfg.V2_COMPOUNDING:
         return base, 1.0
 
-    epoch_ts = _parse_epoch_ts(v2cfg.V2_LIVE_BANKROLL_EPOCH_TS)
+    epoch_ts = _parse_epoch_ts(epoch_ts)
     rows = conn.execute(
         f"""SELECT pnl
             FROM v2_positions
@@ -152,6 +180,8 @@ def build_report(hours: int = 24) -> dict[str, Any]:
         d0_algo_sql, d0_algo_params = _d0_algo_where(order_columns)
         active_status_sql = _active_status_sql()
         active_status_params = list(ACTIVE_ORDER_STATUSES)
+        live_epoch_ts = _live_epoch_ts()
+        issue_cutoff_ts = _issue_cutoff_ts(cutoff, live_epoch_ts)
 
         bankroll_live: float | None = None
         drawdown_live: float | None = None
@@ -159,8 +189,10 @@ def build_report(hours: int = 24) -> dict[str, Any]:
         bankroll_error = None
         if not schema_missing:
             try:
-                _check_live_bankroll_query(conn)
-                strict_bankroll_live, strict_drawdown_live = _strict_live_bankroll_state(conn)
+                _check_live_bankroll_query(conn, live_epoch_ts)
+                strict_bankroll_live, strict_drawdown_live = _strict_live_bankroll_state(
+                    conn, live_epoch_ts
+                )
                 bankroll_live = round(float(strict_bankroll_live), 2)
                 drawdown_live = float(strict_drawdown_live)
                 bankroll_read_ok = True
@@ -170,10 +202,9 @@ def build_report(hours: int = 24) -> dict[str, Any]:
         payload = {
             "hours": hours,
             "cutoff_ts": cutoff,
-            "live_bankroll_epoch_ts": v2cfg.V2_LIVE_BANKROLL_EPOCH_TS,
-            "live_bankroll_epoch_configured": (
-                v2cfg.V2_LIVE_BANKROLL_EPOCH_TS != DEFAULT_LIVE_BANKROLL_EPOCH_TS
-            ),
+            "issue_cutoff_ts": issue_cutoff_ts,
+            "live_bankroll_epoch_ts": live_epoch_ts,
+            "live_bankroll_epoch_configured": live_epoch_ts != DEFAULT_LIVE_BANKROLL_EPOCH_TS,
             "schema_ok": not schema_missing,
             "schema_missing": schema_missing,
             "bankroll_read_ok": bankroll_read_ok,
@@ -235,7 +266,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
                      AND status = 'rejected'
                      AND reject_reason = 'below_min_shares'
                      AND created_at >= ?""",
-                    [cutoff],
+                    [issue_cutoff_ts],
                 ),
             }
         )
