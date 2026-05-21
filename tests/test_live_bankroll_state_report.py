@@ -1,0 +1,138 @@
+import json
+import sqlite3
+
+
+def _make_conn(*, algo_column: str = "algo"):
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        f"""CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            status TEXT,
+            mode TEXT,
+            {algo_column} TEXT,
+            clob_order_id TEXT,
+            order_hash TEXT,
+            reject_reason TEXT,
+            created_at TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            status TEXT,
+            mode TEXT,
+            market_date TEXT,
+            exit_ts TEXT,
+            pnl REAL
+        )"""
+    )
+    return conn
+
+
+def test_build_report_counts_live_order_blockers(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = _make_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders(status, mode, algo, clob_order_id, order_hash, reject_reason, created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        [
+            (
+                "sent",
+                "live",
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                "0xhash",
+                None,
+                "2026-05-21T04:00:00Z",
+            ),
+            (
+                "working",
+                "live",
+                "d0_xgb_running_max_limit_escalation",
+                "0xclob",
+                None,
+                None,
+                "2026-05-21T04:00:00Z",
+            ),
+            (
+                "rejected",
+                "live",
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                None,
+                "below_min_shares",
+                "2026-05-21T04:00:00Z",
+            ),
+            (
+                "working",
+                "dry",
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                "0xdry",
+                None,
+                "2026-05-21T04:00:00Z",
+            ),
+        ],
+    )
+    monkeypatch.setattr(report, "get_conn", lambda tier: conn)
+    monkeypatch.setattr(report, "effective_bankroll", lambda mode: 2500.0)
+    monkeypatch.setattr(report, "drawdown_multiplier", lambda mode: 1.0)
+    monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+
+    payload = report.build_report(hours=24)
+
+    assert payload["bankroll_live"] == 2500.0
+    assert payload["drawdown_multiplier_live"] == 1.0
+    assert payload["live_order_count"] == 3
+    assert payload["d0_xgb_hash_only_live_count"] == 1
+    assert payload["d0_xgb_sent_without_clob_count"] == 1
+    assert payload["below_min_shares_reject_count"] == 1
+    assert payload["working_live_with_clob_count"] == 1
+
+
+def test_build_report_uses_execution_algo_when_present(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = _make_conn(algo_column="execution_algo")
+    conn.executemany(
+        """INSERT INTO v2_orders(status, mode, execution_algo, clob_order_id, order_hash, reject_reason, created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        [
+            (
+                "sent",
+                "live",
+                "d0_xgb_running_max_limit_escalation",
+                "",
+                "0xhash",
+                None,
+                "2026-05-21T04:00:00Z",
+            ),
+            ("sent", "live", "other_algo", "", "0xother", None, "2026-05-21T04:00:00Z"),
+        ],
+    )
+    monkeypatch.setattr(report, "get_conn", lambda tier: conn)
+    monkeypatch.setattr(report, "effective_bankroll", lambda mode: 2500.0)
+    monkeypatch.setattr(report, "drawdown_multiplier", lambda mode: 1.0)
+    monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+
+    payload = report.build_report(hours=24)
+
+    assert payload["live_order_count"] == 2
+    assert payload["d0_xgb_hash_only_live_count"] == 1
+    assert payload["d0_xgb_sent_without_clob_count"] == 1
+
+
+def test_main_json_output(monkeypatch, capsys):
+    import scripts.report_live_bankroll_state as report
+
+    monkeypatch.setattr(
+        report,
+        "build_report",
+        lambda hours: {"bankroll_live": 2500.0, "hours": hours},
+    )
+
+    assert report.main(["--hours", "2", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"bankroll_live": 2500.0, "hours": 2}

@@ -24,6 +24,15 @@ def test_reports_catalog_contains_core_live_reviews():
     assert "xgb_ols_weekly" in names
 
 
+def test_live_bankroll_order_state_report_registered():
+    reports = {report.name: report for report in REPORTS}
+
+    assert "live_bankroll_order_state" in reports
+    report = reports["live_bankroll_order_state"]
+    assert report.cadence == "daily"
+    assert "scripts.report_live_bankroll_state" in " ".join(report.command)
+
+
 def test_reports_for_cadence_filters_exact_cadence():
     reports = reports_for_cadence("daily")
 

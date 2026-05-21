@@ -71,6 +71,22 @@ REPORTS: tuple[RecurringReport, ...] = (
         purpose="D1 YES lotto fills, cancels, PF, and fill-quality review.",
     ),
     RecurringReport(
+        name="live_bankroll_order_state",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_live_bankroll_state",
+            "--hours",
+            "24",
+            "--json",
+        ],
+        output_format="json",
+        purpose="Live bankroll basis, drawdown multiplier, and D0 XGB order-state blockers.",
+    ),
+    RecurringReport(
         name="execution_validate_24h",
         cadence="daily",
         command=[
