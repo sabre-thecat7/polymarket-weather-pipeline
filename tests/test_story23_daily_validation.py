@@ -190,6 +190,7 @@ def test_collect_story23_summary_ignores_shadow_leads_for_live_panel_checks(tmp_
     )
     monkeypatch.setattr(story23_daily_validation, "_recent_log_matches", lambda *args, **kwargs: [])
     monkeypatch.setattr(story23_daily_validation, "audit_yes_tp_sells", lambda **kwargs: [])
+    monkeypatch.setattr(story23_daily_validation, "_launchctl_getenv", lambda name: None)
     monkeypatch.setattr(story23_daily_validation.v2cfg, "V2_LIVE_CITIES", {"Seoul"})
     monkeypatch.setattr(story23_daily_validation.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36)
 
@@ -287,6 +288,7 @@ def test_collect_story23_summary_ignores_null_panel_gap_rows(tmp_path, monkeypat
     )
     monkeypatch.setattr(story23_daily_validation, "_recent_log_matches", lambda *args, **kwargs: [])
     monkeypatch.setattr(story23_daily_validation, "audit_yes_tp_sells", lambda **kwargs: [])
+    monkeypatch.setattr(story23_daily_validation, "_launchctl_getenv", lambda name: None)
     monkeypatch.setattr(story23_daily_validation.v2cfg, "V2_LIVE_CITIES", {"Seoul", "Tokyo"})
     monkeypatch.setattr(story23_daily_validation.v2cfg, "V2_LIVE_MAX_LEAD_HOURS", 36)
 

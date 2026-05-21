@@ -5,8 +5,8 @@ Runs the standard restart checks in order and returns the worst status code:
 - 1 = WARN
 - 2 = CRITICAL
 
-The Story 23 validator is included while it exists on disk. Once that temporary
-validator is removed after sign-off, this wrapper will skip it automatically.
+Story 23 validation is signed off and remains available as an ad hoc diagnostic,
+but it is no longer part of the standard post-reset green gate.
 
 Usage:
     uv run python -m scripts.post_restart_recover
@@ -85,12 +85,6 @@ def _build_steps() -> list[tuple[str, str, list[str], bool]]:
             "scripts.post_restart_gate",
             [],
             True,
-        ),
-        (
-            "story23_daily_validation",
-            "scripts.story23_daily_validation",
-            [],
-            False,
         ),
     ]
     return steps
