@@ -14,6 +14,7 @@ Config: v2/config.py V2_COMPOUNDING, main config.py BANKROLL
 import logging
 import os
 import sys
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -22,6 +23,16 @@ from db_router import get_conn
 from v2 import config as v2cfg
 
 log = logging.getLogger(__name__)
+
+
+def _parse_epoch_ts(ts_epoch: str) -> str:
+    try:
+        parsed = datetime.fromisoformat(ts_epoch.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid V2_LIVE_BANKROLL_EPOCH_TS: {ts_epoch!r}") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"V2_LIVE_BANKROLL_EPOCH_TS must include timezone: {ts_epoch!r}")
+    return ts_epoch
 
 
 def _epoch_for_mode(mode: str) -> tuple[str, str | None]:
@@ -33,6 +44,7 @@ def _epoch_for_mode(mode: str) -> tuple[str, str | None]:
     """
     if mode == "live":
         ts_epoch = getattr(v2cfg, "V2_LIVE_BANKROLL_EPOCH_TS", "2000-01-01T00:00:00Z")
+        _parse_epoch_ts(ts_epoch)
         return ts_epoch[:10], ts_epoch
     return v2cfg.DRY_EPOCH_DATE, None
 
@@ -194,7 +206,9 @@ def _get_peak_equity(mode: str = "dry", base: float = 0) -> float:
             peak = max(peak, cum)
 
         return peak
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, ValueError) and "V2_LIVE_BANKROLL_EPOCH_TS" in str(exc):
+            raise
         log.debug("Failed to compute peak equity — returning base")
         return base
     finally:
@@ -237,7 +251,9 @@ def _get_realized_pnl(mode: str = "dry") -> float:
             params,
         ).fetchone()
         return row[0] if row else 0.0
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, ValueError) and "V2_LIVE_BANKROLL_EPOCH_TS" in str(exc):
+            raise
         log.exception("Failed to read realized P&L — using 0")
         return 0.0
     finally:

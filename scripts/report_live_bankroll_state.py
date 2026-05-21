@@ -10,8 +10,10 @@ from urllib.parse import quote
 import config
 from db_router import get_path
 from v2 import config as v2cfg
+from v2.bankroll import _parse_epoch_ts
 
 ACTIVE_ORDER_STATUSES = ("new", "sent", "acked", "partial", "working")
+DEFAULT_LIVE_BANKROLL_EPOCH_TS = "2000-01-01T00:00:00Z"
 REQUIRED_ORDER_COLUMNS = {
     "status",
     "mode",
@@ -75,7 +77,7 @@ def _position_ts_expr() -> str:
 
 
 def _check_live_bankroll_query(conn: sqlite3.Connection) -> None:
-    epoch_ts = v2cfg.V2_LIVE_BANKROLL_EPOCH_TS
+    epoch_ts = _parse_epoch_ts(v2cfg.V2_LIVE_BANKROLL_EPOCH_TS)
     conn.execute(
         f"""SELECT COALESCE(SUM(pnl), 0)
             FROM v2_positions
@@ -91,7 +93,7 @@ def _strict_live_bankroll_state(conn: sqlite3.Connection) -> tuple[float, float]
     if not v2cfg.V2_COMPOUNDING:
         return base, 1.0
 
-    epoch_ts = v2cfg.V2_LIVE_BANKROLL_EPOCH_TS
+    epoch_ts = _parse_epoch_ts(v2cfg.V2_LIVE_BANKROLL_EPOCH_TS)
     rows = conn.execute(
         f"""SELECT pnl
             FROM v2_positions
@@ -169,6 +171,9 @@ def build_report(hours: int = 24) -> dict[str, Any]:
             "hours": hours,
             "cutoff_ts": cutoff,
             "live_bankroll_epoch_ts": v2cfg.V2_LIVE_BANKROLL_EPOCH_TS,
+            "live_bankroll_epoch_configured": (
+                v2cfg.V2_LIVE_BANKROLL_EPOCH_TS != DEFAULT_LIVE_BANKROLL_EPOCH_TS
+            ),
             "schema_ok": not schema_missing,
             "schema_missing": schema_missing,
             "bankroll_read_ok": bankroll_read_ok,
@@ -237,6 +242,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
         payload["green"] = (
             payload["schema_ok"]
             and payload["bankroll_read_ok"]
+            and payload["live_bankroll_epoch_configured"]
             and payload["bankroll_live"] >= 2500.0
             and payload["drawdown_multiplier_live"] == 1.0
             and payload["d0_xgb_hash_only_live_count"] == 0

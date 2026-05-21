@@ -245,3 +245,32 @@ def test_strict_live_bankroll_counts_post_epoch_close_for_prior_market_date(monk
     assert payload["bankroll_live"] == 2400.0
     assert payload["drawdown_multiplier_live"] == 1.0
     assert payload["green"] is False
+
+
+def test_build_report_rejects_default_or_invalid_live_epoch(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = _make_conn()
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
+    monkeypatch.setattr(
+        report.v2cfg,
+        "V2_LIVE_BANKROLL_EPOCH_TS",
+        report.DEFAULT_LIVE_BANKROLL_EPOCH_TS,
+    )
+
+    default_payload = report.build_report(hours=24)
+
+    assert default_payload["live_bankroll_epoch_configured"] is False
+    assert default_payload["bankroll_read_ok"] is True
+    assert default_payload["green"] is False
+
+    conn = _make_conn()
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
+    monkeypatch.setattr(report.v2cfg, "V2_LIVE_BANKROLL_EPOCH_TS", "not-a-date")
+
+    invalid_payload = report.build_report(hours=24)
+
+    assert invalid_payload["live_bankroll_epoch_configured"] is True
+    assert invalid_payload["bankroll_read_ok"] is False
+    assert invalid_payload["bankroll_error"] == "ValueError"
+    assert invalid_payload["green"] is False

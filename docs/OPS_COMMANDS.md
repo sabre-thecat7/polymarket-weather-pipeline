@@ -96,6 +96,7 @@ uv run python -m scripts.validate_v2_execution --hours 24
 uv run python -m scripts.validate_v2_collectors --hours 48 --check
 uv run python -m scripts.reconcile_live --fills
 uv run python -m scripts.reconcile_live --api-check
+uv run python -m scripts.report_live_bankroll_state --hours 24 --json
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2 --json
 ```
 
@@ -105,6 +106,7 @@ Escalate when:
 |---|---|---|
 | Duplicate v2 | Could place duplicate or stale live orders | More than one `v2.main` PID |
 | Fill mismatch | DB risk is wrong | Any unresolved `reconcile_live` discrepancy |
+| Live bankroll epoch | Live sizing must use the intended reset point | `live_bankroll_epoch_configured: true`, expected reset timestamp, and `green: true` |
 | No signals | Model or collector loop may be stuck | No fresh `v2_signals` after first cycle |
 | D0 XGB min-share rejects | Live sizing floor is broken | Fresh `below_min_shares` after restart |
 | CLOB/API block | Model can fire but placement cannot clear | Fresh 403, auth, region, or unavailable-market rejects |

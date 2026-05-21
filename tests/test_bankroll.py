@@ -10,6 +10,8 @@ import sqlite3
 import sys
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from v2.bankroll import effective_bankroll
@@ -345,3 +347,17 @@ class TestLiveBankrollEpoch:
         )
 
         assert bankroll.drawdown_multiplier(mode="live") == 1.0
+
+    def test_live_invalid_epoch_raises_before_sizing(self, monkeypatch):
+        from v2 import bankroll
+
+        monkeypatch.setattr(
+            bankroll.v2cfg,
+            "V2_LIVE_BANKROLL_EPOCH_TS",
+            "not-a-date",
+        )
+
+        with pytest.raises(ValueError, match="V2_LIVE_BANKROLL_EPOCH_TS"):
+            bankroll._get_realized_pnl(mode="live")
+        with pytest.raises(ValueError, match="V2_LIVE_BANKROLL_EPOCH_TS"):
+            bankroll.effective_bankroll(compounding=True, mode="live")
