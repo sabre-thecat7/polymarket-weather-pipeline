@@ -80,6 +80,7 @@ def test_build_report_counts_live_order_blockers(monkeypatch):
     )
     monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
     monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+    monkeypatch.setattr(report, "_d0_hash_only_stale_cutoff", lambda: "2026-05-21T04:05:00Z")
     monkeypatch.setattr(report, "_live_epoch_ts", lambda: "2026-05-21T00:00:00Z")
 
     payload = report.build_report(hours=24)
@@ -88,7 +89,9 @@ def test_build_report_counts_live_order_blockers(monkeypatch):
     assert payload["drawdown_multiplier_live"] == 1.0
     assert payload["live_order_count"] == 3
     assert payload["d0_xgb_hash_only_live_count"] == 1
+    assert payload["d0_xgb_hash_only_recent_count"] == 0
     assert payload["d0_xgb_sent_without_clob_count"] == 1
+    assert payload["d0_xgb_sent_without_clob_recent_count"] == 0
     assert payload["below_min_shares_reject_count"] == 1
     assert payload["working_live_with_clob_count"] == 1
 
@@ -112,6 +115,7 @@ def test_build_report_counts_old_active_d0_blockers(monkeypatch):
     )
     monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
     monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+    monkeypatch.setattr(report, "_d0_hash_only_stale_cutoff", lambda: "2026-05-21T00:00:00Z")
 
     payload = report.build_report(hours=24)
 
@@ -119,6 +123,37 @@ def test_build_report_counts_old_active_d0_blockers(monkeypatch):
     assert payload["d0_xgb_hash_only_live_count"] == 1
     assert payload["d0_xgb_sent_without_clob_count"] == 1
     assert payload["green"] is False
+
+
+def test_build_report_does_not_block_on_recent_hash_only_order(monkeypatch):
+    import scripts.report_live_bankroll_state as report
+
+    conn = _make_conn()
+    conn.execute(
+        """INSERT INTO v2_orders(status, mode, algo, clob_order_id, order_hash, reject_reason, created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        (
+            "sent",
+            "live",
+            "d0_xgb_running_max_limit_escalation",
+            "",
+            "0xrecenthash",
+            None,
+            "2026-05-21T04:03:00Z",
+        ),
+    )
+    monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
+    monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+    monkeypatch.setattr(report, "_d0_hash_only_stale_cutoff", lambda: "2026-05-21T04:00:00Z")
+    monkeypatch.setattr(report, "_live_epoch_ts", lambda: "2026-05-21T00:00:00Z")
+
+    payload = report.build_report(hours=24)
+
+    assert payload["d0_xgb_hash_only_live_count"] == 0
+    assert payload["d0_xgb_hash_only_recent_count"] == 1
+    assert payload["d0_xgb_sent_without_clob_count"] == 0
+    assert payload["d0_xgb_sent_without_clob_recent_count"] == 1
+    assert payload["green"] is True
 
 
 def test_build_report_uses_execution_algo_when_present(monkeypatch):
@@ -143,6 +178,7 @@ def test_build_report_uses_execution_algo_when_present(monkeypatch):
     )
     monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
     monkeypatch.setattr(report, "_cutoff", lambda hours: "2026-05-21T00:00:00Z")
+    monkeypatch.setattr(report, "_d0_hash_only_stale_cutoff", lambda: "2026-05-21T04:05:00Z")
 
     payload = report.build_report(hours=24)
 

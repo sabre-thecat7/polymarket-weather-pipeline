@@ -15,6 +15,7 @@ from v2.bankroll import _parse_epoch_ts
 
 ACTIVE_ORDER_STATUSES = ("new", "sent", "acked", "partial", "working")
 DEFAULT_LIVE_BANKROLL_EPOCH_TS = "2000-01-01T00:00:00Z"
+D0_HASH_ONLY_STALE_MINUTES = 5
 REQUIRED_ORDER_COLUMNS = {
     "status",
     "mode",
@@ -36,6 +37,12 @@ REQUIRED_POSITION_COLUMNS = {
 
 def _cutoff(hours: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _d0_hash_only_stale_cutoff() -> str:
+    return (datetime.now(timezone.utc) - timedelta(minutes=D0_HASH_ONLY_STALE_MINUTES)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
 
 
 def _scalar(conn: sqlite3.Connection, sql: str, params: list[object]) -> int:
@@ -180,6 +187,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
         d0_algo_sql, d0_algo_params = _d0_algo_where(order_columns)
         active_status_sql = _active_status_sql()
         active_status_params = list(ACTIVE_ORDER_STATUSES)
+        d0_hash_only_stale_cutoff = _d0_hash_only_stale_cutoff()
         live_epoch_ts = _live_epoch_ts()
         issue_cutoff_ts = _issue_cutoff_ts(cutoff, live_epoch_ts)
 
@@ -247,8 +255,20 @@ def build_report(hours: int = 24) -> dict[str, Any]:
                       AND {d0_algo_sql}
                       AND status IN ({active_status_sql})
                       AND COALESCE(clob_order_id, '') = ''
-                      AND COALESCE(order_hash, '') != ''""",
-                    d0_algo_params + active_status_params,
+                      AND COALESCE(order_hash, '') != ''
+                      AND datetime(replace(created_at, 'Z', '+00:00')) < datetime(replace(?, 'Z', '+00:00'))""",
+                    d0_algo_params + active_status_params + [d0_hash_only_stale_cutoff],
+                ),
+                "d0_xgb_hash_only_recent_count": _scalar(
+                    conn,
+                    f"""SELECT COUNT(*) FROM v2_orders
+                    WHERE mode = 'live'
+                      AND {d0_algo_sql}
+                      AND status IN ({active_status_sql})
+                      AND COALESCE(clob_order_id, '') = ''
+                      AND COALESCE(order_hash, '') != ''
+                      AND datetime(replace(created_at, 'Z', '+00:00')) >= datetime(replace(?, 'Z', '+00:00'))""",
+                    d0_algo_params + active_status_params + [d0_hash_only_stale_cutoff],
                 ),
                 "d0_xgb_sent_without_clob_count": _scalar(
                     conn,
@@ -256,8 +276,19 @@ def build_report(hours: int = 24) -> dict[str, Any]:
                     WHERE mode = 'live'
                       AND {d0_algo_sql}
                       AND status = 'sent'
-                      AND COALESCE(clob_order_id, '') = ''""",
-                    d0_algo_params,
+                      AND COALESCE(clob_order_id, '') = ''
+                      AND datetime(replace(created_at, 'Z', '+00:00')) < datetime(replace(?, 'Z', '+00:00'))""",
+                    d0_algo_params + [d0_hash_only_stale_cutoff],
+                ),
+                "d0_xgb_sent_without_clob_recent_count": _scalar(
+                    conn,
+                    f"""SELECT COUNT(*) FROM v2_orders
+                    WHERE mode = 'live'
+                      AND {d0_algo_sql}
+                      AND status = 'sent'
+                      AND COALESCE(clob_order_id, '') = ''
+                      AND datetime(replace(created_at, 'Z', '+00:00')) >= datetime(replace(?, 'Z', '+00:00'))""",
+                    d0_algo_params + [d0_hash_only_stale_cutoff],
                 ),
                 "below_min_shares_reject_count": _scalar(
                     conn,
