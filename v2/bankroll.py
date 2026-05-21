@@ -24,6 +24,14 @@ from v2 import config as v2cfg
 log = logging.getLogger(__name__)
 
 
+def _epoch_for_mode(mode: str) -> tuple[str, str]:
+    """Return (date_epoch, ts_epoch) for bankroll PnL filters."""
+    if mode == "live":
+        ts_epoch = getattr(v2cfg, "V2_LIVE_BANKROLL_EPOCH_TS", "2000-01-01T00:00:00Z")
+        return ts_epoch[:10], ts_epoch
+    return v2cfg.DRY_EPOCH_DATE, f"{v2cfg.DRY_EPOCH_DATE}T00:00:00Z"
+
+
 def effective_bankroll(compounding: bool = None, mode: str = None) -> float:
     """Compute effective bankroll based on compounding mode.
 
@@ -117,15 +125,18 @@ def _get_peak_equity(mode: str = "dry", base: float = 0) -> float:
     conn = None
     try:
         conn = get_conn("trading")
-        epoch = v2cfg.DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
+        date_epoch, ts_epoch = _epoch_for_mode(mode)
 
         # Running max of (base + cumulative P&L) across resolved dates
         rows = conn.execute(
             """SELECT market_date, SUM(pnl) as day_pnl
                FROM v2_positions
-               WHERE status='closed' AND mode=? AND market_date >= ?
+               WHERE status='closed'
+                 AND mode=?
+                 AND market_date >= ?
+                 AND COALESCE(exit_ts, updated_at, created_at, market_date || 'T00:00:00Z') >= ?
                GROUP BY market_date ORDER BY market_date""",
-            [mode, epoch],
+            [mode, date_epoch, ts_epoch],
         ).fetchall()
 
         if not rows:
@@ -152,16 +163,19 @@ def _get_realized_pnl(mode: str = "dry") -> float:
     For dry mode, only counts positions created after Strategy J clean slate
     (DRY_EPOCH) so the bankroll computation starts fresh.
     """
-    # Strategy J clean slate — single source of truth in v2/config.py
-    DRY_EPOCH_DATE = v2cfg.DRY_EPOCH_DATE
     conn = None
     try:
         conn = get_conn("trading")
         conn.execute("PRAGMA busy_timeout=5000")
-        epoch = DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
+        date_epoch, ts_epoch = _epoch_for_mode(mode)
         row = conn.execute(
-            "SELECT COALESCE(SUM(pnl), 0) FROM v2_positions WHERE status = 'closed' AND mode = ? AND market_date >= ?",
-            [mode, epoch],
+            """SELECT COALESCE(SUM(pnl), 0)
+               FROM v2_positions
+               WHERE status = 'closed'
+                 AND mode = ?
+                 AND market_date >= ?
+                 AND COALESCE(exit_ts, updated_at, created_at, market_date || 'T00:00:00Z') >= ?""",
+            [mode, date_epoch, ts_epoch],
         ).fetchone()
         return row[0] if row else 0.0
     except Exception:
