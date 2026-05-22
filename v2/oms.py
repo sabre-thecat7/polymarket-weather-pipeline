@@ -3054,6 +3054,89 @@ class OMS:
             if conn:
                 conn.close()
 
+    def _mark_order_cancelled_if_no_new_fill(
+        self,
+        order_id: int,
+        reason: str,
+        *,
+        baseline_cumulative: float,
+    ) -> str:
+        """Cancel an order only if no fill was recorded after the caller's baseline.
+
+        Returns ``cancelled``, ``kept``, or ``error``.
+        """
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT o.status,
+                          COALESCE(
+                              MAX(COALESCE(f.cumulative_filled, f.shares_filled, 0)),
+                              0
+                          ) AS recorded_cumulative
+                   FROM v2_orders o
+                   LEFT JOIN v2_fills f ON f.order_id = o.id
+                   WHERE o.id = ?
+                   GROUP BY o.id, o.status""",
+                [order_id],
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                log.warning("Order %d not found for conditional cancel", order_id)
+                return "error"
+
+            status = str(row[0] or "")
+            recorded_cumulative = float(row[1] or 0.0)
+            if recorded_cumulative > float(baseline_cumulative or 0.0) + 1e-6:
+                conn.rollback()
+                log.warning(
+                    "Keeping order %d open after cancel because recorded fills advanced "
+                    "%.6f > %.6f",
+                    order_id,
+                    recorded_cumulative,
+                    float(baseline_cumulative or 0.0),
+                )
+                return "kept"
+            if status not in {
+                OrderState.SENT.value,
+                OrderState.ACKED.value,
+                OrderState.PARTIAL.value,
+            }:
+                conn.rollback()
+                log.warning(
+                    "Keeping order %d unchanged after cancel because status is %s",
+                    order_id,
+                    status,
+                )
+                return "kept"
+
+            conn.execute(
+                """UPDATE v2_orders
+                   SET status = 'cancelled',
+                       terminal_reason = COALESCE(?, terminal_reason),
+                       updated_at = ?
+                   WHERE id = ?""",
+                [reason, datetime.now(timezone.utc).isoformat(), order_id],
+            )
+            conn.commit()
+            log.info("Marked order %d cancelled (reason=%s)", order_id, reason)
+            return "cancelled"
+        except Exception:
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            log.exception(
+                "Failed to conditionally mark order %d cancelled (reason=%s)", order_id, reason
+            )
+            return "error"
+        finally:
+            if conn:
+                conn.close()
+
     def _record_d0_xgb_ghost_proof(
         self,
         order_id: int,
@@ -4963,7 +5046,7 @@ class OMS:
                 post_cancel_status = await self.exchange.get_order(clob_order_id)
             except Exception:
                 post_cancel_status = None
-            if post_cancel_status is None:
+            if not post_cancel_status:
                 log.warning(
                     "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
                     "because post-cancel status lookup is unavailable",
@@ -4984,12 +5067,16 @@ class OMS:
                 stats["kept"] += 1
                 return
 
-            if await asyncio.to_thread(
-                self._mark_order_cancelled,
+            mark_result = await asyncio.to_thread(
+                self._mark_order_cancelled_if_no_new_fill,
                 int(order["id"]),
                 v2cfg.V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY,
-            ):
+                baseline_cumulative=filled_shares,
+            )
+            if mark_result == "cancelled":
                 stats["cancelled"] += 1
+            elif mark_result == "kept":
+                stats["kept"] += 1
             else:
                 stats["errors"] += 1
 
@@ -5014,26 +5101,26 @@ class OMS:
                             clob_status = await self.exchange.get_order(clob_order_id)
                         except Exception:
                             clob_status = None
-                        if clob_status is None:
+                        if not clob_status:
                             log.warning(
-                                "D1 YES lotto reval: keeping shadow-only order %s because "
-                                "CLOB status lookup is unavailable for clob_order_id=%s",
+                                "D1 YES lotto reval: attempting shadow-only cancel for order %s "
+                                "even though pre-cancel CLOB status is unavailable "
+                                "for clob_order_id=%s",
                                 order.get("id"),
                                 str(clob_order_id)[:16],
                             )
-                            stats["kept"] += 1
-                            continue
-                        size_matched = _clob_size_matched(clob_status)
-                        if size_matched is not None and size_matched > filled_shares + 1e-6:
-                            log.info(
-                                "D1 YES lotto reval: keeping shadow-only order %s because "
-                                "CLOB matched shares %.6f exceed DB %.6f",
-                                order.get("id"),
-                                size_matched,
-                                filled_shares,
-                            )
-                            stats["kept"] += 1
-                            continue
+                        else:
+                            size_matched = _clob_size_matched(clob_status)
+                            if size_matched is not None and size_matched > filled_shares + 1e-6:
+                                log.info(
+                                    "D1 YES lotto reval: keeping shadow-only order %s because "
+                                    "CLOB matched shares %.6f exceed DB %.6f",
+                                    order.get("id"),
+                                    size_matched,
+                                    filled_shares,
+                                )
+                                stats["kept"] += 1
+                                continue
 
                     await _shadow_cancel_and_count(
                         order,

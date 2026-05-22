@@ -1438,6 +1438,116 @@ def test_mark_order_cancelled_persists_terminal_reason(monkeypatch):
     assert terminal_reason == "reprice"
 
 
+def test_mark_order_cancelled_if_no_new_fill_cancels_when_fill_unchanged(monkeypatch):
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:")
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def rollback(self):
+            return raw.rollback()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    oms = OMS(redis=_Redis(), mode="live")
+    now = "2026-05-12T12:00:00+00:00"
+    raw.execute(
+        """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, status, mode,
+            created_at, updated_at
+        ) VALUES (?, 'Toronto', '2026-05-13', '18°C', 'YES', 0.04, 10.0,
+                  'acked', 'live', ?, ?)""",
+        [now, now, now],
+    )
+    order_id = raw.execute("SELECT id FROM v2_orders").fetchone()[0]
+    raw.commit()
+
+    result = oms._mark_order_cancelled_if_no_new_fill(
+        order_id,
+        "cancel_shadow_only",
+        baseline_cumulative=0.0,
+    )
+
+    status, terminal_reason = raw.execute(
+        "SELECT status, terminal_reason FROM v2_orders WHERE id = ?", [order_id]
+    ).fetchone()
+    raw.close()
+
+    assert result == "cancelled"
+    assert status == "cancelled"
+    assert terminal_reason == "cancel_shadow_only"
+
+
+def test_mark_order_cancelled_if_no_new_fill_keeps_when_fill_advanced(monkeypatch):
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:")
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def rollback(self):
+            return raw.rollback()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    oms = OMS(redis=_Redis(), mode="live")
+    now = "2026-05-12T12:00:00+00:00"
+    raw.execute(
+        """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, status, mode,
+            created_at, updated_at
+        ) VALUES (?, 'Toronto', '2026-05-13', '18°C', 'YES', 0.04, 10.0,
+                  'acked', 'live', ?, ?)""",
+        [now, now, now],
+    )
+    order_id = raw.execute("SELECT id FROM v2_orders").fetchone()[0]
+    raw.execute(
+        """INSERT INTO v2_fills (
+            order_id, fill_ts, shares_filled, fill_price, cumulative_filled
+        ) VALUES (?, ?, 2.0, 0.04, 2.0)""",
+        [order_id, now],
+    )
+    raw.commit()
+
+    result = oms._mark_order_cancelled_if_no_new_fill(
+        order_id,
+        "cancel_shadow_only",
+        baseline_cumulative=0.0,
+    )
+
+    status, terminal_reason = raw.execute(
+        "SELECT status, terminal_reason FROM v2_orders WHERE id = ?", [order_id]
+    ).fetchone()
+    raw.close()
+
+    assert result == "kept"
+    assert status == "acked"
+    assert terminal_reason is None
+
+
 @pytest.mark.asyncio
 async def test_cancel_order_live_clob_without_exchange_does_not_update_db(monkeypatch):
     from v2.oms import OMS
