@@ -54,6 +54,25 @@ REPORTS: tuple[RecurringReport, ...] = (
         purpose="D0 XGB live PF, rejects, source, side, edge, and order-health review.",
     ),
     RecurringReport(
+        name="d0_xgb_concentration_24h",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_xgb_concentration",
+            "--mode",
+            "live",
+            "--hours",
+            "24",
+            "--format",
+            "md",
+        ],
+        output_format="md",
+        purpose="D0 XGB city/side concentration, open MTM, and analysis-only guard benchmark.",
+    ),
+    RecurringReport(
         name="d1_yes_lotto_live_24h",
         cadence="daily",
         command=[

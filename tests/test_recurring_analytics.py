@@ -18,6 +18,7 @@ def test_reports_catalog_contains_core_live_reviews():
     names = {report.name for report in REPORTS}
 
     assert "d0_xgb_live_24h" in names
+    assert "d0_xgb_concentration_24h" in names
     assert "d1_yes_lotto_live_24h" in names
     assert "execution_validate_24h" in names
     assert "wallet_intelligence_daily" in names

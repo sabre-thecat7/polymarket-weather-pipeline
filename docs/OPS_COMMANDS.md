@@ -68,6 +68,7 @@ Run:
 
 ```bash
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
+uv run python -m scripts.run_recurring_analytics --name d0_xgb_concentration_24h
 uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h
 uv run python -m scripts.run_recurring_analytics --name xgb_ols_weekly
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
@@ -79,6 +80,7 @@ Interpretation rules:
 | What | Why | How |
 |---|---|---|
 | D0 XGB live PF | This is the live D0 strategy being evaluated | Use `scripts.report_d0_xgb_running_max_metrics`, not legacy `order_log` alone |
+| D0 XGB concentration | Shows whether open losses are repeated city/side/date exposure or broad model failure | Use `scripts.report_d0_xgb_concentration`; it is analysis-only and must not be treated as a live guard until separately approved |
 | Clean window | May 20 includes rollout residue | Prefer May 21 or May 22 before drawing PF conclusions |
 | Segment conclusions | Avoid overreacting to small samples | Require resolved-date and closed-position counts before kill/enable decisions |
 | Legacy edge script | Useful background, not current D0 XGB truth | Treat `scripts.agents.edge_analysis` as broad context unless updated to current live tables |

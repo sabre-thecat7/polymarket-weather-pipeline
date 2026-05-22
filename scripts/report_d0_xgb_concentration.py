@@ -56,6 +56,26 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     return result if math.isfinite(result) else default
 
 
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def _select_expr(
+    columns: set[str],
+    table_alias: str,
+    column: str,
+    output_name: str | None = None,
+    default: str = "NULL",
+) -> str:
+    alias = output_name or column
+    if column in columns:
+        return f"{table_alias}.{column} AS {alias}"
+    return f"{default} AS {alias}"
+
+
 def _pf(gross_profit: float, gross_loss: float) -> float | None:
     if gross_loss > 0:
         return round(gross_profit / gross_loss, 3)
@@ -170,8 +190,39 @@ def _load_positions(
     cutoff: datetime,
 ) -> list[dict[str, Any]]:
     trading_conn.row_factory = sqlite3.Row
+    position_columns = _columns(trading_conn, "v2_positions")
+    order_columns = _columns(trading_conn, "v2_orders")
+    required_position_columns = {
+        "id",
+        "order_id",
+        "city",
+        "market_date",
+        "bucket",
+        "side",
+        "shares",
+        "cost_basis",
+        "status",
+        "created_at",
+        "mode",
+    }
+    required_order_columns = {
+        "id",
+        "mode",
+        "signal_source",
+        "lead_hours",
+        "execution_algo",
+    }
+    if not required_position_columns.issubset(position_columns):
+        return []
+    if not required_order_columns.issubset(order_columns):
+        return []
+
+    order_action_filter = ""
+    if "order_action" in order_columns:
+        order_action_filter = "AND UPPER(COALESCE(o.order_action, 'BUY')) = 'BUY'"
+
     rows = trading_conn.execute(
-        """
+        f"""
         SELECT
             p.id AS position_id,
             p.order_id,
@@ -179,28 +230,28 @@ def _load_positions(
             p.market_date,
             p.bucket,
             p.side,
-            p.entry_price,
+            {_select_expr(position_columns, "p", "entry_price")},
             p.shares,
             p.cost_basis,
             p.status AS position_status,
-            p.pnl,
+            {_select_expr(position_columns, "p", "pnl")},
             p.created_at AS position_created_at,
-            p.clob_token_id AS position_token_id,
-            o.condition_id,
-            o.clob_token_id AS order_token_id,
-            o.edge,
-            o.price AS order_price,
-            o.observed_max_source,
-            o.observed_max_age_min
+            {_select_expr(position_columns, "p", "clob_token_id", "position_token_id")},
+            {_select_expr(order_columns, "o", "condition_id")},
+            {_select_expr(order_columns, "o", "clob_token_id", "order_token_id")},
+            {_select_expr(order_columns, "o", "edge")},
+            {_select_expr(order_columns, "o", "price", "order_price")},
+            {_select_expr(order_columns, "o", "observed_max_source")},
+            {_select_expr(order_columns, "o", "observed_max_age_min")}
         FROM v2_positions p
         JOIN v2_orders o ON o.id = p.order_id
         WHERE p.mode = ?
           AND o.mode = ?
-          AND p.created_at >= ?
+          AND (LOWER(COALESCE(p.status, '')) = 'open' OR p.created_at >= ?)
           AND o.execution_algo = ?
           AND LOWER(COALESCE(o.signal_source, '')) = 'xgb'
           AND o.lead_hours = 0
-          AND UPPER(COALESCE(o.order_action, 'BUY')) = 'BUY'
+          {order_action_filter}
         ORDER BY p.created_at ASC, p.id ASC
         """,
         (mode, mode, cutoff.isoformat(), v2cfg.V2_D0_XGB_ALGO_NAME),
@@ -212,7 +263,7 @@ def _row_current_pnl(
     row: dict[str, Any],
     market_conn: sqlite3.Connection,
     cache: dict[tuple[str, str], float | None],
-) -> tuple[float, bool]:
+) -> tuple[float | None, bool]:
     status = str(row.get("position_status") or "").lower()
     if status == "open":
         cost = _safe_float(row.get("cost_basis"))
@@ -226,7 +277,7 @@ def _row_current_pnl(
         )
         value = _open_position_value(str(row.get("side") or ""), shares, yes_price)
         if value is None:
-            value = 0.0
+            return None, False
         return value - cost, cost > 0 and value <= max(0.5, cost * 0.05)
     return _safe_float(row.get("pnl")), False
 
@@ -236,7 +287,7 @@ def _policy_should_skip(policy: str, row: dict[str, Any], cluster: dict[str, Any
     if policy == "baseline":
         return False
     if policy == "max_cluster_open_count_3":
-        return cluster["kept_count"] >= 3
+        return cluster["kept_open_count"] >= 3
     if policy == "near_zero_cluster_stop_3":
         return cluster["near_zero_open_count"] >= 3
     if policy in {"drawdown_stop_40_or_60pct", "no_drawdown_stop_40_or_60pct"}:
@@ -264,10 +315,16 @@ def _benchmark_policies(
     for policy in policies:
         price_cache: dict[tuple[str, str], float | None] = {}
         clusters: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
-            lambda: {"kept_count": 0, "open_cost": 0.0, "open_mtm": 0.0, "near_zero_open_count": 0}
+            lambda: {
+                "kept_count": 0,
+                "kept_open_count": 0,
+                "open_cost": 0.0,
+                "open_mtm": 0.0,
+                "near_zero_open_count": 0,
+            }
         )
         kept_gp = kept_gl = skipped_loss_avoided = missed_profit = 0.0
-        kept_count = skipped_count = 0
+        kept_count = skipped_count = unpriced_count = skipped_unpriced_count = 0
         skipped_examples: list[dict[str, Any]] = []
         for row in positions:
             key = (
@@ -279,7 +336,9 @@ def _benchmark_policies(
             cluster = clusters[key]
             if _policy_should_skip(policy, row, cluster):
                 skipped_count += 1
-                if current_pnl < 0:
+                if current_pnl is None:
+                    skipped_unpriced_count += 1
+                elif current_pnl < 0:
                     skipped_loss_avoided += abs(current_pnl)
                 else:
                     missed_profit += current_pnl
@@ -290,25 +349,31 @@ def _benchmark_policies(
                             "market_date": key[1],
                             "side": key[2],
                             "bucket": row.get("bucket"),
-                            "pnl": round(current_pnl, 2),
+                            "pnl": None if current_pnl is None else round(current_pnl, 2),
                         }
                     )
                 continue
             kept_count += 1
-            if current_pnl >= 0:
+            if current_pnl is None:
+                unpriced_count += 1
+            elif current_pnl >= 0:
                 kept_gp += current_pnl
             else:
                 kept_gl += abs(current_pnl)
             cluster["kept_count"] += 1
             if str(row.get("position_status") or "").lower() == "open":
+                cluster["kept_open_count"] += 1
                 cost = _safe_float(row.get("cost_basis"))
                 cluster["open_cost"] += cost
-                cluster["open_mtm"] += current_pnl
+                if current_pnl is not None:
+                    cluster["open_mtm"] += current_pnl
                 if near_zero:
                     cluster["near_zero_open_count"] += 1
         results[policy] = {
             "kept_count": kept_count,
             "skipped_count": skipped_count,
+            "unpriced_count": unpriced_count,
+            "skipped_unpriced_count": skipped_unpriced_count,
             "gross_profit": round(kept_gp, 2),
             "gross_loss": round(kept_gl, 2),
             "mtm_pf": _pf(kept_gp, kept_gl),
@@ -342,15 +407,22 @@ def _apply_position_to_stats(
             cache=price_cache,
         )
         value = _open_position_value(side, shares, yes_price)
-        if value is None:
-            value = 0.0
-            for stats in stats_list:
-                stats["missing_price_count"] += 1
-        mtm = value - cost
-        near_zero = cost > 0 and value <= max(0.5, cost * 0.05)
         for stats in stats_list:
             stats["open_count"] += 1
             stats["open_cost"] += cost
+            if side == "YES":
+                stats["yes_open_count"] += 1
+                stats["yes_open_cost"] += cost
+            elif side == "NO":
+                stats["no_open_count"] += 1
+                stats["no_open_cost"] += cost
+        if value is None:
+            for stats in stats_list:
+                stats["missing_price_count"] += 1
+            return
+        mtm = value - cost
+        near_zero = cost > 0 and value <= max(0.5, cost * 0.05)
+        for stats in stats_list:
             stats["open_value"] += value
             stats["open_mtm"] += mtm
             if mtm >= 0:
@@ -360,12 +432,8 @@ def _apply_position_to_stats(
             if near_zero:
                 stats["near_zero_open_count"] += 1
             if side == "YES":
-                stats["yes_open_count"] += 1
-                stats["yes_open_cost"] += cost
                 stats["yes_open_mtm"] += mtm
             elif side == "NO":
-                stats["no_open_count"] += 1
-                stats["no_open_cost"] += cost
                 stats["no_open_mtm"] += mtm
         return
 
@@ -455,15 +523,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Total MTM PnL: `{_money(summary['mtm_pnl'])}`",
         f"- Realized PF: `{summary['realized_pf']}`",
         f"- MTM PF: `{summary['mtm_pf']}`",
+        f"- Missing open prices: `{summary['missing_price_count']}`",
         "",
         "## City Rows",
         "",
-        "| City | Total PnL | MTM PF | Realized PF | Closed PnL | Open MTM | Open Cost | Open | Near Zero | NO Open Cost/MTM | YES Open Cost/MTM |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| City | Total PnL | MTM PF | Realized PF | Closed PnL | Open MTM | Open Cost | Open | Near Zero | Missing Px | NO Open Cost/MTM | YES Open Cost/MTM |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in report["city_rows"]:
         lines.append(
-            "| {city} | {total} | {mtm_pf} | {realized_pf} | {closed} | {open_mtm} | {open_cost} | {open_count} | {near_zero} | {no_cost}/{no_mtm} | {yes_cost}/{yes_mtm} |".format(
+            "| {city} | {total} | {mtm_pf} | {realized_pf} | {closed} | {open_mtm} | {open_cost} | {open_count} | {near_zero} | {missing_price} | {no_cost}/{no_mtm} | {yes_cost}/{yes_mtm} |".format(
                 city=row["city"],
                 total=_money(row["total_pnl"]),
                 mtm_pf=row["mtm_pf"],
@@ -473,6 +542,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 open_cost=f"${row['open_cost']:,.2f}",
                 open_count=row["open_count"],
                 near_zero=row["near_zero_open_count"],
+                missing_price=row["missing_price_count"],
                 no_cost=f"${row['no_open_cost']:,.2f}",
                 no_mtm=_money(row["no_open_mtm"]),
                 yes_cost=f"${row['yes_open_cost']:,.2f}",
@@ -482,15 +552,41 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
+            "## City/Side/Date Clusters",
+            "",
+            "| City | Date | Side | Total PnL | MTM PF | Realized PF | Closed PnL | Open MTM | Open Cost | Open | Near Zero | Missing Px |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for row in report["cluster_rows"]:
+        lines.append(
+            "| {city} | {market_date} | {side} | {total} | {mtm_pf} | {realized_pf} | {closed} | {open_mtm} | {open_cost} | {open_count} | {near_zero} | {missing_price} |".format(
+                city=row["city"],
+                market_date=row["market_date"],
+                side=row["side"],
+                total=_money(row["total_pnl"]),
+                mtm_pf=row["mtm_pf"],
+                realized_pf=row["realized_pf"],
+                closed=_money(row["closed_pnl"]),
+                open_mtm=_money(row["open_mtm"]),
+                open_cost=f"${row['open_cost']:,.2f}",
+                open_count=row["open_count"],
+                near_zero=row["near_zero_open_count"],
+                missing_price=row["missing_price_count"],
+            )
+        )
+    lines.extend(
+        [
+            "",
             "## Benchmarks",
             "",
-            "| Policy | Kept | Skipped | MTM PnL | MTM PF | Loss Avoided | Missed Profit |",
-            "|---|---:|---:|---:|---:|---:|---:|",
+            "| Policy | Kept | Skipped | Unpriced Kept | Unpriced Skipped | MTM PnL | MTM PF | Loss Avoided | Missed Profit |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for name, row in report["benchmarks"].items():
         lines.append(
-            f"| {name} | {row['kept_count']} | {row['skipped_count']} | {_money(row['mtm_pnl'])} | {row['mtm_pf']} | {_money(row['skipped_loss_avoided'])} | {_money(row['missed_profit'])} |"
+            f"| {name} | {row['kept_count']} | {row['skipped_count']} | {row['unpriced_count']} | {row['skipped_unpriced_count']} | {_money(row['mtm_pnl'])} | {row['mtm_pf']} | {_money(row['skipped_loss_avoided'])} | {_money(row['missed_profit'])} |"
         )
     lines.append("")
     return "\n".join(lines)

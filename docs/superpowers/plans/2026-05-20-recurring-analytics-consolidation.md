@@ -27,6 +27,10 @@
 
 No existing analytics script should be duplicated. The runner must call existing scripts.
 
+Follow-up recurring report added by the D0 XGB concentration benchmark plan:
+`d0_xgb_concentration_24h` should run daily beside `d0_xgb_live_24h`
+and remain analysis-only until a separate live risk-gate plan is approved.
+
 ---
 
 ### Task 1: Add the Recurring Analytics Catalog and Path Helpers
@@ -150,6 +154,25 @@ REPORTS: tuple[RecurringReport, ...] = (
         ],
         output_format="json",
         purpose="D0 XGB live PF, rejects, source, side, edge, and order-health review.",
+    ),
+    RecurringReport(
+        name="d0_xgb_concentration_24h",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_xgb_concentration",
+            "--mode",
+            "live",
+            "--hours",
+            "24",
+            "--format",
+            "md",
+        ],
+        output_format="md",
+        purpose="D0 XGB city/side concentration, open MTM, and analysis-only guard benchmark.",
     ),
     RecurringReport(
         name="d1_yes_lotto_live_24h",
@@ -635,6 +658,7 @@ Existing flat files under `reports/` are legacy/ad hoc artifacts unless a curren
 |---|---|---|---|---|
 | Event-driven after restart or D0 XGB issue | D0 XGB order health | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_2h` | `reports/recurring/event/d0_xgb_live_2h/` | No hash-only blockers, no sent-without-CLOB rows, no ghost-blocked duplicate/opposing rows |
 | Daily | D0 XGB live PF-max review | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h` | `reports/recurring/daily/d0_xgb_live_24h/` | PF >= 1.5, zero accepted Open-Meteo live D0 XGB, zero accepted `5-10%` edge D0 XGB, source freshness healthy |
+| Daily | D0 XGB city/side concentration benchmark | `uv run python -m scripts.run_recurring_analytics --name d0_xgb_concentration_24h` | `reports/recurring/daily/d0_xgb_concentration_24h/` | Review city/side/date open cost, open MTM, near-zero count, MTM PF, and analysis-only guard benchmarks before any live concentration cap change |
 | Daily | D1 YES lotto live review | `uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h` | `reports/recurring/daily/d1_yes_lotto_live_24h/` | Fill quality, stale cancels, PF/PnL, OLS/XGB split, and city concentration reviewed |
 | Daily | Execution validation | `uv run python -m scripts.run_recurring_analytics --name execution_validate_24h` | `reports/recurring/daily/execution_validate_24h/` | No policy violations, no unexplained dry/live gaps, reject reasons understood |
 | Daily | Wallet intelligence | `uv run python -m scripts.run_recurring_analytics --name wallet_intelligence_daily` | `reports/recurring/daily/wallet_intelligence_daily/` | Research-only wallet behavior reviewed; no direct routing changes |
