@@ -163,6 +163,24 @@ def test_d1_yes_lotto_balanced_fill_defaults(monkeypatch):
     assert cfg.V2_D1_YES_LOTTO_TERMINAL_PARTIAL_THEN_CANCEL == "partial_then_cancel"
 
 
+def test_d1_yes_lotto_live_orders_default_shadow_only(monkeypatch):
+    monkeypatch.delenv("V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", raising=False)
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED is False
+    assert cfg.V2_D1_YES_LOTTO_SHADOW_ONLY_REJECT_REASON == "d1_yes_lotto_shadow_only"
+    assert cfg.V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY == "cancel_shadow_only"
+
+
+def test_d1_yes_lotto_live_orders_can_be_explicitly_enabled(monkeypatch):
+    monkeypatch.setenv("V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", "true")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED is True
+
+
 def test_d1_yes_lotto_env_city_override_uses_equal_weights(monkeypatch):
     monkeypatch.setenv("V2_D1_YES_LOTTO_LIVE_CITIES", "Austin,Toronto")
 

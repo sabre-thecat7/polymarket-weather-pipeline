@@ -121,6 +121,20 @@ def _is_policy_check_buy(row: dict[str, Any]) -> bool:
     return _is_live_buy(row) and str(row.get("status") or "") in POLICY_CHECK_STATUSES
 
 
+def _is_d0_xgb_live_yes(row: dict[str, Any]) -> bool:
+    side = str(row.get("side") or "").upper()
+    source = str(row.get("signal_source") or "").lower()
+    variant = str(row.get("variant") or row.get("model_variant") or "xgb_base")
+    city = str(row.get("city") or "")
+    return (
+        side == "YES"
+        and source == "xgb"
+        and variant == "xgb_base"
+        and city in v2cfg.V2_D0_XGB_LIVE_CITIES
+        and v2cfg.is_d0_xgb_live_lead_hours(row.get("lead_hours"))
+    )
+
+
 def _classify_violation(row: dict[str, Any]) -> str | None:
     if not _is_policy_check_buy(row):
         return None
@@ -128,6 +142,10 @@ def _classify_violation(row: dict[str, Any]) -> str | None:
     side = str(row.get("side") or "").upper()
     if side != "NO":
         if side == "YES":
+            if _is_d0_xgb_live_yes(row):
+                return None
+            if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
+                return "accepted_non_no_buy"
             reject_reason = v2cfg.live_yes_lotto_reject_reason(
                 city=str(row.get("city") or ""),
                 lead_hours=row.get("lead_hours"),

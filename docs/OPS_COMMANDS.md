@@ -13,7 +13,7 @@ Use concise summaries in this format:
 | What | Why | How |
 |---|---|---|
 | D0 XGB running-max | Live for exact `lead_hours = 0` signals | Review with D0 XGB recurring analytics and `v2_orders` |
-| D1 YES lotto | Live with balanced fill behavior | Review with D1 YES lotto recurring analytics |
+| D1 YES lotto | Shadow-only; live BUYs paused by `V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED=False` | Review dry/shadow signals with `d1_yes_lotto_shadow_24h`; use live audit only on demand |
 | Recurring analytics clean window | May 20 contains rollout and min-share fix residue | Prefer May 21 or May 22 for cleaner D0 XGB PF review |
 | Minimum CLOB size | Live D0 XGB BUYs must submit at least 5 shares | Check `shares` and `posted_shares`, not only `size_usd / signal_price` |
 | Observation quality | Open-Meteo is a proxy source for D0 running max | Downgrade or block when source freshness/confidence is poor |
@@ -70,10 +70,16 @@ Run:
 
 ```bash
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
-uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h
+uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_shadow_24h
 uv run python -m scripts.run_recurring_analytics --name xgb_ols_weekly
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
 uv run python -m scripts.agents.edge_analysis --json
+```
+
+Optional D1 YES live audit only:
+
+```bash
+uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h
 ```
 
 Interpretation rules:
@@ -81,6 +87,8 @@ Interpretation rules:
 | What | Why | How |
 |---|---|---|
 | D0 XGB live PF | This is the live D0 strategy being evaluated | Use `scripts.report_d0_xgb_running_max_metrics`, not legacy `order_log` alone |
+| D1 YES shadow PF/PnL | Live D1 YES BUYs are paused, but dry/shadow signals still need measurement | Use `d1_yes_lotto_shadow_24h` for PF/PnL, source split, fill simulation, and city concentration |
+| D1 YES live audit | Live command is not the daily active sleeve | Run `d1_yes_lotto_live_24h` only on demand to confirm legacy fills/cancels and no unexpected live BUY activity |
 | Clean window | May 20 includes rollout residue | Prefer May 21 or May 22 before drawing PF conclusions |
 | Segment conclusions | Avoid overreacting to small samples | Require resolved-date and closed-position counts before kill/enable decisions |
 | Legacy edge script | Useful background, not current D0 XGB truth | Treat `scripts.agents.edge_analysis` as broad context unless updated to current live tables |

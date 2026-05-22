@@ -309,7 +309,7 @@ class OMS:
         if d0_xgb_intent:
             return d0_xgb_reject
         if side == "YES":
-            return v2cfg.live_yes_lotto_reject_reason(
+            d1_yes_lotto_reject = v2cfg.live_yes_lotto_reject_reason(
                 city=str(signal.get("city") or ""),
                 lead_hours=signal.get("lead_hours"),
                 side=side,
@@ -319,6 +319,11 @@ class OMS:
                 xgb_confirmed=signal.get("xgb_confirmed"),
                 xgb_disagree=signal.get("xgb_disagree"),
             )
+            if d1_yes_lotto_reject is not None:
+                return d1_yes_lotto_reject
+            if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
+                return v2cfg.V2_D1_YES_LOTTO_SHADOW_ONLY_REJECT_REASON
+            return None
 
         try:
             lead_hours = int(signal.get("lead_hours"))
@@ -1920,36 +1925,27 @@ class OMS:
             if not self.exchange:
                 log.warning("OMS reprice: no exchange — cannot cancel %s", reprice_clob_id[:20])
                 return None
-
-            try:
-                cancelled = await self.exchange.cancel_order(reprice_clob_id)
-            except Exception:
+            if not reprice_db_id:
                 log.warning(
-                    "OMS reprice: CLOB cancel exception for %s — aborting reprice",
-                    reprice_clob_id[:20],
-                    exc_info=True,
-                )
-                return None
-
-            if not cancelled:
-                log.warning(
-                    "OMS reprice: CLOB cancel FAILED for %s — aborting reprice (retry next cycle)",
+                    "OMS reprice: missing DB id for CLOB cancel %s — aborting reprice",
                     reprice_clob_id[:20],
                 )
                 return None
 
-            log.info("OMS reprice: CLOB cancel confirmed for %s", reprice_clob_id[:20])
+            cancel_result = await self._cancel_live_clob_order_verified(
+                order_id=int(reprice_db_id),
+                clob_oid=reprice_clob_id,
+                reason="reprice",
+            )
+            if cancel_result != "cancelled":
+                log.warning(
+                    "OMS reprice: verified CLOB cancel failed for %s (result=%s) — aborting reprice",
+                    reprice_clob_id[:20],
+                    cancel_result,
+                )
+                return None
 
-            # CLOB cancel succeeded — mark old row cancelled in DB.
-            # If this DB write fails, allow replacement anyway (CLOB exposure is gone;
-            # fill monitor reconciles stale DB rows).
-            if reprice_db_id:
-                ok = await asyncio.to_thread(self._mark_order_cancelled, reprice_db_id, "reprice")
-                if not ok:
-                    log.error(
-                        "OMS reprice: DB update failed for old order %d — CLOB cancel succeeded, proceeding with replacement",
-                        reprice_db_id,
-                    )
+            log.info("OMS reprice: CLOB cancel terminal for %s", reprice_clob_id[:20])
 
         # Persist new order to DB
         order_id = await asyncio.to_thread(self._insert_order, order)
@@ -3049,6 +3045,89 @@ class OMS:
             if conn:
                 conn.close()
 
+    def _mark_order_cancelled_if_no_new_fill(
+        self,
+        order_id: int,
+        reason: str,
+        *,
+        baseline_cumulative: float,
+    ) -> str:
+        """Cancel an order only if no fill was recorded after the caller's baseline.
+
+        Returns ``cancelled``, ``kept``, or ``error``.
+        """
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT o.status,
+                          COALESCE(
+                              MAX(COALESCE(f.cumulative_filled, f.shares_filled, 0)),
+                              0
+                          ) AS recorded_cumulative
+                   FROM v2_orders o
+                   LEFT JOIN v2_fills f ON f.order_id = o.id
+                   WHERE o.id = ?
+                   GROUP BY o.id, o.status""",
+                [order_id],
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                log.warning("Order %d not found for conditional cancel", order_id)
+                return "error"
+
+            status = str(row[0] or "")
+            recorded_cumulative = float(row[1] or 0.0)
+            if recorded_cumulative > float(baseline_cumulative or 0.0) + 1e-6:
+                conn.rollback()
+                log.warning(
+                    "Keeping order %d open after cancel because recorded fills advanced "
+                    "%.6f > %.6f",
+                    order_id,
+                    recorded_cumulative,
+                    float(baseline_cumulative or 0.0),
+                )
+                return "kept"
+            if status not in {
+                OrderState.SENT.value,
+                OrderState.ACKED.value,
+                OrderState.PARTIAL.value,
+            }:
+                conn.rollback()
+                log.warning(
+                    "Keeping order %d unchanged after cancel because status is %s",
+                    order_id,
+                    status,
+                )
+                return "kept"
+
+            conn.execute(
+                """UPDATE v2_orders
+                   SET status = 'cancelled',
+                       terminal_reason = COALESCE(?, terminal_reason),
+                       updated_at = ?
+                   WHERE id = ?""",
+                [reason, datetime.now(timezone.utc).isoformat(), order_id],
+            )
+            conn.commit()
+            log.info("Marked order %d cancelled (reason=%s)", order_id, reason)
+            return "cancelled"
+        except Exception:
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            log.exception(
+                "Failed to conditionally mark order %d cancelled (reason=%s)", order_id, reason
+            )
+            return "error"
+        finally:
+            if conn:
+                conn.close()
+
     def _record_d0_xgb_ghost_proof(
         self,
         order_id: int,
@@ -3658,20 +3737,27 @@ class OMS:
                         self._get_recorded_cumulative_fill,
                         order_id,
                     )
-                    target_status = (
-                        OrderState.FILLED
-                        if order_shares > 0 and recorded_cumulative >= order_shares - 1e-6
-                        else OrderState.CANCELLED
-                    )
-                    if current_status != target_status:
-                        await asyncio.to_thread(self._update_order_status, order_id, target_status)
-                    log.warning(
-                        "Fill monitor: order %d is off-book on CLOB snapshot -> %s (recorded_fill=%.2f / %.2f)",
-                        order_id,
-                        target_status.value,
-                        recorded_cumulative,
-                        order_shares,
-                    )
+                    if order_shares > 0 and recorded_cumulative >= order_shares - 1e-6:
+                        if current_status != OrderState.FILLED:
+                            await asyncio.to_thread(
+                                self._update_order_status,
+                                order_id,
+                                OrderState.FILLED,
+                            )
+                        log.warning(
+                            "Fill monitor: order %d is off-book on CLOB snapshot -> filled (recorded_fill=%.2f / %.2f)",
+                            order_id,
+                            recorded_cumulative,
+                            order_shares,
+                        )
+                    else:
+                        log.warning(
+                            "Fill monitor: order %d absent from get_order/open snapshot without terminal proof — leaving %s (recorded_fill=%.2f / %.2f)",
+                            order_id,
+                            current_status.value,
+                            recorded_cumulative,
+                            order_shares,
+                        )
                     continue
 
                 size_matched = float(status.get("size_matched", 0))
@@ -4291,6 +4377,123 @@ class OMS:
             return None
         return result if math.isfinite(result) else None
 
+    @staticmethod
+    def _clob_cancel_state(status: dict | None) -> str:
+        if not isinstance(status, dict):
+            return ""
+        return (
+            str(status.get("status") or status.get("order_status") or status.get("state") or "")
+            .strip()
+            .upper()
+        )
+
+    def _clob_size_matched(self, status: dict | None) -> float | None:
+        if not isinstance(status, dict):
+            return None
+        for key in ("size_matched", "sizeMatched", "matched_size", "matchedSize"):
+            matched = self._float_or_none(status.get(key))
+            if matched is not None:
+                return matched
+        return None
+
+    async def _cancel_live_clob_order_verified(
+        self,
+        *,
+        order_id: int,
+        clob_oid: str,
+        reason: str,
+        baseline_cumulative: float | None = None,
+    ) -> str:
+        """Cancel live CLOB order only after post-cancel terminal proof.
+
+        Returns ``cancelled``, ``kept``, or ``error``.
+        """
+        if not self.exchange:
+            log.warning(
+                "Reval: no exchange for live CLOB cancel on order %d (%s) — retry next cycle",
+                order_id,
+                reason,
+            )
+            return "error"
+
+        if baseline_cumulative is None:
+            baseline_cumulative = await asyncio.to_thread(
+                self._get_recorded_cumulative_fill,
+                order_id,
+            )
+
+        try:
+            cancelled = await self.exchange.cancel_order(clob_oid)
+            if not cancelled:
+                log.warning(
+                    "Reval: CLOB cancel failed for order %d (%s) — retry next cycle",
+                    order_id,
+                    reason,
+                )
+                return "error"
+        except Exception:
+            log.warning(
+                "Reval: CLOB cancel error for order %d (%s) — retry next cycle",
+                order_id,
+                reason,
+                exc_info=True,
+            )
+            return "error"
+
+        try:
+            post_cancel_status = await self.exchange.get_order(clob_oid)
+        except Exception:
+            log.warning(
+                "Reval: post-cancel CLOB status error for order %d (%s) — leaving DB open",
+                order_id,
+                reason,
+                exc_info=True,
+            )
+            return "error"
+
+        if not post_cancel_status:
+            log.warning(
+                "Reval: post-cancel CLOB status unavailable for order %d (%s) — leaving DB open",
+                order_id,
+                reason,
+            )
+            return "error"
+
+        post_cancel_matched = self._clob_size_matched(post_cancel_status)
+        if post_cancel_matched is None:
+            log.warning(
+                "Reval: order %d CLOB cancel terminal proof missing matched-size data (%s) — leaving DB open",
+                order_id,
+                reason,
+            )
+            return "kept"
+        if post_cancel_matched > float(baseline_cumulative or 0.0) + 1e-6:
+            log.warning(
+                "Reval: order %d gained fill during CLOB cancel %.6f -> %.6f (%s)",
+                order_id,
+                float(baseline_cumulative or 0.0),
+                float(post_cancel_matched),
+                reason,
+            )
+            return "kept"
+
+        post_cancel_state = self._clob_cancel_state(post_cancel_status)
+        if post_cancel_state not in {"CANCELED", "CANCELLED", "CANCELLED_BY_USER"}:
+            log.warning(
+                "Reval: order %d CLOB cancel not terminal after cancel_order (status=%s, reason=%s)",
+                order_id,
+                post_cancel_state or "unknown",
+                reason,
+            )
+            return "kept"
+
+        return await asyncio.to_thread(
+            self._mark_order_cancelled_if_no_new_fill,
+            order_id,
+            reason,
+            baseline_cumulative=float(baseline_cumulative or 0.0),
+        )
+
     async def _cancel_order(self, order: dict, reason: str) -> bool:
         """Cancel an open order. Live: cancel on CLOB + DB. Dry: DB only.
 
@@ -4302,30 +4505,20 @@ class OMS:
 
         # Cancel on CLOB first (live only) — must succeed before DB update
         # CRITICAL: never mark DB cancelled if CLOB cancel fails (prevents ghost orders)
-        if self.mode == "live" and clob_oid:
-            if not self.exchange:
-                log.warning(
-                    "Reval: no exchange for live CLOB cancel on order %d (%s) — retry next cycle",
-                    order_id,
-                    reason,
+        if self.mode == "live":
+            if clob_oid:
+                result = await self._cancel_live_clob_order_verified(
+                    order_id=order_id,
+                    clob_oid=clob_oid,
+                    reason=reason,
                 )
-                return False
-            try:
-                cancelled = await self.exchange.cancel_order(clob_oid)
-                if not cancelled:
-                    log.warning(
-                        "Reval: CLOB cancel failed for order %d (%s) — retry next cycle",
-                        order_id,
-                        reason,
-                    )
-                    return False
-            except Exception:
-                log.warning(
-                    "Reval: CLOB cancel error for order %d (%s) — retry next cycle",
-                    order_id,
-                    reason,
-                )
-                return False
+                return result == "cancelled"
+            log.warning(
+                "Reval: live order %d has no CLOB order id for cancel (%s) — leaving DB open",
+                order_id,
+                reason,
+            )
+            return False
 
         # Update DB (only reached if CLOB cancel succeeded or dry/no-clob-id mode)
         conn = None
@@ -4419,12 +4612,6 @@ class OMS:
 
         async def _cancel_and_count(order: dict, reason: str) -> None:
             if await self._cancel_order(order, reason):
-                stats["cancelled"] += 1
-            else:
-                stats["errors"] += 1
-
-        async def _mark_cancelled_and_count(order: dict, reason: str) -> None:
-            if await asyncio.to_thread(self._mark_order_cancelled, int(order["id"]), reason):
                 stats["cancelled"] += 1
             else:
                 stats["errors"] += 1
@@ -4552,20 +4739,24 @@ class OMS:
                                 stats["kept"] += 1
                                 continue
                         elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
-                            try:
-                                cancelled_by_hash = await self.exchange.cancel_order(order_hash)
-                            except Exception:
-                                cancelled_by_hash = False
-                            if cancelled_by_hash:
-                                await _mark_cancelled_and_count(order, "cancel_hash_cancelled")
+                            cancel_result = await self._cancel_live_clob_order_verified(
+                                order_id=int(order["id"]),
+                                clob_oid=order_hash,
+                                reason="cancel_hash_cancelled",
+                            )
+                            if cancel_result == "cancelled":
+                                stats["cancelled"] += 1
                                 continue
-                            else:
+                            if cancel_result == "error":
                                 log.warning(
                                     "D0 XGB reval: cannot confirm/cancel hash for order %s "
                                     "hash=%s; attempting guarded ghost proof",
                                     order.get("id"),
                                     str(order_hash)[:16],
                                 )
+                            else:
+                                stats["kept"] += 1
+                                continue
                         else:
                             stats["kept"] += 1
                             continue
@@ -4877,7 +5068,10 @@ class OMS:
         }
         if self.mode != "live":
             return stats
-        if not v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED:
+        if (
+            not v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED
+            and v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED
+        ):
             return stats
 
         try:
@@ -4921,6 +5115,149 @@ class OMS:
                 stats["cancelled"] += 1
             else:
                 stats["errors"] += 1
+
+        async def _shadow_cancel_and_count(
+            order: dict,
+            *,
+            clob_order_id: str,
+            filled_shares: float,
+        ) -> None:
+            if not self.exchange:
+                log.warning(
+                    "D1 YES lotto reval: no exchange for shadow-only CLOB cancel on order %s",
+                    order.get("id"),
+                )
+                stats["errors"] += 1
+                return
+
+            try:
+                cancelled = await self.exchange.cancel_order(clob_order_id)
+            except Exception:
+                log.warning(
+                    "D1 YES lotto reval: CLOB cancel error for shadow-only order %s",
+                    order.get("id"),
+                    exc_info=True,
+                )
+                stats["errors"] += 1
+                return
+            if not cancelled:
+                log.warning(
+                    "D1 YES lotto reval: CLOB cancel failed for shadow-only order %s",
+                    order.get("id"),
+                )
+                stats["errors"] += 1
+                return
+
+            try:
+                post_cancel_status = await self.exchange.get_order(clob_order_id)
+            except Exception:
+                post_cancel_status = None
+            if not post_cancel_status:
+                log.warning(
+                    "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
+                    "because post-cancel status lookup is unavailable",
+                    order.get("id"),
+                )
+                stats["kept"] += 1
+                return
+
+            post_cancel_matched = _clob_size_matched(post_cancel_status)
+            if post_cancel_matched is None:
+                log.warning(
+                    "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
+                    "because post-cancel matched-size proof is unavailable",
+                    order.get("id"),
+                )
+                stats["kept"] += 1
+                return
+            if post_cancel_matched > filled_shares + 1e-6:
+                log.warning(
+                    "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
+                    "because matched shares increased %.6f > DB %.6f",
+                    order.get("id"),
+                    post_cancel_matched,
+                    filled_shares,
+                )
+                stats["kept"] += 1
+                return
+            clob_status = self._clob_cancel_state(post_cancel_status)
+            if clob_status not in {"CANCELED", "CANCELLED", "CANCELLED_BY_USER"}:
+                log.warning(
+                    "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
+                    "because post-cancel status is non-terminal: %s",
+                    order.get("id"),
+                    clob_status or "unknown",
+                )
+                stats["kept"] += 1
+                return
+
+            mark_result = await asyncio.to_thread(
+                self._mark_order_cancelled_if_no_new_fill,
+                int(order["id"]),
+                v2cfg.V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY,
+                baseline_cumulative=filled_shares,
+            )
+            if mark_result == "cancelled":
+                stats["cancelled"] += 1
+            elif mark_result == "kept":
+                stats["kept"] += 1
+            else:
+                stats["errors"] += 1
+
+        if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
+            for order in orders:
+                stats["checked"] += 1
+                try:
+                    clob_order_id = order.get("clob_order_id")
+                    if not clob_order_id:
+                        log.debug(
+                            "D1 YES lotto reval: keeping shadow-only order %s without CLOB id "
+                            "(status=%s)",
+                            order.get("id"),
+                            order.get("status"),
+                        )
+                        stats["kept"] += 1
+                        continue
+
+                    filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
+                    if self.exchange:
+                        try:
+                            clob_status = await self.exchange.get_order(clob_order_id)
+                        except Exception:
+                            clob_status = None
+                        if not clob_status:
+                            log.warning(
+                                "D1 YES lotto reval: attempting shadow-only cancel for order %s "
+                                "even though pre-cancel CLOB status is unavailable "
+                                "for clob_order_id=%s",
+                                order.get("id"),
+                                str(clob_order_id)[:16],
+                            )
+                        else:
+                            size_matched = _clob_size_matched(clob_status)
+                            if size_matched is not None and size_matched > filled_shares + 1e-6:
+                                log.info(
+                                    "D1 YES lotto reval: keeping shadow-only order %s because "
+                                    "CLOB matched shares %.6f exceed DB %.6f",
+                                    order.get("id"),
+                                    size_matched,
+                                    filled_shares,
+                                )
+                                stats["kept"] += 1
+                                continue
+
+                    await _shadow_cancel_and_count(
+                        order,
+                        clob_order_id=str(clob_order_id),
+                        filled_shares=filled_shares,
+                    )
+                except Exception:
+                    log.exception(
+                        "D1 YES lotto reval: error checking shadow-only order %s",
+                        order.get("id"),
+                    )
+                    stats["errors"] += 1
+            return stats
 
         for order in orders:
             stats["checked"] += 1

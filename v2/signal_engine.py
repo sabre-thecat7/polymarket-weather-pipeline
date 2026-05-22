@@ -1752,9 +1752,10 @@ class SignalEngine:
 
         # Pillar 4: concentration caps (live tighter than dry)
         is_live = (self.oms.mode if self.oms else "dry") == "live"
+        d1_yes_lotto_live_orders_enabled = bool(v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED)
         max_portfolio = (
             v2cfg.V2_D1_D2_NO_LIVE_BUDGET_USD
-            + v2cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD
+            + (v2cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD if d1_yes_lotto_live_orders_enabled else 0.0)
             + (v2cfg.V2_D0_XGB_LIVE_BUDGET_USD if is_d0_xgb_live_cycle else 0.0)
             if is_live
             else bankroll * MAX_PORTFOLIO_EXPOSURE
@@ -1834,6 +1835,11 @@ class SignalEngine:
         d1_no_deployed = max(0.0, float(deployed_d1 or 0.0) - d1_yes_lotto_deployed)
         d1_no_city_deployed = max(0.0, float(deployed_city_d1 or 0.0) - d1_yes_lotto_city_deployed)
         d1_no_pos_count = max(0, int(d1_pos_count or 0) - d1_yes_lotto_pos_count)
+        cap_deployed_total = float(deployed_total or 0.0)
+        cap_deployed_city = float(deployed_city or 0.0)
+        if is_live and not d1_yes_lotto_live_orders_enabled:
+            cap_deployed_total = max(0.0, cap_deployed_total - d1_yes_lotto_deployed)
+            cap_deployed_city = max(0.0, cap_deployed_city - d1_yes_lotto_city_deployed)
 
         # Lead-specific budget check
         is_d0 = lead_hours < 12
@@ -1876,18 +1882,27 @@ class SignalEngine:
             )
             return
 
-        # Overall portfolio cap still applies
-        if deployed_total >= max_portfolio:
+        portfolio_cap_blocked = cap_deployed_total >= max_portfolio
+        city_concentration_blocked = (
+            cap_deployed_total > 0
+            and cap_deployed_city / cap_deployed_total > MAX_CITY_CONCENTRATION
+        )
+
+        # Overall portfolio cap still applies. When D1 YES live orders are
+        # paused, keep processing D1 so eligible YES candidates can reach OMS
+        # and be logged as shadow-only rejected telemetry.
+        bypass_preloop_caps_for_d1_yes_shadow = is_live_d1 and not d1_yes_lotto_live_orders_enabled
+        if portfolio_cap_blocked and not bypass_preloop_caps_for_d1_yes_shadow:
             self._cycle_metrics["budget_cap"] += 1
             return
 
         # Pillar 4: city concentration cap
-        if deployed_total > 0 and deployed_city / deployed_total > MAX_CITY_CONCENTRATION:
+        if city_concentration_blocked and not bypass_preloop_caps_for_d1_yes_shadow:
             self._cycle_metrics["budget_cap"] += 1
             log.debug(
                 "City concentration cap: %s at %.0f%% > %.0f%% limit",
                 city,
-                deployed_city / deployed_total * 100,
+                cap_deployed_city / cap_deployed_total * 100,
                 MAX_CITY_CONCENTRATION * 100,
             )
             return
@@ -1969,7 +1984,7 @@ class SignalEngine:
                 self._cycle_metrics["yes_edge_cap"] += 1
                 continue
 
-            if (
+            applies_d1_yes_lotto_prefilter = (
                 is_live
                 and side == "YES"
                 and self._should_apply_d1_yes_lotto_live_prefilter(
@@ -1980,7 +1995,12 @@ class SignalEngine:
                     target_date=target_date,
                     local_date=city_local_date,
                 )
-            ):
+            )
+            is_d1_yes_lotto_shadow_only_candidate = (
+                applies_d1_yes_lotto_prefilter and not d1_yes_lotto_live_orders_enabled
+            )
+
+            if applies_d1_yes_lotto_prefilter:
                 yes_reject_reason = v2cfg.live_yes_lotto_reject_reason(
                     city=city,
                     lead_hours=lead_hours,
@@ -2003,7 +2023,10 @@ class SignalEngine:
                         }
                     )
                     continue
-                if d1_yes_lotto_deployed >= d1_yes_lotto_budget:
+                if (
+                    d1_yes_lotto_live_orders_enabled
+                    and d1_yes_lotto_deployed >= d1_yes_lotto_budget
+                ):
                     self._cycle_metrics["budget_cap"] += 1
                     blocked_rows.append(
                         {
@@ -2016,7 +2039,10 @@ class SignalEngine:
                         }
                     )
                     continue
-                if d1_yes_lotto_city_deployed >= d1_yes_lotto_city_budget:
+                if (
+                    d1_yes_lotto_live_orders_enabled
+                    and d1_yes_lotto_city_deployed >= d1_yes_lotto_city_budget
+                ):
                     self._cycle_metrics["budget_cap"] += 1
                     blocked_rows.append(
                         {
@@ -2029,6 +2055,34 @@ class SignalEngine:
                         }
                     )
                     continue
+
+            if portfolio_cap_blocked and not is_d1_yes_lotto_shadow_only_candidate:
+                self._cycle_metrics["budget_cap"] += 1
+                blocked_rows.append(
+                    {
+                        "bucket": b["short"],
+                        "side": side,
+                        "reason": "portfolio_cap",
+                        "mkt_prob": mkt_prob,
+                        "our_prob": our_prob,
+                        "xgb_prob": None,
+                    }
+                )
+                continue
+
+            if city_concentration_blocked and not is_d1_yes_lotto_shadow_only_candidate:
+                self._cycle_metrics["budget_cap"] += 1
+                blocked_rows.append(
+                    {
+                        "bucket": b["short"],
+                        "side": side,
+                        "reason": "city_concentration_cap",
+                        "mkt_prob": mkt_prob,
+                        "our_prob": our_prob,
+                        "xgb_prob": None,
+                    }
+                )
+                continue
 
             if is_live and side == "NO" and v2cfg.is_d1_no_live_lead_hours(lead_hours):
                 d1_no_budget = v2cfg.live_no_budget_for_lead(lead_hours)
@@ -2233,18 +2287,8 @@ class SignalEngine:
 
             if side == "YES" and not is_d0_xgb_live_cycle and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
-            is_d1_yes_lotto_sleeve = (
-                is_live
-                and side == "YES"
-                and self._should_apply_d1_yes_lotto_live_prefilter(
-                    city=city,
-                    lead_hours=lead_hours,
-                    signal_source=signal_source,
-                    variant=variant,
-                    target_date=target_date,
-                    local_date=city_local_date,
-                )
-            )
+            is_d1_yes_lotto_sleeve = applies_d1_yes_lotto_prefilter
+            is_d1_yes_lotto_shadow_only = is_d1_yes_lotto_shadow_only_candidate
 
             if is_d1_yes_lotto_sleeve:
                 size = min(size, v2cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD)
@@ -2271,6 +2315,8 @@ class SignalEngine:
                     else v2cfg.V2_D0_XGB_NO_BUDGET_USD
                 )
                 max_signal = min(max(0.0, city_remaining), d0_side_budget) * per_signal_pct
+            elif is_d1_yes_lotto_shadow_only:
+                max_signal = v2cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD
             elif is_d1_yes_lotto_sleeve:
                 yes_city_remaining = max(0.0, d1_yes_lotto_city_budget - d1_yes_lotto_city_deployed)
                 yes_total_remaining = max(0.0, d1_yes_lotto_budget - d1_yes_lotto_deployed)
@@ -2288,8 +2334,9 @@ class SignalEngine:
             size = min(size, max_signal)
 
             # Track cumulative within-batch budget (prevents each signal claiming full %)
-            city_lead_deployed += size
-            if is_d1_yes_lotto_sleeve:
+            if not is_d1_yes_lotto_shadow_only:
+                city_lead_deployed += size
+            if is_d1_yes_lotto_sleeve and d1_yes_lotto_live_orders_enabled:
                 d1_yes_lotto_deployed += size
                 d1_yes_lotto_city_deployed += size
             if is_live and side == "NO" and v2cfg.is_d1_no_live_lead_hours(lead_hours):

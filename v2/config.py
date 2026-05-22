@@ -288,6 +288,12 @@ V2_NO_EMPTY_BOOK_PASSIVE_TTL_S = _env_int_strict(
 )
 V2_NO_EMPTY_BOOK_PASSIVE_REJECT_REASON = "no_empty_book_passive_cap"
 V2_D1_YES_LOTTO_LIVE_ENABLED = _env_bool("V2_D1_YES_LOTTO_LIVE_ENABLED", True)
+# Candidate generation remains enabled so D1 YES can be measured in shadow.
+# Live order placement is paused by default after live OLS D1 YES underperformed.
+V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED = _env_bool(
+    "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED",
+    False,
+)
 V2_D1_YES_LOTTO_LIVE_BUDGET_USD = _env_float_strict(
     "V2_D1_YES_LOTTO_LIVE_BUDGET_USD",
     1500.0,
@@ -509,7 +515,9 @@ V2_D1_YES_LOTTO_TERMINAL_EDGE_GONE = "cancel_edge_gone"
 V2_D1_YES_LOTTO_TERMINAL_PRICE_NOT_LOTTO = "cancel_price_not_lotto"
 V2_D1_YES_LOTTO_TERMINAL_BUDGET = "cancel_budget"
 V2_D1_YES_LOTTO_TERMINAL_CLOB_ERROR = "cancel_clob_error"
+V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY = "cancel_shadow_only"
 V2_D1_YES_LOTTO_DISABLED_REJECT_REASON = "d1_yes_lotto_disabled"
+V2_D1_YES_LOTTO_SHADOW_ONLY_REJECT_REASON = "d1_yes_lotto_shadow_only"
 V2_D1_YES_LOTTO_CITY_REJECT_REASON = "d1_yes_lotto_city_not_live"
 V2_D1_YES_LOTTO_PRICE_REJECT_REASON = "d1_yes_lotto_price_not_lotto"
 V2_D1_YES_LOTTO_EDGE_REJECT_REASON = "d1_yes_lotto_edge_out_of_band"
