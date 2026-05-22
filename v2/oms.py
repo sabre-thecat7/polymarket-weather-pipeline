@@ -4892,6 +4892,18 @@ class OMS:
             stats["errors"] += 1
             return stats
 
+        if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
+            for order in orders:
+                stats["checked"] += 1
+                if await self._cancel_order(
+                    order,
+                    v2cfg.V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY,
+                ):
+                    stats["cancelled"] += 1
+                else:
+                    stats["errors"] += 1
+            return stats
+
         now = datetime.now(timezone.utc)
 
         def _parse_dt(value: str | None) -> datetime | None:
