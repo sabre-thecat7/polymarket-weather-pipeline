@@ -256,7 +256,7 @@ def _set_runtime_flag(db_path, key, value):
     conn.close()
 
 
-def test_hash_not_found_cancels_and_persists(tmp_path):
+def test_hash_not_found_leaves_order_retryable(tmp_path):
     import v2.main as main
 
     db_path = str(tmp_path / "reconcile_hash_not_found.db")
@@ -276,7 +276,7 @@ def test_hash_not_found_cancels_and_persists(tmp_path):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
     status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 101)
-    assert status == "cancelled"
+    assert status == "sent"
     assert clob_order_id is None
     assert order_hash == "0xhash101"
     assert exchange.get_order_calls == ["0xhash101"]
@@ -419,7 +419,7 @@ def test_hash_lookup_skipped_when_recovery_persistently_disabled(tmp_path):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
     status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 350)
-    assert status == "cancelled"
+    assert status == "sent"
     assert clob_order_id is None
     assert order_hash == "0xhash350"
     assert exchange.get_order_calls == []
@@ -610,7 +610,7 @@ def test_fingerprint_ambiguous_match_leaves_order_retryable(tmp_path):
     assert exchange.cancel_all_calls == [["0xghost999"]]
 
 
-def test_fingerprint_no_match_falls_through_to_hash_cancel(tmp_path):
+def test_fingerprint_no_match_and_missing_hash_leaves_order_retryable(tmp_path):
     import v2.main as main
 
     db_path = str(tmp_path / "reconcile_fingerprint_no_match.db")
@@ -644,7 +644,7 @@ def test_fingerprint_no_match_falls_through_to_hash_cancel(tmp_path):
     status, clob_order_id, order_hash, posted_price, posted_shares = _fetch_order_state(
         db_path, 503
     )
-    assert status == "cancelled"
+    assert status == "sent"
     assert clob_order_id is None
     assert order_hash == "0xhash503"
     assert posted_price == 0.41

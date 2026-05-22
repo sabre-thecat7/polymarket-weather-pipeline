@@ -430,10 +430,11 @@ async def _reconcile_clob_on_startup(exchange):
                     # The order may have landed despite the process dying before ACK.
                     if order_hash:
                         if hash_recovery_disabled:
-                            if _persist_stale_cancel(
-                                order_id, "hash_recovery_disabled", order_hash
-                            ):
-                                cancelled_stale += 1
+                            log.warning(
+                                "Startup reconcile: hash recovery disabled for order %d hash=%s — leaving sent",
+                                order_id,
+                                order_hash[:16],
+                            )
                             continue
                         try:
                             prefetched_status = await exchange.get_order(order_hash)
@@ -446,9 +447,11 @@ async def _reconcile_clob_on_startup(exchange):
                             continue
 
                         if not prefetched_status:
-                            # Hash not found on CLOB — order never landed. Cancel as stale.
-                            if _persist_stale_cancel(order_id, "hash_not_found", order_hash):
-                                cancelled_stale += 1
+                            log.warning(
+                                "Startup reconcile: hash not found for order %d hash=%s — leaving sent for guarded recovery",
+                                order_id,
+                                order_hash[:16],
+                            )
                             continue
 
                         # Hash found on CLOB — backfill clob_order_id and continue

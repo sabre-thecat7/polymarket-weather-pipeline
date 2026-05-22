@@ -1882,16 +1882,22 @@ class SignalEngine:
             )
             return
 
-        # Overall portfolio cap still applies
-        if cap_deployed_total >= max_portfolio:
+        portfolio_cap_blocked = cap_deployed_total >= max_portfolio
+        city_concentration_blocked = (
+            cap_deployed_total > 0
+            and cap_deployed_city / cap_deployed_total > MAX_CITY_CONCENTRATION
+        )
+
+        # Overall portfolio cap still applies. When D1 YES live orders are
+        # paused, keep processing D1 so eligible YES candidates can reach OMS
+        # and be logged as shadow-only rejected telemetry.
+        bypass_preloop_caps_for_d1_yes_shadow = is_live_d1 and not d1_yes_lotto_live_orders_enabled
+        if portfolio_cap_blocked and not bypass_preloop_caps_for_d1_yes_shadow:
             self._cycle_metrics["budget_cap"] += 1
             return
 
         # Pillar 4: city concentration cap
-        if (
-            cap_deployed_total > 0
-            and cap_deployed_city / cap_deployed_total > MAX_CITY_CONCENTRATION
-        ):
+        if city_concentration_blocked and not bypass_preloop_caps_for_d1_yes_shadow:
             self._cycle_metrics["budget_cap"] += 1
             log.debug(
                 "City concentration cap: %s at %.0f%% > %.0f%% limit",
@@ -1978,7 +1984,7 @@ class SignalEngine:
                 self._cycle_metrics["yes_edge_cap"] += 1
                 continue
 
-            if (
+            applies_d1_yes_lotto_prefilter = (
                 is_live
                 and side == "YES"
                 and self._should_apply_d1_yes_lotto_live_prefilter(
@@ -1989,7 +1995,12 @@ class SignalEngine:
                     target_date=target_date,
                     local_date=city_local_date,
                 )
-            ):
+            )
+            is_d1_yes_lotto_shadow_only_candidate = (
+                applies_d1_yes_lotto_prefilter and not d1_yes_lotto_live_orders_enabled
+            )
+
+            if applies_d1_yes_lotto_prefilter:
                 yes_reject_reason = v2cfg.live_yes_lotto_reject_reason(
                     city=city,
                     lead_hours=lead_hours,
@@ -2044,6 +2055,34 @@ class SignalEngine:
                         }
                     )
                     continue
+
+            if portfolio_cap_blocked and not is_d1_yes_lotto_shadow_only_candidate:
+                self._cycle_metrics["budget_cap"] += 1
+                blocked_rows.append(
+                    {
+                        "bucket": b["short"],
+                        "side": side,
+                        "reason": "portfolio_cap",
+                        "mkt_prob": mkt_prob,
+                        "our_prob": our_prob,
+                        "xgb_prob": None,
+                    }
+                )
+                continue
+
+            if city_concentration_blocked and not is_d1_yes_lotto_shadow_only_candidate:
+                self._cycle_metrics["budget_cap"] += 1
+                blocked_rows.append(
+                    {
+                        "bucket": b["short"],
+                        "side": side,
+                        "reason": "city_concentration_cap",
+                        "mkt_prob": mkt_prob,
+                        "our_prob": our_prob,
+                        "xgb_prob": None,
+                    }
+                )
+                continue
 
             if is_live and side == "NO" and v2cfg.is_d1_no_live_lead_hours(lead_hours):
                 d1_no_budget = v2cfg.live_no_budget_for_lead(lead_hours)
@@ -2248,21 +2287,8 @@ class SignalEngine:
 
             if side == "YES" and not is_d0_xgb_live_cycle and policy["yes_factor"] < 1.0:
                 size *= policy["yes_factor"]
-            is_d1_yes_lotto_sleeve = (
-                is_live
-                and side == "YES"
-                and self._should_apply_d1_yes_lotto_live_prefilter(
-                    city=city,
-                    lead_hours=lead_hours,
-                    signal_source=signal_source,
-                    variant=variant,
-                    target_date=target_date,
-                    local_date=city_local_date,
-                )
-            )
-            is_d1_yes_lotto_shadow_only = (
-                is_d1_yes_lotto_sleeve and not d1_yes_lotto_live_orders_enabled
-            )
+            is_d1_yes_lotto_sleeve = applies_d1_yes_lotto_prefilter
+            is_d1_yes_lotto_shadow_only = is_d1_yes_lotto_shadow_only_candidate
 
             if is_d1_yes_lotto_sleeve:
                 size = min(size, v2cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD)
