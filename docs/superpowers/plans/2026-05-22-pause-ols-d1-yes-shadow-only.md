@@ -419,7 +419,7 @@ with these two rows:
 
 ```markdown
 | Daily | D1 YES lotto shadow review | `uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_shadow_24h` | `reports/recurring/daily/d1_yes_lotto_shadow_24h/` | Dry/shadow PF/PnL, OLS/XGB split, city concentration, and whether the paused sleeve earns its way back to live review |
-| On demand | D1 YES lotto paused live audit | `uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h` | `reports/recurring/daily/d1_yes_lotto_live_24h/` | Confirms new live D1 YES entries remain blocked and no working D1 YES live orders are left after revalidation |
+| On demand | D1 YES lotto paused live audit | `uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h` | `reports/recurring/event/d1_yes_lotto_live_24h/` | Confirms new live D1 YES entries remain blocked and no working D1 YES live orders are left after revalidation |
 ```
 
 - [ ] **Step 6: Update ops command docs**
