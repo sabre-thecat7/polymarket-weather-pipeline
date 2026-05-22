@@ -808,11 +808,14 @@ def _collect_db_metrics(now: datetime) -> dict:
 
         m["bankroll_live"] = effective_bankroll(mode="live")
 
-        from v2.risk_gate import DAILY_LOSS_CAP_PCT
+        from v2.risk_gate import DAILY_LOSS_CAP_ENABLED, DAILY_LOSS_CAP_PCT
 
-        daily_cap = effective_bankroll(mode="live") * DAILY_LOSS_CAP_PCT
-        daily_loss = abs(min(m.get("daily_pnl_live", 0), 0))
-        m["loss_cap_pct"] = (daily_loss / daily_cap * 100) if daily_cap > 0 else 0.0
+        if DAILY_LOSS_CAP_ENABLED:
+            daily_cap = effective_bankroll(mode="live") * DAILY_LOSS_CAP_PCT
+            daily_loss = abs(min(m.get("daily_pnl_live", 0), 0))
+            m["loss_cap_pct"] = (daily_loss / daily_cap * 100) if daily_cap > 0 else 0.0
+        else:
+            m["loss_cap_pct"] = 0.0
 
         wallet_usdc = _get_wallet_usdc_cached(now.timestamp())
         m["wallet_usdc"] = wallet_usdc
@@ -1129,11 +1132,6 @@ _THRESHOLDS = {
         "severity": "CRITICAL",
         "field": "redis_ok",
         "check": lambda v: (v == 0, "Redis unreachable", ""),
-    },
-    "daily_loss_cap": {
-        "severity": "CRITICAL",
-        "field": "loss_cap_pct",
-        "check": lambda v: (v is not None and v > 80, f"Daily loss at {v:.0f}% of cap", ""),
     },
     "fill_rate_low": {
         "severity": "WARNING",

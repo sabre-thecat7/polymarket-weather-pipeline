@@ -41,3 +41,4 @@ first cleaner post-change D0 XGB PF review.
 - Every recurring report must have a stable command, output path, frequency, and decision use.
 - Live-routing changes require D0/D1/D2 segment evidence and a separate implementation plan.
 - Research-only reports must not route orders, change OMS/risk, mutate live DB rows, or restart services.
+- During the live data-collection window, V2 daily loss-cap blocking is disabled. Use recurring PnL, PF, concentration, source, side, city, and edge-bucket reports for review instead of the old daily-loss hard stop.

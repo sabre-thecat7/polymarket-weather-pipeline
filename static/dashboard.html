@@ -1166,17 +1166,27 @@
             subEl.textContent = `${deployedPct}% of bankroll`;
         }
 
-        const pnlPct = data.pnl_pct_of_cap;
+        const pnlPct = data.pnl_pct_of_cap || 0;
+        const dailyLossCap = Math.abs(data.daily_loss_cap || 0);
+        const dailyLossCapEnabled = data.daily_loss_cap_enabled !== false && dailyLossCap > 0;
+        const dailyPnlLabel = dailyLossCapEnabled
+            ? `${fmt(data.daily_pnl)} / ${fmt(data.daily_loss_cap)}`
+            : `${fmt(data.daily_pnl)} / cap disabled`;
+        const dailyPnlWidth = dailyLossCapEnabled
+            ? (data.daily_pnl >= 0
+                ? Math.min(Math.abs(data.daily_pnl) / dailyLossCap * 100, 100)
+                : Math.min(pnlPct, 100))
+            : 0;
         const posPct = data.positions_pct;
         document.getElementById('risk-content').innerHTML = `
             <div>
                 <div class="flex justify-between text-xs mb-1">
                     <span>Daily P&L</span>
-                    <span class="${pnlClass(data.daily_pnl)}">${fmt(data.daily_pnl)} / ${fmt(data.daily_loss_cap)}</span>
+                    <span class="${pnlClass(data.daily_pnl)}">${dailyPnlLabel}</span>
                 </div>
                 <div class="w-full bg-dark-700 rounded-full h-2">
                     <div class="h-2 rounded-full ${data.daily_pnl >= 0 ? 'bg-green-500' : pnlPct > 75 ? 'bg-red-500' : pnlPct > 50 ? 'bg-yellow-500' : 'bg-orange-500'}"
-                         style="width: ${data.daily_pnl >= 0 ? Math.min(Math.abs(data.daily_pnl) / Math.abs(data.daily_loss_cap) * 100, 100) : Math.min(pnlPct, 100)}%"></div>
+                         style="width: ${dailyPnlWidth}%"></div>
                 </div>
             </div>
             <div>

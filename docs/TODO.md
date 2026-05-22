@@ -1,6 +1,6 @@
 # Current TODO
 
-> Last updated: 2026-05-14
+> Last updated: 2026-05-22
 > Scope: current operating queue only. Historical wave backlog was moved to `docs/archive/TODO_LEGACY_2026-04-23.md`.
 > Runtime impact: none.
 
@@ -46,6 +46,7 @@
 | 7 | Finish CLOB V2 cutover sign-off | Focused tests, V2 validators, post-restart health, manual BUY/cancel proof, scoped BUY proof, tracked SELL proof, and monitoring/runbook updates are complete | Done; monitor in `docs/STORIES.md` |
 | 8 | Freeze V2 contract for V3 Phase 0 | Live product, data sources, DBs, Redis keys, OMS boundaries, and evidence artifacts are listed | Done; freeze doc and snapshot committed: `reports/v3_contract_snapshot_20260430_055713.json`. |
 | 9 | Start V3 Phase 1 | `weather_quant/` package skeleton, core types, ids, time/temp utilities, and no-side-effect import smoke | Stories planned in `docs/STORIES.md`; implementation plan ready in `docs/superpowers/plans/2026-04-30-v3-phase1-skeleton-core-types.md`. |
+| 10 | Design replacement drawdown/exposure control after clean live data matures | Enough clean D0/D1/D2 live samples exist to evaluate drawdown, source, side, city, and concentration behavior | Old V2 daily-loss cap is disabled for data collection; do not re-enable it unchanged. Use recurring analytics to design a better control. |
 
 ---
 

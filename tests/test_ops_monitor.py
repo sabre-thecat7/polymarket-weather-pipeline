@@ -205,11 +205,11 @@ class TestThresholds:
         keys = [b["alert_key"] for b in breaches]
         assert "redis_down" in keys
 
-    def test_loss_cap_triggers_at_80pct(self):
+    def test_loss_cap_alert_disabled_even_at_high_pct(self):
         metrics = {"loss_cap_pct": 85.0}
         breaches = check_thresholds(metrics)
         keys = [b["alert_key"] for b in breaches]
-        assert "daily_loss_cap" in keys
+        assert "daily_loss_cap" not in keys
 
     def test_loss_cap_ok_at_50pct(self):
         metrics = {"loss_cap_pct": 50.0}
@@ -248,7 +248,9 @@ class TestThresholds:
             "forecast_age_max_s": 20000.0,
         }
         breaches = check_thresholds(metrics)
-        assert len(breaches) == 4
+        assert len(breaches) == 3
+        keys = [b["alert_key"] for b in breaches]
+        assert "daily_loss_cap" not in keys
 
     def test_shadow_audit_warning_live_triggers(self):
         metrics = {"model_audit_shadow_warning_live_cities": 2}
@@ -353,6 +355,7 @@ class TestCollectMetrics:
         assert "ts" in metrics
         assert metrics["redis_ok"] == 0
         assert metrics.get("signals_15m", 0) == 0
+        assert metrics["loss_cap_pct"] == 0.0
 
     @pytest.mark.asyncio
     async def test_collect_includes_d0_shadow_metrics(self, ops_db):

@@ -514,6 +514,9 @@ def test_risk_budget_excludes_sell_exits_and_splits_d0_d1_d2(tmp_path):
     assert payload["deployed_d0"] == 20.0
     assert payload["deployed_d1"] == 30.0
     assert payload["deployed_d2"] == 40.0
+    assert payload["daily_loss_cap"] == 0.0
+    assert payload["daily_loss_cap_enabled"] is False
+    assert payload["pnl_pct_of_cap"] == 0.0
     assert payload["positions_d0"] == 1
     assert payload["positions_d1"] == 1
     assert payload["positions_d2"] == 1
@@ -526,6 +529,79 @@ def test_risk_budget_excludes_sell_exits_and_splits_d0_d1_d2(tmp_path):
         {"lead": "D-0", "reason": "duplicate_order_exists", "count": 1, "size_usd": 10.0},
         {"lead": "D-2", "reason": "below_min_shares", "count": 1, "size_usd": 11.0},
     ]
+
+
+def test_risk_daily_loss_cap_disabled_zeroes_loss_progress_with_negative_pnl(tmp_path):
+    import dashboard_v2_api
+
+    db_path = str(tmp_path / "trading.db")
+    conn = _connect(db_path)
+    _create_dashboard_tables(conn)
+
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            tp_activated, trail_peak, pnl, status, mode, exit_ts
+        ) VALUES (201, 2001, 'Austin', '2026-05-22', '80-81', 'YES', 0.2,
+                  100.0, 20.0, 'settled', 3.0, 0.15, 0.75, 0, 0.2, -250.0,
+                  'closed', 'dry', ?)""",
+        [now],
+    )
+    conn.commit()
+    conn.close()
+
+    with (
+        patch("dashboard_v2_api._get_db", side_effect=lambda: _connect(db_path)),
+        patch("v2.bankroll.effective_bankroll", return_value=1000.0),
+    ):
+        payload = _run(dashboard_v2_api.risk(mode="dry"))
+
+    assert payload["daily_pnl"] == -250.0
+    assert payload["daily_loss_cap"] == 0.0
+    assert payload["daily_loss_cap_enabled"] is False
+    assert payload["pnl_pct_of_cap"] == 0.0
+
+
+def test_loss_cap_dashboard_values_disabled():
+    import dashboard_v2_api
+
+    values = dashboard_v2_api._loss_cap_dashboard_values(daily_pnl=-900.0, bankroll=1000.0)
+
+    assert values == {
+        "daily_loss_cap_enabled": False,
+        "loss_cap": 0.0,
+        "daily_loss_cap": 0.0,
+        "pnl_pct_of_cap": 0.0,
+    }
+
+
+def test_daily_pnl_health_check_removes_cap_wording_when_loss_cap_disabled():
+    import dashboard_v2_api
+
+    status, value, detail = dashboard_v2_api._daily_pnl_health_check(
+        daily_pnl=-250.0,
+        bankroll=1000.0,
+    )
+
+    assert status == "FAIL"
+    assert value == "$-250"
+    assert detail == "Daily loss 25% of bankroll"
+    assert "cap" not in detail.lower()
+
+
+def test_dashboard_daily_pnl_bar_does_not_divide_by_disabled_loss_cap():
+    html = Path("static/dashboard.html").read_text()
+
+    assert (
+        "const dailyLossCapEnabled = data.daily_loss_cap_enabled !== false && dailyLossCap > 0;"
+        in html
+    )
+    assert "cap disabled" in html
+    assert "${fmt(data.daily_pnl)} / ${fmt(data.daily_loss_cap)}" in html
+    assert 'style="width: ${dailyPnlWidth}%"' in html
+    assert "Math.abs(data.daily_pnl) / Math.abs(data.daily_loss_cap)" not in html
 
 
 def test_risk_supports_older_orders_schema_without_action_reason_or_lead(tmp_path):

@@ -17,6 +17,7 @@ Use concise summaries in this format:
 | Recurring analytics clean window | May 20 contains rollout and min-share fix residue | Prefer May 21 or May 22 for cleaner D0 XGB PF review |
 | Minimum CLOB size | Live D0 XGB BUYs must submit at least 5 shares | Check `shares` and `posted_shares`, not only `size_usd / signal_price` |
 | Observation quality | Open-Meteo is a proxy source for D0 running max | Downgrade or block when source freshness/confidence is poor |
+| V2 daily loss cap | Disabled while collecting clean live data | Dashboard `loss_cap_pct` should be `0.0`; review actual losses through PnL, PF, source, side, city, and concentration analytics |
 
 ## /health
 
@@ -37,6 +38,7 @@ Expected:
 | Process count | Avoid duplicate live placers | Exactly one `v2.main` and one scheduler process |
 | Collector freshness | D0 decisions need current weather and market state | Forecast, station, and market snapshots fresh |
 | Live bankroll basis | Order sizing should use the clean `$2,500` deployment base | `bankroll_live >= 2500` and `drawdown_multiplier_live == 1.0` after reset |
+| Daily loss cap | Disabled by design during the current data-collection window | `loss_cap_pct == 0.0` and no `daily_loss_cap` alert |
 | D0 XGB posture | Live D0 XGB should be routable | No current CLOB, ghost, stale-source, or min-share blocker |
 
 ## /validate
