@@ -4965,7 +4965,10 @@ class OMS:
         }
         if self.mode != "live":
             return stats
-        if not v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED:
+        if (
+            not v2cfg.V2_D1_YES_LOTTO_ESCALATION_ENABLED
+            and v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED
+        ):
             return stats
 
         try:

@@ -1752,9 +1752,10 @@ class SignalEngine:
 
         # Pillar 4: concentration caps (live tighter than dry)
         is_live = (self.oms.mode if self.oms else "dry") == "live"
+        d1_yes_lotto_live_orders_enabled = bool(v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED)
         max_portfolio = (
             v2cfg.V2_D1_D2_NO_LIVE_BUDGET_USD
-            + v2cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD
+            + (v2cfg.V2_D1_YES_LOTTO_LIVE_BUDGET_USD if d1_yes_lotto_live_orders_enabled else 0.0)
             + (v2cfg.V2_D0_XGB_LIVE_BUDGET_USD if is_d0_xgb_live_cycle else 0.0)
             if is_live
             else bankroll * MAX_PORTFOLIO_EXPOSURE
@@ -2003,7 +2004,10 @@ class SignalEngine:
                         }
                     )
                     continue
-                if d1_yes_lotto_deployed >= d1_yes_lotto_budget:
+                if (
+                    d1_yes_lotto_live_orders_enabled
+                    and d1_yes_lotto_deployed >= d1_yes_lotto_budget
+                ):
                     self._cycle_metrics["budget_cap"] += 1
                     blocked_rows.append(
                         {
@@ -2016,7 +2020,10 @@ class SignalEngine:
                         }
                     )
                     continue
-                if d1_yes_lotto_city_deployed >= d1_yes_lotto_city_budget:
+                if (
+                    d1_yes_lotto_live_orders_enabled
+                    and d1_yes_lotto_city_deployed >= d1_yes_lotto_city_budget
+                ):
                     self._cycle_metrics["budget_cap"] += 1
                     blocked_rows.append(
                         {
@@ -2245,6 +2252,9 @@ class SignalEngine:
                     local_date=city_local_date,
                 )
             )
+            is_d1_yes_lotto_shadow_only = (
+                is_d1_yes_lotto_sleeve and not d1_yes_lotto_live_orders_enabled
+            )
 
             if is_d1_yes_lotto_sleeve:
                 size = min(size, v2cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD)
@@ -2271,6 +2281,8 @@ class SignalEngine:
                     else v2cfg.V2_D0_XGB_NO_BUDGET_USD
                 )
                 max_signal = min(max(0.0, city_remaining), d0_side_budget) * per_signal_pct
+            elif is_d1_yes_lotto_shadow_only:
+                max_signal = v2cfg.V2_D1_YES_LOTTO_MAX_SIZE_USD
             elif is_d1_yes_lotto_sleeve:
                 yes_city_remaining = max(0.0, d1_yes_lotto_city_budget - d1_yes_lotto_city_deployed)
                 yes_total_remaining = max(0.0, d1_yes_lotto_budget - d1_yes_lotto_deployed)
@@ -2288,8 +2300,9 @@ class SignalEngine:
             size = min(size, max_signal)
 
             # Track cumulative within-batch budget (prevents each signal claiming full %)
-            city_lead_deployed += size
-            if is_d1_yes_lotto_sleeve:
+            if not is_d1_yes_lotto_shadow_only:
+                city_lead_deployed += size
+            if is_d1_yes_lotto_sleeve and d1_yes_lotto_live_orders_enabled:
                 d1_yes_lotto_deployed += size
                 d1_yes_lotto_city_deployed += size
             if is_live and side == "NO" and v2cfg.is_d1_no_live_lead_hours(lead_hours):

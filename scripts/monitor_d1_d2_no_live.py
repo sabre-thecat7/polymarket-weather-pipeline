@@ -128,6 +128,8 @@ def _classify_violation(row: dict[str, Any]) -> str | None:
     side = str(row.get("side") or "").upper()
     if side != "NO":
         if side == "YES":
+            if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
+                return "accepted_non_no_buy"
             reject_reason = v2cfg.live_yes_lotto_reject_reason(
                 city=str(row.get("city") or ""),
                 lead_hours=row.get("lead_hours"),

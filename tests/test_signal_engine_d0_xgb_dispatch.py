@@ -1079,6 +1079,111 @@ def test_redis_obs_hydration_clears_stale_max_when_no_current_obs(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_d1_yes_lotto_shadow_only_dispatch_bypasses_live_lotto_budget(monkeypatch):
+    import v2.config as v2cfg
+    import v2.signal_engine as signal_engine
+
+    fixed_now = datetime(2026, 5, 12, 15, 0, tzinfo=timezone.utc)
+    target_date = "2026-05-13"
+    full_label = "Will the high be between 70-71°F on May 13?"
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+        @classmethod
+        def strptime(cls, value, fmt):
+            return datetime.strptime(value, fmt)
+
+    class Redis:
+        async def hgetall(self, key):
+            if "forecast" in key:
+                return {"gfs": "70.0", "ecmwf": "70.0", "ts": fixed_now.isoformat()}
+            if "ensemble" in key:
+                return {}
+            if "market" in key:
+                return {full_label: "0.08"}
+            return {}
+
+        async def hget(self, key, field):
+            return fixed_now.isoformat() if field == "ts" else None
+
+    class ModelServer:
+        def __init__(self):
+            self.registry = MagicMock()
+            self.registry.get_primary.return_value = SimpleNamespace(name="ols", variant="ols_base")
+            self.registry.get_shadows.return_value = []
+
+        def is_loaded(self, city):
+            return True
+
+        def xgb_loaded(self):
+            return False
+
+        def predict(
+            self, city, forecasts, target_date, lead_hours, ensemble_spread=None, buckets=None
+        ):
+            assert lead_hours == 14
+            return {
+                "posterior_mean": 70.0,
+                "posterior_std": 2.0,
+                "bucket_probs": {full_label: 0.20},
+            }
+
+    engine = SignalEngine(ModelServer(), Redis())
+    engine.oms = MagicMock(mode="live")
+    engine.oms.on_signal = AsyncMock(return_value={"id": 1})
+    engine._log_signals = AsyncMock(return_value=[321])
+    engine._log_shadow_signals = AsyncMock()
+    engine._load_deployed_capital = MagicMock(
+        return_value=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
+    )
+    engine._load_d1_yes_lotto_deployed = MagicMock(return_value=(1500.0, 1500.0, 5))
+    engine._lookup_token_ids_redis = AsyncMock(
+        return_value={full_label: {"condition_id": "cond-yes", "clob_token_yes": "yes-token"}}
+    )
+    engine._read_token_bbo = AsyncMock(return_value=(0.07, 0.09))
+
+    monkeypatch.setattr(signal_engine, "datetime", FixedDateTime)
+    monkeypatch.setattr(signal_engine, "_DEFAULT_PEAK_HOUR", 16)
+    monkeypatch.setattr(signal_engine, "_get_city_tier", lambda city: "T2")
+    monkeypatch.setattr(
+        signal_engine.config,
+        "CITIES",
+        {"Austin": {"tz": "America/Chicago", "temperature_unit": "fahrenheit"}},
+    )
+    monkeypatch.setattr(signal_engine.config, "BANKROLL", 10000)
+    monkeypatch.setattr(signal_engine.config, "LIVE_AVOID_HOURS_ET", set())
+    monkeypatch.setattr(signal_engine.config, "US_MIN_HOURS_TO_PEAK", 0)
+    monkeypatch.setattr(signal_engine.config, "INTL_MIN_HOURS_TO_PEAK", 0)
+    monkeypatch.setattr(v2cfg, "V2_LIVE_CITIES", {"Austin"})
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", False)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_CITIES", {"Austin"})
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_BUDGET_USD", 1500.0)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_MAX_SIZE_USD", 100.0)
+
+    await engine._generate_signals("Austin", target_date, "test")
+
+    engine.oms.on_signal.assert_awaited_once()
+    signal = engine.oms.on_signal.await_args.args[0]
+    assert signal["city"] == "Austin"
+    assert signal["side"] == "YES"
+    assert signal["signal_source"] == "ols"
+    assert signal["price"] == pytest.approx(0.08)
+    assert signal["edge"] == pytest.approx(0.12)
+    assert signal["size_usd"] > 0
+    assert engine._cycle_metrics["budget_cap"] == 0
+
+
+@pytest.mark.asyncio
 async def test_d0_xgb_live_signal_engine_dispatch_uses_d0_budget_not_d1_yes_lotto(monkeypatch):
     import v2.config as v2cfg
     import v2.signal_engine as signal_engine

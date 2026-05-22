@@ -506,30 +506,33 @@ async def _reconcile_clob_on_startup(exchange):
                         )
                         continue
 
-                    existing_cumulative = conn.execute(
-                        "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
-                        [order_id],
-                    ).fetchone()[0]
+                    existing_cumulative = _existing_cumulative_fill(order_id)
                     order_shares = float(row[8]) if row[8] else 0.0
-                    target_status = (
-                        "filled"
-                        if order_shares > 0
-                        and float(existing_cumulative or 0) >= order_shares - 1e-6
-                        else "cancelled"
-                    )
-                    conn.execute(
-                        "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
-                        [target_status, datetime.now(timezone.utc).isoformat(), order_id],
-                    )
-                    conn.commit()
-                    offbook_finalized += 1
-                    log.warning(
-                        "Startup reconcile: order %d is off-book on CLOB snapshot -> %s (recorded_fill=%.2f / %.2f)",
-                        order_id,
-                        target_status,
-                        float(existing_cumulative or 0),
-                        order_shares,
-                    )
+                    if order_shares > 0 and float(existing_cumulative or 0) >= order_shares - 1e-6:
+                        conn.execute(
+                            "UPDATE v2_orders SET status = 'filled', updated_at = ? WHERE id = ?",
+                            [datetime.now(timezone.utc).isoformat(), order_id],
+                        )
+                        conn.commit()
+                        offbook_finalized += 1
+                        log.warning(
+                            "Startup reconcile: order %d is off-book on CLOB snapshot -> filled (recorded_fill=%.2f / %.2f)",
+                            order_id,
+                            float(existing_cumulative or 0),
+                            order_shares,
+                        )
+                    else:
+                        log.warning(
+                            "Startup reconcile: order %d get_order empty and absent from open-order snapshot, but no terminal proof — leaving %s (recorded_fill=%.2f / %.2f)",
+                            order_id,
+                            row[14],
+                            float(existing_cumulative or 0),
+                            order_shares,
+                        )
+                        log.warning(
+                            "Startup reconcile: order %d needs later reconcile or manual audit",
+                            order_id,
+                        )
                     continue
 
                 size_matched = float(status.get("size_matched", 0))

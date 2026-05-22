@@ -707,7 +707,7 @@ def test_filled_order_from_startup_snapshot_is_not_ghost_cancelled(tmp_path):
     assert exchange.cancel_all_calls == [["0xghost999"]]
 
 
-def test_offbook_partial_order_is_terminalized_on_startup(tmp_path):
+def test_offbook_partial_order_without_terminal_proof_stays_retryable(tmp_path):
     import v2.main as main
 
     db_path = str(tmp_path / "reconcile_offbook_partial.db")
@@ -739,7 +739,7 @@ def test_offbook_partial_order_is_terminalized_on_startup(tmp_path):
             asyncio.run(main._reconcile_clob_on_startup(exchange))
 
     status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 606)
-    assert status == "cancelled"
+    assert status == "partial"
     assert clob_order_id == "0xpartial606"
     assert order_hash is None
     assert exchange.cancel_all_calls == [["0xghost999"]]
