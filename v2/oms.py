@@ -4927,6 +4927,72 @@ class OMS:
             else:
                 stats["errors"] += 1
 
+        async def _shadow_cancel_and_count(
+            order: dict,
+            *,
+            clob_order_id: str,
+            filled_shares: float,
+        ) -> None:
+            if not self.exchange:
+                log.warning(
+                    "D1 YES lotto reval: no exchange for shadow-only CLOB cancel on order %s",
+                    order.get("id"),
+                )
+                stats["errors"] += 1
+                return
+
+            try:
+                cancelled = await self.exchange.cancel_order(clob_order_id)
+            except Exception:
+                log.warning(
+                    "D1 YES lotto reval: CLOB cancel error for shadow-only order %s",
+                    order.get("id"),
+                    exc_info=True,
+                )
+                stats["errors"] += 1
+                return
+            if not cancelled:
+                log.warning(
+                    "D1 YES lotto reval: CLOB cancel failed for shadow-only order %s",
+                    order.get("id"),
+                )
+                stats["errors"] += 1
+                return
+
+            try:
+                post_cancel_status = await self.exchange.get_order(clob_order_id)
+            except Exception:
+                post_cancel_status = None
+            if post_cancel_status is None:
+                log.warning(
+                    "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
+                    "because post-cancel status lookup is unavailable",
+                    order.get("id"),
+                )
+                stats["kept"] += 1
+                return
+
+            post_cancel_matched = _clob_size_matched(post_cancel_status)
+            if post_cancel_matched is not None and post_cancel_matched > filled_shares + 1e-6:
+                log.warning(
+                    "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
+                    "because matched shares increased %.6f > DB %.6f",
+                    order.get("id"),
+                    post_cancel_matched,
+                    filled_shares,
+                )
+                stats["kept"] += 1
+                return
+
+            if await asyncio.to_thread(
+                self._mark_order_cancelled,
+                int(order["id"]),
+                v2cfg.V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY,
+            ):
+                stats["cancelled"] += 1
+            else:
+                stats["errors"] += 1
+
         if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
             for order in orders:
                 stats["checked"] += 1
@@ -4969,7 +5035,11 @@ class OMS:
                             stats["kept"] += 1
                             continue
 
-                    await _cancel_and_count(order, v2cfg.V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY)
+                    await _shadow_cancel_and_count(
+                        order,
+                        clob_order_id=str(clob_order_id),
+                        filled_shares=filled_shares,
+                    )
                 except Exception:
                     log.exception(
                         "D1 YES lotto reval: error checking shadow-only order %s",
