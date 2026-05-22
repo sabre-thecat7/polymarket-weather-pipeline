@@ -15,13 +15,15 @@ from scripts.recurring_analytics import (
 
 
 def test_reports_catalog_contains_core_live_reviews():
-    names = {report.name for report in REPORTS}
+    reports = {report.name: report for report in REPORTS}
 
-    assert "d0_xgb_live_24h" in names
-    assert "d1_yes_lotto_live_24h" in names
-    assert "execution_validate_24h" in names
-    assert "wallet_intelligence_daily" in names
-    assert "xgb_ols_weekly" in names
+    assert "d0_xgb_live_24h" in reports
+    assert "d1_yes_lotto_live_24h" in reports
+    assert "d1_yes_lotto_shadow_24h" in reports
+    assert "--mode dry" in " ".join(reports["d1_yes_lotto_shadow_24h"].command)
+    assert "execution_validate_24h" in reports
+    assert "wallet_intelligence_daily" in reports
+    assert "xgb_ols_weekly" in reports
 
 
 def test_live_bankroll_order_state_report_registered():
