@@ -5066,6 +5066,16 @@ class OMS:
                 )
                 stats["kept"] += 1
                 return
+            clob_status = str(post_cancel_status.get("status") or "").upper()
+            if clob_status not in {"CANCELED", "CANCELLED", "CANCELLED_BY_USER"}:
+                log.warning(
+                    "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
+                    "because post-cancel status is non-terminal: %s",
+                    order.get("id"),
+                    clob_status or "unknown",
+                )
+                stats["kept"] += 1
+                return
 
             mark_result = await asyncio.to_thread(
                 self._mark_order_cancelled_if_no_new_fill,
