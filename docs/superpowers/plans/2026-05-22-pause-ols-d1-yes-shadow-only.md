@@ -375,7 +375,7 @@ Keep the existing assertion for `d1_yes_lotto_live_24h` so historical live-repor
 Run:
 
 ```bash
-uv run pytest tests/test_recurring_analytics.py -q
+uv run pytest tests/test_recurring_analytics.py -q --no-cov
 ```
 
 Expected: FAIL because `d1_yes_lotto_shadow_24h` is not registered yet.
@@ -402,7 +402,7 @@ Use the exact constructor shape used by the neighboring `d1_yes_lotto_live_24h` 
 Run:
 
 ```bash
-uv run pytest tests/test_recurring_analytics.py -q
+uv run pytest tests/test_recurring_analytics.py -q --no-cov
 ```
 
 Expected: all tests in `tests/test_recurring_analytics.py` pass.
