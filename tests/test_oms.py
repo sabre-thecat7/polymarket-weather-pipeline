@@ -112,6 +112,7 @@ def _enable_live_order_placement_for_existing_oms_tests(monkeypatch):
     from v2 import config as v2cfg
 
     monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", True)
 
 
 def test_oms_schema_adds_d1_yes_lotto_execution_metadata(monkeypatch):

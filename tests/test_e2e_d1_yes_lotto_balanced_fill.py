@@ -5,6 +5,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _enable_d1_yes_lotto_live_order_route_for_balanced_fill_tests(monkeypatch):
+    from v2 import config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", True)
+
+
 @pytest.mark.asyncio
 async def test_d1_yes_lotto_passive_reprice_cross_fill_flow(monkeypatch):
     from v2.oms import OMS

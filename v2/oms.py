@@ -4892,18 +4892,6 @@ class OMS:
             stats["errors"] += 1
             return stats
 
-        if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
-            for order in orders:
-                stats["checked"] += 1
-                if await self._cancel_order(
-                    order,
-                    v2cfg.V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY,
-                ):
-                    stats["cancelled"] += 1
-                else:
-                    stats["errors"] += 1
-            return stats
-
         now = datetime.now(timezone.utc)
 
         def _parse_dt(value: str | None) -> datetime | None:
@@ -4938,6 +4926,45 @@ class OMS:
                 stats["cancelled"] += 1
             else:
                 stats["errors"] += 1
+
+        if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
+            for order in orders:
+                stats["checked"] += 1
+                try:
+                    clob_order_id = order.get("clob_order_id")
+                    if not clob_order_id:
+                        log.debug(
+                            "D1 YES lotto reval: keeping shadow-only order %s without CLOB id "
+                            "(status=%s)",
+                            order.get("id"),
+                            order.get("status"),
+                        )
+                        stats["kept"] += 1
+                        continue
+
+                    filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
+                    if self.exchange:
+                        clob_status = await self.exchange.get_order(clob_order_id)
+                        size_matched = _clob_size_matched(clob_status)
+                        if size_matched is not None and size_matched > filled_shares + 1e-6:
+                            log.info(
+                                "D1 YES lotto reval: keeping shadow-only order %s because "
+                                "CLOB matched shares %.6f exceed DB %.6f",
+                                order.get("id"),
+                                size_matched,
+                                filled_shares,
+                            )
+                            stats["kept"] += 1
+                            continue
+
+                    await _cancel_and_count(order, v2cfg.V2_D1_YES_LOTTO_TERMINAL_SHADOW_ONLY)
+                except Exception:
+                    log.exception(
+                        "D1 YES lotto reval: error checking shadow-only order %s",
+                        order.get("id"),
+                    )
+                    stats["errors"] += 1
+            return stats
 
         for order in orders:
             stats["checked"] += 1
