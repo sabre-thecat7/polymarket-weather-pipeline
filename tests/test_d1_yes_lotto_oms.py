@@ -275,6 +275,52 @@ def test_d1_yes_lotto_shadow_only_keeps_unrecorded_clob_match(monkeypatch):
     mock_cancel.assert_not_awaited()
 
 
+def test_d1_yes_lotto_shadow_only_keeps_when_clob_status_unavailable(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", False)
+    exchange = MagicMock()
+    exchange.get_order = AsyncMock(return_value=None)
+    oms = OMS(exchange=exchange, mode="live")
+    old_time = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+    order = {
+        "id": 9909,
+        "city": "Austin",
+        "market_date": "2099-01-02",
+        "bucket": "99+",
+        "side": "YES",
+        "price": 0.07,
+        "edge": 0.05,
+        "clob_order_id": "clob-d1-yes-lotto-shadow-unavailable",
+        "status": "acked",
+        "created_at": old_time,
+        "lead_hours": 24,
+        "size_usd": 10.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+    }
+
+    async def _run():
+        with (
+            patch.object(oms, "_get_open_d1_yes_lotto_orders", return_value=[order]),
+            patch.object(oms, "_get_recorded_cumulative_fill", return_value=0.0),
+            patch.object(oms, "_cancel_order", new_callable=AsyncMock) as mock_cancel,
+        ):
+            stats = await oms.revalidate_d1_yes_lotto_orders()
+        return stats, mock_cancel
+
+    stats, mock_cancel = asyncio.run(_run())
+
+    assert stats["checked"] == 1
+    assert stats["kept"] == 1
+    assert stats["cancelled"] == 0
+    assert stats["errors"] == 0
+    exchange.get_order.assert_awaited_once_with("clob-d1-yes-lotto-shadow-unavailable")
+    mock_cancel.assert_not_awaited()
+
+
 def test_d1_yes_lotto_generic_revalidation_skips_stale_positive_edge_residual(monkeypatch):
     from v2 import config as v2cfg
     from v2.oms import OMS

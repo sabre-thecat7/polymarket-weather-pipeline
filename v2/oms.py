@@ -4944,7 +4944,19 @@ class OMS:
 
                     filled_shares = self._get_recorded_cumulative_fill(int(order["id"]))
                     if self.exchange:
-                        clob_status = await self.exchange.get_order(clob_order_id)
+                        try:
+                            clob_status = await self.exchange.get_order(clob_order_id)
+                        except Exception:
+                            clob_status = None
+                        if clob_status is None:
+                            log.warning(
+                                "D1 YES lotto reval: keeping shadow-only order %s because "
+                                "CLOB status lookup is unavailable for clob_order_id=%s",
+                                order.get("id"),
+                                str(clob_order_id)[:16],
+                            )
+                            stats["kept"] += 1
+                            continue
                         size_matched = _clob_size_matched(clob_status)
                         if size_matched is not None and size_matched > filled_shares + 1e-6:
                             log.info(
