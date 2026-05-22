@@ -67,6 +67,29 @@ class SequenceExchange:
         return len(order_ids)
 
 
+class FillBeforePostCancelExchange(SequenceExchange):
+    """Insert a DB fill between cancel_order and post-cancel get_order."""
+
+    def __init__(self, db_path):
+        super().__init__(open_orders=[])
+        self._db_path = db_path
+
+    async def get_order(self, order_id):
+        self.get_order_calls.append(order_id)
+        if len(self.get_order_calls) == 1:
+            return {"size_matched": "0", "price": "0.44", "status": "LIVE"}
+
+        conn = sqlite3.connect(self._db_path)
+        conn.execute(
+            """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
+            VALUES (?, ?, ?, ?, ?)""",
+            [707, datetime.now(timezone.utc).isoformat(), 5.0, 0.44, 5.0],
+        )
+        conn.commit()
+        conn.close()
+        return {"size_matched": "0", "price": "0.44", "status": "CANCELLED"}
+
+
 class FlakyBackfillCommitConn:
     """Wrap sqlite conn and fail exactly the commit following clob_order_id backfill."""
 
@@ -720,3 +743,162 @@ def test_offbook_partial_order_is_terminalized_on_startup(tmp_path):
     assert clob_order_id == "0xpartial606"
     assert order_hash is None
     assert exchange.cancel_all_calls == [["0xghost999"]]
+
+
+def test_stale_clob_cancel_requires_terminal_post_cancel_status(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_stale_cancel_live.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=701,
+        clob_order_id="0xstale701",
+        status="acked",
+        order_hash=None,
+    )
+
+    exchange = SequenceExchange(
+        get_order_results=[
+            {"size_matched": "0", "price": "0.44", "status": "LIVE"},
+            {"size_matched": "0", "price": "0.44", "status": "LIVE"},
+        ],
+        open_orders=[],
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 701)
+    assert status == "acked"
+    assert clob_order_id == "0xstale701"
+    assert order_hash is None
+    assert exchange.cancel_order_calls == ["0xstale701"]
+    assert exchange.get_order_calls == ["0xstale701", "0xstale701"]
+
+
+def test_stale_clob_cancel_persists_after_terminal_post_cancel_status(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_stale_cancel_terminal.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=702,
+        clob_order_id="0xstale702",
+        status="acked",
+        order_hash=None,
+    )
+
+    exchange = SequenceExchange(
+        get_order_results=[
+            {"size_matched": "0", "price": "0.44", "status": "LIVE"},
+            {"size_matched": "0", "price": "0.44", "status": "CANCELLED"},
+        ],
+        open_orders=[],
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 702)
+    assert status == "cancelled"
+    assert clob_order_id == "0xstale702"
+    assert order_hash is None
+    assert exchange.cancel_order_calls == ["0xstale702"]
+    assert exchange.get_order_calls == ["0xstale702", "0xstale702"]
+
+
+def test_stale_clob_cancel_leaves_order_when_post_cancel_status_unavailable(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_stale_cancel_unavailable.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=703,
+        clob_order_id="0xstale703",
+        status="acked",
+        order_hash=None,
+    )
+
+    exchange = SequenceExchange(
+        get_order_results=[
+            {"size_matched": "0", "price": "0.44", "status": "LIVE"},
+            None,
+        ],
+        open_orders=[],
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 703)
+    assert status == "acked"
+    assert clob_order_id == "0xstale703"
+    assert order_hash is None
+    assert exchange.cancel_order_calls == ["0xstale703"]
+    assert exchange.get_order_calls == ["0xstale703", "0xstale703"]
+
+
+def test_stale_clob_cancel_keeps_order_when_post_cancel_match_appears(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_stale_cancel_match.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=704,
+        clob_order_id="0xstale704",
+        status="acked",
+        order_hash=None,
+    )
+
+    exchange = SequenceExchange(
+        get_order_results=[
+            {"size_matched": "0", "price": "0.44", "status": "LIVE"},
+            {"size_matched": "5", "price": "0.44", "status": "CANCELLED"},
+        ],
+        open_orders=[],
+    )
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 704)
+    assert status == "acked"
+    assert clob_order_id == "0xstale704"
+    assert order_hash is None
+    assert exchange.cancel_order_calls == ["0xstale704"]
+    assert exchange.get_order_calls == ["0xstale704", "0xstale704"]
+
+
+def test_stale_clob_cancel_keeps_order_when_fill_records_during_cancel(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_stale_cancel_fill_race.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=707,
+        clob_order_id="0xstale707",
+        status="acked",
+        order_hash=None,
+    )
+
+    exchange = FillBeforePostCancelExchange(db_path)
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 707)
+    assert status == "acked"
+    assert clob_order_id == "0xstale707"
+    assert order_hash is None
+    assert exchange.cancel_order_calls == ["0xstale707"]
+    assert exchange.get_order_calls == ["0xstale707", "0xstale707"]
