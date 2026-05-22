@@ -97,7 +97,7 @@ async def test_d0_xgb_live_order_revalidates_with_xgb_and_reposts(tmp_path, monk
             return {"orderID": signed_order["hash"]}
 
         async def get_order(self, order_id):
-            return {"size_matched": "0", "status": "LIVE"}
+            return {"size_matched": "0", "status": "CANCELLED"}
 
         async def cancel_order(self, order_id):
             self.cancelled.append(order_id)
