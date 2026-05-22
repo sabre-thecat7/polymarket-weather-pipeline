@@ -4460,12 +4460,19 @@ class OMS:
             return "error"
 
         post_cancel_matched = self._clob_size_matched(post_cancel_status)
-        if (post_cancel_matched or 0.0) > float(baseline_cumulative or 0.0) + 1e-6:
+        if post_cancel_matched is None:
+            log.warning(
+                "Reval: order %d CLOB cancel terminal proof missing matched-size data (%s) — leaving DB open",
+                order_id,
+                reason,
+            )
+            return "kept"
+        if post_cancel_matched > float(baseline_cumulative or 0.0) + 1e-6:
             log.warning(
                 "Reval: order %d gained fill during CLOB cancel %.6f -> %.6f (%s)",
                 order_id,
                 float(baseline_cumulative or 0.0),
-                float(post_cancel_matched or 0.0),
+                float(post_cancel_matched),
                 reason,
             )
             return "kept"
@@ -4498,13 +4505,20 @@ class OMS:
 
         # Cancel on CLOB first (live only) — must succeed before DB update
         # CRITICAL: never mark DB cancelled if CLOB cancel fails (prevents ghost orders)
-        if self.mode == "live" and clob_oid:
-            result = await self._cancel_live_clob_order_verified(
-                order_id=order_id,
-                clob_oid=clob_oid,
-                reason=reason,
+        if self.mode == "live":
+            if clob_oid:
+                result = await self._cancel_live_clob_order_verified(
+                    order_id=order_id,
+                    clob_oid=clob_oid,
+                    reason=reason,
+                )
+                return result == "cancelled"
+            log.warning(
+                "Reval: live order %d has no CLOB order id for cancel (%s) — leaving DB open",
+                order_id,
+                reason,
             )
-            return result == "cancelled"
+            return False
 
         # Update DB (only reached if CLOB cancel succeeded or dry/no-clob-id mode)
         conn = None
@@ -4598,12 +4612,6 @@ class OMS:
 
         async def _cancel_and_count(order: dict, reason: str) -> None:
             if await self._cancel_order(order, reason):
-                stats["cancelled"] += 1
-            else:
-                stats["errors"] += 1
-
-        async def _mark_cancelled_and_count(order: dict, reason: str) -> None:
-            if await asyncio.to_thread(self._mark_order_cancelled, int(order["id"]), reason):
                 stats["cancelled"] += 1
             else:
                 stats["errors"] += 1
@@ -4731,20 +4739,24 @@ class OMS:
                                 stats["kept"] += 1
                                 continue
                         elif attempt_age_s >= v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S:
-                            try:
-                                cancelled_by_hash = await self.exchange.cancel_order(order_hash)
-                            except Exception:
-                                cancelled_by_hash = False
-                            if cancelled_by_hash:
-                                await _mark_cancelled_and_count(order, "cancel_hash_cancelled")
+                            cancel_result = await self._cancel_live_clob_order_verified(
+                                order_id=int(order["id"]),
+                                clob_oid=order_hash,
+                                reason="cancel_hash_cancelled",
+                            )
+                            if cancel_result == "cancelled":
+                                stats["cancelled"] += 1
                                 continue
-                            else:
+                            if cancel_result == "error":
                                 log.warning(
                                     "D0 XGB reval: cannot confirm/cancel hash for order %s "
                                     "hash=%s; attempting guarded ghost proof",
                                     order.get("id"),
                                     str(order_hash)[:16],
                                 )
+                            else:
+                                stats["kept"] += 1
+                                continue
                         else:
                             stats["kept"] += 1
                             continue
@@ -5150,7 +5162,15 @@ class OMS:
                 return
 
             post_cancel_matched = _clob_size_matched(post_cancel_status)
-            if post_cancel_matched is not None and post_cancel_matched > filled_shares + 1e-6:
+            if post_cancel_matched is None:
+                log.warning(
+                    "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
+                    "because post-cancel matched-size proof is unavailable",
+                    order.get("id"),
+                )
+                stats["kept"] += 1
+                return
+            if post_cancel_matched > filled_shares + 1e-6:
                 log.warning(
                     "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "
                     "because matched shares increased %.6f > DB %.6f",
@@ -5160,7 +5180,7 @@ class OMS:
                 )
                 stats["kept"] += 1
                 return
-            clob_status = str(post_cancel_status.get("status") or "").upper()
+            clob_status = self._clob_cancel_state(post_cancel_status)
             if clob_status not in {"CANCELED", "CANCELLED", "CANCELLED_BY_USER"}:
                 log.warning(
                     "D1 YES lotto reval: keeping shadow-only order %s after CLOB cancel "

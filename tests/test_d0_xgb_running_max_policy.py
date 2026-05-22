@@ -1742,13 +1742,18 @@ async def test_d0_xgb_revalidation_cancels_non_exact_d0_open_order(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_d0_xgb_revalidation_cancels_old_sent_hash_without_clob_id(monkeypatch):
+async def test_d0_xgb_revalidation_cancels_old_sent_hash_with_terminal_proof(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     from v2.oms import OMS
 
     exchange = MagicMock()
-    exchange.get_order = AsyncMock(return_value=None)
+    exchange.get_order = AsyncMock(
+        side_effect=[
+            None,
+            {"status": "CANCELLED", "size_matched": "0"},
+        ]
+    )
     exchange.cancel_order = AsyncMock(return_value=True)
     oms = OMS(exchange=exchange, mode="live")
     oms._hash_recovery_enabled = True
@@ -1781,15 +1786,72 @@ async def test_d0_xgb_revalidation_cancels_old_sent_hash_without_clob_id(monkeyp
         "execution_stage": "passive",
     }
     monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
-    mark_cancelled = MagicMock(return_value=True)
-    monkeypatch.setattr(oms, "_mark_order_cancelled", mark_cancelled)
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 0.0)
+    mark_cancelled = MagicMock(return_value="cancelled")
+    monkeypatch.setattr(oms, "_mark_order_cancelled_if_no_new_fill", mark_cancelled)
 
     stats = await oms.revalidate_d0_xgb_orders()
 
     assert stats["cancelled"] == 1
-    exchange.get_order.assert_awaited_once_with("0xhash")
+    assert exchange.get_order.await_count == 2
     exchange.cancel_order.assert_awaited_once_with("0xhash")
-    mark_cancelled.assert_called_once_with(1, "cancel_hash_cancelled")
+    mark_cancelled.assert_called_once_with(
+        1,
+        "cancel_hash_cancelled",
+        baseline_cumulative=0.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_revalidation_keeps_old_sent_hash_without_terminal_proof(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from v2.oms import OMS
+
+    exchange = MagicMock()
+    exchange.get_order = AsyncMock(side_effect=[None, None])
+    exchange.cancel_order = AsyncMock(return_value=True)
+    oms = OMS(exchange=exchange, mode="live")
+    oms._hash_recovery_enabled = True
+    monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
+    old = (
+        datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+        - timedelta(seconds=v2cfg.V2_D0_XGB_MAX_ATTEMPT_AGE_S + 5)
+    ).isoformat()
+    order = {
+        "id": 1,
+        "city": "NYC",
+        "market_date": "2026-05-13",
+        "bucket": "70-71",
+        "side": "NO",
+        "price": 0.25,
+        "edge": -0.10,
+        "clob_order_id": None,
+        "order_hash": "0xhash",
+        "status": "sent",
+        "created_at": old,
+        "attempt_started_at": old,
+        "lead_hours": 0,
+        "size_usd": 75.0,
+        "shares": 300.0,
+        "execution_algo": v2cfg.V2_D0_XGB_ALGO_NAME,
+        "signal_source": "xgb",
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "repost_count": 0,
+        "execution_stage": "passive",
+    }
+    monkeypatch.setattr(oms, "_get_open_d0_xgb_orders", lambda: [order])
+    monkeypatch.setattr(oms, "_get_recorded_cumulative_fill", lambda order_id: 0.0)
+    mark_cancelled = MagicMock(return_value="cancelled")
+    monkeypatch.setattr(oms, "_mark_order_cancelled_if_no_new_fill", mark_cancelled)
+
+    stats = await oms.revalidate_d0_xgb_orders()
+
+    assert stats["cancelled"] == 0
+    assert stats["kept"] == 1
+    exchange.cancel_order.assert_awaited_once_with("0xhash")
+    mark_cancelled.assert_not_called()
 
 
 @pytest.mark.asyncio

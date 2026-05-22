@@ -463,6 +463,59 @@ def test_d1_yes_lotto_shadow_only_keeps_when_post_cancel_status_unavailable(monk
     mock_mark_cancelled.assert_not_called()
 
 
+def test_d1_yes_lotto_shadow_only_keeps_when_post_cancel_size_missing(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_ESCALATION_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", False)
+    exchange = MagicMock()
+    exchange.get_order = AsyncMock(
+        side_effect=[
+            {"size_matched": "0", "status": "LIVE"},
+            {"status": "CANCELLED"},
+        ]
+    )
+    exchange.cancel_order = AsyncMock(return_value=True)
+    oms = OMS(exchange=exchange, mode="live")
+    old_time = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+    order = {
+        "id": 9915,
+        "city": "Austin",
+        "market_date": "2099-01-02",
+        "bucket": "99+",
+        "side": "YES",
+        "price": 0.07,
+        "edge": 0.05,
+        "clob_order_id": "clob-d1-yes-lotto-shadow-size-missing",
+        "status": "acked",
+        "created_at": old_time,
+        "lead_hours": 24,
+        "size_usd": 10.0,
+        "execution_algo": "d1_yes_lotto_limit_escalation",
+        "signal_source": "ols",
+    }
+
+    async def _run():
+        with (
+            patch.object(oms, "_get_open_d1_yes_lotto_orders", return_value=[order]),
+            patch.object(oms, "_get_recorded_cumulative_fill", return_value=0.0),
+            patch.object(oms, "_mark_order_cancelled_if_no_new_fill") as mock_mark_cancelled,
+        ):
+            stats = await oms.revalidate_d1_yes_lotto_orders()
+        return stats, mock_mark_cancelled
+
+    stats, mock_mark_cancelled = asyncio.run(_run())
+
+    assert stats["checked"] == 1
+    assert stats["kept"] == 1
+    assert stats["cancelled"] == 0
+    assert stats["errors"] == 0
+    assert exchange.get_order.await_count == 2
+    exchange.cancel_order.assert_awaited_once_with("clob-d1-yes-lotto-shadow-size-missing")
+    mock_mark_cancelled.assert_not_called()
+
+
 def test_d1_yes_lotto_shadow_only_keeps_fill_race_after_clob_cancel(monkeypatch):
     from v2 import config as v2cfg
     from v2.oms import OMS

@@ -704,9 +704,13 @@ async def _reconcile_clob_on_startup(exchange):
                         )
                         continue
 
-                    post_cancel_matched = (
-                        _coerce_float(post_cancel_status.get("size_matched")) or 0.0
-                    )
+                    post_cancel_matched = _coerce_float(post_cancel_status.get("size_matched"))
+                    if post_cancel_matched is None:
+                        log.warning(
+                            "Startup reconcile: order %d stale cancel missing matched-size proof — leaving status unchanged",
+                            order_id,
+                        )
+                        continue
                     if post_cancel_matched > baseline_cumulative + 1e-6:
                         log.warning(
                             "Startup reconcile: order %d gained fill during stale cancel (%.2f -> %.2f) — leaving status unchanged for fill recovery",

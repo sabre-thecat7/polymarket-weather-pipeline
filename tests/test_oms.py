@@ -1606,6 +1606,36 @@ async def test_cancel_order_live_clob_without_exchange_does_not_update_db(monkey
 
 
 @pytest.mark.asyncio
+async def test_cancel_order_live_without_clob_id_leaves_db_open(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from v2.oms import OMS
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    exchange = MagicMock()
+    oms = OMS(redis=_Redis(), exchange=exchange, mode="live")
+
+    cancelled = await oms._cancel_order(
+        {
+            "id": 123,
+            "city": "Toronto",
+            "bucket": "18°C",
+            "side": "YES",
+            "edge": 0.08,
+            "created_at": "2026-05-12T12:00:00+00:00",
+            "clob_order_id": None,
+        },
+        "cancel_stale",
+    )
+
+    assert cancelled is False
+    exchange.cancel_order.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_cancel_order_live_requires_terminal_post_cancel_status(monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
 
@@ -1735,6 +1765,73 @@ async def test_cancel_order_live_persists_after_terminal_post_cancel(monkeypatch
     assert cancelled is True
     assert status == "cancelled"
     assert terminal_reason == "cancel_stale"
+    exchange.cancel_order.assert_awaited_once_with("0xold")
+    exchange.get_order.assert_awaited_once_with("0xold")
+
+
+@pytest.mark.asyncio
+async def test_cancel_order_live_requires_post_cancel_matched_size(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def rollback(self):
+            return raw.rollback()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    exchange = MagicMock()
+    exchange.cancel_order = AsyncMock(return_value=True)
+    exchange.get_order = AsyncMock(return_value={"status": "CANCELLED"})
+    oms = OMS(redis=_Redis(), exchange=exchange, mode="live")
+    now = "2026-05-12T12:00:00+00:00"
+    raw.execute(
+        """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, status, mode,
+            clob_order_id, created_at, updated_at
+        ) VALUES (?, 'Toronto', '2026-05-13', '18°C', 'YES', 0.04, 10.0,
+                  'acked', 'live', '0xold', ?, ?)""",
+        [now, now, now],
+    )
+    order_id = raw.execute("SELECT id FROM v2_orders").fetchone()[0]
+    raw.commit()
+
+    cancelled = await oms._cancel_order(
+        {
+            "id": order_id,
+            "city": "Toronto",
+            "bucket": "18°C",
+            "side": "YES",
+            "edge": 0.08,
+            "created_at": now,
+            "clob_order_id": "0xold",
+        },
+        "cancel_stale",
+    )
+
+    status, terminal_reason = raw.execute(
+        "SELECT status, terminal_reason FROM v2_orders WHERE id = ?", [order_id]
+    ).fetchone()
+    raw.close()
+
+    assert cancelled is False
+    assert status == "acked"
+    assert terminal_reason is None
     exchange.cancel_order.assert_awaited_once_with("0xold")
     exchange.get_order.assert_awaited_once_with("0xold")
 
