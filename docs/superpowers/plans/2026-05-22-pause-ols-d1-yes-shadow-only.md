@@ -503,7 +503,7 @@ Expected: commit succeeds.
 Run:
 
 ```bash
-uv run pytest tests/test_v2_config.py tests/test_d1_yes_lotto_oms.py tests/test_recurring_analytics.py -q
+uv run pytest tests/test_v2_config.py tests/test_d1_yes_lotto_oms.py tests/test_recurring_analytics.py -q --no-cov
 ```
 
 Expected: all tests pass.
