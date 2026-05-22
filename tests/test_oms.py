@@ -1828,6 +1828,59 @@ class TestDryModeSafety:
         assert rejected["status"] == OrderState.REJECTED.value
         assert rejected["reject_reason"] == v2cfg.V2_D1_YES_LOTTO_PRICE_REJECT_REASON
 
+    def test_live_d1_yes_lotto_shadow_only_rejects_before_live_post(self, monkeypatch):
+        """Shadow-only D1 YES lotto signals must never reach live CLOB placement."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2 import config as v2cfg
+        from v2.oms import OMS
+
+        monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ENABLED", True)
+        monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", False)
+
+        mock_exchange = MagicMock()
+        mock_exchange.create_signed_order = MagicMock()
+        mock_exchange.post_signed_order = AsyncMock()
+        oms = OMS(exchange=mock_exchange, mode="live")
+
+        import asyncio
+        import uuid
+
+        signal = {
+            "signal_id": 212,
+            "city": "Austin",
+            "market_date": "2099-01-02",
+            "bucket": f"test_d1_yes_shadow_{uuid.uuid4().hex[:6]}",
+            "side": "YES",
+            "price": 0.09,
+            "size_usd": 20.0,
+            "edge": 0.10,
+            "signal_source": "ols",
+            "lead_hours": 24,
+            "local_hour": 10,
+            "hours_to_peak": 5.0,
+            "clob_token_id": "token_d1_yes_shadow_only",
+        }
+
+        async def _run():
+            with (
+                patch.object(oms, "_insert_order", return_value=4212) as mock_insert,
+                patch.object(oms, "_place_live_order", new_callable=AsyncMock) as mock_place,
+            ):
+                result = await oms.on_signal(signal)
+            return result, mock_insert, mock_place
+
+        result, mock_insert, mock_place = asyncio.run(_run())
+
+        assert result is None
+        mock_exchange.create_signed_order.assert_not_called()
+        mock_exchange.post_signed_order.assert_not_called()
+        mock_place.assert_not_awaited()
+        mock_insert.assert_called_once()
+        rejected = mock_insert.call_args.args[0]
+        assert rejected["status"] == OrderState.REJECTED.value
+        assert rejected["reject_reason"] == v2cfg.V2_D1_YES_LOTTO_SHADOW_ONLY_REJECT_REASON
+
     def test_live_buy_rejects_d0_no(self):
         """D-0 live BUYs stay blocked even when they are NO."""
         from unittest.mock import MagicMock, patch
