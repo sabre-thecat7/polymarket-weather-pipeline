@@ -309,7 +309,7 @@ class OMS:
         if d0_xgb_intent:
             return d0_xgb_reject
         if side == "YES":
-            return v2cfg.live_yes_lotto_reject_reason(
+            d1_yes_lotto_reject = v2cfg.live_yes_lotto_reject_reason(
                 city=str(signal.get("city") or ""),
                 lead_hours=signal.get("lead_hours"),
                 side=side,
@@ -319,6 +319,11 @@ class OMS:
                 xgb_confirmed=signal.get("xgb_confirmed"),
                 xgb_disagree=signal.get("xgb_disagree"),
             )
+            if d1_yes_lotto_reject is not None:
+                return d1_yes_lotto_reject
+            if not v2cfg.V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED:
+                return v2cfg.V2_D1_YES_LOTTO_SHADOW_ONLY_REJECT_REASON
+            return None
 
         try:
             lead_hours = int(signal.get("lead_hours"))

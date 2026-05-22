@@ -17,6 +17,7 @@ def test_live_buy_allows_d1_yes_lotto_policy(monkeypatch):
     from v2.oms import OMS
 
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", True)
     oms = OMS(exchange=MagicMock(), mode="live")
     signal = {
         "city": "Austin",
@@ -41,6 +42,30 @@ def test_live_buy_allows_d1_yes_lotto_policy(monkeypatch):
     assert (
         oms._live_buy_policy_reject_reason({**signal, "city": "NYC"})
         == v2cfg.V2_D1_YES_LOTTO_CITY_REJECT_REASON
+    )
+
+
+def test_live_buy_rejects_d1_yes_lotto_when_shadow_only_by_default(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ENABLED", True)
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", False)
+    oms = OMS(exchange=MagicMock(), mode="live")
+    signal = {
+        "city": "Austin",
+        "market_date": "2099-01-02",
+        "bucket": "99+",
+        "side": "YES",
+        "price": 0.09,
+        "edge": 0.10,
+        "lead_hours": 24,
+        "signal_source": "ols",
+    }
+
+    assert (
+        oms._live_buy_policy_reject_reason(signal)
+        == v2cfg.V2_D1_YES_LOTTO_SHADOW_ONLY_REJECT_REASON
     )
 
 
