@@ -188,6 +188,28 @@ def test_monitor_flags_accepted_d1_yes_lotto_when_order_route_shadow_only(monkey
     assert classify_violation(row) == "accepted_non_no_buy"
 
 
+def test_monitor_allows_d0_xgb_yes_when_d1_yes_lotto_shadow_only(monkeypatch):
+    import v2.config as v2cfg
+
+    monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", False)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_CITIES", {"NYC"})
+    row = {
+        "mode": "live",
+        "order_action": "BUY",
+        "status": "acked",
+        "side": "YES",
+        "city": "NYC",
+        "lead_hours": 0,
+        "price": 0.28,
+        "edge": 0.12,
+        "signal_source": "xgb",
+        "variant": "xgb_base",
+    }
+
+    classify_violation = getattr(monitor, "_classify_violation")
+    assert classify_violation(row) is None
+
+
 def test_monitor_flags_accepted_85c_plus_no_as_blocked_band(monkeypatch):
     import v2.config as v2cfg
 

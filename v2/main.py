@@ -439,12 +439,10 @@ async def _reconcile_clob_on_startup(exchange):
                             prefetched_status = await exchange.get_order(order_hash)
                         except Exception:
                             log.exception(
-                                "Startup reconcile: hash lookup failed for order %d hash=%s — cancelling",
+                                "Startup reconcile: hash lookup failed for order %d hash=%s — leaving sent",
                                 order_id,
                                 order_hash[:16] if order_hash else "?",
                             )
-                            if _persist_stale_cancel(order_id, "hash_lookup_exception", order_hash):
-                                cancelled_stale += 1
                             continue
 
                         if not prefetched_status:

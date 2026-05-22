@@ -122,6 +122,9 @@ async def test_d1_yes_lotto_reprice_flow_cancels_old_row_and_inserts_replacement
         def commit(self):
             return raw.commit()
 
+        def rollback(self):
+            return raw.rollback()
+
         def close(self):
             pass
 
@@ -138,7 +141,7 @@ async def test_d1_yes_lotto_reprice_flow_cancels_old_row_and_inserts_replacement
             return True
 
         async def get_order(self, order_id):
-            return {"size_matched": "0", "price": "0.08", "status": "LIVE"}
+            return {"size_matched": "0", "price": "0.08", "status": "CANCELLED"}
 
     monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": ConnProxy())
     monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)

@@ -3140,7 +3140,7 @@ async def test_d0_xgb_live_signal_then_revalidation_reposts_replacement(monkeypa
     monkeypatch.setattr(v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", True)
     exchange = MagicMock()
     exchange.cancel_order = AsyncMock(return_value=True)
-    exchange.get_order = AsyncMock(return_value={"size_matched": 0.0})
+    exchange.get_order = AsyncMock(return_value={"size_matched": 0.0, "status": "CANCELLED"})
     oms = OMS(exchange=exchange, mode="live")
     monkeypatch.setattr(oms, "_d0_xgb_order_matches_current_local_date", lambda order: True)
     inserted = []
@@ -3194,12 +3194,18 @@ async def test_d0_xgb_live_signal_then_revalidation_reposts_replacement(monkeypa
         patch.object(oms, "_is_duplicate", return_value=False),
         patch.object(oms, "_insert_order", side_effect=insert_order),
         patch.object(oms, "_read_book_depth", side_effect=depth),
+        patch.object(
+            oms,
+            "_cancel_live_clob_order_verified",
+            new_callable=AsyncMock,
+            return_value="cancelled",
+        ) as cancel_verified,
         patch.object(oms, "_place_live_order", new_callable=AsyncMock),
     ):
         stats = await oms.revalidate_d0_xgb_orders()
 
     assert stats["reposted"] == 1
-    exchange.cancel_order.assert_awaited_once_with("clob-1")
+    cancel_verified.assert_awaited_once_with(order_id=1, clob_oid="clob-1", reason="reprice")
     assert inserted[1]["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
     assert inserted[1]["execution_stage"].startswith("improve_")
     assert inserted[1]["price"] > inserted[0]["price"]

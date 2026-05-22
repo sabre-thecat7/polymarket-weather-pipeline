@@ -1835,6 +1835,11 @@ class SignalEngine:
         d1_no_deployed = max(0.0, float(deployed_d1 or 0.0) - d1_yes_lotto_deployed)
         d1_no_city_deployed = max(0.0, float(deployed_city_d1 or 0.0) - d1_yes_lotto_city_deployed)
         d1_no_pos_count = max(0, int(d1_pos_count or 0) - d1_yes_lotto_pos_count)
+        cap_deployed_total = float(deployed_total or 0.0)
+        cap_deployed_city = float(deployed_city or 0.0)
+        if is_live and not d1_yes_lotto_live_orders_enabled:
+            cap_deployed_total = max(0.0, cap_deployed_total - d1_yes_lotto_deployed)
+            cap_deployed_city = max(0.0, cap_deployed_city - d1_yes_lotto_city_deployed)
 
         # Lead-specific budget check
         is_d0 = lead_hours < 12
@@ -1878,17 +1883,20 @@ class SignalEngine:
             return
 
         # Overall portfolio cap still applies
-        if deployed_total >= max_portfolio:
+        if cap_deployed_total >= max_portfolio:
             self._cycle_metrics["budget_cap"] += 1
             return
 
         # Pillar 4: city concentration cap
-        if deployed_total > 0 and deployed_city / deployed_total > MAX_CITY_CONCENTRATION:
+        if (
+            cap_deployed_total > 0
+            and cap_deployed_city / cap_deployed_total > MAX_CITY_CONCENTRATION
+        ):
             self._cycle_metrics["budget_cap"] += 1
             log.debug(
                 "City concentration cap: %s at %.0f%% > %.0f%% limit",
                 city,
-                deployed_city / deployed_total * 100,
+                cap_deployed_city / cap_deployed_total * 100,
                 MAX_CITY_CONCENTRATION * 100,
             )
             return

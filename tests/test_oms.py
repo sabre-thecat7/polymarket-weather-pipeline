@@ -118,7 +118,7 @@ def _enable_live_order_placement_for_existing_oms_tests(monkeypatch):
 def test_oms_schema_adds_d1_yes_lotto_execution_metadata(monkeypatch):
     from v2.oms import OMS
 
-    raw = sqlite3.connect(":memory:")
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
 
     class _ConnProxy:
         def execute(self, *args, **kwargs):
@@ -150,7 +150,7 @@ def test_oms_schema_adds_d1_yes_lotto_execution_metadata(monkeypatch):
 def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
     from v2.oms import OMS
 
-    raw = sqlite3.connect(":memory:")
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
 
     class _ConnProxy:
         def execute(self, *args, **kwargs):
@@ -334,7 +334,7 @@ def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
 def test_oms_schema_raises_non_duplicate_d1_yes_lotto_metadata_migration_error(monkeypatch):
     from v2.oms import OMS
 
-    raw = sqlite3.connect(":memory:")
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
 
     class _ConnProxy:
         def execute(self, sql, *args, **kwargs):
@@ -964,7 +964,7 @@ def test_d1_yes_lotto_replacement_budget_counts_prior_cancelled_partial_fills(mo
     from v2 import config as v2cfg
     from v2.oms import OMS
 
-    raw = sqlite3.connect(":memory:")
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
     raw.execute(
         """CREATE TABLE v2_orders (
             id INTEGER PRIMARY KEY,
@@ -1603,6 +1603,140 @@ async def test_cancel_order_live_clob_without_exchange_does_not_update_db(monkey
     assert cancelled is False
     assert status == "acked"
     assert terminal_reason is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_order_live_requires_terminal_post_cancel_status(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def rollback(self):
+            return raw.rollback()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    exchange = MagicMock()
+    exchange.cancel_order = AsyncMock(return_value=True)
+    exchange.get_order = AsyncMock(return_value={"size_matched": "0", "status": "LIVE"})
+    oms = OMS(redis=_Redis(), exchange=exchange, mode="live")
+    now = "2026-05-12T12:00:00+00:00"
+    raw.execute(
+        """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, status, mode,
+            clob_order_id, created_at, updated_at
+        ) VALUES (?, 'Toronto', '2026-05-13', '18°C', 'YES', 0.04, 10.0,
+                  'acked', 'live', '0xold', ?, ?)""",
+        [now, now, now],
+    )
+    order_id = raw.execute("SELECT id FROM v2_orders").fetchone()[0]
+    raw.commit()
+
+    cancelled = await oms._cancel_order(
+        {
+            "id": order_id,
+            "city": "Toronto",
+            "bucket": "18°C",
+            "side": "YES",
+            "edge": 0.08,
+            "created_at": now,
+            "clob_order_id": "0xold",
+        },
+        "cancel_stale",
+    )
+
+    status, terminal_reason = raw.execute(
+        "SELECT status, terminal_reason FROM v2_orders WHERE id = ?", [order_id]
+    ).fetchone()
+    raw.close()
+
+    assert cancelled is False
+    assert status == "acked"
+    assert terminal_reason is None
+    exchange.cancel_order.assert_awaited_once_with("0xold")
+    exchange.get_order.assert_awaited_once_with("0xold")
+
+
+@pytest.mark.asyncio
+async def test_cancel_order_live_persists_after_terminal_post_cancel(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def rollback(self):
+            return raw.rollback()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    exchange = MagicMock()
+    exchange.cancel_order = AsyncMock(return_value=True)
+    exchange.get_order = AsyncMock(return_value={"size_matched": "0", "status": "CANCELLED"})
+    oms = OMS(redis=_Redis(), exchange=exchange, mode="live")
+    now = "2026-05-12T12:00:00+00:00"
+    raw.execute(
+        """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, status, mode,
+            clob_order_id, created_at, updated_at
+        ) VALUES (?, 'Toronto', '2026-05-13', '18°C', 'YES', 0.04, 10.0,
+                  'acked', 'live', '0xold', ?, ?)""",
+        [now, now, now],
+    )
+    order_id = raw.execute("SELECT id FROM v2_orders").fetchone()[0]
+    raw.commit()
+
+    cancelled = await oms._cancel_order(
+        {
+            "id": order_id,
+            "city": "Toronto",
+            "bucket": "18°C",
+            "side": "YES",
+            "edge": 0.08,
+            "created_at": now,
+            "clob_order_id": "0xold",
+        },
+        "cancel_stale",
+    )
+
+    status, terminal_reason = raw.execute(
+        "SELECT status, terminal_reason FROM v2_orders WHERE id = ?", [order_id]
+    ).fetchone()
+    raw.close()
+
+    assert cancelled is True
+    assert status == "cancelled"
+    assert terminal_reason == "cancel_stale"
+    exchange.cancel_order.assert_awaited_once_with("0xold")
+    exchange.get_order.assert_awaited_once_with("0xold")
 
 
 # ── State Machine Transitions ────────────────────────────────
@@ -3979,13 +4113,12 @@ class TestRepriceRaceCondition:
         }
 
     def test_cancel_success_places_new_order(self):
-        """CLOB cancel succeeds → old row marked cancelled → new order placed on CLOB."""
+        """Verified CLOB cancel → new order placed on CLOB."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from v2.oms import OMS
 
         mock_exchange = MagicMock()
-        mock_exchange.cancel_order = AsyncMock(return_value=True)
         mock_exchange.place_order = AsyncMock(return_value={"orderID": "new_123"})
 
         oms = OMS(exchange=mock_exchange, mode="live")
@@ -3998,7 +4131,12 @@ class TestRepriceRaceCondition:
                 patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999) as mock_insert,
-                patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,
+                patch.object(
+                    oms,
+                    "_cancel_live_clob_order_verified",
+                    new_callable=AsyncMock,
+                    return_value="cancelled",
+                ) as mock_cancel_clob,
                 patch.object(
                     oms,
                     "_read_book_depth",
@@ -4008,9 +4146,9 @@ class TestRepriceRaceCondition:
                 patch.object(oms, "_place_live_order", new_callable=AsyncMock) as mock_place,
             ):
                 result = await oms.on_signal(signal)
-            return result, mock_insert, mock_cancel_db, mock_place
+            return result, mock_insert, mock_cancel_clob, mock_place
 
-        result, mock_insert, mock_cancel_db, mock_place = asyncio.run(_run())
+        result, mock_insert, mock_cancel_clob, mock_place = asyncio.run(_run())
 
         # New order was created
         assert result is not None
@@ -4020,20 +4158,19 @@ class TestRepriceRaceCondition:
         # Replacement order was placed on CLOB
         mock_place.assert_awaited_once()
 
-        # Old order was marked cancelled in DB
-        mock_cancel_db.assert_called_once_with(42, "reprice")
-
-        # CLOB cancel was called
-        mock_exchange.cancel_order.assert_awaited_once_with("old_clob_order_abc123")
+        mock_cancel_clob.assert_awaited_once_with(
+            order_id=42,
+            clob_oid="old_clob_order_abc123",
+            reason="reprice",
+        )
 
     def test_cancel_failure_aborts_reprice(self):
-        """CLOB cancel returns False → no new order, no DB update, implicit retry."""
+        """Verified CLOB cancel failure → no new order, implicit retry."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from v2.oms import OMS
 
         mock_exchange = MagicMock()
-        mock_exchange.cancel_order = AsyncMock(return_value=False)
 
         oms = OMS(exchange=mock_exchange, mode="live")
         signal = self._make_reprice_signal()
@@ -4045,28 +4182,31 @@ class TestRepriceRaceCondition:
                 patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999) as mock_insert,
-                patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,
+                patch.object(
+                    oms,
+                    "_cancel_live_clob_order_verified",
+                    new_callable=AsyncMock,
+                    return_value="kept",
+                ) as mock_cancel_clob,
             ):
                 result = await oms.on_signal(signal)
-            return result, mock_insert, mock_cancel_db
+            return result, mock_insert, mock_cancel_clob
 
-        result, mock_insert, mock_cancel_db = asyncio.run(_run())
+        result, mock_insert, mock_cancel_clob = asyncio.run(_run())
 
         # No new order created
         assert result is None
         mock_insert.assert_not_called()
 
-        # Old order NOT marked cancelled (it's still live on CLOB)
-        mock_cancel_db.assert_not_called()
+        mock_cancel_clob.assert_awaited_once()
 
     def test_cancel_exception_aborts_reprice(self):
-        """CLOB cancel raises exception → no new order, no DB update."""
+        """Verified CLOB cancel error → no new order."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from v2.oms import OMS
 
         mock_exchange = MagicMock()
-        mock_exchange.cancel_order = AsyncMock(side_effect=ConnectionError("CLOB timeout"))
 
         oms = OMS(exchange=mock_exchange, mode="live")
         signal = self._make_reprice_signal()
@@ -4078,19 +4218,23 @@ class TestRepriceRaceCondition:
                 patch.object(oms, "_is_trade_enabled", return_value=(True, None)),
                 patch.object(oms, "_is_duplicate", return_value=False),
                 patch.object(oms, "_insert_order", return_value=999) as mock_insert,
-                patch.object(oms, "_mark_order_cancelled", return_value=True) as mock_cancel_db,
+                patch.object(
+                    oms,
+                    "_cancel_live_clob_order_verified",
+                    new_callable=AsyncMock,
+                    return_value="error",
+                ) as mock_cancel_clob,
             ):
                 result = await oms.on_signal(signal)
-            return result, mock_insert, mock_cancel_db
+            return result, mock_insert, mock_cancel_clob
 
-        result, mock_insert, mock_cancel_db = asyncio.run(_run())
+        result, mock_insert, mock_cancel_clob = asyncio.run(_run())
 
         # No new order created
         assert result is None
         mock_insert.assert_not_called()
 
-        # Old order NOT marked cancelled
-        mock_cancel_db.assert_not_called()
+        mock_cancel_clob.assert_awaited_once()
 
     def test_sent_without_clob_id_blocks_reprice(self):
         """Sent order with no clob_order_id yet → dedup blocks, no reprice attempted."""
@@ -5329,8 +5473,8 @@ class TestTrackedExitOrders:
                     position_manager.augment_position.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_poll_live_fills_terminalizes_offbook_partial_buy(self, tmp_path):
-        """Off-book partial BUY orders should be closed when absent from the CLOB open-book snapshot."""
+    async def test_poll_live_fills_keeps_offbook_partial_buy_without_terminal_proof(self, tmp_path):
+        """Absent partial BUY orders stay open without explicit CLOB terminal proof."""
         import sqlite3
         from datetime import datetime, timezone
         from unittest.mock import AsyncMock, MagicMock, patch
@@ -5408,7 +5552,7 @@ class TestTrackedExitOrders:
                     ).fetchall()
                     conn.close()
 
-                    assert status == "cancelled"
+                    assert status == "partial"
                     assert fills == [(25.0, 25.0)]
 
                     exchange.get_open_orders.assert_awaited_once()

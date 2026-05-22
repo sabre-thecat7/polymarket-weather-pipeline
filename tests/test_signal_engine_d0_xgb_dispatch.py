@@ -1143,7 +1143,7 @@ async def test_d1_yes_lotto_shadow_only_dispatch_bypasses_live_lotto_budget(monk
     engine._log_signals = AsyncMock(return_value=[321])
     engine._log_shadow_signals = AsyncMock()
     engine._load_deployed_capital = MagicMock(
-        return_value=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
+        return_value=(1500.0, 1500.0, 0.0, 1500.0, 0.0, 0.0, 1500.0, 0.0, 0, 5, 0)
     )
     engine._load_d1_yes_lotto_deployed = MagicMock(return_value=(1500.0, 1500.0, 5))
     engine._lookup_token_ids_redis = AsyncMock(
@@ -1169,6 +1169,7 @@ async def test_d1_yes_lotto_shadow_only_dispatch_bypasses_live_lotto_budget(monk
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_CITIES", {"Austin"})
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_BUDGET_USD", 1500.0)
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_MAX_SIZE_USD", 100.0)
+    monkeypatch.setattr(v2cfg, "V2_D1_D2_NO_LIVE_BUDGET_USD", 1000.0)
 
     await engine._generate_signals("Austin", target_date, "test")
 

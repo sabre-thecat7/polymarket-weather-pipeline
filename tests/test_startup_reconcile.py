@@ -282,6 +282,32 @@ def test_hash_not_found_cancels_and_persists(tmp_path):
     assert exchange.get_order_calls == ["0xhash101"]
 
 
+def test_hash_lookup_exception_leaves_order_retryable(tmp_path):
+    import v2.main as main
+
+    db_path = str(tmp_path / "reconcile_hash_exception.db")
+    _init_db(db_path)
+    _insert_order(
+        db_path,
+        order_id=102,
+        clob_order_id=None,
+        status="sent",
+        order_hash="0xhash102",
+    )
+
+    exchange = SequenceExchange(get_order_results=[RuntimeError("clob timeout")], open_orders=[])
+
+    with patch("db_router.get_conn", side_effect=lambda *args, **kwargs: sqlite3.connect(db_path)):
+        with patch("v2.position_manager.PositionManager", DummyPositionManager):
+            asyncio.run(main._reconcile_clob_on_startup(exchange))
+
+    status, clob_order_id, order_hash, _, _ = _fetch_order_state(db_path, 102)
+    assert status == "sent"
+    assert clob_order_id is None
+    assert order_hash == "0xhash102"
+    assert exchange.get_order_calls == ["0xhash102"]
+
+
 def test_sell_fill_routes_to_apply_exit_fill(tmp_path):
     import v2.main as main
 

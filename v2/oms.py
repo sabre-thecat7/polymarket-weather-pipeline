@@ -1925,36 +1925,27 @@ class OMS:
             if not self.exchange:
                 log.warning("OMS reprice: no exchange — cannot cancel %s", reprice_clob_id[:20])
                 return None
-
-            try:
-                cancelled = await self.exchange.cancel_order(reprice_clob_id)
-            except Exception:
+            if not reprice_db_id:
                 log.warning(
-                    "OMS reprice: CLOB cancel exception for %s — aborting reprice",
-                    reprice_clob_id[:20],
-                    exc_info=True,
-                )
-                return None
-
-            if not cancelled:
-                log.warning(
-                    "OMS reprice: CLOB cancel FAILED for %s — aborting reprice (retry next cycle)",
+                    "OMS reprice: missing DB id for CLOB cancel %s — aborting reprice",
                     reprice_clob_id[:20],
                 )
                 return None
 
-            log.info("OMS reprice: CLOB cancel confirmed for %s", reprice_clob_id[:20])
+            cancel_result = await self._cancel_live_clob_order_verified(
+                order_id=int(reprice_db_id),
+                clob_oid=reprice_clob_id,
+                reason="reprice",
+            )
+            if cancel_result != "cancelled":
+                log.warning(
+                    "OMS reprice: verified CLOB cancel failed for %s (result=%s) — aborting reprice",
+                    reprice_clob_id[:20],
+                    cancel_result,
+                )
+                return None
 
-            # CLOB cancel succeeded — mark old row cancelled in DB.
-            # If this DB write fails, allow replacement anyway (CLOB exposure is gone;
-            # fill monitor reconciles stale DB rows).
-            if reprice_db_id:
-                ok = await asyncio.to_thread(self._mark_order_cancelled, reprice_db_id, "reprice")
-                if not ok:
-                    log.error(
-                        "OMS reprice: DB update failed for old order %d — CLOB cancel succeeded, proceeding with replacement",
-                        reprice_db_id,
-                    )
+            log.info("OMS reprice: CLOB cancel terminal for %s", reprice_clob_id[:20])
 
         # Persist new order to DB
         order_id = await asyncio.to_thread(self._insert_order, order)
@@ -3746,20 +3737,27 @@ class OMS:
                         self._get_recorded_cumulative_fill,
                         order_id,
                     )
-                    target_status = (
-                        OrderState.FILLED
-                        if order_shares > 0 and recorded_cumulative >= order_shares - 1e-6
-                        else OrderState.CANCELLED
-                    )
-                    if current_status != target_status:
-                        await asyncio.to_thread(self._update_order_status, order_id, target_status)
-                    log.warning(
-                        "Fill monitor: order %d is off-book on CLOB snapshot -> %s (recorded_fill=%.2f / %.2f)",
-                        order_id,
-                        target_status.value,
-                        recorded_cumulative,
-                        order_shares,
-                    )
+                    if order_shares > 0 and recorded_cumulative >= order_shares - 1e-6:
+                        if current_status != OrderState.FILLED:
+                            await asyncio.to_thread(
+                                self._update_order_status,
+                                order_id,
+                                OrderState.FILLED,
+                            )
+                        log.warning(
+                            "Fill monitor: order %d is off-book on CLOB snapshot -> filled (recorded_fill=%.2f / %.2f)",
+                            order_id,
+                            recorded_cumulative,
+                            order_shares,
+                        )
+                    else:
+                        log.warning(
+                            "Fill monitor: order %d absent from get_order/open snapshot without terminal proof — leaving %s (recorded_fill=%.2f / %.2f)",
+                            order_id,
+                            current_status.value,
+                            recorded_cumulative,
+                            order_shares,
+                        )
                     continue
 
                 size_matched = float(status.get("size_matched", 0))
@@ -4379,6 +4377,116 @@ class OMS:
             return None
         return result if math.isfinite(result) else None
 
+    @staticmethod
+    def _clob_cancel_state(status: dict | None) -> str:
+        if not isinstance(status, dict):
+            return ""
+        return (
+            str(status.get("status") or status.get("order_status") or status.get("state") or "")
+            .strip()
+            .upper()
+        )
+
+    def _clob_size_matched(self, status: dict | None) -> float | None:
+        if not isinstance(status, dict):
+            return None
+        for key in ("size_matched", "sizeMatched", "matched_size", "matchedSize"):
+            matched = self._float_or_none(status.get(key))
+            if matched is not None:
+                return matched
+        return None
+
+    async def _cancel_live_clob_order_verified(
+        self,
+        *,
+        order_id: int,
+        clob_oid: str,
+        reason: str,
+        baseline_cumulative: float | None = None,
+    ) -> str:
+        """Cancel live CLOB order only after post-cancel terminal proof.
+
+        Returns ``cancelled``, ``kept``, or ``error``.
+        """
+        if not self.exchange:
+            log.warning(
+                "Reval: no exchange for live CLOB cancel on order %d (%s) — retry next cycle",
+                order_id,
+                reason,
+            )
+            return "error"
+
+        if baseline_cumulative is None:
+            baseline_cumulative = await asyncio.to_thread(
+                self._get_recorded_cumulative_fill,
+                order_id,
+            )
+
+        try:
+            cancelled = await self.exchange.cancel_order(clob_oid)
+            if not cancelled:
+                log.warning(
+                    "Reval: CLOB cancel failed for order %d (%s) — retry next cycle",
+                    order_id,
+                    reason,
+                )
+                return "error"
+        except Exception:
+            log.warning(
+                "Reval: CLOB cancel error for order %d (%s) — retry next cycle",
+                order_id,
+                reason,
+                exc_info=True,
+            )
+            return "error"
+
+        try:
+            post_cancel_status = await self.exchange.get_order(clob_oid)
+        except Exception:
+            log.warning(
+                "Reval: post-cancel CLOB status error for order %d (%s) — leaving DB open",
+                order_id,
+                reason,
+                exc_info=True,
+            )
+            return "error"
+
+        if not post_cancel_status:
+            log.warning(
+                "Reval: post-cancel CLOB status unavailable for order %d (%s) — leaving DB open",
+                order_id,
+                reason,
+            )
+            return "error"
+
+        post_cancel_matched = self._clob_size_matched(post_cancel_status)
+        if (post_cancel_matched or 0.0) > float(baseline_cumulative or 0.0) + 1e-6:
+            log.warning(
+                "Reval: order %d gained fill during CLOB cancel %.6f -> %.6f (%s)",
+                order_id,
+                float(baseline_cumulative or 0.0),
+                float(post_cancel_matched or 0.0),
+                reason,
+            )
+            return "kept"
+
+        post_cancel_state = self._clob_cancel_state(post_cancel_status)
+        if post_cancel_state not in {"CANCELED", "CANCELLED", "CANCELLED_BY_USER"}:
+            log.warning(
+                "Reval: order %d CLOB cancel not terminal after cancel_order (status=%s, reason=%s)",
+                order_id,
+                post_cancel_state or "unknown",
+                reason,
+            )
+            return "kept"
+
+        return await asyncio.to_thread(
+            self._mark_order_cancelled_if_no_new_fill,
+            order_id,
+            reason,
+            baseline_cumulative=float(baseline_cumulative or 0.0),
+        )
+
     async def _cancel_order(self, order: dict, reason: str) -> bool:
         """Cancel an open order. Live: cancel on CLOB + DB. Dry: DB only.
 
@@ -4391,29 +4499,12 @@ class OMS:
         # Cancel on CLOB first (live only) — must succeed before DB update
         # CRITICAL: never mark DB cancelled if CLOB cancel fails (prevents ghost orders)
         if self.mode == "live" and clob_oid:
-            if not self.exchange:
-                log.warning(
-                    "Reval: no exchange for live CLOB cancel on order %d (%s) — retry next cycle",
-                    order_id,
-                    reason,
-                )
-                return False
-            try:
-                cancelled = await self.exchange.cancel_order(clob_oid)
-                if not cancelled:
-                    log.warning(
-                        "Reval: CLOB cancel failed for order %d (%s) — retry next cycle",
-                        order_id,
-                        reason,
-                    )
-                    return False
-            except Exception:
-                log.warning(
-                    "Reval: CLOB cancel error for order %d (%s) — retry next cycle",
-                    order_id,
-                    reason,
-                )
-                return False
+            result = await self._cancel_live_clob_order_verified(
+                order_id=order_id,
+                clob_oid=clob_oid,
+                reason=reason,
+            )
+            return result == "cancelled"
 
         # Update DB (only reached if CLOB cancel succeeded or dry/no-clob-id mode)
         conn = None
