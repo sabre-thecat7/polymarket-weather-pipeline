@@ -35,7 +35,7 @@ When running analysis, ALWAYS split and report:
 
 **Current V2 posture**:
 - D0 XGB running-max is live for exact `lead_hours == 0` and must be reviewed through `scripts.report_d0_xgb_running_max_metrics`.
-- D1 YES lotto is live with balanced fill behavior.
+- D1 YES lotto is shadow-only; live BUYs are paused by `V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED=False`.
 - May 20 includes rollout and 5-share min-floor residue. Prefer May 21 or May 22 before drawing clean D0 XGB PF conclusions.
 - OLS and XGB both require sliced review by lead, side, tier, edge bucket, city, and source quality.
 - **Current TP posture**:

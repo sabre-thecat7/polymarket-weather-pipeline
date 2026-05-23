@@ -74,7 +74,7 @@ REPORTS: tuple[RecurringReport, ...] = (
     ),
     RecurringReport(
         name="d1_yes_lotto_live_24h",
-        cadence="daily",
+        cadence="event",
         command=[
             "uv",
             "run",
@@ -87,7 +87,30 @@ REPORTS: tuple[RecurringReport, ...] = (
             "24",
         ],
         output_format="md",
-        purpose="D1 YES lotto fills, cancels, PF, and fill-quality review.",
+        purpose=(
+            "On-demand D1 YES lotto live audit while live BUYs are paused; "
+            "checks any remaining live fills, cancels, PF, and fill quality."
+        ),
+    ),
+    RecurringReport(
+        name="d1_yes_lotto_shadow_24h",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d1_yes_lotto_metrics",
+            "--mode",
+            "dry",
+            "--hours",
+            "24",
+        ],
+        output_format="md",
+        purpose=(
+            "D1 YES lotto dry/shadow PF/PnL, source split, fill simulation, "
+            "and city concentration while live BUYs are paused."
+        ),
     ),
     RecurringReport(
         name="live_bankroll_order_state",

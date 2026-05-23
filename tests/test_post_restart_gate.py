@@ -5,6 +5,10 @@ from datetime import datetime, timedelta, timezone
 from scripts import post_restart_gate
 
 
+def test_runtime_env_names_include_d1_yes_live_order_gate():
+    assert "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED" in post_restart_gate.RUNTIME_ENV_NAMES
+
+
 def test_check_story23_validator_surfaces_yes_tp_audit_details(monkeypatch):
     payload = {
         "exit_code": 1,

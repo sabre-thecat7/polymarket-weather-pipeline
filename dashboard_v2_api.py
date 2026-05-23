@@ -152,6 +152,41 @@ def _safe_float(value, default=0.0) -> float:
         return default
 
 
+def _loss_cap_dashboard_values(daily_pnl: float, bankroll: float) -> dict:
+    from v2.risk_gate import DAILY_LOSS_CAP_ENABLED, DAILY_LOSS_CAP_PCT
+
+    if not DAILY_LOSS_CAP_ENABLED:
+        return {
+            "daily_loss_cap_enabled": False,
+            "loss_cap": 0.0,
+            "daily_loss_cap": 0.0,
+            "pnl_pct_of_cap": 0.0,
+        }
+
+    loss_cap = round(bankroll * DAILY_LOSS_CAP_PCT, 2)
+    pnl_pct = round((abs(daily_pnl) / loss_cap * 100) if daily_pnl < 0 and loss_cap > 0 else 0, 1)
+    return {
+        "daily_loss_cap_enabled": True,
+        "loss_cap": loss_cap,
+        "daily_loss_cap": -loss_cap,
+        "pnl_pct_of_cap": pnl_pct,
+    }
+
+
+def _daily_pnl_health_check(daily_pnl: float, bankroll: float) -> tuple[str, str, str]:
+    from v2.risk_gate import DAILY_LOSS_CAP_ENABLED
+
+    loss_pct = abs(daily_pnl) / max(bankroll, 1) if daily_pnl < 0 else 0
+    if loss_pct > 0.15:
+        detail = f"Daily loss {loss_pct:.0%} of bankroll"
+        if DAILY_LOSS_CAP_ENABLED:
+            detail += " - approaching cap"
+        return "FAIL", f"${daily_pnl:.0f}", detail
+    if loss_pct > 0.10:
+        return "WARN", f"${daily_pnl:.0f}", f"Daily loss {loss_pct:.0%} of bankroll"
+    return "PASS", f"${daily_pnl:.0f}", ""
+
+
 def _load_d0_shadow_overlay_candidates(
     conn,
     mode,
@@ -1237,10 +1272,9 @@ async def risk(mode: str = "dry"):
     conn = _get_db()
     try:
         from v2.bankroll import effective_bankroll
-        from v2.risk_gate import DAILY_LOSS_CAP_PCT, MAX_OPEN_POSITIONS
+        from v2.risk_gate import MAX_OPEN_POSITIONS
 
         bankroll = effective_bankroll(mode=mode)
-        loss_cap = round(bankroll * DAILY_LOSS_CAP_PCT, 2)
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         daily_pnl = conn.execute(
@@ -1301,13 +1335,13 @@ async def risk(mode: str = "dry"):
             ).fetchall()
         ]
 
+        loss_cap_state = _loss_cap_dashboard_values(daily_pnl, bankroll)
+
         return {
             "daily_pnl": round(daily_pnl, 2),
-            "daily_loss_cap": -loss_cap,
-            # Only show loss progress when actually losing (positive P&L = 0% toward cap)
-            "pnl_pct_of_cap": round(
-                (abs(daily_pnl) / loss_cap * 100) if daily_pnl < 0 and loss_cap > 0 else 0, 1
-            ),
+            "daily_loss_cap": loss_cap_state["daily_loss_cap"],
+            "daily_loss_cap_enabled": loss_cap_state["daily_loss_cap_enabled"],
+            "pnl_pct_of_cap": loss_cap_state["pnl_pct_of_cap"],
             "open_positions": open_count,
             "max_positions": MAX_OPEN_POSITIONS,
             "positions_pct": round(open_count / MAX_OPEN_POSITIONS * 100, 1),
@@ -2499,25 +2533,8 @@ async def live_health(mode: str = "live"):
         from v2.bankroll import effective_bankroll
 
         bankroll = effective_bankroll(mode=mode)
-        loss_pct = abs(daily_pnl) / max(bankroll, 1) if daily_pnl < 0 else 0
-        if loss_pct > 0.15:
-            _add(
-                "positions",
-                "daily_pnl",
-                "FAIL",
-                f"${daily_pnl:.0f}",
-                f"Daily loss {loss_pct:.0%} of bankroll — approaching cap",
-            )
-        elif loss_pct > 0.10:
-            _add(
-                "positions",
-                "daily_pnl",
-                "WARN",
-                f"${daily_pnl:.0f}",
-                f"Daily loss {loss_pct:.0%} of bankroll",
-            )
-        else:
-            _add("positions", "daily_pnl", "PASS", f"${daily_pnl:.0f}")
+        pnl_status, pnl_value, pnl_detail = _daily_pnl_health_check(daily_pnl, bankroll)
+        _add("positions", "daily_pnl", pnl_status, pnl_value, pnl_detail)
 
         # 4d. WU data freshness
         wu_latest = get_wu_latest_date()
@@ -2662,19 +2679,19 @@ async def live_health(mode: str = "live"):
             _add("money", "bankroll_floor", "PASS", f"${bankroll:.0f}")
 
         # 6b. Loss cap proximity
-        from v2.risk_gate import DAILY_LOSS_CAP_PCT
-
-        loss_cap = bankroll * DAILY_LOSS_CAP_PCT
-        if daily_pnl < 0 and abs(daily_pnl) > loss_cap * 0.8:
-            _add(
-                "money",
-                "loss_cap_proximity",
-                "WARN",
-                f"${daily_pnl:.0f} / -${loss_cap:.0f}",
-                "Within 20% of daily loss cap",
-            )
-        else:
-            _add("money", "loss_cap_proximity", "PASS", f"${daily_pnl:.0f} / -${loss_cap:.0f}")
+        loss_cap_state = _loss_cap_dashboard_values(daily_pnl, bankroll)
+        if loss_cap_state["daily_loss_cap_enabled"]:
+            loss_cap = loss_cap_state["loss_cap"]
+            if daily_pnl < 0 and abs(daily_pnl) > loss_cap * 0.8:
+                _add(
+                    "money",
+                    "loss_cap_proximity",
+                    "WARN",
+                    f"${daily_pnl:.0f} / -${loss_cap:.0f}",
+                    "Within 20% of daily loss cap",
+                )
+            else:
+                _add("money", "loss_cap_proximity", "PASS", f"${daily_pnl:.0f} / -${loss_cap:.0f}")
 
         # 6c. Cumulative P&L (mode-specific)
         cum_pnl = conn.execute(

@@ -24,9 +24,10 @@ log = logging.getLogger(__name__)
 
 # ── Config ────────────────────────────────────────────────────
 
-DAILY_LOSS_CAP_PCT = 0.20  # Max daily loss as fraction of bankroll (20%)
-# Usage: loss_cap = -(effective_bankroll() × DAILY_LOSS_CAP_PCT)
-# e.g., $1K bankroll → -$200 cap, $5K → -$1,000 cap
+DAILY_LOSS_CAP_ENABLED = False
+DAILY_LOSS_CAP_PCT = 0.20  # Kept for future redesign; currently not enforced.
+# When enabled: loss_cap = -(effective_bankroll() × DAILY_LOSS_CAP_PCT)
+# e.g., $1K bankroll → -$200 cap, $5K → -$1,000 cap.
 MAX_OPEN_POSITIONS = (
     350  # Absolute max open positions (across all cities) — blocks new orders if hit
 )
@@ -79,12 +80,20 @@ def _reset_fail_open():
 def check_daily_loss(db_path: str = None, mode: str = "dry") -> tuple[bool, str]:
     """Check if today's realized P&L exceeds loss cap.
 
-    Loss cap scales with effective bankroll: 20% (e.g., $1K → -$200).
+    Disabled for live data collection. The old cap mixed realized P&L with
+    noisy same-day open MTM and blocked orders before enough clean data existed.
+    Keep this function callable so the risk gate interface stays stable.
+
+    When re-enabled, loss cap scales with effective bankroll: 20%
+    (e.g., $1K → -$200).
     Scoped to mode so dry and live loss caps are independent.
 
     Uses explicit market-tier connection for snapshot price lookups
     (no ATTACH dependency).
     """
+    if not DAILY_LOSS_CAP_ENABLED:
+        return True, "daily_loss_cap_disabled"
+
     from v2.bankroll import effective_bankroll
     from v2.mtm import compute_unrealized, get_snapshot_price
 
@@ -191,6 +200,7 @@ def check_max_positions(db_path: str = None, mode: str = "dry") -> tuple[bool, s
         ).fetchone()
 
         count = row[0] if row else 0
+        _reset_fail_open()
         if count >= MAX_OPEN_POSITIONS:
             log.warning(
                 "RISK GATE: max positions reached (%d >= %d) — blocking new orders",

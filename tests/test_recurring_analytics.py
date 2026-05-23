@@ -15,14 +15,18 @@ from scripts.recurring_analytics import (
 
 
 def test_reports_catalog_contains_core_live_reviews():
-    names = {report.name for report in REPORTS}
+    reports = {report.name: report for report in REPORTS}
 
-    assert "d0_xgb_live_24h" in names
-    assert "d0_xgb_concentration_24h" in names
-    assert "d1_yes_lotto_live_24h" in names
-    assert "execution_validate_24h" in names
-    assert "wallet_intelligence_daily" in names
-    assert "xgb_ols_weekly" in names
+    assert "d0_xgb_live_24h" in reports
+    assert "d0_xgb_concentration_24h" in reports
+    assert "d1_yes_lotto_live_24h" in reports
+    assert "d1_yes_lotto_shadow_24h" in reports
+    assert reports["d1_yes_lotto_live_24h"].cadence == "event"
+    assert reports["d1_yes_lotto_shadow_24h"].cadence == "daily"
+    assert "--mode dry" in " ".join(reports["d1_yes_lotto_shadow_24h"].command)
+    assert "execution_validate_24h" in reports
+    assert "wallet_intelligence_daily" in reports
+    assert "xgb_ols_weekly" in reports
 
 
 def test_live_bankroll_order_state_report_registered():
@@ -32,6 +36,20 @@ def test_live_bankroll_order_state_report_registered():
     report = reports["live_bankroll_order_state"]
     assert report.cadence == "daily"
     assert "scripts.report_live_bankroll_state" in " ".join(report.command)
+
+
+def test_d1_yes_lotto_shadow_and_live_audit_paths_match_cadence(tmp_path):
+    reports = {report.name: report for report in REPORTS}
+
+    shadow = reports["d1_yes_lotto_shadow_24h"]
+    live_audit = reports["d1_yes_lotto_live_24h"]
+
+    assert timestamped_output_path(tmp_path, shadow, stamp="20260522_170000") == (
+        tmp_path / "daily" / "d1_yes_lotto_shadow_24h" / "20260522_170000.md"
+    )
+    assert timestamped_output_path(tmp_path, live_audit, stamp="20260522_170000") == (
+        tmp_path / "event" / "d1_yes_lotto_live_24h" / "20260522_170000.md"
+    )
 
 
 def test_reports_for_cadence_filters_exact_cadence():

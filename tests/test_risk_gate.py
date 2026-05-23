@@ -14,7 +14,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from v2.risk_gate import check_bid_ask_spread, check_daily_loss, ensemble_spread_sizing
+import v2.risk_gate as risk_gate
+from v2.risk_gate import RiskGate, check_bid_ask_spread, check_daily_loss, ensemble_spread_sizing
 
 
 class TestBidAskSpread:
@@ -169,28 +170,22 @@ def _make_daily_loss_db(tmp_path, *, yes_price=0.70, stale_ts=None):
 
 
 class TestDailyLoss:
-    """Daily loss cap check with explicit market-tier MtM pricing."""
+    """Daily loss cap is disabled while collecting clean live data."""
 
     @patch("v2.bankroll.effective_bankroll", return_value=1000.0)
-    def test_under_cap_passes(self, mock_bankroll, tmp_path):
-        """No realized loss + positive unrealized → passes."""
+    def test_disabled_cap_allows_under_cap_fixture(self, mock_bankroll, tmp_path):
         db_path = _make_daily_loss_db(tmp_path, yes_price=0.70)
-        # YES: (0.70×10)-5.0 = +2.0, NO: (0.40×10)-4.0 = 0.0 → total +2.0
+
         ok, reason = check_daily_loss(db_path=db_path, mode="dry")
+
         assert ok is True
-        assert reason == ""
+        assert reason == "daily_loss_cap_disabled"
 
     @patch("v2.bankroll.effective_bankroll", return_value=1000.0)
-    def test_loss_cap_triggers(self, mock_bankroll, tmp_path):
-        """Deep unrealized loss → blocks orders."""
-        # yes_price=0.01 → YES: (0.01×10)-5.0=-4.9, NO: (0.99×10)-4.0=+5.9
-        # Net = +1.0, not enough to trigger -$200 cap
-        # Need realized loss too — add a closed losing position
+    def test_disabled_cap_allows_even_when_old_cap_would_trigger(self, mock_bankroll, tmp_path):
         db_path = str(tmp_path / "test_loss.db")
         conn = sqlite3.connect(db_path)
         today = datetime.now().strftime("%Y-%m-%d")
-        snap_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
         conn.execute(
             """CREATE TABLE v2_positions (
                 id INTEGER PRIMARY KEY, order_id INTEGER, side TEXT,
@@ -202,32 +197,19 @@ class TestDailyLoss:
             "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, condition_id TEXT, clob_token_id TEXT)"
         )
         conn.execute(
-            """CREATE TABLE market_snapshots (
-                condition_id TEXT, clob_token_yes TEXT, clob_token_no TEXT,
-                yes_price REAL, fetch_ts TEXT
-            )"""
-        )
-        # Closed position with -$250 realized loss
-        conn.execute("INSERT INTO v2_orders VALUES (1, 'cond_c', 'tok_c')")
-        conn.execute(
             "INSERT INTO v2_positions VALUES (1, 1, 'YES', 10, 5.0, -250.0, 'closed', 'dry', ?, ?)",
             [f"{today} 09:00:00", f"{today} 08:00:00"],
-        )
-        conn.execute(
-            "INSERT INTO market_snapshots VALUES ('cond_c', 'tok_c', 'tok_cn', 0.50, ?)",
-            [snap_ts],
         )
         conn.commit()
         conn.close()
 
-        # Realized = -$250 + unrealized = $0 → -$250 < -$200 cap → blocks
         ok, reason = check_daily_loss(db_path=db_path, mode="dry")
-        assert ok is False
-        assert "daily_loss_cap" in reason
+
+        assert ok is True
+        assert reason == "daily_loss_cap_disabled"
 
     @patch("v2.bankroll.effective_bankroll", return_value=1000.0)
-    def test_no_snapshot_skips_unrealized(self, mock_bankroll, tmp_path):
-        """Missing snapshot → unrealized = 0, only realized counts."""
+    def test_disabled_cap_does_not_require_market_snapshots(self, mock_bankroll, tmp_path):
         db_path = str(tmp_path / "test_no_snap.db")
         conn = sqlite3.connect(db_path)
         today = datetime.now().strftime("%Y-%m-%d")
@@ -242,13 +224,6 @@ class TestDailyLoss:
         conn.execute(
             "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, condition_id TEXT, clob_token_id TEXT)"
         )
-        conn.execute(
-            """CREATE TABLE market_snapshots (
-                condition_id TEXT, clob_token_yes TEXT, clob_token_no TEXT,
-                yes_price REAL, fetch_ts TEXT
-            )"""
-        )
-        # Open position but NO snapshot → unrealized = 0
         conn.execute("INSERT INTO v2_orders VALUES (1, 'cond_x', 'tok_x')")
         conn.execute(
             "INSERT INTO v2_positions VALUES (1, 1, 'YES', 100, 50.0, NULL, 'open', 'dry', NULL, ?)",
@@ -258,66 +233,79 @@ class TestDailyLoss:
         conn.close()
 
         ok, reason = check_daily_loss(db_path=db_path, mode="dry")
-        assert ok is True  # 0 realized + 0 unrealized > -$200
+
+        assert ok is True
+        assert reason == "daily_loss_cap_disabled"
 
     @patch("v2.bankroll.effective_bankroll", return_value=1000.0)
-    def test_yes_and_no_math_correct(self, mock_bankroll, tmp_path):
-        """Verify YES/NO MtM formulas produce expected unrealized P&L."""
+    def test_disabled_cap_does_not_evaluate_yes_no_mtm(self, mock_bankroll, tmp_path):
         db_path = _make_daily_loss_db(tmp_path, yes_price=0.70)
-        # YES: (0.70×10) - 5.0 = +$2.00
-        # NO (cond_b, yes=0.60): ((1-0.60)×10) - 4.0 = 4.0 - 4.0 = $0.00
-        # Total unrealized = +$2.00, realized = $0 → passes
-        ok, _ = check_daily_loss(db_path=db_path, mode="dry")
+
+        ok, reason = check_daily_loss(db_path=db_path, mode="dry")
+
         assert ok is True
+        assert reason == "daily_loss_cap_disabled"
 
-    @patch("v2.bankroll.effective_bankroll", return_value=1000.0)
-    def test_stale_snapshot_warns(self, mock_bankroll, tmp_path, caplog):
-        """Snapshot >15min old → WARNING logged but still passes."""
-        import logging
+    def test_disabled_cap_does_not_reset_fail_open_counter(self):
+        risk_gate._fail_open_count = 4
 
-        stale = "2026-01-01T00:00:00Z"  # Very old
-        db_path = _make_daily_loss_db(tmp_path, stale_ts=stale)
-        with caplog.at_level(logging.WARNING, logger="v2.risk_gate"):
-            ok, _ = check_daily_loss(db_path=db_path, mode="dry")
+        ok, reason = check_daily_loss(mode="dry")
+
         assert ok is True
-        assert "snapshot price stale" in caplog.text
+        assert reason == "daily_loss_cap_disabled"
+        assert risk_gate._fail_open_count == 4
 
-    @patch("v2.bankroll.effective_bankroll", return_value=1000.0)
-    def test_market_conn_failure_degrades_to_realized_only(self, mock_bankroll, tmp_path, caplog):
-        """Market DB failure → realized-only check, not fail-open bypass.
+    def test_disabled_cap_does_not_mask_repeated_max_position_fail_open(self, tmp_path):
+        db_path = str(tmp_path / "empty.db")
+        sqlite3.connect(db_path).close()
+        risk_gate._fail_open_count = 0
 
-        With -$250 realized loss and $1K bankroll (cap = -$200), the cap
-        should still trigger even when MtM is unavailable.
-        """
-        import logging
+        for _ in range(6):
+            ok, reason = check_daily_loss(mode="dry")
+            assert ok is True
+            assert reason == "daily_loss_cap_disabled"
+            ok, reason = risk_gate.check_max_positions(db_path=db_path, mode="dry")
+            assert ok is True
+            assert reason == ""
 
-        db_path = str(tmp_path / "test_mkt_fail.db")
+        assert risk_gate._fail_open_count == 6
+
+    def test_successful_max_positions_read_resets_fail_open_counter(self, tmp_path):
+        db_path = str(tmp_path / "positions.db")
         conn = sqlite3.connect(db_path)
-        today = datetime.now().strftime("%Y-%m-%d")
-
-        conn.execute(
-            """CREATE TABLE v2_positions (
-                id INTEGER PRIMARY KEY, order_id INTEGER, side TEXT,
-                shares REAL, cost_basis REAL, pnl REAL,
-                status TEXT, mode TEXT, exit_ts TEXT, created_at TEXT
-            )"""
-        )
-        conn.execute(
-            "CREATE TABLE v2_orders (id INTEGER PRIMARY KEY, condition_id TEXT, clob_token_id TEXT)"
-        )
-        # NO market_snapshots table → market queries will fail
-        # Closed position with -$250 realized loss
-        conn.execute("INSERT INTO v2_orders VALUES (1, 'cond_c', 'tok_c')")
-        conn.execute(
-            "INSERT INTO v2_positions VALUES (1, 1, 'YES', 10, 5.0, -250.0, 'closed', 'dry', ?, ?)",
-            [f"{today} 09:00:00", f"{today} 08:00:00"],
-        )
+        conn.execute("CREATE TABLE v2_positions (status TEXT, mode TEXT)")
+        conn.execute("INSERT INTO v2_positions VALUES ('open', 'dry')")
         conn.commit()
         conn.close()
+        risk_gate._fail_open_count = 4
 
-        with caplog.at_level(logging.WARNING, logger="v2.risk_gate"):
-            ok, reason = check_daily_loss(db_path=db_path, mode="dry")
-        # Realized = -$250 < cap -$200 → BLOCKS (not fail-open)
-        assert ok is False
-        assert "daily_loss_cap" in reason
-        assert "market-tier MtM failed" in caplog.text
+        ok, reason = risk_gate.check_max_positions(db_path=db_path, mode="dry")
+
+        assert ok is True
+        assert reason == ""
+        assert risk_gate._fail_open_count == 0
+
+    def test_risk_gate_pipeline_does_not_count_daily_loss_reject_when_disabled(self, monkeypatch):
+        gate = RiskGate(mode="live")
+        monkeypatch.setattr(
+            "v2.risk_gate.check_daily_loss",
+            lambda mode="live": (True, "daily_loss_cap_disabled"),
+        )
+        monkeypatch.setattr("v2.risk_gate.check_max_positions", lambda mode="live": (True, ""))
+        monkeypatch.setattr(
+            "v2.risk_gate.check_bid_ask_spread",
+            lambda bid, ask, entry_price: (True, "", 1.0),
+        )
+        monkeypatch.setattr("v2.risk_gate.check_stale_data", lambda data_ts: (True, ""))
+
+        ok, reason, multiplier = gate.check(
+            signal={"city": "NYC", "price": 0.10},
+            bid=0.09,
+            ask=0.11,
+            data_ts="2026-05-22T12:00:00+00:00",
+        )
+
+        assert ok is True
+        assert reason == ""
+        assert multiplier == 1.0
+        assert gate._cycle_stats["daily_loss_cap"] == 0

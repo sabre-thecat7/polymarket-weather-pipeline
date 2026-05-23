@@ -1,6 +1,6 @@
 # Current TODO
 
-> Last updated: 2026-05-14
+> Last updated: 2026-05-22
 > Scope: current operating queue only. Historical wave backlog was moved to `docs/archive/TODO_LEGACY_2026-04-23.md`.
 > Runtime impact: none.
 
@@ -46,6 +46,7 @@
 | 7 | Finish CLOB V2 cutover sign-off | Focused tests, V2 validators, post-restart health, manual BUY/cancel proof, scoped BUY proof, tracked SELL proof, and monitoring/runbook updates are complete | Done; monitor in `docs/STORIES.md` |
 | 8 | Freeze V2 contract for V3 Phase 0 | Live product, data sources, DBs, Redis keys, OMS boundaries, and evidence artifacts are listed | Done; freeze doc and snapshot committed: `reports/v3_contract_snapshot_20260430_055713.json`. |
 | 9 | Start V3 Phase 1 | `weather_quant/` package skeleton, core types, ids, time/temp utilities, and no-side-effect import smoke | Stories planned in `docs/STORIES.md`; implementation plan ready in `docs/superpowers/plans/2026-04-30-v3-phase1-skeleton-core-types.md`. |
+| 10 | Design replacement drawdown/exposure control after clean live data matures | Enough clean D0/D1/D2 live samples exist to evaluate drawdown, source, side, city, and concentration behavior | Old V2 daily-loss cap is disabled for data collection; do not re-enable it unchanged. Use recurring analytics to design a better control. |
 
 ---
 
@@ -59,8 +60,8 @@ Primary recurring analytics commands and report locations now live in `docs/RECU
 | Daily | V2 ops health bundle: health, post-reset gate after any restart, collector freshness, CLOB/live reconcile, wallet drift, and TP SELL chain | `docs/POST_RESTART_RUNBOOK.md`, `python -m scripts.validate_v2_execution --hours 24`, `python -m scripts.reconcile_live --fills` |
 | Daily and after restart | Canonical operator command bundle for `/health`, `/validate`, `/edge-analysis`, `/post-reset`, and `/new-market` | `docs/OPS_COMMANDS.md`; use its `What | Why | How` summary format and prefer May 21 or May 22 for clean D0 XGB PF review |
 | Daily | Live PF and policy telemetry: PF, dry/live gap, reject reasons, same-key cap pressure, TP chain, XGB capped-live counts, and XGB D0/D1/D2 shadow coverage | `scripts.validate_v2_execution`, dashboard ops panels, `scripts.monitor_d1_d2_no_live` |
-| Daily for first 7 live days, then weekly if stable | D1 YES lotto sleeve review: review PF/PnL, OLS vs XGB, overlap/disagreement, fill/cancel/repost, stale cancels, duplicate-key rejects, cap usage, and city/source concentration | `python -m scripts.report_d1_yes_lotto_metrics --trading-db-path data/trading.db --mode live --hours 24 --output reports/d1_yes_lotto_metrics_latest.md` |
-| Daily | D1 YES lotto balanced fill review: attempts, ACKs, fills, cross fills, passive fills, cancelled-unfilled, avg cancel age, terminal reasons, OLS/XGB split, city split, PF/PnL | `python -m scripts.report_d1_yes_lotto_metrics --mode live --hours 24`; dashboard D1 YES lotto panel |
+| Daily for first 7 shadow days, then weekly if stable | D1 YES lotto shadow sleeve review: review dry/shadow PF/PnL, OLS vs XGB, overlap/disagreement, simulated fill/cancel behavior, duplicate-key rejects, cap usage, and city/source concentration | `uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_shadow_24h` |
+| On demand | D1 YES lotto paused-live audit: confirm no unexpected live D1 YES BUYs, inspect legacy fills/cancels, and verify working live orders are not reposted | `uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_live_24h`; dashboard D1 YES lotto panel |
 | Every 30 minutes during D0 XGB rollout, daily after stable | D0 XGB live order-health: hash-only working rows, sent-without-CLOB rows, DB rows with CLOB IDs, ghost-blocked duplicates/opposing rejects, deterministic CLOB rejects, hard 5-share floor misses, and post-restart fills | `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 2`; red if `sent_without_clob_id_count > 0` for two checks, `ghost_blocked_duplicate_count > 0`, `ghost_blocked_opposing_count > 0`, `below_min_shares_count > 0`, `accepted_below_min_share_count > 0`, or `db_clob_id_working_count == 0` while new D0 XGB signals are firing |
 | Daily for first 7 live days, then weekly if stable | D0 XGB running-max review: exact-D0 violations, PF, ROI/PnL, order/fill/reject/cancel/working counts, side split, price tier, edge bucket, city, source freshness, execution stage, lineage gaps, model variant counts, configured min-share floor, and confirmed-vs-hash-only working health | `/api/d0-xgb-running-max-metrics?mode=live&hours=24`; `uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24`; green requires `below_min_shares_count == 0` and `accepted_below_min_share_count == 0` |
 | Daily during D0 XGB rollout, then after exchange/schema incidents | D0 XGB ghost-order reconciliation: hash-only working rows, missing CLOB orders, recovered CLOB ids, and rows marked terminal | Dry-run first: `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --limit 20`; apply only after review in bounded batches: `uv run python -m scripts.reconcile_d0_xgb_ghost_orders --apply --limit 20` |

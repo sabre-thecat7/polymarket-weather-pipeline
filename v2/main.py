@@ -253,6 +253,55 @@ async def _reconcile_clob_on_startup(exchange):
                     )
                 return False
 
+        def _existing_cumulative_fill(order_id: int) -> float:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(COALESCE(cumulative_filled, shares_filled, 0)), 0) "
+                "FROM v2_fills WHERE order_id = ?",
+                [order_id],
+            ).fetchone()
+            return float((row[0] if row else 0) or 0)
+
+        def _persist_clob_stale_cancel_if_safe(
+            order_id: int,
+            reason: str,
+            baseline_cumulative: float,
+        ) -> bool:
+            """Persist CLOB cancel only if no fill was recorded during cancel."""
+            try:
+                now = datetime.now(timezone.utc).isoformat()
+                cursor = conn.execute(
+                    """
+                    UPDATE v2_orders
+                    SET status = 'cancelled', updated_at = ?
+                    WHERE id = ?
+                      AND status IN ('new', 'sent', 'acked', 'partial')
+                      AND (
+                          SELECT COALESCE(MAX(COALESCE(cumulative_filled, shares_filled, 0)), 0)
+                          FROM v2_fills
+                          WHERE order_id = ?
+                      ) <= ?
+                    """,
+                    [now, order_id, order_id, baseline_cumulative + 1e-6],
+                )
+                conn.commit()
+                if cursor.rowcount == 1:
+                    log.info("Startup reconcile: order %d cancelled (%s)", order_id, reason)
+                    return True
+
+                log.warning(
+                    "Startup reconcile: order %d cancel not persisted (%s) because status or fills changed",
+                    order_id,
+                    reason,
+                )
+                return False
+            except Exception:
+                log.exception(
+                    "Startup reconcile: failed to persist safe stale cancel for order %d (%s)",
+                    order_id,
+                    reason,
+                )
+                return False
+
         open_orders_error = False
         normalized_open_orders = []
         try:
@@ -381,27 +430,28 @@ async def _reconcile_clob_on_startup(exchange):
                     # The order may have landed despite the process dying before ACK.
                     if order_hash:
                         if hash_recovery_disabled:
-                            if _persist_stale_cancel(
-                                order_id, "hash_recovery_disabled", order_hash
-                            ):
-                                cancelled_stale += 1
+                            log.warning(
+                                "Startup reconcile: hash recovery disabled for order %d hash=%s — leaving sent",
+                                order_id,
+                                order_hash[:16],
+                            )
                             continue
                         try:
                             prefetched_status = await exchange.get_order(order_hash)
                         except Exception:
                             log.exception(
-                                "Startup reconcile: hash lookup failed for order %d hash=%s — cancelling",
+                                "Startup reconcile: hash lookup failed for order %d hash=%s — leaving sent",
                                 order_id,
                                 order_hash[:16] if order_hash else "?",
                             )
-                            if _persist_stale_cancel(order_id, "hash_lookup_exception", order_hash):
-                                cancelled_stale += 1
                             continue
 
                         if not prefetched_status:
-                            # Hash not found on CLOB — order never landed. Cancel as stale.
-                            if _persist_stale_cancel(order_id, "hash_not_found", order_hash):
-                                cancelled_stale += 1
+                            log.warning(
+                                "Startup reconcile: hash not found for order %d hash=%s — leaving sent for guarded recovery",
+                                order_id,
+                                order_hash[:16],
+                            )
                             continue
 
                         # Hash found on CLOB — backfill clob_order_id and continue
@@ -457,30 +507,33 @@ async def _reconcile_clob_on_startup(exchange):
                         )
                         continue
 
-                    existing_cumulative = conn.execute(
-                        "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
-                        [order_id],
-                    ).fetchone()[0]
+                    existing_cumulative = _existing_cumulative_fill(order_id)
                     order_shares = float(row[8]) if row[8] else 0.0
-                    target_status = (
-                        "filled"
-                        if order_shares > 0
-                        and float(existing_cumulative or 0) >= order_shares - 1e-6
-                        else "cancelled"
-                    )
-                    conn.execute(
-                        "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
-                        [target_status, datetime.now(timezone.utc).isoformat(), order_id],
-                    )
-                    conn.commit()
-                    offbook_finalized += 1
-                    log.warning(
-                        "Startup reconcile: order %d is off-book on CLOB snapshot -> %s (recorded_fill=%.2f / %.2f)",
-                        order_id,
-                        target_status,
-                        float(existing_cumulative or 0),
-                        order_shares,
-                    )
+                    if order_shares > 0 and float(existing_cumulative or 0) >= order_shares - 1e-6:
+                        conn.execute(
+                            "UPDATE v2_orders SET status = 'filled', updated_at = ? WHERE id = ?",
+                            [datetime.now(timezone.utc).isoformat(), order_id],
+                        )
+                        conn.commit()
+                        offbook_finalized += 1
+                        log.warning(
+                            "Startup reconcile: order %d is off-book on CLOB snapshot -> filled (recorded_fill=%.2f / %.2f)",
+                            order_id,
+                            float(existing_cumulative or 0),
+                            order_shares,
+                        )
+                    else:
+                        log.warning(
+                            "Startup reconcile: order %d get_order empty and absent from open-order snapshot, but no terminal proof — leaving %s (recorded_fill=%.2f / %.2f)",
+                            order_id,
+                            row[14],
+                            float(existing_cumulative or 0),
+                            order_shares,
+                        )
+                        log.warning(
+                            "Startup reconcile: order %d needs later reconcile or manual audit",
+                            order_id,
+                        )
                     continue
 
                 size_matched = float(status.get("size_matched", 0))
@@ -626,6 +679,7 @@ async def _reconcile_clob_on_startup(exchange):
                             fills_found += 1
                 else:
                     # Not filled — cancel the stale CLOB order
+                    baseline_cumulative = _existing_cumulative_fill(order_id)
                     cancelled = await exchange.cancel_order(clob_oid)
                     if not cancelled:
                         log.error(
@@ -634,12 +688,65 @@ async def _reconcile_clob_on_startup(exchange):
                             order_id,
                         )
                         continue
-                    conn.execute(
-                        "UPDATE v2_orders SET status = 'cancelled', updated_at = ? WHERE id = ?",
-                        [datetime.now(timezone.utc).isoformat(), order_id],
+
+                    try:
+                        post_cancel_status = await exchange.get_order(clob_oid)
+                    except Exception:
+                        log.exception(
+                            "Startup reconcile: failed to verify post-cancel CLOB order %s for DB order %d — leaving status unchanged",
+                            clob_oid,
+                            order_id,
+                        )
+                        continue
+
+                    if not post_cancel_status:
+                        log.error(
+                            "Startup reconcile: post-cancel CLOB status unavailable for order %s DB order %d — leaving status unchanged",
+                            clob_oid,
+                            order_id,
+                        )
+                        continue
+
+                    post_cancel_matched = _coerce_float(post_cancel_status.get("size_matched"))
+                    if post_cancel_matched is None:
+                        log.warning(
+                            "Startup reconcile: order %d stale cancel missing matched-size proof — leaving status unchanged",
+                            order_id,
+                        )
+                        continue
+                    if post_cancel_matched > baseline_cumulative + 1e-6:
+                        log.warning(
+                            "Startup reconcile: order %d gained fill during stale cancel (%.2f -> %.2f) — leaving status unchanged for fill recovery",
+                            order_id,
+                            baseline_cumulative,
+                            post_cancel_matched,
+                        )
+                        continue
+
+                    post_cancel_state = (
+                        str(
+                            post_cancel_status.get("status")
+                            or post_cancel_status.get("order_status")
+                            or post_cancel_status.get("state")
+                            or ""
+                        )
+                        .strip()
+                        .upper()
                     )
-                    cancelled_stale += 1
-                    conn.commit()  # Per-order commit
+                    if post_cancel_state not in {"CANCELED", "CANCELLED", "CANCELLED_BY_USER"}:
+                        log.warning(
+                            "Startup reconcile: order %d stale cancel not terminal on CLOB (status=%s) — leaving DB status unchanged",
+                            order_id,
+                            post_cancel_state or "unknown",
+                        )
+                        continue
+
+                    if _persist_clob_stale_cancel_if_safe(
+                        order_id,
+                        f"clob_post_cancel_{post_cancel_state.lower()}",
+                        baseline_cumulative,
+                    ):
+                        cancelled_stale += 1
 
             except Exception:
                 log.exception("Startup reconcile: error checking order %d", order_id)
