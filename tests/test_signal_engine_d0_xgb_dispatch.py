@@ -106,10 +106,10 @@ def test_d0_observation_metadata_maps_source_and_age(monkeypatch):
 
     metadata = _run(engine._d0_observation_metadata("NYC"))
 
-    assert metadata == {
-        "observed_max_source": "iem_asos",
-        "observed_max_age_min": pytest.approx(15.0),
-    }
+    assert metadata["observed_max_source"] == "iem_asos"
+    assert metadata["observed_max_age_min"] == pytest.approx(15.0)
+    assert metadata["observed_running_max"] is None
+    assert metadata["observed_market_local_date"] is None
 
 
 def test_unknown_observation_source_stays_blocked(monkeypatch):
@@ -399,7 +399,7 @@ def test_redis_obs_hydration_tracks_source_from_running_max_row(monkeypatch):
         "INSERT INTO station_obs_hourly VALUES (?, ?, ?, ?, ?)",
         [
             ("KLGA", "2026-05-13T15:45:00+00:00", 60.0, None, "nws"),
-            ("KLGA", "2026-05-13T14:00:00+00:00", 61.0, None, "iem"),
+            ("KLGA", "2026-05-13T15:00:00+00:00", 61.0, None, "iem"),
         ],
     )
     conn.commit()
@@ -416,11 +416,149 @@ def test_redis_obs_hydration_tracks_source_from_running_max_row(monkeypatch):
     assert redis_client._hydrate_obs(redis, conn) == 1
     data = redis.mappings["pm:obs:NYC"]
 
-    assert data["latest_time"] == "2026-05-13T14:00:00+00:00"
+    assert data["latest_time"] == "2026-05-13T15:00:00+00:00"
     assert data["latest_source"] == "iem_asos"
     assert data["max_so_far"] == "61.0"
     assert data["observed_max_source"] == "iem_asos"
     assert data["observed_market_local_date"] == "2026-05-13"
+
+
+def test_redis_obs_hydration_uses_fresh_metar_over_stale_iem(monkeypatch):
+    import v2.redis_client as redis_client
+
+    fixed_now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+        @classmethod
+        def strptime(cls, value, fmt):
+            return datetime.strptime(value, fmt)
+
+    class Redis:
+        def __init__(self):
+            self.mappings = {}
+
+        def hset(self, key, mapping):
+            self.mappings[key] = dict(mapping)
+
+        def hdel(self, key, field):
+            self.mappings.setdefault(key, {}).pop(field, None)
+
+        def expire(self, key, ttl):
+            return True
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE station_daily (station TEXT, date TEXT, max_temp_f REAL, max_temp_c REAL)"
+    )
+    conn.execute(
+        "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO station_obs_hourly VALUES (?, ?, ?, ?, ?)",
+        [
+            ("KLGA", "2026-05-13T14:00:00+00:00", 75.0, None, "iem"),
+            ("KLGA", "2026-05-13T15:45:00+00:00", 70.0, None, "metar"),
+        ],
+    )
+    conn.commit()
+    redis = Redis()
+
+    monkeypatch.setattr(redis_client, "datetime", FixedDateTime)
+    monkeypatch.setattr(
+        redis_client.config,
+        "CITIES",
+        {"NYC": {"primary_station": "KLGA", "tz": "America/New_York"}},
+    )
+    monkeypatch.setattr(redis_client.config, "is_celsius_city", lambda city: False)
+    monkeypatch.setattr(redis_client.v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+
+    assert redis_client._hydrate_obs(redis, conn) == 1
+    data = redis.mappings["pm:obs:NYC"]
+
+    assert data["latest_time"] == "2026-05-13T15:45:00+00:00"
+    assert data["latest_source"] == "metar"
+    assert data["max_so_far"] == "70.0"
+    assert data["observed_max_source"] == "metar"
+
+
+def test_redis_obs_hydration_uses_fresh_metar_over_daily_iem_without_timestamp(monkeypatch):
+    import v2.redis_client as redis_client
+
+    fixed_now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+        @classmethod
+        def strptime(cls, value, fmt):
+            return datetime.strptime(value, fmt)
+
+    class Redis:
+        def __init__(self):
+            self.mappings = {}
+
+        def hset(self, key, mapping):
+            self.mappings[key] = dict(mapping)
+
+        def hdel(self, key, field):
+            self.mappings.setdefault(key, {}).pop(field, None)
+
+        def expire(self, key, ttl):
+            return True
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE station_daily (station TEXT, date TEXT, max_temp_f REAL, max_temp_c REAL, source TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, temp_f REAL, temp_c REAL, source TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO station_daily VALUES (?, ?, ?, ?, ?)",
+        ("KLGA", "2026-05-13", 75.0, None, "iem"),
+    )
+    conn.execute(
+        "INSERT INTO station_obs_hourly VALUES (?, ?, ?, ?, ?)",
+        ("KLGA", "2026-05-13T15:45:00+00:00", 70.0, None, "metar"),
+    )
+    conn.commit()
+    redis = Redis()
+
+    monkeypatch.setattr(redis_client, "datetime", FixedDateTime)
+    monkeypatch.setattr(
+        redis_client.config,
+        "CITIES",
+        {"NYC": {"primary_station": "KLGA", "tz": "America/New_York"}},
+    )
+    monkeypatch.setattr(redis_client.config, "is_celsius_city", lambda city: False)
+    monkeypatch.setattr(redis_client.v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+
+    assert redis_client._hydrate_obs(redis, conn) == 1
+    data = redis.mappings["pm:obs:NYC"]
+
+    assert data["max_so_far"] == "70.0"
+    assert data["observed_max_source"] == "metar"
+    assert data["latest_source"] == "metar"
 
 
 def test_redis_obs_hydration_treats_zero_temp_as_valid_max(monkeypatch):
@@ -468,7 +606,7 @@ def test_redis_obs_hydration_treats_zero_temp_as_valid_max(monkeypatch):
         "INSERT INTO station_obs_hourly VALUES (?, ?, ?, ?, ?)",
         [
             ("EHAM", "2026-05-13T15:45:00+00:00", None, -1.0, "open_meteo"),
-            ("EHAM", "2026-05-13T14:00:00+00:00", None, 0.0, "metar"),
+            ("EHAM", "2026-05-13T15:00:00+00:00", None, 0.0, "metar"),
         ],
     )
     conn.commit()
@@ -689,7 +827,7 @@ def test_redis_obs_hydration_prefers_station_obs_over_proxy_daily(monkeypatch):
     assert data["latest_source"] == "metar"
 
 
-def test_redis_obs_hydration_does_not_borrow_freshness_for_daily_max(monkeypatch):
+def test_redis_obs_hydration_uses_fresh_hourly_proxy_over_daily_without_timestamp(monkeypatch):
     import v2.redis_client as redis_client
 
     fixed_now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
@@ -758,11 +896,11 @@ def test_redis_obs_hydration_does_not_borrow_freshness_for_daily_max(monkeypatch
     assert redis_client._hydrate_obs(redis, conn) == 1
     data = redis.mappings["pm:obs:NYC"]
 
-    assert data["max_so_far"] == "72.0"
-    assert data["observed_max_source"] == "iem_asos"
-    assert "latest_source" not in data
-    assert "latest_time" not in data
-    assert "latest_temp" not in data
+    assert data["max_so_far"] == "80.0"
+    assert data["observed_max_source"] == "open_meteo_proxy"
+    assert data["latest_source"] == "open_meteo_proxy"
+    assert data["latest_time"] == "2026-05-13T15:55:00+00:00"
+    assert data["latest_temp"] == "80.0"
 
 
 def test_redis_obs_hydration_uses_city_local_date_for_d0(monkeypatch):

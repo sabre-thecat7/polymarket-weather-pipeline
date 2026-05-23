@@ -47,6 +47,7 @@ from models.signals import (
     tier_cap,
 )
 from v2 import config as v2cfg
+from v2.observation_sources import normalize_observation_source
 
 log = logging.getLogger(__name__)
 
@@ -206,7 +207,11 @@ CREATE TABLE IF NOT EXISTS v2_signals (
     xgb_q90 REAL,
     model_version_id TEXT,
     calibration_version_id TEXT,
-    lineage_lookup_status TEXT
+    lineage_lookup_status TEXT,
+    observed_running_max REAL,
+    observed_max_source TEXT,
+    observed_max_age_min REAL,
+    observed_market_local_date TEXT
 )
 """
 
@@ -257,6 +262,10 @@ _MIGRATE_V2_SIGNALS = [
     "ALTER TABLE v2_signals ADD COLUMN model_version_id TEXT",
     "ALTER TABLE v2_signals ADD COLUMN calibration_version_id TEXT",
     "ALTER TABLE v2_signals ADD COLUMN lineage_lookup_status TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN observed_running_max REAL",
+    "ALTER TABLE v2_signals ADD COLUMN observed_max_source TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN observed_max_age_min REAL",
+    "ALTER TABLE v2_signals ADD COLUMN observed_market_local_date TEXT",
 ]
 
 # Peak hour for hours_to_peak computation (match V1: config.DEFAULT_PEAK_HOUR_LOCAL)
@@ -498,16 +507,7 @@ class SignalEngine:
 
     @classmethod
     def _normalize_obs_source(cls, source: str | None) -> str | None:
-        normalized = str(source or "").strip().lower()
-        if normalized in {"wu_intraday", "metar", "iem_asos", "nws_latest", "open_meteo_proxy"}:
-            return normalized
-        if normalized in {"iem", "asos"}:
-            return "iem_asos"
-        if normalized in {"nws"}:
-            return "nws_latest"
-        if normalized in {"current", "open_meteo"}:
-            return "open_meteo_proxy"
-        return None
+        return normalize_observation_source(source)
 
     async def _d0_observation_metadata(
         self,
@@ -519,7 +519,12 @@ class SignalEngine:
             obs_key = v2cfg.KEY_OBS.format(city=city)
             obs_data = await self.redis.hgetall(obs_key)
         if not obs_data:
-            return {"observed_max_source": None, "observed_max_age_min": None}
+            return {
+                "observed_running_max": None,
+                "observed_max_source": None,
+                "observed_max_age_min": None,
+                "observed_market_local_date": None,
+            }
 
         def _get(*keys):
             for key in keys:
@@ -533,10 +538,20 @@ class SignalEngine:
         raw_source = _get("observed_max_source")
         latest_time = _get("latest_time", "last_obs_utc")
         recorded_local_date = _get("observed_market_local_date")
+        observed_running_max = _get("observed_running_max", "max_so_far")
+        try:
+            observed_running_max = float(observed_running_max)
+        except (TypeError, ValueError):
+            observed_running_max = None
         latest_source = self._normalize_obs_source(_get("latest_source"))
         source = self._normalize_obs_source(raw_source)
         if latest_time and (not source or latest_source != source):
-            return {"observed_max_source": None, "observed_max_age_min": None}
+            return {
+                "observed_running_max": observed_running_max,
+                "observed_max_source": None,
+                "observed_max_age_min": None,
+                "observed_market_local_date": recorded_local_date,
+            }
 
         age_min = None
         obs_dt = None
@@ -557,14 +572,29 @@ class SignalEngine:
                 age_min = None
                 obs_dt = None
         if target_date and recorded_local_date and str(recorded_local_date) != target_date:
-            return {"observed_max_source": None, "observed_max_age_min": age_min}
+            return {
+                "observed_running_max": observed_running_max,
+                "observed_max_source": None,
+                "observed_max_age_min": age_min,
+                "observed_market_local_date": recorded_local_date,
+            }
         if target_date and obs_dt is not None:
             local_obs_date = (
                 obs_dt.astimezone(ZoneInfo(config.CITIES[city]["tz"])).date().isoformat()
             )
             if local_obs_date != target_date:
-                return {"observed_max_source": None, "observed_max_age_min": age_min}
-        return {"observed_max_source": source, "observed_max_age_min": age_min}
+                return {
+                    "observed_running_max": observed_running_max,
+                    "observed_max_source": None,
+                    "observed_max_age_min": age_min,
+                    "observed_market_local_date": recorded_local_date,
+                }
+        return {
+            "observed_running_max": observed_running_max,
+            "observed_max_source": source,
+            "observed_max_age_min": age_min,
+            "observed_market_local_date": recorded_local_date,
+        }
 
     @staticmethod
     def _live_oms_candidate_key(
@@ -1628,6 +1658,11 @@ class SignalEngine:
         from v2.bankroll import effective_bankroll
 
         bankroll = effective_bankroll(mode=self.oms.mode if self.oms else None)
+        d0_obs_metadata = (
+            await self._d0_observation_metadata(city, target_date=target_date)
+            if d0_xgb_target_today
+            else {}
+        )
         await self._log_shadow_signals(
             city,
             target_date,
@@ -1640,6 +1675,7 @@ class SignalEngine:
             local_hour=local_hour,
             hours_to_peak=hours_to_peak,
             local_lead=local_lead,
+            obs_metadata=d0_obs_metadata,
         )
 
         if primary_suppressed_reason:
@@ -2471,6 +2507,18 @@ class SignalEngine:
 
         if signals:
             self._cycle_metrics["signals_generated"] += len(signals)
+            if d0_obs_metadata:
+                for signal in signals:
+                    if signal.get("observed_running_max") is None:
+                        signal["observed_running_max"] = d0_obs_metadata.get("observed_running_max")
+                    if signal.get("observed_max_source") is None:
+                        signal["observed_max_source"] = d0_obs_metadata.get("observed_max_source")
+                    if signal.get("observed_max_age_min") is None:
+                        signal["observed_max_age_min"] = d0_obs_metadata.get("observed_max_age_min")
+                    if signal.get("observed_market_local_date") is None:
+                        signal["observed_market_local_date"] = d0_obs_metadata.get(
+                            "observed_market_local_date"
+                        )
             # P2: Record emitted signals for dedup
             for s in signals:
                 dedup_key = f"{city}:{target_date}:{s['bucket']}:{s['side']}"
@@ -2523,11 +2571,6 @@ class SignalEngine:
                 and v2cfg.V2_LIVE_CITIES
                 and city not in v2cfg.V2_LIVE_CITIES
                 and not is_d0_xgb_live_cycle
-            )
-            d0_obs_metadata = (
-                await self._d0_observation_metadata(city, target_date=target_date)
-                if is_d0_xgb_live_cycle
-                else {}
             )
             if self.oms is not None and not is_killed and not _d2_shadow and not _skip_live:
                 # Look up token IDs from Redis (fast) with SQLite fallback
@@ -2673,8 +2716,10 @@ class SignalEngine:
         local_hour: int | None = None,
         hours_to_peak: float | None = None,
         local_lead: int | None = None,
+        obs_metadata: dict | None = None,
     ) -> None:
         """Log registered shadow model signals independent of primary/live gates."""
+        obs_metadata = obs_metadata or {}
         for shadow_cfg, shadow_prediction in shadow_results:
             shadow_sigs = []
             for bucket in buckets:
@@ -2709,6 +2754,12 @@ class SignalEngine:
                         "edge": round(shadow_edge, 4),
                         "kelly": round(shadow_kelly, 4),
                         "size_usd": round(shadow_size, 2),
+                        "observed_running_max": obs_metadata.get("observed_running_max"),
+                        "observed_max_source": obs_metadata.get("observed_max_source"),
+                        "observed_max_age_min": obs_metadata.get("observed_max_age_min"),
+                        "observed_market_local_date": obs_metadata.get(
+                            "observed_market_local_date"
+                        ),
                     }
                 )
             shadow_sigs.sort(key=lambda signal: abs(signal["edge"]), reverse=True)
@@ -3239,6 +3290,10 @@ class SignalEngine:
                 xgb_q50,
                 xgb_q90,
                 sigma_mult,
+                s.get("observed_running_max"),
+                s.get("observed_max_source"),
+                s.get("observed_max_age_min"),
+                s.get("observed_market_local_date"),
             )
             for s in signals
         ]
@@ -3279,8 +3334,10 @@ class SignalEngine:
                         "local_hour, hours_to_peak, local_lead, signal_source, variant, "
                         "conformal_width, cqr_adjustment, base_posterior_std, "
                         "xgb_q10, xgb_q50, xgb_q90, sigma_multiplier, "
+                        "observed_running_max, observed_max_source, observed_max_age_min, "
+                        "observed_market_local_date, "
                         "model_version_id, calibration_version_id, lineage_lookup_status) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         row
                         + (
                             lineage.model_version_id if lineage else None,

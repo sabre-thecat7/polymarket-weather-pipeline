@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
 from db_router import get_conn
 from v2 import config as v2cfg
+from v2.observation_sources import OBSERVATION_SOURCE_PRIORITY, normalize_observation_source
 
 log = logging.getLogger(__name__)
 
@@ -260,27 +261,11 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
     for station, city_name in station_to_city.items():
         is_celsius = config.is_celsius_city(city_name)
         city_tz = ZoneInfo(config.CITIES[city_name]["tz"])
-        local_today = datetime.now(timezone.utc).astimezone(city_tz).date().isoformat()
+        now_utc = datetime.now(timezone.utc)
+        local_today = now_utc.astimezone(city_tz).date().isoformat()
 
-        source_map = {
-            "iem": "iem_asos",
-            "asos": "iem_asos",
-            "nws": "nws_latest",
-            "nws_latest": "nws_latest",
-            "metar": "metar",
-            "current": "open_meteo_proxy",
-            "open_meteo": "open_meteo_proxy",
-            "open_meteo_proxy": "open_meteo_proxy",
-            "iem_asos": "iem_asos",
-            "wu_intraday": "wu_intraday",
-        }
-        source_rank = {
-            "wu_intraday": 0,
-            "metar": 1,
-            "iem_asos": 1,
-            "nws_latest": 1,
-            "open_meteo_proxy": 2,
-        }
+        source_rank = OBSERVATION_SOURCE_PRIORITY
+        max_fresh_age_min = v2cfg.V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN
 
         station_daily_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(station_daily)").fetchall()
@@ -301,12 +286,12 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
             WHERE station = ? AND obs_time >= ?
             ORDER BY obs_time DESC
             """,
-            [station, (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")],
+            [station, (now_utc - timedelta(days=2)).strftime("%Y-%m-%d")],
         ).fetchall()
 
         def _mapped_source(row) -> str | None:
-            raw_source = (row["source"] or "").strip().lower() if "source" in row.keys() else ""
-            return source_map.get(raw_source)
+            raw_source = row["source"] if "source" in row.keys() else None
+            return normalize_observation_source(raw_source)
 
         def _obs_dt(row) -> datetime | None:
             text = str(row["obs_time"] or "").strip()
@@ -333,6 +318,12 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
                 else:
                     parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.astimezone(timezone.utc)
+
+        def _is_fresh(obs_dt: datetime | None) -> bool:
+            if obs_dt is None:
+                return False
+            age_min = (now_utc - obs_dt).total_seconds() / 60.0
+            return -5.0 <= age_min <= max_fresh_age_min
 
         obs_pairs = []
         for row in obs_rows:
@@ -364,6 +355,7 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
         max_obs = None
         max_temp = None
         max_candidates = []
+        daily_candidates = []
         unranked_obs_candidates = []
         if obs_pairs:
             valid_obs = [pair for pair in obs_pairs if _native_temp(pair[0]) is not None]
@@ -372,7 +364,7 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
                     mapped_source = _mapped_source(pair[0])
                     temp = _native_temp(pair[0])
                     if mapped_source in source_rank:
-                        max_candidates.append((source_rank[mapped_source], temp, pair[0]))
+                        max_candidates.append((source_rank[mapped_source], temp, pair[0], pair[1]))
                     else:
                         unranked_obs_candidates.append((temp, pair[0]))
 
@@ -380,12 +372,47 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
             temp = _native_temp(daily)
             mapped_source = _mapped_source(daily)
             if temp is not None and mapped_source in source_rank:
-                max_candidates.append((source_rank[mapped_source], temp, daily))
+                daily_candidates.append((source_rank[mapped_source], temp, daily, None))
 
         if max_candidates:
-            best_rank = min(rank for rank, _temp, _row in max_candidates)
+            source_groups: dict[str, list[tuple[int, float, sqlite3.Row, datetime | None]]] = {}
+            for rank, temp, row, obs_dt in max_candidates:
+                mapped_source = _mapped_source(row)
+                if mapped_source is None:
+                    continue
+                source_groups.setdefault(mapped_source, []).append((rank, temp, row, obs_dt))
+
+            fresh_sources = [
+                source
+                for source, candidates in source_groups.items()
+                if _is_fresh(
+                    max(
+                        (obs_dt for _rank, _temp, _row, obs_dt in candidates if obs_dt),
+                        default=None,
+                    )
+                )
+            ]
+            candidate_sources = fresh_sources or list(source_groups)
+            source_candidates = [
+                candidate for source in candidate_sources for candidate in source_groups[source]
+            ]
+            if fresh_sources:
+                source_candidates = [
+                    candidate
+                    for candidate in daily_candidates
+                    if _mapped_source(candidate[2]) in fresh_sources
+                ] + source_candidates
+            else:
+                source_candidates = daily_candidates + source_candidates
+            best_rank = min(rank for rank, _temp, _row, _obs_dt in source_candidates)
             best_candidates = [
-                (temp, row) for rank, temp, row in max_candidates if rank == best_rank
+                (temp, row) for rank, temp, row, _obs_dt in source_candidates if rank == best_rank
+            ]
+            max_temp, max_obs = max(best_candidates, key=lambda candidate: candidate[0])
+        elif daily_candidates:
+            best_rank = min(rank for rank, _temp, _row, _obs_dt in daily_candidates)
+            best_candidates = [
+                (temp, row) for rank, temp, row, _obs_dt in daily_candidates if rank == best_rank
             ]
             max_temp, max_obs = max(best_candidates, key=lambda candidate: candidate[0])
         elif unranked_obs_candidates:

@@ -16,7 +16,8 @@ Use concise summaries in this format:
 | D1 YES lotto | Shadow-only; live BUYs paused by `V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED=False` | Review dry/shadow signals with `d1_yes_lotto_shadow_24h`; use live audit only on demand |
 | Recurring analytics clean window | May 20 contains rollout and min-share fix residue | Prefer May 21 or May 22 for cleaner D0 XGB PF review |
 | Minimum CLOB size | Live D0 XGB BUYs must submit at least 5 shares | Check `shares` and `posted_shares`, not only `size_usd / signal_price` |
-| Observation quality | Open-Meteo is a proxy source for D0 running max | Downgrade or block when source freshness/confidence is poor |
+| Observation quality | Source alignment to WU settlement must be measured separately from trading PF | Use `d0_observation_source_quality_daily`; keep Open-Meteo as proxy-sized unless source evidence improves |
+| D0 source naming | NWS latest is not WU; WU daily is settlement | Keep `nws_latest`, `metar`, `iem_asos`, `wu_intraday`, and `open_meteo_proxy` separate in reports |
 | V2 daily loss cap | Disabled while collecting clean live data | Dashboard `loss_cap_pct` should be `0.0`; review actual losses through PnL, PF, source, side, city, and concentration analytics |
 
 ## /health
@@ -71,9 +72,13 @@ Run:
 ```bash
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_concentration_24h
+uv run python -m scripts.run_recurring_analytics --name d0_xgb_timestamp_alignment_daily
+uv run python -m scripts.run_recurring_analytics --name d0_observation_source_quality_daily
 uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_shadow_24h
 uv run python -m scripts.run_recurring_analytics --name xgb_ols_weekly
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
+uv run python -m scripts.report_d0_xgb_timestamp_alignment --days 60 --format md
+uv run python -m scripts.report_d0_observation_source_quality --days 60 --format md
 uv run python -m scripts.agents.edge_analysis --json
 ```
 
@@ -89,12 +94,15 @@ Interpretation rules:
 |---|---|---|
 | D0 XGB live PF | This is the live D0 strategy being evaluated | Use `scripts.report_d0_xgb_running_max_metrics`, not legacy `order_log` alone |
 | D0 XGB concentration | Shows whether open losses are repeated city/side/date exposure or broad model failure | Use `scripts.report_d0_xgb_concentration`; it is analysis-only and must not be treated as a live guard until separately approved |
+| D0 XGB timestamp/source alignment | Shows whether live fills match the exact signal-time evidence or only the latest-key shadow looks good | Use `scripts.report_d0_xgb_timestamp_alignment`; compare `latest_key_shadow`, `linked_signal_time`, and `live_fill` |
+| D0 observation source quality | Shows whether NWS, METAR, IEM/ASOS, WU intraday, and Open-Meteo are aligned to WU settlement | Use `scripts.report_d0_observation_source_quality`; this is source reliability, not trading PF |
 | D1 YES shadow PF/PnL | Live D1 YES BUYs are paused, but dry/shadow signals still need measurement | Use `d1_yes_lotto_shadow_24h` for PF/PnL, source split, fill simulation, and city concentration |
 | D1 YES live audit | Live command is not the daily active sleeve | Run `d1_yes_lotto_live_24h` only on demand to confirm legacy fills/cancels and no unexpected live BUY activity |
 | Clean window | May 20 includes rollout residue | Prefer May 21 or May 22 before drawing PF conclusions |
 | Segment conclusions | Avoid overreacting to small samples | Require resolved-date and closed-position counts before kill/enable decisions |
 | Legacy edge script | Useful background, not current D0 XGB truth | Treat `scripts.agents.edge_analysis` as broad context unless updated to current live tables |
 | Side/source slices | PF can differ sharply by side and source | Split by YES/NO, edge bucket, city, tier, source, and observation freshness |
+| Source recommendation | IEM/ASOS and METAR currently look like better D0 running-max fallbacks than NWS latest | WU intraday is rank 0 only when fresh and actually wired; otherwise prefer IEM/ASOS, then METAR, then reduced-confidence NWS latest, then Open-Meteo proxy. Open-Meteo remains blocked for live D0 XGB by default |
 
 ## /post-reset
 

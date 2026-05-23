@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
+from v2 import config as v2cfg
 from v2.collectors.base import ParsedRecord
 from v2.collectors.station import AsyncStationCollector
 
@@ -318,6 +319,248 @@ class TestStationStoreRedis:
         assert mapping["latest_source"] == "metar"
 
     @pytest.mark.asyncio
+    async def test_store_redis_prefers_iem_over_higher_metar(self, monkeypatch):
+        """IEM/ASOS is preferred over METAR for D0 running max when both are present."""
+        fixed_now = datetime(2026, 5, 14, 20, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(return_value={})
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T19:00:00+00:00",
+                    "source": "iem",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": None},
+            ),
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T19:05:00+00:00",
+                    "source": "metar",
+                    "temp_f": 72.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        await collector.store_redis(redis, "NYC", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "70.0"
+        assert mapping["observed_max_source"] == "iem_asos"
+        assert mapping["latest_source"] == "iem_asos"
+
+    @pytest.mark.asyncio
+    async def test_store_redis_prefers_metar_over_higher_nws(self, monkeypatch):
+        """METAR is preferred over NWS latest for D0 running max when both are present."""
+        fixed_now = datetime(2026, 5, 14, 20, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(return_value={})
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T19:00:00+00:00",
+                    "source": "metar",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": None},
+            ),
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T19:05:00+00:00",
+                    "source": "nws",
+                    "temp_f": 75.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        await collector.store_redis(redis, "NYC", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "70.0"
+        assert mapping["observed_max_source"] == "metar"
+        assert mapping["latest_source"] == "metar"
+
+    @pytest.mark.asyncio
+    async def test_store_redis_uses_fresh_metar_over_stale_batch_iem(self, monkeypatch):
+        """A stale higher-priority batch source should not suppress fresh METAR."""
+        fixed_now = datetime(2026, 5, 14, 20, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(return_value={})
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T16:00:00+00:00",
+                    "source": "iem",
+                    "temp_f": 75.0,
+                },
+                meta={"temp_c": None},
+            ),
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T19:45:00+00:00",
+                    "source": "metar",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        await collector.store_redis(redis, "NYC", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "70.0"
+        assert mapping["observed_max_source"] == "metar"
+        assert mapping["latest_source"] == "metar"
+
+    @pytest.mark.asyncio
+    async def test_store_redis_uses_fresh_metar_over_stale_existing_iem(self, monkeypatch):
+        """A stale higher-priority source should not suppress a fresh lower-priority source."""
+        fixed_now = datetime(2026, 5, 14, 20, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(
+            return_value={
+                "max_so_far": "75.0",
+                "observed_max_source": "iem_asos",
+                "observed_market_local_date": "2026-05-14",
+                "latest_source": "iem_asos",
+                "latest_time": "2026-05-14T16:00:00+00:00",
+                "latest_temp": "75.0",
+            }
+        )
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T19:45:00+00:00",
+                    "source": "metar",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        await collector.store_redis(redis, "NYC", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "70.0"
+        assert mapping["observed_max_source"] == "metar"
+        assert mapping["latest_source"] == "metar"
+
+    @pytest.mark.asyncio
+    async def test_store_redis_uses_fresh_metar_when_existing_iem_has_no_latest_time(
+        self, monkeypatch
+    ):
+        """A no-timestamp existing higher-priority source cannot suppress fresh METAR."""
+        fixed_now = datetime(2026, 5, 14, 20, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(
+            return_value={
+                "max_so_far": "75.0",
+                "observed_max_source": "iem_asos",
+                "observed_market_local_date": "2026-05-14",
+            }
+        )
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T19:45:00+00:00",
+                    "source": "metar",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        await collector.store_redis(redis, "NYC", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["max_so_far"] == "70.0"
+        assert mapping["observed_max_source"] == "metar"
+        assert mapping["latest_source"] == "metar"
+
+    @pytest.mark.asyncio
     async def test_store_redis_preserves_existing_higher_max(self, monkeypatch):
         """If Redis already has a higher max, don't overwrite it."""
         fixed_now = datetime(2026, 5, 14, 3, 30, tzinfo=timezone.utc)  # May 13 in NYC
@@ -422,7 +665,7 @@ class TestStationStoreRedis:
                 "observed_max_source": "metar",
                 "observed_market_local_date": local_today.isoformat(),
                 "latest_source": "metar",
-                "latest_time": "15:00",
+                "latest_time": "2026-05-14T03:00:00+00:00",
                 "latest_temp": "75.0",
             }
         )
@@ -446,7 +689,7 @@ class TestStationStoreRedis:
         assert mapping["max_so_far"] == "75.0"
         assert mapping["observed_max_source"] == "metar"
         assert mapping["latest_source"] == "metar"
-        assert mapping["latest_time"] == "15:00"
+        assert mapping["latest_time"] == "2026-05-14T03:00:00+00:00"
         assert mapping["observed_market_local_date"] == "2026-05-13"
 
     @pytest.mark.asyncio

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from scripts.recurring_analytics import (
     REPORTS,
+    CompanionOutput,
     RecurringReport,
     RunResult,
     latest_path_for,
@@ -19,6 +20,8 @@ def test_reports_catalog_contains_core_live_reviews():
 
     assert "d0_xgb_live_24h" in reports
     assert "d0_xgb_concentration_24h" in reports
+    assert "d0_xgb_timestamp_alignment_daily" in reports
+    assert "d0_observation_source_quality_daily" in reports
     assert "d1_yes_lotto_live_24h" in reports
     assert "d1_yes_lotto_shadow_24h" in reports
     assert reports["d1_yes_lotto_live_24h"].cadence == "event"
@@ -50,6 +53,36 @@ def test_d1_yes_lotto_shadow_and_live_audit_paths_match_cadence(tmp_path):
     assert timestamped_output_path(tmp_path, live_audit, stamp="20260522_170000") == (
         tmp_path / "event" / "d1_yes_lotto_live_24h" / "20260522_170000.md"
     )
+
+
+def test_observation_source_quality_report_registered_with_json_companion():
+    reports = {report.name: report for report in REPORTS}
+
+    report = reports["d0_observation_source_quality_daily"]
+
+    assert report.cadence == "daily"
+    assert report.output_format == "md"
+    assert "scripts.report_d0_observation_source_quality" in " ".join(report.command)
+    assert len(report.companion_outputs) == 1
+    companion = report.companion_outputs[0]
+    assert companion.name == "d0_observation_source_quality_daily_json"
+    assert companion.output_format == "json"
+    assert "scripts.report_d0_observation_source_quality" in " ".join(companion.command)
+
+
+def test_timestamp_alignment_report_registered_with_json_companion():
+    reports = {report.name: report for report in REPORTS}
+
+    report = reports["d0_xgb_timestamp_alignment_daily"]
+
+    assert report.cadence == "daily"
+    assert report.output_format == "md"
+    assert "scripts.report_d0_xgb_timestamp_alignment" in " ".join(report.command)
+    assert len(report.companion_outputs) == 1
+    companion = report.companion_outputs[0]
+    assert companion.name == "d0_xgb_timestamp_alignment_daily_json"
+    assert companion.output_format == "json"
+    assert "scripts.report_d0_xgb_timestamp_alignment" in " ".join(companion.command)
 
 
 def test_reports_for_cadence_filters_exact_cadence():
@@ -120,6 +153,66 @@ def test_failed_report_run_does_not_overwrite_latest_success(tmp_path):
     assert result.status == "failed"
     assert Path(result.output_path).read_text(encoding="utf-8") == "bad\n"
     assert latest.read_text(encoding="utf-8") == "last good\n"
+
+
+def test_report_run_writes_companion_outputs(tmp_path):
+    report = RecurringReport(
+        name="example",
+        cadence="daily",
+        command=["python", "-c", "print('markdown')"],
+        output_format="md",
+        purpose="Example report",
+        companion_outputs=(
+            CompanionOutput(
+                name="example_json",
+                command=["python", "-c", "print('{\"ok\": true}')"],
+                output_format="json",
+            ),
+        ),
+    )
+
+    result = run_report(report, root=tmp_path, stamp="20260522_120000")
+
+    assert result.status == "ok"
+    assert (tmp_path / "daily" / "example" / "20260522_120000.md").read_text(
+        encoding="utf-8"
+    ) == "markdown\n"
+    assert (tmp_path / "daily" / "example_json" / "20260522_120000.json").read_text(
+        encoding="utf-8"
+    ) == '{"ok": true}\n'
+    assert (tmp_path / "latest" / "example_json.json").read_text(
+        encoding="utf-8"
+    ) == '{"ok": true}\n'
+
+
+def test_report_run_fails_when_companion_output_fails(tmp_path):
+    report = RecurringReport(
+        name="example",
+        cadence="daily",
+        command=["python", "-c", "print('markdown')"],
+        output_format="md",
+        purpose="Example report",
+        companion_outputs=(
+            CompanionOutput(
+                name="example_json",
+                command=["python", "-c", "import sys; print('json bad'); sys.exit(3)"],
+                output_format="json",
+            ),
+        ),
+    )
+
+    result = run_report(report, root=tmp_path, stamp="20260522_120000")
+
+    assert result.status == "failed"
+    assert result.returncode == 3
+    assert (tmp_path / "daily" / "example" / "20260522_120000.md").read_text(
+        encoding="utf-8"
+    ) == "markdown\n"
+    assert (tmp_path / "daily" / "example_json" / "20260522_120000.json").read_text(
+        encoding="utf-8"
+    ) == "json bad\n"
+    assert not (tmp_path / "latest" / "example.md").exists()
+    assert not (tmp_path / "latest" / "example_json.json").exists()
 
 
 def test_write_manifest_entry_appends_jsonl(tmp_path):

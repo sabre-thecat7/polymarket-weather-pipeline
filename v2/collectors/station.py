@@ -24,6 +24,7 @@ import config as app_cfg
 from utils import c_to_f, kmh_to_kt, nws_extract, parse_float, parse_int
 from v2 import config as v2cfg
 from v2.collectors.base import AsyncCollector, ParsedRecord
+from v2.observation_sources import OBSERVATION_SOURCE_PRIORITY, normalize_observation_source
 
 log = logging.getLogger(__name__)
 
@@ -500,30 +501,14 @@ class AsyncStationCollector(AsyncCollector):
         city_cfg = self.get_cities()[city]
         is_celsius = city_cfg.get("temperature_unit") == "celsius"
         city_tz = ZoneInfo(city_cfg.get("tz", "UTC"))
-        local_today = datetime.now(timezone.utc).astimezone(city_tz).date().isoformat()
+        now_utc = datetime.now(timezone.utc)
+        local_today = now_utc.astimezone(city_tz).date().isoformat()
 
-        source_map = {
-            "wu_intraday": "wu_intraday",
-            "metar": "metar",
-            "iem": "iem_asos",
-            "asos": "iem_asos",
-            "iem_asos": "iem_asos",
-            "nws": "nws_latest",
-            "nws_latest": "nws_latest",
-            "current": "open_meteo_proxy",
-            "open_meteo": "open_meteo_proxy",
-            "open_meteo_proxy": "open_meteo_proxy",
-        }
-        source_rank = {
-            "wu_intraday": 0,
-            "metar": 1,
-            "iem_asos": 1,
-            "nws_latest": 1,
-            "open_meteo_proxy": 2,
-        }
+        source_rank = OBSERVATION_SOURCE_PRIORITY
+        max_fresh_age_min = v2cfg.V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN
 
         def _mapped_source(source: str | None) -> str | None:
-            return source_map.get(str(source or "").strip().lower())
+            return normalize_observation_source(source)
 
         def _obs_dt(obs_time: str | None, source: str | None) -> datetime | None:
             text = str(obs_time or "").strip()
@@ -543,6 +528,12 @@ class AsyncStationCollector(AsyncCollector):
                 else:
                     parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.astimezone(timezone.utc)
+
+        def _is_fresh(obs_dt: datetime | None) -> bool:
+            if obs_dt is None:
+                return False
+            age_min = (now_utc - obs_dt).total_seconds() / 60.0
+            return -5.0 <= age_min <= max_fresh_age_min
 
         obs_items = []
         for seq, rec in enumerate(records):
@@ -576,9 +567,32 @@ class AsyncStationCollector(AsyncCollector):
                 if item["source"] is not None and item["source"] in source_rank
             ]
             if ranked_items:
-                best_rank = min(source_rank[item["source"]] for item in ranked_items)
+                source_groups: dict[str, list[dict]] = {}
+                for item in ranked_items:
+                    source_groups.setdefault(item["source"], []).append(item)
+
+                def _latest_source_item(items: list[dict]) -> dict:
+                    return max(
+                        items,
+                        key=lambda item: (
+                            item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
+                            item["seq"],
+                        ),
+                    )
+
+                fresh_sources = [
+                    source
+                    for source, items in source_groups.items()
+                    if _is_fresh(_latest_source_item(items)["obs_dt"])
+                ]
+                candidate_sources = fresh_sources or list(source_groups)
+                best_rank = min(source_rank[source] for source in candidate_sources)
+                best_sources = [
+                    source for source in candidate_sources if source_rank[source] == best_rank
+                ]
                 max_candidates = [
-                    item for item in ranked_items if source_rank[item["source"]] == best_rank
+                    max(source_groups[source], key=lambda item: item["temp"])
+                    for source in best_sources
                 ]
             else:
                 max_candidates = obs_items
@@ -617,6 +631,7 @@ class AsyncStationCollector(AsyncCollector):
 
             existing_date = _get_existing("observed_market_local_date")
             existing_source = _mapped_source(_get_existing("observed_max_source"))
+            existing_latest_dt = _obs_dt(_get_existing("latest_time"), existing_source)
             existing_max = _get_existing("max_so_far")
             use_existing_latest = False
             new_source = observed_source
@@ -625,6 +640,10 @@ class AsyncStationCollector(AsyncCollector):
             if (
                 existing_date == local_today
                 and existing_source
+                and (
+                    existing_source == new_source
+                    or (existing_latest_dt is not None and _is_fresh(existing_latest_dt))
+                )
                 and existing_rank <= observed_rank
                 and existing_max is not None
             ):

@@ -4,6 +4,11 @@ import math
 import os
 
 from config import CITIES as ROOT_CITIES
+from v2.observation_sources import (
+    D0_FULL_CONFIDENCE_SOURCES,
+    D0_REDUCED_CONFIDENCE_SOURCES,
+    normalize_observation_source,
+)
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 
@@ -773,7 +778,7 @@ def d0_xgb_source_quality(
     observed_max_source: str | None,
     observed_max_age_min: float | None,
 ) -> str:
-    source = str(observed_max_source or "").strip().lower()
+    source = normalize_observation_source(observed_max_source)
     try:
         age = float(observed_max_age_min)
     except (TypeError, ValueError):
@@ -782,9 +787,9 @@ def d0_xgb_source_quality(
         return "blocked"
     if not source or age < 0 or age > V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN:
         return "blocked"
-    if source in {"wu_intraday", "metar", "iem_asos", "nws_latest"}:
+    if source in D0_FULL_CONFIDENCE_SOURCES:
         return "full"
-    if source in {"open_meteo_proxy", "open_meteo"}:
+    if source in D0_REDUCED_CONFIDENCE_SOURCES:
         return "reduced"
     return "blocked"
 
@@ -832,8 +837,8 @@ def live_d0_xgb_reject_reason(
         return V2_D0_XGB_EDGE_REJECT_REASON
 
     abs_edge = abs(raw_edge)
-    source_name = str(observed_max_source or "").strip().lower()
-    if V2_D0_XGB_BLOCK_OPEN_METEO_LIVE and source_name in {"open_meteo_proxy", "open_meteo"}:
+    source_name = normalize_observation_source(observed_max_source)
+    if V2_D0_XGB_BLOCK_OPEN_METEO_LIVE and source_name == "open_meteo_proxy":
         return V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
     if d0_xgb_source_quality(observed_max_source, observed_max_age_min) == "blocked":
         return V2_D0_XGB_SOURCE_STALE_REJECT_REASON

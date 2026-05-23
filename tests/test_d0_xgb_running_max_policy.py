@@ -81,6 +81,10 @@ def test_d0_xgb_blocks_open_meteo_live_source_by_default(monkeypatch):
         reject_reason(observed_max_source="open_meteo", observed_max_age_min=10)
         == v2cfg.V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
     )
+    assert (
+        reject_reason(observed_max_source="current", observed_max_age_min=10)
+        == v2cfg.V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
+    )
 
 
 def test_d0_xgb_can_keep_open_meteo_shadow_quality_when_live_block_disabled(monkeypatch):
@@ -88,6 +92,14 @@ def test_d0_xgb_can_keep_open_meteo_shadow_quality_when_live_block_disabled(monk
 
     assert v2cfg.d0_xgb_source_quality("open_meteo_proxy", 10) == "reduced"
     assert reject_reason(observed_max_source="open_meteo_proxy", observed_max_age_min=10) is None
+    assert v2cfg.d0_xgb_source_quality("nws_latest", 10) == "reduced"
+    assert reject_reason(observed_max_source="nws_latest", observed_max_age_min=10) is None
+
+
+def test_d0_xgb_keeps_iem_metar_and_wu_full_confidence():
+    assert v2cfg.d0_xgb_source_quality("iem_asos", 10) == "full"
+    assert v2cfg.d0_xgb_source_quality("metar", 10) == "full"
+    assert v2cfg.d0_xgb_source_quality("wu_intraday", 10) == "full"
 
 
 def test_d0_xgb_blocks_five_to_ten_percent_edge_live_by_default(monkeypatch):

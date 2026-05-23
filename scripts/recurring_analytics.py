@@ -8,12 +8,20 @@ from pathlib import Path
 
 
 @dataclass(frozen=True)
+class CompanionOutput:
+    name: str
+    command: list[str]
+    output_format: str
+
+
+@dataclass(frozen=True)
 class RecurringReport:
     name: str
     cadence: str
     command: list[str]
     output_format: str
     purpose: str
+    companion_outputs: tuple[CompanionOutput, ...] = ()
 
 
 REPORTS: tuple[RecurringReport, ...] = (
@@ -71,6 +79,74 @@ REPORTS: tuple[RecurringReport, ...] = (
         ],
         output_format="md",
         purpose="D0 XGB city/side concentration, open MTM, and analysis-only guard benchmark.",
+    ),
+    RecurringReport(
+        name="d0_xgb_timestamp_alignment_daily",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_xgb_timestamp_alignment",
+            "--days",
+            "60",
+            "--format",
+            "md",
+        ],
+        output_format="md",
+        purpose="D0 XGB latest-key shadow vs linked signal-time vs live-fill source alignment.",
+        companion_outputs=(
+            CompanionOutput(
+                name="d0_xgb_timestamp_alignment_daily_json",
+                command=[
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "scripts.report_d0_xgb_timestamp_alignment",
+                    "--days",
+                    "60",
+                    "--format",
+                    "json",
+                ],
+                output_format="json",
+            ),
+        ),
+    ),
+    RecurringReport(
+        name="d0_observation_source_quality_daily",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_observation_source_quality",
+            "--days",
+            "60",
+            "--format",
+            "md",
+        ],
+        output_format="md",
+        purpose="D0 observation source quality versus WU daily settlement by city-local date.",
+        companion_outputs=(
+            CompanionOutput(
+                name="d0_observation_source_quality_daily_json",
+                command=[
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "scripts.report_d0_observation_source_quality",
+                    "--days",
+                    "60",
+                    "--format",
+                    "json",
+                ],
+                output_format="json",
+            ),
+        ),
     ),
     RecurringReport(
         name="d1_yes_lotto_live_24h",
@@ -258,25 +334,66 @@ def write_manifest_entry(
 def run_report(report: RecurringReport, *, root: Path, stamp: str) -> RunResult:
     started = time.monotonic()
     completed = subprocess.run(report.command, text=True, capture_output=True, check=False)
-    duration_s = round(time.monotonic() - started, 3)
     content = completed.stdout
     if completed.returncode != 0 and completed.stderr:
         content = content + ("\n" if content else "") + completed.stderr
+    companion_results: list[tuple[CompanionOutput, subprocess.CompletedProcess[str], str]] = []
+    if completed.returncode == 0:
+        for companion in report.companion_outputs:
+            companion_completed = subprocess.run(
+                companion.command,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            companion_content = companion_completed.stdout
+            if companion_completed.returncode != 0 and companion_completed.stderr:
+                companion_content = (
+                    companion_content
+                    + ("\n" if companion_content else "")
+                    + companion_completed.stderr
+                )
+            companion_results.append((companion, companion_completed, companion_content))
+    returncode = max(
+        (completed.returncode, *(result.returncode for _, result, _ in companion_results))
+    )
+    duration_s = round(time.monotonic() - started, 3)
     output_path, latest_path = write_outputs(
         root,
         report,
         stamp=stamp,
         content=content,
-        promote_latest=completed.returncode == 0,
+        promote_latest=returncode == 0,
+    )
+    for companion, companion_completed, companion_content in companion_results:
+        companion_report = RecurringReport(
+            name=companion.name,
+            cadence=report.cadence,
+            command=companion.command,
+            output_format=companion.output_format,
+            purpose=f"Companion output for {report.name}",
+        )
+        write_outputs(
+            root,
+            companion_report,
+            stamp=stamp,
+            content=companion_content,
+            promote_latest=companion_completed.returncode == 0,
+        )
+    stderr_parts = [completed.stderr]
+    stderr_parts.extend(
+        f"{companion.name}: {result.stderr}"
+        for companion, result, _ in companion_results
+        if result.stderr
     )
     return RunResult(
         name=report.name,
         cadence=report.cadence,
         command=report.command,
-        returncode=completed.returncode,
+        returncode=returncode,
         output_path=str(output_path),
         latest_path=str(latest_path),
         duration_s=duration_s,
-        status="ok" if completed.returncode == 0 else "failed",
-        stderr=completed.stderr,
+        status="ok" if returncode == 0 else "failed",
+        stderr="\n".join(part for part in stderr_parts if part),
     )
