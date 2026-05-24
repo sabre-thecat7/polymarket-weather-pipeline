@@ -100,6 +100,45 @@ def test_d0_xgb_tp_vs_hold_daily_registered():
     assert "scripts.report_d0_xgb_tp_vs_hold" in " ".join(companion.command)
 
 
+def test_fee_spend_daily_registered_with_json_companion():
+    reports = {report.name: report for report in REPORTS}
+
+    report = reports["fee_spend_daily"]
+
+    assert report.cadence == "daily"
+    assert report.output_format == "md"
+    assert report.command == [
+        "uv",
+        "run",
+        "python",
+        "-m",
+        "scripts.report_fee_spend",
+        "--mode",
+        "live",
+        "--hours",
+        "24",
+        "--format",
+        "md",
+    ]
+    assert len(report.companion_outputs) == 1
+    companion = report.companion_outputs[0]
+    assert companion.name == "fee_spend_daily_json"
+    assert companion.output_format == "json"
+    assert companion.command == [
+        "uv",
+        "run",
+        "python",
+        "-m",
+        "scripts.report_fee_spend",
+        "--mode",
+        "live",
+        "--hours",
+        "24",
+        "--format",
+        "json",
+    ]
+
+
 def test_reports_for_cadence_filters_exact_cadence():
     reports = reports_for_cadence("daily")
 

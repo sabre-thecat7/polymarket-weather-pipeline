@@ -72,7 +72,7 @@ def classify_trade_roles(trades: list[dict]) -> dict[str, str]:
 
 def build_report_from_conn(conn, *, mode: str, hours: int, clob_trades=None, clob_error=None, now=None) -> dict:
     # Read local fills in the time window, join v2_orders by order_id.
-    # Match local order using clob_order_id first, then order_hash if present.
+    # Match local order using clob_order_id only; order_hash is not fee-role proof.
     # Compute fee_role, notional, estimated_fee.
     # Return summary, groups, fills, and notes.
 
@@ -177,7 +177,7 @@ uv run pytest tests/test_fee_spend_report.py tests/test_recurring_analytics.py -
 
 Expected: pass.
 
-### Task 4: Review, Merge, Restart, Validate
+### Task 4: Review, Merge, Push, Validate
 
 **Files:**
 - No code files unless review finds issues.
@@ -194,15 +194,22 @@ Run the focused tests again after each fix.
 
 Commit the feature branch, fast-forward `main`, push `origin main`.
 
-- [ ] **Step 4: Restart v2 and validate**
+- [ ] **Step 4: Validate operations**
+
+Fee spend analytics is read-only and does not require a v2 restart by itself. If the operator explicitly requests a restart as part of deployment hygiene, restart only after merge/push and then run the post-restart checks.
 
 Run:
 
 ```bash
-launchctl kickstart -k gui/$(id -u)/com.polymarket.v2
-pgrep -fl 'v2\.main|scheduler\.py'
 uv run python -m scripts.health_check --post-restart
 uv run python -m scripts.validate_v2_execution --hours 24
 ```
 
-Expected: exactly one `v2.main` process and one scheduler process; health/validate have no unexplained blocker.
+Optional operator-requested restart commands:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.polymarket.v2
+pgrep -fl 'v2\.main|scheduler\.py'
+```
+
+Expected: health/validate have no unexplained blocker. If restarted by operator request, exactly one `v2.main` process and one scheduler process are running afterward.
