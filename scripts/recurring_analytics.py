@@ -62,6 +62,47 @@ REPORTS: tuple[RecurringReport, ...] = (
         purpose="D0 XGB live PF, rejects, source, side, edge, and order-health review.",
     ),
     RecurringReport(
+        name="d0_xgb_tp_vs_hold_daily",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_xgb_tp_vs_hold",
+            "--mode",
+            "live",
+            "--hours",
+            "24",
+            "--format",
+            "md",
+        ],
+        output_format="md",
+        purpose=(
+            "D0 XGB fixed-harvest TP performance versus no-TP hold baseline by "
+            "side, source, tier, edge, and city."
+        ),
+        companion_outputs=(
+            CompanionOutput(
+                name="d0_xgb_tp_vs_hold_daily_json",
+                command=[
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "scripts.report_d0_xgb_tp_vs_hold",
+                    "--mode",
+                    "live",
+                    "--hours",
+                    "24",
+                    "--format",
+                    "json",
+                ],
+                output_format="json",
+            ),
+        ),
+    ),
+    RecurringReport(
         name="d0_xgb_concentration_24h",
         cadence="daily",
         command=[

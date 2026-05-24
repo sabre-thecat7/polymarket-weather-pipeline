@@ -67,6 +67,16 @@ def _is_stale_for_fallback(last_rt_ts: float | None, now_monotonic: float) -> bo
     return age > SNAPSHOT_FALLBACK_STALE_THRESHOLD_S
 
 
+def _tp_yes_reference_price_for_side(side: str, yes_best_bid: float, yes_best_ask: float) -> float:
+    """Return the YES-book reference price used by PositionManager TP checks.
+
+    PositionManager converts NO positions as ``1 - current_yes_price``. For a
+    NO sell, the conservative executable proxy is therefore ``1 - YES ask``,
+    not ``1 - YES bid``.
+    """
+    return yes_best_bid if str(side).upper() == "YES" else yes_best_ask
+
+
 def _fallback_decide(position: dict, snapshot_price: float) -> dict:
     """Decide what fallback action to take for a position given a snapshot price.
 
@@ -728,23 +738,29 @@ class ExitMonitor:
                             self._stats["checks"] += 1
                             continue
 
-                        # Check trailing TP — use best_bid for trailing (#76)
-                        # Trail the bid, not mid. Immune to ask-side manipulation.
+                        # Check trailing TP using the executable side of the book.
+                        # YES sell trails YES bid. NO sell uses 1 - YES ask inside
+                        # PositionManager, which is the conservative NO bid proxy.
                         try:
+                            tp_yes_reference = _tp_yes_reference_price_for_side(
+                                pos.side,
+                                best_bid,
+                                best_ask,
+                            )
                             tp_result = await asyncio.to_thread(
                                 self.pos_mgr.check_single_trailing,
                                 pos.position_id,
-                                best_bid,  # #76: trail bid, not mid
+                                tp_yes_reference,
                             )
                             if tp_result:
                                 if tp_result.get("activated"):
                                     self._stats["tp_activations"] += 1
                                     log.info(
-                                        "RT TP activated: %s %s %s @ bid=%.3f",
+                                        "RT TP activated: %s %s %s @ ref=%.3f",
                                         tp_result["city"],
                                         tp_result["bucket"],
                                         tp_result["side"],
-                                        best_bid,
+                                        tp_yes_reference,
                                     )
                                 if tp_result.get("exited"):
                                     self._stats["tp_exits"] += 1

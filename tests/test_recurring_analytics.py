@@ -85,6 +85,21 @@ def test_timestamp_alignment_report_registered_with_json_companion():
     assert "scripts.report_d0_xgb_timestamp_alignment" in " ".join(companion.command)
 
 
+def test_d0_xgb_tp_vs_hold_daily_registered():
+    reports = {report.name: report for report in REPORTS}
+
+    report = reports["d0_xgb_tp_vs_hold_daily"]
+
+    assert report.cadence == "daily"
+    assert report.output_format == "md"
+    assert "scripts.report_d0_xgb_tp_vs_hold" in " ".join(report.command)
+    assert len(report.companion_outputs) == 1
+    companion = report.companion_outputs[0]
+    assert companion.name == "d0_xgb_tp_vs_hold_daily_json"
+    assert companion.output_format == "json"
+    assert "scripts.report_d0_xgb_tp_vs_hold" in " ".join(companion.command)
+
+
 def test_reports_for_cadence_filters_exact_cadence():
     reports = reports_for_cadence("daily")
 

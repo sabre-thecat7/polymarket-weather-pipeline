@@ -11,11 +11,14 @@ import sys
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from v2.position_manager import (
     POST_TP_HOLDBACK_STRATEGY,
     PositionManager,
+    apply_tracked_exit_fill_atomic,
     classify_exit_segment,
     get_exit_config,
 )
@@ -119,6 +122,69 @@ class TestExitStrategyAssignment:
         cfg = get_exit_config("nonexistent_garbage")
         assert cfg["strategy"] == "trailing_tp"
         assert cfg["tp_activation"] == 2.0
+
+
+class TestD0XgbFixedTpAssignment:
+    def test_d0_xgb_yes_lotto_position_uses_fixed_tp_segment(self):
+        from v2.position_manager import choose_exit_segment_for_order, get_exit_config
+
+        order = {
+            "signal_source": "xgb",
+            "variant": "xgb_base",
+            "lead_hours": 0,
+            "side": "YES",
+            "price": 0.04,
+            "edge": 0.12,
+            "bucket": ">=50",
+            "observed_max_source": "metar",
+            "observed_max_age_min": 15,
+        }
+        segment = choose_exit_segment_for_order(order)
+        cfg = get_exit_config(segment)
+        assert segment == "d0_xgb_yes_lotto_fixed_tp"
+        assert cfg["tp_activation"] == 3.0
+        assert cfg["tp_pullback"] == 0.0
+        assert cfg["tp_take_pct"] == 0.75
+
+    def test_d0_xgb_no_metar_position_uses_fixed_tp_segment(self):
+        from v2.position_manager import choose_exit_segment_for_order, get_exit_config
+
+        order = {
+            "signal_source": "xgb",
+            "variant": "xgb_base",
+            "lead_hours": 0,
+            "side": "NO",
+            "price": 0.55,
+            "edge": -0.12,
+            "bucket": "60-61",
+            "observed_max_source": "metar",
+            "observed_max_age_min": 15,
+        }
+        segment = choose_exit_segment_for_order(order)
+        cfg = get_exit_config(segment)
+        assert segment == "d0_xgb_no_fixed_tp"
+        assert cfg["tp_activation"] == 1.05
+        assert cfg["tp_pullback"] == 0.0
+        assert cfg["tp_take_pct"] == 0.75
+
+    def test_ols_d1_no_still_has_no_tp_activation(self):
+        from v2.position_manager import choose_exit_segment_for_order, get_exit_config
+
+        order = {
+            "signal_source": "ols",
+            "variant": "ols",
+            "lead_hours": 24,
+            "side": "NO",
+            "price": 0.55,
+            "edge": -0.12,
+            "bucket": "60-61",
+            "observed_max_source": "metar",
+            "observed_max_age_min": 15,
+        }
+        segment = choose_exit_segment_for_order(order)
+        cfg = get_exit_config(segment)
+        assert segment == "no_mid"
+        assert cfg["tp_activation"] is None
 
 
 class TestPnLComputation:
@@ -297,6 +363,18 @@ class TestTPConfigRefresh:
             updated_at TEXT NOT NULL
         )"""
         )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            price REAL,
+            edge REAL,
+            signal_source TEXT,
+            variant TEXT,
+            lead_hours INTEGER,
+            observed_max_source TEXT,
+            observed_max_age_min REAL
+        )"""
+        )
         now = datetime.now(timezone.utc).isoformat()
         rows = [
             (
@@ -408,6 +486,319 @@ class TestTPConfigRefresh:
             (3, "no_expensive", None, None, 0),
         ]
 
+    def test_refresh_open_tp_configs_demotes_fixed_no_when_source_no_longer_qualifies(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "tp_refresh_demote.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            clob_token_id TEXT,
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            price REAL,
+            edge REAL,
+            signal_source TEXT,
+            model_variant TEXT,
+            lead_hours INTEGER,
+            observed_max_source TEXT,
+            observed_max_age_min REAL
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, exit_price, exit_ts, pnl, mode,
+            resolution_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "NYC",
+                "2099-01-01",
+                "60-61",
+                "NO",
+                0.55,
+                100.0,
+                55.0,
+                "d0_xgb_no_fixed_tp",
+                1.05,
+                0.0,
+                0.75,
+                0.58,
+                1,
+                "open",
+                None,
+                None,
+                0.0,
+                "live",
+                None,
+                now,
+                now,
+            ],
+        )
+        conn.execute(
+            """INSERT INTO v2_orders (
+            id, price, edge, signal_source, model_variant, lead_hours,
+            observed_max_source, observed_max_age_min
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [10, 0.55, -0.12, "xgb", "xgb_base", 0, "nws_latest", 5],
+        )
+        conn.commit()
+        conn.close()
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            updated = PositionManager(mode="live").refresh_open_tp_configs()
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT exit_strategy, tp_activation, tp_pullback, tp_take_pct, trail_peak, tp_activated "
+            "FROM v2_positions WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+        assert updated == 1
+        assert row == ("no_mid", None, 0.15, 0.75, None, 0)
+
+    def test_refresh_open_tp_configs_does_not_rearm_tp_hold_runner(self, tmp_path):
+        db_path = tmp_path / "tp_refresh_holdback.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            clob_token_id TEXT,
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            price REAL,
+            edge REAL,
+            signal_source TEXT,
+            model_variant TEXT,
+            lead_hours INTEGER,
+            observed_max_source TEXT,
+            observed_max_age_min REAL
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, exit_price, exit_ts, pnl, mode,
+            resolution_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "NYC",
+                "2099-01-01",
+                ">=50",
+                "YES",
+                0.04,
+                25.0,
+                1.0,
+                POST_TP_HOLDBACK_STRATEGY,
+                None,
+                None,
+                None,
+                None,
+                0,
+                "open",
+                None,
+                None,
+                6.0,
+                "live",
+                None,
+                now,
+                now,
+            ],
+        )
+        conn.execute(
+            """INSERT INTO v2_orders (
+            id, price, edge, signal_source, model_variant, lead_hours,
+            observed_max_source, observed_max_age_min
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [10, 0.04, 0.12, "xgb", "xgb_base", 0, "metar", 5],
+        )
+        conn.commit()
+        conn.close()
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            updated = PositionManager(mode="live").refresh_open_tp_configs()
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT exit_strategy, tp_activation, tp_pullback, tp_take_pct, trail_peak, tp_activated "
+            "FROM v2_positions WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+        assert updated == 0
+        assert row == (POST_TP_HOLDBACK_STRATEGY, None, None, None, None, 0)
+
+    def test_refresh_open_tp_configs_resets_activation_when_fixed_yes_demotes_to_lotto(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "tp_refresh_demote_yes.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            clob_token_id TEXT,
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            price REAL,
+            edge REAL,
+            signal_source TEXT,
+            model_variant TEXT,
+            lead_hours INTEGER,
+            observed_max_source TEXT,
+            observed_max_age_min REAL
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, exit_price, exit_ts, pnl, mode,
+            resolution_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "NYC",
+                "2099-01-01",
+                ">=50",
+                "YES",
+                0.04,
+                100.0,
+                4.0,
+                "d0_xgb_yes_lotto_fixed_tp",
+                3.0,
+                0.0,
+                0.75,
+                0.12,
+                1,
+                "open",
+                None,
+                None,
+                0.0,
+                "live",
+                None,
+                now,
+                now,
+            ],
+        )
+        conn.execute(
+            """INSERT INTO v2_orders (
+            id, price, edge, signal_source, model_variant, lead_hours,
+            observed_max_source, observed_max_age_min
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [10, 0.04, 0.12, "ols", "ols_base", 0, "metar", 5],
+        )
+        conn.commit()
+        conn.close()
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            updated = PositionManager(mode="live").refresh_open_tp_configs()
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT exit_strategy, tp_activation, tp_pullback, tp_take_pct, trail_peak, tp_activated "
+            "FROM v2_positions WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+        assert updated == 1
+        assert row == ("yes_lotto", 4.0, 0.15, 0.75, None, 0)
+
     def test_create_position_keeps_disabled_no_segments_unarmed(self, tmp_path):
         db_path = tmp_path / "create_position_no_tp.db"
         conn = sqlite3.connect(db_path)
@@ -472,6 +863,120 @@ class TestTPConfigRefresh:
         conn.close()
 
         assert row == ("no_expensive", None, None, 0)
+
+
+class TestD0XgbOpenTpRefresh:
+    def test_refresh_promotes_open_d0_xgb_yes_lotto_to_fixed_tp(self, tmp_path):
+        db_path = tmp_path / "refresh_tp.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER,
+            status TEXT,
+            mode TEXT,
+            clob_token_id TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            edge REAL,
+            signal_source TEXT,
+            model_variant TEXT,
+            lead_hours INTEGER,
+            observed_max_source TEXT,
+            observed_max_age_min REAL,
+            mode TEXT
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_orders (
+            id, city, market_date, bucket, side, price, edge, signal_source, model_variant,
+            lead_hours, observed_max_source, observed_max_age_min, mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                10,
+                "NYC",
+                "2099-01-01",
+                ">=50",
+                "YES",
+                0.04,
+                0.12,
+                "xgb",
+                "xgb_base",
+                0,
+                "metar",
+                10,
+                "live",
+            ],
+        )
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, mode, clob_token_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "NYC",
+                "2099-01-01",
+                ">=50",
+                "YES",
+                0.04,
+                100.0,
+                4.0,
+                "yes_lotto",
+                4.0,
+                0.15,
+                0.75,
+                0.04,
+                0,
+                "open",
+                "live",
+                "token",
+                now,
+                now,
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            updated = PositionManager(mode="live").refresh_open_tp_configs()
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT exit_strategy, tp_activation, tp_pullback, tp_take_pct FROM v2_positions WHERE id = 1"
+        ).fetchone()
+        conn.close()
+        assert updated == 1
+        assert row == ("d0_xgb_yes_lotto_fixed_tp", 3.0, 0.0, 0.75)
 
 
 class TestH19ShadowRollout:
@@ -865,6 +1370,192 @@ class TestH19ShadowRollout:
         submitter.assert_not_called()
 
 
+class TestD0XgbFixedHarvestExecution:
+    def _create_db(self, tmp_path):
+        db_path = tmp_path / "fixed_harvest.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            clob_token_id TEXT,
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            source_position_id INTEGER,
+            exit_reason TEXT,
+            mode TEXT,
+            order_action TEXT,
+            status TEXT
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, pnl, mode, clob_token_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "Taipei",
+                "2099-01-01",
+                "31°C",
+                "YES",
+                0.04,
+                100.0,
+                4.0,
+                "d0_xgb_yes_lotto_fixed_tp",
+                3.0,
+                0.0,
+                0.75,
+                0.04,
+                0,
+                "open",
+                0.0,
+                "live",
+                "token-yes",
+                now,
+                now,
+            ],
+        )
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def test_fixed_harvest_submits_sell_immediately_at_activation(self, tmp_path):
+        db_path = self._create_db(tmp_path)
+        submitted = []
+
+        def submitter(pos, *, exit_price, take_pct, exit_reason):
+            submitted.append((pos["id"], exit_price, take_pct, exit_reason))
+            return {"id": 99, "status": "new"}
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, current_yes_price=0.12)
+
+        assert result["activated"] is True
+        assert result["exit_order_submitted"] is True
+        assert submitted == [(1, 0.12, 0.75, "tp_fixed_harvest")]
+
+    def test_fixed_harvest_dedupes_existing_exit_order(self, tmp_path):
+        db_path = self._create_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO v2_orders (id, source_position_id, exit_reason, mode, order_action, status) VALUES (?, ?, ?, ?, ?, ?)",
+            [99, 1, "tp_fixed_harvest", "live", "SELL", "new"],
+        )
+        conn.commit()
+        conn.close()
+
+        submitted = []
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(lambda *args, **kwargs: submitted.append(kwargs))
+            result = pm.check_single_trailing(1, current_yes_price=0.12)
+
+        assert result["activated"] is True
+        assert result.get("exit_order_submitted") is None
+        assert submitted == []
+
+    def test_fixed_harvest_dedupes_existing_exit_order_with_different_reason(self, tmp_path):
+        db_path = self._create_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT INTO v2_orders (id, source_position_id, exit_reason, mode, order_action, status) VALUES (?, ?, ?, ?, ?, ?)",
+            [99, 1, "tp_trailing", "live", "SELL", "acked"],
+        )
+        conn.commit()
+        conn.close()
+
+        submitted = []
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(lambda *args, **kwargs: submitted.append(kwargs))
+            result = pm.check_single_trailing(1, current_yes_price=0.12)
+
+        assert result["activated"] is True
+        assert result.get("exit_order_submitted") is None
+        assert submitted == []
+
+    def test_fixed_harvest_does_not_submit_after_price_falls_below_threshold(self, tmp_path):
+        db_path = self._create_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "UPDATE v2_positions SET tp_activated = 1, trail_peak = ? WHERE id = ?",
+            [0.12, 1],
+        )
+        conn.commit()
+        conn.close()
+
+        submitted = []
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(lambda *args, **kwargs: submitted.append(kwargs))
+            result = pm.check_single_trailing(1, current_yes_price=0.10)
+
+        assert result is None
+        assert submitted == []
+
+
+class TestD0XgbFixedTpLiveExecutionGate:
+    def test_live_fixed_tp_can_execute_for_us_city(self):
+        row = {
+            "id": 1,
+            "city": "NYC",
+            "exit_strategy": "d0_xgb_yes_lotto_fixed_tp",
+        }
+        pm = PositionManager(mode="live")
+        assert pm._should_execute_trailing_exit(row) is True
+
+    def test_live_legacy_tp_still_requires_celsius_city(self):
+        row = {
+            "id": 1,
+            "city": "NYC",
+            "exit_strategy": "yes_lotto",
+        }
+        pm = PositionManager(mode="live")
+        assert pm._should_execute_trailing_exit(row) is False
+
+
 class TestResolutionSourcePriority:
     """Polymarket resolution should be used before WU fallback."""
 
@@ -963,3 +1654,340 @@ class TestGuardMinPHit:
         from v2 import config as v2cfg
 
         assert v2cfg.GUARD_FLOOR_HOUR == 13
+
+
+def test_tracked_exit_atomic_recovers_recorded_fill_without_double_insert(tmp_path):
+    db_path = tmp_path / "tracked_exit_recovery.db"
+    conn = sqlite3.connect(db_path)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """CREATE TABLE v2_orders (
+        id INTEGER PRIMARY KEY,
+        shares REAL,
+        status TEXT,
+        updated_at TEXT
+    )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+        id INTEGER PRIMARY KEY,
+        order_id INTEGER,
+        city TEXT,
+        market_date TEXT,
+        bucket TEXT,
+        side TEXT,
+        shares REAL,
+        cost_basis REAL,
+        status TEXT,
+        pnl REAL,
+        exit_strategy TEXT,
+        tp_activation REAL,
+        tp_pullback REAL,
+        tp_take_pct REAL,
+        tp_activated INTEGER,
+        trail_peak REAL,
+        updated_at TEXT,
+        exit_price REAL,
+        exit_ts TEXT,
+        resolution_source TEXT,
+        mode TEXT
+    )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_fills (
+        id INTEGER PRIMARY KEY,
+        order_id INTEGER,
+        fill_ts TEXT,
+        shares_filled REAL,
+        fill_price REAL,
+        cumulative_filled REAL
+    )"""
+    )
+    conn.execute("INSERT INTO v2_orders VALUES (?, ?, ?, ?)", [10, 100.0, "filled", now])
+    conn.execute("INSERT INTO v2_orders VALUES (?, ?, ?, ?)", [20, 75.0, "acked", now])
+    conn.execute(
+        """INSERT INTO v2_positions (
+        id, order_id, city, market_date, bucket, side, shares, cost_basis, status,
+        pnl, exit_strategy, tp_activation, tp_pullback, tp_take_pct, tp_activated,
+        trail_peak, updated_at, mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            1,
+            10,
+            "NYC",
+            "2099-01-01",
+            "60-61",
+            "YES",
+            100.0,
+            4.0,
+            "open",
+            0.0,
+            "d0_xgb_yes_lotto_fixed_tp",
+            3.0,
+            0.0,
+            0.75,
+            1,
+            0.12,
+            now,
+            "live",
+        ],
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled) VALUES (?, ?, ?, ?, ?)",
+        [20, now, 75.0, 0.12, 75.0],
+    )
+    conn.commit()
+
+    result = apply_tracked_exit_fill_atomic(
+        conn,
+        order_id=20,
+        position_id=1,
+        shares_filled=75.0,
+        fill_price=0.12,
+        cumulative_filled=75.0,
+        exit_reason="tp_fixed_harvest",
+        target_status="filled",
+        mode="live",
+    )
+    result_2 = apply_tracked_exit_fill_atomic(
+        conn,
+        order_id=20,
+        position_id=1,
+        shares_filled=75.0,
+        fill_price=0.12,
+        cumulative_filled=75.0,
+        exit_reason="tp_fixed_harvest",
+        target_status="filled",
+        mode="live",
+    )
+
+    position = conn.execute(
+        "SELECT shares, cost_basis, status, pnl, exit_strategy FROM v2_positions WHERE id = 1"
+    ).fetchone()
+    fill_count = conn.execute("SELECT COUNT(*) FROM v2_fills WHERE order_id = 20").fetchone()[0]
+    order_status = conn.execute("SELECT status FROM v2_orders WHERE id = 20").fetchone()[0]
+    conn.close()
+
+    assert result["shares_applied"] == pytest.approx(75.0)
+    assert result_2["shares_applied"] == pytest.approx(0.0)
+    assert position[0] == pytest.approx(25.0)
+    assert position[1] == pytest.approx(1.0)
+    assert position[2] == "open"
+    assert position[3] == pytest.approx(6.0)
+    assert position[4] == "tp_hold"
+    assert fill_count == 1
+    assert order_status == "filled"
+
+
+def test_tracked_exit_atomic_uses_actual_entry_fill_for_partial_entry(tmp_path):
+    db_path = tmp_path / "tracked_exit_partial_entry.db"
+    conn = sqlite3.connect(db_path)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.executescript(
+        """
+        CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            shares REAL,
+            status TEXT,
+            updated_at TEXT
+        );
+        CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            shares REAL,
+            cost_basis REAL,
+            status TEXT,
+            pnl REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            tp_activated INTEGER,
+            trail_peak REAL,
+            updated_at TEXT,
+            exit_price REAL,
+            exit_ts TEXT,
+            resolution_source TEXT,
+            mode TEXT
+        );
+        CREATE TABLE v2_fills (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            fill_ts TEXT,
+            shares_filled REAL,
+            fill_price REAL,
+            cumulative_filled REAL
+        );
+        """
+    )
+    conn.execute("INSERT INTO v2_orders VALUES (?, ?, ?, ?)", [10, 100.0, "partial", now])
+    conn.execute("INSERT INTO v2_orders VALUES (?, ?, ?, ?)", [20, 37.5, "acked", now])
+    conn.execute(
+        """INSERT INTO v2_positions (
+        id, order_id, city, market_date, bucket, side, shares, cost_basis, status,
+        pnl, exit_strategy, tp_activation, tp_pullback, tp_take_pct, tp_activated,
+        trail_peak, updated_at, mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            1,
+            10,
+            "NYC",
+            "2099-01-01",
+            "60-61",
+            "YES",
+            50.0,
+            2.0,
+            "open",
+            0.0,
+            "d0_xgb_yes_lotto_fixed_tp",
+            3.0,
+            0.0,
+            0.75,
+            1,
+            0.12,
+            now,
+            "live",
+        ],
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled) VALUES (?, ?, ?, ?, ?)",
+        [10, now, 50.0, 0.04, 50.0],
+    )
+    conn.commit()
+
+    result = apply_tracked_exit_fill_atomic(
+        conn,
+        order_id=20,
+        position_id=1,
+        shares_filled=37.5,
+        fill_price=0.12,
+        cumulative_filled=37.5,
+        exit_reason="tp_fixed_harvest",
+        target_status="filled",
+        mode="live",
+    )
+
+    position = conn.execute(
+        "SELECT shares, cost_basis, status, pnl, exit_strategy FROM v2_positions WHERE id = 1"
+    ).fetchone()
+    conn.close()
+
+    assert result["shares_applied"] == pytest.approx(37.5)
+    assert position[0] == pytest.approx(12.5)
+    assert position[1] == pytest.approx(0.5)
+    assert position[2] == "open"
+    assert position[3] == pytest.approx(3.0)
+    assert position[4] == "tp_hold"
+
+
+def test_tracked_exit_atomic_keeps_order_retryable_when_recorded_exit_has_unknown_entry_size(
+    tmp_path,
+):
+    db_path = tmp_path / "tracked_exit_unknown_entry.db"
+    conn = sqlite3.connect(db_path)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.executescript(
+        """
+        CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            shares REAL,
+            status TEXT,
+            updated_at TEXT
+        );
+        CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            shares REAL,
+            cost_basis REAL,
+            status TEXT,
+            pnl REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            tp_activated INTEGER,
+            trail_peak REAL,
+            updated_at TEXT,
+            exit_price REAL,
+            exit_ts TEXT,
+            resolution_source TEXT,
+            mode TEXT
+        );
+        CREATE TABLE v2_fills (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            fill_ts TEXT,
+            shares_filled REAL,
+            fill_price REAL,
+            cumulative_filled REAL
+        );
+        """
+    )
+    conn.execute("INSERT INTO v2_orders VALUES (?, ?, ?, ?)", [10, None, "filled", now])
+    conn.execute("INSERT INTO v2_orders VALUES (?, ?, ?, ?)", [20, 75.0, "acked", now])
+    conn.execute(
+        """INSERT INTO v2_positions (
+        id, order_id, city, market_date, bucket, side, shares, cost_basis, status,
+        pnl, exit_strategy, tp_activation, tp_pullback, tp_take_pct, tp_activated,
+        trail_peak, updated_at, mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            1,
+            10,
+            "NYC",
+            "2099-01-01",
+            "60-61",
+            "YES",
+            100.0,
+            4.0,
+            "open",
+            0.0,
+            "d0_xgb_yes_lotto_fixed_tp",
+            3.0,
+            0.0,
+            0.75,
+            1,
+            0.12,
+            now,
+            "live",
+        ],
+    )
+    conn.execute(
+        "INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled) VALUES (?, ?, ?, ?, ?)",
+        [20, now, 75.0, 0.12, 75.0],
+    )
+    conn.commit()
+
+    result = apply_tracked_exit_fill_atomic(
+        conn,
+        order_id=20,
+        position_id=1,
+        shares_filled=75.0,
+        fill_price=0.12,
+        cumulative_filled=75.0,
+        exit_reason="tp_fixed_harvest",
+        target_status="filled",
+        mode="live",
+    )
+
+    position = conn.execute(
+        "SELECT shares, cost_basis, status, pnl, exit_strategy FROM v2_positions WHERE id = 1"
+    ).fetchone()
+    order_status = conn.execute("SELECT status FROM v2_orders WHERE id = 20").fetchone()[0]
+    conn.close()
+
+    assert result is None
+    assert position[0] == pytest.approx(100.0)
+    assert position[1] == pytest.approx(4.0)
+    assert position[2] == "open"
+    assert position[3] == pytest.approx(0.0)
+    assert position[4] == "d0_xgb_yes_lotto_fixed_tp"
+    assert order_status == "acked"

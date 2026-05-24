@@ -185,7 +185,7 @@ _CREATE_INDEXES = [
     # Covers active statuses only via partial index — closed/resolved orders don't block.
     # order_action != 'SELL' excludes exit orders so a pending SELL doesn't block re-entry.
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_orders_dedup ON v2_orders(city, market_date, bucket, side, mode) WHERE status IN ('new', 'sent', 'acked', 'partial') AND COALESCE(order_action, 'BUY') != 'SELL'",
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_orders_exit_dedup ON v2_orders(source_position_id, exit_reason, mode) WHERE order_action = 'SELL' AND status IN ('new', 'sent', 'acked', 'partial')",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_orders_exit_dedup ON v2_orders(source_position_id, mode) WHERE order_action = 'SELL' AND status IN ('new', 'sent', 'acked', 'partial')",
 ]
 
 
@@ -1418,7 +1418,6 @@ class OMS:
     def _ensure_tables(self):
         """Create v2_orders/fills/positions tables if they don't exist."""
         conn = None
-        raise_metadata_migration_error = False
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -1428,8 +1427,6 @@ class OMS:
             conn.execute(_CREATE_V2_POSITIONS)
             ensure_runtime_state_table(conn)
             ensure_tp_event_tables(conn)
-            for idx in _CREATE_INDEXES:
-                conn.execute(idx)
             # Migration: add latency_ms column if missing
             try:
                 conn.execute("ALTER TABLE v2_orders ADD COLUMN latency_ms REAL")
@@ -1499,6 +1496,7 @@ class OMS:
                 ("observed_max_age_min", "REAL"),
                 ("parent_order_id", "INTEGER"),
                 ("root_signal_id", "INTEGER"),
+                ("signal_id", "INTEGER"),
                 ("model_variant", "TEXT"),
                 ("ghost_proof_count", "INTEGER DEFAULT 0"),
                 ("ghost_last_proof_at", "TEXT"),
@@ -1507,17 +1505,54 @@ class OMS:
                     conn.execute(f"ALTER TABLE v2_orders ADD COLUMN {column_name} {column_sql}")
                 except sqlite3.OperationalError as e:
                     if "duplicate column" not in str(e).lower():
-                        raise_metadata_migration_error = True
                         log.error("Failed to add %s column: %s", column_name, e)
                         raise
+            self._migrate_exit_dedup_index(conn)
+            for idx in _CREATE_INDEXES:
+                conn.execute(idx)
             conn.commit()
         except Exception:
             log.exception("Failed to create OMS tables")
-            if raise_metadata_migration_error:
-                raise
+            raise
         finally:
             if conn:
                 conn.close()
+
+    def _migrate_exit_dedup_index(self, conn: sqlite3.Connection):
+        """Replace legacy exit dedupe keyed by reason with one active SELL per position."""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_v2_orders_exit_dedup'"
+        ).fetchone()
+        existing_sql = str((row[0] if row else "") or "").lower()
+        if "source_position_id, mode" in existing_sql and "exit_reason" not in existing_sql:
+            return
+
+        duplicates = conn.execute(
+            """
+            SELECT source_position_id, mode, COUNT(*) AS n
+            FROM v2_orders
+            WHERE order_action = 'SELL'
+              AND status IN ('new', 'sent', 'acked', 'partial')
+              AND source_position_id IS NOT NULL
+            GROUP BY source_position_id, mode
+            HAVING COUNT(*) > 1
+            LIMIT 5
+            """
+        ).fetchall()
+        if not isinstance(duplicates, list):
+            # Unit tests sometimes use MagicMock connections that do not model
+            # sqlite cursor return types. Real sqlite always returns a list.
+            return
+        if duplicates:
+            summary = [
+                f"pos={row[0]} mode={row[1]} active_sell_count={row[2]}" for row in duplicates
+            ]
+            raise RuntimeError(
+                "Cannot migrate active SELL dedupe index while duplicate active exits exist: "
+                + "; ".join(summary)
+            )
+
+        conn.execute("DROP INDEX IF EXISTS idx_v2_orders_exit_dedup")
 
     def _resolve_min_order_shares(self, signal: dict) -> float:
         """Get the market minimum order size in shares.
@@ -1993,7 +2028,7 @@ class OMS:
         if not position_id:
             return None
 
-        existing = await asyncio.to_thread(self._get_active_exit_order, position_id, exit_reason)
+        existing = await asyncio.to_thread(self._get_active_exit_order, position_id)
         if existing is not None:
             return existing
 
@@ -2118,19 +2153,19 @@ class OMS:
         )
         return order
 
-    def _get_active_exit_order(self, source_position_id: int, exit_reason: str) -> dict | None:
+    def _get_active_exit_order(self, source_position_id: int) -> dict | None:
         """Return an active SELL order for a position if one already exists."""
         conn = None
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
             row = conn.execute(
-                """SELECT id, status, price, shares FROM v2_orders
-                WHERE source_position_id = ? AND exit_reason = ? AND mode = ?
+                """SELECT id, status, price, shares, exit_reason FROM v2_orders
+                WHERE source_position_id = ? AND mode = ?
                   AND order_action = 'SELL'
                   AND status IN ('new', 'sent', 'acked', 'partial')
                 ORDER BY id DESC LIMIT 1""",
-                [source_position_id, exit_reason, self.mode],
+                [source_position_id, self.mode],
             ).fetchone()
             if not row:
                 return None
@@ -2141,7 +2176,7 @@ class OMS:
                 "shares": row[3],
                 "order_action": "SELL",
                 "source_position_id": source_position_id,
-                "exit_reason": exit_reason,
+                "exit_reason": row[4],
             }
         except Exception:
             log.exception("Failed to look up active exit order for position %d", source_position_id)
@@ -3592,6 +3627,41 @@ class OMS:
             if conn:
                 conn.close()
 
+    def _apply_exit_fill_and_record(
+        self,
+        order_id: int,
+        position_id: int,
+        shares_filled: float,
+        fill_price: float,
+        cumulative_filled: float,
+        exit_reason: str,
+        target_status: OrderState,
+    ) -> dict | None:
+        """Atomically apply a tracked SELL fill, record it, and update order status."""
+        from v2.position_manager import apply_tracked_exit_fill_atomic
+
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            return apply_tracked_exit_fill_atomic(
+                conn,
+                order_id=order_id,
+                position_id=position_id,
+                shares_filled=shares_filled,
+                fill_price=fill_price,
+                cumulative_filled=cumulative_filled,
+                exit_reason=exit_reason,
+                target_status=target_status.value,
+                mode=self.mode,
+            )
+        except Exception:
+            log.exception("Exit fill atomic helper failed for order %d", order_id)
+            return None
+        finally:
+            if conn:
+                conn.close()
+
     def _get_recorded_cumulative_fill(self, order_id: int) -> float:
         """Return the latest cumulative matched shares recorded for an order."""
         conn = None
@@ -3686,7 +3756,8 @@ class OMS:
                           market_date, bucket, side, edge, signal_source,
                           condition_id, clob_token_id, lead_hours, status,
                           COALESCE(order_action, 'BUY') AS order_action,
-                          source_position_id, exit_reason
+                          source_position_id, exit_reason, model_variant,
+                          observed_max_source, observed_max_age_min
                 FROM v2_orders
                 WHERE status IN ('sent', 'acked', 'partial')
                 AND mode = 'live' AND clob_order_id IS NOT NULL"""
@@ -3738,11 +3809,26 @@ class OMS:
                         order_id,
                     )
                     if order_shares > 0 and recorded_cumulative >= order_shares - 1e-6:
-                        if current_status != OrderState.FILLED:
-                            await asyncio.to_thread(
-                                self._update_order_status,
+                        if order_action == "SELL" and source_position_id is not None:
+                            exit_result = await asyncio.to_thread(
+                                self._apply_exit_fill_and_record,
                                 order_id,
+                                source_position_id,
+                                recorded_cumulative,
+                                order_price,
+                                recorded_cumulative,
+                                exit_reason,
                                 OrderState.FILLED,
+                            )
+                            if exit_result is None:
+                                log.error(
+                                    "Fill monitor: off-book exit order %d has recorded fill but position/order recovery failed",
+                                    order_id,
+                                )
+                                continue
+                        elif current_status != OrderState.FILLED:
+                            await asyncio.to_thread(
+                                self._update_order_status, order_id, OrderState.FILLED
                             )
                         log.warning(
                             "Fill monitor: order %d is off-book on CLOB snapshot -> filled (recorded_fill=%.2f / %.2f)",
@@ -3784,43 +3870,6 @@ class OMS:
 
                 if order_action == "SELL" and source_position_id is not None and size_matched > 0:
                     fill_price = float(status.get("price", order_price))
-                    recorded_cumulative = await asyncio.to_thread(
-                        self._get_recorded_cumulative_fill,
-                        order_id,
-                    )
-                    delta_filled = max(0.0, size_matched - recorded_cumulative)
-                    if delta_filled > 0:
-                        await asyncio.to_thread(
-                            self._insert_fill,
-                            order_id,
-                            delta_filled,
-                            fill_price,
-                            size_matched,
-                        )
-                        if self.position_manager:
-                            exit_result = await asyncio.to_thread(
-                                self.position_manager.apply_exit_fill,
-                                order_id,
-                                source_position_id,
-                                delta_filled,
-                                fill_price,
-                                exit_reason,
-                            )
-                            if exit_result is None:
-                                log.error(
-                                    "Fill monitor: exit order %d filled but position update FAILED",
-                                    order_id,
-                                )
-                            else:
-                                log.warning(
-                                    "Fill monitor: exit order %d %s %.0f shares @ %.3f → remaining %.0f",
-                                    order_id,
-                                    exit_reason,
-                                    delta_filled,
-                                    fill_price,
-                                    exit_result.get("shares_remaining", 0),
-                                )
-
                     target_status = (
                         OrderState.FILLED
                         if size_matched >= order_shares - 1e-6
@@ -3829,8 +3878,31 @@ class OMS:
                         if clob_status in {"CANCELED", "CANCELLED"}
                         else OrderState.PARTIAL
                     )
-                    if current_status != target_status:
-                        await asyncio.to_thread(self._update_order_status, order_id, target_status)
+                    exit_result = await asyncio.to_thread(
+                        self._apply_exit_fill_and_record,
+                        order_id,
+                        source_position_id,
+                        size_matched,
+                        fill_price,
+                        size_matched,
+                        exit_reason,
+                        target_status,
+                    )
+                    if exit_result is None:
+                        log.error(
+                            "Fill monitor: exit order %d filled but atomic position/fill update FAILED",
+                            order_id,
+                        )
+                        continue
+                    log.warning(
+                        "Fill monitor: exit order %d %s %.0f recorded / %.0f applied @ %.3f → remaining %.0f",
+                        order_id,
+                        exit_reason,
+                        exit_result.get("shares_filled", 0),
+                        exit_result.get("shares_applied", 0),
+                        fill_price,
+                        exit_result.get("shares_remaining", 0),
+                    )
                     continue
 
                 if size_matched > 0:
@@ -3866,6 +3938,9 @@ class OMS:
                                 "condition_id": row["condition_id"],
                                 "clob_token_id": row["clob_token_id"],
                                 "lead_hours": row["lead_hours"],
+                                "model_variant": row["model_variant"],
+                                "observed_max_source": row["observed_max_source"],
+                                "observed_max_age_min": row["observed_max_age_min"],
                                 "mode": "live",
                             }
                             pos_id = await asyncio.to_thread(
