@@ -999,6 +999,8 @@ def test_dashboard_static_labels_entry_budget_and_rejection_sections():
     assert "Entry" in html
     assert "entry_strategy" in html
     assert "RUNNING MAX" in html
+    assert "d0_xgb_no_fixed_tp" in html
+    assert "d0_xgb_yes_lotto_fixed_tp" in html
     assert "D-2" in html
     assert "us_d2_pos" in html
     assert "intl_d2_pos" in html

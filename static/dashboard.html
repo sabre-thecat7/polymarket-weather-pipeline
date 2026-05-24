@@ -1107,8 +1107,13 @@
             } else if (entryStrategy === 'passive_no_empty_book') {
                 srcPill = '<span class="pill pill-passive">PASSIVE</span>';
             }
-            // TP Status: ACTIVE = will execute sells (YES lotto only), TRACK = shadow tracking only
-            const tpSellSegments = new Set(['yes_lotto', 'yes_lotto_tail']);
+            // TP Status: ACTIVE = live executable, TRACK = shadow tracking only
+            const tpSellSegments = new Set([
+                'yes_lotto',
+                'yes_lotto_tail',
+                'd0_xgb_no_fixed_tp',
+                'd0_xgb_yes_lotto_fixed_tp',
+            ]);
             const willExecute = currentMode === 'live' && tpSellSegments.has(p.exit_strategy);
             let tpStatus = '';
             if (p.tp_activated) {
@@ -1977,7 +1982,12 @@
                         ? '<span class="pill pill-hold">HOLD</span>'
                         : `<span class="pill pill-trail">${(p.exit_strategy || '').replace('yes_','').replace('no_','').toUpperCase()}</span>`)
                     : '—';
-                const tpSellSegs = new Set(['yes_lotto', 'yes_lotto_tail']);
+                const tpSellSegs = new Set([
+                    'yes_lotto',
+                    'yes_lotto_tail',
+                    'd0_xgb_no_fixed_tp',
+                    'd0_xgb_yes_lotto_fixed_tp',
+                ]);
                 const tpWillExec = currentMode === 'live' && tpSellSegs.has(p.exit_strategy);
                 const tpLabel = p.tp_activated ? (tpWillExec ? 'ACTIVE' : 'TRACK') : '';
                 const tpClass = tpWillExec ? 'text-yellow-400' : 'text-slate-500';
