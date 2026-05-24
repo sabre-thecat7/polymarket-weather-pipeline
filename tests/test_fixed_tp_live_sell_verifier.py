@@ -138,6 +138,7 @@ async def test_standalone_verifier_wires_redis_into_oms(monkeypatch):
         lambda position_id=None: _position(shares=12.0),
     )
     monkeypatch.setattr(verifier, "get_async_redis", lambda: fake_redis)
+    monkeypatch.setattr(verifier, "Exchange", lambda: "fake-exchange")
     monkeypatch.setattr(verifier, "OMS", RecordingOMS)
 
     result = await verifier.verify_fixed_tp_live_sell(position_id=101)
@@ -146,4 +147,5 @@ async def test_standalone_verifier_wires_redis_into_oms(monkeypatch):
     assert result["dry_run"] is True
     assert created[0].kwargs["mode"] == "live"
     assert created[0].kwargs["redis"] is fake_redis
+    assert created[0].kwargs["exchange"] == "fake-exchange"
     assert fake_redis.closed is True

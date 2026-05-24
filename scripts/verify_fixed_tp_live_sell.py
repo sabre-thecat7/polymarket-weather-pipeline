@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any
 
 from db_router import get_conn
+from v2.exchange import Exchange
 from v2.oms import OMS
 from v2.redis_client import get_async_redis
 
@@ -113,7 +114,7 @@ async def verify_fixed_tp_live_sell(
     created_redis = None
     if oms is None:
         created_redis = get_async_redis()
-        oms = OMS(mode="live", redis=created_redis)
+        oms = OMS(mode="live", redis=created_redis, exchange=Exchange())
 
     try:
         quote = await oms.get_executable_exit_price(position)
