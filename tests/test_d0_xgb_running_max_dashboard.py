@@ -368,6 +368,213 @@ def test_trades_endpoint_handles_legacy_orders_without_execution_algo():
     assert result["trades"][0]["source"] == "xgb"
 
 
+def test_trades_endpoint_separates_tp_strategy_from_sell_execution():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            price REAL,
+            simulated_fill_price REAL,
+            lead_hours INTEGER,
+            signal_source TEXT,
+            edge REAL,
+            execution_algo TEXT,
+            order_action TEXT,
+            exit_reason TEXT,
+            source_position_id INTEGER,
+            status TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_activated INTEGER,
+            trail_peak REAL,
+            status TEXT,
+            exit_price REAL,
+            pnl REAL,
+            resolution_source TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        "INSERT INTO v2_orders VALUES "
+        "(1, '2099-01-01T10:00:00+00:00', 0.08, NULL, 0, 'xgb', 0.10, "
+        "'d0_xgb_running_max_limit_escalation', 'BUY', NULL, NULL, 'filled', 'live')"
+    )
+    conn.execute(
+        "INSERT INTO v2_positions VALUES "
+        "(10, 1, 'Toronto', '2099-01-01', '15°C', 'YES', 0.08, 65, 5.20, "
+        "'d0_xgb_yes_lotto_fixed_tp', 3.0, 1, 0.45, 'open', NULL, 0.0, NULL, 'live')"
+    )
+    conn.commit()
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=conn),
+        patch("dashboard_v2_api._get_redis") as redis_factory,
+    ):
+        redis_factory.return_value.hgetall.return_value = {}
+        redis_factory.return_value.close.return_value = None
+        result = _run(dashboard_v2_api.trades(mode="live"))
+
+    trade = result["trades"][0]
+    assert trade["exit_strategy"] == "d0_xgb_yes_lotto_fixed_tp"
+    assert trade["tp_status"] == "triggered_no_sell"
+    assert trade["tp_trigger_price"] == 0.24
+    assert trade["tp_peak_price"] == 0.45
+    assert trade["tp_sell_order_count"] == 0
+    assert trade["tp_filled_sell_count"] == 0
+
+
+def test_positions_endpoint_surfaces_triggered_tp_without_sell_order():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            price REAL,
+            simulated_fill_price REAL,
+            lead_hours INTEGER,
+            signal_source TEXT,
+            edge REAL,
+            execution_algo TEXT,
+            order_action TEXT,
+            exit_reason TEXT,
+            source_position_id INTEGER,
+            status TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            tp_activated INTEGER,
+            trail_peak REAL,
+            pnl REAL,
+            status TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        "INSERT INTO v2_orders VALUES "
+        "(1, '2099-01-01T10:00:00+00:00', 0.08, NULL, 0, 'xgb', 0.10, "
+        "'d0_xgb_running_max_limit_escalation', 'BUY', NULL, NULL, 'filled', 'live')"
+    )
+    conn.execute(
+        "INSERT INTO v2_positions VALUES "
+        "(10, 1, 'Toronto', '2099-01-01', '15°C', 'YES', 0.08, 65, 5.20, "
+        "'d0_xgb_yes_lotto_fixed_tp', 3.0, 0.15, 0.75, 1, 0.45, 0.0, 'open', 'live')"
+    )
+    conn.commit()
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=conn),
+        patch("dashboard_v2_api._get_redis") as redis_factory,
+    ):
+        redis_factory.return_value.hgetall.return_value = {}
+        redis_factory.return_value.close.return_value = None
+        result = _run(dashboard_v2_api.positions(mode="live"))
+
+    position = result["positions"][0]
+    assert position["exit_strategy"] == "d0_xgb_yes_lotto_fixed_tp"
+    assert position["tp_status"] == "triggered_no_sell"
+    assert position["tp_sell_order_count"] == 0
+    assert position["tp_filled_sell_count"] == 0
+
+
+def test_orders_endpoint_exposes_exit_order_metadata():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            shares REAL,
+            edge REAL,
+            signal_source TEXT,
+            status TEXT,
+            mode TEXT,
+            lead_hours INTEGER,
+            simulated_fill_price REAL,
+            reject_reason TEXT,
+            execution_algo TEXT,
+            order_action TEXT,
+            exit_reason TEXT,
+            source_position_id INTEGER
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, shares, edge,
+            signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason, source_position_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            "2099-01-01T10:00:00+00:00",
+            "Toronto",
+            "2099-01-01",
+            "15°C",
+            "YES",
+            0.25,
+            12.5,
+            50.0,
+            0.10,
+            "xgb",
+            "new",
+            "live",
+            0,
+            None,
+            None,
+            "d0_xgb_running_max_limit_escalation",
+            "SELL",
+            "tp_fixed_harvest",
+            10,
+        ),
+    )
+    conn.commit()
+
+    with patch("dashboard_v2_api._get_db", return_value=conn):
+        result = _run(dashboard_v2_api.orders(mode="live"))
+
+    order = result["orders"][0]
+    assert order["order_action"] == "SELL"
+    assert order["exit_reason"] == "tp_fixed_harvest"
+    assert order["source_position_id"] == 10
+    assert order["is_exit_order"] is True
+
+
 def test_static_dashboard_knows_d0_xgb_strategy():
     html = open("static/dashboard.html").read()
 

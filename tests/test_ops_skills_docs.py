@@ -108,6 +108,15 @@ def test_ops_commands_doc_lists_canonical_commands_and_clean_windows():
     assert "May 21 or May 22" in text
     assert "What | Why | How" in text
     assert "uv run python -m scripts.reconcile_live --api-check" in text
+    assert "uv run python -m scripts.verify_fixed_tp_live_sell" in text
+    assert "--position-id <v2_position_id>" in text
+    assert "--max-shares 5" in text
+    assert (
+        "uv run python -m scripts.verify_fixed_tp_live_sell --position-id "
+        "<v2_position_id> --max-shares 5 --execute --confirm "
+        "LIVE_FIXED_TP_SELL"
+    ) in text
+    assert "script caps the SELL at 5 shares" in text
 
 
 def test_codex_skill_installer_has_safe_default_copy_mode():

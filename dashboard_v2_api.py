@@ -907,14 +907,47 @@ async def positions(mode: str = "dry"):
         order_columns = _v2_order_columns(conn)
         lead_select = _lead_select_expr(order_columns, "o")
         execution_algo_select = _execution_algo_select_expr(order_columns, "o")
+        if {"order_action", "source_position_id"}.issubset(order_columns):
+            status_expr = "LOWER(COALESCE(status, ''))" if "status" in order_columns else "''"
+            exit_reason_filter = (
+                "AND exit_reason IN ('tp_fixed_harvest', 'tp_trailing', 'tp_manual_visibility_test')"
+                if "exit_reason" in order_columns
+                else ""
+            )
+            tp_counts_sql = f"""
+            LEFT JOIN (
+                SELECT source_position_id AS position_id,
+                       COUNT(*) AS tp_sell_order_count,
+                       SUM(CASE WHEN {status_expr} IN
+                           ('filled', 'partial', 'closed', 'resolved', 'settled')
+                           THEN 1 ELSE 0 END) AS tp_filled_sell_count
+                FROM v2_orders
+                WHERE UPPER(COALESCE(order_action, '')) = 'SELL'
+                  AND source_position_id IS NOT NULL
+                  {exit_reason_filter}
+                GROUP BY source_position_id
+            ) tp ON tp.position_id = p.id
+            """
+        else:
+            tp_counts_sql = """
+            LEFT JOIN (
+                SELECT NULL AS position_id,
+                       0 AS tp_sell_order_count,
+                       0 AS tp_filled_sell_count
+                WHERE 0
+            ) tp ON tp.position_id = p.id
+            """
         rows = conn.execute(
             f"""SELECT p.id, p.order_id, p.city, p.market_date, p.bucket, p.side,
                       p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
                       p.tp_activation, p.tp_pullback, p.tp_take_pct,
                       p.tp_activated, p.trail_peak, p.pnl,
-                      {lead_select}, o.signal_source, {execution_algo_select}
+                      {lead_select}, o.signal_source, {execution_algo_select},
+                      COALESCE(tp.tp_sell_order_count, 0) AS tp_sell_order_count,
+                      COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count
             FROM v2_positions p
             LEFT JOIN v2_orders o ON o.id = p.order_id
+            {tp_counts_sql}
             WHERE p.status = 'open' AND p.mode = ?
             AND p.market_date >= ?
             ORDER BY p.market_date, p.city""",
@@ -952,6 +985,16 @@ async def positions(mode: str = "dry"):
             )
             lead = _lead_label(pos["lead_hours"])
             entry_strategy = _entry_strategy(pos["signal_source"], pos["execution_algo"])
+            tp_sell_order_count = int(pos["tp_sell_order_count"] or 0)
+            tp_filled_sell_count = int(pos["tp_filled_sell_count"] or 0)
+            if pos["tp_activation"] is None:
+                tp_status = "not_configured"
+            elif tp_sell_order_count > 0:
+                tp_status = "sell_ordered"
+            elif pos["tp_activated"]:
+                tp_status = "triggered_no_sell"
+            else:
+                tp_status = "armed"
             open_positions.append(
                 {
                     "id": pos["id"],
@@ -984,6 +1027,9 @@ async def positions(mode: str = "dry"):
                     "tp_trigger": round(pos["trail_peak"] * (1 - float(pos["tp_pullback"])), 3)
                     if pos["tp_activated"] and pos["trail_peak"] and pos["tp_pullback"]
                     else None,
+                    "tp_status": tp_status,
+                    "tp_sell_order_count": tp_sell_order_count,
+                    "tp_filled_sell_count": tp_filled_sell_count,
                     "partial_pnl": round(pos["pnl"] or 0, 2),
                     "lead": lead,
                     "entry_strategy": entry_strategy,
@@ -1056,11 +1102,27 @@ async def orders(mode: str = "dry"):
         lead_expr = _lead_bucket_sql(order_columns, "o")
         reject_reason_expr = _reject_reason_expr(order_columns, "o")
         execution_algo_select = _execution_algo_select_expr(order_columns, "o")
+        action_select = (
+            "COALESCE(o.order_action, 'BUY') AS order_action"
+            if "order_action" in order_columns
+            else "'BUY' AS order_action"
+        )
+        exit_reason_select = (
+            "o.exit_reason AS exit_reason"
+            if "exit_reason" in order_columns
+            else "NULL AS exit_reason"
+        )
+        source_position_select = (
+            "o.source_position_id AS source_position_id"
+            if "source_position_id" in order_columns
+            else "NULL AS source_position_id"
+        )
         rows = conn.execute(
             f"""SELECT o.ts, o.city, o.market_date, o.bucket, o.side, o.price, o.size_usd,
                       o.shares, o.edge, o.signal_source, o.status, o.mode, {lead_select},
                       o.simulated_fill_price, {reject_reason_expr} AS reject_reason,
-                      {execution_algo_select}
+                      {execution_algo_select}, {action_select}, {exit_reason_select},
+                      {source_position_select}
             FROM v2_orders o
             WHERE o.status IN (
                 'filled', 'rejected', 'cancelled', 'canceled',
@@ -1076,6 +1138,7 @@ async def orders(mode: str = "dry"):
         for row in rows:
             item = dict(row)
             item["lead_label"] = _lead_label(item.get("lead_hours"))
+            item["is_exit_order"] = str(item.get("order_action") or "BUY").upper() == "SELL"
             item["entry_strategy"] = _entry_strategy(
                 item.get("signal_source"),
                 item.get("execution_algo"),
@@ -1581,6 +1644,32 @@ async def trades(mode: str = "dry"):
     try:
         order_columns = _v2_order_columns(conn)
         execution_algo_select = _execution_algo_select_expr(order_columns, "o")
+        if {"order_action", "exit_reason", "source_position_id"}.issubset(order_columns):
+            status_expr = "LOWER(COALESCE(status, ''))" if "status" in order_columns else "''"
+            tp_counts_sql = f"""
+            LEFT JOIN (
+                SELECT source_position_id AS position_id,
+                       COUNT(*) AS tp_sell_order_count,
+                       SUM(CASE WHEN {status_expr} IN
+                           ('filled', 'partial', 'closed', 'resolved', 'settled')
+                           THEN 1 ELSE 0 END) AS tp_filled_sell_count,
+                       MAX(exit_reason) AS last_tp_exit_reason
+                FROM v2_orders
+                WHERE UPPER(COALESCE(order_action, '')) = 'SELL'
+                  AND exit_reason IN ('tp_fixed_harvest', 'tp_trailing', 'tp_manual_visibility_test')
+                GROUP BY source_position_id
+            ) tp ON tp.position_id = p.id
+            """
+        else:
+            tp_counts_sql = """
+            LEFT JOIN (
+                SELECT NULL AS position_id,
+                       0 AS tp_sell_order_count,
+                       0 AS tp_filled_sell_count,
+                       NULL AS last_tp_exit_reason
+                WHERE 0
+            ) tp ON tp.position_id = p.id
+            """
         rows = conn.execute(
             """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
                       p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
@@ -1588,13 +1677,18 @@ async def trades(mode: str = "dry"):
                       p.status, p.exit_price, p.pnl, p.resolution_source,
                       o.lead_hours, o.signal_source, o.edge, o.ts as order_ts,
                       o.price as target_price, o.simulated_fill_price,
-                      {execution_algo_select}
+                      {execution_algo_select},
+                      COALESCE(tp.tp_sell_order_count, 0) AS tp_sell_order_count,
+                      COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count,
+                      tp.last_tp_exit_reason AS last_tp_exit_reason
             FROM v2_positions p
             LEFT JOIN v2_orders o ON p.order_id = o.id
+            {tp_counts_sql}
             WHERE p.status IN ('open', 'closed') AND p.mode = ?
             AND p.market_date >= ?
             ORDER BY p.status ASC, p.market_date DESC, p.city""".format(
-                execution_algo_select=execution_algo_select
+                execution_algo_select=execution_algo_select,
+                tp_counts_sql=tp_counts_sql,
             ),
             [mode, _epoch(mode)],
         ).fetchall()
@@ -1642,6 +1736,20 @@ async def trades(mode: str = "dry"):
             slippage_pct = round(slippage / target * 100, 2) if slippage and target else None
 
             entry_strategy = _entry_strategy(pos["signal_source"], pos["execution_algo"])
+            tp_trigger_price = None
+            if pos["tp_activation"] and entry:
+                tp_trigger_price = round(float(entry) * float(pos["tp_activation"]), 4)
+            tp_peak_price = round(float(pos["trail_peak"]), 4) if pos["trail_peak"] else None
+            tp_sell_order_count = int(pos["tp_sell_order_count"] or 0)
+            tp_filled_sell_count = int(pos["tp_filled_sell_count"] or 0)
+            if pos["tp_activation"] is None:
+                tp_status = "not_configured"
+            elif tp_sell_order_count > 0:
+                tp_status = "sell_ordered"
+            elif pos["tp_activated"]:
+                tp_status = "triggered_no_sell"
+            else:
+                tp_status = "armed"
             all_trades.append(
                 {
                     "id": pos["id"],
@@ -1668,6 +1776,12 @@ async def trades(mode: str = "dry"):
                     "total_pnl": round(realized_pnl + partial_tp_pnl + unrealized, 2),
                     "exit_strategy": pos["exit_strategy"],
                     "tp_activated": bool(pos["tp_activated"]),
+                    "tp_status": tp_status,
+                    "tp_trigger_price": tp_trigger_price,
+                    "tp_peak_price": tp_peak_price,
+                    "tp_sell_order_count": tp_sell_order_count,
+                    "tp_filled_sell_count": tp_filled_sell_count,
+                    "last_tp_exit_reason": pos["last_tp_exit_reason"],
                     "status": pos["status"],
                     "exit_price": pos["exit_price"],
                     "resolution_source": pos["resolution_source"],

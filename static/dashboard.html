@@ -477,8 +477,8 @@
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('cost_basis')">Cost ⇅</th>
                             <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortPositions('current_value')">Value ⇅</th>
                             <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('entry_strategy')">Entry ⇅</th>
-                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('exit_strategy')">Exit ⇅</th>
-                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('tp_activated')">TP</th>
+                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('exit_strategy')">TP Strategy ⇅</th>
+                            <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortPositions('tp_activated')">TP Status</th>
                         </tr>
                     </thead>
                     <tbody id="positions-body"></tbody>
@@ -679,6 +679,10 @@
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('cost_basis')">Cost ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('unrealized_pnl')">MTM ⇅</th>
                         <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('total_pnl')">P&L ⇅</th>
+                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('exit_strategy')">TP Strategy ⇅</th>
+                        <th class="text-center p-2 cursor-pointer hover:text-white" onclick="sortTrades('tp_status')">TP Status ⇅</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('tp_sell_order_count')">TP Sell Orders ⇅</th>
+                        <th class="text-right p-2 cursor-pointer hover:text-white" onclick="sortTrades('tp_filled_sell_count')">TP Filled Sells ⇅</th>
                     </tr>
                 </thead>
                 <tbody id="trades-body"></tbody>
@@ -1107,7 +1111,7 @@
             } else if (entryStrategy === 'passive_no_empty_book') {
                 srcPill = '<span class="pill pill-passive">PASSIVE</span>';
             }
-            // TP Status: ACTIVE = live executable, TRACK = shadow tracking only
+            // TP Status: separate configured strategy from actual SELL order state.
             const tpSellSegments = new Set([
                 'yes_lotto',
                 'yes_lotto_tail',
@@ -1115,9 +1119,17 @@
                 'd0_xgb_yes_lotto_fixed_tp',
             ]);
             const willExecute = currentMode === 'live' && tpSellSegments.has(p.exit_strategy);
+            const sellCount = Number(p.tp_sell_order_count || 0);
+            const apiTpStatus = p.tp_status || null;
             let tpStatus = '';
-            if (p.tp_activated) {
-                const label = willExecute ? 'ACTIVE' : 'TRACK';
+            if (apiTpStatus === 'sell_ordered') {
+                tpStatus = `<span class="text-green-400 font-bold">SELL ORDERED</span>`
+                    + `<br><span class="text-xs text-slate-500">${sellCount} TP sell order${sellCount === 1 ? '' : 's'}</span>`;
+            } else if (apiTpStatus === 'triggered_no_sell') {
+                tpStatus = `<span class="text-red-400 font-bold">TRIGGERED NO SELL</span>`
+                    + `<br><span class="text-xs text-slate-500">peak ${p.trail_peak} → ${p.tp_trigger}</span>`;
+            } else if (p.tp_activated) {
+                const label = willExecute ? 'TRIGGERED' : 'TRACK';
                 const labelClass = willExecute ? 'text-yellow-400' : 'text-slate-500';
                 const dist = p.current_price && p.tp_trigger
                     ? ((p.current_price - p.tp_trigger) / p.current_price * 100).toFixed(0)
@@ -1553,6 +1565,16 @@
             const costBasis = isSkipped ? '$0' : fmtUsd(t.cost_basis || 0);
             const mtm = isSkipped ? 'SKIPPED' : fmt(t.unrealized_pnl || 0);
             const total = isSkipped ? escapeHtml(reason || 'skipped') : fmt(t.total_pnl || 0);
+            const tpStrategy = t.exit_strategy || 'hold';
+            const tpStatus = t.tp_status || 'not_configured';
+            const tpStatusClass = tpStatus === 'triggered_no_sell'
+                ? 'text-yellow-400 font-bold'
+                : tpStatus === 'sell_ordered'
+                    ? 'text-green-400'
+                    : 'text-slate-400';
+            const tpHint = tpStatus === 'triggered_no_sell'
+                ? '<div class="text-[10px] text-yellow-500">triggered_no_sell</div>'
+                : '';
             return `<tr class="table-row border-b border-dark-700">
                 <td class="p-2 text-white">${t.city}${source === 'running_max' || source === 'd0_xgb_running_max' ? `<div class="mt-1">${srcPill}</div>` : ''}</td>
                 <td class="p-2">${marketDate}</td>
@@ -1562,6 +1584,10 @@
                 <td class="p-2 text-right">${costBasis}</td>
                 <td class="p-2 text-right font-mono ${isSkipped ? 'text-yellow-400' : pnlClass(t.unrealized_pnl || 0)}">${mtm}</td>
                 <td class="p-2 text-right font-mono font-bold ${isSkipped ? 'text-yellow-400' : plClass}">${total}</td>
+                <td class="p-2 text-center text-xs">${escapeHtml(tpStrategy)}</td>
+                <td class="p-2 text-center text-xs ${tpStatusClass}">${escapeHtml(tpStatus)}${tpHint}</td>
+                <td class="p-2 text-right font-mono">${t.tp_sell_order_count || 0}</td>
+                <td class="p-2 text-right font-mono">${t.tp_filled_sell_count || 0}</td>
             </tr>`;
         }).join('');
     }

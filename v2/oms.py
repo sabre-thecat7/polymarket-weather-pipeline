@@ -1218,6 +1218,28 @@ class OMS:
             log.debug("Failed to read depth for %s — using 0", token_id)
             return {"ask_depth": 0, "bid_depth": 0, "bid": 0, "ask": 0}
 
+    async def get_executable_exit_price(self, position: dict) -> dict:
+        """Return executable bid for selling a position's side token.
+
+        The return shape is intentionally dict-based so callers can record
+        block reasons in v2_tp_events without guessing.
+        """
+        token_id = position.get("clob_token_id")
+        if not token_id:
+            return {"price": None, "source": "redis_depth", "reason": "missing_token_id"}
+
+        depth = await self._read_book_depth(str(token_id))
+        bid_raw = depth.get("bid")
+        try:
+            bid = float(bid_raw)
+        except (TypeError, ValueError):
+            bid = 0.0
+
+        if bid <= 0:
+            return {"price": None, "source": "redis_depth", "reason": "missing_bid"}
+
+        return {"price": bid, "source": "redis_depth", "reason": None}
+
     def _is_duplicate(self, signal: dict) -> bool:
         """Check if we already have an active order on this city+date+bucket+side.
         Also blocks opposing positions (YES+NO on same bucket = guaranteed loss).

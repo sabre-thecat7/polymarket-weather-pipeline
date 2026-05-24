@@ -1006,6 +1006,10 @@ def test_dashboard_static_labels_entry_budget_and_rejection_sections():
     assert "intl_d2_pos" in html
     assert "reject_reasons_today" in html
     assert "rejects_by_lead_today" in html
+    assert "TP Strategy" in html
+    assert "TP Status" in html
+    assert "TP Sell Orders" in html
+    assert "triggered_no_sell" in html
 
 
 def test_dashboard_static_labels_d0_running_max_fills_no_fills_and_kpis():

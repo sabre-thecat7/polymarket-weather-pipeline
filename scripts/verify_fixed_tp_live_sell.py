@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sqlite3
+from typing import Any
+
+from db_router import get_conn
+from v2.oms import OMS
+
+CONFIRM_TOKEN = "LIVE_FIXED_TP_SELL"
+MAX_VERIFY_SHARES = 5.0
+
+
+def _row_to_dict(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> dict[str, Any]:
+    return {description[0]: value for description, value in zip(cursor.description, row)}
+
+
+def load_one_open_live_fixed_tp_position(position_id: int | None = None) -> dict[str, Any] | None:
+    conn = get_conn("trading")
+    try:
+        position_filter = ""
+        params: tuple[Any, ...] = ()
+        if position_id is not None:
+            position_filter = "AND p.id = ?"
+            params = (position_id,)
+
+        cur = conn.execute(
+            f"""
+            SELECT
+                p.id,
+                p.order_id,
+                o.signal_id,
+                p.city,
+                p.market_date,
+                p.bucket,
+                p.side,
+                p.entry_price,
+                p.shares,
+                p.cost_basis,
+                p.exit_strategy,
+                p.tp_activation,
+                p.tp_take_pct,
+                p.trail_peak,
+                p.tp_activated,
+                p.status,
+                p.mode,
+                o.condition_id,
+                o.clob_token_id,
+                o.lead_hours,
+                o.local_hour,
+                o.hours_to_peak,
+                p.created_at,
+                p.updated_at
+            FROM v2_positions p
+            JOIN v2_orders o ON o.id = p.order_id
+            WHERE p.status = 'open'
+              AND p.mode = 'live'
+              AND COALESCE(p.shares, 0) > 0
+              AND p.exit_strategy LIKE '%fixed_tp%'
+              {position_filter}
+            ORDER BY p.id
+            LIMIT 1
+            """,
+            params,
+        )
+        row = cur.fetchone()
+        return _row_to_dict(cur, row) if row else None
+    finally:
+        conn.close()
+
+
+def _quote_price(quote: Any) -> float | None:
+    if quote is None:
+        return None
+    if isinstance(quote, dict):
+        price = quote.get("price")
+    else:
+        price = quote
+    if price is None:
+        return None
+    return float(price)
+
+
+async def verify_fixed_tp_live_sell(
+    *,
+    execute: bool = False,
+    confirm: str | None = None,
+    position_id: int | None = None,
+    max_shares: float = MAX_VERIFY_SHARES,
+    oms: OMS | None = None,
+) -> dict[str, Any]:
+    if execute and confirm != CONFIRM_TOKEN:
+        raise ValueError(f"--execute requires --confirm {CONFIRM_TOKEN}")
+    if max_shares <= 0 or max_shares > MAX_VERIFY_SHARES:
+        raise ValueError(f"--max-shares must be > 0 and <= {MAX_VERIFY_SHARES:g}")
+
+    position = load_one_open_live_fixed_tp_position(position_id=position_id)
+    if position is None:
+        return {
+            "ok": False,
+            "execute": execute,
+            "reason": "no_open_live_fixed_tp_position",
+            "position_id": position_id,
+        }
+
+    shares = float(position.get("shares") or 0.0)
+    capped_shares = min(shares, max_shares)
+    take_pct = capped_shares / shares if shares > 0 else 0.0
+
+    oms = oms or OMS(mode="live")
+    quote = await oms.get_executable_exit_price(position)
+    exit_price = _quote_price(quote)
+    result: dict[str, Any] = {
+        "ok": exit_price is not None,
+        "execute": execute,
+        "position_id": position["id"],
+        "city": position["city"],
+        "market_date": position["market_date"],
+        "bucket": position["bucket"],
+        "side": position["side"],
+        "position_shares": shares,
+        "max_sell_shares": max_shares,
+        "sell_shares": capped_shares,
+        "take_pct": take_pct,
+        "quote": quote,
+        "exit_price": exit_price,
+    }
+
+    if exit_price is None:
+        result["reason"] = "no_executable_exit_price"
+        return result
+
+    if not execute:
+        result["dry_run"] = True
+        result["reason"] = "dry_run_no_order_submitted"
+        return result
+
+    order = await oms.submit_position_exit(
+        position,
+        exit_price=exit_price,
+        take_pct=take_pct,
+        exit_reason="tp_live_verification",
+    )
+    result["dry_run"] = False
+    result["order"] = order
+    result["ok"] = order is not None
+    if order is None:
+        result["reason"] = "submit_position_exit_returned_none"
+    return result
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Safely verify one live fixed-TP SELL path with a 5-share cap."
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Submit the capped live SELL. Omit for dry-run quote only.",
+    )
+    parser.add_argument(
+        "--confirm",
+        help=f"Required with --execute. Must equal {CONFIRM_TOKEN}.",
+    )
+    parser.add_argument(
+        "--position-id",
+        type=int,
+        help="Optional v2_positions.id to verify. Defaults to the oldest open live fixed-TP position.",
+    )
+    parser.add_argument(
+        "--max-shares",
+        type=float,
+        default=MAX_VERIFY_SHARES,
+        help=f"Maximum live shares to sell. Must be <= {MAX_VERIFY_SHARES:g}.",
+    )
+    return parser
+
+
+async def _async_main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = await verify_fixed_tp_live_sell(
+            execute=args.execute,
+            confirm=args.confirm,
+            position_id=args.position_id,
+            max_shares=args.max_shares,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, sort_keys=True, default=str))
+    return 0 if result.get("ok") else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    return asyncio.run(_async_main(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

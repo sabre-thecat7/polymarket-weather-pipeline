@@ -13,6 +13,7 @@ Real-time checks capture sub-minute pullbacks that 5-min polling misses.
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import sqlite3
@@ -43,8 +44,9 @@ GUARD_COUNTER_FLUSH_INTERVAL = 60  # Persist guard counters every minute
 
 # ── Snapshot fallback (spec 2026-04-27) ───────────────────────────
 # When a position's realtime WS update is stale > 10 min, run a parallel
-# activation path using market_snapshots mid price. Activation only — the
-# fallback never places SELL orders. When WS recovers, realtime takes over.
+# activation path using market_snapshots. For fixed-TP segments only, fallback
+# may submit a SELL after a current executable book bid confirms the trigger.
+# Snapshot price is a trigger hint, never the execution price.
 SNAPSHOT_FALLBACK_STALE_THRESHOLD_S = 600  # 10 min
 SNAPSHOT_FALLBACK_ENABLED = True  # kill switch for emergencies
 SNAPSHOT_FALLBACK_TRIGGER_SOURCE = "snapshot_fallback"
@@ -213,19 +215,30 @@ async def _snapshot_fallback_sweep_impl(
     last_rt_ts: dict[str, float],
     now_monotonic: float,
     get_snapshot_price,
+    get_executable_exit_price=None,
+    submit_exit_order=None,
 ) -> dict:
     """Pure-ish sweep implementation — DB calls off-threaded with their own connections.
 
-    Returns dict with counts: activated, peaks, stale_count, errors.
-    Does NOT call any external services. The real ExitMonitor wires this to
-    a market_snapshots query. Each sync helper acquires its own connection so
-    SQLite's default check_same_thread=True is satisfied.
+    Returns dict with counts: activated, peaks, stale_count, exit_attempts,
+    exit_orders, exit_blocked, errors. The real ExitMonitor wires this to a
+    market_snapshots query and optional fixed-TP exit handlers. Each sync helper
+    acquires its own connection so SQLite's default check_same_thread=True is
+    satisfied.
     """
     import asyncio as _asyncio
 
     # Initial position query — off-thread (blocking SELECT, opens own conn)
     rows = await _asyncio.to_thread(_query_open_yes_live_positions)
-    counts = {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+    counts = {
+        "activated": 0,
+        "peaks": 0,
+        "stale_count": 0,
+        "exit_attempts": 0,
+        "exit_orders": 0,
+        "exit_blocked": 0,
+        "errors": 0,
+    }
 
     for row in rows:
         try:
@@ -249,23 +262,65 @@ async def _snapshot_fallback_sweep_impl(
 
             decision = _fallback_decide(pos, float(snapshot_price))
             if decision["action"] == "skip":
+                if not (
+                    decision.get("skip_reason") == "no_state_change"
+                    and _fallback_fixed_tp_triggered(pos, float(snapshot_price))
+                ):
+                    log.debug(
+                        "snapshot fallback skip: pos=%d reason=%s",
+                        pos["id"],
+                        decision["skip_reason"],
+                    )
+                    continue
+                new_peak = max(
+                    float(pos.get("trail_peak") or 0.0),
+                    float(snapshot_price),
+                )
+                outcome = "noop"
                 log.debug(
-                    "snapshot fallback skip: pos=%d reason=%s",
+                    "snapshot fallback retry fixed TP exit: pos=%d reason=%s",
                     pos["id"],
                     decision["skip_reason"],
                 )
-                continue
+            else:
+                new_peak = decision["new_peak"]
 
-            new_peak = decision["new_peak"]
+                # Off-thread the UPDATE+INSERT+COMMIT block (opens own conn)
+                outcome = await _asyncio.to_thread(
+                    _apply_decision_sync, pos, decision, snapshot_price, new_peak
+                )
+                if outcome == "activated":
+                    counts["activated"] += 1
+                elif outcome == "peak_updated":
+                    counts["peaks"] += 1
 
-            # Off-thread the UPDATE+INSERT+COMMIT block (opens own conn)
-            outcome = await _asyncio.to_thread(
-                _apply_decision_sync, pos, decision, snapshot_price, new_peak
-            )
-            if outcome == "activated":
-                counts["activated"] += 1
-            elif outcome == "peak_updated":
-                counts["peaks"] += 1
+            should_check_exit = outcome in {"activated", "peak_updated"}
+            exit_peak = float(new_peak)
+            if (
+                not should_check_exit
+                and decision.get("skip_reason") == "no_state_change"
+                and _fallback_fixed_tp_triggered(pos, float(snapshot_price))
+            ):
+                should_check_exit = True
+                exit_peak = max(
+                    float(pos.get("trail_peak") or 0.0),
+                    float(snapshot_price),
+                )
+
+            if should_check_exit:
+                status, _order_id = await _maybe_submit_fallback_fixed_tp_exit(
+                    pos,
+                    snapshot_price=float(snapshot_price),
+                    peak_price=exit_peak,
+                    get_executable_exit_price=get_executable_exit_price,
+                    submit_exit_order=submit_exit_order,
+                )
+                if status != "skip":
+                    counts["exit_attempts"] += 1
+                if status == "order":
+                    counts["exit_orders"] += 1
+                elif status == "blocked":
+                    counts["exit_blocked"] += 1
 
         except Exception as exc:
             log.warning(
@@ -276,6 +331,21 @@ async def _snapshot_fallback_sweep_impl(
             counts["errors"] += 1
 
     return counts
+
+
+def _fallback_fixed_tp_triggered(pos: dict, snapshot_price: float) -> bool:
+    """Return whether a fixed-TP position is already triggered by snapshot price."""
+    from v2.tp_policy import TP_EXIT_STYLE_FIXED, tp_exit_style_for_segment
+
+    if tp_exit_style_for_segment(pos.get("exit_strategy")) != TP_EXIT_STYLE_FIXED:
+        return False
+    if int(pos.get("tp_activated") or 0) != 1:
+        return False
+    try:
+        trigger_price = float(pos["entry_price"]) * float(pos["tp_activation"])
+        return float(snapshot_price) >= trigger_price
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _now_iso() -> str:
@@ -324,6 +394,174 @@ def _insert_fallback_tp_event_with_ts(
             peak_price,
         ),
     )
+
+
+def _insert_fallback_exit_event_with_ts(
+    conn,
+    pos: dict,
+    *,
+    event_type: str,
+    current_price: float,
+    peak_price: float,
+    order_id: int | None,
+    order_status: str | None,
+    exit_reason: str,
+    ts: str,
+) -> None:
+    activation_price = pos["entry_price"] * pos["tp_activation"]
+    conn.execute(
+        """INSERT INTO v2_tp_events (
+            ts, position_id, order_id, event_type, trigger_source,
+            city, market_date, bucket, side, mode, exit_strategy,
+            entry_price, current_price, current_yes_price,
+            activation_multiple, activation_price,
+            pullback_pct, take_pct, peak_price,
+            order_status, exit_reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            ts,
+            pos["id"],
+            order_id,
+            event_type,
+            SNAPSHOT_FALLBACK_TRIGGER_SOURCE,
+            pos["city"],
+            pos["market_date"],
+            pos["bucket"],
+            pos["side"],
+            pos["mode"],
+            pos["exit_strategy"],
+            pos["entry_price"],
+            current_price,
+            current_price if str(pos["side"]).upper() == "YES" else 1.0 - current_price,
+            pos["tp_activation"],
+            activation_price,
+            pos["tp_pullback"],
+            pos["tp_take_pct"],
+            peak_price,
+            order_status,
+            exit_reason,
+        ),
+    )
+
+
+async def _maybe_submit_fallback_fixed_tp_exit(
+    pos: dict,
+    *,
+    snapshot_price: float,
+    peak_price: float,
+    get_executable_exit_price,
+    submit_exit_order,
+) -> tuple[str, int | None]:
+    """Submit fixed-TP SELL from fallback after executable bid confirms trigger.
+
+    Returns:
+      ("order", order_id), ("blocked", None), or ("skip", None).
+    """
+    from v2.tp_policy import TP_EXIT_STYLE_FIXED, tp_exit_style_for_segment
+
+    def record_event(
+        *,
+        event_type: str,
+        current_price: float,
+        order_id: int | None,
+        order_status: str | None,
+        ts: str | None = None,
+    ) -> None:
+        conn = get_conn("trading")
+        try:
+            _insert_fallback_exit_event_with_ts(
+                conn,
+                pos,
+                event_type=event_type,
+                current_price=current_price,
+                peak_price=peak_price,
+                order_id=order_id,
+                order_status=order_status,
+                exit_reason="tp_fixed_harvest",
+                ts=ts or _now_iso(),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    if get_executable_exit_price is None or submit_exit_order is None:
+        return "skip", None
+    if tp_exit_style_for_segment(pos.get("exit_strategy")) != TP_EXIT_STYLE_FIXED:
+        return "skip", None
+
+    trigger_price = float(pos["entry_price"]) * float(pos["tp_activation"])
+    if float(snapshot_price) < trigger_price:
+        return "skip", None
+
+    quote = await get_executable_exit_price(pos)
+    executable_price = None
+    reason = "no_executable_quote"
+    if isinstance(quote, dict):
+        executable_price = quote.get("price")
+        reason = quote.get("reason") or reason
+    elif quote is not None:
+        executable_price = quote
+
+    try:
+        executable_price = float(executable_price)
+    except (TypeError, ValueError):
+        executable_price = None
+
+    if executable_price is None or executable_price <= 0:
+        record_event(
+            event_type="exit_attempt",
+            current_price=0.0,
+            order_id=None,
+            order_status="attempting",
+        )
+        record_event(
+            event_type="exit_blocked",
+            current_price=0.0,
+            order_id=None,
+            order_status=f"blocked:{reason}",
+        )
+        return "blocked", None
+
+    record_event(
+        event_type="exit_attempt",
+        current_price=executable_price,
+        order_id=None,
+        order_status="attempting",
+    )
+
+    if executable_price + 1e-9 < trigger_price:
+        record_event(
+            event_type="exit_blocked",
+            current_price=executable_price,
+            order_id=None,
+            order_status="blocked:executable_below_trigger",
+        )
+        return "blocked", None
+
+    maybe_order = submit_exit_order(
+        pos,
+        exit_price=executable_price,
+        take_pct=float(pos["tp_take_pct"]),
+        exit_reason="tp_fixed_harvest",
+    )
+    order = await maybe_order if inspect.isawaitable(maybe_order) else maybe_order
+    if not order:
+        record_event(
+            event_type="exit_blocked",
+            current_price=executable_price,
+            order_id=None,
+            order_status="blocked:submit_returned_none",
+        )
+        return "blocked", None
+
+    order_id = order.get("id")
+    record_event(
+        event_type="exit_order",
+        current_price=executable_price,
+        order_id=order_id,
+        order_status=order.get("status"),
+    )
+    return "order", order_id
 
 
 def _bucket_like_patterns(bucket: str) -> list[str]:
@@ -438,8 +676,20 @@ class ExitMonitor:
         # Snapshot fallback (spec 2026-04-27): tracks last WS-fed price update per
         # token so the fallback sweep can detect stale tokens. monotonic seconds.
         self._last_realtime_update_ts: dict[str, float] = {}
+        self._fallback_get_executable_exit_price = None
+        self._fallback_submit_exit_order = None
 
     # ── Public: called from WebSocket handler ──────────────────────
+
+    def set_fallback_exit_handlers(self, *, get_executable_exit_price, submit_exit_order):
+        """Wire live fixed-TP fallback execution handlers from OMS.
+
+        Snapshot fallback uses these only after stale-token detection and
+        executable-book confirmation. Tests can inject mocks directly into
+        _snapshot_fallback_sweep_impl.
+        """
+        self._fallback_get_executable_exit_price = get_executable_exit_price
+        self._fallback_submit_exit_order = submit_exit_order
 
     def on_price_update(self, token_id: str, best_bid: float, best_ask: float):
         """Called from clob_ws._handle_price_changes. Non-blocking.
@@ -669,7 +919,15 @@ class ExitMonitor:
         connectivity. Spec: docs/superpowers/specs/2026-04-27-yes-tp-snapshot-fallback-design.md
         """
         if not SNAPSHOT_FALLBACK_ENABLED:
-            return {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+            return {
+                "activated": 0,
+                "peaks": 0,
+                "stale_count": 0,
+                "exit_attempts": 0,
+                "exit_orders": 0,
+                "exit_blocked": 0,
+                "errors": 0,
+            }
 
         from time import monotonic as _monotonic
 
@@ -679,6 +937,8 @@ class ExitMonitor:
             last_rt_ts=self._last_realtime_update_ts,
             now_monotonic=now_mono,
             get_snapshot_price=_fetch_latest_snapshot_price,
+            get_executable_exit_price=self._fallback_get_executable_exit_price,
+            submit_exit_order=self._fallback_submit_exit_order,
         )
 
     # ── Worker: drains queue, dispatches exit checks ───────────────
@@ -874,7 +1134,15 @@ class ExitMonitor:
             sweep = await self._snapshot_fallback_sweep()
         except Exception:
             log.exception("ExitMonitor snapshot fallback sweep error in stats cycle")
-            sweep = {"activated": 0, "peaks": 0, "stale_count": 0, "errors": 0}
+            sweep = {
+                "activated": 0,
+                "peaks": 0,
+                "stale_count": 0,
+                "exit_attempts": 0,
+                "exit_orders": 0,
+                "exit_blocked": 0,
+                "errors": 0,
+            }
         s = self._stats
         n_tokens = len(self._token_index)
         n_positions = sum(len(v) for v in self._token_index.values())
@@ -884,7 +1152,7 @@ class ExitMonitor:
             "%d price resolutions, guard=%d/%d/%d (checks/fires/exits), "
             "%d debounced, %d spread skips, "
             "%d queue drops, queue=%d, tokens=%d, positions=%d"
-            " | fallback=%d/%d/%d (act/peak/stale)",
+            " | fallback=%d/%d/%d/%d/%d/%d (act/peak/stale/attempt/order/blocked)",
             s["checks"],
             s["tp_activations"],
             s["tp_exits"],
@@ -901,6 +1169,9 @@ class ExitMonitor:
             sweep["activated"],
             sweep["peaks"],
             sweep["stale_count"],
+            sweep.get("exit_attempts", 0),
+            sweep.get("exit_orders", 0),
+            sweep.get("exit_blocked", 0),
         )
 
     async def _stats_loop(self):

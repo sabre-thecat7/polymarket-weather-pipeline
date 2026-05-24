@@ -108,6 +108,18 @@ Interpretation rules:
 | Side/source slices | PF can differ sharply by side and source | Split by YES/NO, edge bucket, city, tier, source, and observation freshness |
 | Source recommendation | IEM/ASOS and METAR currently look like better D0 running-max fallbacks than NWS latest | WU intraday is rank 0 only when fresh and actually wired; otherwise prefer IEM/ASOS, then METAR, then reduced-confidence NWS latest, then Open-Meteo proxy. Open-Meteo remains blocked for live D0 XGB by default |
 
+Optional fixed-TP live SELL verification:
+
+```bash
+uv run python -m scripts.verify_fixed_tp_live_sell --position-id <v2_position_id>
+uv run python -m scripts.verify_fixed_tp_live_sell --position-id <v2_position_id> --max-shares 5 --execute --confirm LIVE_FIXED_TP_SELL
+```
+
+| What | Why | How |
+|---|---|---|
+| Dry-run quote | Verify the executable exit quote without routing a SELL | Run without flags; this is the default |
+| Live verification SELL | Prove a tracked Polymarket SELL appears for one open live fixed-TP position | Run only with `--execute --confirm LIVE_FIXED_TP_SELL`; script caps the SELL at 5 shares |
+
 ## /post-reset
 
 Run:

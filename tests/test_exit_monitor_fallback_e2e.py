@@ -141,3 +141,43 @@ async def test_no_double_emit_when_realtime_already_activated(trading_db):
         "SELECT COUNT(*) FROM v2_tp_events WHERE position_id=1"
     ).fetchone()[0]
     assert n_events == 1
+
+
+@pytest.mark.asyncio
+async def test_fallback_fixed_tp_submits_tracked_sell_order(trading_db):
+    from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+    trading_db._conn.execute(
+        "UPDATE v2_positions SET exit_strategy='d0_xgb_yes_lotto_fixed_tp', "
+        "tp_activation=3.0, tp_take_pct=0.75, trail_peak=0.08, entry_price=0.08, "
+        "cost_basis=5.20, shares=65 WHERE id=1"
+    )
+    trading_db._conn.commit()
+    submitted = []
+
+    async def snapshot_at_trigger(*args):
+        return 0.26
+
+    async def executable_bid(position):
+        return {"price": 0.25, "source": "mock_book", "reason": None}
+
+    async def submit_exit(position, *, exit_price, take_pct, exit_reason):
+        submitted.append((position["id"], exit_price, take_pct, exit_reason))
+        return {"id": 777, "status": "new"}
+
+    with patch("v2.exit_monitor.get_conn", return_value=trading_db):
+        result = await _snapshot_fallback_sweep_impl(
+            last_rt_ts={"TOK_T19": 0.0},
+            now_monotonic=1000.0,
+            get_snapshot_price=snapshot_at_trigger,
+            get_executable_exit_price=executable_bid,
+            submit_exit_order=submit_exit,
+        )
+
+    assert result["exit_orders"] == 1
+    assert submitted == [(1, 0.25, 0.75, "tp_fixed_harvest")]
+
+    rows = trading_db._conn.execute(
+        "SELECT event_type, order_id, exit_reason FROM v2_tp_events ORDER BY id"
+    ).fetchall()
+    assert ("exit_order", 777, "tp_fixed_harvest") in rows

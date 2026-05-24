@@ -208,6 +208,158 @@ def _entry_fill_rollup_sql(fill_columns: set[str]) -> str | None:
     """
 
 
+def _missed_fixed_tp_rows(
+    conn: sqlite3.Connection,
+    *,
+    hours: int,
+    mode: str,
+    now: datetime | str | None,
+    limit: int | None = 50,
+) -> list[dict[str, Any]]:
+    conn.row_factory = sqlite3.Row
+    position_columns = _columns(conn, "v2_positions")
+    required_position_columns = {
+        "id",
+        "city",
+        "market_date",
+        "bucket",
+        "side",
+        "entry_price",
+        "shares",
+        "cost_basis",
+        "exit_strategy",
+        "status",
+        "mode",
+        "created_at",
+        "tp_activation",
+        "tp_activated",
+        "trail_peak",
+    }
+    if not required_position_columns.issubset(position_columns):
+        return []
+
+    order_columns = _columns(conn, "v2_orders")
+    event_columns = _columns(conn, "v2_tp_events")
+    since = (_now(now) - timedelta(hours=hours)).isoformat()
+
+    if {"source_position_id", "order_action", "status"}.issubset(order_columns):
+        statuses = ", ".join(f"'{status}'" for status in sorted(FILLED_EXIT_ORDER_STATUSES))
+        sell_counts_sql = f"""
+            SELECT
+                source_position_id AS position_id,
+                COUNT(*) AS sell_orders,
+                SUM(
+                    CASE
+                        WHEN LOWER(COALESCE(status, '')) IN ({statuses})
+                        THEN 1 ELSE 0
+                    END
+                ) AS filled_sell_orders
+            FROM v2_orders
+            WHERE UPPER(COALESCE(order_action, '')) = 'SELL'
+              AND source_position_id IS NOT NULL
+            GROUP BY source_position_id
+        """
+    else:
+        sell_counts_sql = """
+            SELECT
+                NULL AS position_id,
+                0 AS sell_orders,
+                0 AS filled_sell_orders
+            WHERE 0
+        """
+
+    if "position_id" in event_columns:
+        peak_parts = []
+        if "peak_price" in event_columns:
+            peak_parts.append("peak_price")
+        if "current_price" in event_columns:
+            peak_parts.append("current_price")
+        if len(peak_parts) > 1:
+            event_peak_expr = f"MAX(COALESCE({', '.join(peak_parts)}))"
+        elif peak_parts:
+            event_peak_expr = f"MAX({peak_parts[0]})"
+        else:
+            event_peak_expr = "NULL"
+        if "event_type" in event_columns:
+            activated_event_expr = "MAX(CASE WHEN event_type = 'activation' THEN 1 ELSE 0 END)"
+            trigger_ts_expr = (
+                "MAX(CASE WHEN event_type IN ('activation', 'peak') THEN ts ELSE NULL END)"
+                if "ts" in event_columns
+                else "NULL"
+            )
+        else:
+            activated_event_expr = "0"
+            trigger_ts_expr = "MAX(ts)" if "ts" in event_columns else "NULL"
+        event_peaks_sql = f"""
+            SELECT
+                position_id,
+                {event_peak_expr} AS event_peak,
+                {activated_event_expr} AS activated_event,
+                {trigger_ts_expr} AS trigger_ts
+            FROM v2_tp_events
+            GROUP BY position_id
+        """
+    else:
+        event_peaks_sql = """
+            SELECT
+                NULL AS position_id,
+                NULL AS event_peak,
+                0 AS activated_event,
+                NULL AS trigger_ts
+            WHERE 0
+        """
+
+    limit_clause = "" if limit is None else "LIMIT ?"
+    params: list[Any] = [mode, since, since]
+    if limit is not None:
+        params.append(limit)
+
+    rows = conn.execute(
+        f"""
+        WITH sell_counts AS (
+            {sell_counts_sql}
+        ),
+        event_peaks AS (
+            {event_peaks_sql}
+        )
+        SELECT
+            p.id AS position_id,
+            p.city,
+            p.market_date,
+            p.bucket,
+            p.side,
+            p.entry_price,
+            p.shares,
+            p.cost_basis,
+            p.exit_strategy,
+            p.tp_activation,
+            ROUND(p.entry_price * p.tp_activation, 4) AS trigger_price,
+            MAX(COALESCE(p.trail_peak, 0), COALESCE(e.event_peak, 0)) AS peak_price,
+            COALESCE(s.sell_orders, 0) AS sell_orders,
+            COALESCE(s.filled_sell_orders, 0) AS filled_sell_orders
+        FROM v2_positions p
+        LEFT JOIN sell_counts s ON s.position_id = p.id
+        LEFT JOIN event_peaks e ON e.position_id = p.id
+        WHERE p.mode = ?
+          AND LOWER(COALESCE(p.status, '')) = 'open'
+          AND (
+              (e.trigger_ts IS NOT NULL AND e.trigger_ts >= ?)
+              OR (e.trigger_ts IS NULL AND p.created_at >= ?)
+          )
+          AND p.exit_strategy IN ('d0_xgb_yes_lotto_fixed_tp', 'd0_xgb_no_fixed_tp')
+          AND p.tp_activation IS NOT NULL
+          AND (COALESCE(p.tp_activated, 0) = 1 OR COALESCE(e.activated_event, 0) = 1)
+          AND MAX(COALESCE(p.trail_peak, 0), COALESCE(e.event_peak, 0))
+              >= (p.entry_price * p.tp_activation)
+          AND COALESCE(s.sell_orders, 0) = 0
+        ORDER BY p.created_at DESC, p.id DESC
+        {limit_clause}
+        """,
+        params,
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def _rows(
     conn: sqlite3.Connection,
     *,
@@ -464,6 +616,14 @@ def build_report(
     conn = get_conn("trading")
     try:
         rows = _rows(conn, hours=hours, mode=mode, now=now)
+        missed_fixed_tp = _missed_fixed_tp_rows(conn, hours=hours, mode=mode, now=now)
+        missed_fixed_tp_all = _missed_fixed_tp_rows(
+            conn,
+            hours=hours,
+            mode=mode,
+            now=now,
+            limit=None,
+        )
     finally:
         conn.close()
 
@@ -483,6 +643,11 @@ def build_report(
             "so open rows are excluded from no-TP PF."
         ),
     }
+    summary["missed_fixed_tp_trigger_count"] = len(missed_fixed_tp_all)
+    summary["missed_fixed_tp_trigger_cost"] = round(
+        sum(_safe_float(row.get("cost_basis")) for row in missed_fixed_tp_all),
+        2,
+    )
 
     groups = []
     for group in GROUPS:
@@ -492,7 +657,7 @@ def build_report(
         for value, bucket_rows in sorted(buckets.items()):
             groups.append({"group": group, "value": value, **_stats(bucket_rows)})
 
-    return {"summary": summary, "groups": groups}
+    return {"summary": summary, "groups": groups, "missed_fixed_tp_triggers": missed_fixed_tp}
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -521,6 +686,25 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{row['hold_baseline_closed_count']} | {row['hold_baseline_pnl']:.2f} | "
             f"{row['hold_baseline_pf']} |"
         )
+    lines.append("")
+    lines.append("## Missed Fixed TP Triggers")
+    missed = report.get("missed_fixed_tp_triggers", [])
+    if not missed:
+        lines.append("")
+        lines.append("No missed fixed TP triggers.")
+    else:
+        lines.append("")
+        lines.append(
+            "| Position | City | Date | Bucket | Side | Entry | Trigger | Peak | Shares | Cost |"
+        )
+        lines.append("|---:|---|---|---|---|---:|---:|---:|---:|---:|")
+        for row in missed[:20]:
+            lines.append(
+                f"| {row['position_id']} | {row['city']} | {row['market_date']} | "
+                f"{row['bucket']} | {row['side']} | {row['entry_price']:.3f} | "
+                f"{row['trigger_price']:.3f} | {row['peak_price']:.3f} | "
+                f"{row['shares']:.2f} | ${row['cost_basis']:.2f} |"
+            )
     return "\n".join(lines) + "\n"
 
 

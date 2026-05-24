@@ -1169,6 +1169,10 @@ async def main(
         return _submit
 
     pos_mgr.set_exit_order_submitter(_make_exit_submitter(oms))
+    exit_monitor.set_fallback_exit_handlers(
+        get_executable_exit_price=oms.get_executable_exit_price,
+        submit_exit_order=oms.submit_position_exit,
+    )
 
     # Parallel dry OMS: shadow simulation alongside live.
     # Same risk gate logic, same filters — but simulated fills for all 44 cities.

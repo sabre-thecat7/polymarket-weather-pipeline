@@ -1,0 +1,114 @@
+import pytest
+
+from scripts import verify_fixed_tp_live_sell as verifier
+
+
+class FakeOMS:
+    def __init__(self, quote=None):
+        self.quote = quote or {"price": 0.42, "source": "test_book", "reason": None}
+        self.submitted = []
+
+    async def get_executable_exit_price(self, position):
+        assert position["id"] == 101
+        return self.quote
+
+    async def submit_position_exit(self, position, *, exit_price, take_pct, exit_reason):
+        self.submitted.append(
+            {
+                "position_id": position["id"],
+                "exit_price": exit_price,
+                "take_pct": take_pct,
+                "exit_reason": exit_reason,
+            }
+        )
+        return {"id": 9001, "status": "new", "shares": position["shares"] * take_pct}
+
+
+def _position(shares=12.0):
+    return {
+        "id": 101,
+        "order_id": 55,
+        "city": "Toronto",
+        "market_date": "2026-05-24",
+        "bucket": "15°C",
+        "side": "YES",
+        "entry_price": 0.08,
+        "shares": shares,
+        "cost_basis": 0.96,
+        "exit_strategy": "d0_xgb_yes_lotto_fixed_tp",
+        "status": "open",
+        "mode": "live",
+        "clob_token_id": "token-101",
+    }
+
+
+@pytest.mark.asyncio
+async def test_execute_requires_exact_confirmation():
+    with pytest.raises(ValueError, match="LIVE_FIXED_TP_SELL"):
+        await verifier.verify_fixed_tp_live_sell(execute=True, confirm="wrong")
+
+
+@pytest.mark.asyncio
+async def test_dry_run_quotes_without_submit(monkeypatch):
+    selected = []
+
+    def fake_load_position(position_id=None):
+        selected.append(position_id)
+        return _position(shares=12.0)
+
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        fake_load_position,
+    )
+    oms = FakeOMS()
+
+    result = await verifier.verify_fixed_tp_live_sell(position_id=101, max_shares=3.0, oms=oms)
+
+    assert result["ok"] is True
+    assert result["dry_run"] is True
+    assert result["execute"] is False
+    assert result["sell_shares"] == 3.0
+    assert result["take_pct"] == pytest.approx(3.0 / 12.0)
+    assert result["reason"] == "dry_run_no_order_submitted"
+    assert selected == [101]
+    assert oms.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_execute_caps_live_sell_to_max_five_shares(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS()
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is True
+    assert result["dry_run"] is False
+    assert result["sell_shares"] == 5.0
+    assert result["take_pct"] == pytest.approx(5.0 / 12.0)
+    assert oms.submitted == [
+        {
+            "position_id": 101,
+            "exit_price": 0.42,
+            "take_pct": pytest.approx(5.0 / 12.0),
+            "exit_reason": "tp_live_verification",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_oversized_verification_sell():
+    with pytest.raises(ValueError, match="--max-shares"):
+        await verifier.verify_fixed_tp_live_sell(
+            execute=True,
+            confirm=verifier.CONFIRM_TOKEN,
+            max_shares=6.0,
+        )
