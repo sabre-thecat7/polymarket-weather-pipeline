@@ -4,8 +4,9 @@ from scripts import verify_fixed_tp_live_sell as verifier
 
 
 class FakeOMS:
-    def __init__(self, quote=None):
+    def __init__(self, quote=None, **kwargs):
         self.quote = quote or {"price": 0.42, "source": "test_book", "reason": None}
+        self.kwargs = kwargs
         self.submitted = []
 
     async def get_executable_exit_price(self, position):
@@ -112,3 +113,37 @@ async def test_execute_rejects_oversized_verification_sell():
             confirm=verifier.CONFIRM_TOKEN,
             max_shares=6.0,
         )
+
+
+@pytest.mark.asyncio
+async def test_standalone_verifier_wires_redis_into_oms(monkeypatch):
+    class FakeRedis:
+        def __init__(self):
+            self.closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+    fake_redis = FakeRedis()
+    created = []
+
+    class RecordingOMS(FakeOMS):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    monkeypatch.setattr(verifier, "get_async_redis", lambda: fake_redis)
+    monkeypatch.setattr(verifier, "OMS", RecordingOMS)
+
+    result = await verifier.verify_fixed_tp_live_sell(position_id=101)
+
+    assert result["ok"] is True
+    assert result["dry_run"] is True
+    assert created[0].kwargs["mode"] == "live"
+    assert created[0].kwargs["redis"] is fake_redis
+    assert fake_redis.closed is True

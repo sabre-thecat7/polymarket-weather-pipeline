@@ -8,6 +8,7 @@ from typing import Any
 
 from db_router import get_conn
 from v2.oms import OMS
+from v2.redis_client import get_async_redis
 
 CONFIRM_TOKEN = "LIVE_FIXED_TP_SELL"
 MAX_VERIFY_SHARES = 5.0
@@ -109,46 +110,54 @@ async def verify_fixed_tp_live_sell(
     capped_shares = min(shares, max_shares)
     take_pct = capped_shares / shares if shares > 0 else 0.0
 
-    oms = oms or OMS(mode="live")
-    quote = await oms.get_executable_exit_price(position)
-    exit_price = _quote_price(quote)
-    result: dict[str, Any] = {
-        "ok": exit_price is not None,
-        "execute": execute,
-        "position_id": position["id"],
-        "city": position["city"],
-        "market_date": position["market_date"],
-        "bucket": position["bucket"],
-        "side": position["side"],
-        "position_shares": shares,
-        "max_sell_shares": max_shares,
-        "sell_shares": capped_shares,
-        "take_pct": take_pct,
-        "quote": quote,
-        "exit_price": exit_price,
-    }
+    created_redis = None
+    if oms is None:
+        created_redis = get_async_redis()
+        oms = OMS(mode="live", redis=created_redis)
 
-    if exit_price is None:
-        result["reason"] = "no_executable_exit_price"
+    try:
+        quote = await oms.get_executable_exit_price(position)
+        exit_price = _quote_price(quote)
+        result: dict[str, Any] = {
+            "ok": exit_price is not None,
+            "execute": execute,
+            "position_id": position["id"],
+            "city": position["city"],
+            "market_date": position["market_date"],
+            "bucket": position["bucket"],
+            "side": position["side"],
+            "position_shares": shares,
+            "max_sell_shares": max_shares,
+            "sell_shares": capped_shares,
+            "take_pct": take_pct,
+            "quote": quote,
+            "exit_price": exit_price,
+        }
+
+        if exit_price is None:
+            result["reason"] = "no_executable_exit_price"
+            return result
+
+        if not execute:
+            result["dry_run"] = True
+            result["reason"] = "dry_run_no_order_submitted"
+            return result
+
+        order = await oms.submit_position_exit(
+            position,
+            exit_price=exit_price,
+            take_pct=take_pct,
+            exit_reason="tp_live_verification",
+        )
+        result["dry_run"] = False
+        result["order"] = order
+        result["ok"] = order is not None
+        if order is None:
+            result["reason"] = "submit_position_exit_returned_none"
         return result
-
-    if not execute:
-        result["dry_run"] = True
-        result["reason"] = "dry_run_no_order_submitted"
-        return result
-
-    order = await oms.submit_position_exit(
-        position,
-        exit_price=exit_price,
-        take_pct=take_pct,
-        exit_reason="tp_live_verification",
-    )
-    result["dry_run"] = False
-    result["order"] = order
-    result["ok"] = order is not None
-    if order is None:
-        result["reason"] = "submit_position_exit_returned_none"
-    return result
+    finally:
+        if created_redis is not None:
+            await created_redis.aclose()
 
 
 def build_parser() -> argparse.ArgumentParser:
