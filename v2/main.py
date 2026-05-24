@@ -111,7 +111,7 @@ async def _reconcile_clob_on_startup(exchange):
     from datetime import datetime, timezone
 
     from db_router import get_conn
-    from v2.position_manager import PositionManager
+    from v2.position_manager import PositionManager, apply_tracked_exit_fill_atomic
     from v2.runtime_state import HASH_RECOVERY_DISABLED_KEY, get_bool
 
     conn = get_conn("trading")
@@ -134,6 +134,25 @@ async def _reconcile_clob_on_startup(exchange):
                 return float(value)
             except (TypeError, ValueError):
                 return None
+
+        order_columns = {row[1] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+
+        def _optional_order_column(
+            column: str,
+            alias: str | None = None,
+            default: str = "NULL",
+        ) -> str:
+            output = alias or column
+            if column in order_columns:
+                return f"{column} AS {output}"
+            return f"{default} AS {output}"
+
+        if "model_variant" in order_columns:
+            variant_select = "model_variant"
+        elif "variant" in order_columns:
+            variant_select = "variant AS model_variant"
+        else:
+            variant_select = "NULL AS model_variant"
 
         def _extract_open_order_id(open_order: dict) -> str | None:
             order_id = open_order.get("id") or open_order.get("orderID")
@@ -321,12 +340,14 @@ async def _reconcile_clob_on_startup(exchange):
 
         # Step 1: Find DB orders that may have CLOB orders we lost track of
         orphans = conn.execute(
-            """SELECT id, clob_order_id, city, market_date, bucket, side, price,
+            f"""SELECT id, clob_order_id, city, market_date, bucket, side, price,
                       size_usd, shares, edge, signal_source, condition_id,
                       clob_token_id, lead_hours, status, order_hash,
                       posted_price, posted_shares,
                       COALESCE(order_action, 'BUY') AS order_action,
-                      source_position_id, exit_reason
+                      source_position_id, exit_reason, {variant_select},
+                      {_optional_order_column("observed_max_source")},
+                      {_optional_order_column("observed_max_age_min")}
             FROM v2_orders
             WHERE mode = 'live' AND status IN ('new', 'sent', 'acked', 'partial')"""
         ).fetchall()
@@ -510,11 +531,34 @@ async def _reconcile_clob_on_startup(exchange):
                     existing_cumulative = _existing_cumulative_fill(order_id)
                     order_shares = float(row[8]) if row[8] else 0.0
                     if order_shares > 0 and float(existing_cumulative or 0) >= order_shares - 1e-6:
-                        conn.execute(
-                            "UPDATE v2_orders SET status = 'filled', updated_at = ? WHERE id = ?",
-                            [datetime.now(timezone.utc).isoformat(), order_id],
-                        )
-                        conn.commit()
+                        order_action = row[18] if len(row) > 18 else "BUY"
+                        source_position_id = row[19] if len(row) > 19 else None
+                        exit_reason = row[20] if len(row) > 20 else None
+                        if order_action == "SELL" and source_position_id is not None:
+                            exit_result = apply_tracked_exit_fill_atomic(
+                                conn,
+                                order_id=order_id,
+                                position_id=source_position_id,
+                                shares_filled=float(existing_cumulative or 0),
+                                fill_price=float(row[6] or 0.01),
+                                cumulative_filled=float(existing_cumulative or 0),
+                                exit_reason=exit_reason or "tp_trailing",
+                                target_status="filled",
+                                mode="live",
+                            )
+                            if not exit_result:
+                                log.error(
+                                    "Startup reconcile: off-book exit order %d has recorded fill but position/order recovery failed — leaving %s",
+                                    order_id,
+                                    row[14],
+                                )
+                                continue
+                        else:
+                            conn.execute(
+                                "UPDATE v2_orders SET status = 'filled', updated_at = ? WHERE id = ?",
+                                [datetime.now(timezone.utc).isoformat(), order_id],
+                            )
+                            conn.commit()
                         offbook_finalized += 1
                         log.warning(
                             "Startup reconcile: order %d is off-book on CLOB snapshot -> filled (recorded_fill=%.2f / %.2f)",
@@ -548,53 +592,23 @@ async def _reconcile_clob_on_startup(exchange):
                     # All three committed atomically. On failure, nothing is committed
                     # and the order stays retryable on next restart.
                     fill_price = float(status.get("price", order_price))
-                    now = datetime.now(timezone.utc).isoformat()
                     order_shares = float(row[8]) if row[8] else size_matched
                     is_partial = size_matched < order_shares - 1e-6
                     target_status = "partial" if is_partial else "filled"
 
-                    # Delta-aware: use MAX(cumulative_filled) to match OMS pattern
-                    existing_cumulative = conn.execute(
-                        "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
-                        [order_id],
-                    ).fetchone()[0]
-                    delta_filled = max(0.0, size_matched - existing_cumulative)
-
-                    if delta_filled <= 0:
-                        # Fill already fully recorded — just ensure order status is correct
-                        conn.execute(
-                            "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
-                            [target_status, now, order_id],
-                        )
-                        conn.commit()
-                        fills_found += 1
-                        log.info(
-                            "Startup reconcile: fill already recorded for order %d, status → %s",
-                            order_id,
-                            target_status,
-                        )
-                        continue
-
                     if order_action == "SELL" and source_position_id is not None:
-                        exit_result = pm.apply_exit_fill(
-                            order_id,
-                            source_position_id,
-                            delta_filled,
-                            fill_price,
-                            exit_reason or "tp_trailing",
+                        exit_result = apply_tracked_exit_fill_atomic(
+                            conn,
+                            order_id=order_id,
+                            position_id=source_position_id,
+                            shares_filled=size_matched,
+                            fill_price=fill_price,
+                            cumulative_filled=size_matched,
+                            exit_reason=exit_reason or "tp_trailing",
+                            target_status=target_status,
+                            mode="live",
                         )
                         if exit_result:
-                            # Position updated — now record fill + finalize order atomically
-                            conn.execute(
-                                "INSERT INTO v2_fills (order_id, shares_filled, fill_price, cumulative_filled, fill_ts) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                [order_id, delta_filled, fill_price, size_matched, now],
-                            )
-                            conn.execute(
-                                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
-                                [target_status, now, order_id],
-                            )
-                            conn.commit()
                             fills_found += 1
                             log.warning(
                                 "Startup reconcile: FOUND EXIT FILL — order %d pos=%d %s %s (%s, %.0f shares)",
@@ -603,17 +617,34 @@ async def _reconcile_clob_on_startup(exchange):
                                 row[2],
                                 row[4],
                                 target_status,
-                                delta_filled,
+                                exit_result.get("shares_applied", 0),
                             )
                         else:
-                            # Do NOT commit — no fill row, no status change. Next restart retries.
                             log.error(
-                                "Startup reconcile: exit order %d filled on CLOB but position "
-                                "update FAILED — leaving order as '%s' for retry",
+                                "Startup reconcile: exit order %d filled on CLOB but atomic position/fill/order update FAILED — leaving order as '%s' for retry",
                                 order_id,
                                 row[14],
                             )
                     else:
+                        now = datetime.now(timezone.utc).isoformat()
+                        existing_cumulative = conn.execute(
+                            "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
+                            [order_id],
+                        ).fetchone()[0]
+                        delta_filled = max(0.0, size_matched - existing_cumulative)
+                        if delta_filled <= 0:
+                            conn.execute(
+                                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                                [target_status, now, order_id],
+                            )
+                            conn.commit()
+                            fills_found += 1
+                            log.info(
+                                "Startup reconcile: fill already recorded for order %d, status → %s",
+                                order_id,
+                                target_status,
+                            )
+                            continue
                         # BUY path — create position, then record fill + finalize order
                         existing = conn.execute(
                             "SELECT id FROM v2_positions WHERE order_id = ? AND mode = 'live'",
@@ -633,6 +664,9 @@ async def _reconcile_clob_on_startup(exchange):
                                 "condition_id": row[11],
                                 "clob_token_id": row[12],
                                 "lead_hours": row[13],
+                                "model_variant": row[21],
+                                "observed_max_source": row[22],
+                                "observed_max_age_min": row[23],
                                 "mode": "live",
                             }
                             pos_id = pm.create_position(order_dict)

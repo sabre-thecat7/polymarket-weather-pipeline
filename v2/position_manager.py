@@ -15,6 +15,7 @@ Compounding handled separately (Story 16).
 """
 
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -28,6 +29,13 @@ import config
 from db_router import get_conn
 from split_db_reads import load_market_snapshot_winners, load_wu_station_actuals
 from v2.tp_event_log import record_tp_event
+from v2.tp_policy import (
+    D0_XGB_NO_FIXED_TP,
+    D0_XGB_YES_LOTTO_FIXED_TP,
+    TP_EXIT_STYLE_FIXED,
+    select_tp_segment_for_order,
+    tp_exit_style_for_segment,
+)
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +87,8 @@ EXIT_RULES = {
         0.15,
         0.75,
     ),  # YES + lotto <10¢ — 4x optimal (BBO-corrected sweep: +$1,273 delta, PF 2.35→6.15; 3x gave $904)
+    D0_XGB_YES_LOTTO_FIXED_TP: (3.0, 0.0, 0.75),
+    D0_XGB_NO_FIXED_TP: (1.05, 0.0, 0.75),
     # NO segments: all held to binary resolution. BBO-corrected sweep (Apr 19) shows spread at
     # exit consumes the entire theoretical gain at every activation threshold:
     #   no_core 1.5x: $0 delta (18 positions — neutral, but threshold prevents activation)
@@ -160,6 +170,295 @@ def classify_exit_segment(side: str, edge: float, price: float, bucket: str) -> 
         return "no_expensive"
 
     return DEFAULT_EXIT
+
+
+def choose_exit_segment_for_order(order: dict) -> str:
+    """Choose TP segment from order metadata, with D0 XGB overrides first."""
+    d0_xgb_segment = select_tp_segment_for_order(order)
+    if d0_xgb_segment:
+        return d0_xgb_segment
+    return classify_exit_segment(
+        side=order.get("side", ""),
+        edge=order.get("edge", 0),
+        price=order.get("price", 0),
+        bucket=order.get("bucket", ""),
+    )
+
+
+def apply_tracked_exit_fill_atomic(
+    conn: sqlite3.Connection,
+    *,
+    order_id: int,
+    position_id: int,
+    shares_filled: float,
+    fill_price: float,
+    cumulative_filled: float,
+    exit_reason: str,
+    target_status: str,
+    mode: str,
+) -> dict | None:
+    """Apply a tracked SELL fill, record it, and update order status in one transaction."""
+    target_cumulative = max(float(cumulative_filled or 0.0), float(shares_filled or 0.0))
+    if target_cumulative <= 0:
+        return None
+
+    conn.row_factory = sqlite3.Row
+    position_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(v2_positions)").fetchall()
+    }
+    order_columns = {row["name"] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+    fill_columns = {row["name"] for row in conn.execute("PRAGMA table_info(v2_fills)").fetchall()}
+    required_position_columns = {
+        "shares",
+        "cost_basis",
+        "status",
+        "pnl",
+        "exit_strategy",
+        "tp_activation",
+        "tp_pullback",
+        "tp_take_pct",
+        "tp_activated",
+        "trail_peak",
+        "updated_at",
+        "exit_price",
+        "exit_ts",
+        "resolution_source",
+        "order_id",
+    }
+    required_order_columns = {"status", "updated_at"}
+    required_fill_columns = {
+        "order_id",
+        "fill_ts",
+        "shares_filled",
+        "fill_price",
+        "cumulative_filled",
+    }
+    if (
+        not required_position_columns.issubset(position_columns)
+        or not required_order_columns.issubset(order_columns)
+        or not required_fill_columns.issubset(fill_columns)
+    ):
+        log.error(
+            "Tracked exit atomic fill skipped for order %d position %d: incompatible schema",
+            order_id,
+            position_id,
+        )
+        return None
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        recorded_row = conn.execute(
+            "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
+            [order_id],
+        ).fetchone()
+        recorded_cumulative = float((recorded_row[0] if recorded_row else 0.0) or 0.0)
+        fill_record_delta = max(0.0, target_cumulative - recorded_cumulative)
+
+        pos = conn.execute(
+            "SELECT * FROM v2_positions WHERE id = ? AND mode = ?",
+            [position_id, mode],
+        ).fetchone()
+        if not pos:
+            conn.rollback()
+            log.warning(
+                "Tracked exit atomic fill: position %d not found/open for order %d",
+                position_id,
+                order_id,
+            )
+            return None
+
+        now = datetime.now(timezone.utc).isoformat()
+        pos_status = str(pos["status"] or "").lower() if "status" in pos.keys() else ""
+        if pos_status != "open":
+            if fill_record_delta > 1e-6:
+                conn.execute(
+                    """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
+                    VALUES (?, ?, ?, ?, ?)""",
+                    [order_id, now, fill_record_delta, fill_price, target_cumulative],
+                )
+            conn.execute(
+                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                [target_status, now, order_id],
+            )
+            conn.commit()
+            return {
+                "position_id": position_id,
+                "city": pos["city"] if "city" in pos.keys() else None,
+                "bucket": pos["bucket"] if "bucket" in pos.keys() else None,
+                "side": pos["side"] if "side" in pos.keys() else None,
+                "shares_filled": fill_record_delta,
+                "shares_applied": 0.0,
+                "shares_remaining": float(pos["shares"] or 0.0) if "shares" in pos.keys() else 0.0,
+                "realized_pnl": 0.0,
+                "closed": True,
+            }
+
+        current_shares = float(pos["shares"] or 0.0)
+        if current_shares <= 0 or not math.isfinite(current_shares):
+            if fill_record_delta > 1e-6:
+                conn.execute(
+                    """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
+                    VALUES (?, ?, ?, ?, ?)""",
+                    [order_id, now, fill_record_delta, fill_price, target_cumulative],
+                )
+            conn.execute(
+                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                [target_status, now, order_id],
+            )
+            conn.commit()
+            return {
+                "position_id": position_id,
+                "city": pos["city"] if "city" in pos.keys() else None,
+                "bucket": pos["bucket"] if "bucket" in pos.keys() else None,
+                "side": pos["side"] if "side" in pos.keys() else None,
+                "shares_filled": fill_record_delta,
+                "shares_applied": 0.0,
+                "shares_remaining": 0.0,
+                "realized_pnl": 0.0,
+                "closed": True,
+            }
+
+        original_shares: float | None = None
+        entry_fill_row = conn.execute(
+            "SELECT COALESCE(MAX(cumulative_filled), 0) FROM v2_fills WHERE order_id = ?",
+            [pos["order_id"]],
+        ).fetchone()
+        entry_fill_shares = float((entry_fill_row[0] if entry_fill_row else 0.0) or 0.0)
+        if entry_fill_shares > 0 and math.isfinite(entry_fill_shares):
+            original_shares = entry_fill_shares
+        if "shares" in order_columns:
+            entry_row = conn.execute(
+                "SELECT shares FROM v2_orders WHERE id = ?",
+                [pos["order_id"]],
+            ).fetchone()
+            if (
+                (not original_shares or original_shares <= 0 or not math.isfinite(original_shares))
+                and entry_row
+                and entry_row[0] is not None
+            ):
+                original_shares = float(entry_row[0] or 0.0)
+
+        if original_shares and original_shares > 0 and math.isfinite(original_shares):
+            expected_remaining = max(0.0, original_shares - target_cumulative)
+            realized_shares = min(current_shares, max(0.0, current_shares - expected_remaining))
+        elif fill_record_delta <= 1e-6:
+            conn.rollback()
+            log.warning(
+                "Tracked exit atomic fill: order %d has recorded fill %.2f but cannot infer position %d original shares",
+                order_id,
+                target_cumulative,
+                position_id,
+            )
+            return None
+        else:
+            realized_shares = min(fill_record_delta, current_shares)
+
+        if realized_shares <= 1e-6 and fill_record_delta <= 1e-6:
+            conn.execute(
+                "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+                [target_status, now, order_id],
+            )
+            conn.commit()
+            return {
+                "position_id": position_id,
+                "city": pos["city"] if "city" in pos.keys() else None,
+                "bucket": pos["bucket"] if "bucket" in pos.keys() else None,
+                "side": pos["side"] if "side" in pos.keys() else None,
+                "shares_filled": 0.0,
+                "shares_applied": 0.0,
+                "shares_remaining": current_shares,
+                "realized_pnl": 0.0,
+                "closed": False,
+            }
+
+        cost_basis = float(pos["cost_basis"] or 0.0)
+        cost_fraction = cost_basis * (realized_shares / current_shares)
+        realized_pnl = (realized_shares * fill_price) - cost_fraction
+        shares_remaining = max(0.0, current_shares - realized_shares)
+        cost_remaining = max(0.0, cost_basis - cost_fraction)
+        if shares_remaining <= 1e-6:
+            conn.execute(
+                """UPDATE v2_positions
+                SET shares = 0,
+                    cost_basis = 0,
+                    status = 'closed',
+                    exit_price = ?,
+                    exit_ts = ?,
+                    pnl = COALESCE(pnl, 0) + ?,
+                    resolution_source = ?,
+                    tp_activated = 0,
+                    trail_peak = NULL,
+                    updated_at = ?
+                WHERE id = ? AND status = 'open'""",
+                [fill_price, now, round(realized_pnl, 2), exit_reason, now, position_id],
+            )
+        else:
+            conn.execute(
+                """UPDATE v2_positions
+                SET shares = ?,
+                    cost_basis = ?,
+                    exit_strategy = ?,
+                    tp_activation = NULL,
+                    tp_pullback = NULL,
+                    tp_take_pct = NULL,
+                    tp_activated = 0,
+                    trail_peak = NULL,
+                    pnl = COALESCE(pnl, 0) + ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'open'""",
+                [
+                    shares_remaining,
+                    cost_remaining,
+                    POST_TP_HOLDBACK_STRATEGY,
+                    round(realized_pnl, 2),
+                    now,
+                    position_id,
+                ],
+            )
+
+        if fill_record_delta > 1e-6:
+            conn.execute(
+                """INSERT INTO v2_fills (order_id, fill_ts, shares_filled, fill_price, cumulative_filled)
+                VALUES (?, ?, ?, ?, ?)""",
+                [order_id, now, fill_record_delta, fill_price, target_cumulative],
+            )
+        conn.execute(
+            "UPDATE v2_orders SET status = ?, updated_at = ? WHERE id = ?",
+            [target_status, now, order_id],
+        )
+        conn.commit()
+
+        log.warning(
+            "Tracked exit fill: order %d pos=%d %s %s %s %.0f @ %.3f P&L=$%+.2f remaining=%.0f",
+            order_id,
+            position_id,
+            pos["city"] if "city" in pos.keys() else "?",
+            pos["bucket"] if "bucket" in pos.keys() else "?",
+            pos["side"] if "side" in pos.keys() else "?",
+            realized_shares,
+            fill_price,
+            realized_pnl,
+            shares_remaining,
+        )
+        return {
+            "position_id": position_id,
+            "city": pos["city"] if "city" in pos.keys() else None,
+            "bucket": pos["bucket"] if "bucket" in pos.keys() else None,
+            "side": pos["side"] if "side" in pos.keys() else None,
+            "shares_filled": fill_record_delta,
+            "shares_applied": realized_shares,
+            "shares_remaining": shares_remaining,
+            "realized_pnl": round(realized_pnl, 2),
+            "closed": shares_remaining <= 1e-6,
+        }
+    except Exception:
+        conn.rollback()
+        log.exception(
+            "Tracked exit atomic fill failed for order %d position %d",
+            order_id,
+            position_id,
+        )
+        return None
 
 
 def get_exit_config(segment: str) -> dict:
@@ -244,8 +543,8 @@ class PositionManager:
     def _should_execute_trailing_exit(self, pos: sqlite3.Row) -> bool:
         """Return whether a triggered TP should submit a tracked exit order now.
 
-        Live TP execution is limited to INTL cities only. Dry/shadow uses the
-        segment gate across all regions.
+        Live legacy trailing TP execution is limited to INTL cities only.
+        Fixed D0 XGB TP can execute across US and international cities.
 
         Enabled segments (Apr 19): yes_lotto, yes_lotto_tail, yes_edge_5_plus.
         NO segments disabled (BBO-corrected sweep shows spread destroys gain).
@@ -257,6 +556,8 @@ class PositionManager:
             return False
         segment = str(pos["exit_strategy"])
         if self.mode == "live":
+            if segment in {D0_XGB_YES_LOTTO_FIXED_TP, D0_XGB_NO_FIXED_TP}:
+                return segment in v2cfg.TP_SHADOW_EXECUTE_SEGMENTS
             if not config.is_celsius_city(str(pos["city"] or "")):
                 return False
             return segment in v2cfg.TP_SHADOW_EXECUTE_SEGMENTS
@@ -294,35 +595,90 @@ class PositionManager:
         try:
             conn = get_conn("trading")
             conn.row_factory = sqlite3.Row
+            order_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()
+            }
+            variant_select = "NULL AS variant"
+            if "variant" in order_columns:
+                variant_select = "o.variant AS variant"
+            elif "model_variant" in order_columns:
+                variant_select = "o.model_variant AS variant"
+
+            def order_column(column: str, alias: str | None = None) -> str:
+                output = alias or column
+                if column in order_columns:
+                    return f"o.{column} AS {output}"
+                return f"NULL AS {output}"
+
             rows = conn.execute(
-                """SELECT id, city, bucket, side, entry_price, exit_strategy,
-                          tp_activation, tp_pullback, tp_take_pct,
-                          tp_activated, trail_peak
-                   FROM v2_positions
-                   WHERE status = 'open' AND mode = ?""",
+                f"""SELECT p.id, p.order_id, p.city, p.market_date, p.bucket, p.side,
+                          p.entry_price, p.exit_strategy, p.tp_activation,
+                          p.tp_pullback, p.tp_take_pct, p.tp_activated, p.trail_peak,
+                          {order_column("price")}, {order_column("edge")},
+                          {order_column("signal_source")}, {variant_select},
+                          {order_column("lead_hours")},
+                          {order_column("observed_max_source")},
+                          {order_column("observed_max_age_min")}
+                   FROM v2_positions p
+                   LEFT JOIN v2_orders o ON o.id = p.order_id
+                   WHERE p.status = 'open' AND p.mode = ?""",
                 [self.mode],
             ).fetchall()
 
             now = datetime.now(timezone.utc).isoformat()
             updates = []
             for pos in rows:
-                desired_segment = self._resolve_open_tp_segment(pos)
+                current_segment = str(pos["exit_strategy"] or "")
+                if current_segment == POST_TP_HOLDBACK_STRATEGY:
+                    continue
+                order_metadata = {
+                    "side": pos["side"],
+                    "price": pos["price"] if pos["price"] is not None else pos["entry_price"],
+                    "edge": pos["edge"],
+                    "bucket": pos["bucket"],
+                    "signal_source": pos["signal_source"],
+                    "variant": pos["variant"],
+                    "lead_hours": pos["lead_hours"],
+                    "observed_max_source": pos["observed_max_source"],
+                    "observed_max_age_min": pos["observed_max_age_min"],
+                }
+                selected_d0_segment = select_tp_segment_for_order(order_metadata)
+                if selected_d0_segment:
+                    desired_segment = selected_d0_segment
+                elif current_segment in {D0_XGB_YES_LOTTO_FIXED_TP, D0_XGB_NO_FIXED_TP}:
+                    # Fixed D0 XGB TP is source/model-gated. If the linked order no
+                    # longer qualifies on refresh, demote it to the legacy segment
+                    # instead of preserving the live fixed-harvest label.
+                    desired_segment = classify_exit_segment(
+                        side=str(pos["side"] or ""),
+                        edge=float(pos["edge"] or 0.0),
+                        price=float(
+                            pos["price"] if pos["price"] is not None else pos["entry_price"]
+                        ),
+                        bucket=str(pos["bucket"] or ""),
+                    )
+                else:
+                    desired_segment = self._resolve_open_tp_segment(pos)
                 if not desired_segment:
                     continue
 
                 desired_cfg = get_exit_config(desired_segment)
-                current_segment = str(pos["exit_strategy"] or "")
                 current_activation = pos["tp_activation"]
                 current_pullback = pos["tp_pullback"]
                 current_take_pct = pos["tp_take_pct"]
                 current_tp_activated = int(pos["tp_activated"] or 0)
                 current_trail_peak = pos["trail_peak"]
-                desired_tp_activated = (
-                    0 if desired_cfg["tp_activation"] is None else current_tp_activated
+                reset_activation = (
+                    desired_cfg["tp_activation"] is None
+                    or current_segment != desired_segment
+                    or (
+                        current_activation is not None
+                        and desired_cfg["tp_activation"] is not None
+                        and float(desired_cfg["tp_activation"]) > float(current_activation)
+                    )
                 )
-                desired_trail_peak = (
-                    None if desired_cfg["tp_activation"] is None else current_trail_peak
-                )
+                desired_tp_activated = 0 if reset_activation else current_tp_activated
+                desired_trail_peak = None if reset_activation else current_trail_peak
 
                 if (
                     current_segment == desired_segment
@@ -385,12 +741,7 @@ class PositionManager:
             log.error("create_position called with order_id=None — aborting")
             return None
 
-        segment = classify_exit_segment(
-            side=order.get("side", ""),
-            edge=order.get("edge", 0),
-            price=order.get("price", 0),
-            bucket=order.get("bucket", ""),
-        )
+        segment = choose_exit_segment_for_order(order)
         exit_cfg = get_exit_config(segment)
 
         now = datetime.now(timezone.utc).isoformat()
@@ -640,25 +991,24 @@ class PositionManager:
             if conn:
                 conn.close()
 
-    def _has_active_exit_order(
-        self, conn: sqlite3.Connection, position_id: int, exit_reason: str
-    ) -> bool:
+    def _has_active_exit_order(self, conn: sqlite3.Connection, position_id: int) -> bool:
         row = conn.execute(
             """SELECT 1 FROM v2_orders
-            WHERE source_position_id = ? AND exit_reason = ? AND mode = ?
+            WHERE source_position_id = ? AND mode = ?
               AND order_action = 'SELL'
               AND status IN ('new', 'sent', 'acked', 'partial')
             LIMIT 1""",
-            [position_id, exit_reason, self.mode],
+            [position_id, self.mode],
         ).fetchone()
         return row is not None
 
-    def _submit_trailing_exit_order(
+    def _submit_tp_exit_order(
         self,
         conn: sqlite3.Connection,
         pos: sqlite3.Row,
         current_price: float,
         take_pct: float,
+        exit_reason: str,
     ) -> dict | None:
         if self._exit_order_submitter is None:
             log.error(
@@ -668,18 +1018,27 @@ class PositionManager:
                 pos["bucket"],
             )
             return None
-        if self._has_active_exit_order(conn, pos["id"], "tp_trailing"):
+        if self._has_active_exit_order(conn, pos["id"]):
             return None
         try:
             return self._exit_order_submitter(
                 dict(pos),
                 exit_price=current_price,
                 take_pct=take_pct,
-                exit_reason="tp_trailing",
+                exit_reason=exit_reason,
             )
         except Exception:
             log.exception("Failed to submit tracked TP exit order for position %d", pos["id"])
             return None
+
+    def _submit_trailing_exit_order(
+        self,
+        conn: sqlite3.Connection,
+        pos: sqlite3.Row,
+        current_price: float,
+        take_pct: float,
+    ) -> dict | None:
+        return self._submit_tp_exit_order(conn, pos, current_price, take_pct, "tp_trailing")
 
     def resolve_position(
         self, position_id: int, won: bool, resolution_source: str = "wu", conn=None
@@ -837,6 +1196,72 @@ class PositionManager:
                             take_pct=take_pct,
                             ts=now,
                         )
+
+                    if (
+                        tp_activated
+                        and tp_exit_style_for_segment(pos["exit_strategy"]) == TP_EXIT_STYLE_FIXED
+                    ):
+                        if current_price < entry * activation:
+                            continue
+                        if not self._should_execute_trailing_exit(pos):
+                            log.info(
+                                "FIXED TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f",
+                                pos["city"],
+                                pos["market_date"],
+                                pos["bucket"],
+                                pos["side"],
+                                take_pct * 100,
+                                current_price,
+                            )
+                        else:
+                            conn.commit()
+                            exit_order = self._submit_tp_exit_order(
+                                conn,
+                                pos,
+                                current_price,
+                                take_pct,
+                                "tp_fixed_harvest",
+                            )
+                            if exit_order:
+                                self._record_tp_event(
+                                    conn,
+                                    pos,
+                                    event_type="exit_order",
+                                    trigger_source="batch",
+                                    current_yes_price=current_yes,
+                                    current_price=current_price,
+                                    peak_price=current_price,
+                                    activation=activation,
+                                    pullback=pullback,
+                                    take_pct=take_pct,
+                                    order_id=exit_order.get("id"),
+                                    exit_reason="tp_fixed_harvest",
+                                    order_status=exit_order.get("status"),
+                                )
+                                exits.append(
+                                    {
+                                        "position_id": pos["id"],
+                                        "city": pos["city"],
+                                        "market_date": pos["market_date"],
+                                        "bucket": pos["bucket"],
+                                        "side": pos["side"],
+                                        "exit_price": current_price,
+                                        "take_pct": take_pct,
+                                        "exit_order_id": exit_order.get("id"),
+                                        "peak": current_price,
+                                    }
+                                )
+                                log.warning(
+                                    "FIXED TP EXIT ORDER: %s %s %s %s — order=%s sell %.0f%% @ %.3f",
+                                    pos["city"],
+                                    pos["market_date"],
+                                    pos["bucket"],
+                                    pos["side"],
+                                    exit_order.get("id"),
+                                    take_pct * 100,
+                                    current_price,
+                                )
+                        continue
 
                     if tp_activated:
                         # Update peak
@@ -1030,6 +1455,72 @@ class PositionManager:
                     pullback=pullback,
                     take_pct=take_pct,
                     ts=now,
+                )
+
+            if (
+                tp_activated
+                and tp_exit_style_for_segment(pos["exit_strategy"]) == TP_EXIT_STYLE_FIXED
+            ):
+                if current_price < entry * activation:
+                    conn.commit()
+                    return result if result["activated"] else None
+                if not self._should_execute_trailing_exit(pos):
+                    log.info(
+                        "RT FIXED TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
+                        "(shares=%.0f, entry=%.3f)",
+                        pos["city"],
+                        pos["market_date"],
+                        pos["bucket"],
+                        pos["side"],
+                        take_pct * 100,
+                        current_price,
+                        pos["shares"],
+                        entry,
+                    )
+                else:
+                    conn.commit()
+                    exit_order = self._submit_tp_exit_order(
+                        conn,
+                        pos,
+                        current_price,
+                        take_pct,
+                        "tp_fixed_harvest",
+                    )
+                    if exit_order:
+                        self._record_tp_event(
+                            conn,
+                            pos,
+                            event_type="exit_order",
+                            trigger_source="realtime",
+                            current_yes_price=current_yes_price,
+                            current_price=current_price,
+                            peak_price=current_price,
+                            activation=activation,
+                            pullback=pullback,
+                            take_pct=take_pct,
+                            order_id=exit_order.get("id"),
+                            exit_reason="tp_fixed_harvest",
+                            order_status=exit_order.get("status"),
+                        )
+                        result["exit_order_submitted"] = True
+                        log.warning(
+                            "RT FIXED TP EXIT ORDER: %s %s %s — order=%s sell %.0f%% @ %.3f",
+                            pos["city"],
+                            pos["bucket"],
+                            pos["side"],
+                            exit_order.get("id"),
+                            take_pct * 100,
+                            current_price,
+                        )
+                conn.commit()
+                return (
+                    result
+                    if (
+                        result["activated"]
+                        or result["exited"]
+                        or result.get("exit_order_submitted")
+                    )
+                    else None
                 )
 
             if tp_activated:

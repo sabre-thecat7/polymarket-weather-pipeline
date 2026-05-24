@@ -71,6 +71,7 @@ Run:
 
 ```bash
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
+uv run python -m scripts.run_recurring_analytics --name d0_xgb_tp_vs_hold_daily
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_concentration_24h
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_timestamp_alignment_daily
 uv run python -m scripts.run_recurring_analytics --name d0_observation_source_quality_daily
@@ -93,6 +94,7 @@ Interpretation rules:
 | What | Why | How |
 |---|---|---|
 | D0 XGB live PF | This is the live D0 strategy being evaluated | Use `scripts.report_d0_xgb_running_max_metrics`, not legacy `order_log` alone |
+| D0 XGB TP vs hold | Fixed-harvest exits need evidence versus the no-TP baseline | Use `d0_xgb_tp_vs_hold_daily`; compare actual TP PnL, filled TP exits, fixed TP simulation, and closed-row hold baseline by side, source, tier, edge bucket, and city |
 | D0 XGB concentration | Shows whether open losses are repeated city/side/date exposure or broad model failure | Use `scripts.report_d0_xgb_concentration`; it is analysis-only and must not be treated as a live guard until separately approved |
 | D0 XGB timestamp/source alignment | Shows whether live fills match the exact signal-time evidence or only the latest-key shadow looks good | Use `scripts.report_d0_xgb_timestamp_alignment`; compare `latest_key_shadow`, `linked_signal_time`, and `live_fill` |
 | D0 observation source quality | Shows whether NWS, METAR, IEM/ASOS, WU intraday, and Open-Meteo are aligned to WU settlement | Use `scripts.report_d0_observation_source_quality`; this is source reliability, not trading PF |

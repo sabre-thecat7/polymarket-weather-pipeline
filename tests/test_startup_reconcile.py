@@ -151,7 +151,26 @@ def _init_db(db_path):
         CREATE TABLE v2_positions (
             id INTEGER PRIMARY KEY,
             order_id INTEGER,
-            mode TEXT
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER,
+            status TEXT,
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT,
+            resolution_source TEXT,
+            updated_at TEXT
         )
         """
     )
@@ -308,7 +327,7 @@ def test_hash_lookup_exception_leaves_order_retryable(tmp_path):
     assert exchange.get_order_calls == ["0xhash102"]
 
 
-def test_sell_fill_routes_to_apply_exit_fill(tmp_path):
+def test_sell_fill_recovery_atomically_updates_position_fill_and_order(tmp_path):
     import v2.main as main
 
     db_path = str(tmp_path / "reconcile_sell_fill.db")
@@ -323,6 +342,42 @@ def test_sell_fill_routes_to_apply_exit_fill(tmp_path):
         source_position_id=42,
         exit_reason="tp_trailing",
     )
+    conn = sqlite3.connect(db_path)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """INSERT INTO v2_positions (
+        id, order_id, city, market_date, bucket, side, entry_price, shares,
+        cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+        trail_peak, tp_activated, status, exit_price, exit_ts, pnl, mode,
+        resolution_source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            42,
+            999,
+            "NYC",
+            "2099-01-01",
+            "60-61",
+            "YES",
+            0.40,
+            30.0,
+            12.0,
+            "yes_lotto",
+            4.0,
+            0.15,
+            0.75,
+            0.40,
+            1,
+            "open",
+            None,
+            None,
+            0.0,
+            "live",
+            None,
+            now,
+        ],
+    )
+    conn.commit()
+    conn.close()
 
     DummyPositionManager.last_instance = None
     exchange = SequenceExchange(get_order_results=[{"size_matched": "30", "price": "0.64"}])
@@ -334,11 +389,16 @@ def test_sell_fill_routes_to_apply_exit_fill(tmp_path):
     status, clob_order_id, _, _, _ = _fetch_order_state(db_path, 151)
     assert status == "filled"
     assert clob_order_id == "0xsell151"
-    assert DummyPositionManager.last_instance is not None
-    assert DummyPositionManager.last_instance.create_calls == []
-    assert DummyPositionManager.last_instance.exit_fill_calls == [
-        (151, 42, 30.0, 0.64, "tp_trailing")
-    ]
+    conn = sqlite3.connect(db_path)
+    position = conn.execute(
+        "SELECT status, shares, cost_basis, exit_price, pnl, resolution_source FROM v2_positions WHERE id = 42"
+    ).fetchone()
+    fills = conn.execute(
+        "SELECT shares_filled, fill_price, cumulative_filled FROM v2_fills WHERE order_id = 151"
+    ).fetchall()
+    conn.close()
+    assert position == ("closed", 0.0, 0.0, 0.64, 7.2, "tp_trailing")
+    assert fills == [(30.0, 0.64, 30.0)]
 
 
 def test_backfill_commit_failure_leaves_order_retryable(tmp_path):

@@ -902,8 +902,9 @@ def live_yes_lotto_reject_reason(
 # H2 plumbing verified Apr 17 (1 dry tracked SELL filled end-to-end).
 TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "true").lower() == "true"
 
-# H19: segment gate for TP exits. Dry mode uses this set directly; live mode
-# also requires the position city to be INTL (celsius) inside PositionManager.
+# H19: segment gate for TP exits. Dry mode uses this set directly. Live mode
+# keeps legacy trailing TP restricted in PositionManager, while D0 XGB fixed TP
+# can execute across enabled US and international cities.
 # BBO-corrected sweep Apr 19 (bid/ask fills + entry-time path anchoring):
 #   yes_lotto 4.0x: +$1,273 delta, PF 2.35→6.15 (upgraded from 3x)
 #   yes_edge_5_plus 2.0x: +$108 delta, PF 1.04→1.24 (unchanged)
@@ -913,16 +914,18 @@ TP_EXECUTE_SELLS = os.environ.get("V2_TP_EXECUTE_SELLS", "true").lower() == "tru
 TP_SHADOW_EXECUTE_ENABLED = os.environ.get("V2_TP_SHADOW_EXECUTE_ENABLED", "true").lower() == "true"
 TP_SHADOW_EXECUTE_SEGMENTS = _env_csv_set(
     "V2_TP_SHADOW_EXECUTE_SEGMENTS",
-    "yes_lotto,yes_lotto_tail,yes_edge_5_plus",
+    "yes_lotto,yes_lotto_tail,yes_edge_5_plus,d0_xgb_yes_lotto_fixed_tp,d0_xgb_no_fixed_tp",
 )
-# Safety: warn if any NO segments are configured (TP destroys value on all NO segments)
-_NO_HARMFUL_SEGMENTS = {"no_core", "no_mid", "no_expensive", "safety"}
-if TP_SHADOW_EXECUTE_SEGMENTS & _NO_HARMFUL_SEGMENTS:
+# Safety: warn if broad legacy NO segments are configured. The source-gated
+# d0_xgb_no_fixed_tp segment is the only approved live NO TP path.
+_NO_LEGACY_HARMFUL_SEGMENTS = {"no_core", "no_mid", "no_expensive", "safety"}
+if TP_SHADOW_EXECUTE_SEGMENTS & _NO_LEGACY_HARMFUL_SEGMENTS:
     import logging as _log
 
     _log.getLogger(__name__).warning(
-        "TP_SHADOW_EXECUTE_SEGMENTS contains harmful NO segments %s — no_expensive/no_core TP is not beneficial",
-        TP_SHADOW_EXECUTE_SEGMENTS & _NO_HARMFUL_SEGMENTS,
+        "TP_SHADOW_EXECUTE_SEGMENTS contains broad legacy NO segments %s. "
+        "Only d0_xgb_no_fixed_tp is approved for live NO TP.",
+        TP_SHADOW_EXECUTE_SEGMENTS & _NO_LEGACY_HARMFUL_SEGMENTS,
     )
 
 # ── XGB training toggle ──────────────────────────────────────────────

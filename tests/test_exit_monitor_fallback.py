@@ -19,6 +19,7 @@ from v2.exit_monitor import (
     SNAPSHOT_FALLBACK_STALE_THRESHOLD_S,
     SNAPSHOT_FALLBACK_TRIGGER_SOURCE,
     _is_stale_for_fallback,
+    _tp_yes_reference_price_for_side,
 )
 
 
@@ -65,6 +66,16 @@ class TestIsStaleForFallback:
     def test_clock_skew_negative_age_not_stale(self):
         """If last_rt_ts > now (clock weirdness), treat as not stale to avoid false fallback."""
         assert _is_stale_for_fallback(last_rt_ts=1100.0, now_monotonic=1000.0) is False
+
+
+class TestTpReferencePrice:
+    def test_yes_uses_yes_best_bid(self):
+        assert _tp_yes_reference_price_for_side("YES", 0.42, 0.48) == 0.42
+
+    def test_no_uses_yes_best_ask_for_executable_no_bid_proxy(self):
+        # PositionManager computes NO token price as 1 - current_yes_price.
+        # Passing YES ask gives 1 - YES ask, the conservative NO sell bid proxy.
+        assert _tp_yes_reference_price_for_side("NO", 0.42, 0.48) == 0.48
 
 
 def _make_exit_monitor():

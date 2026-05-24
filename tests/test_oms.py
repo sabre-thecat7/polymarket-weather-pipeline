@@ -139,12 +139,63 @@ def test_oms_schema_adds_d1_yes_lotto_execution_metadata(monkeypatch):
     OMS(redis=_Redis(), mode="live")
 
     columns = {row[1] for row in raw.execute("PRAGMA table_info(v2_orders)").fetchall()}
+    exit_dedup_sql = raw.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_v2_orders_exit_dedup'"
+    ).fetchone()[0]
+    now = "2026-05-23T12:00:00+00:00"
+    raw.execute(
+        """INSERT INTO v2_orders (
+        ts, city, market_date, bucket, side, price, size_usd, mode, order_action,
+        source_position_id, exit_reason, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            now,
+            "NYC",
+            "2099-01-01",
+            "60-61",
+            "YES",
+            0.12,
+            9.0,
+            "live",
+            "SELL",
+            77,
+            "tp_fixed_harvest",
+            "new",
+            now,
+            now,
+        ],
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        raw.execute(
+            """INSERT INTO v2_orders (
+            ts, city, market_date, bucket, side, price, size_usd, mode, order_action,
+            source_position_id, exit_reason, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                now,
+                "NYC",
+                "2099-01-01",
+                "60-61",
+                "YES",
+                0.12,
+                9.0,
+                "live",
+                "SELL",
+                77,
+                "tp_trailing",
+                "acked",
+                now,
+                now,
+            ],
+        )
     raw.close()
 
     assert "attempt_started_at" in columns
     assert "repost_count" in columns
     assert "execution_stage" in columns
     assert "terminal_reason" in columns
+    assert "source_position_id, mode" in exit_dedup_sql
+    assert "exit_reason" not in exit_dedup_sql
 
 
 def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
@@ -5072,6 +5123,59 @@ class TestTrackedExitOrders:
         mock_place.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_submit_position_exit_reuses_any_active_sell_for_position(self):
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        db = sqlite3.connect(":memory:", check_same_thread=False)
+        db.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            source_position_id INTEGER,
+            exit_reason TEXT,
+            mode TEXT,
+            order_action TEXT,
+            status TEXT,
+            price REAL,
+            shares REAL
+        )"""
+        )
+        db.execute(
+            """INSERT INTO v2_orders (
+            id, source_position_id, exit_reason, mode, order_action, status, price, shares
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [123, 77, "tp_trailing", "live", "SELL", "acked", 0.80, 75.0],
+        )
+        db.commit()
+
+        class _ConnProxy:
+            def execute(self, *args, **kwargs):
+                return db.execute(*args, **kwargs)
+
+            def close(self):
+                pass
+
+        with patch.object(OMS, "_ensure_tables", return_value=None):
+            with patch("v2.oms.get_conn", return_value=_ConnProxy()):
+                with patch("v2.runtime_state.get_conn", return_value=_ConnProxy()):
+                    oms = OMS(mode="live", exchange=MagicMock())
+
+        with patch("v2.oms.get_conn", return_value=_ConnProxy()):
+            with patch("v2.runtime_state.get_conn", return_value=_ConnProxy()):
+                with patch.object(oms, "_insert_order") as mock_insert:
+                    result = await oms.submit_position_exit(
+                        {"id": 77, "shares": 100.0, "side": "YES"},
+                        exit_price=0.90,
+                        take_pct=0.75,
+                        exit_reason="tp_fixed_harvest",
+                    )
+
+        assert result["id"] == 123
+        assert result["exit_reason"] == "tp_trailing"
+        mock_insert.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_poll_live_fills_applies_tracked_sell_fills_incrementally(self, tmp_path):
         import sqlite3
         from datetime import datetime, timezone
@@ -5094,10 +5198,6 @@ class TestTrackedExitOrders:
             ]
         )
         position_manager = MagicMock()
-        position_manager.apply_exit_fill.side_effect = [
-            {"shares_remaining": 25.0},
-            {"shares_remaining": 0.0},
-        ]
 
         with patch("v2.oms.get_conn", side_effect=_conn):
             with patch("v2.runtime_state.get_conn", side_effect=_conn):
@@ -5140,6 +5240,39 @@ class TestTrackedExitOrders:
                             now,
                         ],
                     )
+                    conn.execute(
+                        """INSERT INTO v2_positions (
+                        id, order_id, city, market_date, bucket, side, entry_price, shares,
+                        cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+                        trail_peak, tp_activated, status, exit_price, exit_ts, pnl, mode,
+                        resolution_source, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            77,
+                            999,
+                            "Taipei",
+                            "2099-01-01",
+                            "31°C",
+                            "YES",
+                            0.60,
+                            50.0,
+                            30.0,
+                            "d0_xgb_yes_lotto_fixed_tp",
+                            3.0,
+                            0.0,
+                            0.75,
+                            0.60,
+                            1,
+                            "open",
+                            None,
+                            None,
+                            0.0,
+                            "live",
+                            None,
+                            now,
+                            now,
+                        ],
+                    )
                     conn.commit()
                     conn.close()
 
@@ -5152,13 +5285,18 @@ class TestTrackedExitOrders:
                     fills_1 = conn.execute(
                         "SELECT shares_filled, cumulative_filled FROM v2_fills WHERE order_id = 1 ORDER BY id"
                     ).fetchall()
+                    position_1 = conn.execute(
+                        "SELECT shares, cost_basis, exit_strategy, tp_activation, pnl FROM v2_positions WHERE id = 77"
+                    ).fetchone()
                     conn.close()
 
                     assert status_1 == "partial"
                     assert fills_1 == [(25.0, 25.0)]
-                    position_manager.apply_exit_fill.assert_called_once_with(
-                        1, 77, 25.0, 0.62, "tp_trailing"
-                    )
+                    assert position_1[0] == pytest.approx(25.0)
+                    assert position_1[1] == pytest.approx(15.0)
+                    assert position_1[2] == "tp_hold"
+                    assert position_1[3] is None
+                    assert position_1[4] == pytest.approx(0.5)
 
                     await oms._poll_live_fills()
 
@@ -5169,17 +5307,98 @@ class TestTrackedExitOrders:
                     fills_2 = conn.execute(
                         "SELECT shares_filled, cumulative_filled FROM v2_fills WHERE order_id = 1 ORDER BY id"
                     ).fetchall()
+                    position_2 = conn.execute(
+                        "SELECT shares, cost_basis, status, exit_price, pnl, resolution_source FROM v2_positions WHERE id = 77"
+                    ).fetchone()
                     conn.close()
 
                     assert status_2 == "filled"
                     assert fills_2 == [(25.0, 25.0), (25.0, 50.0)]
-                    assert position_manager.apply_exit_fill.call_args_list[1].args == (
-                        1,
-                        77,
-                        25.0,
-                        0.63,
-                        "tp_trailing",
+                    assert position_2[0] == pytest.approx(0.0)
+                    assert position_2[1] == pytest.approx(0.0)
+                    assert position_2[2] == "closed"
+                    assert position_2[3] == pytest.approx(0.63)
+                    assert position_2[4] == pytest.approx(1.25)
+                    assert position_2[5] == "tp_trailing"
+                    position_manager.apply_exit_fill.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_poll_live_fills_keeps_exit_order_retryable_when_position_missing(self, tmp_path):
+        import sqlite3
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        db_path = str(tmp_path / "tracked_exit_missing_position.db")
+
+        def _conn(*_args, **_kwargs):
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+
+        exchange = MagicMock()
+        exchange.get_order = AsyncMock(
+            return_value={"size_matched": "25", "price": "0.62", "status": "LIVE"}
+        )
+
+        with patch("v2.oms.get_conn", side_effect=_conn):
+            with patch("v2.runtime_state.get_conn", side_effect=_conn):
+                with patch("v2.oms.get_bool", return_value=False):
+                    oms = OMS(mode="live", exchange=exchange, position_manager=MagicMock())
+
+                    conn = _conn()
+                    now = datetime.now(timezone.utc).isoformat()
+                    conn.execute(
+                        """INSERT INTO v2_orders (
+                        ts, signal_id, city, market_date, bucket, side, price, size_usd, shares,
+                        edge, signal_source, status, clob_order_id, condition_id, clob_token_id,
+                        lead_hours, local_hour, hours_to_peak, mode, order_action, source_position_id,
+                        exit_reason, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            now,
+                            None,
+                            "Taipei",
+                            "2099-01-01",
+                            "31°C",
+                            "YES",
+                            0.60,
+                            30.0,
+                            50.0,
+                            None,
+                            "tp_exit",
+                            "acked",
+                            "clob-exit-missing",
+                            None,
+                            "token-77",
+                            None,
+                            None,
+                            None,
+                            "live",
+                            "SELL",
+                            777,
+                            "tp_trailing",
+                            now,
+                            now,
+                        ],
                     )
+                    conn.commit()
+                    conn.close()
+
+                    await oms._poll_live_fills()
+
+                    conn = _conn()
+                    status = conn.execute(
+                        "SELECT status FROM v2_orders WHERE clob_order_id = 'clob-exit-missing'"
+                    ).fetchone()[0]
+                    fill_count = conn.execute(
+                        "SELECT COUNT(*) FROM v2_fills WHERE order_id = 1"
+                    ).fetchone()[0]
+                    conn.close()
+
+                    assert status == "acked"
+                    assert fill_count == 0
 
     @pytest.mark.asyncio
     async def test_poll_live_fills_buy_partial_then_filled(self, tmp_path):
@@ -5217,14 +5436,16 @@ class TestTrackedExitOrders:
                     now = datetime.now(timezone.utc).isoformat()
                     conn.execute(
                         """INSERT INTO v2_orders (
-                        ts, signal_id, city, market_date, bucket, side, price, size_usd, shares,
-                        edge, signal_source, status, clob_order_id, condition_id, clob_token_id,
-                        lead_hours, local_hour, hours_to_peak, mode, order_action, source_position_id,
-                        exit_reason, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        ts, signal_id, model_variant, city, market_date, bucket, side,
+                        price, size_usd, shares, edge, signal_source, status, clob_order_id,
+                        condition_id, clob_token_id, lead_hours, local_hour, hours_to_peak,
+                        mode, order_action, source_position_id, exit_reason,
+                        observed_max_source, observed_max_age_min, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         [
                             now,
                             None,
+                            "ols_base",
                             "Seoul",
                             "2099-01-01",
                             "17°C",
@@ -5245,6 +5466,8 @@ class TestTrackedExitOrders:
                             "BUY",
                             None,
                             None,
+                            "metar",
+                            8.0,
                             now,
                             now,
                         ],
@@ -5337,14 +5560,16 @@ class TestTrackedExitOrders:
                     now = datetime.now(timezone.utc).isoformat()
                     conn.execute(
                         """INSERT INTO v2_orders (
-                        ts, signal_id, city, market_date, bucket, side, price, size_usd, shares,
-                        edge, signal_source, status, clob_order_id, condition_id, clob_token_id,
-                        lead_hours, local_hour, hours_to_peak, mode, order_action, source_position_id,
-                        exit_reason, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        ts, signal_id, model_variant, city, market_date, bucket, side,
+                        price, size_usd, shares, edge, signal_source, status, clob_order_id,
+                        condition_id, clob_token_id, lead_hours, local_hour, hours_to_peak,
+                        mode, order_action, source_position_id, exit_reason,
+                        observed_max_source, observed_max_age_min, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         [
                             now,
                             None,
+                            "xgb_base",
                             "Seoul",
                             "2099-01-01",
                             "17°C",
@@ -5353,18 +5578,20 @@ class TestTrackedExitOrders:
                             35.64,
                             44.0,
                             0.06,
-                            "ols",
+                            "xgb",
                             "acked",
                             "clob-buy-2",
                             None,
                             "token-seoul-2",
-                            None,
+                            0,
                             None,
                             None,
                             "live",
                             "BUY",
                             None,
                             None,
+                            "metar",
+                            8.0,
                             now,
                             now,
                         ],
@@ -5389,6 +5616,9 @@ class TestTrackedExitOrders:
                     position_manager.create_position.assert_called_once()
                     create_arg = position_manager.create_position.call_args.args[0]
                     assert create_arg["shares"] == pytest.approx(44.0)
+                    assert create_arg["model_variant"] == "xgb_base"
+                    assert create_arg["observed_max_source"] == "metar"
+                    assert create_arg["observed_max_age_min"] == 8.0
                     position_manager.augment_position.assert_not_called()
 
     @pytest.mark.asyncio
