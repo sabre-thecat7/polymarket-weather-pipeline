@@ -2042,6 +2042,7 @@ class OMS:
         exit_price: float,
         take_pct: float,
         exit_reason: str = "tp_trailing",
+        wait_for_post: bool = False,
     ) -> dict | None:
         """Create a tracked SELL order for an existing position."""
         from v2.exchange import round_to_tick
@@ -2163,16 +2164,19 @@ class OMS:
                 )
             return order
 
-        task = asyncio.ensure_future(self._place_live_exit_order(order))
-        task.add_done_callback(
-            lambda t: (
-                t.result()
-                if not t.cancelled() and t.exception() is None
-                else log.error("Live exit order task failed: %s", t.exception())
-                if t.exception()
-                else None
+        if wait_for_post:
+            await self._place_live_exit_order(order)
+        else:
+            task = asyncio.ensure_future(self._place_live_exit_order(order))
+            task.add_done_callback(
+                lambda t: (
+                    t.result()
+                    if not t.cancelled() and t.exception() is None
+                    else log.error("Live exit order task failed: %s", t.exception())
+                    if t.exception()
+                    else None
+                )
             )
-        )
         return order
 
     def _get_active_exit_order(self, source_position_id: int) -> dict | None:

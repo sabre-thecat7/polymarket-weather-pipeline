@@ -4,8 +4,15 @@ from scripts import verify_fixed_tp_live_sell as verifier
 
 
 class FakeOMS:
-    def __init__(self, quote=None, **kwargs):
+    def __init__(self, quote=None, order=None, **kwargs):
         self.quote = quote or {"price": 0.42, "source": "test_book", "reason": None}
+        self.order = order or {
+            "id": 9001,
+            "status": "acked",
+            "shares": 5.0,
+            "order_hash": "0xhash",
+            "clob_order_id": "0xorder",
+        }
         self.kwargs = kwargs
         self.submitted = []
 
@@ -13,16 +20,25 @@ class FakeOMS:
         assert position["id"] == 101
         return self.quote
 
-    async def submit_position_exit(self, position, *, exit_price, take_pct, exit_reason):
+    async def submit_position_exit(
+        self,
+        position,
+        *,
+        exit_price,
+        take_pct,
+        exit_reason,
+        wait_for_post=False,
+    ):
         self.submitted.append(
             {
                 "position_id": position["id"],
                 "exit_price": exit_price,
                 "take_pct": take_pct,
                 "exit_reason": exit_reason,
+                "wait_for_post": wait_for_post,
             }
         )
-        return {"id": 9001, "status": "new", "shares": position["shares"] * take_pct}
+        return dict(self.order)
 
 
 def _position(shares=12.0):
@@ -101,8 +117,58 @@ async def test_execute_caps_live_sell_to_max_five_shares(monkeypatch):
             "exit_price": 0.42,
             "take_pct": pytest.approx(5.0 / 12.0),
             "exit_reason": "tp_live_verification",
+            "wait_for_post": True,
         }
     ]
+    assert result["reason"] == "live_sell_clob_posted"
+
+
+@pytest.mark.asyncio
+async def test_execute_requires_clob_identity_after_submit(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(order={"id": 9001, "status": "new", "shares": 5.0})
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "live_sell_missing_clob_identity"
+    assert result["order"]["id"] == 9001
+
+
+@pytest.mark.asyncio
+async def test_execute_accepts_acked_live_clob_sell(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(
+        order={
+            "id": 9001,
+            "status": "acked",
+            "shares": 5.0,
+            "order_hash": "0xhash",
+            "clob_order_id": "0xorder",
+        }
+    )
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is True
+    assert result["reason"] == "live_sell_clob_posted"
+    assert result["order"]["clob_order_id"] == "0xorder"
 
 
 @pytest.mark.asyncio

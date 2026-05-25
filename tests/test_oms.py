@@ -5166,6 +5166,54 @@ class TestTrackedExitOrders:
         mock_place.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_submit_position_exit_waits_for_live_post_when_requested(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=MagicMock())
+
+        position = {
+            "id": 77,
+            "city": "Taipei",
+            "market_date": "2099-01-01",
+            "bucket": "31°C",
+            "side": "YES",
+            "shares": 100.0,
+            "clob_token_id": "token-77",
+        }
+
+        async def mark_acked(order):
+            order["status"] = "acked"
+            order["order_hash"] = "0xhash"
+            order["clob_order_id"] = "0xorder"
+
+        with (
+            patch.object(oms, "_get_active_exit_order", return_value=None),
+            patch.object(oms, "_insert_order", return_value=123),
+            patch.object(oms, "_place_live_exit_order", new_callable=AsyncMock) as mock_place,
+        ):
+            mock_place.side_effect = mark_acked
+            result = await oms.submit_position_exit(
+                position,
+                exit_price=0.80,
+                take_pct=0.75,
+                wait_for_post=True,
+            )
+
+        assert result is not None
+        assert result["id"] == 123
+        assert result["status"] == "acked"
+        assert result["order_hash"] == "0xhash"
+        assert result["clob_order_id"] == "0xorder"
+        mock_place.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_submit_position_exit_reuses_any_active_sell_for_position(self):
         from unittest.mock import MagicMock, patch
 
