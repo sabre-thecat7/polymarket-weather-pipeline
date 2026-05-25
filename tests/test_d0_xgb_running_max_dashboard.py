@@ -4,6 +4,7 @@ import shutil
 import sqlite3
 import subprocess
 import textwrap
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import dashboard_v2_api
@@ -12,6 +13,17 @@ from dashboard_v2_api import _entry_strategy
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+class _NoCloseConn:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, *args, **kwargs):
+        return self._conn.execute(*args, **kwargs)
+
+    def close(self):
+        pass
 
 
 def test_entry_strategy_labels_d0_xgb_running_max():
@@ -423,7 +435,7 @@ def test_trades_endpoint_separates_tp_strategy_from_sell_execution():
     conn.commit()
 
     with (
-        patch("dashboard_v2_api._get_db", return_value=conn),
+        patch("dashboard_v2_api._get_db", return_value=_NoCloseConn(conn)),
         patch("dashboard_v2_api._get_redis") as redis_factory,
     ):
         redis_factory.return_value.hgetall.return_value = {}
@@ -432,11 +444,168 @@ def test_trades_endpoint_separates_tp_strategy_from_sell_execution():
 
     trade = result["trades"][0]
     assert trade["exit_strategy"] == "d0_xgb_yes_lotto_fixed_tp"
-    assert trade["tp_status"] == "triggered_no_sell"
+    assert trade["tp_status"] == "triggered_no_clob_sell"
     assert trade["tp_trigger_price"] == 0.24
     assert trade["tp_peak_price"] == 0.45
     assert trade["tp_sell_order_count"] == 0
     assert trade["tp_filled_sell_count"] == 0
+    assert trade["tp_live_clob_sell_count"] == 0
+
+
+def test_trades_endpoint_requires_live_clob_proof_for_sell_ordered():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            shares REAL,
+            edge REAL,
+            signal_source TEXT,
+            status TEXT,
+            mode TEXT,
+            lead_hours INTEGER,
+            simulated_fill_price REAL,
+            reject_reason TEXT,
+            execution_algo TEXT,
+            order_action TEXT,
+            exit_reason TEXT,
+            source_position_id INTEGER,
+            clob_order_id TEXT,
+            order_hash TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_activated INTEGER,
+            trail_peak REAL,
+            status TEXT,
+            exit_price REAL,
+            pnl REAL,
+            resolution_source TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_tp_events (
+            position_id INTEGER,
+            event_type TEXT,
+            mode TEXT,
+            exit_reason TEXT
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            1, '2099-01-01T10:00:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.08, 5.20, 65, 0.10, 'xgb', 'filled', 'live',
+            0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'BUY',
+            NULL, NULL, NULL, NULL
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_positions VALUES (
+            10, 1, 'Toronto', '2099-01-01', '15°C', 'YES', 0.08, 65, 5.20,
+            'd0_xgb_yes_lotto_fixed_tp', 3.0, 1, 0.45, 'open',
+            NULL, 0.0, NULL, 'live'
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_tp_events VALUES (
+            10, 'activation', 'live', 'tp_fixed_harvest'
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            2, '2099-01-01T10:02:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'filled', 'dry',
+            0, 0.21, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
+            'tp_fixed_harvest', 10, 'dry-clob', 'dry-hash'
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            3, '2099-01-01T10:03:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'sent', 'live',
+            0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
+            'tp_fixed_harvest', 10, NULL, NULL
+        )"""
+    )
+    conn.commit()
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=_NoCloseConn(conn)),
+        patch("dashboard_v2_api._get_redis") as redis_factory,
+    ):
+        redis_factory.return_value.hgetall.return_value = {}
+        redis_factory.return_value.close.return_value = None
+        result = _run(dashboard_v2_api.trades(mode="live"))
+
+    trade = result["trades"][0]
+    assert trade["tp_status"] == "triggered_no_clob_sell"
+    assert trade["tp_sell_order_count"] == 2
+    assert trade["tp_live_sell_attempt_count"] == 1
+    assert trade["tp_live_clob_sell_count"] == 0
+    assert trade["tp_live_trigger_count"] == 1
+
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            4, '2099-01-01T10:04:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.22, 3.30, 15, 0.0, 'xgb', 'acked', 'live',
+            0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
+            'tp_fixed_harvest', 10, NULL, '0xhash'
+        )"""
+    )
+    conn.commit()
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=_NoCloseConn(conn)),
+        patch("dashboard_v2_api._get_redis") as redis_factory,
+    ):
+        redis_factory.return_value.hgetall.return_value = {}
+        redis_factory.return_value.close.return_value = None
+        result = _run(dashboard_v2_api.trades(mode="live"))
+
+    trade = result["trades"][0]
+    assert trade["tp_status"] == "sell_ordered"
+    assert trade["tp_live_sell_attempt_count"] == 2
+    assert trade["tp_live_clob_sell_count"] == 1
 
 
 def test_positions_endpoint_surfaces_triggered_tp_without_sell_order():
@@ -494,7 +663,7 @@ def test_positions_endpoint_surfaces_triggered_tp_without_sell_order():
     conn.commit()
 
     with (
-        patch("dashboard_v2_api._get_db", return_value=conn),
+        patch("dashboard_v2_api._get_db", return_value=_NoCloseConn(conn)),
         patch("dashboard_v2_api._get_redis") as redis_factory,
     ):
         redis_factory.return_value.hgetall.return_value = {}
@@ -503,9 +672,181 @@ def test_positions_endpoint_surfaces_triggered_tp_without_sell_order():
 
     position = result["positions"][0]
     assert position["exit_strategy"] == "d0_xgb_yes_lotto_fixed_tp"
-    assert position["tp_status"] == "triggered_no_sell"
+    assert position["tp_status"] == "triggered_no_clob_sell"
     assert position["tp_sell_order_count"] == 0
     assert position["tp_filled_sell_count"] == 0
+    assert position["tp_live_clob_sell_count"] == 0
+
+
+def test_positions_api_marks_triggered_no_clob_sell_until_live_sell_has_clob():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            ts TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            price REAL,
+            size_usd REAL,
+            shares REAL,
+            edge REAL,
+            signal_source TEXT,
+            status TEXT,
+            mode TEXT,
+            lead_hours INTEGER,
+            simulated_fill_price REAL,
+            reject_reason TEXT,
+            execution_algo TEXT,
+            order_action TEXT,
+            exit_reason TEXT,
+            source_position_id INTEGER,
+            clob_order_id TEXT,
+            order_hash TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            tp_activated INTEGER,
+            trail_peak REAL,
+            pnl REAL,
+            status TEXT,
+            mode TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_tp_events (
+            position_id INTEGER,
+            event_type TEXT,
+            mode TEXT,
+            exit_reason TEXT
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            201, '2099-01-01T10:00:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.08, 5.20, 65, 0.10, 'xgb', 'filled', 'live',
+            0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'BUY',
+            NULL, NULL, NULL, NULL
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_positions VALUES (
+            101, 201, 'Toronto', '2099-01-01', '15°C', 'YES', 0.08, 65,
+            5.20, 'd0_xgb_yes_lotto_fixed_tp', 3.0, 0.15, 0.75, 1, 0.45,
+            0.0, 'open', 'live'
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_tp_events VALUES (
+            101, 'exit_attempt', 'live', 'tp_fixed_harvest'
+        )"""
+    )
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            301, '2099-01-01T10:02:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'filled', 'dry',
+            0, 0.21, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
+            'tp_fixed_harvest', 101, 'dry-clob', 'dry-hash'
+        )"""
+    )
+    conn.commit()
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=_NoCloseConn(conn)),
+        patch("dashboard_v2_api._get_redis") as redis_factory,
+    ):
+        redis_factory.return_value.hgetall.return_value = {}
+        redis_factory.return_value.close.return_value = None
+        result = _run(dashboard_v2_api.positions(mode="live"))
+
+    row = result["positions"][0]
+    assert row["tp_status"] == "triggered_no_clob_sell"
+    assert row["tp_sell_order_count"] == 1
+    assert row["tp_live_sell_attempt_count"] == 0
+    assert row["tp_live_clob_sell_count"] == 0
+    assert row["tp_live_trigger_count"] == 1
+
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            302, '2099-01-01T10:03:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'sent', 'live',
+            0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
+            'tp_fixed_harvest', 101, NULL, NULL
+        )"""
+    )
+    conn.commit()
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=_NoCloseConn(conn)),
+        patch("dashboard_v2_api._get_redis") as redis_factory,
+    ):
+        redis_factory.return_value.hgetall.return_value = {}
+        redis_factory.return_value.close.return_value = None
+        result = _run(dashboard_v2_api.positions(mode="live"))
+
+    row = result["positions"][0]
+    assert row["tp_status"] == "triggered_no_clob_sell"
+    assert row["tp_live_sell_attempt_count"] == 1
+    assert row["tp_live_clob_sell_count"] == 0
+
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            303, '2099-01-01T10:04:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.22, 3.30, 15, 0.0, 'xgb', 'acked', 'live',
+            0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
+            'tp_fixed_harvest', 101, '0xorder', NULL
+        )"""
+    )
+    conn.commit()
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=_NoCloseConn(conn)),
+        patch("dashboard_v2_api._get_redis") as redis_factory,
+    ):
+        redis_factory.return_value.hgetall.return_value = {}
+        redis_factory.return_value.close.return_value = None
+        result = _run(dashboard_v2_api.positions(mode="live"))
+
+    row = result["positions"][0]
+    assert row["tp_status"] == "sell_ordered"
+    assert row["tp_live_sell_attempt_count"] == 2
+    assert row["tp_live_clob_sell_count"] == 1
 
 
 def test_orders_endpoint_exposes_exit_order_metadata():
@@ -597,6 +938,14 @@ def test_static_dashboard_knows_d0_xgb_strategy():
     assert "Dup Blocks" in html
     assert "Opp Blocks" in html
     assert "Ghost Rate" in html
+
+
+def test_dashboard_distinguishes_live_tp_clob_proof_from_triggered_no_sell():
+    text = Path("static/dashboard.html").read_text()
+
+    assert "SELL ORDERED" in text
+    assert "TRIGGERED NO CLOB SELL" in text
+    assert "DRY TP" in text
 
 
 def test_static_dashboard_d0_xgb_updater_is_null_safe():

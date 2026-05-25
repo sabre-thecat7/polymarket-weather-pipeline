@@ -51,14 +51,27 @@ log = logging.getLogger(__name__)
 app = FastAPI(title="V2 Trading Dashboard")
 
 
+TP_EXIT_REASONS = (
+    "tp_fixed_harvest",
+    "tp_trailing",
+    "tp_manual_visibility_test",
+    "tp_live_verification",
+)
+TP_EXIT_REASONS_SQL = ", ".join(f"'{reason}'" for reason in TP_EXIT_REASONS)
+
+
 # Strategy J clean slate — read dynamically so dashboard picks up config
 # changes without restart
 def _epoch(mode: str = "dry") -> str:
     return v2cfg.DRY_EPOCH_DATE if mode == "dry" else "2000-01-01"
 
 
+def _table_columns(conn, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
 def _v2_order_columns(conn) -> set[str]:
-    return {row["name"] for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()}
+    return _table_columns(conn, "v2_orders")
 
 
 def _has_v2_order_column(columns: set[str], column: str) -> bool:
@@ -106,6 +119,122 @@ def _execution_algo_select_expr(columns: set[str], alias: str = "o") -> str:
     if not _has_v2_order_column(columns, "execution_algo"):
         return "NULL AS execution_algo"
     return f"{alias}.execution_algo"
+
+
+def _tp_exit_reason_filter(columns: set[str], alias: str) -> str:
+    if "exit_reason" not in columns:
+        return ""
+    return f"AND {alias}.exit_reason IN ({TP_EXIT_REASONS_SQL})"
+
+
+def _tp_live_mode_expr(columns: set[str], alias: str) -> str:
+    if "mode" not in columns:
+        return "0"
+    return f"LOWER(COALESCE({alias}.mode, '')) = 'live'"
+
+
+def _tp_clob_identity_expr(columns: set[str], alias: str) -> str:
+    parts = []
+    if "clob_order_id" in columns:
+        parts.append(f"NULLIF(TRIM(COALESCE({alias}.clob_order_id, '')), '') IS NOT NULL")
+    if "order_hash" in columns:
+        parts.append(f"NULLIF(TRIM(COALESCE({alias}.order_hash, '')), '') IS NOT NULL")
+    return f"({' OR '.join(parts)})" if parts else "0"
+
+
+def _tp_order_rollup_sql(columns: set[str]) -> str:
+    if {"order_action", "source_position_id"}.issubset(columns):
+        status_expr = "LOWER(COALESCE(o.status, ''))" if "status" in columns else "''"
+        exit_reason_filter = _tp_exit_reason_filter(columns, "o")
+        live_sell_expr = (
+            f"{_tp_live_mode_expr(columns, 'o')} AND UPPER(COALESCE(o.order_action, '')) = 'SELL'"
+        )
+        live_clob_sell_expr = f"{live_sell_expr} AND {_tp_clob_identity_expr(columns, 'o')}"
+        return f"""
+            LEFT JOIN (
+                SELECT o.source_position_id AS position_id,
+                       COUNT(*) AS tp_sell_order_count,
+                       SUM(CASE WHEN {status_expr} IN
+                           ('filled', 'partial', 'closed', 'resolved', 'settled')
+                           THEN 1 ELSE 0 END) AS tp_filled_sell_count,
+                       SUM(CASE WHEN {live_sell_expr}
+                           THEN 1 ELSE 0 END) AS tp_live_sell_attempt_count,
+                       SUM(CASE WHEN {live_clob_sell_expr}
+                           THEN 1 ELSE 0 END) AS tp_live_clob_sell_count
+                FROM v2_orders o
+                WHERE UPPER(COALESCE(o.order_action, '')) = 'SELL'
+                  AND o.source_position_id IS NOT NULL
+                  {exit_reason_filter}
+                GROUP BY o.source_position_id
+            ) tp ON tp.position_id = p.id
+            """
+
+    return """
+            LEFT JOIN (
+                SELECT NULL AS position_id,
+                       0 AS tp_sell_order_count,
+                       0 AS tp_filled_sell_count,
+                       0 AS tp_live_sell_attempt_count,
+                       0 AS tp_live_clob_sell_count
+                WHERE 0
+            ) tp ON tp.position_id = p.id
+            """
+
+
+def _tp_event_rollup_sql(columns: set[str]) -> str:
+    if "position_id" in columns:
+        event_type_filter = (
+            "AND e.event_type IN ('activation', 'exit_attempt', 'exit_order')"
+            if "event_type" in columns
+            else ""
+        )
+        exit_reason_filter = (
+            f"AND (e.exit_reason IN ({TP_EXIT_REASONS_SQL}) OR e.exit_reason IS NULL)"
+            if "exit_reason" in columns
+            else ""
+        )
+        live_trigger_expr = (
+            f"{_tp_live_mode_expr(columns, 'e')} {event_type_filter} {exit_reason_filter}"
+        )
+        return f"""
+            LEFT JOIN (
+                SELECT e.position_id AS position_id,
+                       SUM(CASE WHEN {live_trigger_expr}
+                           THEN 1 ELSE 0 END) AS tp_live_trigger_count
+                FROM v2_tp_events e
+                GROUP BY e.position_id
+            ) tpe ON tpe.position_id = p.id
+            """
+
+    return """
+            LEFT JOIN (
+                SELECT NULL AS position_id,
+                       0 AS tp_live_trigger_count
+                WHERE 0
+            ) tpe ON tpe.position_id = p.id
+            """
+
+
+def _tp_dashboard_status(
+    *,
+    mode: str,
+    tp_activation,
+    tp_activated,
+    tp_sell_order_count: int,
+    tp_live_clob_sell_count: int,
+    tp_live_trigger_count: int,
+) -> str:
+    if tp_live_clob_sell_count > 0:
+        return "sell_ordered"
+    if mode == "live" and (tp_live_trigger_count > 0 or bool(tp_activated)):
+        return "triggered_no_clob_sell"
+    if mode != "live" and tp_sell_order_count > 0:
+        return "dry_tp_filled"
+    if tp_activation is None:
+        return "not_configured"
+    if tp_activated:
+        return "triggered"
+    return "armed"
 
 
 def _lead_label(lead_hours) -> str:
@@ -905,38 +1034,11 @@ async def positions(mode: str = "dry"):
     r = _get_redis()
     try:
         order_columns = _v2_order_columns(conn)
+        event_columns = _table_columns(conn, "v2_tp_events")
         lead_select = _lead_select_expr(order_columns, "o")
         execution_algo_select = _execution_algo_select_expr(order_columns, "o")
-        if {"order_action", "source_position_id"}.issubset(order_columns):
-            status_expr = "LOWER(COALESCE(status, ''))" if "status" in order_columns else "''"
-            exit_reason_filter = (
-                "AND exit_reason IN ('tp_fixed_harvest', 'tp_trailing', 'tp_manual_visibility_test')"
-                if "exit_reason" in order_columns
-                else ""
-            )
-            tp_counts_sql = f"""
-            LEFT JOIN (
-                SELECT source_position_id AS position_id,
-                       COUNT(*) AS tp_sell_order_count,
-                       SUM(CASE WHEN {status_expr} IN
-                           ('filled', 'partial', 'closed', 'resolved', 'settled')
-                           THEN 1 ELSE 0 END) AS tp_filled_sell_count
-                FROM v2_orders
-                WHERE UPPER(COALESCE(order_action, '')) = 'SELL'
-                  AND source_position_id IS NOT NULL
-                  {exit_reason_filter}
-                GROUP BY source_position_id
-            ) tp ON tp.position_id = p.id
-            """
-        else:
-            tp_counts_sql = """
-            LEFT JOIN (
-                SELECT NULL AS position_id,
-                       0 AS tp_sell_order_count,
-                       0 AS tp_filled_sell_count
-                WHERE 0
-            ) tp ON tp.position_id = p.id
-            """
+        tp_counts_sql = _tp_order_rollup_sql(order_columns)
+        tp_events_sql = _tp_event_rollup_sql(event_columns)
         rows = conn.execute(
             f"""SELECT p.id, p.order_id, p.city, p.market_date, p.bucket, p.side,
                       p.entry_price, p.shares, p.cost_basis, p.exit_strategy,
@@ -944,10 +1046,14 @@ async def positions(mode: str = "dry"):
                       p.tp_activated, p.trail_peak, p.pnl,
                       {lead_select}, o.signal_source, {execution_algo_select},
                       COALESCE(tp.tp_sell_order_count, 0) AS tp_sell_order_count,
-                      COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count
+                      COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count,
+                      COALESCE(tp.tp_live_sell_attempt_count, 0) AS tp_live_sell_attempt_count,
+                      COALESCE(tp.tp_live_clob_sell_count, 0) AS tp_live_clob_sell_count,
+                      COALESCE(tpe.tp_live_trigger_count, 0) AS tp_live_trigger_count
             FROM v2_positions p
             LEFT JOIN v2_orders o ON o.id = p.order_id
             {tp_counts_sql}
+            {tp_events_sql}
             WHERE p.status = 'open' AND p.mode = ?
             AND p.market_date >= ?
             ORDER BY p.market_date, p.city""",
@@ -987,14 +1093,17 @@ async def positions(mode: str = "dry"):
             entry_strategy = _entry_strategy(pos["signal_source"], pos["execution_algo"])
             tp_sell_order_count = int(pos["tp_sell_order_count"] or 0)
             tp_filled_sell_count = int(pos["tp_filled_sell_count"] or 0)
-            if pos["tp_activation"] is None:
-                tp_status = "not_configured"
-            elif tp_sell_order_count > 0:
-                tp_status = "sell_ordered"
-            elif pos["tp_activated"]:
-                tp_status = "triggered_no_sell"
-            else:
-                tp_status = "armed"
+            tp_live_sell_attempt_count = int(pos["tp_live_sell_attempt_count"] or 0)
+            tp_live_clob_sell_count = int(pos["tp_live_clob_sell_count"] or 0)
+            tp_live_trigger_count = int(pos["tp_live_trigger_count"] or 0)
+            tp_status = _tp_dashboard_status(
+                mode=mode,
+                tp_activation=pos["tp_activation"],
+                tp_activated=pos["tp_activated"],
+                tp_sell_order_count=tp_sell_order_count,
+                tp_live_clob_sell_count=tp_live_clob_sell_count,
+                tp_live_trigger_count=tp_live_trigger_count,
+            )
             open_positions.append(
                 {
                     "id": pos["id"],
@@ -1030,6 +1139,9 @@ async def positions(mode: str = "dry"):
                     "tp_status": tp_status,
                     "tp_sell_order_count": tp_sell_order_count,
                     "tp_filled_sell_count": tp_filled_sell_count,
+                    "tp_live_sell_attempt_count": tp_live_sell_attempt_count,
+                    "tp_live_clob_sell_count": tp_live_clob_sell_count,
+                    "tp_live_trigger_count": tp_live_trigger_count,
                     "partial_pnl": round(pos["pnl"] or 0, 2),
                     "lead": lead,
                     "entry_strategy": entry_strategy,
@@ -1643,32 +1755,30 @@ async def trades(mode: str = "dry"):
     r = _get_redis()
     try:
         order_columns = _v2_order_columns(conn)
+        event_columns = _table_columns(conn, "v2_tp_events")
         execution_algo_select = _execution_algo_select_expr(order_columns, "o")
+        tp_counts_sql = _tp_order_rollup_sql(order_columns)
+        tp_events_sql = _tp_event_rollup_sql(event_columns)
         if {"order_action", "exit_reason", "source_position_id"}.issubset(order_columns):
-            status_expr = "LOWER(COALESCE(status, ''))" if "status" in order_columns else "''"
-            tp_counts_sql = f"""
+            last_tp_exit_reason_select = "MAX(o.exit_reason) AS last_tp_exit_reason"
+            last_tp_exit_reason_join = f"""
             LEFT JOIN (
-                SELECT source_position_id AS position_id,
-                       COUNT(*) AS tp_sell_order_count,
-                       SUM(CASE WHEN {status_expr} IN
-                           ('filled', 'partial', 'closed', 'resolved', 'settled')
-                           THEN 1 ELSE 0 END) AS tp_filled_sell_count,
-                       MAX(exit_reason) AS last_tp_exit_reason
-                FROM v2_orders
-                WHERE UPPER(COALESCE(order_action, '')) = 'SELL'
-                  AND exit_reason IN ('tp_fixed_harvest', 'tp_trailing', 'tp_manual_visibility_test')
-                GROUP BY source_position_id
-            ) tp ON tp.position_id = p.id
+                SELECT o.source_position_id AS position_id,
+                       {last_tp_exit_reason_select}
+                FROM v2_orders o
+                WHERE UPPER(COALESCE(o.order_action, '')) = 'SELL'
+                  AND o.source_position_id IS NOT NULL
+                  {_tp_exit_reason_filter(order_columns, "o")}
+                GROUP BY o.source_position_id
+            ) tpr ON tpr.position_id = p.id
             """
         else:
-            tp_counts_sql = """
+            last_tp_exit_reason_join = """
             LEFT JOIN (
                 SELECT NULL AS position_id,
-                       0 AS tp_sell_order_count,
-                       0 AS tp_filled_sell_count,
                        NULL AS last_tp_exit_reason
                 WHERE 0
-            ) tp ON tp.position_id = p.id
+            ) tpr ON tpr.position_id = p.id
             """
         rows = conn.execute(
             """SELECT p.id, p.city, p.market_date, p.bucket, p.side,
@@ -1680,15 +1790,22 @@ async def trades(mode: str = "dry"):
                       {execution_algo_select},
                       COALESCE(tp.tp_sell_order_count, 0) AS tp_sell_order_count,
                       COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count,
-                      tp.last_tp_exit_reason AS last_tp_exit_reason
+                      COALESCE(tp.tp_live_sell_attempt_count, 0) AS tp_live_sell_attempt_count,
+                      COALESCE(tp.tp_live_clob_sell_count, 0) AS tp_live_clob_sell_count,
+                      COALESCE(tpe.tp_live_trigger_count, 0) AS tp_live_trigger_count,
+                      tpr.last_tp_exit_reason AS last_tp_exit_reason
             FROM v2_positions p
             LEFT JOIN v2_orders o ON p.order_id = o.id
             {tp_counts_sql}
+            {tp_events_sql}
+            {last_tp_exit_reason_join}
             WHERE p.status IN ('open', 'closed') AND p.mode = ?
             AND p.market_date >= ?
             ORDER BY p.status ASC, p.market_date DESC, p.city""".format(
                 execution_algo_select=execution_algo_select,
                 tp_counts_sql=tp_counts_sql,
+                tp_events_sql=tp_events_sql,
+                last_tp_exit_reason_join=last_tp_exit_reason_join,
             ),
             [mode, _epoch(mode)],
         ).fetchall()
@@ -1742,14 +1859,17 @@ async def trades(mode: str = "dry"):
             tp_peak_price = round(float(pos["trail_peak"]), 4) if pos["trail_peak"] else None
             tp_sell_order_count = int(pos["tp_sell_order_count"] or 0)
             tp_filled_sell_count = int(pos["tp_filled_sell_count"] or 0)
-            if pos["tp_activation"] is None:
-                tp_status = "not_configured"
-            elif tp_sell_order_count > 0:
-                tp_status = "sell_ordered"
-            elif pos["tp_activated"]:
-                tp_status = "triggered_no_sell"
-            else:
-                tp_status = "armed"
+            tp_live_sell_attempt_count = int(pos["tp_live_sell_attempt_count"] or 0)
+            tp_live_clob_sell_count = int(pos["tp_live_clob_sell_count"] or 0)
+            tp_live_trigger_count = int(pos["tp_live_trigger_count"] or 0)
+            tp_status = _tp_dashboard_status(
+                mode=mode,
+                tp_activation=pos["tp_activation"],
+                tp_activated=pos["tp_activated"],
+                tp_sell_order_count=tp_sell_order_count,
+                tp_live_clob_sell_count=tp_live_clob_sell_count,
+                tp_live_trigger_count=tp_live_trigger_count,
+            )
             all_trades.append(
                 {
                     "id": pos["id"],
@@ -1781,6 +1901,9 @@ async def trades(mode: str = "dry"):
                     "tp_peak_price": tp_peak_price,
                     "tp_sell_order_count": tp_sell_order_count,
                     "tp_filled_sell_count": tp_filled_sell_count,
+                    "tp_live_sell_attempt_count": tp_live_sell_attempt_count,
+                    "tp_live_clob_sell_count": tp_live_clob_sell_count,
+                    "tp_live_trigger_count": tp_live_trigger_count,
                     "last_tp_exit_reason": pos["last_tp_exit_reason"],
                     "status": pos["status"],
                     "exit_price": pos["exit_price"],

@@ -19,6 +19,9 @@ from v2 import config as v2cfg  # noqa: E402
 GROUPS = ("side", "observed_max_source", "exit_strategy", "edge_bucket", "price_tier", "city")
 TERMINAL_POSITION_STATUSES = frozenset({"closed", "resolved", "settled"})
 FILLED_EXIT_ORDER_STATUSES = frozenset({"filled", "partial", "closed", "resolved", "settled"})
+LIVE_FIXED_TP_STRATEGIES = ("d0_xgb_yes_lotto_fixed_tp", "d0_xgb_no_fixed_tp")
+LIVE_FIXED_TP_EVENT_TYPES = ("activation", "exit_attempt", "exit_order")
+LIVE_FIXED_TP_EXIT_REASONS = ("tp_fixed_harvest", "tp_trailing", "tp_live_verification")
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -106,6 +109,10 @@ def _pf(pnl_values: list[float]) -> float | None:
     if losses <= 0:
         return 999.0 if gains > 0 else None
     return round(gains / losses, 3)
+
+
+def _quoted(values: tuple[str, ...]) -> str:
+    return ", ".join(f"'{value}'" for value in values)
 
 
 def _event_rollup_sql(event_columns: set[str]) -> str | None:
@@ -358,6 +365,73 @@ def _missed_fixed_tp_rows(
         params,
     ).fetchall()
     return [dict(row) for row in rows]
+
+
+def _live_fixed_tp_proof_metrics(conn: sqlite3.Connection) -> dict[str, int]:
+    metrics = {
+        "live_fixed_tp_trigger_count": 0,
+        "live_fixed_tp_clob_sell_count": 0,
+        "live_fixed_tp_triggered_no_clob_sell_count": 0,
+    }
+    conn.row_factory = sqlite3.Row
+    event_columns = _columns(conn, "v2_tp_events")
+    required_event_columns = {"position_id", "mode", "exit_strategy", "event_type"}
+    if not required_event_columns.issubset(event_columns):
+        return metrics
+
+    order_columns = _columns(conn, "v2_orders")
+    required_order_columns = {"source_position_id", "mode", "order_action", "exit_reason"}
+    proof_parts = []
+    if "clob_order_id" in order_columns:
+        proof_parts.append("NULLIF(TRIM(COALESCE(clob_order_id, '')), '') IS NOT NULL")
+    if "order_hash" in order_columns:
+        proof_parts.append("NULLIF(TRIM(COALESCE(order_hash, '')), '') IS NOT NULL")
+
+    if required_order_columns.issubset(order_columns) and proof_parts:
+        live_clob_sells_sql = f"""
+            SELECT DISTINCT source_position_id AS position_id
+            FROM v2_orders
+            WHERE mode = 'live'
+              AND UPPER(COALESCE(order_action, '')) = 'SELL'
+              AND exit_reason IN ({_quoted(LIVE_FIXED_TP_EXIT_REASONS)})
+              AND ({" OR ".join(proof_parts)})
+        """
+    else:
+        live_clob_sells_sql = """
+            SELECT NULL AS position_id
+            WHERE 0
+        """
+
+    row = conn.execute(
+        f"""
+        WITH live_triggered AS (
+            SELECT DISTINCT position_id
+            FROM v2_tp_events
+            WHERE mode = 'live'
+              AND exit_strategy IN ({_quoted(LIVE_FIXED_TP_STRATEGIES)})
+              AND event_type IN ({_quoted(LIVE_FIXED_TP_EVENT_TYPES)})
+        ),
+        live_clob_sells AS (
+            {live_clob_sells_sql}
+        )
+        SELECT
+            COUNT(*) AS live_fixed_tp_trigger_count,
+            COALESCE(
+                SUM(CASE WHEN s.position_id IS NOT NULL THEN 1 ELSE 0 END),
+                0
+            ) AS live_fixed_tp_clob_sell_count,
+            COALESCE(
+                SUM(CASE WHEN s.position_id IS NULL THEN 1 ELSE 0 END),
+                0
+            ) AS live_fixed_tp_triggered_no_clob_sell_count
+        FROM live_triggered t
+        LEFT JOIN live_clob_sells s ON s.position_id = t.position_id
+        """
+    ).fetchone()
+
+    if row is None:
+        return metrics
+    return {key: int(row[key] or 0) for key in metrics}
 
 
 def _rows(
@@ -624,6 +698,7 @@ def build_report(
             now=now,
             limit=None,
         )
+        live_fixed_tp_proof_metrics = _live_fixed_tp_proof_metrics(conn)
     finally:
         conn.close()
 
@@ -648,6 +723,7 @@ def build_report(
         sum(_safe_float(row.get("cost_basis")) for row in missed_fixed_tp_all),
         2,
     )
+    summary.update(live_fixed_tp_proof_metrics)
 
     groups = []
     for group in GROUPS:

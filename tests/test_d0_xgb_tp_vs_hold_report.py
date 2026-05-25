@@ -290,6 +290,106 @@ def test_tp_vs_hold_report_renders_markdown_and_json_output(tmp_path):
     )
 
 
+def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
+    db_path = tmp_path / "tp_clob_proof.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """CREATE TABLE v2_orders (
+        id INTEGER PRIMARY KEY,
+        city TEXT, market_date TEXT, bucket TEXT, side TEXT, price REAL,
+        signal_source TEXT, lead_hours INTEGER, status TEXT, mode TEXT,
+        order_action TEXT, created_at TEXT, source_position_id INTEGER,
+        exit_reason TEXT, clob_order_id TEXT, order_hash TEXT
+    )"""
+    )
+    conn.execute(
+        """CREATE TABLE v2_tp_events (
+        id INTEGER PRIMARY KEY,
+        position_id INTEGER, event_type TEXT, mode TEXT, exit_strategy TEXT
+    )"""
+    )
+    conn.executemany(
+        "INSERT INTO v2_tp_events VALUES (?, ?, ?, ?, ?)",
+        [
+            (1, 101, "activation", "live", "d0_xgb_yes_lotto_fixed_tp"),
+            (2, 102, "exit_attempt", "live", "d0_xgb_no_fixed_tp"),
+            (3, 103, "activation", "dry", "d0_xgb_yes_lotto_fixed_tp"),
+            (4, 104, "activation", "live", "tp_hold"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO v2_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                201,
+                "NYC",
+                "2099-01-01",
+                ">=50",
+                "YES",
+                0.50,
+                "xgb",
+                0,
+                "sent",
+                "live",
+                "SELL",
+                "2099-01-01T11:00:00+00:00",
+                101,
+                "tp_fixed_harvest",
+                None,
+                None,
+            ),
+            (
+                202,
+                "Toronto",
+                "2099-01-01",
+                "15°C",
+                "YES",
+                0.52,
+                "xgb",
+                0,
+                "sent",
+                "live",
+                "SELL",
+                "2099-01-01T11:05:00+00:00",
+                102,
+                "tp_fixed_harvest",
+                None,
+                "0xhash",
+            ),
+            (
+                203,
+                "NYC",
+                "2099-01-01",
+                ">=50",
+                "YES",
+                0.50,
+                "xgb",
+                0,
+                "sent",
+                "dry",
+                "SELL",
+                "2099-01-01T11:10:00+00:00",
+                103,
+                "tp_fixed_harvest",
+                "0xdry",
+                None,
+            ),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    with patch(
+        "scripts.report_d0_xgb_tp_vs_hold.get_conn",
+        side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+    ):
+        report = build_report(hours=24, mode="live", now="2099-01-02T00:00:00+00:00")
+
+    assert report["summary"]["live_fixed_tp_trigger_count"] == 2
+    assert report["summary"]["live_fixed_tp_clob_sell_count"] == 1
+    assert report["summary"]["live_fixed_tp_triggered_no_clob_sell_count"] == 1
+
+
 def test_tp_vs_hold_report_tolerates_older_position_schema(tmp_path):
     db_path = tmp_path / "old_tp_vs_hold.db"
     conn = sqlite3.connect(db_path)
