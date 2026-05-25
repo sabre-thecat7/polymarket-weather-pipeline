@@ -2808,6 +2808,7 @@ class OMS:
 
         transition(OrderState.NEW, OrderState.SENT)
         await asyncio.to_thread(self._update_order_status, order["id"], OrderState.SENT)
+        order["status"] = OrderState.SENT.value
 
         try:
             created = await asyncio.to_thread(

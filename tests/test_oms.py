@@ -5214,6 +5214,59 @@ class TestTrackedExitOrders:
         mock_place.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_submit_position_exit_wait_for_post_returns_sent_hash_when_post_unclear(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+        exchange = MagicMock()
+        exchange.create_signed_order.return_value = {
+            "signed_order": object(),
+            "order_hash": "0xhash",
+            "rounded_price": 0.80,
+            "shares": 75.0,
+        }
+        exchange.post_signed_order = AsyncMock(return_value=None)
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=exchange)
+
+        position = {
+            "id": 77,
+            "city": "Taipei",
+            "market_date": "2099-01-01",
+            "bucket": "31°C",
+            "side": "YES",
+            "shares": 100.0,
+            "clob_token_id": "token-77",
+        }
+
+        with (
+            patch.object(oms, "_get_active_exit_order", return_value=None),
+            patch.object(oms, "_insert_order", return_value=123),
+            patch.object(oms, "_update_order_status") as mock_update_status,
+            patch.object(oms, "_persist_pre_post_order_identity", return_value=True),
+            patch.object(oms, "_mark_order_rejected") as mock_mark_rejected,
+        ):
+            result = await oms.submit_position_exit(
+                position,
+                exit_price=0.80,
+                take_pct=0.75,
+                wait_for_post=True,
+            )
+
+        assert result is not None
+        assert result["status"] == "sent"
+        assert result["order_hash"] == "0xhash"
+        assert result["posted_price"] == 0.80
+        assert result["posted_shares"] == 75.0
+        mock_update_status.assert_any_call(123, OrderState.SENT)
+        mock_mark_rejected.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_submit_position_exit_reuses_any_active_sell_for_position(self):
         from unittest.mock import MagicMock, patch
 
