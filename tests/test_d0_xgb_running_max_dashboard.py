@@ -557,9 +557,9 @@ def test_trades_endpoint_requires_live_clob_proof_for_sell_ordered():
             source_position_id, clob_order_id, order_hash
         ) VALUES (
             3, '2099-01-01T10:03:00+00:00', 'Toronto', '2099-01-01',
-            '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'sent', 'live',
+            '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'rejected', 'live',
             0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
-            'tp_fixed_harvest', 10, NULL, NULL
+            'tp_fixed_harvest', 10, NULL, '0xrejected'
         )"""
     )
     conn.commit()
@@ -800,9 +800,9 @@ def test_positions_api_marks_triggered_no_clob_sell_until_live_sell_has_clob():
             source_position_id, clob_order_id, order_hash
         ) VALUES (
             302, '2099-01-01T10:03:00+00:00', 'Toronto', '2099-01-01',
-            '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'sent', 'live',
+            '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'rejected', 'live',
             0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
-            'tp_fixed_harvest', 101, NULL, NULL
+            'tp_fixed_harvest', 101, '0xrejected', NULL
         )"""
     )
     conn.commit()

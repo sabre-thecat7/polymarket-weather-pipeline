@@ -2185,8 +2185,18 @@ class OMS:
         try:
             conn = get_conn("trading")
             conn.execute("PRAGMA busy_timeout=5000")
+            table_columns = {
+                row["name"] if hasattr(row, "keys") and "name" in row.keys() else row[1]
+                for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()
+            }
+            optional_selects = [
+                column if column in table_columns else f"NULL AS {column}"
+                for column in ("clob_order_id", "order_hash", "posted_price", "posted_shares")
+            ]
             row = conn.execute(
-                """SELECT id, status, price, shares, exit_reason FROM v2_orders
+                f"""SELECT id, status, price, shares, exit_reason,
+                          {", ".join(optional_selects)}
+                FROM v2_orders
                 WHERE source_position_id = ? AND mode = ?
                   AND order_action = 'SELL'
                   AND status IN ('new', 'sent', 'acked', 'partial')
@@ -2203,6 +2213,10 @@ class OMS:
                 "order_action": "SELL",
                 "source_position_id": source_position_id,
                 "exit_reason": row[4],
+                "clob_order_id": row[5],
+                "order_hash": row[6],
+                "posted_price": row[7],
+                "posted_shares": row[8],
             }
         except Exception:
             log.exception("Failed to look up active exit order for position %d", source_position_id)
@@ -2522,6 +2536,7 @@ class OMS:
         # NEW → SENT
         transition(OrderState.NEW, OrderState.SENT)
         await asyncio.to_thread(self._update_order_status, order["id"], OrderState.SENT)
+        order["status"] = OrderState.SENT.value
 
         is_single_order_algo = False  # set inside try after algo selection
         try:

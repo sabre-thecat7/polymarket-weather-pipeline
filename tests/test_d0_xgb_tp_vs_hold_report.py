@@ -305,16 +305,45 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
     conn.execute(
         """CREATE TABLE v2_tp_events (
         id INTEGER PRIMARY KEY,
-        position_id INTEGER, event_type TEXT, mode TEXT, exit_strategy TEXT
+        position_id INTEGER, event_type TEXT, mode TEXT, exit_strategy TEXT, ts TEXT
     )"""
     )
     conn.executemany(
-        "INSERT INTO v2_tp_events VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO v2_tp_events VALUES (?, ?, ?, ?, ?, ?)",
         [
-            (1, 101, "activation", "live", "d0_xgb_yes_lotto_fixed_tp"),
-            (2, 102, "exit_attempt", "live", "d0_xgb_no_fixed_tp"),
-            (3, 103, "activation", "dry", "d0_xgb_yes_lotto_fixed_tp"),
-            (4, 104, "activation", "live", "tp_hold"),
+            (
+                1,
+                101,
+                "activation",
+                "live",
+                "d0_xgb_yes_lotto_fixed_tp",
+                "2099-01-01T10:00:00+00:00",
+            ),
+            (
+                2,
+                102,
+                "exit_attempt",
+                "live",
+                "d0_xgb_no_fixed_tp",
+                "2099-01-01T10:05:00+00:00",
+            ),
+            (
+                3,
+                103,
+                "activation",
+                "dry",
+                "d0_xgb_yes_lotto_fixed_tp",
+                "2099-01-01T10:10:00+00:00",
+            ),
+            (4, 104, "activation", "live", "tp_hold", "2099-01-01T10:15:00+00:00"),
+            (
+                5,
+                105,
+                "activation",
+                "live",
+                "d0_xgb_no_fixed_tp",
+                "2098-12-30T10:15:00+00:00",
+            ),
         ],
     )
     conn.executemany(
@@ -329,14 +358,14 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
                 0.50,
                 "xgb",
                 0,
-                "sent",
+                "rejected",
                 "live",
                 "SELL",
                 "2099-01-01T11:00:00+00:00",
                 101,
                 "tp_fixed_harvest",
                 None,
-                None,
+                "0xrejected",
             ),
             (
                 202,
@@ -355,6 +384,24 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
                 "tp_fixed_harvest",
                 None,
                 "0xhash",
+            ),
+            (
+                204,
+                "Old",
+                "2098-12-30",
+                ">=50",
+                "NO",
+                0.52,
+                "xgb",
+                0,
+                "sent",
+                "live",
+                "SELL",
+                "2098-12-30T11:05:00+00:00",
+                105,
+                "tp_fixed_harvest",
+                None,
+                "0xold",
             ),
             (
                 203,
@@ -388,6 +435,16 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
     assert report["summary"]["live_fixed_tp_trigger_count"] == 2
     assert report["summary"]["live_fixed_tp_clob_sell_count"] == 1
     assert report["summary"]["live_fixed_tp_triggered_no_clob_sell_count"] == 1
+
+    with patch(
+        "scripts.report_d0_xgb_tp_vs_hold.get_conn",
+        side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+    ):
+        dry_report = build_report(hours=24, mode="dry", now="2099-01-02T00:00:00+00:00")
+
+    assert dry_report["summary"]["live_fixed_tp_trigger_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_clob_sell_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_triggered_no_clob_sell_count"] == 0
 
 
 def test_tp_vs_hold_report_tolerates_older_position_schema(tmp_path):

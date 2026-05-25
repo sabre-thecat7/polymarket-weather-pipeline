@@ -5229,14 +5229,32 @@ class TestTrackedExitOrders:
             order_action TEXT,
             status TEXT,
             price REAL,
-            shares REAL
+            shares REAL,
+            clob_order_id TEXT,
+            order_hash TEXT,
+            posted_price REAL,
+            posted_shares REAL
         )"""
         )
         db.execute(
             """INSERT INTO v2_orders (
-            id, source_position_id, exit_reason, mode, order_action, status, price, shares
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            [123, 77, "tp_trailing", "live", "SELL", "acked", 0.80, 75.0],
+            id, source_position_id, exit_reason, mode, order_action, status, price, shares,
+            clob_order_id, order_hash, posted_price, posted_shares
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                123,
+                77,
+                "tp_trailing",
+                "live",
+                "SELL",
+                "acked",
+                0.80,
+                75.0,
+                "0xorder",
+                "0xhash",
+                0.80,
+                75.0,
+            ],
         )
         db.commit()
 
@@ -5264,6 +5282,10 @@ class TestTrackedExitOrders:
 
         assert result["id"] == 123
         assert result["exit_reason"] == "tp_trailing"
+        assert result["clob_order_id"] == "0xorder"
+        assert result["order_hash"] == "0xhash"
+        assert result["posted_price"] == 0.80
+        assert result["posted_shares"] == 75.0
         mock_insert.assert_not_called()
 
     @pytest.mark.asyncio

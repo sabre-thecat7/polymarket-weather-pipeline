@@ -105,6 +105,7 @@ def test_recurring_analytics_doc_lists_fixed_tp_missed_trigger_green_condition()
 
     assert "D0 XGB TP vs hold" in text
     assert "missed_fixed_tp_trigger_count == 0" in text
+    assert "live_fixed_tp_triggered_no_clob_sell_count == 0" in text
 
 
 def test_fee_spend_daily_registered_with_json_companion():

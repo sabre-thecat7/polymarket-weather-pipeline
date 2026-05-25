@@ -22,6 +22,7 @@ FILLED_EXIT_ORDER_STATUSES = frozenset({"filled", "partial", "closed", "resolved
 LIVE_FIXED_TP_STRATEGIES = ("d0_xgb_yes_lotto_fixed_tp", "d0_xgb_no_fixed_tp")
 LIVE_FIXED_TP_EVENT_TYPES = ("activation", "exit_attempt", "exit_order")
 LIVE_FIXED_TP_EXIT_REASONS = ("tp_fixed_harvest", "tp_trailing", "tp_live_verification")
+LIVE_FIXED_TP_CLOB_PROOF_STATUSES = ("sent", "acked", "partial", "filled")
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -367,20 +368,35 @@ def _missed_fixed_tp_rows(
     return [dict(row) for row in rows]
 
 
-def _live_fixed_tp_proof_metrics(conn: sqlite3.Connection) -> dict[str, int]:
+def _live_fixed_tp_proof_metrics(
+    conn: sqlite3.Connection,
+    *,
+    hours: int,
+    mode: str,
+    now: datetime | str | None,
+) -> dict[str, int]:
     metrics = {
         "live_fixed_tp_trigger_count": 0,
         "live_fixed_tp_clob_sell_count": 0,
         "live_fixed_tp_triggered_no_clob_sell_count": 0,
     }
+    if mode != "live":
+        return metrics
     conn.row_factory = sqlite3.Row
     event_columns = _columns(conn, "v2_tp_events")
-    required_event_columns = {"position_id", "mode", "exit_strategy", "event_type"}
+    required_event_columns = {"position_id", "mode", "exit_strategy", "event_type", "ts"}
     if not required_event_columns.issubset(event_columns):
         return metrics
 
     order_columns = _columns(conn, "v2_orders")
-    required_order_columns = {"source_position_id", "mode", "order_action", "exit_reason"}
+    required_order_columns = {
+        "source_position_id",
+        "mode",
+        "order_action",
+        "exit_reason",
+        "status",
+        "created_at",
+    }
     proof_parts = []
     if "clob_order_id" in order_columns:
         proof_parts.append("NULLIF(TRIM(COALESCE(clob_order_id, '')), '') IS NOT NULL")
@@ -394,14 +410,17 @@ def _live_fixed_tp_proof_metrics(conn: sqlite3.Connection) -> dict[str, int]:
             WHERE mode = 'live'
               AND UPPER(COALESCE(order_action, '')) = 'SELL'
               AND exit_reason IN ({_quoted(LIVE_FIXED_TP_EXIT_REASONS)})
+              AND LOWER(COALESCE(status, '')) IN ({_quoted(LIVE_FIXED_TP_CLOB_PROOF_STATUSES)})
               AND ({" OR ".join(proof_parts)})
+              AND created_at >= ?
         """
     else:
         live_clob_sells_sql = """
             SELECT NULL AS position_id
-            WHERE 0
+            WHERE 0 AND ? IS NOT NULL
         """
 
+    since = (_now(now) - timedelta(hours=hours)).isoformat()
     row = conn.execute(
         f"""
         WITH live_triggered AS (
@@ -410,6 +429,7 @@ def _live_fixed_tp_proof_metrics(conn: sqlite3.Connection) -> dict[str, int]:
             WHERE mode = 'live'
               AND exit_strategy IN ({_quoted(LIVE_FIXED_TP_STRATEGIES)})
               AND event_type IN ({_quoted(LIVE_FIXED_TP_EVENT_TYPES)})
+              AND ts >= ?
         ),
         live_clob_sells AS (
             {live_clob_sells_sql}
@@ -426,7 +446,8 @@ def _live_fixed_tp_proof_metrics(conn: sqlite3.Connection) -> dict[str, int]:
             ) AS live_fixed_tp_triggered_no_clob_sell_count
         FROM live_triggered t
         LEFT JOIN live_clob_sells s ON s.position_id = t.position_id
-        """
+        """,
+        (since, since),
     ).fetchone()
 
     if row is None:
@@ -698,7 +719,12 @@ def build_report(
             now=now,
             limit=None,
         )
-        live_fixed_tp_proof_metrics = _live_fixed_tp_proof_metrics(conn)
+        live_fixed_tp_proof_metrics = _live_fixed_tp_proof_metrics(
+            conn,
+            hours=hours,
+            mode=mode,
+            now=now,
+        )
     finally:
         conn.close()
 

@@ -58,6 +58,8 @@ TP_EXIT_REASONS = (
     "tp_live_verification",
 )
 TP_EXIT_REASONS_SQL = ", ".join(f"'{reason}'" for reason in TP_EXIT_REASONS)
+TP_CLOB_PROOF_STATUSES = ("sent", "acked", "partial", "filled")
+TP_CLOB_PROOF_STATUSES_SQL = ", ".join(f"'{status}'" for status in TP_CLOB_PROOF_STATUSES)
 
 
 # Strategy J clean slate — read dynamically so dashboard picks up config
@@ -142,6 +144,15 @@ def _tp_clob_identity_expr(columns: set[str], alias: str) -> str:
     return f"({' OR '.join(parts)})" if parts else "0"
 
 
+def _tp_clob_proof_expr(columns: set[str], alias: str) -> str:
+    if "status" not in columns:
+        return "0"
+    return (
+        f"{_tp_clob_identity_expr(columns, alias)} "
+        f"AND LOWER(COALESCE({alias}.status, '')) IN ({TP_CLOB_PROOF_STATUSES_SQL})"
+    )
+
+
 def _tp_order_rollup_sql(columns: set[str]) -> str:
     if {"order_action", "source_position_id"}.issubset(columns):
         status_expr = "LOWER(COALESCE(o.status, ''))" if "status" in columns else "''"
@@ -149,7 +160,7 @@ def _tp_order_rollup_sql(columns: set[str]) -> str:
         live_sell_expr = (
             f"{_tp_live_mode_expr(columns, 'o')} AND UPPER(COALESCE(o.order_action, '')) = 'SELL'"
         )
-        live_clob_sell_expr = f"{live_sell_expr} AND {_tp_clob_identity_expr(columns, 'o')}"
+        live_clob_sell_expr = f"{live_sell_expr} AND {_tp_clob_proof_expr(columns, 'o')}"
         return f"""
             LEFT JOIN (
                 SELECT o.source_position_id AS position_id,
