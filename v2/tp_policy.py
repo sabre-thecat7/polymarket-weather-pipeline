@@ -59,7 +59,7 @@ def compute_tp_exit_shares(
         or minimum <= 0
     ):
         return None, TP_BLOCKED_MIN_SHARES
-    if shares + 1e-9 < minimum:
+    if shares < minimum:
         return None, TP_BLOCKED_MIN_SHARES
 
     desired = shares * take
@@ -80,7 +80,8 @@ def maker_first_tp_price(
     trigger = entry * activation
     if not math.isfinite(trigger) or trigger <= 0:
         return None, TP_BLOCKED_MISSING_PRICE
-    return min(max(trigger, 0.01), 0.99), None
+    price = min(max(trigger, 0.01), 0.99)
+    return round(math.floor((price / 0.01) + 0.5) * 0.01, 10), None
 
 
 def _is_d0_xgb_order(order: dict[str, Any]) -> bool:

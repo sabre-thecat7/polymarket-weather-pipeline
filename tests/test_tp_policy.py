@@ -143,14 +143,14 @@ def test_compute_tp_exit_shares_blocks_when_position_is_below_minimum():
     assert reason == TP_BLOCKED_MIN_SHARES
 
 
-def test_compute_tp_exit_shares_allows_tiny_minimum_tolerance():
+def test_compute_tp_exit_shares_blocks_tiny_sub_minimum_float():
     shares, reason = compute_tp_exit_shares(
         position_shares=4.9999999995,
         take_pct=0.75,
         min_order_shares=5.0,
     )
-    assert shares == 4.9999999995
-    assert reason is None
+    assert shares is None
+    assert reason == TP_BLOCKED_MIN_SHARES
 
 
 def test_maker_first_tp_price_uses_activation_trigger_not_missing_bid():
@@ -182,6 +182,12 @@ def test_maker_first_tp_price_clamps_to_min_tick():
 def test_maker_first_tp_price_clamps_to_max_tick():
     price, reason = maker_first_tp_price(entry_price=0.80, tp_activation=3.0)
     assert price == 0.99
+    assert reason is None
+
+
+def test_maker_first_tp_price_rounds_to_cent_tick():
+    price, reason = maker_first_tp_price(entry_price=0.07, tp_activation=1.5)
+    assert price == 0.11
     assert reason is None
 
 
