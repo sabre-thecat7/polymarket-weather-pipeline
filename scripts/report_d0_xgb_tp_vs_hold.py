@@ -23,6 +23,11 @@ LIVE_FIXED_TP_STRATEGIES = ("d0_xgb_yes_lotto_fixed_tp", "d0_xgb_no_fixed_tp")
 LIVE_FIXED_TP_EVENT_TYPES = ("activation", "exit_attempt", "exit_order")
 LIVE_FIXED_TP_EXIT_REASONS = ("tp_fixed_harvest", "tp_trailing", "tp_live_verification")
 LIVE_FIXED_TP_CLOB_PROOF_STATUSES = ("sent", "acked", "partial", "filled")
+LIVE_FIXED_TP_POSTED_STATUSES = ("new", "sent", "acked", "partial")
+LIVE_FIXED_TP_FILLED_STATUSES = ("filled", "closed", "resolved", "settled")
+LIVE_FIXED_TP_BLOCKED_MIN_SHARES = "blocked:min_shares"
+LIVE_FIXED_TP_BLOCKED_MISSING_PRICE = "blocked:missing_price"
+LIVE_FIXED_TP_BLOCKED_SUBMIT_FAILED = "blocked:submit_returned_none"
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -379,14 +384,21 @@ def _live_fixed_tp_proof_metrics(
         "live_fixed_tp_trigger_count": 0,
         "live_fixed_tp_clob_sell_count": 0,
         "live_fixed_tp_triggered_no_clob_sell_count": 0,
+        "live_fixed_tp_sell_posted_count": 0,
+        "live_fixed_tp_sell_filled_count": 0,
+        "live_fixed_tp_sell_cancelled_count": 0,
+        "live_fixed_tp_sell_rejected_count": 0,
+        "live_fixed_tp_blocked_count": 0,
+        "live_fixed_tp_blocked_min_shares_count": 0,
+        "live_fixed_tp_blocked_missing_price_count": 0,
+        "live_fixed_tp_blocked_submit_failed_count": 0,
     }
     if mode != "live":
         return metrics
     conn.row_factory = sqlite3.Row
+    since = (_now(now) - timedelta(hours=hours)).isoformat()
     event_columns = _columns(conn, "v2_tp_events")
     required_event_columns = {"position_id", "mode", "exit_strategy", "event_type", "ts"}
-    if not required_event_columns.issubset(event_columns):
-        return metrics
 
     order_columns = _columns(conn, "v2_orders")
     required_order_columns = {
@@ -402,6 +414,7 @@ def _live_fixed_tp_proof_metrics(
         proof_parts.append("NULLIF(TRIM(COALESCE(clob_order_id, '')), '') IS NOT NULL")
     if "order_hash" in order_columns:
         proof_parts.append("NULLIF(TRIM(COALESCE(order_hash, '')), '') IS NOT NULL")
+    proof_sql = f"({' OR '.join(proof_parts)})" if proof_parts else "0"
 
     if required_order_columns.issubset(order_columns) and proof_parts:
         live_clob_sells_sql = f"""
@@ -420,39 +433,166 @@ def _live_fixed_tp_proof_metrics(
             WHERE 0 AND ? IS NOT NULL
         """
 
-    since = (_now(now) - timedelta(hours=hours)).isoformat()
-    row = conn.execute(
-        f"""
-        WITH live_triggered AS (
-            SELECT DISTINCT position_id
+    if required_event_columns.issubset(event_columns):
+        row = conn.execute(
+            f"""
+            WITH live_triggered AS (
+                SELECT DISTINCT position_id
+                FROM v2_tp_events
+                WHERE mode = 'live'
+                  AND exit_strategy IN ({_quoted(LIVE_FIXED_TP_STRATEGIES)})
+                  AND event_type IN ({_quoted(LIVE_FIXED_TP_EVENT_TYPES)})
+                  AND ts >= ?
+            ),
+            live_clob_sells AS (
+                {live_clob_sells_sql}
+            )
+            SELECT
+                COUNT(*) AS live_fixed_tp_trigger_count,
+                COALESCE(
+                    SUM(CASE WHEN s.position_id IS NOT NULL THEN 1 ELSE 0 END),
+                    0
+                ) AS live_fixed_tp_clob_sell_count,
+                COALESCE(
+                    SUM(CASE WHEN s.position_id IS NULL THEN 1 ELSE 0 END),
+                    0
+                ) AS live_fixed_tp_triggered_no_clob_sell_count
+            FROM live_triggered t
+            LEFT JOIN live_clob_sells s ON s.position_id = t.position_id
+            """,
+            (since, since),
+        ).fetchone()
+        if row is not None:
+            for key in (
+                "live_fixed_tp_trigger_count",
+                "live_fixed_tp_clob_sell_count",
+                "live_fixed_tp_triggered_no_clob_sell_count",
+            ):
+                metrics[key] = int(row[key] or 0)
+
+    if required_order_columns.issubset(order_columns):
+        order_row = conn.execute(
+            f"""
+            SELECT
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN LOWER(COALESCE(status, '')) IN (
+                                {_quoted(LIVE_FIXED_TP_POSTED_STATUSES)}
+                            )
+                             AND {proof_sql}
+                            THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_sell_posted_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN LOWER(COALESCE(status, '')) IN (
+                                {_quoted(LIVE_FIXED_TP_FILLED_STATUSES)}
+                            )
+                             AND {proof_sql}
+                            THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_sell_filled_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN LOWER(COALESCE(status, '')) = 'cancelled'
+                             AND {proof_sql}
+                            THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_sell_cancelled_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN LOWER(COALESCE(status, '')) = 'rejected'
+                            THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_sell_rejected_count
+            FROM v2_orders
+            WHERE mode = 'live'
+              AND UPPER(COALESCE(order_action, '')) = 'SELL'
+              AND exit_reason IN ({_quoted(LIVE_FIXED_TP_EXIT_REASONS)})
+              AND created_at >= ?
+            """,
+            (since,),
+        ).fetchone()
+        if order_row is not None:
+            for key in (
+                "live_fixed_tp_sell_posted_count",
+                "live_fixed_tp_sell_filled_count",
+                "live_fixed_tp_sell_cancelled_count",
+                "live_fixed_tp_sell_rejected_count",
+            ):
+                metrics[key] = int(order_row[key] or 0)
+
+    required_block_event_columns = {
+        "mode",
+        "exit_strategy",
+        "event_type",
+        "order_status",
+        "ts",
+    }
+    if required_block_event_columns.issubset(event_columns):
+        block_row = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS live_fixed_tp_blocked_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status = ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_min_shares_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status = ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_missing_price_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status = ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_submit_failed_count
             FROM v2_tp_events
             WHERE mode = 'live'
               AND exit_strategy IN ({_quoted(LIVE_FIXED_TP_STRATEGIES)})
-              AND event_type IN ({_quoted(LIVE_FIXED_TP_EVENT_TYPES)})
+              AND event_type = 'exit_blocked'
               AND ts >= ?
-        ),
-        live_clob_sells AS (
-            {live_clob_sells_sql}
-        )
-        SELECT
-            COUNT(*) AS live_fixed_tp_trigger_count,
-            COALESCE(
-                SUM(CASE WHEN s.position_id IS NOT NULL THEN 1 ELSE 0 END),
-                0
-            ) AS live_fixed_tp_clob_sell_count,
-            COALESCE(
-                SUM(CASE WHEN s.position_id IS NULL THEN 1 ELSE 0 END),
-                0
-            ) AS live_fixed_tp_triggered_no_clob_sell_count
-        FROM live_triggered t
-        LEFT JOIN live_clob_sells s ON s.position_id = t.position_id
-        """,
-        (since, since),
-    ).fetchone()
+            """,
+            (
+                LIVE_FIXED_TP_BLOCKED_MIN_SHARES,
+                LIVE_FIXED_TP_BLOCKED_MISSING_PRICE,
+                LIVE_FIXED_TP_BLOCKED_SUBMIT_FAILED,
+                since,
+            ),
+        ).fetchone()
+        if block_row is not None:
+            for key in (
+                "live_fixed_tp_blocked_count",
+                "live_fixed_tp_blocked_min_shares_count",
+                "live_fixed_tp_blocked_missing_price_count",
+                "live_fixed_tp_blocked_submit_failed_count",
+            ):
+                metrics[key] = int(block_row[key] or 0)
 
-    if row is None:
-        return metrics
-    return {key: int(row[key] or 0) for key in metrics}
+    return metrics
 
 
 def _rows(

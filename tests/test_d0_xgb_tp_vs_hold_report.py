@@ -305,11 +305,12 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
     conn.execute(
         """CREATE TABLE v2_tp_events (
         id INTEGER PRIMARY KEY,
-        position_id INTEGER, event_type TEXT, mode TEXT, exit_strategy TEXT, ts TEXT
+        position_id INTEGER, event_type TEXT, mode TEXT, exit_strategy TEXT,
+        order_status TEXT, ts TEXT
     )"""
     )
     conn.executemany(
-        "INSERT INTO v2_tp_events VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO v2_tp_events VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
             (
                 1,
@@ -317,6 +318,7 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
                 "activation",
                 "live",
                 "d0_xgb_yes_lotto_fixed_tp",
+                None,
                 "2099-01-01T10:00:00+00:00",
             ),
             (
@@ -325,6 +327,7 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
                 "exit_attempt",
                 "live",
                 "d0_xgb_no_fixed_tp",
+                None,
                 "2099-01-01T10:05:00+00:00",
             ),
             (
@@ -333,16 +336,35 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
                 "activation",
                 "dry",
                 "d0_xgb_yes_lotto_fixed_tp",
+                None,
                 "2099-01-01T10:10:00+00:00",
             ),
-            (4, 104, "activation", "live", "tp_hold", "2099-01-01T10:15:00+00:00"),
+            (
+                4,
+                104,
+                "activation",
+                "live",
+                "tp_hold",
+                None,
+                "2099-01-01T10:15:00+00:00",
+            ),
             (
                 5,
                 105,
                 "activation",
                 "live",
                 "d0_xgb_no_fixed_tp",
+                None,
                 "2098-12-30T10:15:00+00:00",
+            ),
+            (
+                6,
+                106,
+                "exit_blocked",
+                "live",
+                "d0_xgb_yes_lotto_fixed_tp",
+                "blocked:min_shares",
+                "2099-01-01T10:20:00+00:00",
             ),
         ],
     )
@@ -435,6 +457,14 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
     assert report["summary"]["live_fixed_tp_trigger_count"] == 2
     assert report["summary"]["live_fixed_tp_clob_sell_count"] == 1
     assert report["summary"]["live_fixed_tp_triggered_no_clob_sell_count"] == 1
+    assert report["summary"]["live_fixed_tp_sell_posted_count"] == 1
+    assert report["summary"]["live_fixed_tp_sell_filled_count"] == 0
+    assert report["summary"]["live_fixed_tp_sell_cancelled_count"] == 0
+    assert report["summary"]["live_fixed_tp_sell_rejected_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_min_shares_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_missing_price_count"] == 0
+    assert report["summary"]["live_fixed_tp_blocked_submit_failed_count"] == 0
 
     with patch(
         "scripts.report_d0_xgb_tp_vs_hold.get_conn",
@@ -445,6 +475,14 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
     assert dry_report["summary"]["live_fixed_tp_trigger_count"] == 0
     assert dry_report["summary"]["live_fixed_tp_clob_sell_count"] == 0
     assert dry_report["summary"]["live_fixed_tp_triggered_no_clob_sell_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_sell_posted_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_sell_filled_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_sell_cancelled_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_sell_rejected_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_min_shares_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_missing_price_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_submit_failed_count"] == 0
 
 
 def test_tp_vs_hold_report_tolerates_older_position_schema(tmp_path):

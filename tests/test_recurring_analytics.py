@@ -100,12 +100,13 @@ def test_d0_xgb_tp_vs_hold_daily_registered():
     assert "scripts.report_d0_xgb_tp_vs_hold" in " ".join(companion.command)
 
 
-def test_recurring_analytics_doc_lists_fixed_tp_missed_trigger_green_condition():
+def test_recurring_analytics_doc_lists_fixed_tp_sell_proof_green_condition():
     text = Path("docs/RECURRING_ANALYTICS.md").read_text(encoding="utf-8")
 
     assert "D0 XGB TP vs hold" in text
-    assert "missed_fixed_tp_trigger_count == 0" in text
     assert "live_fixed_tp_triggered_no_clob_sell_count == 0" in text
+    assert "live_fixed_tp_blocked_count == 0" in text
+    assert "TP_TRACKED" in text
 
 
 def test_fee_spend_daily_registered_with_json_companion():

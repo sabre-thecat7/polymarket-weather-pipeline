@@ -79,6 +79,7 @@ uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_shadow_24h
 uv run python -m scripts.run_recurring_analytics --name fee_spend_daily
 uv run python -m scripts.run_recurring_analytics --name xgb_ols_weekly
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
+uv run python -m scripts.report_d0_xgb_tp_vs_hold --mode live --hours 48 --format json
 uv run python -m scripts.report_d0_xgb_timestamp_alignment --days 60 --format md
 uv run python -m scripts.report_d0_observation_source_quality --days 60 --format md
 uv run python -m scripts.agents.edge_analysis --json
