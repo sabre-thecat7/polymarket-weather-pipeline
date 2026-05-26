@@ -497,7 +497,16 @@ async def _maybe_submit_fallback_fixed_tp_exit(
     quote = await get_executable_exit_price(pos)
     reason = "missing_bid"
     if isinstance(quote, dict):
-        reason = quote.get("reason") or reason
+        quote_reason = quote.get("reason")
+        if quote_reason:
+            reason = quote_reason
+        else:
+            try:
+                quote_price = float(quote.get("price"))
+            except (TypeError, ValueError):
+                quote_price = None
+            if quote_price is not None and quote_price > 0:
+                reason = "bid_available"
 
     exit_price, price_reason = maker_first_tp_price(
         pos.get("entry_price"),

@@ -496,6 +496,7 @@ class TestSweepActivation:
             (pos_id,),
         ).fetchall()
         assert [row[0] for row in events] == ["activation", "exit_attempt", "exit_order"]
+        assert events[1][3] == "attempting:maker_first:bid_available"
         assert events[-1][1] == "snapshot_fallback"
         assert events[-1][2] == 9001
         assert events[-1][3] == "new"
