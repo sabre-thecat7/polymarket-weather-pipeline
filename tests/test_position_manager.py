@@ -1208,7 +1208,9 @@ class TestH19ShadowRollout:
         db_path = tmp_path / "h19_live_yes.db"
         self._init_trailing_db_with_mode(db_path, "yes_lotto", "live")
 
-        submitter = MagicMock(return_value={"id": 100})
+        submitter = MagicMock(
+            return_value={"id": 100, "status": "acked", "clob_order_id": "clob-100"}
+        )
         with patch(
             "v2.position_manager.get_conn",
             side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
@@ -1284,7 +1286,7 @@ class TestH19ShadowRollout:
             )
             submit_conn.commit()
             submit_conn.close()
-            return {"id": 188, "status": "new"}
+            return {"id": 188, "status": "acked", "clob_order_id": "clob-188"}
 
         with patch(
             "v2.position_manager.get_conn",
@@ -1426,7 +1428,8 @@ class TestD0XgbFixedHarvestExecution:
             exit_reason TEXT,
             mode TEXT,
             order_action TEXT,
-            status TEXT
+            status TEXT,
+            clob_order_id TEXT
         )"""
         )
         now = datetime.now(timezone.utc).isoformat()
@@ -1468,9 +1471,9 @@ class TestD0XgbFixedHarvestExecution:
         db_path = self._create_db(tmp_path)
         submitted = []
 
-        def submitter(pos, *, exit_price, take_pct, exit_reason):
-            submitted.append((pos["id"], exit_price, take_pct, exit_reason))
-            return {"id": 99, "status": "new"}
+        def submitter(pos, *, exit_price, take_pct, exit_reason, wait_for_post=False):
+            submitted.append((pos["id"], exit_price, take_pct, exit_reason, wait_for_post))
+            return {"id": 99, "status": "acked", "clob_order_id": "clob-99"}
 
         with patch(
             "v2.position_manager.get_conn",
@@ -1482,7 +1485,7 @@ class TestD0XgbFixedHarvestExecution:
 
         assert result["activated"] is True
         assert result["exit_order_submitted"] is True
-        assert submitted == [(1, 0.12, 0.75, "tp_fixed_harvest")]
+        assert submitted == [(1, 0.21, 0.75, "tp_fixed_harvest", True)]
 
     def test_yes_edge_activation_harvest_submits_maker_first_trigger_price(self, tmp_path):
         db_path = self._create_db(
@@ -1496,9 +1499,9 @@ class TestD0XgbFixedHarvestExecution:
         )
         submitted = []
 
-        def submitter(pos, *, exit_price, take_pct, exit_reason):
-            submitted.append((pos["id"], exit_price, take_pct, exit_reason))
-            return {"id": 100, "status": "new"}
+        def submitter(pos, *, exit_price, take_pct, exit_reason, wait_for_post=False):
+            submitted.append((pos["id"], exit_price, take_pct, exit_reason, wait_for_post))
+            return {"id": 100, "status": "acked", "clob_order_id": "clob-100"}
 
         with patch(
             "v2.position_manager.get_conn",
@@ -1510,14 +1513,14 @@ class TestD0XgbFixedHarvestExecution:
 
         assert result["activated"] is True
         assert result["exit_order_submitted"] is True
-        assert submitted == [(1, 0.20, 0.75, "tp_fixed_harvest")]
+        assert submitted == [(1, 0.98, 0.75, "tp_fixed_harvest", True)]
 
     def test_fixed_harvest_dedupes_existing_exit_order(self, tmp_path):
         db_path = self._create_db(tmp_path)
         conn = sqlite3.connect(db_path)
         conn.execute(
-            "INSERT INTO v2_orders (id, source_position_id, exit_reason, mode, order_action, status) VALUES (?, ?, ?, ?, ?, ?)",
-            [99, 1, "tp_fixed_harvest", "live", "SELL", "new"],
+            "INSERT INTO v2_orders (id, source_position_id, exit_reason, mode, order_action, status, clob_order_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [99, 1, "tp_fixed_harvest", "live", "SELL", "acked", "clob-99"],
         )
         conn.commit()
         conn.close()
@@ -1539,8 +1542,8 @@ class TestD0XgbFixedHarvestExecution:
         db_path = self._create_db(tmp_path)
         conn = sqlite3.connect(db_path)
         conn.execute(
-            "INSERT INTO v2_orders (id, source_position_id, exit_reason, mode, order_action, status) VALUES (?, ?, ?, ?, ?, ?)",
-            [99, 1, "tp_trailing", "live", "SELL", "acked"],
+            "INSERT INTO v2_orders (id, source_position_id, exit_reason, mode, order_action, status, clob_order_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [99, 1, "tp_trailing", "live", "SELL", "acked", "clob-99"],
         )
         conn.commit()
         conn.close()
@@ -2036,3 +2039,34 @@ def test_tracked_exit_atomic_keeps_order_retryable_when_recorded_exit_has_unknow
     assert position[3] == pytest.approx(0.0)
     assert position[4] == "d0_xgb_yes_lotto_fixed_tp"
     assert order_status == "acked"
+
+
+def test_live_active_exit_order_requires_clob_proof(tmp_path):
+    db_path = tmp_path / "active_exit_proof.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """CREATE TABLE v2_orders (
+        id INTEGER PRIMARY KEY,
+        source_position_id INTEGER,
+        mode TEXT,
+        order_action TEXT,
+        status TEXT,
+        clob_order_id TEXT
+        )"""
+    )
+    conn.execute(
+        "INSERT INTO v2_orders VALUES (?, ?, ?, ?, ?, ?)",
+        [1, 77, "live", "SELL", "sent", None],
+    )
+    conn.commit()
+
+    pm = PositionManager(mode="live")
+    assert pm._has_active_exit_order(conn, 77) is False
+
+    conn.execute(
+        "INSERT INTO v2_orders VALUES (?, ?, ?, ?, ?, ?)",
+        [2, 77, "live", "SELL", "acked", "0xorder"],
+    )
+    conn.commit()
+    assert pm._has_active_exit_order(conn, 77) is True
+    conn.close()

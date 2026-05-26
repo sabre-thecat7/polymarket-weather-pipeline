@@ -2,6 +2,19 @@ import pytest
 
 from scripts import verify_fixed_tp_live_sell as verifier
 
+_DEFAULT_ORDER_PAYLOAD = {"id": "0xorder", "status": "LIVE"}
+_UNSET = object()
+
+
+class FakeExchange:
+    def __init__(self, order_payload=_UNSET):
+        self.order_payload = _DEFAULT_ORDER_PAYLOAD if order_payload is _UNSET else order_payload
+        self.lookups = []
+
+    async def get_order(self, order_id):
+        self.lookups.append(order_id)
+        return self.order_payload
+
 
 class FakeOMS:
     def __init__(self, quote=None, order=None, **kwargs):
@@ -17,6 +30,7 @@ class FakeOMS:
         }
         self.kwargs = kwargs
         self.submitted = []
+        self.exchange = kwargs.get("exchange") or FakeExchange()
 
     async def get_executable_exit_price(self, position):
         assert position["id"] == 101
@@ -55,6 +69,7 @@ def _position(shares=12.0):
         "shares": shares,
         "cost_basis": 0.96,
         "exit_strategy": "d0_xgb_yes_lotto_fixed_tp",
+        "tp_activation": 3.0,
         "status": "open",
         "mode": "live",
         "clob_token_id": "token-101",
@@ -116,7 +131,7 @@ async def test_execute_caps_live_sell_to_max_five_shares(monkeypatch):
     assert oms.submitted == [
         {
             "position_id": 101,
-            "exit_price": 0.42,
+            "exit_price": 0.43,
             "take_pct": pytest.approx(5.0 / 12.0),
             "exit_reason": "tp_live_verification",
             "wait_for_post": True,
@@ -124,6 +139,7 @@ async def test_execute_caps_live_sell_to_max_five_shares(monkeypatch):
     ]
     assert result["status"] == "sell_posted"
     assert result["reason"] == "sell_posted"
+    assert oms.exchange.lookups == ["0xorder"]
 
 
 @pytest.mark.asyncio
@@ -301,6 +317,165 @@ async def test_execute_accepts_acked_live_clob_sell(monkeypatch):
     assert result["order"]["order_action"] == "SELL"
     assert result["order"]["mode"] == "live"
     assert result["order"]["clob_order_id"] == "0xorder"
+    assert oms.exchange.lookups == ["0xorder"]
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_visible_payload_without_matching_order_id(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(
+        order={
+            "id": 9001,
+            "status": "acked",
+            "shares": 5.0,
+            "order_action": "SELL",
+            "mode": "live",
+            "clob_order_id": "0xorder",
+        },
+        exchange=FakeExchange(order_payload={"id": "0xother", "status": "LIVE"}),
+    )
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "clob_order_not_visible"
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_visible_payload_without_order_id(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(
+        order={
+            "id": 9001,
+            "status": "acked",
+            "shares": 5.0,
+            "order_action": "SELL",
+            "mode": "live",
+            "clob_order_id": "0xorder",
+        },
+        exchange=FakeExchange(order_payload={"status": "LIVE"}),
+    )
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "clob_order_not_visible"
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_error_payload_from_order_lookup(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(
+        order={
+            "id": 9001,
+            "status": "acked",
+            "shares": 5.0,
+            "order_action": "SELL",
+            "mode": "live",
+            "clob_order_id": "0xorder",
+        },
+        exchange=FakeExchange(order_payload={"error": "not found"}),
+    )
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "clob_order_not_visible"
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_clob_id_not_visible(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(
+        order={
+            "id": 9001,
+            "status": "acked",
+            "shares": 5.0,
+            "order_action": "SELL",
+            "mode": "live",
+            "clob_order_id": "0xmissing",
+        },
+        exchange=FakeExchange(order_payload=None),
+    )
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "sell_not_proven"
+    assert result["reason"] == "clob_order_not_visible"
+    assert oms.exchange.lookups == ["0xmissing"]
+
+
+@pytest.mark.asyncio
+async def test_execute_requires_executable_bid_before_submit(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(quote={"price": None, "reason": "missing_bid"})
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "no_executable_exit_bid"
+    assert oms.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_execute_handles_non_numeric_quote_without_submit(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(quote={"price": "bad", "reason": None})
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "no_executable_exit_bid"
+    assert oms.submitted == []
 
 
 @pytest.mark.asyncio
@@ -334,6 +509,7 @@ async def test_verifier_requires_live_tp_sell_proof_for_success(monkeypatch):
     assert result["order"]["order_action"] == "SELL"
     assert result["order"]["mode"] == "live"
     assert result["order"]["clob_order_id"] == "0xorder"
+    assert oms.exchange.lookups == ["0xorder"]
 
 
 @pytest.mark.asyncio
@@ -344,6 +520,38 @@ async def test_execute_rejects_oversized_verification_sell():
             confirm=verifier.CONFIRM_TOKEN,
             max_shares=6.0,
         )
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_sub_minimum_verification_sell():
+    with pytest.raises(ValueError, match="--execute requires --max-shares 5"):
+        await verifier.verify_fixed_tp_live_sell(
+            execute=True,
+            confirm=verifier.CONFIRM_TOKEN,
+            max_shares=3.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_verifier_blocks_position_missing_token(monkeypatch):
+    position = _position()
+    position["clob_token_id"] = ""
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: position,
+    )
+    oms = FakeOMS()
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["reason"] == "missing_position_clob_token_id"
+    assert oms.submitted == []
 
 
 @pytest.mark.asyncio

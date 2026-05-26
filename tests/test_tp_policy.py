@@ -2,6 +2,7 @@ from v2.tp_policy import (
     D0_XGB_NO_FIXED_TP,
     D0_XGB_YES_LOTTO_FIXED_TP,
     TP_BLOCKED_MIN_SHARES,
+    TP_BLOCKED_PRICE_ABOVE_MAX,
     TP_EXIT_STYLE_FIXED,
     TP_EXIT_STYLE_TRAILING,
     compute_tp_exit_shares,
@@ -157,9 +158,19 @@ def test_maker_first_tp_price_uses_activation_trigger_not_missing_bid():
     price, reason = maker_first_tp_price(
         entry_price=0.08,
         tp_activation=3.0,
-        snapshot_price=0.31,
+        snapshot_price=None,
     )
     assert price == 0.24
+    assert reason is None
+
+
+def test_maker_first_tp_price_posts_above_live_bid_when_trigger_crossed():
+    price, reason = maker_first_tp_price(
+        entry_price=0.08,
+        tp_activation=3.0,
+        snapshot_price=0.25,
+    )
+    assert price == 0.26
     assert reason is None
 
 
@@ -181,6 +192,22 @@ def test_maker_first_tp_price_clamps_to_min_tick():
 
 def test_maker_first_tp_price_clamps_to_max_tick():
     price, reason = maker_first_tp_price(entry_price=0.80, tp_activation=3.0)
+    assert price is None
+    assert reason == TP_BLOCKED_PRICE_ABOVE_MAX
+
+
+def test_maker_first_tp_price_blocks_when_maker_tick_would_exceed_max():
+    price, reason = maker_first_tp_price(
+        entry_price=0.10,
+        tp_activation=3.0,
+        snapshot_price=0.99,
+    )
+    assert price is None
+    assert reason == TP_BLOCKED_PRICE_ABOVE_MAX
+
+
+def test_maker_first_tp_price_allows_max_tick_when_trigger_is_exact_max_without_bid():
+    price, reason = maker_first_tp_price(entry_price=0.33, tp_activation=3.0)
     assert price == 0.99
     assert reason is None
 

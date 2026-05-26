@@ -4,7 +4,7 @@
 
 **Goal:** Make live D0 XGB fixed-TP exits complete only when a real Polymarket limit SELL is posted with CLOB proof, and make dashboard/reports clearly show triggered-but-not-posted cases.
 
-**Architecture:** Keep the existing OMS/ExitMonitor/PositionManager path. Add strict proof semantics at the live SELL boundary: `SELL ORDERED` requires `mode='live'`, `order_action='SELL'`, and either `clob_order_id` or `order_hash`. Dashboard and recurring analytics must stop treating dry simulated exits or DB-only TP events as live completion.
+**Architecture:** Keep the existing OMS/ExitMonitor/PositionManager path. Add strict proof semantics at the live SELL boundary: `SELL ORDERED` requires `mode='live'`, `order_action='SELL'`, non-empty `clob_order_id`, and controlled verification must confirm exchange visibility. Dashboard and recurring analytics must stop treating dry simulated exits, hash-only rows, or DB-only TP events as live completion.
 
 **Tech Stack:** Python 3, SQLite trading DB, Redis market book snapshots, Polymarket CLOB exchange adapter, FastAPI dashboard API, static dashboard JavaScript, pytest, ruff.
 
@@ -270,7 +270,7 @@ In `scripts/verify_fixed_tp_live_sell.py`, after `order = await oms.submit_posit
             result["reason"] = "submit_position_exit_returned_none"
             return result
 
-        has_clob_identity = bool(order.get("clob_order_id") or order.get("order_hash"))
+        has_clob_identity = bool(order.get("clob_order_id"))
         status = str(order.get("status") or "").lower()
         if has_clob_identity and status in {"sent", "acked", "partial", "filled"}:
             result["ok"] = True
@@ -389,7 +389,7 @@ In `dashboard_v2_api.py`, update TP order rollup SQL for `/api/positions` and `/
 SUM(CASE
     WHEN o.mode = 'live'
      AND UPPER(COALESCE(o.order_action, '')) = 'SELL'
-     AND (o.clob_order_id IS NOT NULL OR o.order_hash IS NOT NULL)
+     AND o.clob_order_id IS NOT NULL
     THEN 1 ELSE 0
 END) AS tp_live_clob_sell_count,
 SUM(CASE
@@ -554,7 +554,7 @@ live_clob_sells AS (
     WHERE mode = 'live'
       AND UPPER(COALESCE(order_action, '')) = 'SELL'
       AND exit_reason IN ('tp_fixed_harvest', 'tp_trailing', 'tp_live_verification')
-      AND (clob_order_id IS NOT NULL OR order_hash IS NOT NULL)
+      AND clob_order_id IS NOT NULL
 )
 SELECT
     COUNT(*) AS live_fixed_tp_trigger_count,
@@ -728,7 +728,7 @@ conn.close()
 PY
 ```
 
-Expected: newest verifier order has `order_action='SELL'`, `mode='live'`, and either `clob_order_id` or `order_hash`.
+Expected: newest verifier order has `order_action='SELL'`, `mode='live'`, and non-empty `clob_order_id`.
 
 - [ ] **Step 7: Restart V2**
 

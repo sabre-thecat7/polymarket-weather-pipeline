@@ -2134,6 +2134,15 @@ class OMS:
         now = datetime.now(timezone.utc).isoformat()
         size_usd = rounded_price * shares_to_sell
         if self.mode == "live":
+            if not str(position.get("clob_token_id") or "").strip():
+                log.warning(
+                    "SELL rejected: position %d %s %s %s missing clob_token_id",
+                    position_id,
+                    position.get("city", ""),
+                    position.get("bucket", ""),
+                    position.get("side", ""),
+                )
+                return None
             tiny_allowed, tiny_reject_reason = await asyncio.to_thread(
                 self._tiny_live_cap_allows,
                 size_usd,
@@ -2229,13 +2238,22 @@ class OMS:
                 column if column in table_columns else f"NULL AS {column}"
                 for column in ("clob_order_id", "order_hash", "posted_price", "posted_shares")
             ]
+            if self.mode == "live":
+                if "clob_order_id" not in table_columns:
+                    return None
+                status_filter = (
+                    "status IN ('acked', 'partial') "
+                    "AND NULLIF(TRIM(COALESCE(clob_order_id, '')), '') IS NOT NULL"
+                )
+            else:
+                status_filter = "status IN ('new', 'sent', 'acked', 'partial')"
             row = conn.execute(
                 f"""SELECT id, status, price, shares, exit_reason,
                           {", ".join(optional_selects)}
                 FROM v2_orders
                 WHERE source_position_id = ? AND mode = ?
                   AND order_action = 'SELL'
-                  AND status IN ('new', 'sent', 'acked', 'partial')
+                  AND {status_filter}
                 ORDER BY id DESC LIMIT 1""",
                 [source_position_id, self.mode],
             ).fetchone()
@@ -2246,6 +2264,7 @@ class OMS:
                 "status": row[1],
                 "price": row[2],
                 "shares": row[3],
+                "mode": self.mode,
                 "order_action": "SELL",
                 "source_position_id": source_position_id,
                 "exit_reason": row[4],

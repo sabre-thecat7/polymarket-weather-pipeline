@@ -59,15 +59,10 @@ TP_EXIT_REASONS = (
 )
 TP_EXIT_REASONS_SQL = ", ".join(f"'{reason}'" for reason in TP_EXIT_REASONS)
 TP_CLOB_PROOF_STATUSES = (
-    "new",
-    "sent",
     "acked",
     "partial",
     "filled",
     "closed",
-    "resolved",
-    "settled",
-    "cancelled",
 )
 TP_CLOB_PROOF_STATUSES_SQL = ", ".join(f"'{status}'" for status in TP_CLOB_PROOF_STATUSES)
 
@@ -146,12 +141,9 @@ def _tp_live_mode_expr(columns: set[str], alias: str) -> str:
 
 
 def _tp_clob_identity_expr(columns: set[str], alias: str) -> str:
-    parts = []
     if "clob_order_id" in columns:
-        parts.append(f"NULLIF(TRIM(COALESCE({alias}.clob_order_id, '')), '') IS NOT NULL")
-    if "order_hash" in columns:
-        parts.append(f"NULLIF(TRIM(COALESCE({alias}.order_hash, '')), '') IS NOT NULL")
-    return f"({' OR '.join(parts)})" if parts else "0"
+        return f"NULLIF(TRIM(COALESCE({alias}.clob_order_id, '')), '') IS NOT NULL"
+    return "0"
 
 
 def _tp_clob_proof_expr(columns: set[str], alias: str) -> str:
@@ -171,6 +163,7 @@ def _tp_order_rollup_sql(columns: set[str]) -> str:
             f"{_tp_live_mode_expr(columns, 'o')} AND UPPER(COALESCE(o.order_action, '')) = 'SELL'"
         )
         live_clob_sell_expr = f"{live_sell_expr} AND {_tp_clob_proof_expr(columns, 'o')}"
+        live_clob_cancelled_expr = f"{live_sell_expr} AND {_tp_clob_identity_expr(columns, 'o')}"
         return f"""
             LEFT JOIN (
                 SELECT o.source_position_id AS position_id,
@@ -188,7 +181,7 @@ def _tp_order_rollup_sql(columns: set[str]) -> str:
                        SUM(CASE WHEN {live_clob_sell_expr}
                                   AND {status_expr} IN ('filled', 'closed', 'resolved', 'settled')
                            THEN 1 ELSE 0 END) AS tp_live_filled_sell_count,
-                       SUM(CASE WHEN {live_clob_sell_expr}
+                       SUM(CASE WHEN {live_clob_cancelled_expr}
                                   AND {status_expr} = 'cancelled'
                            THEN 1 ELSE 0 END) AS tp_live_cancelled_sell_count,
                        SUM(CASE WHEN {live_sell_expr}

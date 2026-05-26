@@ -19,8 +19,10 @@ _FIXED_TP_SEGMENTS = {D0_XGB_YES_LOTTO_FIXED_TP, D0_XGB_NO_FIXED_TP}
 _HOLD_SEGMENTS = {"no_core", "no_mid", "no_expensive"}
 TP_BLOCKED_MIN_SHARES = "blocked:min_shares"
 TP_BLOCKED_MISSING_PRICE = "blocked:missing_price"
+TP_BLOCKED_PRICE_ABOVE_MAX = "blocked:price_above_max"
 _YES_ACTIVATION_HARVEST_SEGMENTS = {"yes_lotto", "yes_lotto_tail", "yes_edge_5_plus"}
 _ACTIVATION_HARVEST_SEGMENTS = _FIXED_TP_SEGMENTS | _YES_ACTIVATION_HARVEST_SEGMENTS
+_TP_TICK = 0.01
 
 
 def _float(value: Any) -> float | None:
@@ -71,7 +73,6 @@ def maker_first_tp_price(
     tp_activation: Any,
     snapshot_price: Any = None,
 ) -> tuple[float | None, str | None]:
-    del snapshot_price
     entry = _float(entry_price)
     activation = _float(tp_activation)
     if entry is None or activation is None or entry <= 0 or activation <= 0:
@@ -80,8 +81,18 @@ def maker_first_tp_price(
     trigger = entry * activation
     if not math.isfinite(trigger) or trigger <= 0:
         return None, TP_BLOCKED_MISSING_PRICE
-    price = min(max(trigger, 0.01), 0.99)
-    return round(math.floor((price / 0.01) + 0.5) * 0.01, 10), None
+
+    live_bid = _float(snapshot_price)
+    raw_price = max(trigger, _TP_TICK)
+    if live_bid is not None and live_bid > 0:
+        # Limit SELLs at or below the current bid can take liquidity. Post one
+        # cent above the observed bid when the trigger is already through.
+        raw_price = max(raw_price, live_bid + _TP_TICK)
+
+    if raw_price > 0.99:
+        return None, TP_BLOCKED_PRICE_ABOVE_MAX
+
+    return round(math.floor((raw_price / _TP_TICK) + 0.5) * _TP_TICK, 10), None
 
 
 def _is_d0_xgb_order(order: dict[str, Any]) -> bool:

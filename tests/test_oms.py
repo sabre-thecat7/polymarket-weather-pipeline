@@ -2495,6 +2495,7 @@ class TestDryModeSafety:
                 "_read_book_depth",
                 new=AsyncMock(return_value={"ask_depth": 0, "bid_depth": 0}),
             ),
+            patch("v2.bankroll.effective_bankroll", return_value=2500.0),
             patch.object(oms, "_place_live_order", new=AsyncMock()) as mock_place,
         ):
             result = await oms.on_signal(signal)
@@ -5248,6 +5249,47 @@ class TestTrackedExitOrders:
         mock_place.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_submit_position_exit_blocks_live_missing_token_before_insert(self, caplog):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        caplog.set_level("WARNING", logger="v2.oms")
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=MagicMock())
+
+        position = {
+            "id": 885,
+            "city": "Ankara",
+            "market_date": "2099-01-01",
+            "bucket": "19°C",
+            "side": "NO",
+            "shares": 10.0,
+            "clob_token_id": "",
+        }
+
+        with (
+            patch.object(oms, "_get_active_exit_order", return_value=None),
+            patch.object(oms, "_insert_order") as mock_insert,
+            patch.object(oms, "_place_live_exit_order", new_callable=AsyncMock) as mock_place,
+        ):
+            result = await oms.submit_position_exit(
+                position,
+                exit_price=0.83,
+                take_pct=0.75,
+                exit_reason="tp_fixed_harvest",
+            )
+
+        assert result is None
+        assert "missing clob_token_id" in caplog.text
+        mock_insert.assert_not_called()
+        mock_place.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_submit_position_exit_invalid_shares_does_not_raise(self, caplog):
         from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -5504,6 +5546,86 @@ class TestTrackedExitOrders:
         assert result["posted_price"] == 0.80
         assert result["posted_shares"] == 75.0
         mock_insert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_submit_position_exit_ignores_live_sent_sell_without_clob_proof(self):
+        from unittest.mock import MagicMock, patch
+
+        from v2.oms import OMS
+
+        db = sqlite3.connect(":memory:", check_same_thread=False)
+        db.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            source_position_id INTEGER,
+            exit_reason TEXT,
+            mode TEXT,
+            order_action TEXT,
+            status TEXT,
+            price REAL,
+            shares REAL,
+            clob_order_id TEXT,
+            order_hash TEXT,
+            posted_price REAL,
+            posted_shares REAL
+        )"""
+        )
+        db.execute(
+            """INSERT INTO v2_orders (
+            id, source_position_id, exit_reason, mode, order_action, status, price, shares,
+            clob_order_id, order_hash, posted_price, posted_shares
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                123,
+                77,
+                "tp_trailing",
+                "live",
+                "SELL",
+                "sent",
+                0.80,
+                75.0,
+                None,
+                "0xhash",
+                0.80,
+                75.0,
+            ],
+        )
+        db.commit()
+
+        class _ConnProxy:
+            def execute(self, *args, **kwargs):
+                return db.execute(*args, **kwargs)
+
+            def close(self):
+                pass
+
+        with patch.object(OMS, "_ensure_tables", return_value=None):
+            with patch("v2.oms.get_conn", return_value=_ConnProxy()):
+                with patch("v2.runtime_state.get_conn", return_value=_ConnProxy()):
+                    oms = OMS(mode="live", exchange=MagicMock())
+
+        async def mark_acked(order):
+            order["status"] = "acked"
+            order["order_hash"] = "0xnewhash"
+            order["clob_order_id"] = "0xneworder"
+
+        with (
+            patch("v2.oms.get_conn", return_value=_ConnProxy()),
+            patch("v2.runtime_state.get_conn", return_value=_ConnProxy()),
+            patch.object(oms, "_insert_order", return_value=456) as mock_insert,
+            patch.object(oms, "_place_live_exit_order", side_effect=mark_acked),
+        ):
+            result = await oms.submit_position_exit(
+                {"id": 77, "shares": 100.0, "side": "YES", "clob_token_id": "token-77"},
+                exit_price=0.90,
+                take_pct=0.75,
+                exit_reason="tp_fixed_harvest",
+                wait_for_post=True,
+            )
+
+        assert result["id"] == 456
+        assert result["clob_order_id"] == "0xneworder"
+        mock_insert.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_poll_live_fills_applies_tracked_sell_fills_incrementally(self, tmp_path):

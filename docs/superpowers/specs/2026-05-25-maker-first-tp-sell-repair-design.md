@@ -1,7 +1,7 @@
 # Maker-First TP Sell Repair Design
 
-**Date:** 2026-05-25  
-**Status:** Approved design  
+**Date:** 2026-05-25
+**Status:** Approved design
 **Scope:** Live TP execution repair for already-enabled TP segments. No new OLS D1/D2 TP live enablement.
 
 ## Problem
@@ -18,7 +18,7 @@ Recent evidence:
 ## Goals
 
 1. When an already-enabled TP segment triggers, a live TP SELL should be posted as a maker limit order unless a hard safety block applies.
-2. TP completion must mean a live `SELL` row exists with CLOB proof: `clob_order_id` or `order_hash`.
+2. TP completion must mean a live `SELL` row exists with CLOB proof: non-empty `clob_order_id`, plus exchange visibility for controlled verification.
 3. Dashboard and recurring analytics must clearly distinguish tracked TP from posted or filled SELL orders.
 4. Small TP exits must not silently fail because `take_pct * shares < 5` when the position has enough shares to place a valid CLOB order.
 5. The fix must include regression tests, e2e coverage, and a controlled live verification path.
@@ -35,7 +35,7 @@ Recent evidence:
 
 | Failure | Current Behavior | Required Behavior |
 |---|---|---|
-| Missing executable bid | Fallback records `blocked:missing_bid` and does not post | Post maker limit SELL at the TP limit price when TP trigger is reached |
+| Missing executable bid | Fallback records `blocked:missing_bid` and does not post | Keep the block; do not post a TP sell unless a current executable bid confirms the market is live |
 | Small partial exit | OMS skips if `shares * take_pct < 5` | If position shares are `>= 5`, sell at least 5 shares; otherwise block and report |
 | Dashboard ambiguity | `FIXED_TP` can look like a completed sell | Use explicit states for tracked, posted, filled, cancelled, rejected, and blocked |
 | No CLOB proof | DB-only TP event can look successful | `SELL_POSTED` requires live SELL order plus CLOB proof |
@@ -47,7 +47,7 @@ Apply the repair only to segments that are already executable under current conf
 
 - `d0_xgb_yes_lotto_fixed_tp`
 - `d0_xgb_no_fixed_tp`
-- Existing live-enabled YES TP segments already present in `TP_SHADOW_EXECUTE_SEGMENTS`, such as `yes_lotto`, `yes_lotto_tail`, and `yes_edge_5_plus`
+- Legacy YES TP segments can still be tracked, but live fixed-harvest SELL execution is limited to the D0 XGB fixed-TP segments above.
 
 Do not add OLS D1/D2 live TP expansion. OLS D1/D2 TP can be studied later through replay analytics only.
 
@@ -64,7 +64,7 @@ When fixed TP triggers:
 5. Persist the SELL row in `v2_orders`.
 6. Require CLOB proof before reporting `SELL_POSTED`.
 
-For a Polymarket example: if a YES lotto bought at `0.08` has a 3x fixed TP, the trigger is `0.24`. If the latest snapshot says `0.30` but Redis has no bid, the system should still post a maker SELL at a valid TP limit instead of only recording a peak.
+For a Polymarket example: if a YES lotto bought at `0.08` has a 3x fixed TP, the trigger is `0.24`. If the latest snapshot says `0.30` but the book has no executable bid, the system records `blocked:missing_bid` instead of posting a blind sell.
 
 ### TP Exit Share Floor
 
@@ -149,7 +149,7 @@ Use a controlled tiny position to verify the complete live path:
 
 1. Select one open TP-eligible live position.
 2. Trigger the fixed TP sell path.
-3. Confirm a live `SELL` row with `clob_order_id` or `order_hash`.
+3. Confirm a live `SELL` row with non-empty `clob_order_id`.
 4. Confirm the order appears in Polymarket order history/open orders.
 5. Cancel the verification order if it is only for proof and should not remain open.
 

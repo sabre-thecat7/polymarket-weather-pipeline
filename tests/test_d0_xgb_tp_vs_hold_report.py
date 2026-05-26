@@ -309,6 +309,16 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
         order_status TEXT, ts TEXT
     )"""
     )
+    conn.execute(
+        """CREATE TABLE v2_positions (
+        id INTEGER PRIMARY KEY,
+        shares REAL
+    )"""
+    )
+    conn.executemany(
+        "INSERT INTO v2_positions VALUES (?, ?)",
+        [(101, 65.0), (102, 65.0), (109, 4.0)],
+    )
     conn.executemany(
         "INSERT INTO v2_tp_events VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
@@ -365,6 +375,60 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
                 "d0_xgb_yes_lotto_fixed_tp",
                 "blocked:min_shares",
                 "2099-01-01T10:20:00+00:00",
+            ),
+            (
+                7,
+                107,
+                "exit_blocked",
+                "live",
+                "d0_xgb_no_fixed_tp",
+                "blocked:missing_token_id",
+                "2099-01-01T10:21:00+00:00",
+            ),
+            (
+                8,
+                108,
+                "exit_blocked",
+                "live",
+                "d0_xgb_yes_lotto_fixed_tp",
+                "blocked:price_above_max",
+                "2099-01-01T10:22:00+00:00",
+            ),
+            (
+                9,
+                109,
+                "activation",
+                "live",
+                "d0_xgb_yes_lotto_fixed_tp",
+                None,
+                "2099-01-01T10:25:00+00:00",
+            ),
+            (
+                10,
+                110,
+                "exit_blocked",
+                "live",
+                "d0_xgb_yes_lotto_fixed_tp",
+                "blocked:missing_bid",
+                "2099-01-01T10:26:00+00:00",
+            ),
+            (
+                11,
+                111,
+                "exit_blocked",
+                "live",
+                "d0_xgb_no_fixed_tp",
+                "blocked:clob_not_visible",
+                "2099-01-01T10:27:00+00:00",
+            ),
+            (
+                12,
+                112,
+                "exit_blocked",
+                "live",
+                "d0_xgb_yes_lotto_fixed_tp",
+                "blocked:clob_status:sent",
+                "2099-01-01T10:28:00+00:00",
             ),
         ],
     )
@@ -426,6 +490,24 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
                 "0xold",
             ),
             (
+                205,
+                "Toronto",
+                "2099-01-01",
+                "15°C",
+                "YES",
+                0.52,
+                "xgb",
+                0,
+                "cancelled",
+                "live",
+                "SELL",
+                "2099-01-01T11:06:00+00:00",
+                102,
+                "tp_fixed_harvest",
+                "0xcancelled",
+                None,
+            ),
+            (
                 203,
                 "NYC",
                 "2099-01-01",
@@ -454,17 +536,24 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
     ):
         report = build_report(hours=24, mode="live", now="2099-01-02T00:00:00+00:00")
 
-    assert report["summary"]["live_fixed_tp_trigger_count"] == 2
-    assert report["summary"]["live_fixed_tp_clob_sell_count"] == 1
-    assert report["summary"]["live_fixed_tp_triggered_no_clob_sell_count"] == 1
-    assert report["summary"]["live_fixed_tp_sell_posted_count"] == 1
+    assert report["summary"]["live_fixed_tp_trigger_count"] == 3
+    assert report["summary"]["live_fixed_tp_clob_sell_count"] == 0
+    assert report["summary"]["live_fixed_tp_triggered_no_clob_sell_count"] == 2
+    assert report["summary"]["live_fixed_tp_sell_posted_count"] == 0
     assert report["summary"]["live_fixed_tp_sell_filled_count"] == 0
-    assert report["summary"]["live_fixed_tp_sell_cancelled_count"] == 0
+    assert report["summary"]["live_fixed_tp_sell_cancelled_count"] == 1
     assert report["summary"]["live_fixed_tp_sell_rejected_count"] == 1
-    assert report["summary"]["live_fixed_tp_blocked_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_count"] == 6
     assert report["summary"]["live_fixed_tp_blocked_min_shares_count"] == 1
     assert report["summary"]["live_fixed_tp_blocked_missing_price_count"] == 0
     assert report["summary"]["live_fixed_tp_blocked_submit_failed_count"] == 0
+    assert report["summary"]["live_fixed_tp_blocked_missing_token_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_price_above_max_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_execution_gate_count"] == 0
+    assert report["summary"]["live_fixed_tp_blocked_missing_bid_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_clob_not_visible_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_clob_status_count"] == 1
+    assert report["summary"]["live_fixed_tp_blocked_unknown_count"] == 0
 
     with patch(
         "scripts.report_d0_xgb_tp_vs_hold.get_conn",
@@ -483,6 +572,13 @@ def test_tp_vs_hold_report_counts_live_fixed_tp_clob_proof_metrics(tmp_path):
     assert dry_report["summary"]["live_fixed_tp_blocked_min_shares_count"] == 0
     assert dry_report["summary"]["live_fixed_tp_blocked_missing_price_count"] == 0
     assert dry_report["summary"]["live_fixed_tp_blocked_submit_failed_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_missing_token_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_price_above_max_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_execution_gate_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_missing_bid_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_clob_not_visible_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_clob_status_count"] == 0
+    assert dry_report["summary"]["live_fixed_tp_blocked_unknown_count"] == 0
 
 
 def test_tp_vs_hold_report_tolerates_older_position_schema(tmp_path):

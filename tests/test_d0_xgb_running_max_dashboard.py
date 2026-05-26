@@ -652,7 +652,7 @@ def test_trades_endpoint_separates_rejected_posted_and_cancelled_sell_states():
             4, '2099-01-01T10:04:00+00:00', 'Toronto', '2099-01-01',
             '15°C', 'YES', 0.22, 3.30, 15, 0.0, 'xgb', 'acked', 'live',
             0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
-            'tp_fixed_harvest', 10, NULL, '0xhash'
+            'tp_fixed_harvest', 10, '0xorder', '0xhash'
         )"""
     )
     conn.commit()
@@ -698,7 +698,7 @@ def test_trades_endpoint_separates_rejected_posted_and_cancelled_sell_states():
     trade = result["trades"][0]
     assert trade["tp_status"] == "SELL_CANCELLED"
     assert trade["tp_live_sell_attempt_count"] == 3
-    assert trade["tp_live_clob_sell_count"] == 1
+    assert trade["tp_live_clob_sell_count"] == 0
     assert trade["tp_live_cancelled_sell_count"] == 1
     assert trade["tp_live_rejected_sell_count"] == 2
 

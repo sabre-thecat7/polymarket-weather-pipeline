@@ -1154,13 +1154,14 @@ async def main(
     def _make_exit_submitter(exit_oms):
         loop = asyncio.get_running_loop()
 
-        def _submit(position, *, exit_price, take_pct, exit_reason):
+        def _submit(position, *, exit_price, take_pct, exit_reason, wait_for_post=False):
             future = asyncio.run_coroutine_threadsafe(
                 exit_oms.submit_position_exit(
                     position,
                     exit_price=exit_price,
                     take_pct=take_pct,
                     exit_reason=exit_reason,
+                    wait_for_post=wait_for_post,
                 ),
                 loop,
             )

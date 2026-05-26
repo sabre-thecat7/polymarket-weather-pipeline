@@ -3199,7 +3199,10 @@ class TestSignalEngine:
                     async def go():
                         await engine._generate_signals("Taipei", target_date, "test")
 
-                    with patch("v2.signal_engine.datetime", fixed_datetime):
+                    with (
+                        patch("v2.signal_engine.datetime", fixed_datetime),
+                        patch("scripts.auto_tier.get_allocation", return_value=0.20),
+                    ):
                         _run(go())
 
             conn = sqlite3.connect(f.name)
@@ -3317,6 +3320,7 @@ class TestSignalEngine:
 
                     with patch("v2.signal_engine.datetime", fixed_datetime):
                         with (
+                            patch("scripts.auto_tier.get_allocation", return_value=0.20),
                             patch("v2.signal_engine._DEFAULT_PEAK_HOUR", 12),
                             patch(
                                 "v2.signal_engine.v2cfg.INTL_OLS_NO_DIVERGENCE_BLOCK_C",

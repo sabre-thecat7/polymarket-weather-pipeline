@@ -4,7 +4,7 @@
 
 **Goal:** Make currently enabled TP strategies post real live maker limit SELL orders with CLOB proof instead of only recording TP peaks.
 
-**Architecture:** Add pure TP policy helpers for activation-harvest eligibility, maker limit price selection, and 5-share exit sizing. Wire those helpers into OMS, ExitMonitor snapshot fallback, and PositionManager TP execution so D0 XGB fixed TP and already-enabled YES TP segments create tracked live SELL rows. Update dashboard and recurring analytics so TP tracking, blocked TP, posted SELL, filled SELL, cancelled SELL, and rejected SELL are not conflated.
+**Architecture:** Add pure TP policy helpers for D0 XGB fixed-TP eligibility, maker limit price selection, and 5-share exit sizing. Wire those helpers into OMS, ExitMonitor snapshot fallback, and PositionManager TP execution so D0 XGB fixed TP creates tracked live SELL rows only when a current executable bid exists and the returned CLOB order is visible. Update dashboard and recurring analytics so TP tracking, blocked TP, posted SELL, filled SELL, cancelled SELL, and rejected SELL are not conflated.
 
 **Tech Stack:** Python, SQLite, pytest, existing `db_router`, `v2.oms`, `v2.exit_monitor`, `v2.position_manager`, FastAPI dashboard API, recurring analytics scripts.
 
@@ -16,7 +16,7 @@
 |---|---|
 | `v2/tp_policy.py` | Pure TP helpers: segment scope, maker trigger price, 5-share exit size, block reason constants |
 | `v2/oms.py` | Apply TP exit share floor before inserting live SELL orders |
-| `v2/exit_monitor.py` | Snapshot fallback posts maker-first TP SELL on activation for eligible segments without requiring executable bid |
+| `v2/exit_monitor.py` | Snapshot fallback posts maker-first TP SELL on activation for eligible D0 XGB fixed-TP segments when executable bid and CLOB proof are available |
 | `v2/position_manager.py` | Realtime/batch TP activation path uses same maker-first helpers for eligible segments |
 | `dashboard_v2_api.py` | Expose explicit TP state labels instead of ambiguous `triggered_no_clob_sell` |
 | `scripts/report_d0_xgb_tp_vs_hold.py` | Count posted, filled, cancelled, rejected, blocked, and triggered-without-sell TP rows |
@@ -372,7 +372,7 @@ git commit -m "Floor TP exit sells to exchange minimum"
 - Modify: `tests/test_exit_monitor_fallback.py`
 - Modify: `tests/test_exit_monitor_fallback_e2e.py`
 
-- [ ] **Step 1: Update missing-bid fallback test to expect maker sell**
+- [ ] **Step 1: Keep missing-bid fallback fail-closed**
 
 In `tests/test_exit_monitor_fallback.py`, replace `test_sweep_records_attempt_when_executable_quote_missing` with:
 
@@ -416,9 +416,9 @@ In `tests/test_exit_monitor_fallback.py`, replace `test_sweep_records_attempt_wh
         assert submitted == [(pos_id, 0.24, 0.75, "tp_fixed_harvest")]
 ```
 
-Update `test_sweep_blocks_fixed_tp_exit_when_executable_bid_below_trigger` so it expects the same maker sell at `0.24` instead of `blocked:executable_below_trigger`.
+Current implementation note: this plan was tightened during review. Missing executable bids remain `blocked:missing_bid`; fixed TP sells require a current bid and CLOB-visible proof.
 
-- [ ] **Step 2: Add activation-harvest test for legacy YES segment**
+- [ ] **Step 2: Keep live fixed-harvest SELL execution scoped to D0 XGB fixed TP**
 
 Add to `tests/test_exit_monitor_fallback.py`:
 
@@ -1002,7 +1002,7 @@ Expected: PASS if existing verifier already supports this; otherwise FAIL until 
 In `scripts/verify_fixed_tp_live_sell.py`, ensure success requires:
 
 ```python
-has_clob_identity = bool(order.get("clob_order_id") or order.get("order_hash"))
+has_clob_identity = bool(order.get("clob_order_id"))
 is_live_sell = order.get("mode") == "live" and order.get("order_action") == "SELL"
 if execute and is_live_sell and has_clob_identity:
     status = "sell_posted"
@@ -1100,7 +1100,7 @@ git commit -m "Stabilize maker-first TP sell repair"
 After the implementation branch is merged and V2 restarted, run:
 
 ```bash
-POSITION_ID=$(sqlite3 data/trading.db "SELECT id FROM v2_positions WHERE mode='live' AND status='open' AND exit_strategy IN ('d0_xgb_yes_lotto_fixed_tp','d0_xgb_no_fixed_tp','yes_lotto','yes_lotto_tail','yes_edge_5_plus') AND shares >= 5 ORDER BY created_at DESC LIMIT 1")
+POSITION_ID=$(sqlite3 data/trading.db "SELECT id FROM v2_positions WHERE mode='live' AND status='open' AND exit_strategy IN ('d0_xgb_yes_lotto_fixed_tp','d0_xgb_no_fixed_tp') AND shares >= 5 ORDER BY created_at DESC LIMIT 1")
 echo "$POSITION_ID"
 uv run python -m scripts.verify_fixed_tp_live_sell --position-id "$POSITION_ID"
 V2_LIVE_ORDER_PLACEMENT_ENABLED=true uv run python -m scripts.verify_fixed_tp_live_sell \
@@ -1115,7 +1115,7 @@ Expected:
 - JSON status is `sell_posted`.
 - The order has `mode='live'`.
 - The order has `order_action='SELL'`.
-- The order has `clob_order_id` or `order_hash`.
+- The order has non-empty `clob_order_id`.
 - The order appears in Polymarket UI history/open orders.
 
 ---

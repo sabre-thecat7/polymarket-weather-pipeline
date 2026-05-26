@@ -10,9 +10,11 @@ from db_router import get_conn
 from v2.exchange import Exchange
 from v2.oms import OMS
 from v2.redis_client import get_async_redis
+from v2.tp_policy import maker_first_tp_price
 
 CONFIRM_TOKEN = "LIVE_FIXED_TP_SELL"
 MAX_VERIFY_SHARES = 5.0
+FIXED_TP_STRATEGIES = ("d0_xgb_yes_lotto_fixed_tp", "d0_xgb_no_fixed_tp")
 
 
 def _row_to_dict(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> dict[str, Any]:
@@ -49,7 +51,7 @@ def load_one_open_live_fixed_tp_position(position_id: int | None = None) -> dict
                 p.status,
                 p.mode,
                 o.condition_id,
-                o.clob_token_id,
+                p.clob_token_id,
                 o.lead_hours,
                 o.local_hour,
                 o.hours_to_peak,
@@ -60,12 +62,12 @@ def load_one_open_live_fixed_tp_position(position_id: int | None = None) -> dict
             WHERE p.status = 'open'
               AND p.mode = 'live'
               AND COALESCE(p.shares, 0) > 0
-              AND p.exit_strategy LIKE '%fixed_tp%'
+              AND p.exit_strategy IN ({",".join("?" for _ in FIXED_TP_STRATEGIES)})
               {position_filter}
             ORDER BY p.id
             LIMIT 1
             """,
-            params,
+            (*FIXED_TP_STRATEGIES, *params),
         )
         row = cur.fetchone()
         return _row_to_dict(cur, row) if row else None
@@ -82,7 +84,45 @@ def _quote_price(quote: Any) -> float | None:
         price = quote
     if price is None:
         return None
-    return float(price)
+    try:
+        return float(price)
+    except (TypeError, ValueError):
+        return None
+
+
+def _payload_matches_clob_id(payload: dict[str, Any], clob_order_id: str) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    for key in ("id", "orderID", "order_id", "hash", "clob_order_id"):
+        value = payload.get(key)
+        if value is not None and str(value) == str(clob_order_id):
+            return True
+    return False
+
+
+async def _clob_order_visible(oms: OMS, clob_order_id: str) -> tuple[bool, dict[str, Any] | None]:
+    exchange = getattr(oms, "exchange", None)
+    if exchange is None or not hasattr(exchange, "get_order"):
+        return False, None
+    try:
+        payload = await exchange.get_order(clob_order_id)
+    except Exception:
+        return False, None
+    if not payload or not isinstance(payload, dict):
+        return False, payload
+    error_text = " ".join(
+        str(payload.get(key, ""))
+        for key in ("error", "message", "detail")
+        if payload.get(key) is not None
+    ).lower()
+    if any(token in error_text for token in ("not found", "not_found", "missing", "unknown")):
+        return False, payload
+    status = str(payload.get("status") or "").strip().lower()
+    if status in {"not found", "not_found", "missing", "unknown"}:
+        return False, payload
+    if not _payload_matches_clob_id(payload, clob_order_id):
+        return False, payload
+    return True, payload if isinstance(payload, dict) else {"raw": payload}
 
 
 async def verify_fixed_tp_live_sell(
@@ -97,6 +137,8 @@ async def verify_fixed_tp_live_sell(
         raise ValueError(f"--execute requires --confirm {CONFIRM_TOKEN}")
     if max_shares <= 0 or max_shares > MAX_VERIFY_SHARES:
         raise ValueError(f"--max-shares must be > 0 and <= {MAX_VERIFY_SHARES:g}")
+    if execute and max_shares < MAX_VERIFY_SHARES:
+        raise ValueError(f"--execute requires --max-shares {MAX_VERIFY_SHARES:g}")
 
     position = load_one_open_live_fixed_tp_position(position_id=position_id)
     if position is None:
@@ -118,7 +160,12 @@ async def verify_fixed_tp_live_sell(
 
     try:
         quote = await oms.get_executable_exit_price(position)
-        exit_price = _quote_price(quote)
+        bid_price = _quote_price(quote)
+        exit_price, price_reason = maker_first_tp_price(
+            position.get("entry_price"),
+            position.get("tp_activation"),
+            bid_price,
+        )
         result: dict[str, Any] = {
             "ok": exit_price is not None,
             "execute": execute,
@@ -132,11 +179,21 @@ async def verify_fixed_tp_live_sell(
             "sell_shares": capped_shares,
             "take_pct": take_pct,
             "quote": quote,
+            "bid_price": bid_price,
             "exit_price": exit_price,
         }
 
+        if not str(position.get("clob_token_id") or "").strip():
+            result["ok"] = False
+            result["reason"] = "missing_position_clob_token_id"
+            return result
+
         if exit_price is None:
-            result["reason"] = "no_executable_exit_price"
+            result["reason"] = price_reason or "no_executable_exit_price"
+            return result
+        if execute and (bid_price is None or bid_price <= 0):
+            result["ok"] = False
+            result["reason"] = "no_executable_exit_bid"
             return result
 
         if not execute:
@@ -165,9 +222,18 @@ async def verify_fixed_tp_live_sell(
         order_status = str(order.get("status") or "").lower()
         is_posted_status = order_status in posted_statuses
         if execute and is_live_sell and has_clob_identity and is_posted_status:
-            result["ok"] = True
-            result["status"] = "sell_posted"
-            result["reason"] = "sell_posted"
+            visible, visibility_payload = await _clob_order_visible(
+                oms, str(order["clob_order_id"])
+            )
+            result["clob_visibility"] = visibility_payload
+            if visible:
+                result["ok"] = True
+                result["status"] = "sell_posted"
+                result["reason"] = "sell_posted"
+            else:
+                result["ok"] = False
+                result["status"] = "sell_not_proven"
+                result["reason"] = "clob_order_not_visible"
         else:
             result["ok"] = False
             result["status"] = "sell_not_proven"

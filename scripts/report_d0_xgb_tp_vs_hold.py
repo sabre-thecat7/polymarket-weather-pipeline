@@ -22,12 +22,23 @@ FILLED_EXIT_ORDER_STATUSES = frozenset({"filled", "partial", "closed", "resolved
 LIVE_FIXED_TP_STRATEGIES = ("d0_xgb_yes_lotto_fixed_tp", "d0_xgb_no_fixed_tp")
 LIVE_FIXED_TP_EVENT_TYPES = ("activation", "exit_attempt", "exit_order")
 LIVE_FIXED_TP_EXIT_REASONS = ("tp_fixed_harvest", "tp_trailing", "tp_live_verification")
-LIVE_FIXED_TP_CLOB_PROOF_STATUSES = ("sent", "acked", "partial", "filled")
-LIVE_FIXED_TP_POSTED_STATUSES = ("new", "sent", "acked", "partial")
+LIVE_FIXED_TP_CLOB_PROOF_STATUSES = (
+    "acked",
+    "partial",
+    "filled",
+    "closed",
+)
+LIVE_FIXED_TP_POSTED_STATUSES = ("acked", "partial")
 LIVE_FIXED_TP_FILLED_STATUSES = ("filled", "closed", "resolved", "settled")
 LIVE_FIXED_TP_BLOCKED_MIN_SHARES = "blocked:min_shares"
 LIVE_FIXED_TP_BLOCKED_MISSING_PRICE = "blocked:missing_price"
 LIVE_FIXED_TP_BLOCKED_SUBMIT_FAILED = "blocked:submit_returned_none"
+LIVE_FIXED_TP_BLOCKED_MISSING_TOKEN = "blocked:missing_token_id"
+LIVE_FIXED_TP_BLOCKED_PRICE_ABOVE_MAX = "blocked:price_above_max"
+LIVE_FIXED_TP_BLOCKED_EXECUTION_GATE = "blocked:execution_gate"
+LIVE_FIXED_TP_BLOCKED_MISSING_BID = "blocked:missing_bid"
+LIVE_FIXED_TP_BLOCKED_CLOB_NOT_VISIBLE = "blocked:clob_not_visible"
+LIVE_FIXED_TP_BLOCKED_CLOB_STATUS_PREFIX = "blocked:clob_status:"
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -392,6 +403,13 @@ def _live_fixed_tp_proof_metrics(
         "live_fixed_tp_blocked_min_shares_count": 0,
         "live_fixed_tp_blocked_missing_price_count": 0,
         "live_fixed_tp_blocked_submit_failed_count": 0,
+        "live_fixed_tp_blocked_missing_token_count": 0,
+        "live_fixed_tp_blocked_price_above_max_count": 0,
+        "live_fixed_tp_blocked_execution_gate_count": 0,
+        "live_fixed_tp_blocked_missing_bid_count": 0,
+        "live_fixed_tp_blocked_clob_not_visible_count": 0,
+        "live_fixed_tp_blocked_clob_status_count": 0,
+        "live_fixed_tp_blocked_unknown_count": 0,
     }
     if mode != "live":
         return metrics
@@ -399,6 +417,13 @@ def _live_fixed_tp_proof_metrics(
     since = (_now(now) - timedelta(hours=hours)).isoformat()
     event_columns = _columns(conn, "v2_tp_events")
     required_event_columns = {"position_id", "mode", "exit_strategy", "event_type", "ts"}
+    position_columns = _columns(conn, "v2_positions")
+    if {"id", "shares"}.issubset(position_columns):
+        trigger_position_join = "LEFT JOIN v2_positions p ON p.id = e.position_id"
+        trigger_share_select = "p.shares AS position_shares"
+    else:
+        trigger_position_join = ""
+        trigger_share_select = "NULL AS position_shares"
 
     order_columns = _columns(conn, "v2_orders")
     required_order_columns = {
@@ -412,8 +437,6 @@ def _live_fixed_tp_proof_metrics(
     proof_parts = []
     if "clob_order_id" in order_columns:
         proof_parts.append("NULLIF(TRIM(COALESCE(clob_order_id, '')), '') IS NOT NULL")
-    if "order_hash" in order_columns:
-        proof_parts.append("NULLIF(TRIM(COALESCE(order_hash, '')), '') IS NOT NULL")
     proof_sql = f"({' OR '.join(proof_parts)})" if proof_parts else "0"
 
     if required_order_columns.issubset(order_columns) and proof_parts:
@@ -437,12 +460,13 @@ def _live_fixed_tp_proof_metrics(
         row = conn.execute(
             f"""
             WITH live_triggered AS (
-                SELECT DISTINCT position_id
-                FROM v2_tp_events
-                WHERE mode = 'live'
-                  AND exit_strategy IN ({_quoted(LIVE_FIXED_TP_STRATEGIES)})
-                  AND event_type IN ({_quoted(LIVE_FIXED_TP_EVENT_TYPES)})
-                  AND ts >= ?
+                SELECT DISTINCT e.position_id, {trigger_share_select}
+                FROM v2_tp_events e
+                {trigger_position_join}
+                WHERE e.mode = 'live'
+                  AND e.exit_strategy IN ({_quoted(LIVE_FIXED_TP_STRATEGIES)})
+                  AND e.event_type IN ({_quoted(LIVE_FIXED_TP_EVENT_TYPES)})
+                  AND e.ts >= ?
             ),
             live_clob_sells AS (
                 {live_clob_sells_sql}
@@ -454,7 +478,13 @@ def _live_fixed_tp_proof_metrics(
                     0
                 ) AS live_fixed_tp_clob_sell_count,
                 COALESCE(
-                    SUM(CASE WHEN s.position_id IS NULL THEN 1 ELSE 0 END),
+                    SUM(
+                        CASE
+                            WHEN COALESCE(t.position_shares, 5.0) >= 5.0
+                             AND s.position_id IS NULL
+                            THEN 1 ELSE 0
+                        END
+                    ),
                     0
                 ) AS live_fixed_tp_triggered_no_clob_sell_count
             FROM live_triggered t
@@ -569,7 +599,68 @@ def _live_fixed_tp_proof_metrics(
                         END
                     ),
                     0
-                ) AS live_fixed_tp_blocked_submit_failed_count
+                ) AS live_fixed_tp_blocked_submit_failed_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status = ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_missing_token_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status = ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_price_above_max_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status = ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_execution_gate_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status = ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_missing_bid_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status = ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_clob_not_visible_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN order_status LIKE ? THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_clob_status_count,
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN (
+                                order_status NOT IN (?, ?, ?, ?, ?, ?, ?, ?)
+                                AND order_status NOT LIKE ?
+                            )
+                            OR order_status IS NULL
+                            THEN 1 ELSE 0
+                        END
+                    ),
+                    0
+                ) AS live_fixed_tp_blocked_unknown_count
             FROM v2_tp_events
             WHERE mode = 'live'
               AND exit_strategy IN ({_quoted(LIVE_FIXED_TP_STRATEGIES)})
@@ -580,6 +671,21 @@ def _live_fixed_tp_proof_metrics(
                 LIVE_FIXED_TP_BLOCKED_MIN_SHARES,
                 LIVE_FIXED_TP_BLOCKED_MISSING_PRICE,
                 LIVE_FIXED_TP_BLOCKED_SUBMIT_FAILED,
+                LIVE_FIXED_TP_BLOCKED_MISSING_TOKEN,
+                LIVE_FIXED_TP_BLOCKED_PRICE_ABOVE_MAX,
+                LIVE_FIXED_TP_BLOCKED_EXECUTION_GATE,
+                LIVE_FIXED_TP_BLOCKED_MISSING_BID,
+                LIVE_FIXED_TP_BLOCKED_CLOB_NOT_VISIBLE,
+                f"{LIVE_FIXED_TP_BLOCKED_CLOB_STATUS_PREFIX}%",
+                LIVE_FIXED_TP_BLOCKED_MIN_SHARES,
+                LIVE_FIXED_TP_BLOCKED_MISSING_PRICE,
+                LIVE_FIXED_TP_BLOCKED_SUBMIT_FAILED,
+                LIVE_FIXED_TP_BLOCKED_MISSING_TOKEN,
+                LIVE_FIXED_TP_BLOCKED_PRICE_ABOVE_MAX,
+                LIVE_FIXED_TP_BLOCKED_EXECUTION_GATE,
+                LIVE_FIXED_TP_BLOCKED_MISSING_BID,
+                LIVE_FIXED_TP_BLOCKED_CLOB_NOT_VISIBLE,
+                f"{LIVE_FIXED_TP_BLOCKED_CLOB_STATUS_PREFIX}%",
                 since,
             ),
         ).fetchone()
@@ -589,6 +695,13 @@ def _live_fixed_tp_proof_metrics(
                 "live_fixed_tp_blocked_min_shares_count",
                 "live_fixed_tp_blocked_missing_price_count",
                 "live_fixed_tp_blocked_submit_failed_count",
+                "live_fixed_tp_blocked_missing_token_count",
+                "live_fixed_tp_blocked_price_above_max_count",
+                "live_fixed_tp_blocked_execution_gate_count",
+                "live_fixed_tp_blocked_missing_bid_count",
+                "live_fixed_tp_blocked_clob_not_visible_count",
+                "live_fixed_tp_blocked_clob_status_count",
+                "live_fixed_tp_blocked_unknown_count",
             ):
                 metrics[key] = int(block_row[key] or 0)
 

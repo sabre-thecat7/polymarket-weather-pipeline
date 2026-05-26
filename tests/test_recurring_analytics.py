@@ -106,6 +106,10 @@ def test_recurring_analytics_doc_lists_fixed_tp_sell_proof_green_condition():
     assert "D0 XGB TP vs hold" in text
     assert "live_fixed_tp_triggered_no_clob_sell_count == 0" in text
     assert "live_fixed_tp_blocked_count == 0" in text
+    assert "live_fixed_tp_blocked_missing_token_count == 0" in text
+    assert "live_fixed_tp_blocked_price_above_max_count == 0" in text
+    assert "live_fixed_tp_blocked_execution_gate_count == 0" in text
+    assert "live_fixed_tp_blocked_unknown_count == 0" in text
     assert "TP_TRACKED" in text
 
 

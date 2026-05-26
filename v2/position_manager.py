@@ -32,6 +32,7 @@ from v2.tp_event_log import record_tp_event
 from v2.tp_policy import (
     D0_XGB_NO_FIXED_TP,
     D0_XGB_YES_LOTTO_FIXED_TP,
+    TP_BLOCKED_MIN_SHARES,
     TP_EXIT_STYLE_FIXED,
     is_activation_harvest_segment,
     maker_first_tp_price,
@@ -994,6 +995,24 @@ class PositionManager:
                 conn.close()
 
     def _has_active_exit_order(self, conn: sqlite3.Connection, position_id: int) -> bool:
+        table_columns = {
+            row["name"] if hasattr(row, "keys") and "name" in row.keys() else row[1]
+            for row in conn.execute("PRAGMA table_info(v2_orders)").fetchall()
+        }
+        if self.mode == "live":
+            if "clob_order_id" not in table_columns:
+                return False
+            row = conn.execute(
+                """SELECT 1 FROM v2_orders
+                WHERE source_position_id = ? AND mode = ?
+                  AND order_action = 'SELL'
+                  AND status IN ('acked', 'partial')
+                  AND NULLIF(TRIM(COALESCE(clob_order_id, '')), '') IS NOT NULL
+                LIMIT 1""",
+                [position_id, self.mode],
+            ).fetchone()
+            return row is not None
+
         row = conn.execute(
             """SELECT 1 FROM v2_orders
             WHERE source_position_id = ? AND mode = ?
@@ -1011,6 +1030,7 @@ class PositionManager:
         current_price: float,
         take_pct: float,
         exit_reason: str,
+        wait_for_post: bool = False,
     ) -> dict | None:
         if self._exit_order_submitter is None:
             log.error(
@@ -1023,12 +1043,29 @@ class PositionManager:
         if self._has_active_exit_order(conn, pos["id"]):
             return None
         try:
-            return self._exit_order_submitter(
+            order = self._exit_order_submitter(
                 dict(pos),
                 exit_price=current_price,
                 take_pct=take_pct,
                 exit_reason=exit_reason,
+                wait_for_post=wait_for_post or self.mode == "live",
             )
+            if self.mode == "live" and order is not None:
+                status = str(order.get("status") or "").lower()
+                if not str(order.get("clob_order_id") or "").strip() or status not in {
+                    "acked",
+                    "partial",
+                    "filled",
+                    "closed",
+                }:
+                    log.warning(
+                        "TP exit submit did not prove CLOB visibility: pos=%d status=%s clob=%s",
+                        pos["id"],
+                        status or "missing",
+                        bool(order.get("clob_order_id")),
+                    )
+                    return None
+            return order
         except Exception:
             log.exception("Failed to submit tracked TP exit order for position %d", pos["id"])
             return None
@@ -1048,15 +1085,44 @@ class PositionManager:
         pos: sqlite3.Row,
         current_price: float,
         take_pct: float,
+        *,
+        trigger_source: str = "realtime",
+        current_yes_price: float | None = None,
     ) -> tuple[dict | None, float | None]:
         if not is_activation_harvest_segment(pos["exit_strategy"]):
             return None, None
+
+        if current_yes_price is None:
+            current_yes_price = current_price if pos["side"] == "YES" else 1.0 - current_price
+
+        def record_block(order_status: str, blocked_price: float | None = None) -> None:
+            try:
+                self._record_tp_event(
+                    conn,
+                    pos,
+                    event_type="exit_blocked",
+                    trigger_source=trigger_source,
+                    current_yes_price=current_yes_price,
+                    current_price=blocked_price if blocked_price is not None else current_price,
+                    peak_price=current_price,
+                    activation=pos["tp_activation"],
+                    pullback=pos["tp_pullback"],
+                    take_pct=take_pct,
+                    order_status=order_status,
+                    exit_reason="tp_fixed_harvest",
+                )
+            except Exception:
+                log.exception(
+                    "Failed to record activation-harvest TP block for position %d",
+                    pos["id"],
+                )
 
         try:
             entry = float(pos["entry_price"])
             activation = float(pos["tp_activation"])
         except (TypeError, ValueError):
             log.warning("Activation-harvest TP skipped for position %d: missing trigger", pos["id"])
+            record_block("blocked:missing_price")
             return None, None
 
         trigger_price = entry * activation
@@ -1074,6 +1140,7 @@ class PositionManager:
                 pos["id"],
                 reason or "missing_price",
             )
+            record_block(reason or "blocked:missing_price")
             return None, None
 
         if not self._should_execute_trailing_exit(pos):
@@ -1088,19 +1155,40 @@ class PositionManager:
                 exit_price,
                 current_price,
             )
+            record_block("blocked:execution_gate", exit_price)
             return None, exit_price
 
         conn.commit()
-        return (
-            self._submit_tp_exit_order(
-                conn,
-                pos,
-                exit_price,
-                take_pct,
-                "tp_fixed_harvest",
-            ),
+        order = self._submit_tp_exit_order(
+            conn,
+            pos,
             exit_price,
+            take_pct,
+            "tp_fixed_harvest",
+            wait_for_post=True,
         )
+        if order is None:
+            try:
+                shares = float(pos["shares"] or 0.0)
+            except (TypeError, ValueError):
+                shares = 0.0
+            block_reason = (
+                "blocked:missing_token_id"
+                if not str(pos["clob_token_id"] or "").strip()
+                else TP_BLOCKED_MIN_SHARES
+                if shares < 5.0
+                else "blocked:submit_returned_none"
+            )
+            record_block(block_reason, exit_price)
+            return None, exit_price
+        if self.mode == "live" and not str(order.get("clob_order_id") or "").strip():
+            record_block("blocked:clob_not_visible", exit_price)
+            return None, exit_price
+        order_status = str(order.get("status") or "").lower()
+        if self.mode == "live" and order_status not in {"acked", "partial", "filled", "closed"}:
+            record_block(f"blocked:clob_status:{order_status or 'missing'}", exit_price)
+            return None, exit_price
+        return order, exit_price
 
     def resolve_position(
         self, position_id: int, won: bool, resolution_source: str = "wu", conn=None
@@ -1265,6 +1353,8 @@ class PositionManager:
                             pos,
                             current_price,
                             take_pct,
+                            trigger_source="batch",
+                            current_yes_price=current_yes,
                         )
                         if exit_order and exit_price is not None:
                             self._record_tp_event(
@@ -1575,6 +1665,8 @@ class PositionManager:
                     pos,
                     current_price,
                     take_pct,
+                    trigger_source="realtime",
+                    current_yes_price=current_yes_price,
                 )
                 if exit_order and exit_price is not None:
                     self._record_tp_event(
