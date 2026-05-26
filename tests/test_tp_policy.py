@@ -1,8 +1,12 @@
 from v2.tp_policy import (
     D0_XGB_NO_FIXED_TP,
     D0_XGB_YES_LOTTO_FIXED_TP,
+    TP_BLOCKED_MIN_SHARES,
     TP_EXIT_STYLE_FIXED,
     TP_EXIT_STYLE_TRAILING,
+    compute_tp_exit_shares,
+    is_activation_harvest_segment,
+    maker_first_tp_price,
     select_tp_segment_for_order,
     tp_exit_style_for_segment,
 )
@@ -107,3 +111,62 @@ def test_model_variant_key_is_supported_for_live_orders():
 def test_existing_segments_remain_trailing_or_hold():
     assert tp_exit_style_for_segment("yes_lotto") == TP_EXIT_STYLE_TRAILING
     assert tp_exit_style_for_segment("no_mid") == "hold"
+
+
+def test_compute_tp_exit_shares_uses_desired_when_above_minimum():
+    shares, reason = compute_tp_exit_shares(
+        position_shares=100.0,
+        take_pct=0.75,
+        min_order_shares=5.0,
+    )
+    assert shares == 75.0
+    assert reason is None
+
+
+def test_compute_tp_exit_shares_floors_to_five_when_position_can_support_it():
+    shares, reason = compute_tp_exit_shares(
+        position_shares=5.99,
+        take_pct=0.75,
+        min_order_shares=5.0,
+    )
+    assert shares == 5.0
+    assert reason is None
+
+
+def test_compute_tp_exit_shares_blocks_when_position_is_below_minimum():
+    shares, reason = compute_tp_exit_shares(
+        position_shares=4.99,
+        take_pct=0.75,
+        min_order_shares=5.0,
+    )
+    assert shares is None
+    assert reason == TP_BLOCKED_MIN_SHARES
+
+
+def test_maker_first_tp_price_uses_activation_trigger_not_missing_bid():
+    price, reason = maker_first_tp_price(
+        entry_price=0.08,
+        tp_activation=3.0,
+        snapshot_price=0.31,
+    )
+    assert price == 0.24
+    assert reason is None
+
+
+def test_maker_first_tp_price_blocks_invalid_trigger_inputs():
+    price, reason = maker_first_tp_price(
+        entry_price=0.0,
+        tp_activation=3.0,
+        snapshot_price=0.31,
+    )
+    assert price is None
+    assert reason == "blocked:missing_price"
+
+
+def test_activation_harvest_scope_includes_d0_fixed_and_enabled_yes_segments():
+    assert is_activation_harvest_segment("d0_xgb_yes_lotto_fixed_tp") is True
+    assert is_activation_harvest_segment("d0_xgb_no_fixed_tp") is True
+    assert is_activation_harvest_segment("yes_lotto") is True
+    assert is_activation_harvest_segment("yes_lotto_tail") is True
+    assert is_activation_harvest_segment("yes_edge_5_plus") is True
+    assert is_activation_harvest_segment("no_mid") is False
