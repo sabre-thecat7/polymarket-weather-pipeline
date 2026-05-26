@@ -33,6 +33,8 @@ from v2.tp_policy import (
     D0_XGB_NO_FIXED_TP,
     D0_XGB_YES_LOTTO_FIXED_TP,
     TP_EXIT_STYLE_FIXED,
+    is_activation_harvest_segment,
+    maker_first_tp_price,
     select_tp_segment_for_order,
     tp_exit_style_for_segment,
 )
@@ -1040,6 +1042,66 @@ class PositionManager:
     ) -> dict | None:
         return self._submit_tp_exit_order(conn, pos, current_price, take_pct, "tp_trailing")
 
+    def _submit_activation_harvest_exit_if_needed(
+        self,
+        conn: sqlite3.Connection,
+        pos: sqlite3.Row,
+        current_price: float,
+        take_pct: float,
+    ) -> tuple[dict | None, float | None]:
+        if not is_activation_harvest_segment(pos["exit_strategy"]):
+            return None, None
+
+        try:
+            entry = float(pos["entry_price"])
+            activation = float(pos["tp_activation"])
+        except (TypeError, ValueError):
+            log.warning("Activation-harvest TP skipped for position %d: missing trigger", pos["id"])
+            return None, None
+
+        trigger_price = entry * activation
+        if not math.isfinite(trigger_price) or current_price < trigger_price:
+            return None, None
+
+        exit_price, reason = maker_first_tp_price(
+            pos["entry_price"],
+            pos["tp_activation"],
+            current_price,
+        )
+        if exit_price is None:
+            log.warning(
+                "Activation-harvest TP skipped for position %d: %s",
+                pos["id"],
+                reason or "missing_price",
+            )
+            return None, None
+
+        if not self._should_execute_trailing_exit(pos):
+            log.info(
+                "ACTIVATION HARVEST TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
+                "(market=%.3f)",
+                pos["city"],
+                pos["market_date"],
+                pos["bucket"],
+                pos["side"],
+                take_pct * 100,
+                exit_price,
+                current_price,
+            )
+            return None, exit_price
+
+        conn.commit()
+        return (
+            self._submit_tp_exit_order(
+                conn,
+                pos,
+                exit_price,
+                take_pct,
+                "tp_fixed_harvest",
+            ),
+            exit_price,
+        )
+
     def resolve_position(
         self, position_id: int, won: bool, resolution_source: str = "wu", conn=None
     ) -> float | None:
@@ -1196,6 +1258,56 @@ class PositionManager:
                             take_pct=take_pct,
                             ts=now,
                         )
+
+                    if tp_activated and is_activation_harvest_segment(pos["exit_strategy"]):
+                        exit_order, exit_price = self._submit_activation_harvest_exit_if_needed(
+                            conn,
+                            pos,
+                            current_price,
+                            take_pct,
+                        )
+                        if exit_order and exit_price is not None:
+                            self._record_tp_event(
+                                conn,
+                                pos,
+                                event_type="exit_order",
+                                trigger_source="batch",
+                                current_yes_price=current_yes,
+                                current_price=exit_price,
+                                peak_price=current_price,
+                                activation=activation,
+                                pullback=pullback,
+                                take_pct=take_pct,
+                                order_id=exit_order.get("id"),
+                                exit_reason="tp_fixed_harvest",
+                                order_status=exit_order.get("status"),
+                            )
+                            exits.append(
+                                {
+                                    "position_id": pos["id"],
+                                    "city": pos["city"],
+                                    "market_date": pos["market_date"],
+                                    "bucket": pos["bucket"],
+                                    "side": pos["side"],
+                                    "exit_price": exit_price,
+                                    "take_pct": take_pct,
+                                    "exit_order_id": exit_order.get("id"),
+                                    "peak": current_price,
+                                }
+                            )
+                            log.warning(
+                                "ACTIVATION HARVEST TP EXIT ORDER: %s %s %s %s — order=%s sell %.0f%% @ %.3f "
+                                "(market=%.3f)",
+                                pos["city"],
+                                pos["market_date"],
+                                pos["bucket"],
+                                pos["side"],
+                                exit_order.get("id"),
+                                take_pct * 100,
+                                exit_price,
+                                current_price,
+                            )
+                        continue
 
                     if (
                         tp_activated
@@ -1455,6 +1567,52 @@ class PositionManager:
                     pullback=pullback,
                     take_pct=take_pct,
                     ts=now,
+                )
+
+            if tp_activated and is_activation_harvest_segment(pos["exit_strategy"]):
+                exit_order, exit_price = self._submit_activation_harvest_exit_if_needed(
+                    conn,
+                    pos,
+                    current_price,
+                    take_pct,
+                )
+                if exit_order and exit_price is not None:
+                    self._record_tp_event(
+                        conn,
+                        pos,
+                        event_type="exit_order",
+                        trigger_source="realtime",
+                        current_yes_price=current_yes_price,
+                        current_price=exit_price,
+                        peak_price=current_price,
+                        activation=activation,
+                        pullback=pullback,
+                        take_pct=take_pct,
+                        order_id=exit_order.get("id"),
+                        exit_reason="tp_fixed_harvest",
+                        order_status=exit_order.get("status"),
+                    )
+                    result["exit_order_submitted"] = True
+                    log.warning(
+                        "RT ACTIVATION HARVEST TP EXIT ORDER: %s %s %s — order=%s sell %.0f%% @ %.3f "
+                        "(market=%.3f)",
+                        pos["city"],
+                        pos["bucket"],
+                        pos["side"],
+                        exit_order.get("id"),
+                        take_pct * 100,
+                        exit_price,
+                        current_price,
+                    )
+                conn.commit()
+                return (
+                    result
+                    if (
+                        result["activated"]
+                        or result["exited"]
+                        or result.get("exit_order_submitted")
+                    )
+                    else None
                 )
 
             if (

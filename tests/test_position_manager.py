@@ -1063,7 +1063,7 @@ class TestH19ShadowRollout:
         ):
             pm = PositionManager(mode="dry")
             pm.set_exit_order_submitter(submitter)
-            result = pm.check_single_trailing(1, 0.15)
+            result = pm.check_single_trailing(1, 0.20)
 
         assert result is not None
         assert result["exit_order_submitted"] is True
@@ -1276,7 +1276,16 @@ class TestH19ShadowRollout:
         conn.commit()
         conn.close()
 
-        submitter = MagicMock(return_value={"id": 188, "status": "new"})
+        def submitter(*_args, **_kwargs):
+            submit_conn = sqlite3.connect(db_path)
+            submit_conn.execute(
+                "INSERT INTO v2_orders (id, source_position_id, exit_reason, order_action, status, mode) VALUES (?, ?, ?, ?, ?, ?)",
+                [188, 1, "tp_fixed_harvest", "SELL", "new", "live"],
+            )
+            submit_conn.commit()
+            submit_conn.close()
+            return {"id": 188, "status": "new"}
+
         with patch(
             "v2.position_manager.get_conn",
             side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
@@ -1287,8 +1296,7 @@ class TestH19ShadowRollout:
             assert pm.check_single_trailing(1, 0.26) is None
             result = pm.check_single_trailing(1, 0.22)
 
-        assert result is not None
-        assert result["exit_order_submitted"] is True
+        assert result is None
 
         conn = sqlite3.connect(db_path)
         rows = conn.execute(
@@ -1298,8 +1306,7 @@ class TestH19ShadowRollout:
 
         assert rows == [
             ("activation", "realtime", 0.2, 0.2, None),
-            ("peak", "realtime", 0.2, 0.26, None),
-            ("exit_order", "realtime", 0.2, 0.26, 188),
+            ("exit_order", "realtime", 0.2, 0.2, 188),
         ]
 
     def test_live_batch_trailing_fallback_skips_exit_submission(self, tmp_path):
@@ -1371,7 +1378,17 @@ class TestH19ShadowRollout:
 
 
 class TestD0XgbFixedHarvestExecution:
-    def _create_db(self, tmp_path):
+    def _create_db(
+        self,
+        tmp_path,
+        *,
+        entry_price=0.04,
+        cost_basis=4.0,
+        exit_strategy="d0_xgb_yes_lotto_fixed_tp",
+        tp_activation=3.0,
+        tp_pullback=0.0,
+        trail_peak=0.04,
+    ):
         db_path = tmp_path / "fixed_harvest.db"
         conn = sqlite3.connect(db_path)
         conn.execute(
@@ -1426,14 +1443,14 @@ class TestD0XgbFixedHarvestExecution:
                 "2099-01-01",
                 "31°C",
                 "YES",
-                0.04,
+                entry_price,
                 100.0,
-                4.0,
-                "d0_xgb_yes_lotto_fixed_tp",
-                3.0,
-                0.0,
+                cost_basis,
+                exit_strategy,
+                tp_activation,
+                tp_pullback,
                 0.75,
-                0.04,
+                trail_peak,
                 0,
                 "open",
                 0.0,
@@ -1461,11 +1478,39 @@ class TestD0XgbFixedHarvestExecution:
         ):
             pm = PositionManager(mode="live")
             pm.set_exit_order_submitter(submitter)
-            result = pm.check_single_trailing(1, current_yes_price=0.12)
+            result = pm.check_single_trailing(1, current_yes_price=0.20)
 
         assert result["activated"] is True
         assert result["exit_order_submitted"] is True
         assert submitted == [(1, 0.12, 0.75, "tp_fixed_harvest")]
+
+    def test_yes_edge_activation_harvest_submits_maker_first_trigger_price(self, tmp_path):
+        db_path = self._create_db(
+            tmp_path,
+            entry_price=0.10,
+            cost_basis=10.0,
+            exit_strategy="yes_edge_5_plus",
+            tp_activation=2.0,
+            tp_pullback=0.15,
+            trail_peak=0.10,
+        )
+        submitted = []
+
+        def submitter(pos, *, exit_price, take_pct, exit_reason):
+            submitted.append((pos["id"], exit_price, take_pct, exit_reason))
+            return {"id": 100, "status": "new"}
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, current_yes_price=0.97)
+
+        assert result["activated"] is True
+        assert result["exit_order_submitted"] is True
+        assert submitted == [(1, 0.20, 0.75, "tp_fixed_harvest")]
 
     def test_fixed_harvest_dedupes_existing_exit_order(self, tmp_path):
         db_path = self._create_db(tmp_path)
