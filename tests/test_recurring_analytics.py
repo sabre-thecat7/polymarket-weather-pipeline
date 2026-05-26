@@ -20,6 +20,7 @@ def test_reports_catalog_contains_core_live_reviews():
 
     assert "d0_xgb_live_24h" in reports
     assert "d0_xgb_concentration_24h" in reports
+    assert "strategy_performance_daily" in reports
     assert "d0_xgb_timestamp_alignment_daily" in reports
     assert "d0_observation_source_quality_daily" in reports
     assert "d1_yes_lotto_live_24h" in reports
@@ -30,6 +31,22 @@ def test_reports_catalog_contains_core_live_reviews():
     assert "execution_validate_24h" in reports
     assert "wallet_intelligence_daily" in reports
     assert "xgb_ols_weekly" in reports
+
+
+def test_strategy_performance_daily_registered_with_json_companion():
+    reports = {report.name: report for report in REPORTS}
+
+    report = reports["strategy_performance_daily"]
+
+    assert report.cadence == "daily"
+    assert report.output_format == "md"
+    assert "scripts.report_strategy_performance" in " ".join(report.command)
+    assert "--mode live" in " ".join(report.command)
+    assert len(report.companion_outputs) == 1
+    companion = report.companion_outputs[0]
+    assert companion.name == "strategy_performance_daily_json"
+    assert companion.output_format == "json"
+    assert "scripts.report_strategy_performance" in " ".join(companion.command)
 
 
 def test_live_bankroll_order_state_report_registered():

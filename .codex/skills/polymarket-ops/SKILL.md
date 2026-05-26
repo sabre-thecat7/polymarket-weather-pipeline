@@ -30,6 +30,7 @@ For analytical and ops summaries, use:
 
 - D0 XGB running-max is live for exact `lead_hours = 0`.
 - D1 YES lotto is shadow-only; live BUYs are paused by `V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED=False`.
+- Use `strategy_performance_daily` as the compact daily PnL/PF scoreboard for XGB D0 fixed TP, OLS D1, and OLS D2.
 - D0 XGB live performance should be reviewed from May 21 or May 22 onward for cleaner analytics because May 20 includes rollout/fix residue.
 - For D0 XGB minimum-size checks, use the `shares` and `posted_shares` columns. `size_usd / signal price` can look under 5 after posted-price rounding.
 - Treat Open-Meteo observed running max as a proxy source unless WU or METAR/IEM confirms it.
@@ -60,6 +61,7 @@ Run:
 
 ```bash
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_live_24h
+uv run python -m scripts.run_recurring_analytics --name strategy_performance_daily
 uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_shadow_24h
 uv run python -m scripts.run_recurring_analytics --name xgb_ols_weekly
 uv run python -m scripts.report_d0_xgb_running_max_metrics --mode live --hours 24 --json
