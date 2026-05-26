@@ -5166,6 +5166,88 @@ class TestTrackedExitOrders:
         mock_place.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_submit_position_exit_floors_small_partial_exit_to_five_shares(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=MagicMock())
+
+        position = {
+            "id": 881,
+            "city": "Ankara",
+            "market_date": "2099-01-01",
+            "bucket": "19°C",
+            "side": "NO",
+            "shares": 5.99,
+            "clob_token_id": "token-881",
+        }
+
+        with (
+            patch.object(oms, "_get_active_exit_order", return_value=None),
+            patch.object(oms, "_insert_order", return_value=88101) as mock_insert,
+            patch.object(oms, "_place_live_exit_order", new_callable=AsyncMock) as mock_place,
+        ):
+            result = await oms.submit_position_exit(
+                position,
+                exit_price=0.83,
+                take_pct=0.75,
+                exit_reason="tp_fixed_harvest",
+            )
+            await asyncio.sleep(0.01)
+
+        assert result is not None
+        inserted = mock_insert.call_args.args[0]
+        assert inserted["shares"] == pytest.approx(5.0)
+        assert inserted["size_usd"] == pytest.approx(4.15)
+        mock_place.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_submit_position_exit_blocks_position_below_five_shares(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=MagicMock())
+
+        position = {
+            "id": 882,
+            "city": "Ankara",
+            "market_date": "2099-01-01",
+            "bucket": "19°C",
+            "side": "NO",
+            "shares": 4.99,
+            "clob_token_id": "token-882",
+        }
+
+        with (
+            patch.object(oms, "_get_active_exit_order", return_value=None),
+            patch.object(oms, "_insert_order") as mock_insert,
+            patch.object(oms, "_place_live_exit_order", new_callable=AsyncMock) as mock_place,
+        ):
+            result = await oms.submit_position_exit(
+                position,
+                exit_price=0.83,
+                take_pct=0.75,
+                exit_reason="tp_fixed_harvest",
+            )
+
+        assert result is None
+        mock_insert.assert_not_called()
+        mock_place.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_submit_position_exit_waits_for_live_post_when_requested(self):
         from unittest.mock import AsyncMock, MagicMock, patch
 

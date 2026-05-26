@@ -2046,6 +2046,7 @@ class OMS:
     ) -> dict | None:
         """Create a tracked SELL order for an existing position."""
         from v2.exchange import round_to_tick
+        from v2.tp_policy import TP_BLOCKED_MIN_SHARES, compute_tp_exit_shares
 
         position_id = position.get("id")
         if not position_id:
@@ -2066,8 +2067,24 @@ class OMS:
             return None
 
         rounded_price = round_to_tick(exit_price)
-        shares_to_sell = float(position.get("shares", 0.0) or 0.0) * float(take_pct)
-        if rounded_price <= 0 or shares_to_sell <= 0:
+        position_shares = position.get("shares", 0.0)
+        min_order_shares = self._resolve_min_order_shares({})
+        shares_to_sell, block_reason = compute_tp_exit_shares(
+            position_shares=position_shares,
+            take_pct=take_pct,
+            min_order_shares=min_order_shares,
+        )
+        if block_reason == TP_BLOCKED_MIN_SHARES:
+            log.warning(
+                "Exit order skipped: position %s %s %s %.2f shares below %.0f-share minimum",
+                position.get("city", ""),
+                position.get("bucket", ""),
+                position.get("side", ""),
+                float(position.get("shares", 0.0) or 0.0),
+                min_order_shares,
+            )
+            return None
+        if rounded_price <= 0 or not shares_to_sell or shares_to_sell <= 0:
             log.error(
                 "SELL rejected: position %d %s %s %s — rounded_price=%.4f shares_to_sell=%.2f"
                 " (raw exit_price=%.4f shares=%.2f take_pct=%.2f)",
@@ -2076,22 +2093,10 @@ class OMS:
                 position.get("bucket", ""),
                 position.get("side", ""),
                 rounded_price,
-                shares_to_sell,
+                shares_to_sell or 0.0,
                 exit_price,
                 float(position.get("shares", 0.0) or 0.0),
                 float(take_pct),
-            )
-            return None
-
-        min_order_shares = self._resolve_min_order_shares({})
-        if shares_to_sell < min_order_shares:
-            log.warning(
-                "Exit order skipped: position %s %s %s %.2f shares below %.0f-share minimum",
-                position.get("city", ""),
-                position.get("bucket", ""),
-                position.get("side", ""),
-                shares_to_sell,
-                min_order_shares,
             )
             return None
 
