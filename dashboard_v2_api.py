@@ -58,7 +58,17 @@ TP_EXIT_REASONS = (
     "tp_live_verification",
 )
 TP_EXIT_REASONS_SQL = ", ".join(f"'{reason}'" for reason in TP_EXIT_REASONS)
-TP_CLOB_PROOF_STATUSES = ("sent", "acked", "partial", "filled")
+TP_CLOB_PROOF_STATUSES = (
+    "new",
+    "sent",
+    "acked",
+    "partial",
+    "filled",
+    "closed",
+    "resolved",
+    "settled",
+    "cancelled",
+)
 TP_CLOB_PROOF_STATUSES_SQL = ", ".join(f"'{status}'" for status in TP_CLOB_PROOF_STATUSES)
 
 
@@ -166,12 +176,24 @@ def _tp_order_rollup_sql(columns: set[str]) -> str:
                 SELECT o.source_position_id AS position_id,
                        COUNT(*) AS tp_sell_order_count,
                        SUM(CASE WHEN {status_expr} IN
-                           ('filled', 'partial', 'closed', 'resolved', 'settled')
+                           ('filled', 'closed', 'resolved', 'settled')
                            THEN 1 ELSE 0 END) AS tp_filled_sell_count,
                        SUM(CASE WHEN {live_sell_expr}
                            THEN 1 ELSE 0 END) AS tp_live_sell_attempt_count,
                        SUM(CASE WHEN {live_clob_sell_expr}
-                           THEN 1 ELSE 0 END) AS tp_live_clob_sell_count
+                           THEN 1 ELSE 0 END) AS tp_live_clob_sell_count,
+                       SUM(CASE WHEN {live_clob_sell_expr}
+                                  AND {status_expr} IN ('new', 'sent', 'acked', 'partial')
+                           THEN 1 ELSE 0 END) AS tp_live_posted_sell_count,
+                       SUM(CASE WHEN {live_clob_sell_expr}
+                                  AND {status_expr} IN ('filled', 'closed', 'resolved', 'settled')
+                           THEN 1 ELSE 0 END) AS tp_live_filled_sell_count,
+                       SUM(CASE WHEN {live_clob_sell_expr}
+                                  AND {status_expr} = 'cancelled'
+                           THEN 1 ELSE 0 END) AS tp_live_cancelled_sell_count,
+                       SUM(CASE WHEN {live_sell_expr}
+                                  AND {status_expr} = 'rejected'
+                           THEN 1 ELSE 0 END) AS tp_live_rejected_sell_count
                 FROM v2_orders o
                 WHERE UPPER(COALESCE(o.order_action, '')) = 'SELL'
                   AND o.source_position_id IS NOT NULL
@@ -186,7 +208,11 @@ def _tp_order_rollup_sql(columns: set[str]) -> str:
                        0 AS tp_sell_order_count,
                        0 AS tp_filled_sell_count,
                        0 AS tp_live_sell_attempt_count,
-                       0 AS tp_live_clob_sell_count
+                       0 AS tp_live_clob_sell_count,
+                       0 AS tp_live_posted_sell_count,
+                       0 AS tp_live_filled_sell_count,
+                       0 AS tp_live_cancelled_sell_count,
+                       0 AS tp_live_rejected_sell_count
                 WHERE 0
             ) tp ON tp.position_id = p.id
             """
@@ -234,18 +260,28 @@ def _tp_dashboard_status(
     tp_sell_order_count: int,
     tp_live_clob_sell_count: int,
     tp_live_trigger_count: int,
+    tp_live_posted_sell_count: int = 0,
+    tp_live_filled_sell_count: int = 0,
+    tp_live_cancelled_sell_count: int = 0,
+    tp_live_rejected_sell_count: int = 0,
 ) -> str:
-    if tp_live_clob_sell_count > 0:
-        return "sell_ordered"
+    if tp_live_filled_sell_count > 0:
+        return "SELL_FILLED"
+    if tp_live_posted_sell_count > 0:
+        return "SELL_POSTED"
+    if tp_live_cancelled_sell_count > 0:
+        return "SELL_CANCELLED"
+    if tp_live_rejected_sell_count > 0:
+        return "SELL_REJECTED"
     if mode == "live" and (tp_live_trigger_count > 0 or bool(tp_activated)):
-        return "triggered_no_clob_sell"
+        return "TP_TRACKED"
     if mode != "live" and tp_sell_order_count > 0:
-        return "dry_tp_filled"
+        return "DRY_TP_FILLED"
     if tp_activation is None:
-        return "not_configured"
+        return "NOT_CONFIGURED"
     if tp_activated:
-        return "triggered"
-    return "armed"
+        return "TP_TRIGGERED"
+    return "ARMED"
 
 
 def _lead_label(lead_hours) -> str:
@@ -1060,6 +1096,10 @@ async def positions(mode: str = "dry"):
                       COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count,
                       COALESCE(tp.tp_live_sell_attempt_count, 0) AS tp_live_sell_attempt_count,
                       COALESCE(tp.tp_live_clob_sell_count, 0) AS tp_live_clob_sell_count,
+                      COALESCE(tp.tp_live_posted_sell_count, 0) AS tp_live_posted_sell_count,
+                      COALESCE(tp.tp_live_filled_sell_count, 0) AS tp_live_filled_sell_count,
+                      COALESCE(tp.tp_live_cancelled_sell_count, 0) AS tp_live_cancelled_sell_count,
+                      COALESCE(tp.tp_live_rejected_sell_count, 0) AS tp_live_rejected_sell_count,
                       COALESCE(tpe.tp_live_trigger_count, 0) AS tp_live_trigger_count
             FROM v2_positions p
             LEFT JOIN v2_orders o ON o.id = p.order_id
@@ -1106,6 +1146,10 @@ async def positions(mode: str = "dry"):
             tp_filled_sell_count = int(pos["tp_filled_sell_count"] or 0)
             tp_live_sell_attempt_count = int(pos["tp_live_sell_attempt_count"] or 0)
             tp_live_clob_sell_count = int(pos["tp_live_clob_sell_count"] or 0)
+            tp_live_posted_sell_count = int(pos["tp_live_posted_sell_count"] or 0)
+            tp_live_filled_sell_count = int(pos["tp_live_filled_sell_count"] or 0)
+            tp_live_cancelled_sell_count = int(pos["tp_live_cancelled_sell_count"] or 0)
+            tp_live_rejected_sell_count = int(pos["tp_live_rejected_sell_count"] or 0)
             tp_live_trigger_count = int(pos["tp_live_trigger_count"] or 0)
             tp_status = _tp_dashboard_status(
                 mode=mode,
@@ -1114,6 +1158,10 @@ async def positions(mode: str = "dry"):
                 tp_sell_order_count=tp_sell_order_count,
                 tp_live_clob_sell_count=tp_live_clob_sell_count,
                 tp_live_trigger_count=tp_live_trigger_count,
+                tp_live_posted_sell_count=tp_live_posted_sell_count,
+                tp_live_filled_sell_count=tp_live_filled_sell_count,
+                tp_live_cancelled_sell_count=tp_live_cancelled_sell_count,
+                tp_live_rejected_sell_count=tp_live_rejected_sell_count,
             )
             open_positions.append(
                 {
@@ -1152,6 +1200,10 @@ async def positions(mode: str = "dry"):
                     "tp_filled_sell_count": tp_filled_sell_count,
                     "tp_live_sell_attempt_count": tp_live_sell_attempt_count,
                     "tp_live_clob_sell_count": tp_live_clob_sell_count,
+                    "tp_live_posted_sell_count": tp_live_posted_sell_count,
+                    "tp_live_filled_sell_count": tp_live_filled_sell_count,
+                    "tp_live_cancelled_sell_count": tp_live_cancelled_sell_count,
+                    "tp_live_rejected_sell_count": tp_live_rejected_sell_count,
                     "tp_live_trigger_count": tp_live_trigger_count,
                     "partial_pnl": round(pos["pnl"] or 0, 2),
                     "lead": lead,
@@ -1803,6 +1855,10 @@ async def trades(mode: str = "dry"):
                       COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count,
                       COALESCE(tp.tp_live_sell_attempt_count, 0) AS tp_live_sell_attempt_count,
                       COALESCE(tp.tp_live_clob_sell_count, 0) AS tp_live_clob_sell_count,
+                      COALESCE(tp.tp_live_posted_sell_count, 0) AS tp_live_posted_sell_count,
+                      COALESCE(tp.tp_live_filled_sell_count, 0) AS tp_live_filled_sell_count,
+                      COALESCE(tp.tp_live_cancelled_sell_count, 0) AS tp_live_cancelled_sell_count,
+                      COALESCE(tp.tp_live_rejected_sell_count, 0) AS tp_live_rejected_sell_count,
                       COALESCE(tpe.tp_live_trigger_count, 0) AS tp_live_trigger_count,
                       tpr.last_tp_exit_reason AS last_tp_exit_reason
             FROM v2_positions p
@@ -1872,6 +1928,10 @@ async def trades(mode: str = "dry"):
             tp_filled_sell_count = int(pos["tp_filled_sell_count"] or 0)
             tp_live_sell_attempt_count = int(pos["tp_live_sell_attempt_count"] or 0)
             tp_live_clob_sell_count = int(pos["tp_live_clob_sell_count"] or 0)
+            tp_live_posted_sell_count = int(pos["tp_live_posted_sell_count"] or 0)
+            tp_live_filled_sell_count = int(pos["tp_live_filled_sell_count"] or 0)
+            tp_live_cancelled_sell_count = int(pos["tp_live_cancelled_sell_count"] or 0)
+            tp_live_rejected_sell_count = int(pos["tp_live_rejected_sell_count"] or 0)
             tp_live_trigger_count = int(pos["tp_live_trigger_count"] or 0)
             tp_status = _tp_dashboard_status(
                 mode=mode,
@@ -1880,6 +1940,10 @@ async def trades(mode: str = "dry"):
                 tp_sell_order_count=tp_sell_order_count,
                 tp_live_clob_sell_count=tp_live_clob_sell_count,
                 tp_live_trigger_count=tp_live_trigger_count,
+                tp_live_posted_sell_count=tp_live_posted_sell_count,
+                tp_live_filled_sell_count=tp_live_filled_sell_count,
+                tp_live_cancelled_sell_count=tp_live_cancelled_sell_count,
+                tp_live_rejected_sell_count=tp_live_rejected_sell_count,
             )
             all_trades.append(
                 {
@@ -1914,6 +1978,10 @@ async def trades(mode: str = "dry"):
                     "tp_filled_sell_count": tp_filled_sell_count,
                     "tp_live_sell_attempt_count": tp_live_sell_attempt_count,
                     "tp_live_clob_sell_count": tp_live_clob_sell_count,
+                    "tp_live_posted_sell_count": tp_live_posted_sell_count,
+                    "tp_live_filled_sell_count": tp_live_filled_sell_count,
+                    "tp_live_cancelled_sell_count": tp_live_cancelled_sell_count,
+                    "tp_live_rejected_sell_count": tp_live_rejected_sell_count,
                     "tp_live_trigger_count": tp_live_trigger_count,
                     "last_tp_exit_reason": pos["last_tp_exit_reason"],
                     "status": pos["status"],

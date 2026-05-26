@@ -31,6 +31,68 @@ def test_entry_strategy_labels_d0_xgb_running_max():
     assert _entry_strategy("xgb", None) == "xgb"
 
 
+def test_tp_dashboard_status_uses_explicit_priority_order():
+    base = {
+        "mode": "live",
+        "tp_activation": 3.0,
+        "tp_activated": 1,
+        "tp_sell_order_count": 0,
+        "tp_live_clob_sell_count": 0,
+        "tp_live_trigger_count": 1,
+    }
+
+    assert (
+        dashboard_v2_api._tp_dashboard_status(
+            **base,
+            tp_live_filled_sell_count=1,
+            tp_live_posted_sell_count=1,
+            tp_live_cancelled_sell_count=1,
+            tp_live_rejected_sell_count=1,
+        )
+        == "SELL_FILLED"
+    )
+    assert (
+        dashboard_v2_api._tp_dashboard_status(**base, tp_live_posted_sell_count=1) == "SELL_POSTED"
+    )
+    assert (
+        dashboard_v2_api._tp_dashboard_status(**base, tp_live_cancelled_sell_count=1)
+        == "SELL_CANCELLED"
+    )
+    assert (
+        dashboard_v2_api._tp_dashboard_status(**base, tp_live_rejected_sell_count=1)
+        == "SELL_REJECTED"
+    )
+    assert dashboard_v2_api._tp_dashboard_status(**base) == "TP_TRACKED"
+    assert (
+        dashboard_v2_api._tp_dashboard_status(
+            **{
+                **base,
+                "mode": "dry",
+                "tp_activated": 0,
+                "tp_sell_order_count": 1,
+                "tp_live_trigger_count": 0,
+            }
+        )
+        == "DRY_TP_FILLED"
+    )
+    assert (
+        dashboard_v2_api._tp_dashboard_status(
+            **{**base, "tp_activation": None, "tp_activated": 0, "tp_live_trigger_count": 0}
+        )
+        == "NOT_CONFIGURED"
+    )
+    assert (
+        dashboard_v2_api._tp_dashboard_status(**{**base, "mode": "dry", "tp_live_trigger_count": 0})
+        == "TP_TRIGGERED"
+    )
+    assert (
+        dashboard_v2_api._tp_dashboard_status(
+            **{**base, "mode": "dry", "tp_activated": 0, "tp_live_trigger_count": 0}
+        )
+        == "ARMED"
+    )
+
+
 def test_d0_xgb_metrics_endpoint_uses_default_live_24h():
     conn = MagicMock()
     payload = {"summary": {"mode": "live", "hours": 24}, "orders": []}
@@ -444,7 +506,7 @@ def test_trades_endpoint_separates_tp_strategy_from_sell_execution():
 
     trade = result["trades"][0]
     assert trade["exit_strategy"] == "d0_xgb_yes_lotto_fixed_tp"
-    assert trade["tp_status"] == "triggered_no_clob_sell"
+    assert trade["tp_status"] == "TP_TRACKED"
     assert trade["tp_trigger_price"] == 0.24
     assert trade["tp_peak_price"] == 0.45
     assert trade["tp_sell_order_count"] == 0
@@ -452,7 +514,7 @@ def test_trades_endpoint_separates_tp_strategy_from_sell_execution():
     assert trade["tp_live_clob_sell_count"] == 0
 
 
-def test_trades_endpoint_requires_live_clob_proof_for_sell_ordered():
+def test_trades_endpoint_separates_rejected_posted_and_cancelled_sell_states():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute(
@@ -573,10 +635,11 @@ def test_trades_endpoint_requires_live_clob_proof_for_sell_ordered():
         result = _run(dashboard_v2_api.trades(mode="live"))
 
     trade = result["trades"][0]
-    assert trade["tp_status"] == "triggered_no_clob_sell"
+    assert trade["tp_status"] == "SELL_REJECTED"
     assert trade["tp_sell_order_count"] == 2
     assert trade["tp_live_sell_attempt_count"] == 1
     assert trade["tp_live_clob_sell_count"] == 0
+    assert trade["tp_live_rejected_sell_count"] == 1
     assert trade["tp_live_trigger_count"] == 1
 
     conn.execute(
@@ -603,9 +666,41 @@ def test_trades_endpoint_requires_live_clob_proof_for_sell_ordered():
         result = _run(dashboard_v2_api.trades(mode="live"))
 
     trade = result["trades"][0]
-    assert trade["tp_status"] == "sell_ordered"
+    assert trade["tp_status"] == "SELL_POSTED"
     assert trade["tp_live_sell_attempt_count"] == 2
     assert trade["tp_live_clob_sell_count"] == 1
+    assert trade["tp_live_posted_sell_count"] == 1
+
+    conn.execute(
+        """INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, simulated_fill_price,
+            reject_reason, execution_algo, order_action, exit_reason,
+            source_position_id, clob_order_id, order_hash
+        ) VALUES (
+            5, '2099-01-01T10:05:00+00:00', 'Toronto', '2099-01-01',
+            '15°C', 'YES', 0.22, 3.30, 15, 0.0, 'xgb', 'cancelled', 'live',
+            0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
+            'tp_fixed_harvest', 10, '0xcancelled', NULL
+        )"""
+    )
+    conn.execute("UPDATE v2_orders SET status = 'rejected' WHERE id = 4")
+    conn.commit()
+
+    with (
+        patch("dashboard_v2_api._get_db", return_value=_NoCloseConn(conn)),
+        patch("dashboard_v2_api._get_redis") as redis_factory,
+    ):
+        redis_factory.return_value.hgetall.return_value = {}
+        redis_factory.return_value.close.return_value = None
+        result = _run(dashboard_v2_api.trades(mode="live"))
+
+    trade = result["trades"][0]
+    assert trade["tp_status"] == "SELL_CANCELLED"
+    assert trade["tp_live_sell_attempt_count"] == 3
+    assert trade["tp_live_clob_sell_count"] == 1
+    assert trade["tp_live_cancelled_sell_count"] == 1
+    assert trade["tp_live_rejected_sell_count"] == 2
 
 
 def test_positions_endpoint_surfaces_triggered_tp_without_sell_order():
@@ -672,13 +767,13 @@ def test_positions_endpoint_surfaces_triggered_tp_without_sell_order():
 
     position = result["positions"][0]
     assert position["exit_strategy"] == "d0_xgb_yes_lotto_fixed_tp"
-    assert position["tp_status"] == "triggered_no_clob_sell"
+    assert position["tp_status"] == "TP_TRACKED"
     assert position["tp_sell_order_count"] == 0
     assert position["tp_filled_sell_count"] == 0
     assert position["tp_live_clob_sell_count"] == 0
 
 
-def test_positions_api_marks_triggered_no_clob_sell_until_live_sell_has_clob():
+def test_positions_api_reports_tracked_rejected_and_posted_tp_sell_states():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.execute(
@@ -786,7 +881,7 @@ def test_positions_api_marks_triggered_no_clob_sell_until_live_sell_has_clob():
         result = _run(dashboard_v2_api.positions(mode="live"))
 
     row = result["positions"][0]
-    assert row["tp_status"] == "triggered_no_clob_sell"
+    assert row["tp_status"] == "TP_TRACKED"
     assert row["tp_sell_order_count"] == 1
     assert row["tp_live_sell_attempt_count"] == 0
     assert row["tp_live_clob_sell_count"] == 0
@@ -816,9 +911,10 @@ def test_positions_api_marks_triggered_no_clob_sell_until_live_sell_has_clob():
         result = _run(dashboard_v2_api.positions(mode="live"))
 
     row = result["positions"][0]
-    assert row["tp_status"] == "triggered_no_clob_sell"
+    assert row["tp_status"] == "SELL_REJECTED"
     assert row["tp_live_sell_attempt_count"] == 1
     assert row["tp_live_clob_sell_count"] == 0
+    assert row["tp_live_rejected_sell_count"] == 1
 
     conn.execute(
         """INSERT INTO v2_orders (
@@ -844,9 +940,10 @@ def test_positions_api_marks_triggered_no_clob_sell_until_live_sell_has_clob():
         result = _run(dashboard_v2_api.positions(mode="live"))
 
     row = result["positions"][0]
-    assert row["tp_status"] == "sell_ordered"
+    assert row["tp_status"] == "SELL_POSTED"
     assert row["tp_live_sell_attempt_count"] == 2
     assert row["tp_live_clob_sell_count"] == 1
+    assert row["tp_live_posted_sell_count"] == 1
 
 
 def test_orders_endpoint_exposes_exit_order_metadata():
