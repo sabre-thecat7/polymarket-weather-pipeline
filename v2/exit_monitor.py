@@ -135,7 +135,7 @@ def _query_open_yes_live_positions() -> list:
         conn = get_conn("trading")
         return conn.execute(
             """SELECT id, city, market_date, bucket, side, entry_price,
-                      tp_activation, tp_pullback, tp_take_pct, trail_peak,
+                      shares, tp_activation, tp_pullback, tp_take_pct, trail_peak,
                       tp_activated, status, mode, exit_strategy, clob_token_id
                FROM v2_positions
                WHERE status='open' AND mode='live' AND side='YES'
@@ -155,15 +155,16 @@ def _row_to_position_dict(row) -> dict:
         "bucket": row[3],
         "side": row[4],
         "entry_price": row[5],
-        "tp_activation": row[6],
-        "tp_pullback": row[7],
-        "tp_take_pct": row[8],
-        "trail_peak": row[9],
-        "tp_activated": row[10],
-        "status": row[11],
-        "mode": row[12],
-        "exit_strategy": row[13],
-        "clob_token_id": row[14],
+        "shares": row[6],
+        "tp_activation": row[7],
+        "tp_pullback": row[8],
+        "tp_take_pct": row[9],
+        "trail_peak": row[10],
+        "tp_activated": row[11],
+        "status": row[12],
+        "mode": row[13],
+        "exit_strategy": row[14],
+        "clob_token_id": row[15],
     }
 
 
@@ -334,10 +335,10 @@ async def _snapshot_fallback_sweep_impl(
 
 
 def _fallback_fixed_tp_triggered(pos: dict, snapshot_price: float) -> bool:
-    """Return whether a fixed-TP position is already triggered by snapshot price."""
-    from v2.tp_policy import TP_EXIT_STYLE_FIXED, tp_exit_style_for_segment
+    """Return whether an activation-harvest position is already triggered by snapshot price."""
+    from v2.tp_policy import is_activation_harvest_segment
 
-    if tp_exit_style_for_segment(pos.get("exit_strategy")) != TP_EXIT_STYLE_FIXED:
+    if not is_activation_harvest_segment(pos.get("exit_strategy")):
         return False
     if int(pos.get("tp_activated") or 0) != 1:
         return False
@@ -452,12 +453,16 @@ async def _maybe_submit_fallback_fixed_tp_exit(
     get_executable_exit_price,
     submit_exit_order,
 ) -> tuple[str, int | None]:
-    """Submit fixed-TP SELL from fallback after executable bid confirms trigger.
+    """Submit activation-harvest TP SELL from fallback using maker-first pricing.
 
     Returns:
       ("order", order_id), ("blocked", None), or ("skip", None).
     """
-    from v2.tp_policy import TP_EXIT_STYLE_FIXED, tp_exit_style_for_segment
+    from v2.tp_policy import (
+        TP_BLOCKED_MIN_SHARES,
+        is_activation_harvest_segment,
+        maker_first_tp_price,
+    )
 
     def record_event(
         *,
@@ -486,78 +491,68 @@ async def _maybe_submit_fallback_fixed_tp_exit(
 
     if get_executable_exit_price is None or submit_exit_order is None:
         return "skip", None
-    if tp_exit_style_for_segment(pos.get("exit_strategy")) != TP_EXIT_STYLE_FIXED:
-        return "skip", None
-
-    trigger_price = float(pos["entry_price"]) * float(pos["tp_activation"])
-    if float(snapshot_price) < trigger_price:
+    if not is_activation_harvest_segment(pos.get("exit_strategy")):
         return "skip", None
 
     quote = await get_executable_exit_price(pos)
-    executable_price = None
-    reason = "no_executable_quote"
+    reason = "missing_bid"
     if isinstance(quote, dict):
-        executable_price = quote.get("price")
         reason = quote.get("reason") or reason
-    elif quote is not None:
-        executable_price = quote
 
-    try:
-        executable_price = float(executable_price)
-    except (TypeError, ValueError):
-        executable_price = None
-
-    if executable_price is None or executable_price <= 0:
+    exit_price, price_reason = maker_first_tp_price(
+        pos.get("entry_price"),
+        pos.get("tp_activation"),
+        snapshot_price,
+    )
+    if exit_price is None:
         record_event(
             event_type="exit_attempt",
             current_price=0.0,
             order_id=None,
-            order_status="attempting",
+            order_status=f"attempting:maker_first:{reason}",
         )
         record_event(
             event_type="exit_blocked",
             current_price=0.0,
             order_id=None,
-            order_status=f"blocked:{reason}",
+            order_status=price_reason or "blocked:missing_price",
         )
         return "blocked", None
+
+    if float(snapshot_price) < exit_price:
+        return "skip", None
 
     record_event(
         event_type="exit_attempt",
-        current_price=executable_price,
+        current_price=exit_price,
         order_id=None,
-        order_status="attempting",
+        order_status=f"attempting:maker_first:{reason}",
     )
-
-    if executable_price + 1e-9 < trigger_price:
-        record_event(
-            event_type="exit_blocked",
-            current_price=executable_price,
-            order_id=None,
-            order_status="blocked:executable_below_trigger",
-        )
-        return "blocked", None
 
     maybe_order = submit_exit_order(
         pos,
-        exit_price=executable_price,
+        exit_price=exit_price,
         take_pct=float(pos["tp_take_pct"]),
         exit_reason="tp_fixed_harvest",
     )
     order = await maybe_order if inspect.isawaitable(maybe_order) else maybe_order
     if not order:
+        pos_shares = float(pos.get("shares") or 0.0)
+        blocked_reason = (
+            TP_BLOCKED_MIN_SHARES if pos_shares < 5.0 else "blocked:submit_returned_none"
+        )
         record_event(
             event_type="exit_blocked",
-            current_price=executable_price,
+            current_price=exit_price,
             order_id=None,
-            order_status="blocked:submit_returned_none",
+            order_status=blocked_reason,
         )
         return "blocked", None
 
     order_id = order.get("id")
     record_event(
         event_type="exit_order",
-        current_price=executable_price,
+        current_price=exit_price,
         order_id=order_id,
         order_status=order.get("status"),
     )

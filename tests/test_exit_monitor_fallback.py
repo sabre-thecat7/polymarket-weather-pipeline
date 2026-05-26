@@ -484,7 +484,7 @@ class TestSweepActivation:
         assert submitted == [
             {
                 "position_id": pos_id,
-                "exit_price": 0.25,
+                "exit_price": 0.24,
                 "take_pct": 0.75,
                 "exit_reason": "tp_fixed_harvest",
             }
@@ -526,7 +526,7 @@ class TestSweepActivation:
             }
 
         async def fake_submit_exit_order(position, *, exit_price, take_pct, exit_reason):
-            submitted.append(position["id"])
+            submitted.append((position["id"], exit_price, take_pct, exit_reason))
             return {"id": 9001, "status": "new"}
 
         with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
@@ -540,19 +540,19 @@ class TestSweepActivation:
 
         assert result["activated"] == 1
         assert result["exit_attempts"] == 1
-        assert result["exit_orders"] == 0
-        assert result["exit_blocked"] == 1
-        assert submitted == []
+        assert result["exit_orders"] == 1
+        assert result["exit_blocked"] == 0
+        assert submitted == [(pos_id, 0.24, 0.75, "tp_fixed_harvest")]
 
-        blocked = fallback_db._conn.execute(
+        events = fallback_db._conn.execute(
             "SELECT event_type, order_status, exit_reason, current_price "
-            "FROM v2_tp_events WHERE position_id=? AND event_type='exit_blocked'",
+            "FROM v2_tp_events WHERE position_id=? ORDER BY id",
             (pos_id,),
-        ).fetchone()
-        assert blocked[0] == "exit_blocked"
-        assert blocked[1] == "blocked:executable_below_trigger"
-        assert blocked[2] == "tp_fixed_harvest"
-        assert abs(blocked[3] - 0.18) < 1e-9
+        ).fetchall()
+        assert [row[0] for row in events] == ["activation", "exit_attempt", "exit_order"]
+        assert events[-1][1] == "new"
+        assert events[-1][2] == "tp_fixed_harvest"
+        assert abs(events[-1][3] - 0.24) < 1e-9
 
     @pytest.mark.asyncio
     async def test_sweep_retries_fixed_tp_exit_after_previous_no_state_change(self, fallback_db):
@@ -601,7 +601,7 @@ class TestSweepActivation:
         assert submitted == [
             {
                 "position_id": pos_id,
-                "exit_price": 0.25,
+                "exit_price": 0.24,
                 "take_pct": 0.75,
                 "exit_reason": "tp_fixed_harvest",
             }
@@ -617,7 +617,7 @@ class TestSweepActivation:
         assert events[-1][2] == "new"
 
     @pytest.mark.asyncio
-    async def test_sweep_records_attempt_when_executable_quote_missing(self, fallback_db):
+    async def test_sweep_posts_maker_fixed_tp_exit_when_executable_quote_missing(self, fallback_db):
         from v2.exit_monitor import _snapshot_fallback_sweep_impl
 
         pos_id = _seed_position(
@@ -628,6 +628,7 @@ class TestSweepActivation:
             entry_price=0.08,
             exit_strategy="d0_xgb_yes_lotto_fixed_tp",
         )
+        submitted = []
 
         async def fake_get_snapshot(city, market_date, bucket):
             return 0.26
@@ -636,7 +637,8 @@ class TestSweepActivation:
             return {"price": None, "source": "mock_book", "reason": "missing_bid"}
 
         async def fake_submit_exit_order(position, *, exit_price, take_pct, exit_reason):
-            raise AssertionError("missing executable quote must not submit")
+            submitted.append((position["id"], exit_price, take_pct, exit_reason))
+            return {"id": 9003, "status": "new"}
 
         with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
             result = await _snapshot_fallback_sweep_impl(
@@ -648,14 +650,46 @@ class TestSweepActivation:
             )
 
         assert result["exit_attempts"] == 1
-        assert result["exit_orders"] == 0
-        assert result["exit_blocked"] == 1
-        events = fallback_db._conn.execute(
-            "SELECT event_type, order_status FROM v2_tp_events WHERE position_id=? ORDER BY id",
-            (pos_id,),
-        ).fetchall()
-        assert [row[0] for row in events] == ["activation", "exit_attempt", "exit_blocked"]
-        assert events[-1][1] == "blocked:missing_bid"
+        assert result["exit_orders"] == 1
+        assert result["exit_blocked"] == 0
+        assert submitted == [(pos_id, 0.24, 0.75, "tp_fixed_harvest")]
+
+    @pytest.mark.asyncio
+    async def test_sweep_posts_maker_exit_for_enabled_yes_edge_activation(self, fallback_db):
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        pos_id = _seed_position(
+            fallback_db,
+            tp_activation=2.0,
+            tp_activated=0,
+            trail_peak=0.10,
+            entry_price=0.10,
+            exit_strategy="yes_edge_5_plus",
+        )
+        submitted = []
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return 0.97
+
+        async def fake_get_executable_exit_price(position):
+            return {"price": None, "source": "mock_book", "reason": "missing_bid"}
+
+        async def fake_submit_exit_order(position, *, exit_price, take_pct, exit_reason):
+            submitted.append((position["id"], exit_price, take_pct, exit_reason))
+            return {"id": 9004, "status": "new"}
+
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts={"TOK_TORONTO_19C": 0.0},
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+                get_executable_exit_price=fake_get_executable_exit_price,
+                submit_exit_order=fake_submit_exit_order,
+            )
+
+        assert result["activated"] == 1
+        assert result["exit_orders"] == 1
+        assert submitted == [(pos_id, 0.20, 0.75, "tp_fixed_harvest")]
 
     @pytest.mark.asyncio
     async def test_sweep_skips_no_side(self, fallback_db):

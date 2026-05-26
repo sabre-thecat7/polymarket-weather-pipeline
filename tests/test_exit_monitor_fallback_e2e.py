@@ -175,7 +175,7 @@ async def test_fallback_fixed_tp_submits_tracked_sell_order(trading_db):
         )
 
     assert result["exit_orders"] == 1
-    assert submitted == [(1, 0.25, 0.75, "tp_fixed_harvest")]
+    assert submitted == [(1, 0.24, 0.75, "tp_fixed_harvest")]
 
     rows = trading_db._conn.execute(
         "SELECT event_type, order_id, exit_reason FROM v2_tp_events ORDER BY id"
