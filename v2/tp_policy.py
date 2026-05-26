@@ -59,7 +59,7 @@ def compute_tp_exit_shares(
         or minimum <= 0
     ):
         return None, TP_BLOCKED_MIN_SHARES
-    if shares < minimum:
+    if shares + 1e-9 < minimum:
         return None, TP_BLOCKED_MIN_SHARES
 
     desired = shares * take
