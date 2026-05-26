@@ -5248,6 +5248,88 @@ class TestTrackedExitOrders:
         mock_place.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_submit_position_exit_invalid_shares_does_not_raise(self, caplog):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        caplog.set_level("ERROR", logger="v2.oms")
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=MagicMock())
+
+        position = {
+            "id": 883,
+            "city": "Ankara",
+            "market_date": "2099-01-01",
+            "bucket": "19°C",
+            "side": "NO",
+            "shares": "bad",
+            "clob_token_id": "token-883",
+        }
+
+        with (
+            patch.object(oms, "_get_active_exit_order", return_value=None),
+            patch.object(oms, "_insert_order") as mock_insert,
+            patch.object(oms, "_place_live_exit_order", new_callable=AsyncMock) as mock_place,
+        ):
+            result = await oms.submit_position_exit(
+                position,
+                exit_price=0.83,
+                take_pct=0.75,
+                exit_reason="tp_fixed_harvest",
+            )
+
+        assert result is None
+        assert "SELL rejected" in caplog.text
+        mock_insert.assert_not_called()
+        mock_place.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_submit_position_exit_zero_take_pct_does_not_raise(self, caplog):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        caplog.set_level("ERROR", logger="v2.oms")
+        mock_conn = MagicMock()
+        mock_conn.execute.return_value.fetchone.return_value = None
+
+        with patch("v2.oms.get_conn", return_value=mock_conn):
+            with patch("v2.runtime_state.get_conn", return_value=mock_conn):
+                oms = OMS(mode="live", exchange=MagicMock())
+
+        position = {
+            "id": 884,
+            "city": "Ankara",
+            "market_date": "2099-01-01",
+            "bucket": "19°C",
+            "side": "NO",
+            "shares": 10.0,
+            "clob_token_id": "token-884",
+        }
+
+        with (
+            patch.object(oms, "_get_active_exit_order", return_value=None),
+            patch.object(oms, "_insert_order") as mock_insert,
+            patch.object(oms, "_place_live_exit_order", new_callable=AsyncMock) as mock_place,
+        ):
+            result = await oms.submit_position_exit(
+                position,
+                exit_price=0.83,
+                take_pct=0.0,
+                exit_reason="tp_fixed_harvest",
+            )
+
+        assert result is None
+        assert "SELL rejected" in caplog.text
+        mock_insert.assert_not_called()
+        mock_place.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_submit_position_exit_waits_for_live_post_when_requested(self):
         from unittest.mock import AsyncMock, MagicMock, patch
 

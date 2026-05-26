@@ -2067,11 +2067,42 @@ class OMS:
             return None
 
         rounded_price = round_to_tick(exit_price)
-        position_shares = position.get("shares", 0.0)
+        raw_position_shares = position.get("shares", 0.0)
+        raw_take_pct = take_pct
+        try:
+            position_shares = float(raw_position_shares or 0.0)
+        except (TypeError, ValueError):
+            position_shares = 0.0
+        if not math.isfinite(position_shares):
+            position_shares = 0.0
+        try:
+            parsed_take_pct = float(raw_take_pct)
+        except (TypeError, ValueError):
+            parsed_take_pct = 0.0
+        if not math.isfinite(parsed_take_pct):
+            parsed_take_pct = 0.0
+
+        raw_shares_to_sell = position_shares * parsed_take_pct
+        if rounded_price <= 0 or raw_shares_to_sell <= 0:
+            log.error(
+                "SELL rejected: position %d %s %s %s — rounded_price=%.4f shares_to_sell=%.2f"
+                " (raw exit_price=%.4f shares=%.2f take_pct=%.2f)",
+                position_id,
+                position.get("city", ""),
+                position.get("bucket", ""),
+                position.get("side", ""),
+                rounded_price,
+                raw_shares_to_sell,
+                exit_price,
+                position_shares,
+                parsed_take_pct,
+            )
+            return None
+
         min_order_shares = self._resolve_min_order_shares({})
         shares_to_sell, block_reason = compute_tp_exit_shares(
             position_shares=position_shares,
-            take_pct=take_pct,
+            take_pct=parsed_take_pct,
             min_order_shares=min_order_shares,
         )
         if block_reason == TP_BLOCKED_MIN_SHARES:
@@ -2080,7 +2111,7 @@ class OMS:
                 position.get("city", ""),
                 position.get("bucket", ""),
                 position.get("side", ""),
-                float(position.get("shares", 0.0) or 0.0),
+                position_shares,
                 min_order_shares,
             )
             return None
@@ -2095,8 +2126,8 @@ class OMS:
                 rounded_price,
                 shares_to_sell or 0.0,
                 exit_price,
-                float(position.get("shares", 0.0) or 0.0),
-                float(take_pct),
+                position_shares,
+                parsed_take_pct,
             )
             return None
 
