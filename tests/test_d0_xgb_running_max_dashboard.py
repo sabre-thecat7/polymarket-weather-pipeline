@@ -1040,8 +1040,10 @@ def test_static_dashboard_knows_d0_xgb_strategy():
 def test_dashboard_distinguishes_live_tp_clob_proof_from_triggered_no_sell():
     text = Path("static/dashboard.html").read_text()
 
-    assert "SELL ORDERED" in text
-    assert "TRIGGERED NO CLOB SELL" in text
+    assert "SELL POSTED" in text
+    assert "TP TRACKED" in text
+    assert "SELL CANCELLED" in text
+    assert "SELL REJECTED" in text
     assert "DRY TP" in text
 
 
