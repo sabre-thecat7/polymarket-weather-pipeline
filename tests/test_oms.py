@@ -66,6 +66,40 @@ async def test_get_executable_exit_price_blocks_missing_bid(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_get_executable_exit_price_falls_back_to_bbo_price_when_depth_missing(
+    monkeypatch,
+):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    class FakeRedis:
+        async def hgetall(self, key):
+            assert key == v2cfg.KEY_PRICES.format(token_id="TOK_YES")
+            return {
+                "best_bid": "0.62",
+                "best_ask": "0.65",
+                "ts": "2026-05-26T05:48:57.317275+00:00",
+            }
+
+    oms = OMS(exchange=None, mode="live", redis=FakeRedis())
+
+    async def fake_depth(token_id):
+        assert token_id == "TOK_YES"
+        return {"bid": 0.0, "ask": 0.0, "bid_depth": 0, "ask_depth": 0}
+
+    monkeypatch.setattr(oms, "_read_book_depth", fake_depth)
+    quote = await oms.get_executable_exit_price(
+        {"id": 1, "clob_token_id": "TOK_YES", "side": "YES"}
+    )
+
+    assert quote == {
+        "price": 0.62,
+        "source": "redis_bbo",
+        "reason": None,
+    }
+
+
+@pytest.mark.asyncio
 async def test_d0_xgb_source_metadata_blocks_stale_recorded_market_local_date(monkeypatch):
     from datetime import datetime, timedelta, timezone
     from zoneinfo import ZoneInfo

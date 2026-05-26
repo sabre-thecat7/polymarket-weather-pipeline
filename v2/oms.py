@@ -1218,6 +1218,25 @@ class OMS:
             log.debug("Failed to read depth for %s — using 0", token_id)
             return {"ask_depth": 0, "bid_depth": 0, "bid": 0, "ask": 0}
 
+    async def _read_bbo_price(self, token_id: str) -> dict:
+        """Read token BBO from Redis price cache for exit pricing."""
+        if not self.redis or not token_id:
+            return {"bid": 0, "ask": 0, "ts": None}
+
+        try:
+            price_key = v2cfg.KEY_PRICES.format(token_id=token_id)
+            data = await self.redis.hgetall(price_key)
+            if not data:
+                return {"bid": 0, "ask": 0, "ts": None}
+            return {
+                "bid": float(data.get("best_bid", data.get("bid", 0)) or 0),
+                "ask": float(data.get("best_ask", data.get("ask", 0)) or 0),
+                "ts": data.get("ts"),
+            }
+        except Exception:
+            log.debug("Failed to read BBO price for %s — using 0", token_id)
+            return {"bid": 0, "ask": 0, "ts": None}
+
     async def get_executable_exit_price(self, position: dict) -> dict:
         """Return executable bid for selling a position's side token.
 
@@ -1235,10 +1254,20 @@ class OMS:
         except (TypeError, ValueError):
             bid = 0.0
 
-        if bid <= 0:
+        if bid > 0:
+            return {"price": bid, "source": "redis_depth", "reason": None}
+
+        bbo = await self._read_bbo_price(str(token_id))
+        bbo_bid_raw = bbo.get("bid")
+        try:
+            bbo_bid = float(bbo_bid_raw)
+        except (TypeError, ValueError):
+            bbo_bid = 0.0
+
+        if bbo_bid <= 0:
             return {"price": None, "source": "redis_depth", "reason": "missing_bid"}
 
-        return {"price": bid, "source": "redis_depth", "reason": None}
+        return {"price": bbo_bid, "source": "redis_bbo", "reason": None}
 
     def _is_duplicate(self, signal: dict) -> bool:
         """Check if we already have an active order on this city+date+bucket+side.
