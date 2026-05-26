@@ -692,6 +692,52 @@ class TestSweepActivation:
         assert submitted == [(pos_id, 0.20, 0.75, "tp_fixed_harvest")]
 
     @pytest.mark.asyncio
+    async def test_sweep_blocks_maker_exit_when_token_id_missing(self, fallback_db):
+        from v2.exit_monitor import _snapshot_fallback_sweep_impl
+
+        pos_id = _seed_position(
+            fallback_db,
+            tp_activation=3.0,
+            tp_activated=0,
+            trail_peak=0.08,
+            entry_price=0.08,
+            exit_strategy="d0_xgb_yes_lotto_fixed_tp",
+            clob_token_id=None,
+        )
+        submitted = []
+
+        async def fake_get_snapshot(city, market_date, bucket):
+            return 0.26
+
+        async def fake_get_executable_exit_price(position):
+            return {"price": None, "source": "mock_book", "reason": "missing_token_id"}
+
+        async def fake_submit_exit_order(position, *, exit_price, take_pct, exit_reason):
+            submitted.append((position["id"], exit_price, take_pct, exit_reason))
+            return {"id": 9005, "status": "new"}
+
+        with patch("v2.exit_monitor.get_conn", return_value=fallback_db):
+            result = await _snapshot_fallback_sweep_impl(
+                last_rt_ts={None: 0.0},
+                now_monotonic=1000.0,
+                get_snapshot_price=fake_get_snapshot,
+                get_executable_exit_price=fake_get_executable_exit_price,
+                submit_exit_order=fake_submit_exit_order,
+            )
+
+        assert result["exit_attempts"] == 1
+        assert result["exit_orders"] == 0
+        assert result["exit_blocked"] == 1
+        assert submitted == []
+
+        events = fallback_db._conn.execute(
+            "SELECT event_type, order_status FROM v2_tp_events WHERE position_id=? ORDER BY id",
+            (pos_id,),
+        ).fetchall()
+        assert [row[0] for row in events] == ["activation", "exit_attempt", "exit_blocked"]
+        assert events[-1][1] == "blocked:missing_token_id"
+
+    @pytest.mark.asyncio
     async def test_sweep_skips_no_side(self, fallback_db):
         from v2.exit_monitor import _snapshot_fallback_sweep_impl
 

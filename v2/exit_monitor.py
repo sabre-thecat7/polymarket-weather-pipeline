@@ -529,6 +529,15 @@ async def _maybe_submit_fallback_fixed_tp_exit(
         order_status=f"attempting:maker_first:{reason}",
     )
 
+    if reason == "missing_token_id" or not str(pos.get("clob_token_id") or "").strip():
+        record_event(
+            event_type="exit_blocked",
+            current_price=exit_price,
+            order_id=None,
+            order_status="blocked:missing_token_id",
+        )
+        return "blocked", None
+
     maybe_order = submit_exit_order(
         pos,
         exit_price=exit_price,
