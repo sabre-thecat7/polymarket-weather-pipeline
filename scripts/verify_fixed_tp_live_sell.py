@@ -155,17 +155,20 @@ async def verify_fixed_tp_live_sell(
         result["order"] = order
         if order is None:
             result["ok"] = False
+            result["status"] = "sell_not_proven"
             result["reason"] = "submit_position_exit_returned_none"
             return result
 
         has_clob_identity = bool(order.get("clob_order_id") or order.get("order_hash"))
-        status = str(order.get("status") or "").lower()
-        if has_clob_identity and status in {"sent", "acked", "partial", "filled"}:
+        is_live_sell = order.get("mode") == "live" and order.get("order_action") == "SELL"
+        if execute and is_live_sell and has_clob_identity:
             result["ok"] = True
-            result["reason"] = "live_sell_clob_posted"
+            result["status"] = "sell_posted"
+            result["reason"] = "sell_posted"
         else:
             result["ok"] = False
-            result["reason"] = "live_sell_missing_clob_identity"
+            result["status"] = "sell_not_proven"
+            result["reason"] = "sell_not_proven"
         return result
     finally:
         if created_redis is not None:
