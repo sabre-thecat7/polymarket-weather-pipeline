@@ -178,6 +178,99 @@ async def test_execute_requires_live_sell_fields_after_submit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_execute_rejects_hash_only_rejected_order(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(
+        order={
+            "id": 9001,
+            "status": "rejected",
+            "shares": 5.0,
+            "order_action": "SELL",
+            "mode": "live",
+            "order_hash": "0xhash",
+        }
+    )
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "sell_not_proven"
+    assert result["reason"] == "sell_not_proven"
+    assert result["order"]["status"] == "rejected"
+    assert result["order"]["order_hash"] == "0xhash"
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_hash_only_sent_order(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(
+        order={
+            "id": 9001,
+            "status": "sent",
+            "shares": 5.0,
+            "order_action": "SELL",
+            "mode": "live",
+            "order_hash": "0xhash",
+        }
+    )
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "sell_not_proven"
+    assert result["reason"] == "sell_not_proven"
+    assert result["order"]["status"] == "sent"
+    assert result["order"]["order_hash"] == "0xhash"
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_cancelled_order_with_clob_id(monkeypatch):
+    monkeypatch.setattr(
+        verifier,
+        "load_one_open_live_fixed_tp_position",
+        lambda position_id=None: _position(shares=12.0),
+    )
+    oms = FakeOMS(
+        order={
+            "id": 9001,
+            "status": "cancelled",
+            "shares": 5.0,
+            "order_action": "SELL",
+            "mode": "live",
+            "clob_order_id": "0xorder",
+        }
+    )
+
+    result = await verifier.verify_fixed_tp_live_sell(
+        execute=True,
+        confirm=verifier.CONFIRM_TOKEN,
+        oms=oms,
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == "sell_not_proven"
+    assert result["reason"] == "sell_not_proven"
+    assert result["order"]["status"] == "cancelled"
+    assert result["order"]["clob_order_id"] == "0xorder"
+
+
+@pytest.mark.asyncio
 async def test_execute_accepts_acked_live_clob_sell(monkeypatch):
     monkeypatch.setattr(
         verifier,

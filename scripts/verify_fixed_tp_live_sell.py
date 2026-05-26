@@ -159,9 +159,12 @@ async def verify_fixed_tp_live_sell(
             result["reason"] = "submit_position_exit_returned_none"
             return result
 
-        has_clob_identity = bool(order.get("clob_order_id") or order.get("order_hash"))
+        has_clob_identity = bool(order.get("clob_order_id"))
         is_live_sell = order.get("mode") == "live" and order.get("order_action") == "SELL"
-        if execute and is_live_sell and has_clob_identity:
+        posted_statuses = {"acked", "partial", "filled", "closed"}
+        order_status = str(order.get("status") or "").lower()
+        is_posted_status = order_status in posted_statuses
+        if execute and is_live_sell and has_clob_identity and is_posted_status:
             result["ok"] = True
             result["status"] = "sell_posted"
             result["reason"] = "sell_posted"
