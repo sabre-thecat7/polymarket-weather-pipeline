@@ -16,7 +16,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from db_router import get_conn  # noqa: E402
 from v2 import config as v2cfg  # noqa: E402
-from wallet_analytics.strategy_layer import CandidateKey, WalletStrategyStore  # noqa: E402
+from wallet_analytics.patterns import edge_bucket, price_band  # noqa: E402
+from wallet_analytics.strategy_layer import (  # noqa: E402
+    CandidateKey,
+    WalletStrategyStore,
+    wallet_pattern_store_status,
+)
 
 TERMINAL_STATUSES = frozenset({"closed", "resolved", "settled"})
 
@@ -171,10 +176,15 @@ def _empty_report(
         "schema_warnings": schema_warnings or [],
         "summary": _summary([]),
         "by_wallet_pattern": [],
+        "by_wallet_pattern_source": [],
+        "by_current_wallet_pattern": [],
         "by_side": [],
         "by_city": [],
         "by_city_worst": [],
         "by_source": [],
+        "by_price_band": [],
+        "by_edge_bucket": [],
+        "wallet_pattern_store_status": "unknown",
     }
 
 
@@ -252,7 +262,10 @@ def _load_rows(
             {_select_expr(order_columns, "o", "observed_max_source")},
             {_select_expr(order_columns, "o", "observed_max_age_min")},
             {_select_expr(order_columns, "o", "local_hour")},
-            {_select_expr(order_columns, "o", "hours_to_peak")}
+            {_select_expr(order_columns, "o", "hours_to_peak")},
+            {_select_expr(order_columns, "o", "wallet_pattern_label")},
+            {_select_expr(order_columns, "o", "wallet_pattern_sample_count")},
+            {_select_expr(order_columns, "o", "wallet_pattern_pf")}
         FROM v2_positions p
         JOIN v2_orders o ON o.id = p.order_id
         WHERE {" AND ".join(where)}
@@ -270,14 +283,29 @@ def _classify_rows(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None
         row["side"] = side
         source = str(row.get("observed_max_source") or "unknown").strip() or "unknown"
         row["observed_max_source"] = source
+        entry_price = _safe_float(row.get("order_price")) or _safe_float(row.get("entry_price"))
+        row["price_band"] = price_band(entry_price)
+        row["edge_bucket"] = edge_bucket(_safe_float(row.get("edge")))
+        signal_time_label = row.get("wallet_pattern_label")
+        if signal_time_label:
+            row["wallet_pattern_source"] = "signal_time"
+            row["wallet_pattern_sample_count"] = (
+                _safe_int(row.get("wallet_pattern_sample_count")) or 0
+            )
+            row["wallet_pattern_pf"] = _safe_float(row.get("wallet_pattern_pf"))
+        else:
+            row["wallet_pattern_label"] = "wallet_pattern_unknown"
+            row["wallet_pattern_sample_count"] = 0
+            row["wallet_pattern_pf"] = None
+            row["wallet_pattern_source"] = "missing_signal_time"
+
         try:
             decision = store.classify(
                 CandidateKey(
                     city=str(row.get("city") or "unknown"),
                     side=side,
                     bucket=str(row.get("bucket") or "unknown"),
-                    price=_safe_float(row.get("order_price"))
-                    or _safe_float(row.get("entry_price")),
+                    price=entry_price,
                     edge=_safe_float(row.get("edge")),
                     lead_hours=_safe_int(row.get("lead_hours")),
                     local_hour=_safe_int(row.get("local_hour")),
@@ -287,14 +315,14 @@ def _classify_rows(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None
                 )
             )
         except sqlite3.Error:
-            row["wallet_pattern_label"] = "wallet_pattern_unknown"
-            row["wallet_pattern_sample_count"] = 0
-            row["wallet_pattern_pf"] = None
+            row["current_wallet_pattern_label"] = "wallet_pattern_unknown"
+            row["current_wallet_pattern_source"] = "store_unavailable"
             continue
 
-        row["wallet_pattern_label"] = decision.label
-        row["wallet_pattern_sample_count"] = decision.sample_count
-        row["wallet_pattern_pf"] = decision.historical_pf
+        row["current_wallet_pattern_label"] = decision.label
+        row["current_wallet_pattern_sample_count"] = decision.sample_count
+        row["current_wallet_pattern_pf"] = decision.historical_pf
+        row["current_wallet_pattern_source"] = "current_aggregate"
 
 
 def build_report_from_conn(
@@ -310,13 +338,21 @@ def build_report_from_conn(
     try:
         cutoff = current_time - timedelta(hours=hours)
         rows, schema_warnings = _load_rows(conn, mode=mode, cutoff=cutoff)
+        store_status = wallet_pattern_store_status(conn)
+        if store_status != "ready":
+            schema_warnings = [
+                *schema_warnings,
+                f"wallet_pattern_results store is {store_status}; rows without signal-time labels are current-aggregate/unknown only",
+            ]
         if not rows:
-            return _empty_report(
+            empty = _empty_report(
                 current_time=current_time,
                 mode=mode,
                 hours=hours,
                 schema_warnings=schema_warnings,
             )
+            empty["wallet_pattern_store_status"] = store_status
+            return empty
 
         _classify_rows(conn, rows)
         by_city = _group(rows, "city")
@@ -325,8 +361,11 @@ def build_report_from_conn(
             "mode": mode,
             "hours": hours,
             "schema_warnings": schema_warnings,
+            "wallet_pattern_store_status": store_status,
             "summary": _summary(rows),
             "by_wallet_pattern": _group(rows, "wallet_pattern_label"),
+            "by_wallet_pattern_source": _group(rows, "wallet_pattern_source"),
+            "by_current_wallet_pattern": _group(rows, "current_wallet_pattern_label"),
             "by_side": _group(rows, "side"),
             "by_city": by_city[:25],
             "by_city_worst": sorted(
@@ -334,6 +373,8 @@ def build_report_from_conn(
                 key=lambda item: (item["pnl"], -item["closed"]),
             )[:25],
             "by_source": _group(rows, "observed_max_source"),
+            "by_price_band": _group(rows, "price_band"),
+            "by_edge_bucket": _group(rows, "edge_bucket"),
         }
     finally:
         conn.row_factory = previous_row_factory
@@ -387,6 +428,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         f"| generated_at | {report['generated_at']} |",
         f"| mode | {report['mode']} |",
         f"| hours | {report['hours']} |",
+        f"| wallet_pattern_store_status | {report.get('wallet_pattern_store_status', 'unknown')} |",
         f"| orders | {summary['orders']} |",
         f"| closed | {summary['closed']} |",
         f"| open | {summary['open']} |",
@@ -402,8 +444,17 @@ def format_markdown(report: dict[str, Any]) -> str:
         lines.extend(f"- {warning}" for warning in report["schema_warnings"])
         lines.append("")
     lines.extend(_table("By Wallet Pattern", report["by_wallet_pattern"]))
+    lines.extend(_table("By Wallet Pattern Source", report.get("by_wallet_pattern_source", [])))
+    lines.extend(
+        _table(
+            "Research Only: By Current Wallet Pattern Aggregate",
+            report.get("by_current_wallet_pattern", []),
+        )
+    )
     lines.extend(_table("By Side", report["by_side"]))
     lines.extend(_table("By Source", report["by_source"]))
+    lines.extend(_table("By Price Band", report.get("by_price_band", [])))
+    lines.extend(_table("By Edge Bucket", report.get("by_edge_bucket", [])))
     lines.extend(_table("Top Cities By PnL", report["by_city"]))
     lines.extend(_table("Worst Cities By PnL", report["by_city_worst"]))
     return "\n".join(lines).rstrip() + "\n"

@@ -30,6 +30,7 @@ from v2.runtime_state import (
     set_bool,
 )
 from v2.tp_event_log import ensure_tp_event_tables
+from wallet_analytics.patterns import format_pattern_reasons
 
 log = logging.getLogger(__name__)
 
@@ -1478,7 +1479,7 @@ class OMS:
             "observed_max_source": signal.get("observed_max_source"),
             "observed_max_age_min": signal.get("observed_max_age_min"),
             "wallet_pattern_label": signal.get("wallet_pattern_label"),
-            "wallet_pattern_reasons": signal.get("wallet_pattern_reasons"),
+            "wallet_pattern_reasons": format_pattern_reasons(signal.get("wallet_pattern_reasons")),
             "wallet_pattern_sample_count": signal.get("wallet_pattern_sample_count"),
             "wallet_pattern_pf": signal.get("wallet_pattern_pf"),
             "created_at": now,
@@ -2023,7 +2024,7 @@ class OMS:
             "observed_max_source": signal.get("observed_max_source"),
             "observed_max_age_min": signal.get("observed_max_age_min"),
             "wallet_pattern_label": signal.get("wallet_pattern_label"),
-            "wallet_pattern_reasons": signal.get("wallet_pattern_reasons"),
+            "wallet_pattern_reasons": format_pattern_reasons(signal.get("wallet_pattern_reasons")),
             "wallet_pattern_sample_count": signal.get("wallet_pattern_sample_count"),
             "wallet_pattern_pf": signal.get("wallet_pattern_pf"),
             "created_at": now,

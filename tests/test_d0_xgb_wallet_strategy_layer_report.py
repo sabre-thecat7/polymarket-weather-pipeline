@@ -35,6 +35,9 @@ def _schema(conn: sqlite3.Connection) -> None:
             model_variant TEXT,
             observed_max_source TEXT,
             observed_max_age_min REAL,
+            wallet_pattern_label TEXT,
+            wallet_pattern_sample_count INTEGER,
+            wallet_pattern_pf REAL,
             order_action TEXT,
             execution_algo TEXT,
             status TEXT
@@ -75,16 +78,20 @@ def _insert_order(
     execution_algo: str | None = v2cfg.V2_D0_XGB_ALGO_NAME,
     mode: str = "live",
     lead_hours: object = 0,
+    wallet_pattern_label: str | None = None,
+    wallet_pattern_sample_count: int | None = None,
+    wallet_pattern_pf: float | None = None,
 ) -> None:
     conn.execute(
         """
         INSERT INTO v2_orders (
             id, created_at, mode, city, market_date, bucket, side, lead_hours,
             price, edge, signal_source, model_variant, observed_max_source,
-            observed_max_age_min, order_action, execution_algo, status
+            observed_max_age_min, wallet_pattern_label, wallet_pattern_sample_count,
+            wallet_pattern_pf, order_action, execution_algo, status
         )
         VALUES (?, ?, ?, ?, '2026-05-27', ?, ?, ?, ?, ?, 'xgb',
-                'xgb_base', ?, ?, 'BUY', ?, 'filled')
+                'xgb_base', ?, ?, ?, ?, ?, 'BUY', ?, 'filled')
         """,
         (
             order_id,
@@ -98,6 +105,9 @@ def _insert_order(
             edge,
             source,
             age_min,
+            wallet_pattern_label,
+            wallet_pattern_sample_count,
+            wallet_pattern_pf,
             execution_algo,
         ),
     )
@@ -165,6 +175,9 @@ def test_report_groups_toronto_no_d0_xgb_strong_wallet_pattern() -> None:
         bucket="27C",
         price=0.76,
         edge=-0.16,
+        wallet_pattern_label="wallet_pattern_strong",
+        wallet_pattern_sample_count=20,
+        wallet_pattern_pf=2.0,
     )
     _insert_position(
         conn,
@@ -195,6 +208,9 @@ def test_report_groups_toronto_no_d0_xgb_strong_wallet_pattern() -> None:
     assert report["by_side"][0]["value"] == "NO"
     assert report["by_city"][0]["value"] == "Toronto"
     assert report["by_source"][0]["value"] == "metar"
+    assert report["by_price_band"][0]["value"] == "expensive"
+    assert report["by_edge_bucket"][0]["value"] == "15%+"
+    assert report["by_wallet_pattern_source"][0]["value"] == "signal_time"
 
 
 def test_report_marks_london_yes_without_pattern_as_unknown() -> None:
@@ -234,6 +250,147 @@ def test_report_marks_london_yes_without_pattern_as_unknown() -> None:
     assert report["by_wallet_pattern"][0]["pnl"] == -4.0
     assert report["by_side"][0]["value"] == "YES"
     assert report["by_city"][0]["value"] == "London"
+    assert report["by_wallet_pattern_source"][0]["value"] == "missing_signal_time"
+    assert report["by_current_wallet_pattern"][0]["value"] == "wallet_pattern_unknown"
+
+
+def test_report_prefers_signal_time_wallet_pattern_label_over_current_store() -> None:
+    conn = _conn()
+    _schema(conn)
+    conn.execute(
+        """
+        INSERT INTO wallet_pattern_results (
+            city, side, lead_label, price_band, bucket_shape, source_quality,
+            sample_count, gross_profit, gross_loss, pnl, avoid_count, updated_at
+        )
+        VALUES (
+            'Toronto', 'NO', 'D-0', 'expensive', 'exact_bucket', 'fresh',
+            20, 80, 40, 40, 0, '2026-05-27T00:00:00+00:00'
+        )
+        """
+    )
+    _insert_order(
+        conn,
+        order_id=1,
+        city="Toronto",
+        side="NO",
+        bucket="27C",
+        price=0.76,
+        edge=-0.16,
+    )
+    conn.execute(
+        """
+        UPDATE v2_orders
+        SET wallet_pattern_label = 'wallet_pattern_avoid',
+            wallet_pattern_sample_count = 99,
+            wallet_pattern_pf = 0.4
+        WHERE id = 1
+        """
+    )
+    _insert_position(
+        conn,
+        position_id=1,
+        order_id=1,
+        city="Toronto",
+        side="NO",
+        bucket="27C",
+        entry_price=0.76,
+        shares=10,
+        cost_basis=7.6,
+        pnl=-7.6,
+    )
+    conn.commit()
+
+    report = build_report_from_conn(
+        conn,
+        mode="live",
+        hours=48,
+        now="2026-05-28T00:00:00+00:00",
+    )
+
+    assert report["by_wallet_pattern"][0]["value"] == "wallet_pattern_avoid"
+    assert report["by_wallet_pattern_source"][0]["value"] == "signal_time"
+
+
+def test_report_warns_when_wallet_pattern_store_missing() -> None:
+    conn = _conn()
+    conn.executescript(
+        """
+        CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            created_at TEXT,
+            mode TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            lead_hours INTEGER,
+            price REAL,
+            edge REAL,
+            signal_source TEXT,
+            model_variant TEXT,
+            observed_max_source TEXT,
+            observed_max_age_min REAL,
+            wallet_pattern_label TEXT,
+            wallet_pattern_sample_count INTEGER,
+            wallet_pattern_pf REAL,
+            order_action TEXT,
+            execution_algo TEXT,
+            status TEXT
+        );
+        CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            status TEXT,
+            mode TEXT,
+            city TEXT,
+            market_date TEXT,
+            bucket TEXT,
+            side TEXT,
+            entry_price REAL,
+            shares REAL,
+            cost_basis REAL,
+            exit_strategy TEXT,
+            pnl REAL,
+            created_at TEXT
+        );
+        """
+    )
+    _insert_order(
+        conn,
+        order_id=1,
+        city="London",
+        side="YES",
+        bucket="15C",
+        price=0.04,
+        edge=0.18,
+    )
+    _insert_position(
+        conn,
+        position_id=1,
+        order_id=1,
+        city="London",
+        side="YES",
+        bucket="15C",
+        entry_price=0.04,
+        shares=100,
+        cost_basis=4.0,
+        pnl=-4.0,
+    )
+    conn.commit()
+
+    report = build_report_from_conn(
+        conn,
+        mode="live",
+        hours=48,
+        now="2026-05-28T00:00:00+00:00",
+    )
+
+    assert report["wallet_pattern_store_status"] == "missing_table"
+    assert any(
+        "wallet_pattern_results store is missing_table" in item
+        for item in report["schema_warnings"]
+    )
 
 
 def test_report_filters_to_d0_xgb_algo_and_outputs_json_safe_values() -> None:

@@ -230,6 +230,25 @@ def test_d0_xgb_wallet_pattern_gate_allows_strong(monkeypatch):
     assert reason is None
 
 
+def test_d0_xgb_wallet_pattern_gate_blocks_neutral_in_strict(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_WALLET_PATTERN_MODE", "strict", raising=False)
+    oms = OMS(exchange=None, mode="live")
+
+    reason = oms._d0_xgb_wallet_pattern_reject_reason(
+        {
+            "signal_source": "xgb",
+            "variant": "xgb_base",
+            "lead_hours": 0,
+            "wallet_pattern_label": "wallet_pattern_neutral",
+        }
+    )
+
+    assert reason == "d0_xgb_wallet_pattern_unknown"
+
+
 def test_d0_xgb_wallet_pattern_gate_ignores_dry_mode(monkeypatch):
     from v2 import config as v2cfg
     from v2.oms import OMS
@@ -430,7 +449,7 @@ def test_oms_schema_adds_wallet_pattern_metadata(monkeypatch):
         "condition_id": "cond-wallet",
         "clob_token_id": "token-wallet",
         "wallet_pattern_label": "wallet_pattern_strong",
-        "wallet_pattern_reasons": "historical_pf>=1.50",
+        "wallet_pattern_reasons": ("historical_pf>=1.50", "historical_pnl>0"),
         "wallet_pattern_sample_count": 22,
         "wallet_pattern_pf": 1.8,
     }
@@ -485,7 +504,13 @@ def test_oms_schema_adds_wallet_pattern_metadata(monkeypatch):
     assert rejected_id is not None
     assert normal_id is not None
     assert rows == [
-        (rejected_id, "wallet_pattern_strong", "historical_pf>=1.50", 22, 1.8),
+        (
+            rejected_id,
+            "wallet_pattern_strong",
+            "historical_pf>=1.50;historical_pnl>0",
+            22,
+            1.8,
+        ),
         (normal_id, "wallet_pattern_avoid", "avoid_count>=3", 30, 0.6),
     ]
     raw.close()

@@ -52,6 +52,17 @@ class WalletPatternDecision:
     historical_pnl: float
 
 
+def format_pattern_reasons(reasons: object) -> str | None:
+    """Return a SQLite-safe text representation of wallet-pattern reasons."""
+    if reasons is None:
+        return None
+    if isinstance(reasons, str):
+        return reasons
+    if isinstance(reasons, (list, tuple, set)):
+        return ";".join(str(reason) for reason in reasons)
+    return str(reasons)
+
+
 def _safe_float(value: object) -> float | None:
     try:
         parsed = float(value)  # type: ignore[arg-type]

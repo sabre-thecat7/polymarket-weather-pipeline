@@ -335,7 +335,10 @@ def test_d0_xgb_wallet_pattern_reject_reason_strict(monkeypatch):
 
     assert cfg.V2_D0_XGB_WALLET_PATTERN_MODE == "strict"
     assert cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_strong") is None
-    assert cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_neutral") is None
+    assert (
+        cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_neutral")
+        == "d0_xgb_wallet_pattern_unknown"
+    )
     assert (
         cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_unknown")
         == "d0_xgb_wallet_pattern_unknown"

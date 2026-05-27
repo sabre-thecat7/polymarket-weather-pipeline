@@ -812,7 +812,7 @@ def d0_xgb_wallet_pattern_reject_reason(label: str | None) -> str | None:
     normalized = str(label or "").strip().lower()
     if normalized == "wallet_pattern_avoid":
         return V2_D0_XGB_WALLET_PATTERN_AVOID_REJECT_REASON
-    if normalized in {"wallet_pattern_strong", "wallet_pattern_neutral"}:
+    if normalized == "wallet_pattern_strong":
         return None
     return V2_D0_XGB_WALLET_PATTERN_UNKNOWN_REJECT_REASON
 

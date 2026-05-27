@@ -14,6 +14,8 @@ from wallet_analytics.patterns import (
     source_quality,
 )
 
+UNKNOWN_STORE_UNAVAILABLE = "wallet_pattern_store_unavailable"
+
 
 @dataclass(frozen=True)
 class CandidateKey:
@@ -75,6 +77,39 @@ def ensure_wallet_strategy_schema(conn: sqlite3.Connection) -> None:
         """
     )
     conn.commit()
+
+
+def wallet_pattern_store_status(conn: sqlite3.Connection) -> str:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wallet_pattern_results'"
+        ).fetchone()
+    except sqlite3.Error:
+        return "unavailable"
+    if row is None:
+        return "missing_table"
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM wallet_pattern_results").fetchone()[0]
+    except sqlite3.Error:
+        return "unavailable"
+    return "ready" if int(count or 0) > 0 else "empty"
+
+
+def unavailable_decision(candidate: CandidateKey) -> WalletPatternDecision:
+    decision = _classify_candidate(
+        candidate,
+        historical_count=0,
+        historical_pf=None,
+        historical_pnl=0.0,
+        avoid_count=0,
+    )
+    return WalletPatternDecision(
+        label=decision.label,
+        reasons=(UNKNOWN_STORE_UNAVAILABLE, *decision.reasons),
+        sample_count=decision.sample_count,
+        historical_pf=decision.historical_pf,
+        historical_pnl=decision.historical_pnl,
+    )
 
 
 class WalletStrategyStore:
