@@ -13,6 +13,18 @@ WalletPatternLabel = Literal[
 ]
 
 FULL_CONFIDENCE_SOURCES = {"wu_intraday", "iem_asos", "metar"}
+SOURCE_ALIASES = {
+    "wu_intraday": "wu_intraday",
+    "metar": "metar",
+    "iem": "iem_asos",
+    "asos": "iem_asos",
+    "iem_asos": "iem_asos",
+    "nws": "nws_latest",
+    "nws_latest": "nws_latest",
+    "current": "open_meteo_proxy",
+    "open_meteo": "open_meteo_proxy",
+    "open_meteo_proxy": "open_meteo_proxy",
+}
 
 
 @dataclass(frozen=True)
@@ -79,19 +91,28 @@ def edge_bucket(edge: float | None) -> str:
 
 def bucket_shape(bucket: str | None) -> str:
     text = str(bucket or "").strip()
-    if text.startswith("≥"):
+    if text.startswith(("≥", ">=")):
         return "upper_tail_threshold"
-    if text.startswith("≤"):
+    if text.startswith(("≤", "<=")):
         return "lower_tail_threshold"
-    if re.search(r"-?\d+\s*-\s*-?\d+", text):
+    normalized = (
+        text.lower()
+        .replace("°f", "")
+        .replace("°c", "")
+        .replace("°", "")
+        .replace("ºf", "")
+        .replace("ºc", "")
+        .replace("º", "")
+    )
+    if re.search(r"-?\d+\s*-\s*-?\d+", normalized):
         return "range_bucket"
-    if re.search(r"-?\d+", text):
+    if re.search(r"-?\d+", normalized):
         return "exact_bucket"
     return "unknown"
 
 
 def source_quality(source: str | None, age: float | None) -> str:
-    normalized_source = str(source or "").strip().lower()
+    normalized_source = SOURCE_ALIASES.get(str(source or "").strip().lower())
     if normalized_source not in FULL_CONFIDENCE_SOURCES:
         return "reduced"
 
@@ -104,11 +125,16 @@ def source_quality(source: str | None, age: float | None) -> str:
 def classify_wallet_pattern(pattern: WalletPatternInput) -> WalletPatternDecision:
     historical_pf = _safe_float(pattern.historical_pf)
     historical_pnl = _safe_float(pattern.historical_pnl) or 0.0
+    context_reasons = (
+        f"price_band={price_band(pattern.price)}",
+        f"edge_bucket={edge_bucket(pattern.edge)}",
+        f"source_quality={source_quality(pattern.observed_max_source, pattern.observed_max_age_min)}",
+    )
 
     if pattern.avoid_count >= 3:
         return WalletPatternDecision(
             label="wallet_pattern_avoid",
-            reasons=("avoid_count>=3",),
+            reasons=("avoid_count>=3", *context_reasons),
             sample_count=pattern.historical_count,
             historical_pf=historical_pf,
             historical_pnl=historical_pnl,
@@ -117,7 +143,7 @@ def classify_wallet_pattern(pattern: WalletPatternInput) -> WalletPatternDecisio
     if pattern.historical_count < 10:
         return WalletPatternDecision(
             label="wallet_pattern_unknown",
-            reasons=("historical_count<10",),
+            reasons=("historical_count<10", *context_reasons),
             sample_count=pattern.historical_count,
             historical_pf=historical_pf,
             historical_pnl=historical_pnl,
@@ -126,7 +152,7 @@ def classify_wallet_pattern(pattern: WalletPatternInput) -> WalletPatternDecisio
     if historical_pf is not None and historical_pf >= 1.50 and historical_pnl > 0:
         return WalletPatternDecision(
             label="wallet_pattern_strong",
-            reasons=("historical_pf>=1.50", "historical_pnl>0"),
+            reasons=("historical_pf>=1.50", "historical_pnl>0", *context_reasons),
             sample_count=pattern.historical_count,
             historical_pf=historical_pf,
             historical_pnl=historical_pnl,
@@ -134,7 +160,7 @@ def classify_wallet_pattern(pattern: WalletPatternInput) -> WalletPatternDecisio
 
     return WalletPatternDecision(
         label="wallet_pattern_neutral",
-        reasons=(),
+        reasons=context_reasons,
         sample_count=pattern.historical_count,
         historical_pf=historical_pf,
         historical_pnl=historical_pnl,
