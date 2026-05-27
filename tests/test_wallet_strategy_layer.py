@@ -184,6 +184,92 @@ def test_strategy_store_labels_unknown_when_no_row_matches(seeded_conn):
     assert decision.historical_pf is None
 
 
+def test_strategy_store_normalizes_city_and_stored_side(seeded_conn):
+    seeded_conn.execute(
+        """
+        INSERT INTO wallet_pattern_results
+        (city, side, lead_label, price_band, bucket_shape, source_quality,
+         sample_count, gross_profit, gross_loss, pnl, avoid_count, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "chicago ",
+            " no ",
+            "D-0",
+            "expensive",
+            "exact_bucket",
+            "fresh",
+            24,
+            90,
+            40,
+            50,
+            0,
+            "2026-05-27T00:00:00+00:00",
+        ),
+    )
+    seeded_conn.commit()
+    store = WalletStrategyStore(seeded_conn)
+
+    decision = store.classify(
+        _candidate(
+            city="Chicago",
+            side="no",
+            bucket="27°C",
+            price=0.78,
+            edge=-0.16,
+            lead_hours=0,
+            observed_max_source="metar",
+            observed_max_age_min=10,
+        )
+    )
+
+    assert decision.label == "wallet_pattern_strong"
+    assert decision.sample_count == 24
+
+
+def test_strategy_store_keeps_zero_loss_profitable_pattern_unknown(seeded_conn):
+    seeded_conn.execute(
+        """
+        INSERT INTO wallet_pattern_results
+        (city, side, lead_label, price_band, bucket_shape, source_quality,
+         sample_count, gross_profit, gross_loss, pnl, avoid_count, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "Paris",
+            "NO",
+            "D-0",
+            "expensive",
+            "exact_bucket",
+            "fresh",
+            24,
+            90,
+            0,
+            90,
+            0,
+            "2026-05-27T00:00:00+00:00",
+        ),
+    )
+    seeded_conn.commit()
+    store = WalletStrategyStore(seeded_conn)
+
+    decision = store.classify(
+        _candidate(
+            city="Paris",
+            side="NO",
+            bucket="27°C",
+            price=0.78,
+            edge=-0.16,
+            lead_hours=0,
+            observed_max_source="metar",
+            observed_max_age_min=10,
+        )
+    )
+
+    assert decision.label == "wallet_pattern_neutral"
+    assert decision.historical_pf is None
+
+
 def test_strategy_store_does_not_mutate_connection_row_factory(seeded_conn):
     original_row_factory = seeded_conn.row_factory
     store = WalletStrategyStore(seeded_conn)

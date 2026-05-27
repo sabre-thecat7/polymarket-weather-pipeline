@@ -86,8 +86,8 @@ class WalletStrategyStore:
             """
             SELECT sample_count, gross_profit, gross_loss, pnl, avoid_count
             FROM wallet_pattern_results
-            WHERE city = ?
-              AND side = ?
+            WHERE LOWER(TRIM(city)) = LOWER(TRIM(?))
+              AND UPPER(TRIM(side)) = ?
               AND lead_label = ?
               AND price_band = ?
               AND bucket_shape = ?
