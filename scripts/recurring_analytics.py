@@ -103,6 +103,47 @@ REPORTS: tuple[RecurringReport, ...] = (
         ),
     ),
     RecurringReport(
+        name="d0_xgb_wallet_strategy_layer_daily",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_xgb_wallet_strategy_layer",
+            "--mode",
+            "live",
+            "--hours",
+            "24",
+            "--format",
+            "md",
+        ],
+        output_format="md",
+        purpose=(
+            "D0 XGB model-only versus wallet-pattern-confirmed strategy review; "
+            "pattern learning, not copy trading."
+        ),
+        companion_outputs=(
+            CompanionOutput(
+                name="d0_xgb_wallet_strategy_layer_daily_json",
+                command=[
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "scripts.report_d0_xgb_wallet_strategy_layer",
+                    "--mode",
+                    "live",
+                    "--hours",
+                    "24",
+                    "--format",
+                    "json",
+                ],
+                output_format="json",
+            ),
+        ),
+    ),
+    RecurringReport(
         name="strategy_performance_daily",
         cadence="daily",
         command=[

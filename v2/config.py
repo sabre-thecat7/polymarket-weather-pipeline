@@ -447,6 +447,16 @@ V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER = _env_float_strict(
 )
 V2_D0_XGB_BLOCK_OPEN_METEO_LIVE = _env_bool("V2_D0_XGB_BLOCK_OPEN_METEO_LIVE", True)
 V2_D0_XGB_BLOCK_EDGE_5_TO_10_LIVE = _env_bool("V2_D0_XGB_BLOCK_EDGE_5_TO_10_LIVE", True)
+V2_D0_XGB_WALLET_PATTERN_MODE = (
+    os.environ.get(
+        "V2_D0_XGB_WALLET_PATTERN_MODE",
+        "shadow",
+    )
+    .strip()
+    .lower()
+)
+if V2_D0_XGB_WALLET_PATTERN_MODE not in {"shadow", "strict"}:
+    raise ValueError("V2_D0_XGB_WALLET_PATTERN_MODE must be 'shadow' or 'strict'")
 V2_D0_XGB_REVAL_INTERVAL_S = _env_int_strict(
     "V2_D0_XGB_REVAL_INTERVAL_S",
     20,
@@ -508,6 +518,8 @@ V2_D0_XGB_SOURCE_STALE_REJECT_REASON = "d0_xgb_running_max_source_stale"
 V2_D0_XGB_BUDGET_REJECT_REASON = "d0_xgb_budget_cap"
 V2_D0_XGB_CITY_BUDGET_REJECT_REASON = "d0_xgb_city_budget_cap"
 V2_D0_XGB_CITY_REJECT_REASON = "d0_xgb_city_not_enabled"
+V2_D0_XGB_WALLET_PATTERN_UNKNOWN_REJECT_REASON = "d0_xgb_wallet_pattern_unknown"
+V2_D0_XGB_WALLET_PATTERN_AVOID_REJECT_REASON = "d0_xgb_wallet_pattern_avoid"
 
 V2_D1_YES_LOTTO_STAGE_PASSIVE = "passive"
 V2_D1_YES_LOTTO_STAGE_IMPROVE = "improve"
@@ -792,6 +804,17 @@ def d0_xgb_source_quality(
     if source in D0_REDUCED_CONFIDENCE_SOURCES:
         return "reduced"
     return "blocked"
+
+
+def d0_xgb_wallet_pattern_reject_reason(label: str | None) -> str | None:
+    if V2_D0_XGB_WALLET_PATTERN_MODE != "strict":
+        return None
+    normalized = str(label or "").strip().lower()
+    if normalized == "wallet_pattern_avoid":
+        return V2_D0_XGB_WALLET_PATTERN_AVOID_REJECT_REASON
+    if normalized == "wallet_pattern_strong":
+        return None
+    return V2_D0_XGB_WALLET_PATTERN_UNKNOWN_REJECT_REASON
 
 
 def live_d0_xgb_reject_reason(

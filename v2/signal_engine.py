@@ -48,6 +48,13 @@ from models.signals import (
 )
 from v2 import config as v2cfg
 from v2.observation_sources import normalize_observation_source
+from wallet_analytics.patterns import format_pattern_reasons
+from wallet_analytics.strategy_layer import (
+    CandidateKey,
+    WalletStrategyStore,
+    unavailable_decision,
+    wallet_pattern_store_status,
+)
 
 log = logging.getLogger(__name__)
 
@@ -211,7 +218,11 @@ CREATE TABLE IF NOT EXISTS v2_signals (
     observed_running_max REAL,
     observed_max_source TEXT,
     observed_max_age_min REAL,
-    observed_market_local_date TEXT
+    observed_market_local_date TEXT,
+    wallet_pattern_label TEXT,
+    wallet_pattern_reasons TEXT,
+    wallet_pattern_sample_count INTEGER,
+    wallet_pattern_pf REAL
 )
 """
 
@@ -266,6 +277,10 @@ _MIGRATE_V2_SIGNALS = [
     "ALTER TABLE v2_signals ADD COLUMN observed_max_source TEXT",
     "ALTER TABLE v2_signals ADD COLUMN observed_max_age_min REAL",
     "ALTER TABLE v2_signals ADD COLUMN observed_market_local_date TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN wallet_pattern_label TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN wallet_pattern_reasons TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN wallet_pattern_sample_count INTEGER",
+    "ALTER TABLE v2_signals ADD COLUMN wallet_pattern_pf REAL",
 ]
 
 # Peak hour for hours_to_peak computation (match V1: config.DEFAULT_PEAK_HOUR_LOCAL)
@@ -905,6 +920,110 @@ class SignalEngine:
         stale = [k for k in self._morning_reval_blocks if k.startswith(prefix)]
         for key in stale:
             self._morning_reval_blocks.pop(key, None)
+
+    async def _attach_wallet_pattern_metadata(
+        self,
+        *,
+        city: str,
+        lead_hours: int,
+        local_hour: int,
+        hours_to_peak: float,
+        signal_source: str,
+        signals: list[dict],
+    ) -> None:
+        """Attach signal-time wallet-pattern labels for D0 XGB candidates.
+
+        The wallet layer is advisory by default. Missing or unavailable store
+        state must produce an explicit unknown label, not break signal
+        generation or silently leave strict-mode inputs blank.
+        """
+        if not signals or not v2cfg.is_d0_xgb_live_lead_hours(lead_hours):
+            return
+        if str(signal_source or "").lower() != "xgb" and not any(
+            str(s.get("signal_source") or "").lower() == "xgb" for s in signals
+        ):
+            return
+
+        def _classify_all() -> list[tuple[str, str | None, int, float | None]]:
+            conn = None
+            try:
+                conn = get_conn("trading")
+                status = wallet_pattern_store_status(conn)
+                store = WalletStrategyStore(conn) if status == "ready" else None
+                output: list[tuple[str, str | None, int, float | None]] = []
+                for signal in signals:
+                    mkt_prob = signal.get("mkt_prob")
+                    try:
+                        mkt_prob_float = float(mkt_prob)
+                    except (TypeError, ValueError):
+                        mkt_prob_float = None
+                    side = str(signal.get("side") or "").upper()
+                    entry_price = (
+                        mkt_prob_float
+                        if side == "YES"
+                        else (1.0 - mkt_prob_float if mkt_prob_float is not None else None)
+                    )
+                    candidate = CandidateKey(
+                        city=city,
+                        side=side,
+                        bucket=str(signal.get("bucket") or signal.get("label") or ""),
+                        price=entry_price,
+                        edge=signal.get("edge"),
+                        lead_hours=lead_hours,
+                        local_hour=local_hour,
+                        hours_to_peak=hours_to_peak,
+                        observed_max_source=signal.get("observed_max_source"),
+                        observed_max_age_min=signal.get("observed_max_age_min"),
+                    )
+                    try:
+                        decision = (
+                            store.classify(candidate) if store else unavailable_decision(candidate)
+                        )
+                    except sqlite3.Error:
+                        decision = unavailable_decision(candidate)
+                    output.append(
+                        (
+                            decision.label,
+                            format_pattern_reasons(decision.reasons),
+                            decision.sample_count,
+                            decision.historical_pf,
+                        )
+                    )
+                return output
+            except Exception:
+                log.exception("Wallet pattern metadata unavailable for %s D0 XGB", city)
+                return [
+                    (
+                        unavailable_decision(
+                            CandidateKey(
+                                city=city,
+                                side=str(signal.get("side") or "").upper(),
+                                bucket=str(signal.get("bucket") or signal.get("label") or ""),
+                                price=None,
+                                edge=signal.get("edge"),
+                                lead_hours=lead_hours,
+                                local_hour=local_hour,
+                                hours_to_peak=hours_to_peak,
+                                observed_max_source=signal.get("observed_max_source"),
+                                observed_max_age_min=signal.get("observed_max_age_min"),
+                            )
+                        ).label,
+                        "wallet_pattern_store_unavailable",
+                        0,
+                        None,
+                    )
+                    for signal in signals
+                ]
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        labels = await asyncio.to_thread(_classify_all)
+        for signal, (label, reasons, sample_count, pf) in zip(signals, labels, strict=False):
+            signal.setdefault("wallet_pattern_label", label)
+            signal.setdefault("wallet_pattern_reasons", reasons)
+            signal.setdefault("wallet_pattern_sample_count", sample_count)
+            signal.setdefault("wallet_pattern_pf", pf)
 
     async def _load_carried_intl_positions(
         self,
@@ -2519,6 +2638,14 @@ class SignalEngine:
                         signal["observed_market_local_date"] = d0_obs_metadata.get(
                             "observed_market_local_date"
                         )
+            await self._attach_wallet_pattern_metadata(
+                city=city,
+                lead_hours=lead_hours,
+                local_hour=local_hour,
+                hours_to_peak=hours_to_peak,
+                signal_source=signal_source,
+                signals=signals,
+            )
             # P2: Record emitted signals for dedup
             for s in signals:
                 dedup_key = f"{city}:{target_date}:{s['bucket']}:{s['side']}"
@@ -2629,6 +2756,12 @@ class SignalEngine:
                                 "observed_max_age_min": signal.get("observed_max_age_min")
                                 if signal.get("observed_max_age_min") is not None
                                 else d0_obs_metadata.get("observed_max_age_min"),
+                                "wallet_pattern_label": signal.get("wallet_pattern_label"),
+                                "wallet_pattern_reasons": signal.get("wallet_pattern_reasons"),
+                                "wallet_pattern_sample_count": signal.get(
+                                    "wallet_pattern_sample_count"
+                                ),
+                                "wallet_pattern_pf": signal.get("wallet_pattern_pf"),
                                 "xgb_confirmed": signal.get("xgb_confirmed"),
                                 "xgb_disagree": signal.get("xgb_disagree"),
                                 "lead_hours": lead_hours,
@@ -2686,6 +2819,10 @@ class SignalEngine:
                                 "observed_max_age_min": s.get("observed_max_age_min")
                                 if s.get("observed_max_age_min") is not None
                                 else d0_obs_metadata.get("observed_max_age_min"),
+                                "wallet_pattern_label": s.get("wallet_pattern_label"),
+                                "wallet_pattern_reasons": s.get("wallet_pattern_reasons"),
+                                "wallet_pattern_sample_count": s.get("wallet_pattern_sample_count"),
+                                "wallet_pattern_pf": s.get("wallet_pattern_pf"),
                                 "xgb_confirmed": s.get("xgb_confirmed"),
                                 "xgb_disagree": s.get("xgb_disagree"),
                                 "lead_hours": lead_hours,
@@ -3255,6 +3392,26 @@ class SignalEngine:
         xgb_q50 = xgb_q.get("q50")
         xgb_q90 = xgb_q.get("q90")
         sigma_mult = prediction.get("sigma_multiplier", 1.0)
+        is_d0_xgb_signal_log = str(
+            signal_source or ""
+        ).lower() == "xgb" and v2cfg.is_d0_xgb_live_lead_hours(lead_hours)
+
+        def _wallet_label(signal: dict) -> str | None:
+            return signal.get("wallet_pattern_label") or (
+                "wallet_pattern_unknown" if is_d0_xgb_signal_log else None
+            )
+
+        def _wallet_reasons(signal: dict) -> str | None:
+            reasons = signal.get("wallet_pattern_reasons") or (
+                "wallet_pattern_missing_signal_time" if is_d0_xgb_signal_log else None
+            )
+            return format_pattern_reasons(reasons)
+
+        def _wallet_sample_count(signal: dict) -> int | None:
+            sample_count = signal.get("wallet_pattern_sample_count")
+            if sample_count is not None:
+                return sample_count
+            return 0 if is_d0_xgb_signal_log else None
 
         rows = [
             (
@@ -3294,6 +3451,10 @@ class SignalEngine:
                 s.get("observed_max_source"),
                 s.get("observed_max_age_min"),
                 s.get("observed_market_local_date"),
+                _wallet_label(s),
+                _wallet_reasons(s),
+                _wallet_sample_count(s),
+                s.get("wallet_pattern_pf"),
             )
             for s in signals
         ]
@@ -3336,8 +3497,10 @@ class SignalEngine:
                         "xgb_q10, xgb_q50, xgb_q90, sigma_multiplier, "
                         "observed_running_max, observed_max_source, observed_max_age_min, "
                         "observed_market_local_date, "
+                        "wallet_pattern_label, wallet_pattern_reasons, "
+                        "wallet_pattern_sample_count, wallet_pattern_pf, "
                         "model_version_id, calibration_version_id, lineage_lookup_status) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         row
                         + (
                             lineage.model_version_id if lineage else None,

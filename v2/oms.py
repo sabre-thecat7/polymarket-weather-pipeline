@@ -30,6 +30,7 @@ from v2.runtime_state import (
     set_bool,
 )
 from v2.tp_event_log import ensure_tp_event_tables
+from wallet_analytics.patterns import format_pattern_reasons
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +121,10 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     model_prob REAL,
     observed_max_source TEXT,
     observed_max_age_min REAL,
+    wallet_pattern_label TEXT,
+    wallet_pattern_reasons TEXT,
+    wallet_pattern_sample_count INTEGER,
+    wallet_pattern_pf REAL,
     simulated_fill_price REAL,
     order_hash TEXT,
     posted_price REAL,
@@ -305,6 +310,10 @@ class OMS:
             observed_max_age_min=signal.get("observed_max_age_min"),
         )
         if d0_xgb_reject is None:
+            if d0_xgb_intent:
+                wallet_pattern_reject = self._d0_xgb_wallet_pattern_reject_reason(signal)
+                if wallet_pattern_reject is not None:
+                    return wallet_pattern_reject
             return None
         if d0_xgb_intent:
             return d0_xgb_reject
@@ -412,6 +421,13 @@ class OMS:
         if str(signal.get("signal_source") or "").lower() != "xgb":
             return False
         return str(signal.get("variant") or signal.get("model_variant") or "") == "xgb_base"
+
+    def _d0_xgb_wallet_pattern_reject_reason(self, signal: dict) -> str | None:
+        if self.mode != "live":
+            return None
+        if not self._is_d0_xgb_signal_intent(signal):
+            return None
+        return v2cfg.d0_xgb_wallet_pattern_reject_reason(signal.get("wallet_pattern_label"))
 
     def _apply_xgb_live_sizing_controls(self, signal: dict, size: float) -> float:
         """Apply XGB-only live pilot sizing without changing shadow/dry sizing."""
@@ -1462,6 +1478,10 @@ class OMS:
             "terminal_reason": signal.get("_terminal_reason") or reject_reason,
             "observed_max_source": signal.get("observed_max_source"),
             "observed_max_age_min": signal.get("observed_max_age_min"),
+            "wallet_pattern_label": signal.get("wallet_pattern_label"),
+            "wallet_pattern_reasons": format_pattern_reasons(signal.get("wallet_pattern_reasons")),
+            "wallet_pattern_sample_count": signal.get("wallet_pattern_sample_count"),
+            "wallet_pattern_pf": signal.get("wallet_pattern_pf"),
             "created_at": now,
             "updated_at": now,
         }
@@ -1545,6 +1565,10 @@ class OMS:
                 ("model_prob", "REAL"),
                 ("observed_max_source", "TEXT"),
                 ("observed_max_age_min", "REAL"),
+                ("wallet_pattern_label", "TEXT"),
+                ("wallet_pattern_reasons", "TEXT"),
+                ("wallet_pattern_sample_count", "INTEGER"),
+                ("wallet_pattern_pf", "REAL"),
                 ("parent_order_id", "INTEGER"),
                 ("root_signal_id", "INTEGER"),
                 ("signal_id", "INTEGER"),
@@ -1999,6 +2023,10 @@ class OMS:
             "terminal_reason": signal.get("_terminal_reason"),
             "observed_max_source": signal.get("observed_max_source"),
             "observed_max_age_min": signal.get("observed_max_age_min"),
+            "wallet_pattern_label": signal.get("wallet_pattern_label"),
+            "wallet_pattern_reasons": format_pattern_reasons(signal.get("wallet_pattern_reasons")),
+            "wallet_pattern_sample_count": signal.get("wallet_pattern_sample_count"),
+            "wallet_pattern_pf": signal.get("wallet_pattern_pf"),
             "created_at": now,
             "updated_at": now,
         }
@@ -2333,8 +2361,10 @@ class OMS:
                  source_position_id, exit_reason, reject_reason, execution_algo, latency_ms,
                  attempt_started_at, repost_count, execution_stage, terminal_reason,
                  model_prob, observed_max_source, observed_max_age_min,
+                 wallet_pattern_label, wallet_pattern_reasons,
+                 wallet_pattern_sample_count, wallet_pattern_pf,
                  created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -2370,6 +2400,10 @@ class OMS:
                     order.get("model_prob"),
                     order.get("observed_max_source"),
                     order.get("observed_max_age_min"),
+                    order.get("wallet_pattern_label"),
+                    order.get("wallet_pattern_reasons"),
+                    order.get("wallet_pattern_sample_count"),
+                    order.get("wallet_pattern_pf"),
                     order["created_at"],
                     order["updated_at"],
                 ],

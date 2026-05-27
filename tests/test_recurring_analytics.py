@@ -117,6 +117,45 @@ def test_d0_xgb_tp_vs_hold_daily_registered():
     assert "scripts.report_d0_xgb_tp_vs_hold" in " ".join(companion.command)
 
 
+def test_d0_xgb_wallet_strategy_layer_daily_registered_with_json_companion():
+    reports = {report.name: report for report in REPORTS}
+
+    report = reports["d0_xgb_wallet_strategy_layer_daily"]
+
+    assert report.cadence == "daily"
+    assert report.output_format == "md"
+    assert report.command == [
+        "uv",
+        "run",
+        "python",
+        "-m",
+        "scripts.report_d0_xgb_wallet_strategy_layer",
+        "--mode",
+        "live",
+        "--hours",
+        "24",
+        "--format",
+        "md",
+    ]
+    assert len(report.companion_outputs) == 1
+    companion = report.companion_outputs[0]
+    assert companion.name == "d0_xgb_wallet_strategy_layer_daily_json"
+    assert companion.output_format == "json"
+    assert companion.command == [
+        "uv",
+        "run",
+        "python",
+        "-m",
+        "scripts.report_d0_xgb_wallet_strategy_layer",
+        "--mode",
+        "live",
+        "--hours",
+        "24",
+        "--format",
+        "json",
+    ]
+
+
 def test_recurring_analytics_doc_lists_fixed_tp_sell_proof_green_condition():
     text = Path("docs/RECURRING_ANALYTICS.md").read_text(encoding="utf-8")
 
@@ -128,6 +167,13 @@ def test_recurring_analytics_doc_lists_fixed_tp_sell_proof_green_condition():
     assert "live_fixed_tp_blocked_execution_gate_count == 0" in text
     assert "live_fixed_tp_blocked_unknown_count == 0" in text
     assert "TP_TRACKED" in text
+
+
+def test_recurring_analytics_doc_lists_wallet_strategy_layer_purpose():
+    text = Path("docs/RECURRING_ANALYTICS.md").read_text(encoding="utf-8")
+
+    assert "D0 XGB wallet strategy layer" in text
+    assert "pattern learning, not copy trading" in text
 
 
 def test_fee_spend_daily_registered_with_json_companion():
