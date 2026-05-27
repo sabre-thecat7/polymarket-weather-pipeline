@@ -51,6 +51,40 @@ def test_v2_signals_source_metadata_columns_migrate_from_old_schema(tmp_path, mo
     }.issubset(columns)
 
 
+def test_v2_signals_wallet_pattern_metadata_columns_migrate_from_old_schema(tmp_path, monkeypatch):
+    db_path = tmp_path / "trading.db"
+    conn = _conn(db_path)
+    conn.execute(
+        """
+        CREATE TABLE v2_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            lead_hours INTEGER NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr("v2.signal_engine.get_conn", lambda _tier="trading": _conn(db_path))
+
+    engine = SignalEngine(MagicMock(), MagicMock())
+    engine._ensure_table()
+
+    conn = _conn(db_path)
+    columns = {
+        row["name"]: row["type"].upper() for row in conn.execute("PRAGMA table_info(v2_signals)")
+    }
+    assert columns["wallet_pattern_label"] == "TEXT"
+    assert columns["wallet_pattern_reasons"] == "TEXT"
+    assert columns["wallet_pattern_sample_count"] == "INTEGER"
+    assert columns["wallet_pattern_pf"] == "REAL"
+
+
 @pytest.mark.asyncio
 async def test_log_signals_persists_observed_source_metadata(tmp_path, monkeypatch):
     db_path = tmp_path / "trading.db"
@@ -74,6 +108,10 @@ async def test_log_signals_persists_observed_source_metadata(tmp_path, monkeypat
                 "observed_max_source": "metar",
                 "observed_max_age_min": 7.5,
                 "observed_market_local_date": "2026-05-20",
+                "wallet_pattern_label": "wallet_pattern_strong",
+                "wallet_pattern_reasons": "historical_pf>=1.50",
+                "wallet_pattern_sample_count": 22,
+                "wallet_pattern_pf": 1.8,
             },
             {
                 "bucket": "72-73",
@@ -98,7 +136,9 @@ async def test_log_signals_persists_observed_source_metadata(tmp_path, monkeypat
     rows = conn.execute(
         """
         SELECT bucket, observed_running_max, observed_max_source,
-               observed_max_age_min, observed_market_local_date
+               observed_max_age_min, observed_market_local_date,
+               wallet_pattern_label, wallet_pattern_reasons,
+               wallet_pattern_sample_count, wallet_pattern_pf
         FROM v2_signals
         ORDER BY id
         """
@@ -107,10 +147,18 @@ async def test_log_signals_persists_observed_source_metadata(tmp_path, monkeypat
     assert rows[0]["observed_max_source"] == "metar"
     assert rows[0]["observed_max_age_min"] == pytest.approx(7.5)
     assert rows[0]["observed_market_local_date"] == "2026-05-20"
+    assert rows[0]["wallet_pattern_label"] == "wallet_pattern_strong"
+    assert rows[0]["wallet_pattern_reasons"] == "historical_pf>=1.50"
+    assert rows[0]["wallet_pattern_sample_count"] == 22
+    assert rows[0]["wallet_pattern_pf"] == pytest.approx(1.8)
     assert rows[1]["observed_running_max"] is None
     assert rows[1]["observed_max_source"] is None
     assert rows[1]["observed_max_age_min"] is None
     assert rows[1]["observed_market_local_date"] is None
+    assert rows[1]["wallet_pattern_label"] is None
+    assert rows[1]["wallet_pattern_reasons"] is None
+    assert rows[1]["wallet_pattern_sample_count"] is None
+    assert rows[1]["wallet_pattern_pf"] is None
 
 
 @pytest.mark.asyncio

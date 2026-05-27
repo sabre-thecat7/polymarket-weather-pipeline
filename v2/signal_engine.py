@@ -211,7 +211,11 @@ CREATE TABLE IF NOT EXISTS v2_signals (
     observed_running_max REAL,
     observed_max_source TEXT,
     observed_max_age_min REAL,
-    observed_market_local_date TEXT
+    observed_market_local_date TEXT,
+    wallet_pattern_label TEXT,
+    wallet_pattern_reasons TEXT,
+    wallet_pattern_sample_count INTEGER,
+    wallet_pattern_pf REAL
 )
 """
 
@@ -266,6 +270,10 @@ _MIGRATE_V2_SIGNALS = [
     "ALTER TABLE v2_signals ADD COLUMN observed_max_source TEXT",
     "ALTER TABLE v2_signals ADD COLUMN observed_max_age_min REAL",
     "ALTER TABLE v2_signals ADD COLUMN observed_market_local_date TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN wallet_pattern_label TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN wallet_pattern_reasons TEXT",
+    "ALTER TABLE v2_signals ADD COLUMN wallet_pattern_sample_count INTEGER",
+    "ALTER TABLE v2_signals ADD COLUMN wallet_pattern_pf REAL",
 ]
 
 # Peak hour for hours_to_peak computation (match V1: config.DEFAULT_PEAK_HOUR_LOCAL)
@@ -3294,6 +3302,10 @@ class SignalEngine:
                 s.get("observed_max_source"),
                 s.get("observed_max_age_min"),
                 s.get("observed_market_local_date"),
+                s.get("wallet_pattern_label"),
+                s.get("wallet_pattern_reasons"),
+                s.get("wallet_pattern_sample_count"),
+                s.get("wallet_pattern_pf"),
             )
             for s in signals
         ]
@@ -3336,8 +3348,10 @@ class SignalEngine:
                         "xgb_q10, xgb_q50, xgb_q90, sigma_multiplier, "
                         "observed_running_max, observed_max_source, observed_max_age_min, "
                         "observed_market_local_date, "
+                        "wallet_pattern_label, wallet_pattern_reasons, "
+                        "wallet_pattern_sample_count, wallet_pattern_pf, "
                         "model_version_id, calibration_version_id, lineage_lookup_status) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         row
                         + (
                             lineage.model_version_id if lineage else None,
