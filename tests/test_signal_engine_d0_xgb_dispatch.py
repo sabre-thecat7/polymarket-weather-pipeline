@@ -1503,7 +1503,22 @@ async def test_d0_xgb_live_signal_engine_dispatch_uses_d0_budget_not_d1_yes_lott
     engine = SignalEngine(ModelServer(), Redis())
     engine.oms = MagicMock(mode="live")
     engine.oms.on_signal = AsyncMock(return_value={"id": 1})
-    engine._log_signals = AsyncMock()
+    engine.dry_oms = MagicMock(mode="dry")
+    engine.dry_oms.on_signal = AsyncMock(return_value={"id": 2})
+
+    async def _log_signals_with_wallet_metadata(*args, **kwargs):
+        signals = args[3]
+        signals[0].update(
+            {
+                "wallet_pattern_label": "wallet_pattern_strong",
+                "wallet_pattern_reasons": "historical_pf>=1.50",
+                "wallet_pattern_sample_count": 22,
+                "wallet_pattern_pf": 1.8,
+            }
+        )
+        return [321]
+
+    engine._log_signals = AsyncMock(side_effect=_log_signals_with_wallet_metadata)
     engine._log_shadow_signals = AsyncMock()
     engine._load_deployed_capital = MagicMock(
         return_value=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
@@ -1542,9 +1557,20 @@ async def test_d0_xgb_live_signal_engine_dispatch_uses_d0_budget_not_d1_yes_lott
     assert signal["signal_source"] == "xgb"
     assert signal["variant"] == "xgb_base"
     assert signal["observed_max_source"] == "metar"
+    assert signal["wallet_pattern_label"] == "wallet_pattern_strong"
+    assert signal["wallet_pattern_reasons"] == "historical_pf>=1.50"
+    assert signal["wallet_pattern_sample_count"] == 22
+    assert signal["wallet_pattern_pf"] == pytest.approx(1.8)
     assert signal["condition_id"] == "cond"
     assert signal["clob_token_id"] == "yes-token"
     assert signal["size_usd"] > 0.0
+
+    engine.dry_oms.on_signal.assert_awaited()
+    dry_signal = engine.dry_oms.on_signal.await_args.args[0]
+    assert dry_signal["wallet_pattern_label"] == "wallet_pattern_strong"
+    assert dry_signal["wallet_pattern_reasons"] == "historical_pf>=1.50"
+    assert dry_signal["wallet_pattern_sample_count"] == 22
+    assert dry_signal["wallet_pattern_pf"] == pytest.approx(1.8)
 
 
 @pytest.mark.asyncio

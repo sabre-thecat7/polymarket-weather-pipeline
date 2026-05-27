@@ -2637,6 +2637,12 @@ class SignalEngine:
                                 "observed_max_age_min": signal.get("observed_max_age_min")
                                 if signal.get("observed_max_age_min") is not None
                                 else d0_obs_metadata.get("observed_max_age_min"),
+                                "wallet_pattern_label": signal.get("wallet_pattern_label"),
+                                "wallet_pattern_reasons": signal.get("wallet_pattern_reasons"),
+                                "wallet_pattern_sample_count": signal.get(
+                                    "wallet_pattern_sample_count"
+                                ),
+                                "wallet_pattern_pf": signal.get("wallet_pattern_pf"),
                                 "xgb_confirmed": signal.get("xgb_confirmed"),
                                 "xgb_disagree": signal.get("xgb_disagree"),
                                 "lead_hours": lead_hours,
@@ -2694,6 +2700,10 @@ class SignalEngine:
                                 "observed_max_age_min": s.get("observed_max_age_min")
                                 if s.get("observed_max_age_min") is not None
                                 else d0_obs_metadata.get("observed_max_age_min"),
+                                "wallet_pattern_label": s.get("wallet_pattern_label"),
+                                "wallet_pattern_reasons": s.get("wallet_pattern_reasons"),
+                                "wallet_pattern_sample_count": s.get("wallet_pattern_sample_count"),
+                                "wallet_pattern_pf": s.get("wallet_pattern_pf"),
                                 "xgb_confirmed": s.get("xgb_confirmed"),
                                 "xgb_disagree": s.get("xgb_disagree"),
                                 "lead_hours": lead_hours,
