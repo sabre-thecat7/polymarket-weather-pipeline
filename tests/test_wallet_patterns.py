@@ -45,6 +45,16 @@ def test_public_contract_constants_and_frozen_dataclasses():
     with pytest.raises(FrozenInstanceError):
         pattern.historical_count = 20  # type: ignore[misc]
 
+    decision = WalletPatternDecision(
+        label="wallet_pattern_neutral",
+        reasons=(),
+        sample_count=12,
+        historical_pf=1.1,
+        historical_pnl=0.0,
+    )
+    with pytest.raises(FrozenInstanceError):
+        decision.sample_count = 20  # type: ignore[misc]
+
 
 @pytest.mark.parametrize("value", [None, "not-a-number", math.inf, -math.inf, math.nan])
 def test_safe_float_returns_none_for_invalid_or_non_finite_values(value):
