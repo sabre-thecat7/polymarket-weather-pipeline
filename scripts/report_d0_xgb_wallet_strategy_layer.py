@@ -125,18 +125,18 @@ def _pf(values: list[float]) -> float | str | None:
 
 def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     closed = [row for row in rows if str(row.get("status") or "").lower() in TERMINAL_STATUSES]
-    pnl_values = [
-        value for value in (_safe_float(row.get("pnl")) for row in closed) if value is not None
-    ]
+    realized_closed = [row for row in closed if _safe_float(row.get("pnl")) is not None]
+    pnl_values = [_safe_float(row.get("pnl")) or 0.0 for row in realized_closed]
     pnl = round(sum(pnl_values), 2) if pnl_values else 0.0
     cost_basis = round(
-        sum(_safe_float(row.get("cost_basis")) or 0.0 for row in closed),
+        sum(_safe_float(row.get("cost_basis")) or 0.0 for row in realized_closed),
         2,
     )
     return {
         "orders": len(rows),
         "closed": len(closed),
         "open": sum(1 for row in rows if str(row.get("status") or "").lower() == "open"),
+        "missing_pnl": len(closed) - len(realized_closed),
         "pnl": pnl,
         "pf": _pf(pnl_values),
         "cost_basis": cost_basis,
@@ -157,15 +157,23 @@ def _group(rows: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
     return sorted(output, key=lambda item: (item["pnl"], item["closed"]), reverse=True)
 
 
-def _empty_report(*, current_time: datetime, mode: str, hours: int) -> dict[str, Any]:
+def _empty_report(
+    *,
+    current_time: datetime,
+    mode: str,
+    hours: int,
+    schema_warnings: list[str] | None = None,
+) -> dict[str, Any]:
     return {
         "generated_at": current_time.isoformat(),
         "mode": mode,
         "hours": hours,
+        "schema_warnings": schema_warnings or [],
         "summary": _summary([]),
         "by_wallet_pattern": [],
         "by_side": [],
         "by_city": [],
+        "by_city_worst": [],
         "by_source": [],
     }
 
@@ -175,26 +183,51 @@ def _load_rows(
     *,
     mode: str,
     cutoff: datetime,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     position_columns = _columns(conn, "v2_positions")
     order_columns = _columns(conn, "v2_orders")
-    if not {"id", "order_id", "mode", "created_at"}.issubset(position_columns):
-        return []
-    if not {"id", "signal_source", "lead_hours"}.issubset(order_columns):
-        return []
+    required_position_columns = {
+        "id",
+        "order_id",
+        "mode",
+        "status",
+        "pnl",
+        "cost_basis",
+        "created_at",
+    }
+    required_order_columns = {
+        "id",
+        "mode",
+        "signal_source",
+        "lead_hours",
+        "execution_algo",
+    }
+    missing_position = sorted(required_position_columns - position_columns)
+    missing_order = sorted(required_order_columns - order_columns)
+    warnings = []
+    if missing_position:
+        warnings.append("missing v2_positions columns: " + ", ".join(missing_position))
+    if missing_order:
+        warnings.append("missing v2_orders columns: " + ", ".join(missing_order))
+    if warnings:
+        return [], warnings
 
     where = [
         "p.mode = ?",
+        "o.mode = ?",
         f"{_sqlite_utc_expr('p.created_at')} >= datetime(?)",
         "LOWER(COALESCE(o.signal_source, '')) = 'xgb'",
-        "CAST(COALESCE(o.lead_hours, -999) AS REAL) = 0",
+        "o.lead_hours = 0",
+        "o.execution_algo = ?",
     ]
-    params: list[Any] = [mode, cutoff.strftime("%Y-%m-%d %H:%M:%S")]
+    params: list[Any] = [
+        mode,
+        mode,
+        cutoff.strftime("%Y-%m-%d %H:%M:%S"),
+        v2cfg.V2_D0_XGB_ALGO_NAME,
+    ]
     if "order_action" in order_columns:
         where.append("UPPER(COALESCE(o.order_action, 'BUY')) = 'BUY'")
-    if "execution_algo" in order_columns:
-        where.append("o.execution_algo = ?")
-        params.append(v2cfg.V2_D0_XGB_ALGO_NAME)
 
     rows = conn.execute(
         f"""
@@ -227,7 +260,7 @@ def _load_rows(
         """,
         params,
     ).fetchall()
-    return [dict(row) for row in rows]
+    return [dict(row) for row in rows], []
 
 
 def _classify_rows(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
@@ -271,24 +304,39 @@ def build_report_from_conn(
     hours: int,
     now: datetime | str | None = None,
 ) -> dict[str, Any]:
+    previous_row_factory = conn.row_factory
     conn.row_factory = sqlite3.Row
     current_time = _now(now)
-    cutoff = current_time - timedelta(hours=hours)
-    rows = _load_rows(conn, mode=mode, cutoff=cutoff)
-    if not rows:
-        return _empty_report(current_time=current_time, mode=mode, hours=hours)
+    try:
+        cutoff = current_time - timedelta(hours=hours)
+        rows, schema_warnings = _load_rows(conn, mode=mode, cutoff=cutoff)
+        if not rows:
+            return _empty_report(
+                current_time=current_time,
+                mode=mode,
+                hours=hours,
+                schema_warnings=schema_warnings,
+            )
 
-    _classify_rows(conn, rows)
-    return {
-        "generated_at": current_time.isoformat(),
-        "mode": mode,
-        "hours": hours,
-        "summary": _summary(rows),
-        "by_wallet_pattern": _group(rows, "wallet_pattern_label"),
-        "by_side": _group(rows, "side"),
-        "by_city": _group(rows, "city")[:25],
-        "by_source": _group(rows, "observed_max_source"),
-    }
+        _classify_rows(conn, rows)
+        by_city = _group(rows, "city")
+        return {
+            "generated_at": current_time.isoformat(),
+            "mode": mode,
+            "hours": hours,
+            "schema_warnings": schema_warnings,
+            "summary": _summary(rows),
+            "by_wallet_pattern": _group(rows, "wallet_pattern_label"),
+            "by_side": _group(rows, "side"),
+            "by_city": by_city[:25],
+            "by_city_worst": sorted(
+                by_city,
+                key=lambda item: (item["pnl"], -item["closed"]),
+            )[:25],
+            "by_source": _group(rows, "observed_max_source"),
+        }
+    finally:
+        conn.row_factory = previous_row_factory
 
 
 def _fmt_money(value: Any) -> str:
@@ -346,12 +394,18 @@ def format_markdown(report: dict[str, Any]) -> str:
         f"| pf | {_fmt_pf(summary['pf'])} |",
         f"| cost_basis | {_fmt_money(summary['cost_basis'])} |",
         f"| roi | {_fmt_pct(summary['roi'])} |",
+        f"| missing_pnl | {summary['missing_pnl']} |",
         "",
     ]
+    if report.get("schema_warnings"):
+        lines.extend(["## Schema Warnings", ""])
+        lines.extend(f"- {warning}" for warning in report["schema_warnings"])
+        lines.append("")
     lines.extend(_table("By Wallet Pattern", report["by_wallet_pattern"]))
     lines.extend(_table("By Side", report["by_side"]))
     lines.extend(_table("By Source", report["by_source"]))
     lines.extend(_table("Top Cities By PnL", report["by_city"]))
+    lines.extend(_table("Worst Cities By PnL", report["by_city_worst"]))
     return "\n".join(lines).rstrip() + "\n"
 
 

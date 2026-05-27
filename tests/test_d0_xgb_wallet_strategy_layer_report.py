@@ -71,6 +71,8 @@ def _insert_order(
     source: str = "metar",
     age_min: float = 5.0,
     execution_algo: str | None = v2cfg.V2_D0_XGB_ALGO_NAME,
+    mode: str = "live",
+    lead_hours: object = 0,
 ) -> None:
     conn.execute(
         """
@@ -79,15 +81,17 @@ def _insert_order(
             price, edge, signal_source, model_variant, observed_max_source,
             observed_max_age_min, order_action, execution_algo, status
         )
-        VALUES (?, ?, 'live', ?, '2026-05-27', ?, ?, 0, ?, ?, 'xgb',
+        VALUES (?, ?, ?, ?, '2026-05-27', ?, ?, ?, ?, ?, 'xgb',
                 'xgb_base', ?, ?, 'BUY', ?, 'filled')
         """,
         (
             order_id,
             created_at,
+            mode,
             city,
             bucket,
             side,
+            lead_hours,
             price,
             edge,
             source,
@@ -290,3 +294,217 @@ def test_report_filters_to_d0_xgb_algo_and_outputs_json_safe_values() -> None:
     assert report["by_city"][0]["value"] == "London"
     json.dumps(report, sort_keys=True)
     assert "# D0 XGB Wallet Strategy Layer" in format_markdown(report)
+
+
+def test_report_filters_order_mode_and_strict_d0_lead() -> None:
+    conn = _conn()
+    _schema(conn)
+    _insert_order(
+        conn,
+        order_id=1,
+        city="London",
+        side="YES",
+        bucket="15C",
+        price=0.04,
+        edge=0.18,
+    )
+    _insert_position(
+        conn,
+        position_id=1,
+        order_id=1,
+        city="London",
+        side="YES",
+        bucket="15C",
+        entry_price=0.04,
+        shares=100,
+        cost_basis=4.0,
+        pnl=-4.0,
+    )
+    _insert_order(
+        conn,
+        order_id=2,
+        city="Toronto",
+        side="NO",
+        bucket="27C",
+        price=0.76,
+        edge=-0.16,
+        mode="dry",
+    )
+    _insert_position(
+        conn,
+        position_id=2,
+        order_id=2,
+        city="Toronto",
+        side="NO",
+        bucket="27C",
+        entry_price=0.76,
+        shares=10,
+        cost_basis=7.6,
+        pnl=100.0,
+    )
+    _insert_order(
+        conn,
+        order_id=3,
+        city="Paris",
+        side="NO",
+        bucket="27C",
+        price=0.76,
+        edge=-0.16,
+        lead_hours="abc",
+    )
+    _insert_position(
+        conn,
+        position_id=3,
+        order_id=3,
+        city="Paris",
+        side="NO",
+        bucket="27C",
+        entry_price=0.76,
+        shares=10,
+        cost_basis=7.6,
+        pnl=100.0,
+    )
+    conn.commit()
+
+    report = build_report_from_conn(
+        conn,
+        mode="live",
+        hours=48,
+        now="2026-05-28T00:00:00+00:00",
+    )
+
+    assert report["summary"]["orders"] == 1
+    assert report["by_city"][0]["value"] == "London"
+
+
+def test_report_restores_connection_row_factory() -> None:
+    conn = sqlite3.connect(":memory:")
+    assert conn.row_factory is None
+    _schema(conn)
+    _insert_order(
+        conn,
+        order_id=1,
+        city="London",
+        side="YES",
+        bucket="15C",
+        price=0.04,
+        edge=0.18,
+    )
+    _insert_position(
+        conn,
+        position_id=1,
+        order_id=1,
+        city="London",
+        side="YES",
+        bucket="15C",
+        entry_price=0.04,
+        shares=100,
+        cost_basis=4.0,
+        pnl=-4.0,
+    )
+    conn.commit()
+
+    build_report_from_conn(
+        conn,
+        mode="live",
+        hours=48,
+        now="2026-05-28T00:00:00+00:00",
+    )
+
+    assert conn.row_factory is None
+
+
+def test_report_surfaces_schema_warnings_instead_of_false_zero_report() -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        """
+        CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            mode TEXT,
+            signal_source TEXT,
+            lead_hours INTEGER,
+            execution_algo TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER,
+            mode TEXT,
+            created_at TEXT
+        )
+        """
+    )
+
+    report = build_report_from_conn(
+        conn,
+        mode="live",
+        hours=48,
+        now="2026-05-28T00:00:00+00:00",
+    )
+
+    assert report["summary"]["orders"] == 0
+    assert any("missing v2_positions columns" in item for item in report["schema_warnings"])
+    assert "Schema Warnings" in format_markdown(report)
+
+
+def test_report_roi_uses_same_closed_rows_as_realized_pnl() -> None:
+    conn = _conn()
+    _schema(conn)
+    _insert_order(
+        conn,
+        order_id=1,
+        city="London",
+        side="YES",
+        bucket="15C",
+        price=0.04,
+        edge=0.18,
+    )
+    _insert_position(
+        conn,
+        position_id=1,
+        order_id=1,
+        city="London",
+        side="YES",
+        bucket="15C",
+        entry_price=0.04,
+        shares=100,
+        cost_basis=4.0,
+        pnl=-4.0,
+    )
+    _insert_order(
+        conn,
+        order_id=2,
+        city="Toronto",
+        side="NO",
+        bucket="27C",
+        price=0.76,
+        edge=-0.16,
+    )
+    _insert_position(
+        conn,
+        position_id=2,
+        order_id=2,
+        city="Toronto",
+        side="NO",
+        bucket="27C",
+        entry_price=0.76,
+        shares=10,
+        cost_basis=100.0,
+        pnl=None,
+    )
+    conn.commit()
+
+    report = build_report_from_conn(
+        conn,
+        mode="live",
+        hours=48,
+        now="2026-05-28T00:00:00+00:00",
+    )
+
+    assert report["summary"]["closed"] == 2
+    assert report["summary"]["missing_pnl"] == 1
+    assert report["summary"]["cost_basis"] == 4.0
+    assert report["summary"]["roi"] == -1.0
