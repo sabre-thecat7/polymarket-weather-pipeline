@@ -192,6 +192,113 @@ def _enable_live_order_placement_for_existing_oms_tests(monkeypatch):
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED", True)
 
 
+def test_d0_xgb_wallet_pattern_gate_blocks_avoid(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_WALLET_PATTERN_MODE", "strict", raising=False)
+    oms = OMS(exchange=None, mode="live")
+
+    reason = oms._d0_xgb_wallet_pattern_reject_reason(
+        {
+            "signal_source": "xgb",
+            "variant": "xgb_base",
+            "lead_hours": 0,
+            "wallet_pattern_label": "wallet_pattern_avoid",
+        }
+    )
+
+    assert reason == "d0_xgb_wallet_pattern_avoid"
+
+
+def test_d0_xgb_wallet_pattern_gate_allows_strong(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_WALLET_PATTERN_MODE", "strict", raising=False)
+    oms = OMS(exchange=None, mode="live")
+
+    reason = oms._d0_xgb_wallet_pattern_reject_reason(
+        {
+            "signal_source": "xgb",
+            "variant": "xgb_base",
+            "lead_hours": 0,
+            "wallet_pattern_label": "wallet_pattern_strong",
+        }
+    )
+
+    assert reason is None
+
+
+def test_d0_xgb_wallet_pattern_gate_ignores_dry_mode(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_WALLET_PATTERN_MODE", "strict", raising=False)
+    oms = OMS(exchange=None, mode="dry")
+
+    reason = oms._d0_xgb_wallet_pattern_reject_reason(
+        {
+            "signal_source": "xgb",
+            "variant": "xgb_base",
+            "lead_hours": 0,
+            "wallet_pattern_label": "wallet_pattern_avoid",
+        }
+    )
+
+    assert reason is None
+
+
+def test_d0_xgb_wallet_pattern_gate_ignores_non_d0_xgb(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_WALLET_PATTERN_MODE", "strict", raising=False)
+    oms = OMS(exchange=None, mode="live")
+
+    reason = oms._d0_xgb_wallet_pattern_reject_reason(
+        {
+            "signal_source": "ols",
+            "variant": "xgb_base",
+            "lead_hours": 24,
+            "wallet_pattern_label": "wallet_pattern_avoid",
+        }
+    )
+
+    assert reason is None
+
+
+def test_live_buy_policy_applies_d0_xgb_wallet_pattern_gate(monkeypatch):
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_WALLET_PATTERN_MODE", "strict", raising=False)
+    oms = OMS(exchange=None, mode="live")
+    monkeypatch.setattr(oms, "_d0_xgb_signal_matches_current_local_date", lambda signal: True)
+
+    signal = {
+        "signal_id": 229,
+        "city": "Toronto",
+        "market_date": "2099-01-03",
+        "bucket": "test_d0_xgb_wallet_pattern",
+        "side": "NO",
+        "price": 0.76,
+        "size_usd": 20.0,
+        "edge": -0.16,
+        "signal_source": "xgb",
+        "variant": "xgb_base",
+        "lead_hours": 0,
+        "observed_max_source": "metar",
+        "observed_max_age_min": 5.0,
+        "wallet_pattern_label": "wallet_pattern_avoid",
+    }
+
+    assert (
+        oms._live_buy_policy_reject_reason(signal)
+        == v2cfg.V2_D0_XGB_WALLET_PATTERN_AVOID_REJECT_REASON
+    )
+
+
 def test_oms_schema_adds_d1_yes_lotto_execution_metadata(monkeypatch):
     from v2.oms import OMS
 

@@ -309,6 +309,10 @@ class OMS:
             observed_max_age_min=signal.get("observed_max_age_min"),
         )
         if d0_xgb_reject is None:
+            if d0_xgb_intent:
+                wallet_pattern_reject = self._d0_xgb_wallet_pattern_reject_reason(signal)
+                if wallet_pattern_reject is not None:
+                    return wallet_pattern_reject
             return None
         if d0_xgb_intent:
             return d0_xgb_reject
@@ -416,6 +420,13 @@ class OMS:
         if str(signal.get("signal_source") or "").lower() != "xgb":
             return False
         return str(signal.get("variant") or signal.get("model_variant") or "") == "xgb_base"
+
+    def _d0_xgb_wallet_pattern_reject_reason(self, signal: dict) -> str | None:
+        if self.mode != "live":
+            return None
+        if not self._is_d0_xgb_signal_intent(signal):
+            return None
+        return v2cfg.d0_xgb_wallet_pattern_reject_reason(signal.get("wallet_pattern_label"))
 
     def _apply_xgb_live_sizing_controls(self, signal: dict, size: float) -> float:
         """Apply XGB-only live pilot sizing without changing shadow/dry sizing."""

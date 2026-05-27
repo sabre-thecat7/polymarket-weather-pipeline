@@ -319,6 +319,47 @@ def test_d0_xgb_live_cities_default_to_all_root_cities(monkeypatch):
     assert cfg.V2_D0_XGB_LIVE_CITIES == set(root_config.CITIES)
 
 
+def test_d0_xgb_wallet_pattern_reject_reason_shadow_by_default(monkeypatch):
+    monkeypatch.delenv("V2_D0_XGB_WALLET_PATTERN_MODE", raising=False)
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D0_XGB_WALLET_PATTERN_MODE == "shadow"
+    assert cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_unknown") is None
+
+
+def test_d0_xgb_wallet_pattern_reject_reason_strict(monkeypatch):
+    monkeypatch.setenv("V2_D0_XGB_WALLET_PATTERN_MODE", " strict ")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D0_XGB_WALLET_PATTERN_MODE == "strict"
+    assert cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_strong") is None
+    assert cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_neutral") is None
+    assert (
+        cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_unknown")
+        == "d0_xgb_wallet_pattern_unknown"
+    )
+    assert (
+        cfg.d0_xgb_wallet_pattern_reject_reason("wallet_pattern_avoid")
+        == "d0_xgb_wallet_pattern_avoid"
+    )
+    assert cfg.d0_xgb_wallet_pattern_reject_reason(None) == "d0_xgb_wallet_pattern_unknown"
+
+    monkeypatch.delenv("V2_D0_XGB_WALLET_PATTERN_MODE", raising=False)
+    _reload_v2_config()
+
+
+def test_d0_xgb_wallet_pattern_mode_rejects_invalid_value(monkeypatch):
+    monkeypatch.setenv("V2_D0_XGB_WALLET_PATTERN_MODE", "enforce")
+
+    with pytest.raises(ValueError, match="V2_D0_XGB_WALLET_PATTERN_MODE"):
+        _reload_v2_config()
+
+    monkeypatch.delenv("V2_D0_XGB_WALLET_PATTERN_MODE", raising=False)
+    _reload_v2_config()
+
+
 def test_no_risk_tightening_config_overrides(monkeypatch):
     monkeypatch.setenv("V2_D2_NO_MIN_EDGE", "0.12")
     monkeypatch.setenv("V2_NO_BLOCK_85C_PLUS", "false")
