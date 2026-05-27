@@ -304,9 +304,9 @@ def build_report_from_conn(
     hours: int,
     now: datetime | str | None = None,
 ) -> dict[str, Any]:
+    current_time = _now(now)
     previous_row_factory = conn.row_factory
     conn.row_factory = sqlite3.Row
-    current_time = _now(now)
     try:
         cutoff = current_time - timedelta(hours=hours)
         rows, schema_warnings = _load_rows(conn, mode=mode, cutoff=cutoff)

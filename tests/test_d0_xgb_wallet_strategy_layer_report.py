@@ -1,6 +1,8 @@
 import json
 import sqlite3
 
+import pytest
+
 from scripts.report_d0_xgb_wallet_strategy_layer import (
     build_report_from_conn,
     format_markdown,
@@ -410,6 +412,16 @@ def test_report_restores_connection_row_factory() -> None:
         hours=48,
         now="2026-05-28T00:00:00+00:00",
     )
+
+    assert conn.row_factory is None
+
+
+def test_report_invalid_now_does_not_mutate_connection_row_factory() -> None:
+    conn = sqlite3.connect(":memory:")
+    assert conn.row_factory is None
+
+    with pytest.raises(ValueError):
+        build_report_from_conn(conn, mode="live", hours=48, now="not-a-time")
 
     assert conn.row_factory is None
 
