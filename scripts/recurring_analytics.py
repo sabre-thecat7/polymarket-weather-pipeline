@@ -44,6 +44,21 @@ REPORTS: tuple[RecurringReport, ...] = (
         purpose="D0 XGB rollout order-health check.",
     ),
     RecurringReport(
+        name="d0_source_freshness_2h",
+        cadence="event",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_source_freshness",
+            "--format",
+            "json",
+        ],
+        output_format="json",
+        purpose="Event-driven current D0 observed-source freshness snapshot.",
+    ),
+    RecurringReport(
         name="d0_xgb_live_24h",
         cadence="daily",
         command=[
@@ -261,6 +276,36 @@ REPORTS: tuple[RecurringReport, ...] = (
                     "scripts.report_d0_observation_source_quality",
                     "--days",
                     "60",
+                    "--format",
+                    "json",
+                ],
+                output_format="json",
+            ),
+        ),
+    ),
+    RecurringReport(
+        name="d0_source_freshness_daily",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_source_freshness",
+            "--format",
+            "md",
+        ],
+        output_format="md",
+        purpose="Daily current D0 source freshness/source mix/stale alert.",
+        companion_outputs=(
+            CompanionOutput(
+                name="d0_source_freshness_daily_json",
+                command=[
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "scripts.report_d0_source_freshness",
                     "--format",
                     "json",
                 ],

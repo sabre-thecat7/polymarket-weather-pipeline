@@ -77,6 +77,7 @@ uv run python -m scripts.run_recurring_analytics --name strategy_performance_dai
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_concentration_24h
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_timestamp_alignment_daily
 uv run python -m scripts.run_recurring_analytics --name d0_observation_source_quality_daily
+uv run python -m scripts.run_recurring_analytics --name d0_source_freshness_daily
 uv run python -m scripts.run_recurring_analytics --name d1_yes_lotto_shadow_24h
 uv run python -m scripts.run_recurring_analytics --name fee_spend_daily
 uv run python -m scripts.run_recurring_analytics --name xgb_ols_weekly
@@ -104,6 +105,7 @@ Interpretation rules:
 | D0 XGB concentration | Shows whether open losses are repeated city/side/date exposure or broad model failure | Use `scripts.report_d0_xgb_concentration`; it is analysis-only and must not be treated as a live guard until separately approved |
 | D0 XGB timestamp/source alignment | Shows whether live fills match the exact signal-time evidence or only the latest-key shadow looks good | Use `scripts.report_d0_xgb_timestamp_alignment`; compare `latest_key_shadow`, `linked_signal_time`, and `live_fill` |
 | D0 observation source quality | Shows whether NWS, METAR, IEM/ASOS, WU intraday, and Open-Meteo are aligned to WU settlement | Use `scripts.report_d0_observation_source_quality`; this is source reliability, not trading PF |
+| D0 source freshness | Shows the current Redis observed-source mix, source age, and stale alert state | Use `d0_source_freshness_daily`; cross-check D0 live reports and collector logs before source-gate changes |
 | D1 YES shadow PF/PnL | Live D1 YES BUYs are paused, but dry/shadow signals still need measurement | Use `d1_yes_lotto_shadow_24h` for PF/PnL, source split, fill simulation, and city concentration |
 | D1 YES live audit | Live command is not the daily active sleeve | Run `d1_yes_lotto_live_24h` only on demand to confirm legacy fills/cancels and no unexpected live BUY activity |
 | Fee spend | Shows estimated CLOB fee drag from local v2 fills | Use `fee_spend_daily`; treat classified maker/taker fee as role-confirmed and keep unknown roles in `unknown_conservative_fee`, not actual fee |
