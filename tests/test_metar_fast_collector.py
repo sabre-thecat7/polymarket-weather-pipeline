@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import gzip
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+from v2 import config as v2cfg
+from v2.collectors.metar_fast import (
+    AVIATIONWEATHER_CACHE_URL,
+    AsyncMetarFastCollector,
+    MetarBatchPayload,
+    parse_metar_api_rows,
+    parse_metar_cache_bytes,
+)
+
+
+class FakeRedis:
+    def __init__(self):
+        self.data: dict[str, dict[str, str]] = {}
+
+    async def hgetall(self, key: str):
+        return dict(self.data.get(key, {}))
+
+    async def hdel(self, key: str, *fields: str):
+        bucket = self.data.setdefault(key, {})
+        for field in fields:
+            bucket.pop(field, None)
+
+    async def hset(self, key: str, mapping: dict[str, str]):
+        self.data.setdefault(key, {}).update(mapping)
+
+    async def expire(self, key: str, ttl: int):
+        return True
+
+
+def _pin_station_collector_now(monkeypatch, fixed_now: datetime) -> None:
+    import v2.collectors.station as station_mod
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+    monkeypatch.setattr(station_mod, "datetime", FixedDateTime)
+
+
+def test_parse_metar_api_rows_maps_to_station_rows():
+    rows = parse_metar_api_rows(
+        [
+            {
+                "icaoId": "KLGA",
+                "obsTime": 1774828800,
+                "temp": 20.0,
+                "dewp": 10.0,
+                "wdir": "VRB",
+                "wspd": 9,
+                "wgst": 14,
+                "altim": 1015.2,
+                "visib": "6+",
+                "clouds": [{"cover": "CLR"}],
+            }
+        ],
+        {"KLGA"},
+    )
+
+    assert list(rows) == ["KLGA"]
+    row = rows["KLGA"][0]
+    assert row["station"] == "KLGA"
+    assert row["source"] == "metar"
+    assert row["temp_c"] == 20.0
+    assert row["temp_f"] == pytest.approx(68.0)
+    assert row["dewpoint_f"] == pytest.approx(50.0)
+    assert row["wind_dir"] is None
+    assert row["obs_time"] == "2026-03-30 00:00:00"
+
+
+def test_parse_metar_cache_bytes_filters_configured_stations():
+    payload = (
+        "raw_text,station_id,observation_time,temp_c,dewpoint_c,wind_dir_degrees,"
+        "wind_speed_kt,wind_gust_kt,sea_level_pressure_mb,visibility_statute_mi,sky_cover\n"
+        "KLGA METAR,KLGA,2026-05-28T13:51:00Z,21.0,11.0,180,8,12,1014.0,10,FEW\n"
+        "KZZZ METAR,KZZZ,2026-05-28T13:51:00Z,18.0,8.0,190,7,,1013.0,9,CLR\n"
+    )
+    rows = parse_metar_cache_bytes(gzip.compress(payload.encode("utf-8")), {"KLGA"})
+
+    assert list(rows) == ["KLGA"]
+    assert rows["KLGA"][0]["source"] == "metar"
+    assert rows["KLGA"][0]["temp_f"] == pytest.approx(69.8)
+    assert rows["KLGA"][0]["obs_time"] == "2026-05-28 13:51:00"
+
+
+@pytest.mark.asyncio
+async def test_metar_fast_collector_uses_cache_fallback_on_api_429(monkeypatch):
+    collector = AsyncMetarFastCollector()
+    collector.get_cities = lambda: {
+        "NYC": {
+            "primary_station": "KLGA",
+            "temperature_unit": "fahrenheit",
+            "tz": "America/New_York",
+        }
+    }
+    collector.station_collector.store_sqlite = MagicMock(return_value=1)
+    collector.station_collector.store_redis = AsyncMock(return_value=True)
+
+    api_resp = MagicMock(spec=httpx.Response)
+    api_resp.status_code = 429
+    api_resp.raise_for_status.side_effect = httpx.HTTPStatusError(
+        "rate limited",
+        request=httpx.Request("GET", "https://example.test"),
+        response=api_resp,
+    )
+
+    cache_payload = "station_id,observation_time,temp_c\nKLGA,2026-05-28T13:51:00Z,21.0\n"
+    cache_resp = MagicMock(spec=httpx.Response)
+    cache_resp.status_code = 200
+    cache_resp.content = gzip.compress(cache_payload.encode("utf-8"))
+    cache_resp.raise_for_status = MagicMock()
+
+    client = AsyncMock(spec=httpx.AsyncClient)
+    client.get = AsyncMock(side_effect=[api_resp, cache_resp])
+    client.__aenter__.return_value = client
+    client.__aexit__.return_value = None
+    monkeypatch.setattr(
+        "v2.collectors.metar_fast.httpx.AsyncClient", MagicMock(return_value=client)
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr("v2.collectors.metar_fast.asyncio.sleep", sleep)
+
+    conn = MagicMock()
+    monkeypatch.setattr("v2.collectors.metar_fast.get_db", MagicMock(return_value=conn))
+    log_collection = MagicMock()
+    monkeypatch.setattr("v2.collectors.metar_fast.log_collection", log_collection)
+
+    redis = AsyncMock()
+    bus = AsyncMock()
+    result = await collector.run_cycle(redis, bus)
+
+    assert result.cities_succeeded == 1
+    assert result.rows_inserted == 1
+    assert collector.station_collector.store_sqlite.call_count == 1
+    conn.commit.assert_called_once()
+    assert collector.station_collector.store_redis.await_count == 1
+    assert bus.publish.await_count == 1
+    stream, event = bus.publish.await_args.args
+    assert stream == collector.station_collector.stream_key("NYC")
+    assert event["type"] == "station_sync"
+    assert event["city"] == "NYC"
+    assert event["rows"] == "1"
+    assert client.get.call_args_list[-1].args[0] == AVIATIONWEATHER_CACHE_URL
+    sleep.assert_awaited_once()
+    conn.close.assert_called_once()
+    log_collection.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_metar_fast_collector_publishes_only_when_effective_obs_changes(monkeypatch):
+    fixed_now = datetime(2026, 5, 28, 12, 10, tzinfo=timezone.utc)
+    _pin_station_collector_now(monkeypatch, fixed_now)
+    city_cfg = {
+        "NYC": {
+            "primary_station": "KLGA",
+            "temperature_unit": "fahrenheit",
+            "tz": "UTC",
+        }
+    }
+    rows_by_station = parse_metar_api_rows(
+        [
+            {
+                "icaoId": "KLGA",
+                "obsTime": fixed_now.timestamp(),
+                "temp": 20.0,
+            }
+        ],
+        {"KLGA"},
+    )
+
+    collector = AsyncMetarFastCollector()
+    collector.get_cities = lambda: city_cfg
+    collector.station_collector.get_cities = lambda: city_cfg
+    collector.station_collector.store_sqlite = MagicMock(side_effect=[1, 0])
+    collector._fetch_payload = AsyncMock(
+        return_value=MetarBatchPayload(rows_by_station, "api", "ok")
+    )
+    monkeypatch.setattr("v2.collectors.metar_fast.get_db", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr("v2.collectors.metar_fast.log_collection", MagicMock())
+
+    redis = FakeRedis()
+    bus = AsyncMock()
+
+    first = await collector.run_cycle(redis, bus)
+    assert first.cities_succeeded == 1
+    assert bus.publish.await_count == 1
+    obs_key = v2cfg.KEY_OBS.format(city="NYC")
+    assert redis.data[obs_key]["observed_max_source"] == "metar"
+    assert redis.data[obs_key]["max_so_far"] == "68.0"
+
+    bus.publish.reset_mock()
+    second = await collector.run_cycle(redis, bus)
+
+    assert second.cities_succeeded == 1
+    assert second.rows_inserted == 0
+    bus.publish.assert_not_awaited()

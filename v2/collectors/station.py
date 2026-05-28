@@ -9,6 +9,7 @@ Also runs daily rollup (hourly → daily synthesis) and IEM daily retry.
 Dual-writes to SQLite (station_obs_hourly/station_daily) + Redis (pm:obs:{city}).
 """
 
+import asyncio
 import csv
 import io
 import logging
@@ -30,6 +31,15 @@ log = logging.getLogger(__name__)
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 OPEN_METEO_URL = f"{app_cfg.OPEN_METEO_BASE}/forecast"
+_OBS_REDIS_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _obs_redis_lock(key: str) -> asyncio.Lock:
+    lock = _OBS_REDIS_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _OBS_REDIS_LOCKS[key] = lock
+    return lock
 
 
 def _normalize_obs_time_to_utc(obs_time: str, tz_name: str | None) -> str:
@@ -496,7 +506,7 @@ class AsyncStationCollector(AsyncCollector):
         redis: aioredis.Redis,
         city: str,
         records: list[ParsedRecord],
-    ) -> None:
+    ) -> bool:
         """Update Redis obs cache with latest max temp for this city."""
         city_cfg = self.get_cities()[city]
         is_celsius = city_cfg.get("temperature_unit") == "celsius"
@@ -558,62 +568,64 @@ class AsyncStationCollector(AsyncCollector):
                 }
             )
 
-        if obs_items:
-            key = v2cfg.KEY_OBS.format(city=city)
+        if not obs_items:
+            return False
 
-            ranked_items = [
-                item
-                for item in obs_items
-                if item["source"] is not None and item["source"] in source_rank
+        key = v2cfg.KEY_OBS.format(city=city)
+
+        ranked_items = [
+            item
+            for item in obs_items
+            if item["source"] is not None and item["source"] in source_rank
+        ]
+        if ranked_items:
+            source_groups: dict[str, list[dict]] = {}
+            for item in ranked_items:
+                source_groups.setdefault(item["source"], []).append(item)
+
+            def _latest_source_item(items: list[dict]) -> dict:
+                return max(
+                    items,
+                    key=lambda item: (
+                        item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
+                        item["seq"],
+                    ),
+                )
+
+            fresh_sources = [
+                source
+                for source, items in source_groups.items()
+                if _is_fresh(_latest_source_item(items)["obs_dt"])
             ]
-            if ranked_items:
-                source_groups: dict[str, list[dict]] = {}
-                for item in ranked_items:
-                    source_groups.setdefault(item["source"], []).append(item)
+            candidate_sources = fresh_sources or list(source_groups)
+            best_rank = min(source_rank[source] for source in candidate_sources)
+            best_sources = [
+                source for source in candidate_sources if source_rank[source] == best_rank
+            ]
+            max_candidates = [
+                max(source_groups[source], key=lambda item: item["temp"]) for source in best_sources
+            ]
+        else:
+            max_candidates = obs_items
 
-                def _latest_source_item(items: list[dict]) -> dict:
-                    return max(
-                        items,
-                        key=lambda item: (
-                            item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
-                            item["seq"],
-                        ),
-                    )
+        max_item = max(max_candidates, key=lambda item: item["temp"])
+        max_temp = max_item["temp"]
+        observed_source = max_item["source"]
 
-                fresh_sources = [
-                    source
-                    for source, items in source_groups.items()
-                    if _is_fresh(_latest_source_item(items)["obs_dt"])
-                ]
-                candidate_sources = fresh_sources or list(source_groups)
-                best_rank = min(source_rank[source] for source in candidate_sources)
-                best_sources = [
-                    source for source in candidate_sources if source_rank[source] == best_rank
-                ]
-                max_candidates = [
-                    max(source_groups[source], key=lambda item: item["temp"])
-                    for source in best_sources
-                ]
-            else:
-                max_candidates = obs_items
+        latest_candidates = (
+            [item for item in obs_items if item["source"] == observed_source]
+            if observed_source
+            else obs_items
+        )
+        latest_item = max(
+            latest_candidates,
+            key=lambda item: (
+                item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
+                item["seq"],
+            ),
+        )
 
-            max_item = max(max_candidates, key=lambda item: item["temp"])
-            max_temp = max_item["temp"]
-            observed_source = max_item["source"]
-
-            latest_candidates = (
-                [item for item in obs_items if item["source"] == observed_source]
-                if observed_source
-                else obs_items
-            )
-            latest_item = max(
-                latest_candidates,
-                key=lambda item: (
-                    item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
-                    item["seq"],
-                ),
-            )
-
+        async with _obs_redis_lock(key):
             existing_data = await redis.hgetall(key)
 
             def _decode(value):
@@ -665,6 +677,12 @@ class AsyncStationCollector(AsyncCollector):
             )
             latest_temp = str(latest_item["temp"])
             latest_source = observed_source
+            if (
+                existing_source == latest_source
+                and existing_latest_dt is not None
+                and (latest_item["obs_dt"] is None or existing_latest_dt > latest_item["obs_dt"])
+            ):
+                use_existing_latest = True
             if use_existing_latest:
                 latest_time = _get_existing("latest_time") or ""
                 latest_temp = _get_existing("latest_temp") or ""
@@ -682,8 +700,7 @@ class AsyncStationCollector(AsyncCollector):
             if latest_source and latest_time:
                 mapping["latest_source"] = latest_source
 
-            await redis.hdel(
-                key,
+            tracked_fields = (
                 "observed_max_source",
                 "latest_source",
                 "latest_time",
@@ -691,11 +708,20 @@ class AsyncStationCollector(AsyncCollector):
                 "observed_market_local_date",
                 "max_so_far",
             )
+            changed = any(_get_existing(field) != mapping.get(field) for field in tracked_fields)
+            if not changed:
+                await redis.expire(key, v2cfg.TTL_OBS)
+                return False
+
             await redis.hset(
                 key,
                 mapping=mapping,
             )
+            fields_to_delete = tuple(field for field in tracked_fields if field not in mapping)
+            if fields_to_delete:
+                await redis.hdel(key, *fields_to_delete)
             await redis.expire(key, v2cfg.TTL_OBS)
+            return True
 
     def stream_key(self, city: str) -> str:
         return v2cfg.STREAM_STATION.format(city=city)

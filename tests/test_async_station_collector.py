@@ -34,6 +34,29 @@ def _pin_station_collector_now(monkeypatch, fixed_now: datetime) -> None:
     monkeypatch.setattr(station_mod, "datetime", FixedDateTime)
 
 
+class FakeRedisHash:
+    def __init__(self):
+        self.data: dict[str, dict[str, str]] = {}
+        self.hset_count = 0
+        self.expire_count = 0
+
+    async def hgetall(self, key: str):
+        return dict(self.data.get(key, {}))
+
+    async def hdel(self, key: str, *fields: str):
+        bucket = self.data.setdefault(key, {})
+        for field in fields:
+            bucket.pop(field, None)
+
+    async def hset(self, key: str, mapping: dict[str, str]):
+        self.hset_count += 1
+        self.data.setdefault(key, {}).update(mapping)
+
+    async def expire(self, key: str, ttl: int):
+        self.expire_count += 1
+        return True
+
+
 # ── Mock API responses ─────────────────────────────────────────────────
 
 MOCK_IEM_CSV = """station,valid,tmpf,dwpf,drct,sknt,gust,p01i,vsby,skyc1,mslp
@@ -239,6 +262,37 @@ class TestStationParse:
 
 
 class TestStationStoreRedis:
+    @pytest.mark.asyncio
+    async def test_store_redis_returns_false_when_effective_obs_is_unchanged(self, monkeypatch):
+        """Unchanged D0 obs refreshes TTL but reports no effective update."""
+        fixed_now = datetime(2026, 5, 28, 12, 10, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {"temperature_unit": "fahrenheit", "primary_station": "KLGA", "tz": "UTC"}
+        }
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-28 12:00:00",
+                    "source": "metar",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": 21.1},
+            )
+        ]
+
+        redis = FakeRedisHash()
+
+        first_changed = await collector.store_redis(redis, "NYC", records)
+        second_changed = await collector.store_redis(redis, "NYC", records)
+
+        assert first_changed is True
+        assert second_changed is False
+        assert redis.hset_count == 1
+        assert redis.expire_count == 2
+
     @pytest.mark.asyncio
     async def test_store_redis_tracks_max(self):
         """Redis stores the max temp across all obs in the batch."""
@@ -683,14 +737,11 @@ class TestStationStoreRedis:
             ),
         ]
 
-        await collector.store_redis(redis, "NYC", records)
+        changed = await collector.store_redis(redis, "NYC", records)
 
-        mapping = redis.hset.call_args[1]["mapping"]
-        assert mapping["max_so_far"] == "75.0"
-        assert mapping["observed_max_source"] == "metar"
-        assert mapping["latest_source"] == "metar"
-        assert mapping["latest_time"] == "2026-05-14T03:00:00+00:00"
-        assert mapping["observed_market_local_date"] == "2026-05-13"
+        assert changed is False
+        redis.hset.assert_not_awaited()
+        redis.expire.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_store_redis_same_source_lower_tick_advances_freshness(self, monkeypatch):
@@ -736,6 +787,53 @@ class TestStationStoreRedis:
         assert mapping["latest_source"] == "metar"
         assert mapping["latest_time"] == "16:00"
         assert mapping["latest_temp"] == "70.0"
+
+    @pytest.mark.asyncio
+    async def test_store_redis_same_source_older_tick_does_not_regress_freshness(self, monkeypatch):
+        """An older same-source tick cannot move latest_time backward."""
+        fixed_now = datetime(2026, 5, 14, 20, 30, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(
+            return_value={
+                "max_so_far": "75.0",
+                "observed_max_source": "metar",
+                "observed_market_local_date": "2026-05-14",
+                "latest_source": "metar",
+                "latest_time": "2026-05-14T19:45:00+00:00",
+                "latest_temp": "75.0",
+            }
+        )
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T16:00:00+00:00",
+                    "source": "metar",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        changed = await collector.store_redis(redis, "NYC", records)
+
+        assert changed is False
+        redis.hset.assert_not_awaited()
+        redis.expire.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_store_redis_celsius_city(self):
