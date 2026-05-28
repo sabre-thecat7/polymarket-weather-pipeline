@@ -86,7 +86,7 @@ def test_build_report_counts_live_order_blockers(monkeypatch):
 
     payload = report.build_report(hours=24)
 
-    assert payload["bankroll_live"] == 2500.0
+    assert payload["bankroll_live"] == report.config.LIVE_BANKROLL_START
     assert payload["drawdown_multiplier_live"] == 1.0
     assert payload["live_order_count"] == 3
     assert payload["d0_xgb_hash_only_live_count"] == 1
@@ -303,7 +303,7 @@ def test_strict_live_bankroll_counts_post_epoch_close_for_prior_market_date(monk
             "2026-05-21T05:00:00Z",
             "2026-05-21T05:00:00Z",
             "2026-05-20T23:00:00Z",
-            -100.0,
+            -50.0,
         ),
     )
     monkeypatch.setattr(report, "_open_trading_conn", lambda: conn)
@@ -312,7 +312,7 @@ def test_strict_live_bankroll_counts_post_epoch_close_for_prior_market_date(monk
     payload = report.build_report(hours=24)
 
     assert payload["bankroll_read_ok"] is True
-    assert payload["bankroll_live"] == 2400.0
+    assert payload["bankroll_live"] == report.config.LIVE_BANKROLL_START - 50.0
     assert payload["drawdown_multiplier_live"] == 1.0
     assert payload["green"] is False
 

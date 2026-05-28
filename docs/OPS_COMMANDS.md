@@ -38,7 +38,7 @@ Expected:
 | Health status | System is safe to observe or trade | `Overall: GO` or only known non-trading warnings |
 | Process count | Avoid duplicate live placers | Exactly one `v2.main` and one scheduler process |
 | Collector freshness | D0 decisions need current weather and market state | Forecast, station, and market snapshots fresh |
-| Live bankroll basis | Order sizing should use the clean `$2,500` deployment base | `bankroll_live >= 2500` and `drawdown_multiplier_live == 1.0` after reset |
+| Live bankroll basis | Order sizing should use the clean `$1,600` deployment base | `bankroll_live >= 1600` and `drawdown_multiplier_live == 1.0` after reset |
 | Daily loss cap | Disabled by design during the current data-collection window | `loss_cap_pct == 0.0` and no `daily_loss_cap` alert |
 | D0 XGB posture | Live D0 XGB should be routable | No current CLOB, ghost, stale-source, or min-share blocker |
 

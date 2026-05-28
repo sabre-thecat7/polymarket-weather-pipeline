@@ -312,7 +312,7 @@ def build_report(hours: int = 24) -> dict[str, Any]:
             payload["schema_ok"]
             and payload["bankroll_read_ok"]
             and payload["live_bankroll_epoch_configured"]
-            and payload["bankroll_live"] >= 2500.0
+            and payload["bankroll_live"] >= float(config.LIVE_BANKROLL_START)
             and payload["drawdown_multiplier_live"] == 1.0
             and payload["d0_xgb_hash_only_live_count"] == 0
             and payload["d0_xgb_sent_without_clob_count"] == 0

@@ -23,7 +23,7 @@ BANKROLL = 5_000.0  # Strategy J clean slate (was $2,500, raised Apr 6)
 # ── Shared live bankroll base ─────────────────────────────────────
 # V2 effective_bankroll(mode="live") reads this as the live compounding base.
 # V1 autoexec.py / equity.py also still reference it for backward compat.
-LIVE_BANKROLL_START = 2_500.0  # $2.5K, top-8 live scale-up (was $1K)
+LIVE_BANKROLL_START = 1_600.0  # $1.6K live risk base, reset May 28 after D0 XGB source gate
 LIVE_COMPOUNDING = True
 LIVE_MAX_EXPOSURE = 0.80
 LIVE_DAILY_LOSS_PCT = 0.08
