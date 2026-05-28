@@ -111,7 +111,7 @@ Interpretation rules:
 | Segment conclusions | Avoid overreacting to small samples | Require resolved-date and closed-position counts before kill/enable decisions |
 | Legacy edge script | Useful background, not current D0 XGB truth | Treat `scripts.agents.edge_analysis` as broad context unless updated to current live tables |
 | Side/source slices | PF can differ sharply by side and source | Split by YES/NO, edge bucket, city, tier, source, and observation freshness |
-| Source recommendation | IEM/ASOS and METAR currently look like better D0 running-max fallbacks than NWS latest | WU intraday is rank 0 only when fresh and actually wired; otherwise prefer IEM/ASOS, then METAR, then reduced-confidence NWS latest, then Open-Meteo proxy. Open-Meteo remains blocked for live D0 XGB by default |
+| Source recommendation | Live D0 XGB should use only fresh observed running-max evidence | `WU intraday` if fresh and wired, otherwise `IEM/ASOS`, then `METAR`. Live D0 XGB should reject `NWS latest`, `Open-Meteo proxy`, unknown source, missing source, and source age `>15m`; keep blocked sources in analytics/shadow. |
 
 Optional fixed-TP live SELL verification:
 
