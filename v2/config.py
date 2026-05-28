@@ -441,6 +441,11 @@ V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN = _env_float_strict(
     "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN",
     75.0,
 )
+V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN = _env_float_strict(
+    "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN",
+    15.0,
+)
+V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES = frozenset({"wu_intraday", "iem_asos", "metar"})
 V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER = _env_float_strict(
     "V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER",
     0.50,
@@ -515,6 +520,15 @@ V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON = "d0_xgb_open_meteo_live_block"
 V2_D0_XGB_EDGE_5_TO_10_REJECT_REASON = "d0_xgb_edge_5_10_block"
 V2_D0_XGB_YES_LOTTO_15_PLUS_REJECT_REASON = "d0_xgb_yes_lotto_15_plus_block"
 V2_D0_XGB_SOURCE_STALE_REJECT_REASON = "d0_xgb_running_max_source_stale"
+V2_D0_XGB_OBSERVED_SOURCE_MISSING_REJECT_REASON = "d0_xgb_observed_source_missing"
+V2_D0_XGB_OBSERVED_SOURCE_UNKNOWN_REJECT_REASON = "d0_xgb_observed_source_unknown"
+V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_NWS_REJECT_REASON = "d0_xgb_observed_source_disallowed_nws"
+V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON = (
+    "d0_xgb_observed_source_disallowed_open_meteo"
+)
+V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_REJECT_REASON = "d0_xgb_observed_source_disallowed"
+V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON = "d0_xgb_observed_age_invalid"
+V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON = "d0_xgb_observed_age_stale_gt_15m"
 V2_D0_XGB_BUDGET_REJECT_REASON = "d0_xgb_budget_cap"
 V2_D0_XGB_CITY_BUDGET_REJECT_REASON = "d0_xgb_city_budget_cap"
 V2_D0_XGB_CITY_REJECT_REASON = "d0_xgb_city_not_enabled"
@@ -806,6 +820,36 @@ def d0_xgb_source_quality(
     return "blocked"
 
 
+def live_d0_xgb_observed_source_reject_reason(
+    observed_max_source: str | None,
+    observed_max_age_min: float | None,
+) -> str | None:
+    raw_source = str(observed_max_source or "").strip()
+    if not raw_source:
+        return V2_D0_XGB_OBSERVED_SOURCE_MISSING_REJECT_REASON
+
+    source = normalize_observation_source(raw_source)
+    if source is None:
+        return V2_D0_XGB_OBSERVED_SOURCE_UNKNOWN_REJECT_REASON
+    if source == "nws_latest":
+        return V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_NWS_REJECT_REASON
+    if source == "open_meteo_proxy":
+        return V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON
+    if source not in V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES:
+        return V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_REJECT_REASON
+
+    try:
+        age = float(observed_max_age_min)
+    except (TypeError, ValueError):
+        return V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON
+    if not math.isfinite(age) or age < 0:
+        return V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON
+    if age > V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
+        return V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+
+    return None
+
+
 def d0_xgb_wallet_pattern_reject_reason(label: str | None) -> str | None:
     if V2_D0_XGB_WALLET_PATTERN_MODE != "strict":
         return None
@@ -860,11 +904,12 @@ def live_d0_xgb_reject_reason(
         return V2_D0_XGB_EDGE_REJECT_REASON
 
     abs_edge = abs(raw_edge)
-    source_name = normalize_observation_source(observed_max_source)
-    if V2_D0_XGB_BLOCK_OPEN_METEO_LIVE and source_name == "open_meteo_proxy":
-        return V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
-    if d0_xgb_source_quality(observed_max_source, observed_max_age_min) == "blocked":
-        return V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+    source_reject = live_d0_xgb_observed_source_reject_reason(
+        observed_max_source,
+        observed_max_age_min,
+    )
+    if source_reject is not None:
+        return source_reject
 
     if V2_D0_XGB_BLOCK_EDGE_5_TO_10_LIVE and d0_xgb_edge_bucket(raw_edge) == "5-10%":
         return V2_D0_XGB_EDGE_5_TO_10_REJECT_REASON

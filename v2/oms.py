@@ -5168,14 +5168,12 @@ class OMS:
                 source_metadata = await self._d0_xgb_current_source_metadata(order)
                 order["observed_max_source"] = source_metadata.get("observed_max_source")
                 order["observed_max_age_min"] = source_metadata.get("observed_max_age_min")
-                if (
-                    v2cfg.d0_xgb_source_quality(
-                        order.get("observed_max_source"),
-                        order.get("observed_max_age_min"),
-                    )
-                    == "blocked"
-                ):
-                    await _cancel_and_count(order, v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON)
+                source_reject = v2cfg.live_d0_xgb_observed_source_reject_reason(
+                    order.get("observed_max_source"),
+                    order.get("observed_max_age_min"),
+                )
+                if source_reject is not None:
+                    await _cancel_and_count(order, source_reject)
                     continue
 
                 min_edge = self._d0_xgb_retained_edge_floor(
