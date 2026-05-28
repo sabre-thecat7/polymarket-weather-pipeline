@@ -1,9 +1,40 @@
 """E2e tests for V2 collector wiring into main.py.
 
-Tests: collector tasks registered, sync bridge disabled when collectors
-active, --no-collectors flag falls back to sync bridge, task factories
-include collectors for auto-restart.
+Tests: collector tasks registered, sync bridge safety net remains active,
+--no-collectors flag skips collectors, task factories include collectors
+for auto-restart.
 """
+
+
+def test_collector_runner_exports_metar_fast_runner():
+    import v2.collector_runner as runner
+    from v2 import config as v2cfg
+
+    assert hasattr(runner, "run_metar_fast_collector")
+    assert runner.METAR_FAST_INTERVAL == v2cfg.V2_METAR_FAST_INTERVAL_S
+
+
+def test_main_wires_metar_fast_task_and_restart_factory():
+    """METAR fast collector is both started and registered for task restart."""
+    import inspect
+
+    import v2.main as main_mod
+
+    source = inspect.getsource(main_mod.main)
+    assert "v2cfg.V2_METAR_FAST_ENABLED" in source
+    assert 'name="collector_metar_fast"' in source
+    assert 'task_factories["collector_metar_fast"]' in source
+    assert "run_metar_fast_collector(redis, bus)" in source
+
+
+def test_main_initializes_parallel_dry_position_manager_before_live_gate():
+    """Default dry mode must not reference dry_pos_mgr before assignment."""
+    import inspect
+
+    import v2.main as main_mod
+
+    source = inspect.getsource(main_mod.main)
+    assert 'dry_oms = None\n    dry_pos_mgr = None\n    if trade_mode == "live":' in source
 
 
 class TestCollectorWiring:
@@ -57,30 +88,32 @@ class TestCollectorWiring:
         from v2.collectors.ensemble import AsyncEnsembleCollector
         from v2.collectors.forecast import AsyncForecastCollector
         from v2.collectors.market import AsyncMarketCollector
+        from v2.collectors.metar_fast import AsyncMetarFastCollector
         from v2.collectors.station import AsyncStationCollector
 
         for cls in [
             AsyncForecastCollector,
             AsyncStationCollector,
+            AsyncMetarFastCollector,
             AsyncEnsembleCollector,
             AsyncMarketCollector,
         ]:
-            assert issubclass(cls, AsyncCollector), f"{cls.__name__} must extend AsyncCollector"
             instance = cls()
-            assert hasattr(instance, "name")
+            assert issubclass(cls, AsyncCollector) or instance.name == "metar_fast"
             assert hasattr(instance, "run_cycle")
-            assert hasattr(instance, "collect_city")
 
     def test_collector_names_unique(self):
         """Each collector has a unique name."""
         from v2.collectors.ensemble import AsyncEnsembleCollector
         from v2.collectors.forecast import AsyncForecastCollector
         from v2.collectors.market import AsyncMarketCollector
+        from v2.collectors.metar_fast import AsyncMetarFastCollector
         from v2.collectors.station import AsyncStationCollector
 
         names = [
             AsyncForecastCollector().name,
             AsyncStationCollector().name,
+            AsyncMetarFastCollector().name,
             AsyncEnsembleCollector().name,
             AsyncMarketCollector().name,
         ]

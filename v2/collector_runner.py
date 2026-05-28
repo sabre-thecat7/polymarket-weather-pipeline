@@ -1,6 +1,6 @@
 """Collector runner: manages async collector lifecycle within V2 main loop.
 
-Runs all 4 collectors (forecast, station, ensemble, market) on their
+Runs all 5 collectors (forecast, station, METAR fast, ensemble, market) on their
 respective intervals, using the smart poller for forecast scheduling.
 Each collector runs as its own async task with independent error handling.
 """
@@ -10,9 +10,11 @@ import logging
 
 import redis.asyncio as aioredis
 
+from v2 import config as v2cfg
 from v2.collectors.ensemble import AsyncEnsembleCollector
 from v2.collectors.forecast import AsyncForecastCollector
 from v2.collectors.market import AsyncMarketCollector
+from v2.collectors.metar_fast import AsyncMetarFastCollector
 from v2.collectors.smart_poller import SmartPoller
 from v2.collectors.station import AsyncStationCollector
 from v2.event_bus import EventBus
@@ -23,6 +25,7 @@ log = logging.getLogger(__name__)
 STATION_INTERVAL = 900  # 15 min
 ENSEMBLE_INTERVAL = 21600  # 6 hours
 MARKET_INTERVAL = 180  # 3 min
+METAR_FAST_INTERVAL = v2cfg.V2_METAR_FAST_INTERVAL_S
 
 
 async def run_forecast_collector(
@@ -92,6 +95,32 @@ async def run_station_collector(
             log.exception("Station collector cycle failed")
 
         await asyncio.sleep(STATION_INTERVAL)
+
+
+async def run_metar_fast_collector(
+    redis: aioredis.Redis,
+    bus: EventBus,
+) -> None:
+    """Run the METAR fast freshness collector."""
+    collector = AsyncMetarFastCollector()
+    log.info("METAR fast collector started (every %ds)", METAR_FAST_INTERVAL)
+
+    while True:
+        try:
+            result = await collector.run_cycle(redis, bus)
+            if result.rows_inserted > 0:
+                log.info(
+                    "METAR fast: %d rows, %d skipped, %.1fs",
+                    result.rows_inserted,
+                    result.rows_skipped,
+                    result.duration_s,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("METAR fast collector cycle failed")
+
+        await asyncio.sleep(METAR_FAST_INTERVAL)
 
 
 async def run_ensemble_collector(
