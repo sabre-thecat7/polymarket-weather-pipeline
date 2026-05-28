@@ -445,6 +445,43 @@ V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN = _env_float_strict(
     "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN",
     15.0,
 )
+V2_METAR_FAST_ENABLED = _env_bool("V2_METAR_FAST_ENABLED", True)
+V2_METAR_FAST_INTERVAL_S = _env_int_strict(
+    "V2_METAR_FAST_INTERVAL_S",
+    180,
+    min_value=60,
+)
+V2_METAR_FAST_MIN_REQUEST_GAP_S = _env_int_strict(
+    "V2_METAR_FAST_MIN_REQUEST_GAP_S",
+    60,
+    min_value=30,
+)
+V2_METAR_FAST_BACKOFF_BASE_S = _env_int_strict(
+    "V2_METAR_FAST_BACKOFF_BASE_S",
+    60,
+    min_value=30,
+)
+V2_METAR_FAST_BACKOFF_MAX_S = _env_int_strict(
+    "V2_METAR_FAST_BACKOFF_MAX_S",
+    900,
+    min_value=60,
+)
+V2_IEM_BATCH_ENABLED = _env_bool("V2_IEM_BATCH_ENABLED", True)
+V2_IEM_429_COOLDOWN_S = _env_int_strict(
+    "V2_IEM_429_COOLDOWN_S",
+    1800,
+    min_value=60,
+)
+V2_D0_SOURCE_STALE_ALERT_PCT = _env_float_strict(
+    "V2_D0_SOURCE_STALE_ALERT_PCT",
+    0.40,
+    min_value=0.0,
+)
+V2_D0_SOURCE_STALE_ALERT_CYCLES = _env_int_strict(
+    "V2_D0_SOURCE_STALE_ALERT_CYCLES",
+    2,
+    min_value=1,
+)
 V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES = frozenset({"wu_intraday", "iem_asos", "metar"})
 V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER = _env_float_strict(
     "V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER",
