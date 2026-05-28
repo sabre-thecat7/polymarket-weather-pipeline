@@ -19,6 +19,24 @@ from v2 import config as v2cfg  # noqa: E402
 WORKING_STATUSES = frozenset({"new", "sent", "acked", "partial"})
 TERMINAL_POSITION_STATUSES = frozenset({"closed", "resolved", "settled"})
 OPEN_METEO_SOURCES = frozenset({"open_meteo", "open_meteo_proxy"})
+FRESH_ALLOWED_SOURCES = frozenset({"wu_intraday", "iem_asos", "metar"})
+DISALLOWED_SOURCE_REJECT_REASONS = frozenset(
+    {
+        "d0_xgb_observed_source_disallowed_nws",
+        "d0_xgb_observed_source_disallowed_open_meteo",
+        "d0_xgb_observed_source_disallowed",
+        "d0_xgb_observed_source_unknown",
+        "d0_xgb_observed_source_missing",
+        "d0_xgb_open_meteo_live_block",
+    }
+)
+STALE_SOURCE_REJECT_REASONS = frozenset(
+    {
+        "d0_xgb_observed_age_stale_gt_15m",
+        "d0_xgb_observed_age_invalid",
+        "d0_xgb_running_max_source_stale",
+    }
+)
 
 
 def _row_dict(row) -> dict[str, Any]:
@@ -137,6 +155,18 @@ def _edge_bucket(edge: Any) -> str:
     if value < 0.15:
         return "10-15%"
     return "15%+"
+
+
+def _source_age_bucket(value: Any) -> str:
+    try:
+        age = float(value)
+    except (TypeError, ValueError):
+        return "unknown"
+    if not age >= 0:
+        return "invalid"
+    if age <= 15.0:
+        return "fresh_le_15m"
+    return "stale_gt_15m"
 
 
 def _pf_summary(rows: list[dict[str, Any]]) -> dict[str, float | int | None]:
@@ -367,6 +397,27 @@ def build_report_from_conn(
         for row in rows
         if _status(row) == "rejected"
     )
+    source_age_bucket_counts = Counter(
+        _source_age_bucket(row.get("observed_max_age_min")) for row in rows
+    )
+    accepted_source_age_bucket_counts = Counter(
+        _source_age_bucket(row.get("observed_max_age_min"))
+        for row in rows
+        if _accepted_by_policy(row)
+    )
+    fresh_allowed_source_accepted_count = sum(
+        1
+        for row in rows
+        if _accepted_by_policy(row)
+        and str(row.get("observed_max_source") or "").strip().lower() in FRESH_ALLOWED_SOURCES
+        and _source_age_bucket(row.get("observed_max_age_min")) == "fresh_le_15m"
+    )
+    disallowed_source_reject_count = sum(
+        reject_reason_counts.get(reason, 0) for reason in DISALLOWED_SOURCE_REJECT_REASONS
+    )
+    stale_source_reject_count = sum(
+        reject_reason_counts.get(reason, 0) for reason in STALE_SOURCE_REJECT_REASONS
+    )
     accepted_open_meteo_count = sum(
         1 for row in rows if _accepted_by_policy(row) and _is_open_meteo_source(row)
     )
@@ -428,10 +479,15 @@ def build_report_from_conn(
         "model_variant_counts": dict(model_variant_counts),
         "source_counts": dict(source_counts),
         "source_quality_counts": dict(source_quality_counts),
+        "source_age_bucket_counts": dict(source_age_bucket_counts),
+        "accepted_source_age_bucket_counts": dict(accepted_source_age_bucket_counts),
         "source_age_p95_min": source_age_p95,
         "stale_source_count": source_quality_counts.get("blocked", 0),
         "terminal_reason_counts": dict(terminal_counts),
         "reject_reason_counts": dict(reject_reason_counts),
+        "fresh_allowed_source_accepted_count": fresh_allowed_source_accepted_count,
+        "disallowed_source_reject_count": disallowed_source_reject_count,
+        "stale_source_reject_count": stale_source_reject_count,
         "min_order_shares_floor": min_order_shares_floor,
         "below_min_shares_count": reject_reason_counts.get("below_min_shares", 0),
         "accepted_below_min_share_count": accepted_below_min_share_count,

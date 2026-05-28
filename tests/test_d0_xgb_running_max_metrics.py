@@ -226,6 +226,96 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
     assert report["summary"]["accepted_policy_violation_count"] == 2
 
 
+def test_report_summarizes_source_age_buckets_and_new_source_rejects():
+    conn = setup_conn()
+    conn.executemany(
+        """INSERT INTO v2_orders
+           (id, created_at, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, lead_hours, execution_algo, execution_stage,
+            terminal_reason, reject_reason, observed_max_source, observed_max_age_min)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            (
+                1,
+                "2026-05-28T12:00:00+00:00",
+                "NYC",
+                "2026-05-28",
+                "70-71",
+                "NO",
+                0.60,
+                25,
+                42,
+                -0.12,
+                "xgb",
+                "acked",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                "passive",
+                None,
+                None,
+                "metar",
+                14.9,
+            ),
+            (
+                2,
+                "2026-05-28T12:01:00+00:00",
+                "NYC",
+                "2026-05-28",
+                "72-73",
+                "NO",
+                0.60,
+                25,
+                42,
+                -0.12,
+                "xgb",
+                "rejected",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                None,
+                "d0_xgb_observed_source_disallowed_nws",
+                "nws",
+                5.0,
+            ),
+            (
+                3,
+                "2026-05-28T12:02:00+00:00",
+                "NYC",
+                "2026-05-28",
+                "74-75",
+                "NO",
+                0.60,
+                25,
+                42,
+                -0.12,
+                "xgb",
+                "rejected",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                None,
+                "d0_xgb_observed_age_stale_gt_15m",
+                "metar",
+                15.1,
+            ),
+        ],
+    )
+    conn.commit()
+
+    report = build_report_from_conn(conn, mode="live", hours=24, now="2026-05-28T13:00:00+00:00")
+    summary = report["summary"]
+
+    assert summary["source_age_bucket_counts"]["fresh_le_15m"] == 2
+    assert summary["source_age_bucket_counts"]["stale_gt_15m"] == 1
+    assert summary["accepted_source_age_bucket_counts"] == {"fresh_le_15m": 1}
+    assert summary["fresh_allowed_source_accepted_count"] == 1
+    assert summary["disallowed_source_reject_count"] == 1
+    assert summary["stale_source_reject_count"] == 1
+
+
 def test_report_summarizes_d0_xgb_pf_by_side_edge_tier_and_source():
     conn = setup_conn()
     conn.executemany(
