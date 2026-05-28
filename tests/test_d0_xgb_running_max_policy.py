@@ -41,7 +41,7 @@ def reject_reason(**overrides):
         "signal_source": "xgb",
         "variant": "xgb_base",
         "observed_max_source": "metar",
-        "observed_max_age_min": 20,
+        "observed_max_age_min": 10,
     }
     params.update(overrides)
     return v2cfg.live_d0_xgb_reject_reason(**params)
@@ -75,25 +75,33 @@ def test_d0_xgb_blocks_open_meteo_live_source_by_default(monkeypatch):
 
     assert (
         reject_reason(observed_max_source="open_meteo_proxy", observed_max_age_min=10)
-        == v2cfg.V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON
     )
     assert (
         reject_reason(observed_max_source="open_meteo", observed_max_age_min=10)
-        == v2cfg.V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON
     )
     assert (
         reject_reason(observed_max_source="current", observed_max_age_min=10)
-        == v2cfg.V2_D0_XGB_OPEN_METEO_SOURCE_REJECT_REASON
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON
     )
 
 
-def test_d0_xgb_can_keep_open_meteo_shadow_quality_when_live_block_disabled(monkeypatch):
+def test_d0_xgb_keeps_reduced_source_quality_for_shadow_but_not_live_routing(monkeypatch):
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_BLOCK_OPEN_METEO_LIVE", False)
 
+    # The legacy Open-Meteo flag no longer re-enables live D0 XGB routing.
+    # It only preserves reduced source quality for shadow/analytics consumers.
     assert v2cfg.d0_xgb_source_quality("open_meteo_proxy", 10) == "reduced"
-    assert reject_reason(observed_max_source="open_meteo_proxy", observed_max_age_min=10) is None
     assert v2cfg.d0_xgb_source_quality("nws_latest", 10) == "reduced"
-    assert reject_reason(observed_max_source="nws_latest", observed_max_age_min=10) is None
+    assert (
+        reject_reason(observed_max_source="open_meteo_proxy", observed_max_age_min=10)
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="nws_latest", observed_max_age_min=10)
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_NWS_REJECT_REASON
+    )
 
 
 def test_d0_xgb_keeps_iem_metar_and_wu_full_confidence():
@@ -129,11 +137,58 @@ def test_d0_xgb_blocks_non_xgb_or_non_base_variant():
     assert reject_reason(variant="xgb_cqr") == v2cfg.V2_D0_XGB_SOURCE_REJECT_REASON
 
 
-def test_d0_xgb_requires_fresh_observation_source():
-    assert reject_reason(observed_max_source=None) == v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON
-    assert reject_reason(observed_max_age_min=999) == v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+def test_d0_xgb_requires_known_allowed_fresh_observation_source():
     assert (
-        reject_reason(observed_max_age_min=math.nan) == v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+        reject_reason(observed_max_source=None)
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_MISSING_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="")
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_MISSING_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="bad_source")
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_UNKNOWN_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="nws_latest", observed_max_age_min=5)
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_NWS_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="nws", observed_max_age_min=5)
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_NWS_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="open_meteo_proxy", observed_max_age_min=5)
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="open_meteo", observed_max_age_min=5)
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON
+    )
+
+
+def test_d0_xgb_requires_observation_age_at_or_below_live_limit(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+
+    assert reject_reason(observed_max_source="wu_intraday", observed_max_age_min=15.0) is None
+    assert reject_reason(observed_max_source="iem_asos", observed_max_age_min=15.0) is None
+    assert reject_reason(observed_max_source="metar", observed_max_age_min=15.0) is None
+    assert (
+        reject_reason(observed_max_source="metar", observed_max_age_min=15.1)
+        == v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="metar", observed_max_age_min=None)
+        == v2cfg.V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="metar", observed_max_age_min=math.nan)
+        == v2cfg.V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="metar", observed_max_age_min=-0.1)
+        == v2cfg.V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON
     )
 
 
@@ -258,7 +313,7 @@ def d0_signal(**overrides):
         "variant": "xgb_base",
         "lead_hours": 0,
         "observed_max_source": "metar",
-        "observed_max_age_min": 20,
+        "observed_max_age_min": 10,
         "order_action": "BUY",
         "local_hour": 15,
         "hours_to_peak": 1.0,
@@ -296,7 +351,7 @@ def test_oms_live_policy_keeps_d0_xgb_specific_reject_reasons():
     oms = OMS(mode="live")
     assert (
         oms._live_buy_policy_reject_reason(d0_signal(observed_max_age_min=999))
-        == v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+        == v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
     )
     assert (
         oms._live_buy_policy_reject_reason(d0_signal(edge=-0.01))
@@ -342,18 +397,22 @@ def test_oms_applies_d0_xgb_no_size_cap():
     ) == pytest.approx(v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD)
 
 
-def test_oms_applies_d0_xgb_proxy_source_size_downgrade_when_open_meteo_block_disabled(monkeypatch):
+def test_oms_does_not_apply_d0_xgb_live_sizing_to_disallowed_open_meteo(monkeypatch):
     from v2.oms import OMS
 
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_BLOCK_OPEN_METEO_LIVE", False)
     oms = OMS(mode="live")
+    signal = d0_signal(side="NO", observed_max_source="open_meteo_proxy")
+
+    assert (
+        oms._live_buy_policy_reject_reason(signal)
+        == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON
+    )
     size = oms._apply_d0_xgb_live_sizing_controls(
-        d0_signal(side="NO", observed_max_source="open_meteo_proxy"),
+        signal,
         500.0,
     )
-    assert size == pytest.approx(
-        v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD * v2cfg.V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER
-    )
+    assert size == pytest.approx(500.0)
 
 
 def test_oms_applies_d0_xgb_min_post_notional_after_risk_sizing():
@@ -568,6 +627,7 @@ def test_oms_tags_live_d0_xgb_order_for_dashboard(monkeypatch):
                 new_callable=AsyncMock,
                 return_value={"ask_depth": 0, "bid_depth": 0},
             ),
+            patch("v2.bankroll.effective_bankroll", return_value=2500.0),
             patch.object(oms, "_place_live_order", new_callable=AsyncMock),
         ):
             result = await oms.on_signal(d0_signal())
@@ -1650,7 +1710,7 @@ def test_oms_persists_d0_xgb_policy_rejection_with_strategy_tag(monkeypatch):
     assert result is None
     inserted = mock_insert.call_args.args[0]
     assert inserted["status"] == OrderState.REJECTED.value
-    assert inserted["reject_reason"] == v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON
+    assert inserted["reject_reason"] == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_MISSING_REJECT_REASON
     assert inserted["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
 
 
@@ -2902,7 +2962,7 @@ async def test_d0_xgb_revalidation_reposts_no_before_final_cross(monkeypatch):
     monkeypatch.setattr(
         oms,
         "_d0_xgb_current_source_metadata",
-        AsyncMock(return_value={"observed_max_source": "nws_latest", "observed_max_age_min": 5.0}),
+        AsyncMock(return_value={"observed_max_source": "metar", "observed_max_age_min": 5.0}),
     )
     monkeypatch.setattr(oms, "_read_book_depth", depth)
     monkeypatch.setattr(oms, "on_signal", on_signal)
@@ -2914,7 +2974,7 @@ async def test_d0_xgb_revalidation_reposts_no_before_final_cross(monkeypatch):
     assert posted[0]["price"] == 0.27
     assert posted[0]["edge"] == pytest.approx(-0.20)
     assert posted[0]["_execution_stage"] == "improve_1"
-    assert posted[0]["observed_max_source"] == "nws_latest"
+    assert posted[0]["observed_max_source"] == "metar"
     assert posted[0]["observed_max_age_min"] == pytest.approx(5.0)
 
 
@@ -3135,7 +3195,7 @@ async def test_d0_xgb_revalidation_fails_closed_without_running_max_source(monke
     stats = await oms.revalidate_d0_xgb_orders()
 
     assert stats["cancelled"] == 1
-    assert cancelled == [v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON]
+    assert cancelled == [v2cfg.V2_D0_XGB_OBSERVED_SOURCE_MISSING_REJECT_REASON]
 
 
 @pytest.mark.asyncio
