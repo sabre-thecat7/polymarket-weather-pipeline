@@ -1111,6 +1111,9 @@
             } else if (entryStrategy === 'passive_no_empty_book') {
                 srcPill = '<span class="pill pill-passive">PASSIVE</span>';
             }
+            const routerPill = p.d0_xgb_strategy_display
+                ? `<span class="pill pill-running-max">${escapeHtml(p.d0_xgb_strategy_display)}</span>`
+                : '';
             // TP Status: separate configured strategy from actual SELL order state.
             const tpSellSegments = new Set([
                 'yes_lotto',
@@ -1177,7 +1180,7 @@
                 <td class="p-2 text-right">${p.shares}</td>
                 <td class="p-2 text-right">${fmtUsd(p.cost_basis)}</td>
                 <td class="p-2 text-right font-mono ${pnlClass(p.current_value - p.cost_basis)}">${fmtUsd(p.current_value)}</td>
-                <td class="p-2 text-center">${srcPill}</td>
+                <td class="p-2 text-center">${srcPill}${routerPill ? `<div class="mt-1">${routerPill}</div>` : ''}</td>
                 <td class="p-2 text-center">${exitPill}</td>
                 <td class="p-2 text-center text-xs">${tpStatus}</td>
             </tr>`;
@@ -1443,6 +1446,9 @@
             } else if (source === 'running_max') {
                 srcPill = '<span class="pill pill-running-max">RUNNING MAX</span>';
             }
+            const routerPill = o.d0_xgb_strategy_display
+                ? `<span class="pill pill-running-max">${escapeHtml(o.d0_xgb_strategy_display)}</span>`
+                : '';
             const statusClass = o.status === 'filled' ? 'positive' : 'negative';
             const lead = o.lead_label || ((o.lead_hours || 0) < 12 ? 'D-0' : 'D-1');
             const leadColor = lead === 'D-0' ? 'text-green-400' : 'text-blue-400';
@@ -1475,7 +1481,7 @@
                 <td class="p-1 text-right font-mono">${(o.price || 0).toFixed(3)}</td>
                 <td class="p-1 text-right">${fmtUsd(o.size_usd)}</td>
                 <td class="p-1 text-right font-mono">${((o.edge || 0) * 100).toFixed(1)}%</td>
-                <td class="p-1 text-center"${reasonTitle}>${srcPill}${reason ? `<div class="text-[10px] text-slate-500 truncate max-w-[120px]">${escapeHtml(reason)}</div>` : ''}</td>
+                <td class="p-1 text-center"${reasonTitle}>${srcPill}${routerPill ? `<div class="mt-1">${routerPill}</div>` : ''}${reason ? `<div class="text-[10px] text-slate-500 truncate max-w-[120px]">${escapeHtml(reason)}</div>` : ''}</td>
                 <td class="p-1 text-right ${askClass}" title="Ask spread (book depth)">${askSpread}</td>
                 <td class="p-1 text-center ${statusClass}">${o.status}</td>
             </tr>`;
@@ -1570,6 +1576,12 @@
             } else if (source === 'running_max') {
                 srcPill = '<span class="pill pill-running-max">RUNNING MAX</span>';
             }
+            const routerPill = t.d0_xgb_strategy_display
+                ? `<span class="pill pill-running-max">${escapeHtml(t.d0_xgb_strategy_display)}</span>`
+                : '';
+            const strategyPills = (source === 'running_max' || source === 'd0_xgb_running_max' || routerPill)
+                ? `<div class="mt-1">${srcPill}${routerPill ? `<div class="mt-1">${routerPill}</div>` : ''}</div>`
+                : '';
             const reason = t.skip_reason || t.reject_reason || t.paper_fill_reason || t.paper_status || '';
             const plClass = pnlClass(t.total_pnl || 0);
             const lead = t.lead || (t.lead_hours !== null && t.lead_hours !== undefined ? (t.lead_hours < 12 ? 'D-0' : t.lead_hours <= 24 ? 'D-1' : 'D-2+') : '—');
@@ -1614,7 +1626,7 @@
                         ? '<div class="text-[10px] text-red-400">sell rejected</div>'
                     : '';
             return `<tr class="table-row border-b border-dark-700">
-                <td class="p-2 text-white">${t.city}${source === 'running_max' || source === 'd0_xgb_running_max' ? `<div class="mt-1">${srcPill}</div>` : ''}</td>
+                <td class="p-2 text-white">${t.city}${strategyPills}</td>
                 <td class="p-2">${marketDate}</td>
                 <td class="p-2 text-center"><span class="${t.side === 'YES' ? 'positive' : 'text-blue-400'}">${t.side}</span></td>
                 <td class="p-2 text-center">${lead}</td>

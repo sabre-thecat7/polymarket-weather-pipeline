@@ -75,6 +75,7 @@ uv run python -m scripts.run_recurring_analytics --name d0_xgb_tp_vs_hold_daily
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_wallet_strategy_layer_daily
 uv run python -m scripts.run_recurring_analytics --name strategy_performance_daily
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_concentration_24h
+uv run python -m scripts.run_recurring_analytics --name d0_xgb_strategy_router_daily
 uv run python -m scripts.run_recurring_analytics --name d0_xgb_timestamp_alignment_daily
 uv run python -m scripts.run_recurring_analytics --name d0_observation_source_quality_daily
 uv run python -m scripts.run_recurring_analytics --name d0_source_freshness_daily
@@ -103,6 +104,7 @@ Interpretation rules:
 | D0 XGB wallet strategy layer | Shows whether wallet-learned strategy patterns improve D0 XGB selection without copying wallets | Use `d0_xgb_wallet_strategy_layer_daily`; treat only signal-time labels as no-lookahead evidence and keep live `strict` disabled unless `wallet_pattern_strong` beats model-only with `wallet_pattern_store_status=ready` |
 | Strategy PnL/PF | Operators need one compact scoreboard for active XGB D0 fixed TP and legacy OLS D1/D2 cohorts | Use `strategy_performance_daily`; review PnL and PF by strategy, side, price tier, edge bucket, and city before allocation changes |
 | D0 XGB concentration | Shows whether open losses are repeated city/side/date exposure or broad model failure | Use `scripts.report_d0_xgb_concentration`; it is analysis-only and must not be treated as a live guard until separately approved |
+| D0 XGB strategy router | Shows whether the live D0 XGB sizing/router labels improve realized and MTM PF/PnL | Use `d0_xgb_strategy_router_daily` with `strategy_performance_daily`, `d0_xgb_concentration_24h`, and `d0_xgb_tp_vs_hold_daily` before changing D0 XGB sizing again; router report uses price tier, not city/allocation tier |
 | D0 XGB timestamp/source alignment | Shows whether live fills match the exact signal-time evidence or only the latest-key shadow looks good | Use `scripts.report_d0_xgb_timestamp_alignment`; compare `latest_key_shadow`, `linked_signal_time`, and `live_fill` |
 | D0 observation source quality | Shows whether NWS, METAR, IEM/ASOS, WU intraday, and Open-Meteo are aligned to WU settlement | Use `scripts.report_d0_observation_source_quality`; this is source reliability, not trading PF |
 | D0 source freshness | Shows the current Redis observed-source mix, source age, and stale alert state | Use `d0_source_freshness_daily`; cross-check D0 live reports and collector logs before source-gate changes |

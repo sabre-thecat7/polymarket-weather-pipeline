@@ -2573,6 +2573,7 @@ class TestSignalEngine:
                             "v2.signal_engine.v2cfg.live_no_budget_for_lead",
                             return_value=1100.0,
                         ),
+                        patch("v2.bankroll.effective_bankroll", return_value=10000.0),
                     ):
 
                         async def go():

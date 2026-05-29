@@ -639,7 +639,10 @@ def test_oms_tags_live_d0_xgb_order_for_dashboard(monkeypatch):
     inserted = mock_insert.call_args.args[0]
     assert inserted["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
     assert inserted["execution_stage"] == v2cfg.V2_D0_XGB_STAGE_PASSIVE
-    assert inserted["size_usd"] == pytest.approx(v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD)
+    assert inserted["size_usd"] == pytest.approx(
+        v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD * v2cfg.V2_D0_XGB_SHORT_PEAK_MULTIPLIER
+    )
+    assert inserted["d0_xgb_strategy_label"] == "d0_xgb_no_short_peak_defensive"
 
 
 def test_d0_xgb_budget_rejects_when_total_cap_used(monkeypatch):
@@ -1712,6 +1715,10 @@ def test_oms_persists_d0_xgb_policy_rejection_with_strategy_tag(monkeypatch):
     assert inserted["status"] == OrderState.REJECTED.value
     assert inserted["reject_reason"] == v2cfg.V2_D0_XGB_OBSERVED_SOURCE_MISSING_REJECT_REASON
     assert inserted["execution_algo"] == v2cfg.V2_D0_XGB_ALGO_NAME
+    assert inserted["d0_xgb_strategy_label"] == "d0_xgb_no_short_peak_defensive"
+    assert inserted["d0_xgb_size_multiplier"] == pytest.approx(
+        v2cfg.V2_D0_XGB_SHORT_PEAK_MULTIPLIER
+    )
 
 
 def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
@@ -1732,6 +1739,8 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
         "root_signal_id": 9001,
         "model_variant": "xgb_base",
         "lead_hours": 0,
+        "local_hour": 12,
+        "hours_to_peak": 3.0,
         "condition_id": "cond",
         "clob_token_id": "token",
         "attempt_started_at": "2026-05-13T12:00:00+00:00",
@@ -1760,6 +1769,8 @@ def test_build_d0_xgb_replacement_signal_preserves_side_and_attempt():
     assert replacement["parent_order_id"] == 10
     assert replacement["root_signal_id"] == 9001
     assert replacement["model_variant"] == "xgb_base"
+    assert replacement["local_hour"] == 12
+    assert replacement["hours_to_peak"] == 3.0
     assert replacement["model_prob"] == 0.25
     assert replacement["_repost_count"] == 2
     assert replacement["_execution_stage"] == "improve_2"

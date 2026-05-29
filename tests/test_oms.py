@@ -516,6 +516,402 @@ def test_oms_schema_adds_wallet_pattern_metadata(monkeypatch):
     raw.close()
 
 
+def test_oms_schema_adds_d0_xgb_strategy_router_metadata(monkeypatch):
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+
+    oms = OMS(redis=_Redis(), mode="live")
+
+    columns = {
+        row[1]: row[2].upper() for row in raw.execute("PRAGMA table_info(v2_orders)").fetchall()
+    }
+    assert columns["d0_xgb_strategy_label"] == "TEXT"
+    assert columns["d0_xgb_strategy_reasons"] == "TEXT"
+    assert columns["d0_xgb_size_multiplier"] == "REAL"
+    assert columns["d0_xgb_max_position_usd"] == "REAL"
+    assert columns["d0_xgb_router_version"] == "TEXT"
+    assert columns["d0_xgb_pre_router_size_usd"] == "REAL"
+    assert columns["d0_xgb_post_router_size_usd"] == "REAL"
+
+    now = "2026-05-29T12:00:00+00:00"
+    order = {
+        "signal_id": 125,
+        "parent_order_id": None,
+        "root_signal_id": 125,
+        "model_variant": "xgb_base",
+        "city": "NYC",
+        "market_date": "2026-05-29",
+        "bucket": "82-83",
+        "side": "NO",
+        "price": 0.72,
+        "size_usd": 10.0,
+        "shares": 13.8889,
+        "edge": -0.18,
+        "signal_source": "xgb",
+        "status": "new",
+        "condition_id": "cond-router",
+        "clob_token_id": "token-router",
+        "lead_hours": 0,
+        "local_hour": 12,
+        "hours_to_peak": 3.0,
+        "mode": "live",
+        "execution_algo": "d0_xgb_running_max_limit_escalation",
+        "d0_xgb_strategy_label": "d0_xgb_no_short_peak_defensive",
+        "d0_xgb_strategy_reasons": "hours_to_peak<=4.0;local_hour_10_13",
+        "d0_xgb_size_multiplier": 0.5,
+        "d0_xgb_max_position_usd": None,
+        "d0_xgb_router_version": "v1_2026_05_29",
+        "d0_xgb_pre_router_size_usd": 20.0,
+        "d0_xgb_post_router_size_usd": 10.0,
+        "created_at": now,
+        "updated_at": now,
+    }
+    order_id = oms._insert_order(order)
+
+    row = raw.execute(
+        """
+        SELECT d0_xgb_strategy_label, d0_xgb_strategy_reasons,
+               d0_xgb_size_multiplier, d0_xgb_max_position_usd,
+               d0_xgb_router_version, d0_xgb_pre_router_size_usd,
+               d0_xgb_post_router_size_usd
+        FROM v2_orders
+        WHERE id = ?
+        """,
+        [order_id],
+    ).fetchone()
+
+    assert row == (
+        "d0_xgb_no_short_peak_defensive",
+        "hours_to_peak<=4.0;local_hour_10_13",
+        0.5,
+        None,
+        "v1_2026_05_29",
+        20.0,
+        10.0,
+    )
+    raw.close()
+
+
+def test_d0_xgb_strategy_router_context_uses_current_city_date_mtm(monkeypatch):
+    from datetime import datetime, timezone
+
+    from v2.oms import OMS
+
+    now_dt = datetime(2026, 5, 29, 12, 0, tzinfo=timezone.utc)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now_dt if tz else now_dt.replace(tzinfo=None)
+
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.datetime", _FixedDateTime)
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    oms = OMS(redis=_Redis(), mode="live")
+    raw.execute(
+        """
+        CREATE TABLE market_snapshots (
+            condition_id TEXT,
+            clob_token_yes TEXT,
+            clob_token_no TEXT,
+            yes_price REAL,
+            fetch_ts TEXT
+        )
+        """
+    )
+    now = "2026-05-29T12:00:00+00:00"
+    raw.execute(
+        """
+        INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, condition_id, clob_token_id,
+            lead_hours, order_action, execution_algo, model_variant, created_at, updated_at
+        ) VALUES (
+            200, ?, 'NYC', '2026-05-29', '82-83', 'YES', 0.50, 50.0, 100.0,
+            0.18, 'xgb', 'filled', 'live', 'cond-yes', 'yes-token',
+            0, 'BUY', 'd0_xgb_running_max_limit_escalation', 'xgb_base', ?, ?
+        )
+        """,
+        [now, now, now],
+    )
+    raw.execute(
+        """
+        INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, condition_id, clob_token_id,
+            lead_hours, order_action, execution_algo, model_variant, created_at, updated_at
+        ) VALUES (
+            201, ?, 'NYC', '2026-05-29', '84-85', 'NO', 0.20, 20.0, 100.0,
+            -0.18, 'xgb', 'filled', 'live', 'cond-no', 'no-token',
+            0, 'BUY', 'd0_xgb_running_max_limit_escalation', 'xgb_base', ?, ?
+        )
+        """,
+        [now, now, now],
+    )
+    raw.execute(
+        """
+        INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, status, mode, clob_token_id, created_at, updated_at
+        ) VALUES (
+            300, 200, 'NYC', '2026-05-29', '82-83', 'YES', 0.50, 100.0,
+            50.0, 'd0_xgb_yes_lotto_fixed_tp', 'open', 'live', 'yes-token', ?, ?
+        )
+        """,
+        [now, now],
+    )
+    raw.execute(
+        """
+        INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, status, mode, clob_token_id, created_at, updated_at
+        ) VALUES (
+            301, 201, 'NYC', '2026-05-29', '84-85', 'NO', 0.20, 100.0,
+            20.0, 'd0_xgb_no_fixed_tp', 'open', 'live', 'no-token', ?, ?
+        )
+        """,
+        [now, now],
+    )
+    raw.executemany(
+        """
+        INSERT INTO market_snapshots (
+            condition_id, clob_token_yes, clob_token_no, yes_price, fetch_ts
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            ("cond-yes", "yes-token", "other-no", 0.01, now),
+            ("cond-no", "other-yes", "no-token", 0.99, now),
+        ],
+    )
+    raw.commit()
+
+    context = oms._d0_xgb_city_date_open_context(
+        {
+            "city": "NYC",
+            "market_date": "2026-05-29",
+            "side": "NO",
+            "bucket": "86-87",
+            "price": 0.75,
+        }
+    )
+
+    assert context["city_date_open_mtm"] == pytest.approx(-68.0)
+    assert context["city_date_near_zero_open_count"] == 2
+    raw.close()
+
+
+def test_d0_xgb_strategy_router_context_fails_defensive_on_stale_snapshot(monkeypatch):
+    from datetime import datetime, timezone
+
+    from v2 import config as v2cfg
+    from v2.oms import OMS
+
+    now_dt = datetime(2026, 5, 29, 12, 0, tzinfo=timezone.utc)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now_dt if tz else now_dt.replace(tzinfo=None)
+
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.datetime", _FixedDateTime)
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    oms = OMS(redis=_Redis(), mode="live")
+    raw.execute(
+        """
+        CREATE TABLE market_snapshots (
+            condition_id TEXT,
+            clob_token_yes TEXT,
+            clob_token_no TEXT,
+            yes_price REAL,
+            fetch_ts TEXT
+        )
+        """
+    )
+    raw.execute(
+        """
+        INSERT INTO v2_orders (
+            id, ts, city, market_date, bucket, side, price, size_usd, shares,
+            edge, signal_source, status, mode, condition_id, clob_token_id,
+            lead_hours, order_action, execution_algo, model_variant, created_at, updated_at
+        ) VALUES (
+            220, '2026-05-29T11:55:00+00:00', 'NYC', '2026-05-29', '82-83',
+            'YES', 0.50, 50.0, 100.0, 0.18, 'xgb', 'filled', 'live',
+            'cond-stale', 'yes-token-stale', 0, 'BUY',
+            'd0_xgb_running_max_limit_escalation', 'xgb_base',
+            '2026-05-29T11:55:00+00:00', '2026-05-29T11:55:00+00:00'
+        )
+        """
+    )
+    raw.execute(
+        """
+        INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, status, mode, clob_token_id, created_at, updated_at
+        ) VALUES (
+            320, 220, 'NYC', '2026-05-29', '82-83', 'YES', 0.50, 100.0,
+            50.0, 'd0_xgb_yes_lotto_fixed_tp', 'open', 'live', 'yes-token-stale',
+            '2026-05-29T11:55:00+00:00', '2026-05-29T11:55:00+00:00'
+        )
+        """
+    )
+    raw.execute(
+        """
+        INSERT INTO market_snapshots (
+            condition_id, clob_token_yes, clob_token_no, yes_price, fetch_ts
+        ) VALUES (
+            'cond-stale', 'yes-token-stale', 'other-no', 0.99,
+            '2026-05-29T11:00:00+00:00'
+        )
+        """
+    )
+    raw.commit()
+
+    context = oms._d0_xgb_city_date_open_context({"city": "NYC", "market_date": "2026-05-29"})
+
+    assert context["city_date_open_mtm"] == v2cfg.V2_D0_XGB_CITY_DRAWDOWN_USD
+    assert context["city_date_near_zero_open_count"] == v2cfg.V2_D0_XGB_NEAR_ZERO_OPEN_COUNT_LIMIT
+    raw.close()
+
+
+@pytest.mark.asyncio
+async def test_d0_xgb_strategy_router_reduces_size_and_persists_metadata(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from v2.oms import OMS
+
+    raw = sqlite3.connect(":memory:", check_same_thread=False)
+
+    class _ConnProxy:
+        def execute(self, *args, **kwargs):
+            return raw.execute(*args, **kwargs)
+
+        def commit(self):
+            return raw.commit()
+
+        def close(self):
+            pass
+
+    class _Redis:
+        async def hgetall(self, key):
+            return {}
+
+    monkeypatch.setattr("v2.oms.get_conn", lambda name="trading": _ConnProxy())
+    monkeypatch.setattr("v2.bankroll.effective_bankroll", lambda mode="dry": 1000.0)
+
+    oms = OMS(exchange=object(), redis=_Redis(), mode="live")
+    monkeypatch.setattr(oms, "_d0_xgb_signal_matches_current_local_date", lambda signal: True)
+    monkeypatch.setattr(oms, "_is_trade_enabled", lambda city: (True, None))
+    monkeypatch.setattr(oms, "_is_duplicate", lambda signal: False)
+    monkeypatch.setattr(oms, "_live_order_placement_enabled", lambda: True)
+    monkeypatch.setattr(oms, "_d0_xgb_budget_reject_reason", lambda signal, size: None)
+    monkeypatch.setattr(oms, "_tiny_live_cap_allows", lambda size: (True, None))
+    monkeypatch.setattr(
+        oms,
+        "_read_book_depth",
+        AsyncMock(return_value={"ask_depth": 100.0, "bid_depth": 100.0}),
+    )
+    monkeypatch.setattr(oms, "_place_live_order", AsyncMock())
+
+    signal = {
+        "signal_id": 126,
+        "city": "NYC",
+        "market_date": "2026-05-29",
+        "bucket": "82-83",
+        "side": "NO",
+        "price": 0.72,
+        "size_usd": 20.0,
+        "edge": -0.18,
+        "signal_source": "xgb",
+        "variant": "xgb_base",
+        "lead_hours": "0.0",
+        "local_hour": 12,
+        "hours_to_peak": 3.0,
+        "condition_id": "cond-router-live",
+        "clob_token_id": "token-router-live",
+        "observed_max_source": "metar",
+        "observed_max_age_min": 1.0,
+        "wallet_pattern_label": "wallet_pattern_strong",
+    }
+
+    order = await oms.on_signal(signal)
+
+    assert order is not None
+    assert order["size_usd"] == 10.0
+    assert order["d0_xgb_strategy_label"] == "d0_xgb_no_short_peak_defensive"
+    assert order["d0_xgb_size_multiplier"] == 0.5
+    assert order["d0_xgb_pre_router_size_usd"] == 20.0
+    assert order["d0_xgb_post_router_size_usd"] == 10.0
+
+    row = raw.execute(
+        """
+        SELECT size_usd, d0_xgb_strategy_label, d0_xgb_strategy_reasons,
+               d0_xgb_size_multiplier, d0_xgb_router_version,
+               d0_xgb_pre_router_size_usd, d0_xgb_post_router_size_usd
+        FROM v2_orders
+        WHERE id = ?
+        """,
+        [order["id"]],
+    ).fetchone()
+
+    assert row[0] == 10.0
+    assert row[1] == "d0_xgb_no_short_peak_defensive"
+    assert "hours_to_peak<=4.0" in row[2]
+    assert "local_hour_10_13" in row[2]
+    assert row[3] == 0.5
+    assert row[4] == "v1_2026_05_29"
+    assert row[5] == 20.0
+    assert row[6] == 10.0
+    raw.close()
+
+
 def test_get_open_d1_yes_lotto_orders_filters_to_live_lotto_rows(monkeypatch):
     from v2.oms import OMS
 
@@ -771,6 +1167,61 @@ def test_d1_yes_lotto_replacement_signal_preserves_attempt_metadata():
     assert replacement["_execution_stage"] == "improve_3"
     assert replacement["_reprice_cancel_clob_id"] == "0xold"
     assert replacement["_reprice_cancel_db_id"] == 123
+
+
+def test_d0_xgb_replacement_signal_carries_strategy_router_metadata():
+    from v2.oms import OMS
+
+    oms = object.__new__(OMS)
+    order = {
+        "id": 123,
+        "signal_id": 456,
+        "root_signal_id": 456,
+        "model_variant": "xgb_base",
+        "city": "NYC",
+        "market_date": "2026-05-29",
+        "bucket": "82-83",
+        "side": "NO",
+        "price": 0.72,
+        "edge": -0.18,
+        "signal_source": "xgb",
+        "lead_hours": 0,
+        "local_hour": 12,
+        "hours_to_peak": 3.0,
+        "condition_id": "cond",
+        "clob_token_id": "token",
+        "clob_order_id": "0xold",
+        "observed_max_source": "metar",
+        "observed_max_age_min": 1.0,
+        "attempt_started_at": "2026-05-29T12:00:00+00:00",
+        "repost_count": 2,
+        "d0_xgb_strategy_label": "d0_xgb_no_short_peak_defensive",
+        "d0_xgb_strategy_reasons": "hours_to_peak<=4.0;local_hour_10_13",
+        "d0_xgb_size_multiplier": 0.5,
+        "d0_xgb_max_position_usd": None,
+        "d0_xgb_router_version": "v1_2026_05_29",
+        "d0_xgb_pre_router_size_usd": 20.0,
+        "d0_xgb_post_router_size_usd": 10.0,
+    }
+
+    replacement = oms._build_d0_xgb_replacement_signal(
+        order=order,
+        current_edge=-0.17,
+        model_prob=0.13,
+        next_price=0.74,
+        remaining_usd=8.0,
+        execution_stage="improve_3",
+    )
+
+    assert replacement["d0_xgb_strategy_label"] == "d0_xgb_no_short_peak_defensive"
+    assert replacement["d0_xgb_strategy_reasons"] == "hours_to_peak<=4.0;local_hour_10_13"
+    assert replacement["d0_xgb_size_multiplier"] == 0.5
+    assert replacement["d0_xgb_max_position_usd"] is None
+    assert replacement["d0_xgb_router_version"] == "v1_2026_05_29"
+    assert replacement["d0_xgb_pre_router_size_usd"] == 20.0
+    assert replacement["d0_xgb_post_router_size_usd"] == 10.0
+    assert replacement["local_hour"] == 12
+    assert replacement["hours_to_peak"] == 3.0
 
 
 @pytest.mark.asyncio
@@ -2376,6 +2827,7 @@ class TestDryModeSafety:
                 patch.object(oms, "_persist_pre_post_order_identity", return_value=True),
                 patch.object(oms, "_validate_order_hash"),
                 patch.object(oms, "_insert_fill"),
+                patch("v2.bankroll.effective_bankroll", return_value=1000.0),
             ):
                 result = await oms.on_signal(signal)
                 # C2: live orders are fire-and-forget — give event loop time to run
@@ -5420,6 +5872,12 @@ class TestTrackedExitOrders:
             "side": "YES",
             "shares": 100.0,
             "clob_token_id": "token-77",
+            "d0_xgb_strategy_label": "d0_xgb_yes_lotto_convex_small",
+            "d0_xgb_strategy_reasons": "yes_lotto",
+            "d0_xgb_size_multiplier": 0.5,
+            "d0_xgb_router_version": "v1_2026_05_29",
+            "d0_xgb_pre_router_size_usd": 10.0,
+            "d0_xgb_post_router_size_usd": 5.0,
         }
 
         with (
@@ -5439,7 +5897,99 @@ class TestTrackedExitOrders:
         assert inserted["side"] == "YES"
         assert inserted["shares"] == pytest.approx(75.0)
         assert inserted["size_usd"] == pytest.approx(60.0)
+        assert inserted["d0_xgb_strategy_label"] == "d0_xgb_yes_lotto_convex_small"
+        assert inserted["d0_xgb_strategy_reasons"] == "yes_lotto"
+        assert inserted["d0_xgb_size_multiplier"] == pytest.approx(0.5)
+        assert inserted["d0_xgb_router_version"] == "v1_2026_05_29"
+        assert inserted["d0_xgb_pre_router_size_usd"] == pytest.approx(10.0)
+        assert inserted["d0_xgb_post_router_size_usd"] == pytest.approx(5.0)
         mock_place.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_submit_position_exit_copies_d0_xgb_router_metadata_from_entry_order(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from v2.oms import OMS
+
+        db = sqlite3.connect(":memory:", check_same_thread=False)
+        db.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            d0_xgb_strategy_label TEXT,
+            d0_xgb_strategy_reasons TEXT,
+            d0_xgb_size_multiplier REAL,
+            d0_xgb_max_position_usd REAL,
+            d0_xgb_router_version TEXT,
+            d0_xgb_pre_router_size_usd REAL,
+            d0_xgb_post_router_size_usd REAL
+        )"""
+        )
+        db.execute(
+            """INSERT INTO v2_orders (
+            id, d0_xgb_strategy_label, d0_xgb_strategy_reasons,
+            d0_xgb_size_multiplier, d0_xgb_max_position_usd,
+            d0_xgb_router_version, d0_xgb_pre_router_size_usd,
+            d0_xgb_post_router_size_usd
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                9001,
+                "d0_xgb_no_short_peak_defensive",
+                "hours_to_peak<=4.0",
+                0.5,
+                None,
+                "v1_2026_05_29",
+                20.0,
+                10.0,
+            ],
+        )
+        db.commit()
+
+        class _ConnProxy:
+            def execute(self, *args, **kwargs):
+                return db.execute(*args, **kwargs)
+
+            def close(self):
+                pass
+
+        with patch.object(OMS, "_ensure_tables", return_value=None):
+            with patch("v2.oms.get_conn", return_value=_ConnProxy()):
+                with patch("v2.runtime_state.get_conn", return_value=_ConnProxy()):
+                    oms = OMS(mode="live", exchange=MagicMock())
+
+        position = {
+            "id": 9002,
+            "order_id": 9001,
+            "city": "Madrid",
+            "market_date": "2099-01-01",
+            "bucket": "33°C",
+            "side": "NO",
+            "shares": 20.0,
+            "clob_token_id": "token-9002",
+        }
+
+        with (
+            patch("v2.oms.get_conn", return_value=_ConnProxy()),
+            patch.object(oms, "_get_active_exit_order", return_value=None),
+            patch.object(oms, "_tiny_live_cap_allows", return_value=(True, None)),
+            patch.object(oms, "_insert_order", return_value=9003) as mock_insert,
+            patch.object(oms, "_place_live_exit_order", new_callable=AsyncMock),
+        ):
+            result = await oms.submit_position_exit(
+                position,
+                exit_price=0.70,
+                take_pct=0.75,
+                wait_for_post=True,
+            )
+
+        assert result is not None
+        inserted = mock_insert.call_args.args[0]
+        assert inserted["d0_xgb_strategy_label"] == "d0_xgb_no_short_peak_defensive"
+        assert inserted["d0_xgb_strategy_reasons"] == "hours_to_peak<=4.0"
+        assert inserted["d0_xgb_size_multiplier"] == pytest.approx(0.5)
+        assert inserted["d0_xgb_router_version"] == "v1_2026_05_29"
+        assert inserted["d0_xgb_pre_router_size_usd"] == pytest.approx(20.0)
+        assert inserted["d0_xgb_post_router_size_usd"] == pytest.approx(10.0)
+        db.close()
 
     @pytest.mark.asyncio
     async def test_submit_position_exit_floors_small_partial_exit_to_five_shares(self):

@@ -280,7 +280,8 @@ def test_trades_endpoint_labels_d0_xgb_tradebook_rows():
             lead_hours INTEGER,
             signal_source TEXT,
             edge REAL,
-            execution_algo TEXT
+            execution_algo TEXT,
+            d0_xgb_strategy_label TEXT
         )"""
     )
     conn.execute(
@@ -307,8 +308,9 @@ def test_trades_endpoint_labels_d0_xgb_tradebook_rows():
     )
     conn.execute(
         """INSERT INTO v2_orders (
-            id, ts, price, simulated_fill_price, lead_hours, signal_source, edge, execution_algo
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            id, ts, price, simulated_fill_price, lead_hours, signal_source, edge,
+            execution_algo, d0_xgb_strategy_label
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             1,
             "2026-05-13T12:00:00+00:00",
@@ -318,6 +320,7 @@ def test_trades_endpoint_labels_d0_xgb_tradebook_rows():
             "xgb",
             -0.08,
             "d0_xgb_running_max_limit_escalation",
+            "d0_xgb_no_short_peak_defensive",
         ),
     )
     conn.execute(
@@ -360,6 +363,8 @@ def test_trades_endpoint_labels_d0_xgb_tradebook_rows():
     assert len(result["trades"]) == 1
     assert result["trades"][0]["entry_strategy"] == "d0_xgb_running_max"
     assert result["trades"][0]["source"] == "d0_xgb_running_max"
+    assert result["trades"][0]["d0_xgb_strategy_label"] == "d0_xgb_no_short_peak_defensive"
+    assert result["trades"][0]["d0_xgb_strategy_display"] == "D0 XGB NO SHORT PEAK DEFENSIVE"
 
 
 def test_trades_endpoint_handles_legacy_orders_without_execution_algo():
@@ -540,7 +545,8 @@ def test_trades_endpoint_separates_rejected_posted_and_cancelled_sell_states():
             exit_reason TEXT,
             source_position_id INTEGER,
             clob_order_id TEXT,
-            order_hash TEXT
+            order_hash TEXT,
+            d0_xgb_strategy_label TEXT
         )"""
     )
     conn.execute(
@@ -799,7 +805,8 @@ def test_positions_api_reports_tracked_rejected_and_posted_tp_sell_states():
             exit_reason TEXT,
             source_position_id INTEGER,
             clob_order_id TEXT,
-            order_hash TEXT
+            order_hash TEXT,
+            d0_xgb_strategy_label TEXT
         )"""
     )
     conn.execute(
@@ -837,12 +844,12 @@ def test_positions_api_reports_tracked_rejected_and_posted_tp_sell_states():
             id, ts, city, market_date, bucket, side, price, size_usd, shares,
             edge, signal_source, status, mode, lead_hours, simulated_fill_price,
             reject_reason, execution_algo, order_action, exit_reason,
-            source_position_id, clob_order_id, order_hash
+            source_position_id, clob_order_id, order_hash, d0_xgb_strategy_label
         ) VALUES (
             201, '2099-01-01T10:00:00+00:00', 'Toronto', '2099-01-01',
             '15°C', 'YES', 0.08, 5.20, 65, 0.10, 'xgb', 'filled', 'live',
             0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'BUY',
-            NULL, NULL, NULL, NULL
+            NULL, NULL, NULL, NULL, 'd0_xgb_yes_lotto_convex_small'
         )"""
     )
     conn.execute(
@@ -862,12 +869,12 @@ def test_positions_api_reports_tracked_rejected_and_posted_tp_sell_states():
             id, ts, city, market_date, bucket, side, price, size_usd, shares,
             edge, signal_source, status, mode, lead_hours, simulated_fill_price,
             reject_reason, execution_algo, order_action, exit_reason,
-            source_position_id, clob_order_id, order_hash
+            source_position_id, clob_order_id, order_hash, d0_xgb_strategy_label
         ) VALUES (
             301, '2099-01-01T10:02:00+00:00', 'Toronto', '2099-01-01',
             '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'filled', 'dry',
             0, 0.21, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
-            'tp_fixed_harvest', 101, 'dry-clob', 'dry-hash'
+            'tp_fixed_harvest', 101, 'dry-clob', 'dry-hash', NULL
         )"""
     )
     conn.commit()
@@ -886,18 +893,20 @@ def test_positions_api_reports_tracked_rejected_and_posted_tp_sell_states():
     assert row["tp_live_sell_attempt_count"] == 0
     assert row["tp_live_clob_sell_count"] == 0
     assert row["tp_live_trigger_count"] == 1
+    assert row["d0_xgb_strategy_label"] == "d0_xgb_yes_lotto_convex_small"
+    assert row["d0_xgb_strategy_display"] == "D0 XGB YES LOTTO CONVEX SMALL"
 
     conn.execute(
         """INSERT INTO v2_orders (
             id, ts, city, market_date, bucket, side, price, size_usd, shares,
             edge, signal_source, status, mode, lead_hours, simulated_fill_price,
             reject_reason, execution_algo, order_action, exit_reason,
-            source_position_id, clob_order_id, order_hash
+            source_position_id, clob_order_id, order_hash, d0_xgb_strategy_label
         ) VALUES (
             302, '2099-01-01T10:03:00+00:00', 'Toronto', '2099-01-01',
             '15°C', 'YES', 0.21, 3.15, 15, 0.0, 'xgb', 'rejected', 'live',
             0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
-            'tp_fixed_harvest', 101, '0xrejected', NULL
+            'tp_fixed_harvest', 101, '0xrejected', NULL, NULL
         )"""
     )
     conn.commit()
@@ -921,12 +930,12 @@ def test_positions_api_reports_tracked_rejected_and_posted_tp_sell_states():
             id, ts, city, market_date, bucket, side, price, size_usd, shares,
             edge, signal_source, status, mode, lead_hours, simulated_fill_price,
             reject_reason, execution_algo, order_action, exit_reason,
-            source_position_id, clob_order_id, order_hash
+            source_position_id, clob_order_id, order_hash, d0_xgb_strategy_label
         ) VALUES (
             303, '2099-01-01T10:04:00+00:00', 'Toronto', '2099-01-01',
             '15°C', 'YES', 0.22, 3.30, 15, 0.0, 'xgb', 'acked', 'live',
             0, NULL, NULL, 'd0_xgb_running_max_limit_escalation', 'SELL',
-            'tp_fixed_harvest', 101, '0xorder', NULL
+            'tp_fixed_harvest', 101, '0xorder', NULL, NULL
         )"""
     )
     conn.commit()
@@ -970,15 +979,17 @@ def test_orders_endpoint_exposes_exit_order_metadata():
             execution_algo TEXT,
             order_action TEXT,
             exit_reason TEXT,
-            source_position_id INTEGER
+            source_position_id INTEGER,
+            d0_xgb_strategy_label TEXT
         )"""
     )
     conn.execute(
         """INSERT INTO v2_orders (
             ts, city, market_date, bucket, side, price, size_usd, shares, edge,
             signal_source, status, mode, lead_hours, simulated_fill_price,
-            reject_reason, execution_algo, order_action, exit_reason, source_position_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            reject_reason, execution_algo, order_action, exit_reason, source_position_id,
+            d0_xgb_strategy_label
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             "2099-01-01T10:00:00+00:00",
             "Toronto",
@@ -999,6 +1010,7 @@ def test_orders_endpoint_exposes_exit_order_metadata():
             "SELL",
             "tp_fixed_harvest",
             10,
+            "d0_xgb_yes_lotto_convex_small",
         ),
     )
     conn.commit()
@@ -1011,12 +1023,15 @@ def test_orders_endpoint_exposes_exit_order_metadata():
     assert order["exit_reason"] == "tp_fixed_harvest"
     assert order["source_position_id"] == 10
     assert order["is_exit_order"] is True
+    assert order["d0_xgb_strategy_label"] == "d0_xgb_yes_lotto_convex_small"
+    assert order["d0_xgb_strategy_display"] == "D0 XGB YES LOTTO CONVEX SMALL"
 
 
 def test_static_dashboard_knows_d0_xgb_strategy():
     html = open("static/dashboard.html").read()
 
     assert "d0_xgb_running_max" in html
+    assert "d0_xgb_strategy_display" in html
     assert "/api/d0-xgb-running-max-metrics?hours=24" in html
     assert "d0-xgb-orders" in html
     assert "d0-xgb-filled" in html

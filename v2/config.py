@@ -37,6 +37,44 @@ def _env_float_strict(name: str, default: float, *, min_value: float = 0.0) -> f
     return value
 
 
+def _env_float_bounded(
+    name: str,
+    default: float,
+    *,
+    min_value: float = 0.0,
+    max_value: float = 1.0,
+) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a float, got {raw!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    if value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
+def _env_float_max(name: str, default: float, *, max_value: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a float, got {raw!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value}")
+    if value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
 def _env_int(name: str, default: int) -> int:
     """Parse int env var with safe fallback."""
     raw = os.environ.get(name)
@@ -67,6 +105,18 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_bool_strict(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a bool, got {raw!r}")
 
 
 def _env_csv_set(name: str, default: str) -> set[str]:
@@ -445,6 +495,43 @@ V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN = _env_float_strict(
     "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN",
     15.0,
 )
+V2_D0_XGB_STRATEGY_ROUTER_ENABLED = _env_bool_strict(
+    "V2_D0_XGB_STRATEGY_ROUTER_ENABLED",
+    True,
+)
+V2_D0_XGB_STRATEGY_ROUTER_VERSION = os.environ.get(
+    "V2_D0_XGB_STRATEGY_ROUTER_VERSION",
+    "v1_2026_05_29",
+)
+V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER = _env_float_bounded(
+    "V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER",
+    0.25,
+)
+V2_D0_XGB_YES_LOTTO_MULTIPLIER = _env_float_bounded(
+    "V2_D0_XGB_YES_LOTTO_MULTIPLIER",
+    0.50,
+)
+V2_D0_XGB_SHORT_PEAK_MULTIPLIER = _env_float_bounded(
+    "V2_D0_XGB_SHORT_PEAK_MULTIPLIER",
+    0.50,
+)
+V2_D0_XGB_LOCAL_NOON_MULTIPLIER = _env_float_bounded(
+    "V2_D0_XGB_LOCAL_NOON_MULTIPLIER",
+    0.50,
+)
+V2_D0_XGB_CITY_DRAWDOWN_MULTIPLIER = _env_float_bounded(
+    "V2_D0_XGB_CITY_DRAWDOWN_MULTIPLIER",
+    0.25,
+)
+V2_D0_XGB_IEM_MULTIPLIER = _env_float_bounded(
+    "V2_D0_XGB_IEM_MULTIPLIER",
+    0.50,
+)
+V2_D0_XGB_CITY_DRAWDOWN_USD = _env_float_max("V2_D0_XGB_CITY_DRAWDOWN_USD", -40.0)
+V2_D0_XGB_NEAR_ZERO_OPEN_COUNT_LIMIT = _env_int_strict(
+    "V2_D0_XGB_NEAR_ZERO_OPEN_COUNT_LIMIT",
+    2,
+)
 V2_METAR_FAST_ENABLED = _env_bool("V2_METAR_FAST_ENABLED", True)
 V2_METAR_FAST_INTERVAL_S = _env_int_strict(
     "V2_METAR_FAST_INTERVAL_S",
@@ -799,12 +886,14 @@ def live_yes_lotto_budget_for_lead(lead_hours: int | None) -> float:
     return 0.0
 
 
-def is_d0_xgb_live_lead_hours(lead_hours: int | None) -> bool:
+def is_d0_xgb_live_lead_hours(lead_hours: int | float | str | None) -> bool:
+    if isinstance(lead_hours, bool):
+        return False
     try:
-        lead = int(lead_hours)
+        lead = float(str(lead_hours).strip()) if isinstance(lead_hours, str) else float(lead_hours)
     except (TypeError, ValueError):
         return False
-    return lead == 0
+    return math.isfinite(lead) and lead == 0.0
 
 
 def d0_xgb_price_tier(price: float | None) -> str | None:

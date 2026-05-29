@@ -1308,6 +1308,7 @@ async def test_d1_yes_lotto_shadow_only_dispatch_bypasses_live_lotto_budget(monk
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_BUDGET_USD", 1500.0)
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_MAX_SIZE_USD", 100.0)
     monkeypatch.setattr(v2cfg, "V2_D1_D2_NO_LIVE_BUDGET_USD", 1000.0)
+    monkeypatch.setattr("v2.bankroll.effective_bankroll", lambda mode=None: 10000.0)
 
     await engine._generate_signals("Austin", target_date, "test")
 
@@ -1414,6 +1415,7 @@ async def test_d1_yes_lotto_shadow_only_dispatch_bypasses_portfolio_and_city_cap
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_LIVE_CITIES", {"Austin"})
     monkeypatch.setattr(v2cfg, "V2_D1_YES_LOTTO_MAX_SIZE_USD", 100.0)
     monkeypatch.setattr(v2cfg, "V2_D1_D2_NO_LIVE_BUDGET_USD", 1000.0)
+    monkeypatch.setattr("v2.bankroll.effective_bankroll", lambda mode=None: 10000.0)
 
     await engine._generate_signals("Austin", target_date, "test")
 
@@ -1787,6 +1789,7 @@ async def test_d0_xgb_live_intl_no_lotto_bypasses_legacy_filters(monkeypatch):
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_CITIES", {"Singapore"})
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_BUDGET_USD", 2500.0)
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_CITY_DAY_USD", 200.0)
+    monkeypatch.setattr("v2.bankroll.effective_bankroll", lambda mode=None: 10000.0)
 
     with patch("scripts.auto_tier.get_tier", return_value="live"):
         await engine._generate_signals("Singapore", target_date, "test")

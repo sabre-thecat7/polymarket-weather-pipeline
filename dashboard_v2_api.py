@@ -128,6 +128,12 @@ def _execution_algo_select_expr(columns: set[str], alias: str = "o") -> str:
     return f"{alias}.execution_algo"
 
 
+def _d0_xgb_strategy_select_expr(columns: set[str], alias: str = "o") -> str:
+    if not _has_v2_order_column(columns, "d0_xgb_strategy_label"):
+        return "NULL AS d0_xgb_strategy_label"
+    return f"{alias}.d0_xgb_strategy_label"
+
+
 def _tp_exit_reason_filter(columns: set[str], alias: str) -> str:
     if "exit_reason" not in columns:
         return ""
@@ -302,6 +308,13 @@ def _entry_strategy(signal_source: str | None, execution_algo: str | None) -> st
     if passive_algo and algo == passive_algo:
         return "passive_no_empty_book"
     return source or "ols"
+
+
+def _d0_xgb_strategy_display(label: str | None) -> str | None:
+    normalized = (label or "").strip()
+    if not normalized:
+        return None
+    return normalized.replace("_", " ").upper()
 
 
 D0_SHADOW_DASHBOARD_HOURS = 48
@@ -1077,6 +1090,7 @@ async def positions(mode: str = "dry"):
         event_columns = _table_columns(conn, "v2_tp_events")
         lead_select = _lead_select_expr(order_columns, "o")
         execution_algo_select = _execution_algo_select_expr(order_columns, "o")
+        d0_xgb_strategy_select = _d0_xgb_strategy_select_expr(order_columns, "o")
         tp_counts_sql = _tp_order_rollup_sql(order_columns)
         tp_events_sql = _tp_event_rollup_sql(event_columns)
         rows = conn.execute(
@@ -1085,6 +1099,7 @@ async def positions(mode: str = "dry"):
                       p.tp_activation, p.tp_pullback, p.tp_take_pct,
                       p.tp_activated, p.trail_peak, p.pnl,
                       {lead_select}, o.signal_source, {execution_algo_select},
+                      {d0_xgb_strategy_select},
                       COALESCE(tp.tp_sell_order_count, 0) AS tp_sell_order_count,
                       COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count,
                       COALESCE(tp.tp_live_sell_attempt_count, 0) AS tp_live_sell_attempt_count,
@@ -1135,6 +1150,8 @@ async def positions(mode: str = "dry"):
             )
             lead = _lead_label(pos["lead_hours"])
             entry_strategy = _entry_strategy(pos["signal_source"], pos["execution_algo"])
+            d0_xgb_strategy_label = pos["d0_xgb_strategy_label"]
+            d0_xgb_strategy_display = _d0_xgb_strategy_display(d0_xgb_strategy_label)
             tp_sell_order_count = int(pos["tp_sell_order_count"] or 0)
             tp_filled_sell_count = int(pos["tp_filled_sell_count"] or 0)
             tp_live_sell_attempt_count = int(pos["tp_live_sell_attempt_count"] or 0)
@@ -1202,6 +1219,8 @@ async def positions(mode: str = "dry"):
                     "lead": lead,
                     "entry_strategy": entry_strategy,
                     "signal_source": pos["signal_source"] or "ols",
+                    "d0_xgb_strategy_label": d0_xgb_strategy_label,
+                    "d0_xgb_strategy_display": d0_xgb_strategy_display,
                 }
             )
 
@@ -1270,6 +1289,7 @@ async def orders(mode: str = "dry"):
         lead_expr = _lead_bucket_sql(order_columns, "o")
         reject_reason_expr = _reject_reason_expr(order_columns, "o")
         execution_algo_select = _execution_algo_select_expr(order_columns, "o")
+        d0_xgb_strategy_select = _d0_xgb_strategy_select_expr(order_columns, "o")
         action_select = (
             "COALESCE(o.order_action, 'BUY') AS order_action"
             if "order_action" in order_columns
@@ -1290,7 +1310,7 @@ async def orders(mode: str = "dry"):
                       o.shares, o.edge, o.signal_source, o.status, o.mode, {lead_select},
                       o.simulated_fill_price, {reject_reason_expr} AS reject_reason,
                       {execution_algo_select}, {action_select}, {exit_reason_select},
-                      {source_position_select}
+                      {source_position_select}, {d0_xgb_strategy_select}
             FROM v2_orders o
             WHERE o.status IN (
                 'filled', 'rejected', 'cancelled', 'canceled',
@@ -1310,6 +1330,9 @@ async def orders(mode: str = "dry"):
             item["entry_strategy"] = _entry_strategy(
                 item.get("signal_source"),
                 item.get("execution_algo"),
+            )
+            item["d0_xgb_strategy_display"] = _d0_xgb_strategy_display(
+                item.get("d0_xgb_strategy_label")
             )
             orders.append(item)
         d0_shadow_order_rows = [
@@ -1813,6 +1836,7 @@ async def trades(mode: str = "dry"):
         order_columns = _v2_order_columns(conn)
         event_columns = _table_columns(conn, "v2_tp_events")
         execution_algo_select = _execution_algo_select_expr(order_columns, "o")
+        d0_xgb_strategy_select = _d0_xgb_strategy_select_expr(order_columns, "o")
         tp_counts_sql = _tp_order_rollup_sql(order_columns)
         tp_events_sql = _tp_event_rollup_sql(event_columns)
         if {"order_action", "exit_reason", "source_position_id"}.issubset(order_columns):
@@ -1844,6 +1868,7 @@ async def trades(mode: str = "dry"):
                       o.lead_hours, o.signal_source, o.edge, o.ts as order_ts,
                       o.price as target_price, o.simulated_fill_price,
                       {execution_algo_select},
+                      {d0_xgb_strategy_select},
                       COALESCE(tp.tp_sell_order_count, 0) AS tp_sell_order_count,
                       COALESCE(tp.tp_filled_sell_count, 0) AS tp_filled_sell_count,
                       COALESCE(tp.tp_live_sell_attempt_count, 0) AS tp_live_sell_attempt_count,
@@ -1863,6 +1888,7 @@ async def trades(mode: str = "dry"):
             AND p.market_date >= ?
             ORDER BY p.status ASC, p.market_date DESC, p.city""".format(
                 execution_algo_select=execution_algo_select,
+                d0_xgb_strategy_select=d0_xgb_strategy_select,
                 tp_counts_sql=tp_counts_sql,
                 tp_events_sql=tp_events_sql,
                 last_tp_exit_reason_join=last_tp_exit_reason_join,
@@ -1913,6 +1939,8 @@ async def trades(mode: str = "dry"):
             slippage_pct = round(slippage / target * 100, 2) if slippage and target else None
 
             entry_strategy = _entry_strategy(pos["signal_source"], pos["execution_algo"])
+            d0_xgb_strategy_label = pos["d0_xgb_strategy_label"]
+            d0_xgb_strategy_display = _d0_xgb_strategy_display(d0_xgb_strategy_label)
             tp_trigger_price = None
             if pos["tp_activation"] and entry:
                 tp_trigger_price = round(float(entry) * float(pos["tp_activation"]), 4)
@@ -1949,6 +1977,8 @@ async def trades(mode: str = "dry"):
                     "source": entry_strategy,
                     "entry_strategy": entry_strategy,
                     "signal_source": pos["signal_source"] or "ols",
+                    "d0_xgb_strategy_label": d0_xgb_strategy_label,
+                    "d0_xgb_strategy_display": d0_xgb_strategy_display,
                     "entry_price": round(entry, 3),
                     "target_price": round(target, 3) if target else None,
                     "simulated_fill": round(sim_fill, 4) if sim_fill else None,

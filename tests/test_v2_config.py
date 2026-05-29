@@ -311,12 +311,96 @@ def test_d0_xgb_side_budgets_must_fit_total_budget(monkeypatch):
         _reload_v2_config()
 
 
+def test_d0_xgb_strategy_router_defaults(monkeypatch):
+    for name in (
+        "V2_D0_XGB_STRATEGY_ROUTER_ENABLED",
+        "V2_D0_XGB_STRATEGY_ROUTER_VERSION",
+        "V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER",
+        "V2_D0_XGB_YES_LOTTO_MULTIPLIER",
+        "V2_D0_XGB_SHORT_PEAK_MULTIPLIER",
+        "V2_D0_XGB_LOCAL_NOON_MULTIPLIER",
+        "V2_D0_XGB_CITY_DRAWDOWN_MULTIPLIER",
+        "V2_D0_XGB_IEM_MULTIPLIER",
+        "V2_D0_XGB_CITY_DRAWDOWN_USD",
+        "V2_D0_XGB_NEAR_ZERO_OPEN_COUNT_LIMIT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D0_XGB_STRATEGY_ROUTER_ENABLED is True
+    assert cfg.V2_D0_XGB_STRATEGY_ROUTER_VERSION == "v1_2026_05_29"
+    assert cfg.V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER == pytest.approx(0.25)
+    assert cfg.V2_D0_XGB_YES_LOTTO_MULTIPLIER == pytest.approx(0.50)
+    assert cfg.V2_D0_XGB_SHORT_PEAK_MULTIPLIER == pytest.approx(0.50)
+    assert cfg.V2_D0_XGB_LOCAL_NOON_MULTIPLIER == pytest.approx(0.50)
+    assert cfg.V2_D0_XGB_CITY_DRAWDOWN_MULTIPLIER == pytest.approx(0.25)
+    assert cfg.V2_D0_XGB_IEM_MULTIPLIER == pytest.approx(0.50)
+    assert cfg.V2_D0_XGB_CITY_DRAWDOWN_USD == pytest.approx(-40.0)
+    assert cfg.V2_D0_XGB_NEAR_ZERO_OPEN_COUNT_LIMIT == 2
+
+
+def test_d0_xgb_strategy_router_env_overrides(monkeypatch):
+    monkeypatch.setenv("V2_D0_XGB_STRATEGY_ROUTER_ENABLED", "false")
+    monkeypatch.setenv("V2_D0_XGB_STRATEGY_ROUTER_VERSION", "test_router")
+    monkeypatch.setenv("V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER", "0.20")
+    monkeypatch.setenv("V2_D0_XGB_YES_LOTTO_MULTIPLIER", "0.40")
+    monkeypatch.setenv("V2_D0_XGB_SHORT_PEAK_MULTIPLIER", "0.30")
+    monkeypatch.setenv("V2_D0_XGB_LOCAL_NOON_MULTIPLIER", "0.60")
+    monkeypatch.setenv("V2_D0_XGB_CITY_DRAWDOWN_MULTIPLIER", "0.10")
+    monkeypatch.setenv("V2_D0_XGB_IEM_MULTIPLIER", "0.70")
+    monkeypatch.setenv("V2_D0_XGB_CITY_DRAWDOWN_USD", "-55")
+    monkeypatch.setenv("V2_D0_XGB_NEAR_ZERO_OPEN_COUNT_LIMIT", "4")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D0_XGB_STRATEGY_ROUTER_ENABLED is False
+    assert cfg.V2_D0_XGB_STRATEGY_ROUTER_VERSION == "test_router"
+    assert cfg.V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER == pytest.approx(0.20)
+    assert cfg.V2_D0_XGB_YES_LOTTO_MULTIPLIER == pytest.approx(0.40)
+    assert cfg.V2_D0_XGB_SHORT_PEAK_MULTIPLIER == pytest.approx(0.30)
+    assert cfg.V2_D0_XGB_LOCAL_NOON_MULTIPLIER == pytest.approx(0.60)
+    assert cfg.V2_D0_XGB_CITY_DRAWDOWN_MULTIPLIER == pytest.approx(0.10)
+    assert cfg.V2_D0_XGB_IEM_MULTIPLIER == pytest.approx(0.70)
+    assert cfg.V2_D0_XGB_CITY_DRAWDOWN_USD == pytest.approx(-55.0)
+    assert cfg.V2_D0_XGB_NEAR_ZERO_OPEN_COUNT_LIMIT == 4
+
+
+@pytest.mark.parametrize(
+    ("env_name", "env_value", "match"),
+    [
+        ("V2_D0_XGB_STRATEGY_ROUTER_ENABLED", "treu", "must be a bool"),
+        ("V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER", "1.01", "must be <="),
+        ("V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER", "nan", "must be finite"),
+        ("V2_D0_XGB_YES_DEFENSIVE_MULTIPLIER", "inf", "must be finite"),
+        ("V2_D0_XGB_CITY_DRAWDOWN_USD", "bad", "must be a float"),
+        ("V2_D0_XGB_CITY_DRAWDOWN_USD", "1.0", "must be <="),
+    ],
+)
+def test_d0_xgb_strategy_router_rejects_invalid_env(monkeypatch, env_name, env_value, match):
+    monkeypatch.setenv(env_name, env_value)
+
+    with pytest.raises(ValueError, match=match):
+        _reload_v2_config()
+
+
 def test_d0_xgb_live_cities_default_to_all_root_cities(monkeypatch):
     import config as root_config
 
     cfg = _reload_v2_config()
 
     assert cfg.V2_D0_XGB_LIVE_CITIES == set(root_config.CITIES)
+
+
+def test_d0_xgb_live_lead_hours_requires_exact_zero(monkeypatch):
+    cfg = _reload_v2_config()
+
+    assert cfg.is_d0_xgb_live_lead_hours(0) is True
+    assert cfg.is_d0_xgb_live_lead_hours(0.0) is True
+    assert cfg.is_d0_xgb_live_lead_hours("0.0") is True
+    assert cfg.is_d0_xgb_live_lead_hours(0.5) is False
+    assert cfg.is_d0_xgb_live_lead_hours("0.5") is False
+    assert cfg.is_d0_xgb_live_lead_hours(-0.5) is False
 
 
 def test_d0_xgb_wallet_pattern_reject_reason_shadow_by_default(monkeypatch):

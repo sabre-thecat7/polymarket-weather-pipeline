@@ -34,6 +34,7 @@ def trading_db(tmp_path):
     raw = sqlite3.connect(db_path, check_same_thread=False)
     raw.execute("""CREATE TABLE v2_positions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id INTEGER,
         city TEXT, market_date TEXT, bucket TEXT, side TEXT,
         entry_price REAL, shares REAL, cost_basis REAL,
         exit_strategy TEXT, tp_activation REAL, tp_pullback REAL,
@@ -150,7 +151,7 @@ async def test_fallback_fixed_tp_submits_tracked_sell_order(trading_db):
     trading_db._conn.execute(
         "UPDATE v2_positions SET exit_strategy='d0_xgb_yes_lotto_fixed_tp', "
         "tp_activation=3.0, tp_take_pct=0.75, trail_peak=0.08, entry_price=0.08, "
-        "cost_basis=5.20, shares=65 WHERE id=1"
+        "cost_basis=5.20, shares=65, order_id=909 WHERE id=1"
     )
     trading_db._conn.commit()
     submitted = []
@@ -162,7 +163,7 @@ async def test_fallback_fixed_tp_submits_tracked_sell_order(trading_db):
         return {"price": 0.25, "source": "mock_book", "reason": None}
 
     async def submit_exit(position, *, exit_price, take_pct, exit_reason, wait_for_post=False):
-        submitted.append((position["id"], exit_price, take_pct, exit_reason))
+        submitted.append((position["id"], position["order_id"], exit_price, take_pct, exit_reason))
         return {"id": 777, "status": "acked", "clob_order_id": "clob-777"}
 
     with patch("v2.exit_monitor.get_conn", return_value=trading_db):
@@ -175,7 +176,7 @@ async def test_fallback_fixed_tp_submits_tracked_sell_order(trading_db):
         )
 
     assert result["exit_orders"] == 1
-    assert submitted == [(1, 0.26, 0.75, "tp_fixed_harvest")]
+    assert submitted == [(1, 909, 0.26, 0.75, "tp_fixed_harvest")]
 
     rows = trading_db._conn.execute(
         "SELECT event_type, order_id, exit_reason FROM v2_tp_events ORDER BY id"

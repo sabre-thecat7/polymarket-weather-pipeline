@@ -142,8 +142,13 @@ def _query_open_fixed_tp_live_positions() -> list:
     conn = None
     try:
         conn = get_conn("trading")
+        position_columns = {
+            row["name"] if hasattr(row, "keys") and "name" in row.keys() else row[1]
+            for row in conn.execute("PRAGMA table_info(v2_positions)").fetchall()
+        }
+        order_id_select = "order_id" if "order_id" in position_columns else "NULL AS order_id"
         return conn.execute(
-            """SELECT id, city, market_date, bucket, side, entry_price,
+            f"""SELECT id, {order_id_select}, city, market_date, bucket, side, entry_price,
                       shares, tp_activation, tp_pullback, tp_take_pct, trail_peak,
                       tp_activated, status, mode, exit_strategy, clob_token_id
                FROM v2_positions
@@ -159,21 +164,22 @@ def _row_to_position_dict(row) -> dict:
     """Convert a v2_positions tuple row to the position dict shape used by _fallback_decide."""
     return {
         "id": row[0],
-        "city": row[1],
-        "market_date": row[2],
-        "bucket": row[3],
-        "side": row[4],
-        "entry_price": row[5],
-        "shares": row[6],
-        "tp_activation": row[7],
-        "tp_pullback": row[8],
-        "tp_take_pct": row[9],
-        "trail_peak": row[10],
-        "tp_activated": row[11],
-        "status": row[12],
-        "mode": row[13],
-        "exit_strategy": row[14],
-        "clob_token_id": row[15],
+        "order_id": row[1],
+        "city": row[2],
+        "market_date": row[3],
+        "bucket": row[4],
+        "side": row[5],
+        "entry_price": row[6],
+        "shares": row[7],
+        "tp_activation": row[8],
+        "tp_pullback": row[9],
+        "tp_take_pct": row[10],
+        "trail_peak": row[11],
+        "tp_activated": row[12],
+        "status": row[13],
+        "mode": row[14],
+        "exit_strategy": row[15],
+        "clob_token_id": row[16],
     }
 
 
