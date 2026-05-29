@@ -17,12 +17,13 @@ import math
 import os
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from db_router import get_conn
 from v2 import config as v2cfg
+from v2.d0_xgb_strategy_router import D0XGBStrategyContext, classify_d0_xgb_strategy
 from v2.runtime_state import (
     HASH_RECOVERY_DISABLED_KEY,
     ensure_runtime_state_table,
@@ -35,6 +36,29 @@ from wallet_analytics.patterns import format_pattern_reasons
 log = logging.getLogger(__name__)
 
 _DEFAULT_MIN_ORDER_SHARES = 5.0
+_D0_XGB_ROUTER_METADATA_FIELDS = (
+    "d0_xgb_strategy_label",
+    "d0_xgb_strategy_reasons",
+    "d0_xgb_size_multiplier",
+    "d0_xgb_max_position_usd",
+    "d0_xgb_router_version",
+    "d0_xgb_pre_router_size_usd",
+    "d0_xgb_post_router_size_usd",
+)
+
+
+def _d0_xgb_router_metadata(source: dict) -> dict:
+    return {field: source.get(field) for field in _D0_XGB_ROUTER_METADATA_FIELDS}
+
+
+def _lead_hours_float(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = float(str(value).strip()) if isinstance(value, str) else float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 # ── Order State Machine ──────────────────────────────────────
@@ -125,6 +149,13 @@ CREATE TABLE IF NOT EXISTS v2_orders (
     wallet_pattern_reasons TEXT,
     wallet_pattern_sample_count INTEGER,
     wallet_pattern_pf REAL,
+    d0_xgb_strategy_label TEXT,
+    d0_xgb_strategy_reasons TEXT,
+    d0_xgb_size_multiplier REAL,
+    d0_xgb_max_position_usd REAL,
+    d0_xgb_router_version TEXT,
+    d0_xgb_pre_router_size_usd REAL,
+    d0_xgb_post_router_size_usd REAL,
     simulated_fill_price REAL,
     order_hash TEXT,
     posted_price REAL,
@@ -422,6 +453,11 @@ class OMS:
             return False
         return str(signal.get("variant") or signal.get("model_variant") or "") == "xgb_base"
 
+    def _is_d0_xgb_router_candidate_signal(self, signal: dict) -> bool:
+        if str(signal.get("order_action", "BUY") or "BUY").upper() != "BUY":
+            return False
+        return self._is_d0_xgb_signal_intent(signal)
+
     def _d0_xgb_wallet_pattern_reject_reason(self, signal: dict) -> str | None:
         if self.mode != "live":
             return None
@@ -461,8 +497,173 @@ class OMS:
             is None
         )
 
-    def _d0_xgb_price_tier(self, signal: dict) -> str | None:
-        return v2cfg.d0_xgb_price_tier(signal.get("price"))
+    def _d0_xgb_price_tier(self, price) -> str | None:
+        return v2cfg.d0_xgb_price_tier(price)
+
+    def _d0_xgb_edge_bucket(self, edge) -> str:
+        return v2cfg.d0_xgb_edge_bucket(edge)
+
+    def _d0_xgb_city_date_open_context(self, signal: dict) -> dict:
+        """Load live D0 XGB open city-date context, falling back defensively."""
+        context = {
+            "city_date_open_mtm": 0.0,
+            "city_date_near_zero_open_count": 0,
+        }
+        defensive_context = {
+            "city_date_open_mtm": float(v2cfg.V2_D0_XGB_CITY_DRAWDOWN_USD),
+            "city_date_near_zero_open_count": int(v2cfg.V2_D0_XGB_NEAR_ZERO_OPEN_COUNT_LIMIT),
+        }
+        city = str(signal.get("city") or "")
+        market_date = str(signal.get("market_date") or "")
+        if not city or not market_date:
+            return context
+
+        conn = None
+        try:
+            conn = get_conn("trading")
+            conn.execute("PRAGMA busy_timeout=5000")
+            rows = conn.execute(
+                """
+                SELECT
+                    p.side,
+                    p.shares,
+                    p.cost_basis,
+                    o.condition_id,
+                    COALESCE(p.clob_token_id, o.clob_token_id) AS clob_token_id
+                FROM v2_positions p
+                JOIN v2_orders o ON o.id = p.order_id
+                WHERE p.status = 'open'
+                  AND p.mode = 'live'
+                  AND p.city = ?
+                  AND p.market_date = ?
+                  AND o.mode = 'live'
+                  AND o.execution_algo = ?
+                  AND COALESCE(o.order_action, 'BUY') = 'BUY'
+                """,
+                [
+                    city,
+                    market_date,
+                    v2cfg.V2_D0_XGB_ALGO_NAME,
+                ],
+            ).fetchall()
+            snapshot_cutoff = (
+                datetime.now(timezone.utc)
+                - timedelta(minutes=float(v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN))
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            open_mtm = 0.0
+            near_zero_count = 0
+            missing_price_count = 0
+            price_cache: dict[tuple[str, str], float | None] = {}
+            for row in rows:
+                condition_id = str(row[3] or "")
+                token_id = str(row[4] or "")
+                if not condition_id or not token_id:
+                    missing_price_count += 1
+                    continue
+                cache_key = (condition_id, token_id)
+                if cache_key not in price_cache:
+                    snapshot = conn.execute(
+                        """
+                        SELECT yes_price
+                        FROM market_snapshots
+                        WHERE condition_id = ?
+                          AND (clob_token_yes = ? OR clob_token_no = ?)
+                          AND datetime(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(fetch_ts, ''), 'T', ' '), '+00:00', ''), 'Z', ''), ' UTC', '')) >= datetime(?)
+                        ORDER BY fetch_ts DESC
+                        LIMIT 1
+                        """,
+                        [condition_id, token_id, token_id, snapshot_cutoff],
+                    ).fetchone()
+                    try:
+                        yes_price = float(snapshot[0]) if snapshot else None
+                    except (TypeError, ValueError):
+                        yes_price = None
+                    price_cache[cache_key] = (
+                        yes_price
+                        if yes_price is not None
+                        and math.isfinite(yes_price)
+                        and 0.0 <= yes_price <= 1.0
+                        else None
+                    )
+                yes_price = price_cache[cache_key]
+                if yes_price is None:
+                    missing_price_count += 1
+                    continue
+                shares = float(row[1] or 0.0)
+                cost_basis = float(row[2] or 0.0)
+                current_price = yes_price if str(row[0] or "").upper() == "YES" else 1.0 - yes_price
+                current_value = shares * current_price
+                open_mtm += current_value - cost_basis
+                if current_price <= 0.02:
+                    near_zero_count += 1
+            if rows and missing_price_count:
+                log.warning(
+                    "D0 XGB strategy router city-date context defensive: missing fresh "
+                    "market snapshot prices city=%s market_date=%s missing=%d open_rows=%d",
+                    city,
+                    market_date,
+                    missing_price_count,
+                    len(rows),
+                )
+                return defensive_context
+            return {
+                "city_date_open_mtm": round(open_mtm, 2),
+                "city_date_near_zero_open_count": near_zero_count,
+            }
+        except Exception:
+            log.exception("Failed to load D0 XGB strategy router city-date context")
+            return defensive_context
+        finally:
+            if conn:
+                conn.close()
+
+    def _apply_d0_xgb_strategy_router(
+        self,
+        signal: dict,
+        size: float,
+        *,
+        require_live_policy: bool = True,
+    ) -> tuple[float, dict]:
+        if self.mode != "live":
+            return size, {}
+        if require_live_policy:
+            if not self._is_d0_xgb_running_max_signal(signal):
+                return size, {}
+        elif not self._is_d0_xgb_router_candidate_signal(signal):
+            return size, {}
+
+        if signal.get("_reprice_cancel_db_id") and signal.get("d0_xgb_strategy_label"):
+            metadata = _d0_xgb_router_metadata(signal)
+            signal.update(metadata)
+            return size, metadata
+
+        pre_router_size = round(float(size or 0.0), 2)
+        city_date_context = self._d0_xgb_city_date_open_context(signal)
+        context = D0XGBStrategyContext(
+            side=str(signal.get("side") or "").upper(),
+            price=signal.get("price"),
+            price_tier=self._d0_xgb_price_tier(signal.get("price")),
+            edge=signal.get("edge"),
+            edge_bucket=self._d0_xgb_edge_bucket(signal.get("edge")),
+            local_hour=signal.get("local_hour"),
+            hours_to_peak=signal.get("hours_to_peak"),
+            observed_max_source=signal.get("observed_max_source"),
+            city_date_open_mtm=city_date_context["city_date_open_mtm"],
+            city_date_near_zero_open_count=city_date_context["city_date_near_zero_open_count"],
+        )
+        decision = classify_d0_xgb_strategy(context)
+        post_router_size = round(pre_router_size * float(decision.size_multiplier), 2)
+        metadata = {
+            "d0_xgb_strategy_label": decision.label,
+            "d0_xgb_strategy_reasons": ";".join(decision.reasons),
+            "d0_xgb_size_multiplier": float(decision.size_multiplier),
+            "d0_xgb_max_position_usd": decision.max_position_usd,
+            "d0_xgb_router_version": decision.router_version,
+            "d0_xgb_pre_router_size_usd": pre_router_size,
+            "d0_xgb_post_router_size_usd": post_router_size,
+        }
+        signal.update(metadata)
+        return post_router_size, metadata
 
     def _apply_d0_xgb_live_sizing_controls(self, signal: dict, size: float) -> float:
         """Apply D0 XGB side/tier caps and source-quality downgrade."""
@@ -474,7 +675,7 @@ class OMS:
             return size
 
         side = str(signal.get("side") or "").upper()
-        tier = self._d0_xgb_price_tier(signal)
+        tier = self._d0_xgb_price_tier(signal.get("price"))
         if side == "NO":
             capped = min(float(size or 0.0), v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD)
         elif tier == "lotto":
@@ -520,7 +721,7 @@ class OMS:
         if not self._is_d0_xgb_running_max_signal(signal):
             return None
         side = str(signal.get("side") or "").upper()
-        tier = self._d0_xgb_price_tier(signal)
+        tier = self._d0_xgb_price_tier(signal.get("price"))
         if side == "NO":
             return float(v2cfg.V2_D0_XGB_NO_MAX_SIZE_USD)
         if tier == "lotto":
@@ -1442,13 +1643,22 @@ class OMS:
         price: float | None = None,
     ) -> dict:
         """Construct a consistent rejected-order audit payload."""
+        if self.mode == "live" and not signal.get("d0_xgb_strategy_label"):
+            try:
+                self._apply_d0_xgb_strategy_router(
+                    signal,
+                    float(size_usd or 0.0),
+                    require_live_policy=False,
+                )
+            except Exception:
+                log.exception("Failed to attach D0 XGB router metadata to rejected order")
         try:
             audit_price = float(signal.get("price", 0) if price is None else price)
         except (TypeError, ValueError):
             audit_price = 0.0
         if not math.isfinite(audit_price):
             audit_price = 0.0
-        return {
+        order = {
             "signal_id": signal.get("signal_id"),
             "parent_order_id": signal.get("parent_order_id"),
             "root_signal_id": signal.get("root_signal_id") or signal.get("signal_id"),
@@ -1485,6 +1695,49 @@ class OMS:
             "created_at": now,
             "updated_at": now,
         }
+        order.update(_d0_xgb_router_metadata(signal))
+        return order
+
+    def _d0_xgb_router_metadata_for_position(self, position: dict) -> dict:
+        metadata = {
+            key: value
+            for key, value in _d0_xgb_router_metadata(position).items()
+            if value is not None
+        }
+        if metadata:
+            return metadata
+        order_id = position.get("order_id")
+        if order_id is None:
+            return {}
+        conn = None
+        try:
+            conn = get_conn("trading")
+            row = conn.execute(
+                """
+                SELECT d0_xgb_strategy_label, d0_xgb_strategy_reasons,
+                       d0_xgb_size_multiplier, d0_xgb_max_position_usd,
+                       d0_xgb_router_version, d0_xgb_pre_router_size_usd,
+                       d0_xgb_post_router_size_usd
+                FROM v2_orders
+                WHERE id = ?
+                """,
+                [order_id],
+            ).fetchone()
+            if not row:
+                return {}
+            return {
+                field: row[index]
+                for index, field in enumerate(_D0_XGB_ROUTER_METADATA_FIELDS)
+                if row[index] is not None
+            }
+        except Exception:
+            log.exception(
+                "Failed to load D0 XGB router metadata for position %s", position.get("id")
+            )
+            return {}
+        finally:
+            if conn:
+                conn.close()
 
     def _ensure_tables(self):
         """Create v2_orders/fills/positions tables if they don't exist."""
@@ -1575,6 +1828,13 @@ class OMS:
                 ("model_variant", "TEXT"),
                 ("ghost_proof_count", "INTEGER DEFAULT 0"),
                 ("ghost_last_proof_at", "TEXT"),
+                ("d0_xgb_strategy_label", "TEXT"),
+                ("d0_xgb_strategy_reasons", "TEXT"),
+                ("d0_xgb_size_multiplier", "REAL"),
+                ("d0_xgb_max_position_usd", "REAL"),
+                ("d0_xgb_router_version", "TEXT"),
+                ("d0_xgb_pre_router_size_usd", "REAL"),
+                ("d0_xgb_post_router_size_usd", "REAL"),
             ):
                 try:
                     conn.execute(f"ALTER TABLE v2_orders ADD COLUMN {column_name} {column_sql}")
@@ -1695,6 +1955,7 @@ class OMS:
         size = signal.get("size_usd", 0)
         city = signal.get("city", "")
         lead_hours = signal.get("lead_hours", 0)
+        lead_hours_for_limit = _lead_hours_float(lead_hours)
         if self.mode == "live" and self._is_d0_xgb_signal_intent(signal):
             signal["_execution_algo_hint"] = v2cfg.V2_D0_XGB_ALGO_NAME
 
@@ -1728,7 +1989,7 @@ class OMS:
                 )
                 await asyncio.to_thread(self._insert_order, reject_order)
                 return None
-            if lead_hours > v2cfg.V2_LIVE_MAX_LEAD_HOURS:
+            if lead_hours_for_limit is None or lead_hours_for_limit > v2cfg.V2_LIVE_MAX_LEAD_HOURS:
                 return None  # Beyond live lead limit
             if not self._live_order_placement_enabled():
                 reject_reason = v2cfg.V2_LIVE_ORDER_PLACEMENT_REJECT_REASON
@@ -1781,7 +2042,14 @@ class OMS:
         size = self._apply_xgb_live_sizing_controls(signal, size)
         size = self._apply_d1_yes_lotto_live_sizing_controls(signal, size)
         size = self._apply_d0_xgb_live_sizing_controls(signal, size)
+        size, d0_xgb_router_metadata = self._apply_d0_xgb_strategy_router(signal, size)
         max_position = effective_bankroll(mode=self.mode) * 0.08
+        router_max_position = d0_xgb_router_metadata.get("d0_xgb_max_position_usd")
+        if router_max_position is not None:
+            try:
+                max_position = min(max_position, float(router_max_position))
+            except (TypeError, ValueError):
+                pass
         if size > max_position:
             size = round(max_position, 2)
         d0_xgb_hard_size_cap = None
@@ -2030,6 +2298,7 @@ class OMS:
             "created_at": now,
             "updated_at": now,
         }
+        order.update(_d0_xgb_router_metadata(signal))
 
         # H11: For live reprices, confirm CLOB cancel BEFORE inserting replacement
         # order. If cancel fails, abort — next signal cycle retries implicitly.
@@ -2239,6 +2508,7 @@ class OMS:
             "created_at": now,
             "updated_at": now,
         }
+        order.update(self._d0_xgb_router_metadata_for_position(position))
 
         order_id = await asyncio.to_thread(self._insert_order, order)
         if order_id is None:
@@ -2363,8 +2633,12 @@ class OMS:
                  model_prob, observed_max_source, observed_max_age_min,
                  wallet_pattern_label, wallet_pattern_reasons,
                  wallet_pattern_sample_count, wallet_pattern_pf,
+                 d0_xgb_strategy_label, d0_xgb_strategy_reasons,
+                 d0_xgb_size_multiplier, d0_xgb_max_position_usd,
+                 d0_xgb_router_version, d0_xgb_pre_router_size_usd,
+                 d0_xgb_post_router_size_usd,
                  created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     order["created_at"],
                     order["signal_id"],
@@ -2404,6 +2678,13 @@ class OMS:
                     order.get("wallet_pattern_reasons"),
                     order.get("wallet_pattern_sample_count"),
                     order.get("wallet_pattern_pf"),
+                    order.get("d0_xgb_strategy_label"),
+                    order.get("d0_xgb_strategy_reasons"),
+                    order.get("d0_xgb_size_multiplier"),
+                    order.get("d0_xgb_max_position_usd"),
+                    order.get("d0_xgb_router_version"),
+                    order.get("d0_xgb_pre_router_size_usd"),
+                    order.get("d0_xgb_post_router_size_usd"),
                     order["created_at"],
                     order["updated_at"],
                 ],
@@ -3704,6 +3985,8 @@ class OMS:
             "signal_source": "xgb",
             "variant": order.get("model_variant") or order.get("variant") or "xgb_base",
             "lead_hours": order.get("lead_hours"),
+            "local_hour": order.get("local_hour"),
+            "hours_to_peak": order.get("hours_to_peak"),
             "order_action": "BUY",
             "condition_id": order.get("condition_id"),
             "clob_token_id": order.get("clob_token_id"),
@@ -3716,6 +3999,7 @@ class OMS:
             "_reprice_cancel_clob_id": order.get("clob_order_id"),
             "_reprice_cancel_db_id": order.get("id"),
         }
+        replacement.update(_d0_xgb_router_metadata(order))
         if model_prob is not None and math.isfinite(float(model_prob)):
             replacement["model_prob"] = float(model_prob)
         return replacement
@@ -4316,11 +4600,15 @@ class OMS:
                 """SELECT id, signal_id, parent_order_id, root_signal_id, model_variant,
                           city, market_date, bucket, side, price, edge,
                           clob_order_id, status, created_at, updated_at, lead_hours,
-                          size_usd, shares, posted_price, posted_shares,
+                          local_hour, hours_to_peak, size_usd, shares, posted_price, posted_shares,
                           execution_algo, signal_source, condition_id, clob_token_id,
                           attempt_started_at, repost_count, execution_stage, model_prob,
                           observed_max_source, observed_max_age_min, order_hash,
-                          COALESCE(ghost_proof_count, 0), ghost_last_proof_at
+                          COALESCE(ghost_proof_count, 0), ghost_last_proof_at,
+                          d0_xgb_strategy_label, d0_xgb_strategy_reasons,
+                          d0_xgb_size_multiplier, d0_xgb_max_position_usd,
+                          d0_xgb_router_version, d0_xgb_pre_router_size_usd,
+                          d0_xgb_post_router_size_usd
                    FROM v2_orders
                    WHERE mode = 'live'
                      AND execution_algo = ?
@@ -4346,23 +4634,32 @@ class OMS:
                     "created_at": r[13],
                     "updated_at": r[14],
                     "lead_hours": r[15],
-                    "size_usd": r[16],
-                    "shares": r[17],
-                    "posted_price": r[18],
-                    "posted_shares": r[19],
-                    "execution_algo": r[20],
-                    "signal_source": r[21],
-                    "condition_id": r[22],
-                    "clob_token_id": r[23],
-                    "attempt_started_at": r[24] or r[13],
-                    "repost_count": int(r[25] or 0),
-                    "execution_stage": r[26],
-                    "model_prob": r[27],
-                    "observed_max_source": r[28],
-                    "observed_max_age_min": r[29],
-                    "order_hash": r[30],
-                    "ghost_proof_count": int(r[31] or 0),
-                    "ghost_last_proof_at": r[32],
+                    "local_hour": r[16],
+                    "hours_to_peak": r[17],
+                    "size_usd": r[18],
+                    "shares": r[19],
+                    "posted_price": r[20],
+                    "posted_shares": r[21],
+                    "execution_algo": r[22],
+                    "signal_source": r[23],
+                    "condition_id": r[24],
+                    "clob_token_id": r[25],
+                    "attempt_started_at": r[26] or r[13],
+                    "repost_count": int(r[27] or 0),
+                    "execution_stage": r[28],
+                    "model_prob": r[29],
+                    "observed_max_source": r[30],
+                    "observed_max_age_min": r[31],
+                    "order_hash": r[32],
+                    "ghost_proof_count": int(r[33] or 0),
+                    "ghost_last_proof_at": r[34],
+                    "d0_xgb_strategy_label": r[35],
+                    "d0_xgb_strategy_reasons": r[36],
+                    "d0_xgb_size_multiplier": r[37],
+                    "d0_xgb_max_position_usd": r[38],
+                    "d0_xgb_router_version": r[39],
+                    "d0_xgb_pre_router_size_usd": r[40],
+                    "d0_xgb_post_router_size_usd": r[41],
                 }
                 for r in rows
             ]

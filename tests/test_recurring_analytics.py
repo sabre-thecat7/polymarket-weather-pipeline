@@ -175,6 +175,45 @@ def test_d0_xgb_wallet_strategy_layer_daily_registered_with_json_companion():
     ]
 
 
+def test_d0_xgb_strategy_router_daily_is_registered():
+    reports = {report.name: report for report in REPORTS}
+
+    report = reports["d0_xgb_strategy_router_daily"]
+
+    assert report.cadence == "daily"
+    assert report.output_format == "md"
+    assert report.command == [
+        "uv",
+        "run",
+        "python",
+        "-m",
+        "scripts.report_d0_xgb_strategy_router",
+        "--mode",
+        "live",
+        "--hours",
+        "24",
+        "--format",
+        "md",
+    ]
+    assert len(report.companion_outputs) == 1
+    companion = report.companion_outputs[0]
+    assert companion.name == "d0_xgb_strategy_router_daily_json"
+    assert companion.output_format == "json"
+    assert companion.command == [
+        "uv",
+        "run",
+        "python",
+        "-m",
+        "scripts.report_d0_xgb_strategy_router",
+        "--mode",
+        "live",
+        "--hours",
+        "24",
+        "--format",
+        "json",
+    ]
+
+
 def test_recurring_analytics_doc_lists_fixed_tp_sell_proof_green_condition():
     text = Path("docs/RECURRING_ANALYTICS.md").read_text(encoding="utf-8")
 

@@ -216,6 +216,47 @@ REPORTS: tuple[RecurringReport, ...] = (
         purpose="D0 XGB city/side concentration, open MTM, and analysis-only guard benchmark.",
     ),
     RecurringReport(
+        name="d0_xgb_strategy_router_daily",
+        cadence="daily",
+        command=[
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "scripts.report_d0_xgb_strategy_router",
+            "--mode",
+            "live",
+            "--hours",
+            "24",
+            "--format",
+            "md",
+        ],
+        output_format="md",
+        purpose=(
+            "D0 XGB strategy-router realized and MTM PF/PnL by label, side, source, "
+            "price tier, edge bucket, local hour, hours-to-peak, city, and TP state."
+        ),
+        companion_outputs=(
+            CompanionOutput(
+                name="d0_xgb_strategy_router_daily_json",
+                command=[
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "scripts.report_d0_xgb_strategy_router",
+                    "--mode",
+                    "live",
+                    "--hours",
+                    "24",
+                    "--format",
+                    "json",
+                ],
+                output_format="json",
+            ),
+        ),
+    ),
+    RecurringReport(
         name="d0_xgb_timestamp_alignment_daily",
         cadence="daily",
         command=[
