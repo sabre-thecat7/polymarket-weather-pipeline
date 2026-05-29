@@ -482,6 +482,7 @@ class TestStationStoreRedis:
             }
         }
         monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15)
 
         redis = AsyncMock()
         redis.hset = AsyncMock()
@@ -493,7 +494,7 @@ class TestStationStoreRedis:
             ParsedRecord(
                 fields={
                     "station": "KLGA",
-                    "obs_time": "2026-05-14T16:00:00+00:00",
+                    "obs_time": "2026-05-14T19:10:00+00:00",
                     "source": "iem",
                     "temp_f": 75.0,
                 },
@@ -531,6 +532,7 @@ class TestStationStoreRedis:
             }
         }
         monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15)
 
         redis = AsyncMock()
         redis.hset = AsyncMock()
@@ -541,7 +543,7 @@ class TestStationStoreRedis:
                 "observed_max_source": "iem_asos",
                 "observed_market_local_date": "2026-05-14",
                 "latest_source": "iem_asos",
-                "latest_time": "2026-05-14T16:00:00+00:00",
+                "latest_time": "2026-05-14T19:10:00+00:00",
                 "latest_temp": "75.0",
             }
         )
@@ -732,6 +734,53 @@ class TestStationStoreRedis:
                     "obs_time": "16:00",
                     "source": "open_meteo",
                     "temp_f": 80.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        changed = await collector.store_redis(redis, "NYC", records)
+
+        assert changed is False
+        redis.hset.assert_not_awaited()
+        redis.expire.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_store_redis_preserves_existing_source_over_unknown_tick(self, monkeypatch):
+        """An unknown source tick cannot remove an existing allowed observed source."""
+        fixed_now = datetime(2026, 5, 14, 20, 30, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(
+            return_value={
+                "max_so_far": "75.0",
+                "observed_max_source": "metar",
+                "observed_market_local_date": "2026-05-14",
+                "latest_source": "metar",
+                "latest_time": "2026-05-14T19:45:00+00:00",
+                "latest_temp": "75.0",
+            }
+        )
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T20:20:00+00:00",
+                    "source": "mystery_source",
+                    "temp_f": 90.0,
                 },
                 meta={"temp_c": None},
             ),

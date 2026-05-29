@@ -6,6 +6,7 @@ from scripts.report_d0_source_freshness import (
     age_from_latest_time,
     bucket_age,
     render_md,
+    source_issue,
     summarize_redis_obs,
 )
 from v2 import config as v2cfg
@@ -38,9 +39,24 @@ def test_summarize_redis_obs_counts_sources_and_alert() -> None:
 
 def test_summarize_redis_obs_alerts_on_unknown_and_future_age() -> None:
     rows = [
-        {"city": "A", "observed_max_source": "metar", "observed_max_age_min": None},
-        {"city": "B", "observed_max_source": "metar", "observed_max_age_min": -2.0},
-        {"city": "C", "observed_max_source": "metar", "observed_max_age_min": 10.0},
+        {
+            "city": "A",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": None,
+        },
+        {
+            "city": "B",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": -2.0,
+        },
+        {
+            "city": "C",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": 10.0,
+        },
     ]
 
     summary = summarize_redis_obs(rows, alert_pct=0.40)
@@ -48,6 +64,78 @@ def test_summarize_redis_obs_alerts_on_unknown_and_future_age() -> None:
     assert summary["age_bucket_counts"]["unknown"] == 1
     assert summary["age_bucket_counts"]["invalid_future"] == 1
     assert summary["unhealthy_pct"] == 2 / 3
+    assert summary["alert"] is True
+
+
+def test_summarize_redis_obs_alerts_on_disallowed_source() -> None:
+    rows = [
+        {
+            "city": "A",
+            "observed_max_source": "nws_latest",
+            "latest_source": "nws_latest",
+            "observed_max_age_min": 5.0,
+        }
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert summary["source_counts"]["nws_latest"] == 1
+    assert summary["source_issue_counts"]["d0_xgb_observed_source_disallowed_nws"] == 1
+    assert summary["unhealthy_pct"] == 1.0
+    assert summary["alert"] is True
+
+
+def test_summarize_redis_obs_alerts_on_open_meteo_observed_source() -> None:
+    rows = [
+        {
+            "city": "A",
+            "observed_max_source": "open_meteo_proxy",
+            "latest_source": "open_meteo_proxy",
+            "observed_max_age_min": 5.0,
+        }
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert summary["source_counts"]["open_meteo_proxy"] == 1
+    assert summary["source_issue_counts"]["d0_xgb_observed_source_disallowed_open_meteo"] == 1
+    assert summary["unhealthy_pct"] == 1.0
+    assert summary["alert"] is True
+
+
+def test_summarize_redis_obs_alerts_on_latest_source_mismatch() -> None:
+    rows = [
+        {
+            "city": "A",
+            "observed_max_source": "metar",
+            "latest_source": "open_meteo_proxy",
+            "observed_max_age_min": 5.0,
+        }
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert source_issue(rows[0]) == "latest_source_mismatch"
+    assert summary["source_issue_counts"]["latest_source_mismatch"] == 1
+    assert summary["unhealthy_pct"] == 1.0
+    assert summary["alert"] is True
+
+
+def test_summarize_redis_obs_alerts_on_missing_latest_source() -> None:
+    rows = [
+        {
+            "city": "A",
+            "observed_max_source": "metar",
+            "latest_source": None,
+            "observed_max_age_min": 5.0,
+        }
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert source_issue(rows[0]) == "latest_source_mismatch"
+    assert summary["source_issue_counts"]["latest_source_mismatch"] == 1
+    assert summary["unhealthy_pct"] == 1.0
     assert summary["alert"] is True
 
 
@@ -69,3 +157,4 @@ def test_render_md_uses_configured_threshold_label(monkeypatch) -> None:
     assert "Unhealthy source pct" in md
     assert "Stale >20m pct" in md
     assert "Fresh <=20m" in md
+    assert "Source issue" in md

@@ -555,7 +555,7 @@ class AsyncStationCollector(AsyncCollector):
         local_today = now_utc.astimezone(city_tz).date().isoformat()
 
         source_rank = OBSERVATION_SOURCE_PRIORITY
-        max_fresh_age_min = v2cfg.V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN
+        source_selection_fresh_age_min = v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
 
         def _mapped_source(source: str | None) -> str | None:
             return normalize_observation_source(source)
@@ -583,7 +583,7 @@ class AsyncStationCollector(AsyncCollector):
             if obs_dt is None:
                 return False
             age_min = (now_utc - obs_dt).total_seconds() / 60.0
-            return -5.0 <= age_min <= max_fresh_age_min
+            return -5.0 <= age_min <= source_selection_fresh_age_min
 
         obs_items = []
         for seq, rec in enumerate(records):
@@ -695,6 +695,13 @@ class AsyncStationCollector(AsyncCollector):
                 and (
                     existing_source == new_source
                     or (existing_latest_dt is not None and _is_fresh(existing_latest_dt))
+                    or (
+                        existing_rank < observed_rank
+                        and (
+                            not new_source
+                            or new_source not in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
+                        )
+                    )
                 )
                 and existing_rank <= observed_rank
                 and existing_max is not None

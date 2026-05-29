@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from v2 import config as v2cfg  # noqa: E402
+from v2.observation_sources import normalize_observation_source  # noqa: E402
 
 
 def _parse_time(value: str | None) -> datetime | None:
@@ -40,25 +41,53 @@ def bucket_age(age_min: float | None) -> str:
     return "stale_gt_15m"
 
 
+def source_issue(row: dict[str, Any]) -> str | None:
+    raw_observed_source = row.get("observed_max_source")
+    raw_latest_source = row.get("latest_source")
+    observed_source = normalize_observation_source(row.get("observed_max_source"))
+    latest_source = normalize_observation_source(row.get("latest_source"))
+    if bool(raw_observed_source) != bool(raw_latest_source) or latest_source != observed_source:
+        return "latest_source_mismatch"
+    return v2cfg.live_d0_xgb_observed_source_reject_reason(
+        row.get("observed_max_source"),
+        row.get("observed_max_age_min"),
+    )
+
+
 def summarize_redis_obs(rows: list[dict[str, Any]], *, alert_pct: float | None = None) -> dict:
     alert_pct = v2cfg.V2_D0_SOURCE_STALE_ALERT_PCT if alert_pct is None else alert_pct
-    source_counts = Counter(str(row.get("observed_max_source") or "unknown") for row in rows)
-    age_bucket_counts = Counter(bucket_age(row.get("observed_max_age_min")) for row in rows)
+    enriched_rows = []
+    source_counts = Counter()
+    age_bucket_counts = Counter()
+    source_issue_counts = Counter()
+    unhealthy = 0
+    for row in rows:
+        enriched = dict(row)
+        source = normalize_observation_source(enriched.get("observed_max_source")) or "unknown"
+        age_bucket = bucket_age(enriched.get("observed_max_age_min"))
+        issue = source_issue(enriched)
+        enriched["observed_max_source_normalized"] = source
+        enriched["source_issue"] = issue
+        source_counts[source] += 1
+        age_bucket_counts[age_bucket] += 1
+        if issue:
+            source_issue_counts[issue] += 1
+        if age_bucket != "fresh_le_15m" or issue:
+            unhealthy += 1
+        enriched_rows.append(enriched)
     total = len(rows)
     stale = age_bucket_counts["stale_gt_15m"]
-    unknown = age_bucket_counts["unknown"]
-    invalid = age_bucket_counts["invalid_future"]
     stale_pct = (stale / total) if total else 0.0
-    unhealthy = stale + unknown + invalid
     unhealthy_pct = (unhealthy / total) if total else 0.0
     return {
         "total_cities": total,
         "source_counts": dict(source_counts),
         "age_bucket_counts": dict(age_bucket_counts),
+        "source_issue_counts": dict(source_issue_counts),
         "stale_pct": stale_pct,
         "unhealthy_pct": unhealthy_pct,
         "alert": unhealthy_pct > alert_pct,
-        "rows": rows,
+        "rows": enriched_rows,
     }
 
 
@@ -113,16 +142,18 @@ def render_md(summary: dict[str, Any]) -> str:
         f"- Unhealthy source pct: {summary['unhealthy_pct']:.1%}",
         f"- Alert: {summary['alert']}",
         "",
-        f"| City | Source | Age min | Fresh <={v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:g}m |",
-        "|---|---|---:|---:|",
+        f"| City | Source | Latest source | Age min | Fresh <={v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:g}m | Source issue |",
+        "|---|---|---|---:|---:|---|",
     ]
     for row in summary["rows"]:
         lines.append(
-            "| {city} | {source} | {age} | {fresh} |".format(
+            "| {city} | {source} | {latest_source} | {age} | {fresh} | {issue} |".format(
                 city=row["city"],
-                source=row.get("observed_max_source") or "unknown",
+                source=row.get("observed_max_source_normalized") or "unknown",
+                latest_source=normalize_observation_source(row.get("latest_source")) or "unknown",
                 age="" if row.get("observed_max_age_min") is None else row["observed_max_age_min"],
                 fresh=row.get("fresh_le_15m"),
+                issue=row.get("source_issue") or "",
             )
         )
     return "\n".join(lines) + "\n"
