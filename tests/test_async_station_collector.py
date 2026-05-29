@@ -34,6 +34,29 @@ def _pin_station_collector_now(monkeypatch, fixed_now: datetime) -> None:
     monkeypatch.setattr(station_mod, "datetime", FixedDateTime)
 
 
+class FakeRedisHash:
+    def __init__(self):
+        self.data: dict[str, dict[str, str]] = {}
+        self.hset_count = 0
+        self.expire_count = 0
+
+    async def hgetall(self, key: str):
+        return dict(self.data.get(key, {}))
+
+    async def hdel(self, key: str, *fields: str):
+        bucket = self.data.setdefault(key, {})
+        for field in fields:
+            bucket.pop(field, None)
+
+    async def hset(self, key: str, mapping: dict[str, str]):
+        self.hset_count += 1
+        self.data.setdefault(key, {}).update(mapping)
+
+    async def expire(self, key: str, ttl: int):
+        self.expire_count += 1
+        return True
+
+
 # ── Mock API responses ─────────────────────────────────────────────────
 
 MOCK_IEM_CSV = """station,valid,tmpf,dwpf,drct,sknt,gust,p01i,vsby,skyc1,mslp
@@ -240,6 +263,37 @@ class TestStationParse:
 
 class TestStationStoreRedis:
     @pytest.mark.asyncio
+    async def test_store_redis_returns_false_when_effective_obs_is_unchanged(self, monkeypatch):
+        """Unchanged D0 obs refreshes TTL but reports no effective update."""
+        fixed_now = datetime(2026, 5, 28, 12, 10, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {"temperature_unit": "fahrenheit", "primary_station": "KLGA", "tz": "UTC"}
+        }
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-28 12:00:00",
+                    "source": "metar",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": 21.1},
+            )
+        ]
+
+        redis = FakeRedisHash()
+
+        first_changed = await collector.store_redis(redis, "NYC", records)
+        second_changed = await collector.store_redis(redis, "NYC", records)
+
+        assert first_changed is True
+        assert second_changed is False
+        assert redis.hset_count == 1
+        assert redis.expire_count == 2
+
+    @pytest.mark.asyncio
     async def test_store_redis_tracks_max(self):
         """Redis stores the max temp across all obs in the batch."""
         collector = AsyncStationCollector()
@@ -428,6 +482,7 @@ class TestStationStoreRedis:
             }
         }
         monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15)
 
         redis = AsyncMock()
         redis.hset = AsyncMock()
@@ -439,7 +494,7 @@ class TestStationStoreRedis:
             ParsedRecord(
                 fields={
                     "station": "KLGA",
-                    "obs_time": "2026-05-14T16:00:00+00:00",
+                    "obs_time": "2026-05-14T19:10:00+00:00",
                     "source": "iem",
                     "temp_f": 75.0,
                 },
@@ -477,6 +532,7 @@ class TestStationStoreRedis:
             }
         }
         monkeypatch.setattr(v2cfg, "V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN", 75)
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15)
 
         redis = AsyncMock()
         redis.hset = AsyncMock()
@@ -487,7 +543,7 @@ class TestStationStoreRedis:
                 "observed_max_source": "iem_asos",
                 "observed_market_local_date": "2026-05-14",
                 "latest_source": "iem_asos",
-                "latest_time": "2026-05-14T16:00:00+00:00",
+                "latest_time": "2026-05-14T19:10:00+00:00",
                 "latest_temp": "75.0",
             }
         )
@@ -683,14 +739,58 @@ class TestStationStoreRedis:
             ),
         ]
 
-        await collector.store_redis(redis, "NYC", records)
+        changed = await collector.store_redis(redis, "NYC", records)
 
-        mapping = redis.hset.call_args[1]["mapping"]
-        assert mapping["max_so_far"] == "75.0"
-        assert mapping["observed_max_source"] == "metar"
-        assert mapping["latest_source"] == "metar"
-        assert mapping["latest_time"] == "2026-05-14T03:00:00+00:00"
-        assert mapping["observed_market_local_date"] == "2026-05-13"
+        assert changed is False
+        redis.hset.assert_not_awaited()
+        redis.expire.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_store_redis_preserves_existing_source_over_unknown_tick(self, monkeypatch):
+        """An unknown source tick cannot remove an existing allowed observed source."""
+        fixed_now = datetime(2026, 5, 14, 20, 30, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(
+            return_value={
+                "max_so_far": "75.0",
+                "observed_max_source": "metar",
+                "observed_market_local_date": "2026-05-14",
+                "latest_source": "metar",
+                "latest_time": "2026-05-14T19:45:00+00:00",
+                "latest_temp": "75.0",
+            }
+        )
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T20:20:00+00:00",
+                    "source": "mystery_source",
+                    "temp_f": 90.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        changed = await collector.store_redis(redis, "NYC", records)
+
+        assert changed is False
+        redis.hset.assert_not_awaited()
+        redis.expire.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_store_redis_same_source_lower_tick_advances_freshness(self, monkeypatch):
@@ -738,6 +838,53 @@ class TestStationStoreRedis:
         assert mapping["latest_temp"] == "70.0"
 
     @pytest.mark.asyncio
+    async def test_store_redis_same_source_older_tick_does_not_regress_freshness(self, monkeypatch):
+        """An older same-source tick cannot move latest_time backward."""
+        fixed_now = datetime(2026, 5, 14, 20, 30, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "America/New_York",
+            }
+        }
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(
+            return_value={
+                "max_so_far": "75.0",
+                "observed_max_source": "metar",
+                "observed_market_local_date": "2026-05-14",
+                "latest_source": "metar",
+                "latest_time": "2026-05-14T19:45:00+00:00",
+                "latest_temp": "75.0",
+            }
+        )
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-05-14T16:00:00+00:00",
+                    "source": "metar",
+                    "temp_f": 70.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        changed = await collector.store_redis(redis, "NYC", records)
+
+        assert changed is False
+        redis.hset.assert_not_awaited()
+        redis.expire.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_store_redis_celsius_city(self):
         """INTL city stores °C max in Redis."""
         collector = AsyncStationCollector()
@@ -783,8 +930,127 @@ class TestStationStoreRedis:
 
 class TestStationCollectCity:
     @pytest.mark.asyncio
-    async def test_collect_us_city(self):
+    async def test_fetch_uses_iem_batch_cache_when_enabled(self, monkeypatch):
+        """Batch-enabled US city fetch uses cached IEM rows and skips per-station IEM."""
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "lat": 40.77,
+                "lon": -73.97,
+                "tz": "America/New_York",
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "stations": {"KLGA": {"iem_id": "LGA", "iem_network": "NY_ASOS"}},
+            }
+        }
+        cached_iem = {
+            "station": "KLGA",
+            "obs_time": "2026-05-28 13:51",
+            "temp_f": 72.0,
+            "temp_c": None,
+            "dewpoint_f": 55.0,
+            "wind_dir": 180,
+            "wind_speed_kt": 8.0,
+            "wind_gust_kt": None,
+            "pressure_mb": 1012.0,
+            "visibility_mi": 10.0,
+            "sky_condition": "CLR",
+            "precip_1hr_in": 0.0,
+            "source": "iem",
+        }
+        collector._iem_batch_cache = {"KLGA": [cached_iem]}
+        collector._fetch_iem_hourly = AsyncMock()
+        collector._fetch_nws_latest = AsyncMock(return_value=[])
+
+        rows = await collector.fetch(AsyncMock(spec=httpx.AsyncClient), "NYC")
+
+        assert rows == [cached_iem]
+        collector._fetch_iem_hourly.assert_not_awaited()
+        assert collector._fetch_nws_latest.await_args.args[1] == "KLGA"
+
+    @pytest.mark.asyncio
+    async def test_fetch_falls_back_to_station_iem_after_non_rate_batch_failure(self, monkeypatch):
+        """Non-rate-limit batch failures can fall back to the old per-station path."""
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "Dallas": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KDAL",
+                "iem_network": "TX_ASOS",
+                "stations": {"KDAL": {"iem_id": "DAL", "role": "primary"}},
+            }
+        }
+        fallback_iem = {
+            "station": "KDAL",
+            "obs_time": "2026-05-28 13:51",
+            "temp_f": 86.0,
+            "temp_c": None,
+            "source": "iem",
+        }
+        collector._iem_batch_cache = {}
+        collector._iem_batch_fetcher.last_status_by_network = {"TX_ASOS": "ConnectError"}
+        collector._fetch_iem_hourly = AsyncMock(return_value=[fallback_iem])
+        collector._fetch_nws_latest = AsyncMock(return_value=[])
+
+        rows = await collector.fetch(AsyncMock(spec=httpx.AsyncClient), "Dallas")
+
+        assert rows == [fallback_iem]
+        collector._fetch_iem_hourly.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_fetch_does_not_fallback_to_station_iem_after_successful_empty_batch(
+        self, monkeypatch
+    ):
+        """An OK batch with no station rows should not trigger extra IEM requests."""
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "Dallas": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KDAL",
+                "iem_network": "TX_ASOS",
+                "stations": {"KDAL": {"iem_id": "DAL", "role": "primary"}},
+            }
+        }
+        collector._iem_batch_cache = {}
+        collector._iem_batch_fetcher.last_status_by_network = {"TX_ASOS": "ok"}
+        collector._fetch_iem_hourly = AsyncMock(side_effect=AssertionError("old path used"))
+        collector._fetch_nws_latest = AsyncMock(return_value=[])
+
+        rows = await collector.fetch(AsyncMock(spec=httpx.AsyncClient), "Dallas")
+
+        assert rows == []
+        collector._fetch_iem_hourly.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_fetch_does_not_fallback_to_station_iem_during_batch_cooldown(self, monkeypatch):
+        """Rate-limited networks stay quiet for the cycle instead of hammering IEM."""
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "Dallas": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KDAL",
+                "iem_network": "TX_ASOS",
+                "stations": {"KDAL": {"iem_id": "DAL", "role": "primary"}},
+            }
+        }
+        collector._iem_batch_cache = {}
+        collector._iem_batch_fetcher.last_status_by_network = {"TX_ASOS": "429_cooldown"}
+        collector._fetch_iem_hourly = AsyncMock(side_effect=AssertionError("old path used"))
+        collector._fetch_nws_latest = AsyncMock(return_value=[])
+
+        rows = await collector.fetch(AsyncMock(spec=httpx.AsyncClient), "Dallas")
+
+        assert rows == []
+        collector._fetch_iem_hourly.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_collect_us_city(self, monkeypatch):
         """US city fetches from IEM+NWS, writes to SQLite+Redis."""
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", False)
         collector = AsyncStationCollector()
         collector.get_cities = lambda: {
             "NYC": {
@@ -831,3 +1097,7 @@ class TestStationCollectCity:
         assert rows == 3  # 2 IEM + 1 NWS
         bus.publish.assert_called_once()
         assert "pm:stream:station:NYC" in bus.publish.call_args[0][0]
+        iem_params = client.get.await_args_list[0].kwargs["params"]
+        assert iem_params["sts"]
+        assert iem_params["ets"]
+        assert "year1" not in iem_params

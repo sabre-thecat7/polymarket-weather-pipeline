@@ -588,3 +588,27 @@ def test_live_bankroll_epoch_ts_configured():
 
     assert isinstance(v2cfg.V2_LIVE_BANKROLL_EPOCH_TS, str)
     assert v2cfg.V2_LIVE_BANKROLL_EPOCH_TS
+
+
+def test_source_freshness_runtime_defaults(monkeypatch):
+    monkeypatch.delenv("V2_METAR_FAST_ENABLED", raising=False)
+    monkeypatch.delenv("V2_METAR_FAST_INTERVAL_S", raising=False)
+    monkeypatch.delenv("V2_METAR_FAST_MIN_REQUEST_GAP_S", raising=False)
+    monkeypatch.delenv("V2_METAR_FAST_BACKOFF_BASE_S", raising=False)
+    monkeypatch.delenv("V2_METAR_FAST_BACKOFF_MAX_S", raising=False)
+    monkeypatch.delenv("V2_IEM_BATCH_ENABLED", raising=False)
+    monkeypatch.delenv("V2_IEM_429_COOLDOWN_S", raising=False)
+    monkeypatch.delenv("V2_D0_SOURCE_STALE_ALERT_PCT", raising=False)
+    monkeypatch.delenv("V2_D0_SOURCE_STALE_ALERT_CYCLES", raising=False)
+
+    v2cfg = _reload_v2_config()
+
+    assert v2cfg.V2_METAR_FAST_ENABLED is True
+    assert v2cfg.V2_METAR_FAST_INTERVAL_S == 180
+    assert v2cfg.V2_METAR_FAST_MIN_REQUEST_GAP_S == 60
+    assert v2cfg.V2_METAR_FAST_BACKOFF_BASE_S == 60
+    assert v2cfg.V2_METAR_FAST_BACKOFF_MAX_S == 900
+    assert v2cfg.V2_IEM_BATCH_ENABLED is True
+    assert v2cfg.V2_IEM_429_COOLDOWN_S == 1800
+    assert v2cfg.V2_D0_SOURCE_STALE_ALERT_PCT == 0.40
+    assert v2cfg.V2_D0_SOURCE_STALE_ALERT_CYCLES == 2

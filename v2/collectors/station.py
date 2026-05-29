@@ -9,6 +9,7 @@ Also runs daily rollup (hourly → daily synthesis) and IEM daily retry.
 Dual-writes to SQLite (station_obs_hourly/station_daily) + Redis (pm:obs:{city}).
 """
 
+import asyncio
 import csv
 import io
 import logging
@@ -24,12 +25,22 @@ import config as app_cfg
 from utils import c_to_f, kmh_to_kt, nws_extract, parse_float, parse_int
 from v2 import config as v2cfg
 from v2.collectors.base import AsyncCollector, ParsedRecord
+from v2.collectors.iem_batch import IemBatchFetcher
 from v2.observation_sources import OBSERVATION_SOURCE_PRIORITY, normalize_observation_source
 
 log = logging.getLogger(__name__)
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 OPEN_METEO_URL = f"{app_cfg.OPEN_METEO_BASE}/forecast"
+_OBS_REDIS_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _obs_redis_lock(key: str) -> asyncio.Lock:
+    lock = _OBS_REDIS_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _OBS_REDIS_LOCKS[key] = lock
+    return lock
 
 
 def _normalize_obs_time_to_utc(obs_time: str, tz_name: str | None) -> str:
@@ -62,6 +73,8 @@ class AsyncStationCollector(AsyncCollector):
     def __init__(self):
         super().__init__()
         self._metar_cache: dict[str, list[dict]] = {}
+        self._iem_batch_cache: dict[str, list[dict]] = {}
+        self._iem_batch_fetcher = IemBatchFetcher()
 
     @property
     def name(self) -> str:
@@ -84,12 +97,29 @@ class AsyncStationCollector(AsyncCollector):
             log.exception("METAR batch fetch failed — continuing with other sources")
             self._metar_cache = {}
 
-        # Run the normal per-city collection cycle (IEM/NWS/OM/current + cached METAR)
-        result = await super().run_cycle(redis, bus, **kwargs)
+        # Fetch IEM/ASOS for US stations in network batches before per-city fetch.
+        if v2cfg.V2_IEM_BATCH_ENABLED:
+            try:
+                async with httpx.AsyncClient(timeout=30) as client:
+                    self._iem_batch_cache = await self._iem_batch_fetcher.fetch_all(client)
+                iem_count = sum(len(v) for v in self._iem_batch_cache.values())
+                if iem_count > 0:
+                    log.info(
+                        "IEM batch: %d obs across %d stations",
+                        iem_count,
+                        len(self._iem_batch_cache),
+                    )
+            except Exception:
+                log.exception("IEM batch fetch failed — continuing with other sources")
+                self._iem_batch_cache = {}
 
-        # Clear cache after cycle
-        self._metar_cache = {}
-        return result
+        try:
+            # Run the normal per-city collection cycle (IEM/NWS/OM/current + cached batches)
+            return await super().run_cycle(redis, bus, **kwargs)
+        finally:
+            # Clear caches after cycle
+            self._metar_cache = {}
+            self._iem_batch_cache = {}
 
     async def fetch(self, client: httpx.AsyncClient, city: str, **kwargs) -> Any:
         """Fetch observations for a single city from all available sources.
@@ -105,7 +135,31 @@ class AsyncStationCollector(AsyncCollector):
             for icao, info in city_cfg.get("stations", {}).items():
                 # IEM hourly
                 try:
-                    iem_rows = await self._fetch_iem_hourly(client, icao, info["iem_id"])
+                    if v2cfg.V2_IEM_BATCH_ENABLED:
+                        iem_rows = self._iem_batch_cache.get(icao)
+                        if iem_rows is None:
+                            network = (
+                                info.get("iem_network")
+                                or info.get("network")
+                                or city_cfg.get("iem_network")
+                            )
+                            status = self._iem_batch_fetcher.last_status_by_network.get(
+                                str(network)
+                            )
+                            rate_limited = status == "cooldown_active" or str(
+                                status or ""
+                            ).endswith("_cooldown")
+                            failed = status and status not in {"ok", "cooldown_active"}
+                            if failed and not rate_limited and info.get("iem_id"):
+                                iem_rows = await self._fetch_iem_hourly(
+                                    client,
+                                    icao,
+                                    info["iem_id"],
+                                )
+                            else:
+                                iem_rows = []
+                    else:
+                        iem_rows = await self._fetch_iem_hourly(client, icao, info["iem_id"])
                     results.extend(iem_rows)
                 except Exception as e:
                     log.warning("%s/%s IEM: %s", city, icao, e)
@@ -150,15 +204,11 @@ class AsyncStationCollector(AsyncCollector):
             "station": iem_id,
             "data": "tmpf,dwpf,drct,sknt,gust,p01i,vsby,skyc1,mslp",
             "tz": "UTC",
-            "format": "comma",
+            "format": "onlycomma",
             "latlon": "no",
             "elev": "no",
-            "year1": start.strftime("%Y"),
-            "month1": start.strftime("%m"),
-            "day1": start.strftime("%d"),
-            "year2": now.strftime("%Y"),
-            "month2": now.strftime("%m"),
-            "day2": now.strftime("%d"),
+            "sts": start.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ets": now.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         resp = await self.fetch_with_retry(client, app_cfg.IEM_BASE, params=params, timeout=30)
         cleaned = "\n".join(line for line in resp.text.splitlines() if not line.startswith("#"))
@@ -496,7 +546,7 @@ class AsyncStationCollector(AsyncCollector):
         redis: aioredis.Redis,
         city: str,
         records: list[ParsedRecord],
-    ) -> None:
+    ) -> bool:
         """Update Redis obs cache with latest max temp for this city."""
         city_cfg = self.get_cities()[city]
         is_celsius = city_cfg.get("temperature_unit") == "celsius"
@@ -505,7 +555,7 @@ class AsyncStationCollector(AsyncCollector):
         local_today = now_utc.astimezone(city_tz).date().isoformat()
 
         source_rank = OBSERVATION_SOURCE_PRIORITY
-        max_fresh_age_min = v2cfg.V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN
+        source_selection_fresh_age_min = v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
 
         def _mapped_source(source: str | None) -> str | None:
             return normalize_observation_source(source)
@@ -533,7 +583,7 @@ class AsyncStationCollector(AsyncCollector):
             if obs_dt is None:
                 return False
             age_min = (now_utc - obs_dt).total_seconds() / 60.0
-            return -5.0 <= age_min <= max_fresh_age_min
+            return -5.0 <= age_min <= source_selection_fresh_age_min
 
         obs_items = []
         for seq, rec in enumerate(records):
@@ -558,62 +608,64 @@ class AsyncStationCollector(AsyncCollector):
                 }
             )
 
-        if obs_items:
-            key = v2cfg.KEY_OBS.format(city=city)
+        if not obs_items:
+            return False
 
-            ranked_items = [
-                item
-                for item in obs_items
-                if item["source"] is not None and item["source"] in source_rank
+        key = v2cfg.KEY_OBS.format(city=city)
+
+        ranked_items = [
+            item
+            for item in obs_items
+            if item["source"] is not None and item["source"] in source_rank
+        ]
+        if ranked_items:
+            source_groups: dict[str, list[dict]] = {}
+            for item in ranked_items:
+                source_groups.setdefault(item["source"], []).append(item)
+
+            def _latest_source_item(items: list[dict]) -> dict:
+                return max(
+                    items,
+                    key=lambda item: (
+                        item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
+                        item["seq"],
+                    ),
+                )
+
+            fresh_sources = [
+                source
+                for source, items in source_groups.items()
+                if _is_fresh(_latest_source_item(items)["obs_dt"])
             ]
-            if ranked_items:
-                source_groups: dict[str, list[dict]] = {}
-                for item in ranked_items:
-                    source_groups.setdefault(item["source"], []).append(item)
+            candidate_sources = fresh_sources or list(source_groups)
+            best_rank = min(source_rank[source] for source in candidate_sources)
+            best_sources = [
+                source for source in candidate_sources if source_rank[source] == best_rank
+            ]
+            max_candidates = [
+                max(source_groups[source], key=lambda item: item["temp"]) for source in best_sources
+            ]
+        else:
+            max_candidates = obs_items
 
-                def _latest_source_item(items: list[dict]) -> dict:
-                    return max(
-                        items,
-                        key=lambda item: (
-                            item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
-                            item["seq"],
-                        ),
-                    )
+        max_item = max(max_candidates, key=lambda item: item["temp"])
+        max_temp = max_item["temp"]
+        observed_source = max_item["source"]
 
-                fresh_sources = [
-                    source
-                    for source, items in source_groups.items()
-                    if _is_fresh(_latest_source_item(items)["obs_dt"])
-                ]
-                candidate_sources = fresh_sources or list(source_groups)
-                best_rank = min(source_rank[source] for source in candidate_sources)
-                best_sources = [
-                    source for source in candidate_sources if source_rank[source] == best_rank
-                ]
-                max_candidates = [
-                    max(source_groups[source], key=lambda item: item["temp"])
-                    for source in best_sources
-                ]
-            else:
-                max_candidates = obs_items
+        latest_candidates = (
+            [item for item in obs_items if item["source"] == observed_source]
+            if observed_source
+            else obs_items
+        )
+        latest_item = max(
+            latest_candidates,
+            key=lambda item: (
+                item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
+                item["seq"],
+            ),
+        )
 
-            max_item = max(max_candidates, key=lambda item: item["temp"])
-            max_temp = max_item["temp"]
-            observed_source = max_item["source"]
-
-            latest_candidates = (
-                [item for item in obs_items if item["source"] == observed_source]
-                if observed_source
-                else obs_items
-            )
-            latest_item = max(
-                latest_candidates,
-                key=lambda item: (
-                    item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
-                    item["seq"],
-                ),
-            )
-
+        async with _obs_redis_lock(key):
             existing_data = await redis.hgetall(key)
 
             def _decode(value):
@@ -643,6 +695,13 @@ class AsyncStationCollector(AsyncCollector):
                 and (
                     existing_source == new_source
                     or (existing_latest_dt is not None and _is_fresh(existing_latest_dt))
+                    or (
+                        existing_rank < observed_rank
+                        and (
+                            not new_source
+                            or new_source not in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
+                        )
+                    )
                 )
                 and existing_rank <= observed_rank
                 and existing_max is not None
@@ -665,6 +724,12 @@ class AsyncStationCollector(AsyncCollector):
             )
             latest_temp = str(latest_item["temp"])
             latest_source = observed_source
+            if (
+                existing_source == latest_source
+                and existing_latest_dt is not None
+                and (latest_item["obs_dt"] is None or existing_latest_dt > latest_item["obs_dt"])
+            ):
+                use_existing_latest = True
             if use_existing_latest:
                 latest_time = _get_existing("latest_time") or ""
                 latest_temp = _get_existing("latest_temp") or ""
@@ -682,8 +747,7 @@ class AsyncStationCollector(AsyncCollector):
             if latest_source and latest_time:
                 mapping["latest_source"] = latest_source
 
-            await redis.hdel(
-                key,
+            tracked_fields = (
                 "observed_max_source",
                 "latest_source",
                 "latest_time",
@@ -691,11 +755,20 @@ class AsyncStationCollector(AsyncCollector):
                 "observed_market_local_date",
                 "max_so_far",
             )
+            changed = any(_get_existing(field) != mapping.get(field) for field in tracked_fields)
+            if not changed:
+                await redis.expire(key, v2cfg.TTL_OBS)
+                return False
+
             await redis.hset(
                 key,
                 mapping=mapping,
             )
+            fields_to_delete = tuple(field for field in tracked_fields if field not in mapping)
+            if fields_to_delete:
+                await redis.hdel(key, *fields_to_delete)
             await redis.expire(key, v2cfg.TTL_OBS)
+            return True
 
     def stream_key(self, city: str) -> str:
         return v2cfg.STREAM_STATION.format(city=city)

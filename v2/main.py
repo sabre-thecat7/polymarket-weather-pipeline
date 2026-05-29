@@ -1,8 +1,8 @@
 """V2 process entry point: async event loop running alongside V1 scheduler.py.
 
 Starts all V2 components as concurrent asyncio tasks:
-  - Async collectors (forecast, station, ensemble, market) with smart polling
-  - Sync bridge (SQLite → Redis, every 60s) — disabled when collectors are active
+  - Async collectors (forecast, station, METAR fast, ensemble, market)
+  - Sync bridge (SQLite → Redis, every 60s) — safety net alongside collectors
   - Model trainer (refit every 6h)
   - Model server (in-memory predictions)
   - CLOB websocket (real-time price feed)
@@ -29,6 +29,7 @@ from v2.collector_runner import (
     run_ensemble_collector,
     run_forecast_collector,
     run_market_collector,
+    run_metar_fast_collector,
     run_station_collector,
 )
 from v2.collectors.smart_poller import SmartPoller
@@ -1179,6 +1180,7 @@ async def main(
     # Same risk gate logic, same filters — but simulated fills for all 44 cities.
     # Gives a proper dry-vs-live comparison when V2_TRADE_MODE=live.
     dry_oms = None
+    dry_pos_mgr = None
     if trade_mode == "live":
         dry_risk_gate = RiskGate(mode="dry")
         dry_pos_mgr = PositionManager(mode="dry", redis=redis, exchange=None)
@@ -1269,6 +1271,13 @@ async def main(
                 asyncio.create_task(run_hrrr_watcher(redis, bus), name="hrrr_watcher"),
             ]
         )
+        if v2cfg.V2_METAR_FAST_ENABLED:
+            tasks.append(
+                asyncio.create_task(
+                    run_metar_fast_collector(redis, bus),
+                    name="collector_metar_fast",
+                )
+            )
     else:
         log.info("V2 collectors disabled")
     # Sync bridge always runs — prevents forecast/ensemble TTL blackouts
@@ -1375,6 +1384,8 @@ async def main(
         task_factories["collector_station"] = lambda: run_station_collector(redis, bus)
         task_factories["collector_ensemble"] = lambda: run_ensemble_collector(redis, bus)
         task_factories["collector_market"] = lambda: run_market_collector(redis, bus)
+        if v2cfg.V2_METAR_FAST_ENABLED:
+            task_factories["collector_metar_fast"] = lambda: run_metar_fast_collector(redis, bus)
         task_factories["hrrr_watcher"] = lambda: run_hrrr_watcher(redis, bus)
     # Sync bridge always registered (runs alongside collectors as safety net)
     task_factories["sync_bridge"] = lambda: bridge.run()

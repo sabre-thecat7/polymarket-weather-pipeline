@@ -87,6 +87,25 @@ def test_observation_source_quality_report_registered_with_json_companion():
     assert "scripts.report_d0_observation_source_quality" in " ".join(companion.command)
 
 
+def test_d0_source_freshness_reports_registered():
+    reports = {report.name: report for report in REPORTS}
+
+    event_report = reports["d0_source_freshness_2h"]
+    daily_report = reports["d0_source_freshness_daily"]
+
+    assert event_report.cadence == "event"
+    assert event_report.output_format == "json"
+    assert "scripts.report_d0_source_freshness" in " ".join(event_report.command)
+    assert daily_report.cadence == "daily"
+    assert daily_report.output_format == "md"
+    assert len(daily_report.companion_outputs) == 1
+    companion = daily_report.companion_outputs[0]
+    assert companion.name == "d0_source_freshness_daily_json"
+    assert companion.output_format == "json"
+    assert "scripts.report_d0_source_freshness" in " ".join(companion.command)
+    assert "--format json" in " ".join(companion.command)
+
+
 def test_timestamp_alignment_report_registered_with_json_companion():
     reports = {report.name: report for report in REPORTS}
 
