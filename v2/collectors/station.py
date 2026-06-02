@@ -14,6 +14,7 @@ import csv
 import io
 import logging
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -60,6 +61,20 @@ def _normalize_obs_time_to_utc(obs_time: str, tz_name: str | None) -> str:
             parsed = parsed.replace(tzinfo=timezone.utc)
 
     return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+@dataclass
+class _ObsSourceState:
+    source: str
+    max_temp: float
+    latest_temp: float
+    latest_time: str
+    latest_dt: datetime | None
+    local_date: str
+
+
+def _source_state_field(source: str, suffix: str) -> str:
+    return f"source_{suffix}_{source}"
 
 
 class AsyncStationCollector(AsyncCollector):
@@ -618,7 +633,11 @@ class AsyncStationCollector(AsyncCollector):
             for item in obs_items
             if item["source"] is not None and item["source"] in source_rank
         ]
-        if ranked_items:
+        if not ranked_items:
+            max_item = max(obs_items, key=lambda item: item["temp"])
+            observed_source = max_item["source"]
+            source_states: dict[str, _ObsSourceState] = {}
+        else:
             source_groups: dict[str, list[dict]] = {}
             for item in ranked_items:
                 source_groups.setdefault(item["source"], []).append(item)
@@ -632,38 +651,36 @@ class AsyncStationCollector(AsyncCollector):
                     ),
                 )
 
+            source_states = {}
+            for source, items in source_groups.items():
+                max_item = max(items, key=lambda item: item["temp"])
+                latest_item_for_source = _latest_source_item(items)
+                latest_time_for_source = (
+                    latest_item_for_source["obs_dt"].isoformat()
+                    if latest_item_for_source["obs_dt"]
+                    else latest_item_for_source["obs_time"]
+                )
+                source_states[source] = _ObsSourceState(
+                    source=source,
+                    max_temp=float(max_item["temp"]),
+                    latest_temp=float(latest_item_for_source["temp"]),
+                    latest_time=latest_time_for_source,
+                    latest_dt=latest_item_for_source["obs_dt"],
+                    local_date=local_today,
+                )
+
             fresh_sources = [
                 source
-                for source, items in source_groups.items()
-                if _is_fresh(_latest_source_item(items)["obs_dt"])
+                for source, state in source_states.items()
+                if source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
+                and _is_fresh(state.latest_dt)
             ]
-            candidate_sources = fresh_sources or list(source_groups)
+            candidate_sources = fresh_sources or list(source_states)
             best_rank = min(source_rank[source] for source in candidate_sources)
             best_sources = [
                 source for source in candidate_sources if source_rank[source] == best_rank
             ]
-            max_candidates = [
-                max(source_groups[source], key=lambda item: item["temp"]) for source in best_sources
-            ]
-        else:
-            max_candidates = obs_items
-
-        max_item = max(max_candidates, key=lambda item: item["temp"])
-        max_temp = max_item["temp"]
-        observed_source = max_item["source"]
-
-        latest_candidates = (
-            [item for item in obs_items if item["source"] == observed_source]
-            if observed_source
-            else obs_items
-        )
-        latest_item = max(
-            latest_candidates,
-            key=lambda item: (
-                item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
-                item["seq"],
-            ),
-        )
+            observed_source = min(best_sources, key=lambda source: source_rank[source])
 
         async with _obs_redis_lock(key):
             existing_data = await redis.hgetall(key)
@@ -681,59 +698,146 @@ class AsyncStationCollector(AsyncCollector):
                     return _decode(existing_data[bfield])
                 return None
 
-            existing_date = _get_existing("observed_market_local_date")
-            existing_source = _mapped_source(_get_existing("observed_max_source"))
-            existing_latest_dt = _obs_dt(_get_existing("latest_time"), existing_source)
-            existing_max = _get_existing("max_so_far")
-            use_existing_latest = False
-            new_source = observed_source
-            existing_rank = source_rank.get(existing_source, 999)
-            observed_rank = source_rank.get(observed_source, 999)
-            if (
-                existing_date == local_today
-                and existing_source
-                and (
-                    existing_source == new_source
-                    or (existing_latest_dt is not None and _is_fresh(existing_latest_dt))
-                    or (
-                        existing_rank < observed_rank
-                        and (
-                            not new_source
-                            or new_source not in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
-                        )
-                    )
+            def _existing_source_state(source: str) -> _ObsSourceState | None:
+                existing_source_date = _get_existing(
+                    _source_state_field(source, "market_local_date")
                 )
-                and existing_rank <= observed_rank
-                and existing_max is not None
-            ):
+                if existing_source_date != local_today:
+                    return None
+                existing_source_max = _get_existing(_source_state_field(source, "max_so_far"))
+                existing_source_latest_time = _get_existing(
+                    _source_state_field(source, "latest_time")
+                )
+                existing_source_latest_temp = _get_existing(
+                    _source_state_field(source, "latest_temp")
+                )
+                if (
+                    existing_source_max is None
+                    or existing_source_latest_time is None
+                    or existing_source_latest_temp is None
+                ):
+                    return None
                 try:
-                    existing_max_f = float(existing_max)
-                    if existing_rank < observed_rank or existing_max_f > max_temp:
-                        max_temp = existing_max_f
-                        observed_source = existing_source
-                        use_existing_latest = (
-                            existing_rank < observed_rank or existing_source != new_source
-                        )
-                except (ValueError, TypeError):
-                    pass
+                    return _ObsSourceState(
+                        source=source,
+                        max_temp=float(existing_source_max),
+                        latest_temp=float(existing_source_latest_temp),
+                        latest_time=str(existing_source_latest_time),
+                        latest_dt=_obs_dt(str(existing_source_latest_time), source),
+                        local_date=local_today,
+                    )
+                except (TypeError, ValueError):
+                    return None
 
-            latest_time = (
-                latest_item["obs_dt"].isoformat()
-                if latest_item["obs_dt"]
-                else latest_item["obs_time"]
+            def _existing_global_source_state() -> _ObsSourceState | None:
+                existing_date = _get_existing("observed_market_local_date")
+                existing_source = _mapped_source(_get_existing("observed_max_source"))
+                if (
+                    existing_date != local_today
+                    or existing_source is None
+                    or existing_source not in source_rank
+                ):
+                    return None
+                existing_max = _get_existing("max_so_far")
+                existing_latest_time = _get_existing("latest_time")
+                existing_latest_temp = _get_existing("latest_temp")
+                current_state = source_states.get(existing_source)
+                if existing_max is None:
+                    return None
+                if existing_latest_time is None and current_state is not None:
+                    existing_latest_time = current_state.latest_time
+                if existing_latest_temp is None and current_state is not None:
+                    existing_latest_temp = str(current_state.latest_temp)
+                if existing_latest_time is None or existing_latest_temp is None:
+                    return None
+                try:
+                    return _ObsSourceState(
+                        source=existing_source,
+                        max_temp=float(existing_max),
+                        latest_temp=float(existing_latest_temp),
+                        latest_time=str(existing_latest_time),
+                        latest_dt=_obs_dt(str(existing_latest_time), existing_source),
+                        local_date=local_today,
+                    )
+                except (TypeError, ValueError):
+                    return None
+
+            sources_to_merge = tuple(v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES) + (
+                "nws_latest",
+                "open_meteo_proxy",
             )
-            latest_temp = str(latest_item["temp"])
-            latest_source = observed_source
-            if (
-                existing_source == latest_source
-                and existing_latest_dt is not None
-                and (latest_item["obs_dt"] is None or existing_latest_dt > latest_item["obs_dt"])
-            ):
-                use_existing_latest = True
-            if use_existing_latest:
-                latest_time = _get_existing("latest_time") or ""
-                latest_temp = _get_existing("latest_temp") or ""
-                latest_source = existing_source
+            for source in sources_to_merge:
+                existing_state = _existing_source_state(source)
+                if existing_state is None:
+                    continue
+                current_state = source_states.get(source)
+                if current_state is None:
+                    source_states[source] = existing_state
+                    continue
+                if existing_state.max_temp > current_state.max_temp:
+                    current_state.max_temp = existing_state.max_temp
+                if existing_state.latest_dt is not None and (
+                    current_state.latest_dt is None
+                    or existing_state.latest_dt > current_state.latest_dt
+                ):
+                    current_state.latest_temp = existing_state.latest_temp
+                    current_state.latest_time = existing_state.latest_time
+                    current_state.latest_dt = existing_state.latest_dt
+
+            legacy_state = _existing_global_source_state()
+            if legacy_state is not None and source_states.get(legacy_state.source) is None:
+                source_states[legacy_state.source] = legacy_state
+            elif legacy_state is not None:
+                current_state = source_states[legacy_state.source]
+                if legacy_state.max_temp > current_state.max_temp:
+                    current_state.max_temp = legacy_state.max_temp
+                if legacy_state.latest_dt is not None and (
+                    current_state.latest_dt is None
+                    or legacy_state.latest_dt > current_state.latest_dt
+                ):
+                    current_state.latest_temp = legacy_state.latest_temp
+                    current_state.latest_time = legacy_state.latest_time
+                    current_state.latest_dt = legacy_state.latest_dt
+
+            if source_states:
+                fresh_sources = [
+                    source
+                    for source, state in source_states.items()
+                    if source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
+                    and _is_fresh(state.latest_dt)
+                ]
+                candidate_sources = fresh_sources or list(source_states)
+                best_rank = min(source_rank.get(source, 999) for source in candidate_sources)
+                best_sources = [
+                    source
+                    for source in candidate_sources
+                    if source_rank.get(source, 999) == best_rank
+                ]
+                observed_source = min(best_sources, key=lambda source: source_rank.get(source, 999))
+
+            selected_state = source_states.get(observed_source) if observed_source else None
+            if selected_state is not None:
+                max_temp = selected_state.max_temp
+                latest_time = selected_state.latest_time
+                latest_temp = str(selected_state.latest_temp)
+                latest_source = selected_state.source
+            else:
+                max_item = max(obs_items, key=lambda item: item["temp"])
+                latest_item = max(
+                    obs_items,
+                    key=lambda item: (
+                        item["obs_dt"] or datetime.min.replace(tzinfo=timezone.utc),
+                        item["seq"],
+                    ),
+                )
+                max_temp = max_item["temp"]
+                latest_time = (
+                    latest_item["obs_dt"].isoformat()
+                    if latest_item["obs_dt"]
+                    else latest_item["obs_time"]
+                )
+                latest_temp = str(latest_item["temp"])
+                latest_source = observed_source
 
             mapping = {
                 "city": city,
@@ -746,6 +850,11 @@ class AsyncStationCollector(AsyncCollector):
                 mapping["observed_max_source"] = observed_source
             if latest_source and latest_time:
                 mapping["latest_source"] = latest_source
+            for source, state in source_states.items():
+                mapping[_source_state_field(source, "max_so_far")] = str(state.max_temp)
+                mapping[_source_state_field(source, "latest_time")] = state.latest_time
+                mapping[_source_state_field(source, "latest_temp")] = str(state.latest_temp)
+                mapping[_source_state_field(source, "market_local_date")] = state.local_date
 
             tracked_fields = (
                 "observed_max_source",
@@ -754,6 +863,15 @@ class AsyncStationCollector(AsyncCollector):
                 "latest_temp",
                 "observed_market_local_date",
                 "max_so_far",
+            ) + tuple(
+                field
+                for source in source_states
+                for field in (
+                    _source_state_field(source, "max_so_far"),
+                    _source_state_field(source, "latest_time"),
+                    _source_state_field(source, "latest_temp"),
+                    _source_state_field(source, "market_local_date"),
+                )
             )
             changed = any(_get_existing(field) != mapping.get(field) for field in tracked_fields)
             if not changed:

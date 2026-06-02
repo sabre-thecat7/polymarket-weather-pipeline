@@ -489,8 +489,10 @@ async def _maybe_submit_fallback_fixed_tp_exit(
     from v2.tp_policy import (
         D0_XGB_NO_FIXED_TP,
         D0_XGB_YES_LOTTO_FIXED_TP,
+        TP_BLOCKED_D0_XGB_NO_FIXED_TP_LIVE_DISABLED,
         TP_BLOCKED_MIN_SHARES,
         is_activation_harvest_segment,
+        is_d0_xgb_no_fixed_tp_live_disabled,
         maker_first_tp_price,
     )
 
@@ -528,6 +530,14 @@ async def _maybe_submit_fallback_fixed_tp_exit(
     segment = str(pos.get("exit_strategy") or "")
     if segment not in {D0_XGB_YES_LOTTO_FIXED_TP, D0_XGB_NO_FIXED_TP}:
         return "skip", None
+    if segment == D0_XGB_NO_FIXED_TP and is_d0_xgb_no_fixed_tp_live_disabled(pos):
+        record_event(
+            event_type="exit_blocked",
+            current_price=float(snapshot_price or 0.0),
+            order_id=None,
+            order_status=TP_BLOCKED_D0_XGB_NO_FIXED_TP_LIVE_DISABLED,
+        )
+        return "blocked", None
     if segment not in v2cfg.TP_SHADOW_EXECUTE_SEGMENTS:
         return "skip", None
 

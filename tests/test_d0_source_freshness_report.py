@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from scripts.report_d0_source_freshness import (
     age_from_latest_time,
     bucket_age,
+    load_db_fresh_sources,
+    load_redis_obs,
     render_md,
     source_issue,
     summarize_redis_obs,
@@ -139,10 +141,157 @@ def test_summarize_redis_obs_alerts_on_missing_latest_source() -> None:
     assert summary["alert"] is True
 
 
+def test_summarize_redis_obs_counts_db_fresh_replacement() -> None:
+    rows = [
+        {
+            "city": "Dallas",
+            "observed_max_source": "iem_asos",
+            "latest_source": "iem_asos",
+            "observed_max_age_min": 65.0,
+            "db_best_fresh_source": "metar",
+            "db_best_fresh_age_min": 5.0,
+            "db_best_fresh_latest_time_utc": "2026-06-01T20:00:00+00:00",
+        },
+        {
+            "city": "London",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": 5.0,
+            "db_best_fresh_source": "metar",
+            "db_best_fresh_age_min": 5.0,
+            "db_best_fresh_latest_time_utc": "2026-06-01T20:00:00+00:00",
+        },
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert summary["redis_stale_but_db_fresh_count"] == 1
+    assert summary["redis_stale_but_db_fresh_rows"] == [
+        {
+            "city": "Dallas",
+            "redis_source": "iem_asos",
+            "redis_age_min": 65.0,
+            "db_best_fresh_source": "metar",
+            "db_best_fresh_age_min": 5.0,
+            "db_best_fresh_latest_time_utc": "2026-06-01T20:00:00+00:00",
+        }
+    ]
+
+
+def test_summarize_redis_obs_ignores_malformed_db_age() -> None:
+    rows = [
+        {
+            "city": "Dallas",
+            "observed_max_source": "iem_asos",
+            "latest_source": "iem_asos",
+            "observed_max_age_min": 65.0,
+            "db_best_fresh_source": "metar",
+            "db_best_fresh_age_min": "bad-age",
+            "db_best_fresh_latest_time_utc": "not-a-time",
+        }
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert summary["redis_stale_but_db_fresh_count"] == 0
+    assert summary["redis_stale_but_db_fresh_rows"] == []
+
+
+def test_summarize_redis_obs_alerts_on_db_lookup_error() -> None:
+    rows = [
+        {
+            "city": "Dallas",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": 5.0,
+            "db_lookup_error": "OperationalError: no such table: station_obs_hourly",
+        }
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert summary["db_lookup_error_count"] == 1
+    assert summary["db_lookup_error_counts"] == {
+        "OperationalError: no such table: station_obs_hourly": 1
+    }
+    assert summary["unhealthy_pct"] == 1.0
+    assert summary["alert"] is True
+
+
 def test_age_from_latest_time_rejects_future_timestamp() -> None:
     now = datetime(2026, 5, 28, 12, 0, tzinfo=timezone.utc)
 
     assert age_from_latest_time("2026-05-28T12:10:00+00:00", now=now) is None
+
+
+def test_load_db_fresh_sources_skips_missing_and_malformed_obs_time(monkeypatch, tmp_path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "obs.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE station_obs_hourly (station TEXT, obs_time TEXT, source TEXT)")
+    conn.executemany(
+        "INSERT INTO station_obs_hourly VALUES (?, ?, ?)",
+        [
+            ("KDAL", None, "metar"),
+            ("KDAL", "not-a-time", "metar"),
+            ("KDAL", "2026-06-01T19:55:00+00:00", "metar"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    tiers_seen = []
+
+    def fake_get_tier_conn(tier):
+        tiers_seen.append(tier)
+        return sqlite3.connect(db_path)
+
+    monkeypatch.setattr("scripts.report_d0_source_freshness.get_tier_conn", fake_get_tier_conn)
+    monkeypatch.setattr(
+        "scripts.report_d0_source_freshness.app_cfg.CITIES",
+        {"Dallas": {"primary_station": "KDAL", "stations": {}}},
+    )
+    monkeypatch.setattr(v2cfg, "ROOT_CITIES", {"Dallas"})
+
+    sources = load_db_fresh_sources(datetime(2026, 6, 1, 20, 0, tzinfo=timezone.utc))
+
+    assert sources == {
+        "Dallas": {
+            "db_best_fresh_source": "metar",
+            "db_best_fresh_age_min": 5.0,
+            "db_best_fresh_latest_time_utc": "2026-06-01T19:55:00+00:00",
+        }
+    }
+    assert tiers_seen == ["weather"]
+
+
+def test_load_redis_obs_surfaces_weather_db_lookup_error(monkeypatch) -> None:
+    import sqlite3
+
+    class FakeRedis:
+        def hgetall(self, _key):
+            return {
+                "observed_max_source": "metar",
+                "latest_source": "metar",
+                "latest_time": "2026-06-01T19:55:00+00:00",
+            }
+
+    monkeypatch.setattr(
+        "scripts.report_d0_source_freshness.redis.Redis.from_url",
+        lambda *_args, **_kwargs: FakeRedis(),
+    )
+    monkeypatch.setattr(
+        "scripts.report_d0_source_freshness.load_db_fresh_sources",
+        lambda _now: (_ for _ in ()).throw(sqlite3.OperationalError("weather DB missing")),
+    )
+    monkeypatch.setattr(v2cfg, "ROOT_CITIES", {"Dallas"})
+
+    rows = load_redis_obs("redis://unused")
+
+    assert len(rows) == 1
+    assert rows[0]["city"] == "Dallas"
+    assert rows[0]["db_lookup_error"] == "OperationalError: weather DB missing"
 
 
 def test_render_md_uses_configured_threshold_label(monkeypatch) -> None:
@@ -158,3 +307,5 @@ def test_render_md_uses_configured_threshold_label(monkeypatch) -> None:
     assert "Stale >20m pct" in md
     assert "Fresh <=20m" in md
     assert "Source issue" in md
+    assert "Redis stale but DB fresh count: 0" in md
+    assert "DB lookup error count: 0" in md

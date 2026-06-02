@@ -20,6 +20,7 @@ _HOLD_SEGMENTS = {"no_core", "no_mid", "no_expensive"}
 TP_BLOCKED_MIN_SHARES = "blocked:min_shares"
 TP_BLOCKED_MISSING_PRICE = "blocked:missing_price"
 TP_BLOCKED_PRICE_ABOVE_MAX = "blocked:price_above_max"
+TP_BLOCKED_D0_XGB_NO_FIXED_TP_LIVE_DISABLED = "blocked:d0_xgb_no_fixed_tp_live_disabled"
 _YES_ACTIVATION_HARVEST_SEGMENTS = {"yes_lotto", "yes_lotto_tail", "yes_edge_5_plus"}
 _ACTIVATION_HARVEST_SEGMENTS = _FIXED_TP_SEGMENTS | _YES_ACTIVATION_HARVEST_SEGMENTS
 _TP_TICK = 0.01
@@ -42,6 +43,14 @@ def _int(value: Any) -> int | None:
 
 def is_activation_harvest_segment(segment: str | None) -> bool:
     return segment in _ACTIVATION_HARVEST_SEGMENTS
+
+
+def is_d0_xgb_no_fixed_tp_live_disabled(position_or_order: dict[str, Any]) -> bool:
+    return (
+        str(position_or_order.get("mode") or "").lower() == "live"
+        and str(position_or_order.get("side") or "").upper() == "NO"
+        and not v2cfg.V2_D0_XGB_NO_FIXED_TP_LIVE_ENABLED
+    )
 
 
 def compute_tp_exit_shares(
@@ -132,6 +141,8 @@ def select_tp_segment_for_order(order: dict[str, Any]) -> str | None:
     if price < 0.10:
         return None
     if edge > -0.10:
+        return None
+    if is_d0_xgb_no_fixed_tp_live_disabled(order):
         return None
     return D0_XGB_NO_FIXED_TP
 

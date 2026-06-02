@@ -32,9 +32,11 @@ from v2.tp_event_log import record_tp_event
 from v2.tp_policy import (
     D0_XGB_NO_FIXED_TP,
     D0_XGB_YES_LOTTO_FIXED_TP,
+    TP_BLOCKED_D0_XGB_NO_FIXED_TP_LIVE_DISABLED,
     TP_BLOCKED_MIN_SHARES,
     TP_EXIT_STYLE_FIXED,
     is_activation_harvest_segment,
+    is_d0_xgb_no_fixed_tp_live_disabled,
     maker_first_tp_price,
     select_tp_segment_for_order,
     tp_exit_style_for_segment,
@@ -559,6 +561,8 @@ class PositionManager:
             return False
         segment = str(pos["exit_strategy"])
         if self.mode == "live":
+            if segment == D0_XGB_NO_FIXED_TP and is_d0_xgb_no_fixed_tp_live_disabled(dict(pos)):
+                return False
             if segment in {D0_XGB_YES_LOTTO_FIXED_TP, D0_XGB_NO_FIXED_TP}:
                 return segment in v2cfg.TP_SHADOW_EXECUTE_SEGMENTS
             if not config.is_celsius_city(str(pos["city"] or "")):
@@ -635,6 +639,7 @@ class PositionManager:
                 if current_segment == POST_TP_HOLDBACK_STRATEGY:
                     continue
                 order_metadata = {
+                    "mode": self.mode,
                     "side": pos["side"],
                     "price": pos["price"] if pos["price"] is not None else pos["entry_price"],
                     "edge": pos["edge"],
@@ -1144,6 +1149,12 @@ class PositionManager:
             return None, None
 
         if not self._should_execute_trailing_exit(pos):
+            block_reason = (
+                TP_BLOCKED_D0_XGB_NO_FIXED_TP_LIVE_DISABLED
+                if str(pos["exit_strategy"] or "") == D0_XGB_NO_FIXED_TP
+                and is_d0_xgb_no_fixed_tp_live_disabled(dict(pos))
+                else "blocked:execution_gate"
+            )
             log.info(
                 "ACTIVATION HARVEST TP SHADOW (no sell): %s %s %s %s — would sell %.0f%% @ %.3f "
                 "(market=%.3f)",
@@ -1155,7 +1166,7 @@ class PositionManager:
                 exit_price,
                 current_price,
             )
-            record_block("blocked:execution_gate", exit_price)
+            record_block(block_reason, exit_price)
             return None, exit_price
 
         conn.commit()

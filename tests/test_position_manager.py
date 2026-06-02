@@ -167,6 +167,26 @@ class TestD0XgbFixedTpAssignment:
         assert cfg["tp_pullback"] == 0.0
         assert cfg["tp_take_pct"] == 0.75
 
+    def test_live_d0_xgb_no_metar_position_does_not_use_fixed_tp_when_disabled(self):
+        from v2.position_manager import choose_exit_segment_for_order, get_exit_config
+
+        order = {
+            "mode": "live",
+            "signal_source": "xgb",
+            "variant": "xgb_base",
+            "lead_hours": 0,
+            "side": "NO",
+            "price": 0.55,
+            "edge": -0.12,
+            "bucket": "60-61",
+            "observed_max_source": "metar",
+            "observed_max_age_min": 15,
+        }
+        segment = choose_exit_segment_for_order(order)
+        cfg = get_exit_config(segment)
+        assert segment == "no_mid"
+        assert cfg["tp_activation"] is None
+
     def test_ols_d1_no_still_has_no_tp_activation(self):
         from v2.position_manager import choose_exit_segment_for_order, get_exit_config
 
@@ -571,6 +591,109 @@ class TestTPConfigRefresh:
             observed_max_source, observed_max_age_min
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             [10, 0.55, -0.12, "xgb", "xgb_base", 0, "nws_latest", 5],
+        )
+        conn.commit()
+        conn.close()
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            updated = PositionManager(mode="live").refresh_open_tp_configs()
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT exit_strategy, tp_activation, tp_pullback, tp_take_pct, trail_peak, tp_activated "
+            "FROM v2_positions WHERE id = 1"
+        ).fetchone()
+        conn.close()
+
+        assert updated == 1
+        assert row == ("no_mid", None, 0.15, 0.75, None, 0)
+
+    def test_refresh_open_tp_configs_demotes_live_fixed_no_when_disabled(self, tmp_path):
+        db_path = tmp_path / "tp_refresh_no_disabled.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """CREATE TABLE v2_positions (
+            id INTEGER PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            city TEXT NOT NULL,
+            market_date TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares REAL NOT NULL,
+            cost_basis REAL NOT NULL,
+            exit_strategy TEXT,
+            tp_activation REAL,
+            tp_pullback REAL,
+            tp_take_pct REAL,
+            trail_peak REAL,
+            tp_activated INTEGER DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL,
+            exit_ts TEXT,
+            pnl REAL,
+            mode TEXT NOT NULL DEFAULT 'dry',
+            clob_token_id TEXT,
+            resolution_source TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+        )
+        conn.execute(
+            """CREATE TABLE v2_orders (
+            id INTEGER PRIMARY KEY,
+            price REAL,
+            edge REAL,
+            signal_source TEXT,
+            model_variant TEXT,
+            lead_hours INTEGER,
+            observed_max_source TEXT,
+            observed_max_age_min REAL
+        )"""
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO v2_positions (
+            id, order_id, city, market_date, bucket, side, entry_price, shares,
+            cost_basis, exit_strategy, tp_activation, tp_pullback, tp_take_pct,
+            trail_peak, tp_activated, status, exit_price, exit_ts, pnl, mode,
+            resolution_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                1,
+                10,
+                "NYC",
+                "2099-01-01",
+                "60-61",
+                "NO",
+                0.55,
+                100.0,
+                55.0,
+                "d0_xgb_no_fixed_tp",
+                1.05,
+                0.0,
+                0.75,
+                0.58,
+                1,
+                "open",
+                None,
+                None,
+                0.0,
+                "live",
+                None,
+                now,
+                now,
+            ],
+        )
+        conn.execute(
+            """INSERT INTO v2_orders (
+            id, price, edge, signal_source, model_variant, lead_hours,
+            observed_max_source, observed_max_age_min
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [10, 0.55, -0.12, "xgb", "xgb_base", 0, "metar", 5],
         )
         conn.commit()
         conn.close()
@@ -1582,6 +1705,53 @@ class TestD0XgbFixedHarvestExecution:
 
         assert result is None
         assert submitted == []
+
+    def test_live_no_fixed_harvest_blocked_when_flag_disabled(self, tmp_path):
+        db_path = self._create_db(
+            tmp_path,
+            entry_price=0.58,
+            cost_basis=58.0,
+            exit_strategy="d0_xgb_no_fixed_tp",
+            tp_activation=1.05,
+            tp_pullback=0.0,
+            trail_peak=0.58,
+        )
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "UPDATE v2_positions SET side = ?, bucket = ?, clob_token_id = ? WHERE id = ?",
+            ["NO", "86-87", "token-no", 1],
+        )
+        conn.commit()
+        conn.close()
+        submitted = []
+
+        def submitter(pos, *, exit_price, take_pct, exit_reason, wait_for_post=False):
+            submitted.append((pos["id"], exit_price, take_pct, exit_reason, wait_for_post))
+            return {"id": 99, "status": "acked", "clob_order_id": "clob-99"}
+
+        with patch(
+            "v2.position_manager.get_conn",
+            side_effect=lambda *_args, **_kwargs: sqlite3.connect(db_path),
+        ):
+            pm = PositionManager(mode="live")
+            pm.set_exit_order_submitter(submitter)
+            result = pm.check_single_trailing(1, current_yes_price=0.38)
+
+        assert result["activated"] is True
+        assert result.get("exit_order_submitted") is None
+        assert submitted == []
+
+        conn = sqlite3.connect(db_path)
+        row = conn.execute(
+            "SELECT event_type, order_status, exit_reason FROM v2_tp_events WHERE position_id = ? ORDER BY id DESC LIMIT 1",
+            [1],
+        ).fetchone()
+        conn.close()
+        assert row == (
+            "exit_blocked",
+            "blocked:d0_xgb_no_fixed_tp_live_disabled",
+            "tp_fixed_harvest",
+        )
 
 
 class TestD0XgbFixedTpLiveExecutionGate:

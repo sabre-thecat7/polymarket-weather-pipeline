@@ -13,8 +13,24 @@ from v2.tp_policy import (
 )
 
 
+def test_live_d0_xgb_no_fixed_tp_disabled_by_default():
+    order = {
+        "mode": "live",
+        "signal_source": "xgb",
+        "variant": "xgb_base",
+        "lead_hours": 0,
+        "side": "NO",
+        "price": 0.55,
+        "edge": -0.14,
+        "observed_max_source": "metar",
+        "observed_max_age_min": 30,
+    }
+    assert select_tp_segment_for_order(order) is None
+
+
 def test_d0_xgb_yes_lotto_gets_fixed_3x_segment():
     order = {
+        "mode": "live",
         "signal_source": "xgb",
         "variant": "xgb_base",
         "lead_hours": 0,
@@ -26,6 +42,37 @@ def test_d0_xgb_yes_lotto_gets_fixed_3x_segment():
     }
     assert select_tp_segment_for_order(order) == D0_XGB_YES_LOTTO_FIXED_TP
     assert tp_exit_style_for_segment(D0_XGB_YES_LOTTO_FIXED_TP) == TP_EXIT_STYLE_FIXED
+
+
+def test_non_live_d0_xgb_no_fixed_tp_remains_analyzable():
+    order = {
+        "mode": "dry",
+        "signal_source": "xgb",
+        "variant": "xgb_base",
+        "lead_hours": 0,
+        "side": "NO",
+        "price": 0.55,
+        "edge": -0.14,
+        "observed_max_source": "metar",
+        "observed_max_age_min": 30,
+    }
+    assert select_tp_segment_for_order(order) == D0_XGB_NO_FIXED_TP
+
+
+def test_live_d0_xgb_no_fixed_tp_can_be_enabled(monkeypatch):
+    monkeypatch.setattr("v2.config.V2_D0_XGB_NO_FIXED_TP_LIVE_ENABLED", True)
+    order = {
+        "mode": "live",
+        "signal_source": "xgb",
+        "variant": "xgb_base",
+        "lead_hours": 0,
+        "side": "NO",
+        "price": 0.55,
+        "edge": -0.14,
+        "observed_max_source": "metar",
+        "observed_max_age_min": 30,
+    }
+    assert select_tp_segment_for_order(order) == D0_XGB_NO_FIXED_TP
 
 
 def test_d0_xgb_no_metar_edge_10_plus_gets_fixed_105_segment():

@@ -13,6 +13,7 @@ Use concise summaries in this format:
 | What | Why | How |
 |---|---|---|
 | D0 XGB running-max | Live for exact `lead_hours = 0` signals | Review with D0 XGB recurring analytics and `v2_orders` |
+| D0 NO fixed TP | Live NO fixed TP is disabled | YES lotto fixed TP remains live; NO fixed TP labels are analytics/history only unless `V2_D0_XGB_NO_FIXED_TP_LIVE_ENABLED=true` |
 | D1 YES lotto | Shadow-only; live BUYs paused by `V2_D1_YES_LOTTO_LIVE_ORDER_ENABLED=False` | Review dry/shadow signals with `d1_yes_lotto_shadow_24h`; use live audit only on demand |
 | Recurring analytics clean window | May 20 contains rollout and min-share fix residue | Prefer May 21 or May 22 for cleaner D0 XGB PF review |
 | Minimum CLOB size | Live D0 XGB BUYs must submit at least 5 shares | Check `shares` and `posted_shares`, not only `size_usd / signal_price` |
@@ -108,6 +109,7 @@ Interpretation rules:
 | D0 XGB timestamp/source alignment | Shows whether live fills match the exact signal-time evidence or only the latest-key shadow looks good | Use `scripts.report_d0_xgb_timestamp_alignment`; compare `latest_key_shadow`, `linked_signal_time`, and `live_fill` |
 | D0 observation source quality | Shows whether NWS, METAR, IEM/ASOS, WU intraday, and Open-Meteo are aligned to WU settlement | Use `scripts.report_d0_observation_source_quality`; this is source reliability, not trading PF |
 | D0 source freshness | Shows the current Redis observed-source mix, source age, and stale alert state | Use `d0_source_freshness_daily`; cross-check D0 live reports and collector logs before source-gate changes |
+| Redis-vs-DB freshness | Detects stale Redis source selection when DB has fresh METAR/IEM | Run `uv run python -m scripts.run_recurring_analytics --name d0_source_freshness_2h`; green requires `redis_stale_but_db_fresh_count == 0` before interpreting stale-source rejects as true station cadence |
 | D1 YES shadow PF/PnL | Live D1 YES BUYs are paused, but dry/shadow signals still need measurement | Use `d1_yes_lotto_shadow_24h` for PF/PnL, source split, fill simulation, and city concentration |
 | D1 YES live audit | Live command is not the daily active sleeve | Run `d1_yes_lotto_live_24h` only on demand to confirm legacy fills/cancels and no unexpected live BUY activity |
 | Fee spend | Shows estimated CLOB fee drag from local v2 fills | Use `fee_spend_daily`; treat classified maker/taker fee as role-confirmed and keep unknown roles in `unknown_conservative_fee`, not actual fee |

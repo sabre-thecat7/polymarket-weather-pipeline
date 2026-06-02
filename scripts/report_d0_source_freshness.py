@@ -3,9 +3,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sqlite3
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import config as app_cfg  # noqa: E402
+from db_router import get_conn as get_tier_conn  # noqa: E402
 from v2 import config as v2cfg  # noqa: E402
-from v2.observation_sources import normalize_observation_source  # noqa: E402
+from v2.observation_sources import (  # noqa: E402
+    normalize_observation_source,
+    observation_source_rank,
+)
 
 
 def _parse_time(value: str | None) -> datetime | None:
@@ -31,12 +37,25 @@ def _parse_time(value: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _safe_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
 def bucket_age(age_min: float | None) -> str:
-    if age_min is None:
+    parsed_age = _safe_float(age_min)
+    if parsed_age is None:
         return "unknown"
-    if age_min < 0:
+    if parsed_age < 0:
         return "invalid_future"
-    if age_min <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
+    if parsed_age <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
         return "fresh_le_15m"
     return "stale_gt_15m"
 
@@ -60,33 +79,67 @@ def summarize_redis_obs(rows: list[dict[str, Any]], *, alert_pct: float | None =
     source_counts = Counter()
     age_bucket_counts = Counter()
     source_issue_counts = Counter()
+    db_lookup_error_counts = Counter()
+    redis_stale_but_db_fresh_rows = []
     unhealthy = 0
     for row in rows:
         enriched = dict(row)
         source = normalize_observation_source(enriched.get("observed_max_source")) or "unknown"
         age_bucket = bucket_age(enriched.get("observed_max_age_min"))
         issue = source_issue(enriched)
+        db_lookup_error = str(enriched.get("db_lookup_error") or "").strip()
+        db_best_source = normalize_observation_source(enriched.get("db_best_fresh_source"))
+        db_best_age = _safe_float(enriched.get("db_best_fresh_age_min"))
+        redis_age = _safe_float(enriched.get("observed_max_age_min"))
+        redis_is_stale = (
+            redis_age is None
+            or redis_age > v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
+            or redis_age < 0
+        )
+        db_is_fresh = (
+            db_best_source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
+            and db_best_age is not None
+            and 0 <= db_best_age <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
+        )
+        if redis_is_stale and db_is_fresh:
+            redis_stale_but_db_fresh_rows.append(
+                {
+                    "city": enriched.get("city"),
+                    "redis_source": source,
+                    "redis_age_min": enriched.get("observed_max_age_min"),
+                    "db_best_fresh_source": db_best_source,
+                    "db_best_fresh_age_min": enriched.get("db_best_fresh_age_min"),
+                    "db_best_fresh_latest_time_utc": enriched.get("db_best_fresh_latest_time_utc"),
+                }
+            )
         enriched["observed_max_source_normalized"] = source
         enriched["source_issue"] = issue
         source_counts[source] += 1
         age_bucket_counts[age_bucket] += 1
         if issue:
             source_issue_counts[issue] += 1
-        if age_bucket != "fresh_le_15m" or issue:
+        if db_lookup_error:
+            db_lookup_error_counts[db_lookup_error] += 1
+        if age_bucket != "fresh_le_15m" or issue or db_lookup_error:
             unhealthy += 1
         enriched_rows.append(enriched)
     total = len(rows)
     stale = age_bucket_counts["stale_gt_15m"]
     stale_pct = (stale / total) if total else 0.0
     unhealthy_pct = (unhealthy / total) if total else 0.0
+    db_lookup_error_count = sum(db_lookup_error_counts.values())
     return {
         "total_cities": total,
         "source_counts": dict(source_counts),
         "age_bucket_counts": dict(age_bucket_counts),
         "source_issue_counts": dict(source_issue_counts),
+        "db_lookup_error_counts": dict(db_lookup_error_counts),
+        "db_lookup_error_count": db_lookup_error_count,
         "stale_pct": stale_pct,
         "unhealthy_pct": unhealthy_pct,
-        "alert": unhealthy_pct > alert_pct,
+        "alert": unhealthy_pct > alert_pct or db_lookup_error_count > 0,
+        "redis_stale_but_db_fresh_count": len(redis_stale_but_db_fresh_rows),
+        "redis_stale_but_db_fresh_rows": redis_stale_but_db_fresh_rows,
         "rows": enriched_rows,
     }
 
@@ -102,15 +155,81 @@ def age_from_latest_time(value: str | None, *, now: datetime | None = None) -> f
     return age_min
 
 
+def load_db_fresh_sources(now: datetime | None = None) -> dict[str, dict[str, Any]]:
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=2)
+    conn = get_tier_conn("weather")
+    conn.row_factory = sqlite3.Row
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        for city in sorted(v2cfg.ROOT_CITIES):
+            city_cfg = app_cfg.CITIES.get(city, {})
+            stations = set()
+            primary_station = city_cfg.get("primary_station")
+            if primary_station:
+                stations.add(str(primary_station))
+            for station in city_cfg.get("stations") or {}:
+                stations.add(str(station))
+            if not stations:
+                continue
+
+            placeholders = ",".join("?" for _ in stations)
+            rows = conn.execute(
+                f"""
+                SELECT station, obs_time, source
+                FROM station_obs_hourly
+                WHERE station IN ({placeholders})
+                  AND obs_time >= ?
+                ORDER BY obs_time DESC
+                """,
+                [*sorted(stations), cutoff.strftime("%Y-%m-%d %H:%M:%S")],
+            ).fetchall()
+
+            best = None
+            for row in rows:
+                source = normalize_observation_source(row["source"])
+                if source not in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES:
+                    continue
+                latest_dt = _parse_time(row["obs_time"])
+                if latest_dt is None:
+                    continue
+                age = age_from_latest_time(row["obs_time"], now=now)
+                if age is None or age > v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
+                    continue
+                candidate = {
+                    "db_best_fresh_source": source,
+                    "db_best_fresh_age_min": round(age, 2),
+                    "db_best_fresh_latest_time_utc": latest_dt.isoformat(),
+                }
+                if best is None:
+                    best = candidate
+                    continue
+                best_source = normalize_observation_source(best["db_best_fresh_source"])
+                if observation_source_rank(source) < observation_source_rank(best_source):
+                    best = candidate
+            if best:
+                out[city] = best
+    finally:
+        conn.close()
+    return out
+
+
 def load_redis_obs(redis_url: str) -> list[dict[str, Any]]:
     client = redis.Redis.from_url(redis_url, decode_responses=True)
     now = datetime.now(timezone.utc)
+    db_lookup_error = None
+    try:
+        db_fresh_sources = load_db_fresh_sources(now)
+    except sqlite3.Error as exc:
+        db_fresh_sources = {}
+        db_lookup_error = f"{type(exc).__name__}: {exc}"
     rows: list[dict[str, Any]] = []
     for city in sorted(v2cfg.ROOT_CITIES):
         key = v2cfg.KEY_OBS.format(city=city)
         data = client.hgetall(key)
         latest_time = _parse_time(data.get("latest_time"))
         age_min = age_from_latest_time(data.get("latest_time"), now=now)
+        db_fresh = db_fresh_sources.get(city, {})
         rows.append(
             {
                 "city": city,
@@ -118,6 +237,10 @@ def load_redis_obs(redis_url: str) -> list[dict[str, Any]]:
                 "observed_max_source": data.get("observed_max_source"),
                 "latest_time_utc": latest_time.isoformat() if latest_time else None,
                 "observed_max_age_min": None if age_min is None else round(age_min, 2),
+                "db_best_fresh_source": db_fresh.get("db_best_fresh_source"),
+                "db_best_fresh_age_min": db_fresh.get("db_best_fresh_age_min"),
+                "db_best_fresh_latest_time_utc": db_fresh.get("db_best_fresh_latest_time_utc"),
+                "db_lookup_error": db_lookup_error,
                 "fresh_le_15m": (
                     age_min is not None and age_min <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
                 ),
@@ -141,6 +264,8 @@ def render_md(summary: dict[str, Any]) -> str:
         f"- Stale >{v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:g}m pct: {summary['stale_pct']:.1%}",
         f"- Unhealthy source pct: {summary['unhealthy_pct']:.1%}",
         f"- Alert: {summary['alert']}",
+        f"- Redis stale but DB fresh count: {summary['redis_stale_but_db_fresh_count']}",
+        f"- DB lookup error count: {summary.get('db_lookup_error_count', 0)}",
         "",
         f"| City | Source | Latest source | Age min | Fresh <={v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:g}m | Source issue |",
         "|---|---|---|---:|---:|---|",
@@ -156,6 +281,30 @@ def render_md(summary: dict[str, Any]) -> str:
                 issue=row.get("source_issue") or "",
             )
         )
+    stale_rows = summary.get("redis_stale_but_db_fresh_rows", [])
+    lines.extend(
+        [
+            "",
+            "## Redis Stale But DB Fresh",
+            "",
+            "| City | Redis source | Redis age min | DB fresh source | DB fresh age min | DB fresh latest time |",
+            "|---|---|---:|---|---:|---|",
+        ]
+    )
+    if stale_rows:
+        for row in stale_rows:
+            lines.append(
+                "| {city} | {redis_source} | {redis_age} | {db_source} | {db_age} | {db_time} |".format(
+                    city=row["city"],
+                    redis_source=row["redis_source"],
+                    redis_age=row["redis_age_min"],
+                    db_source=row["db_best_fresh_source"],
+                    db_age=row["db_best_fresh_age_min"],
+                    db_time=row["db_best_fresh_latest_time_utc"],
+                )
+            )
+    else:
+        lines.append("| None |  |  |  |  |  |")
     return "\n".join(lines) + "\n"
 
 
