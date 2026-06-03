@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from db_router import get_conn  # noqa: E402
 from v2 import config as v2cfg  # noqa: E402
+from v2.observation_sources import normalize_observation_source  # noqa: E402
 
 WORKING_STATUSES = frozenset({"new", "sent", "acked", "partial"})
 TERMINAL_POSITION_STATUSES = frozenset({"closed", "resolved", "settled"})
@@ -114,6 +115,14 @@ def _reason(row: dict[str, Any]) -> str:
     return str(row.get("terminal_reason") or row.get("reject_reason") or "").lower()
 
 
+def _reason_values(row: dict[str, Any]) -> set[str]:
+    return {
+        str(value).strip().lower()
+        for value in (row.get("reject_reason"), row.get("terminal_reason"))
+        if str(value or "").strip()
+    }
+
+
 def _accepted_by_policy(row: dict[str, Any]) -> bool:
     return _status(row) != "rejected"
 
@@ -167,6 +176,21 @@ def _source_age_bucket(value: Any) -> str:
     if age <= 15.0:
         return "fresh_le_15m"
     return "stale_gt_15m"
+
+
+def _shadow_30m_candidate(row: dict[str, Any]) -> bool:
+    if _status(row) != "rejected":
+        return False
+    if not (_reason_values(row) & STALE_SOURCE_REJECT_REASONS):
+        return False
+    source = normalize_observation_source(row.get("observed_max_source"))
+    if source not in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES:
+        return False
+    try:
+        age = float(row.get("observed_max_age_min"))
+    except (TypeError, ValueError):
+        return False
+    return v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN < age <= 30.0
 
 
 def _pf_summary(rows: list[dict[str, Any]]) -> dict[str, float | int | None]:
@@ -418,6 +442,11 @@ def build_report_from_conn(
     stale_source_reject_count = sum(
         reject_reason_counts.get(reason, 0) for reason in STALE_SOURCE_REJECT_REASONS
     )
+    shadow_30m_rows = [row for row in rows if _shadow_30m_candidate(row)]
+    shadow_30m_candidate_by_source = Counter(
+        normalize_observation_source(row.get("observed_max_source")) or "unknown"
+        for row in shadow_30m_rows
+    )
     accepted_open_meteo_count = sum(
         1 for row in rows if _accepted_by_policy(row) and _is_open_meteo_source(row)
     )
@@ -488,6 +517,8 @@ def build_report_from_conn(
         "fresh_allowed_source_accepted_count": fresh_allowed_source_accepted_count,
         "disallowed_source_reject_count": disallowed_source_reject_count,
         "stale_source_reject_count": stale_source_reject_count,
+        "shadow_30m_candidate_count": len(shadow_30m_rows),
+        "shadow_30m_candidate_by_source": dict(shadow_30m_candidate_by_source),
         "min_order_shares_floor": min_order_shares_floor,
         "below_min_shares_count": reject_reason_counts.get("below_min_shares", 0),
         "accepted_below_min_share_count": accepted_below_min_share_count,

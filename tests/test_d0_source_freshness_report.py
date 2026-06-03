@@ -5,8 +5,10 @@ from datetime import datetime, timezone
 from scripts.report_d0_source_freshness import (
     age_from_latest_time,
     bucket_age,
+    load_collector_status,
     load_db_fresh_sources,
     load_redis_obs,
+    main,
     render_md,
     source_issue,
     summarize_redis_obs,
@@ -18,7 +20,9 @@ def test_bucket_age() -> None:
     assert bucket_age(None) == "unknown"
     assert bucket_age(10.0) == "fresh_le_15m"
     assert bucket_age(15.0) == "fresh_le_15m"
-    assert bucket_age(15.1) == "stale_gt_15m"
+    assert bucket_age(15.1) == "near_fresh_15_30m"
+    assert bucket_age(30.0) == "near_fresh_15_30m"
+    assert bucket_age(30.1) == "stale_gt_30m"
     assert bucket_age(-1.0) == "invalid_future"
 
 
@@ -34,9 +38,77 @@ def test_summarize_redis_obs_counts_sources_and_alert() -> None:
     assert summary["total_cities"] == 3
     assert summary["source_counts"]["metar"] == 2
     assert summary["age_bucket_counts"]["fresh_le_15m"] == 1
-    assert summary["age_bucket_counts"]["stale_gt_15m"] == 2
+    assert summary["age_bucket_counts"]["near_fresh_15_30m"] == 1
+    assert summary["age_bucket_counts"]["stale_gt_30m"] == 1
     assert summary["stale_pct"] == 2 / 3
     assert summary["alert"] is True
+
+
+def test_summarize_redis_obs_counts_shadow_30m_candidates() -> None:
+    rows = [
+        {
+            "city": "A",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": 12.0,
+        },
+        {
+            "city": "B",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": 22.0,
+        },
+        {
+            "city": "C",
+            "observed_max_source": "iem_asos",
+            "latest_source": "iem_asos",
+            "observed_max_age_min": 25.0,
+        },
+        {
+            "city": "D",
+            "observed_max_source": "nws_latest",
+            "latest_source": "nws_latest",
+            "observed_max_age_min": 20.0,
+        },
+        {
+            "city": "E",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": 45.0,
+        },
+    ]
+
+    summary = summarize_redis_obs(rows)
+
+    assert summary["age_bucket_counts"]["fresh_le_15m"] == 1
+    assert summary["age_bucket_counts"]["near_fresh_15_30m"] == 3
+    assert summary["age_bucket_counts"]["stale_gt_30m"] == 1
+    assert summary["shadow_30m_candidate_count"] == 2
+    assert summary["shadow_30m_candidate_rows"] == [
+        {"city": "B", "observed_max_source": "metar", "observed_max_age_min": 22.0},
+        {"city": "C", "observed_max_source": "iem_asos", "observed_max_age_min": 25.0},
+    ]
+    assert summary["metar_15_30m_count"] == 1
+    assert summary["iem_asos_15_30m_count"] == 1
+
+
+def test_summarize_redis_obs_includes_collector_status() -> None:
+    summary = summarize_redis_obs(
+        [],
+        collector_status={
+            "metar_fast": {
+                "status": "ok",
+                "last_cycle_ts_utc": "2026-06-03T12:00:00+00:00",
+            },
+            "iem_batch": {
+                "status": "cooldown",
+                "network_status_json": '{"TX_ASOS": "429_cooldown"}',
+            },
+        },
+    )
+
+    assert summary["collector_status"]["metar_fast"]["status"] == "ok"
+    assert summary["collector_status"]["iem_batch"]["status"] == "cooldown"
 
 
 def test_summarize_redis_obs_alerts_on_unknown_and_future_age() -> None:
@@ -294,6 +366,62 @@ def test_load_redis_obs_surfaces_weather_db_lookup_error(monkeypatch) -> None:
     assert rows[0]["db_lookup_error"] == "OperationalError: weather DB missing"
 
 
+def test_load_collector_status_reads_metar_and_iem_hashes(monkeypatch) -> None:
+    class FakeRedis:
+        def hgetall(self, key):
+            if key == "pm:d0_source_collector_status:metar_fast":
+                return {b"status": b"ok", b"collector": b"metar_fast"}
+            if key == "pm:d0_source_collector_status:iem_batch":
+                return {"status": "cooldown", "collector": "iem_batch"}
+            return {}
+
+    monkeypatch.setattr(
+        "scripts.report_d0_source_freshness.redis.Redis.from_url",
+        lambda *_args, **_kwargs: FakeRedis(),
+    )
+
+    status = load_collector_status("redis://unused")
+
+    assert status == {
+        "metar_fast": {"status": "ok", "collector": "metar_fast"},
+        "iem_batch": {"status": "cooldown", "collector": "iem_batch"},
+    }
+
+
+def test_main_passes_collector_status_into_summary(monkeypatch, capsys) -> None:
+    collector_status = {"metar_fast": {"status": "ok"}, "iem_batch": {"status": "cooldown"}}
+    captured = {}
+
+    monkeypatch.setattr(
+        "scripts.report_d0_source_freshness.load_redis_obs",
+        lambda redis_url: [
+            {"city": "A", "observed_max_source": "metar", "observed_max_age_min": 5.0}
+        ],
+    )
+    monkeypatch.setattr(
+        "scripts.report_d0_source_freshness.load_collector_status",
+        lambda redis_url: collector_status,
+    )
+
+    real_summarize = summarize_redis_obs
+
+    def fake_summarize(rows, *, alert_pct=None, collector_status=None):
+        captured["collector_status"] = collector_status
+        return real_summarize(
+            rows,
+            alert_pct=alert_pct,
+            collector_status=collector_status,
+        )
+
+    monkeypatch.setattr("scripts.report_d0_source_freshness.summarize_redis_obs", fake_summarize)
+
+    assert main(["--redis-url", "redis://unused", "--format", "json"]) == 0
+
+    out = capsys.readouterr().out
+    assert captured["collector_status"] == collector_status
+    assert '"collector_status"' in out
+
+
 def test_render_md_uses_configured_threshold_label(monkeypatch) -> None:
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 20.0)
     summary = summarize_redis_obs(
@@ -308,4 +436,8 @@ def test_render_md_uses_configured_threshold_label(monkeypatch) -> None:
     assert "Fresh <=20m" in md
     assert "Source issue" in md
     assert "Redis stale but DB fresh count: 0" in md
+    assert "Shadow <=30m candidate count: 0" in md
+    assert "METAR 15-30m count: 0" in md
+    assert "IEM ASOS 15-30m count: 0" in md
+    assert "Collector Status" in md
     assert "DB lookup error count: 0" in md

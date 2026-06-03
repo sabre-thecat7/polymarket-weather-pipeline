@@ -57,7 +57,9 @@ def bucket_age(age_min: float | None) -> str:
         return "invalid_future"
     if parsed_age <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
         return "fresh_le_15m"
-    return "stale_gt_15m"
+    if parsed_age <= 30.0:
+        return "near_fresh_15_30m"
+    return "stale_gt_30m"
 
 
 def source_issue(row: dict[str, Any]) -> str | None:
@@ -73,14 +75,21 @@ def source_issue(row: dict[str, Any]) -> str | None:
     )
 
 
-def summarize_redis_obs(rows: list[dict[str, Any]], *, alert_pct: float | None = None) -> dict:
+def summarize_redis_obs(
+    rows: list[dict[str, Any]],
+    *,
+    alert_pct: float | None = None,
+    collector_status: dict[str, dict[str, str]] | None = None,
+) -> dict:
     alert_pct = v2cfg.V2_D0_SOURCE_STALE_ALERT_PCT if alert_pct is None else alert_pct
+    collector_status = collector_status or {}
     enriched_rows = []
     source_counts = Counter()
     age_bucket_counts = Counter()
     source_issue_counts = Counter()
     db_lookup_error_counts = Counter()
     redis_stale_but_db_fresh_rows = []
+    shadow_30m_candidate_rows = []
     unhealthy = 0
     for row in rows:
         enriched = dict(row)
@@ -112,6 +121,18 @@ def summarize_redis_obs(rows: list[dict[str, Any]], *, alert_pct: float | None =
                     "db_best_fresh_latest_time_utc": enriched.get("db_best_fresh_latest_time_utc"),
                 }
             )
+        shadow_30m_candidate = (
+            source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
+            and age_bucket == "near_fresh_15_30m"
+        )
+        if shadow_30m_candidate:
+            shadow_30m_candidate_rows.append(
+                {
+                    "city": enriched.get("city"),
+                    "observed_max_source": source,
+                    "observed_max_age_min": enriched.get("observed_max_age_min"),
+                }
+            )
         enriched["observed_max_source_normalized"] = source
         enriched["source_issue"] = issue
         source_counts[source] += 1
@@ -124,7 +145,7 @@ def summarize_redis_obs(rows: list[dict[str, Any]], *, alert_pct: float | None =
             unhealthy += 1
         enriched_rows.append(enriched)
     total = len(rows)
-    stale = age_bucket_counts["stale_gt_15m"]
+    stale = age_bucket_counts["near_fresh_15_30m"] + age_bucket_counts["stale_gt_30m"]
     stale_pct = (stale / total) if total else 0.0
     unhealthy_pct = (unhealthy / total) if total else 0.0
     db_lookup_error_count = sum(db_lookup_error_counts.values())
@@ -140,6 +161,15 @@ def summarize_redis_obs(rows: list[dict[str, Any]], *, alert_pct: float | None =
         "alert": unhealthy_pct > alert_pct or db_lookup_error_count > 0,
         "redis_stale_but_db_fresh_count": len(redis_stale_but_db_fresh_rows),
         "redis_stale_but_db_fresh_rows": redis_stale_but_db_fresh_rows,
+        "shadow_30m_candidate_count": len(shadow_30m_candidate_rows),
+        "shadow_30m_candidate_rows": shadow_30m_candidate_rows,
+        "metar_15_30m_count": sum(
+            1 for row in shadow_30m_candidate_rows if row["observed_max_source"] == "metar"
+        ),
+        "iem_asos_15_30m_count": sum(
+            1 for row in shadow_30m_candidate_rows if row["observed_max_source"] == "iem_asos"
+        ),
+        "collector_status": collector_status,
         "rows": enriched_rows,
     }
 
@@ -214,6 +244,25 @@ def load_db_fresh_sources(now: datetime | None = None) -> dict[str, dict[str, An
     return out
 
 
+def _decode_redis_hash(raw: dict[Any, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        decoded_key = key.decode() if isinstance(key, bytes) else str(key)
+        decoded_value = value.decode() if isinstance(value, bytes) else str(value)
+        out[decoded_key] = decoded_value
+    return out
+
+
+def load_collector_status(redis_url: str) -> dict[str, dict[str, str]]:
+    client = redis.Redis.from_url(redis_url, decode_responses=True)
+    return {
+        "metar_fast": _decode_redis_hash(
+            client.hgetall("pm:d0_source_collector_status:metar_fast")
+        ),
+        "iem_batch": _decode_redis_hash(client.hgetall("pm:d0_source_collector_status:iem_batch")),
+    }
+
+
 def load_redis_obs(redis_url: str) -> list[dict[str, Any]]:
     client = redis.Redis.from_url(redis_url, decode_responses=True)
     now = datetime.now(timezone.utc)
@@ -265,6 +314,9 @@ def render_md(summary: dict[str, Any]) -> str:
         f"- Unhealthy source pct: {summary['unhealthy_pct']:.1%}",
         f"- Alert: {summary['alert']}",
         f"- Redis stale but DB fresh count: {summary['redis_stale_but_db_fresh_count']}",
+        f"- Shadow <=30m candidate count: {summary.get('shadow_30m_candidate_count', 0)}",
+        f"- METAR 15-30m count: {summary.get('metar_15_30m_count', 0)}",
+        f"- IEM ASOS 15-30m count: {summary.get('iem_asos_15_30m_count', 0)}",
         f"- DB lookup error count: {summary.get('db_lookup_error_count', 0)}",
         "",
         f"| City | Source | Latest source | Age min | Fresh <={v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:g}m | Source issue |",
@@ -305,12 +357,35 @@ def render_md(summary: dict[str, Any]) -> str:
             )
     else:
         lines.append("| None |  |  |  |  |  |")
+    collector_status = summary.get("collector_status") or {}
+    lines.extend(
+        [
+            "",
+            "## Collector Status",
+            "",
+            "| Collector | Status | Last cycle UTC |",
+            "|---|---|---|",
+        ]
+    )
+    for collector in ("metar_fast", "iem_batch"):
+        status = collector_status.get(collector) or {}
+        lines.append(
+            "| {collector} | {status} | {last_cycle} |".format(
+                collector=collector,
+                status=status.get("status") or "",
+                last_cycle=status.get("last_cycle_ts_utc") or "",
+            )
+        )
     return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    summary = summarize_redis_obs(load_redis_obs(args.redis_url))
+    rows = load_redis_obs(args.redis_url)
+    summary = summarize_redis_obs(
+        rows,
+        collector_status=load_collector_status(args.redis_url),
+    )
     if args.format == "json":
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
