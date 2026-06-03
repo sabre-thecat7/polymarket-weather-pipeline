@@ -19,6 +19,8 @@ Use concise summaries in this format:
 | Minimum CLOB size | Live D0 XGB BUYs must submit at least 5 shares | Check `shares` and `posted_shares`, not only `size_usd / signal_price` |
 | Observation quality | Source alignment to WU settlement must be measured separately from trading PF | Use `d0_observation_source_quality_daily`; keep Open-Meteo as proxy-sized unless source evidence improves |
 | D0 source naming | NWS latest is not WU; WU daily is settlement | Keep `nws_latest`, `metar`, `iem_asos`, `wu_intraday`, and `open_meteo_proxy` separate in reports |
+| D0 source freshness gate | Live D0 should stay strict while we diagnose volume | BUYs require WU/IEM/METAR source and `observed_max_age_min <= 15`; `15-30m` is shadow opportunity only |
+| Source collector status | Distinguish stale upstream data from broken polling | `metar_fast` reports METAR health; `iem_batch` reports IEM/ASOS health and cooldown/rate-limit state |
 | V2 daily loss cap | Disabled while collecting clean live data | Dashboard `loss_cap_pct` should be `0.0`; review actual losses through PnL, PF, source, side, city, and concentration analytics |
 
 ## /health
@@ -109,6 +111,8 @@ Interpretation rules:
 | D0 XGB timestamp/source alignment | Shows whether live fills match the exact signal-time evidence or only the latest-key shadow looks good | Use `scripts.report_d0_xgb_timestamp_alignment`; compare `latest_key_shadow`, `linked_signal_time`, and `live_fill` |
 | D0 observation source quality | Shows whether NWS, METAR, IEM/ASOS, WU intraday, and Open-Meteo are aligned to WU settlement | Use `scripts.report_d0_observation_source_quality`; this is source reliability, not trading PF |
 | D0 source freshness | Shows the current Redis observed-source mix, source age, and stale alert state | Use `d0_source_freshness_daily`; cross-check D0 live reports and collector logs before source-gate changes |
+| D0 collector health | Shows whether fresh-source misses are polling/runtime or upstream cadence | In `d0_source_freshness_*`, inspect `collector_status.metar_fast.status` and `collector_status.iem_batch.status`; `ok` means the collector ran, `empty` means no usable rows, `cooldown` means IEM rate-limit/cooldown, and `error` means fetch/store failure |
+| Shadow 30m opportunity | Shows strict `<=15m` rejects that were close to fresh | Use `shadow_30m_candidate_count`, `metar_15_30m_count`, and `iem_asos_15_30m_count` as analytics only. They must not loosen live routing without a separate plan |
 | Redis-vs-DB freshness | Detects stale Redis source selection when DB has fresh METAR/IEM | Run `uv run python -m scripts.run_recurring_analytics --name d0_source_freshness_2h`; green requires `redis_stale_but_db_fresh_count == 0` before interpreting stale-source rejects as true station cadence |
 | D1 YES shadow PF/PnL | Live D1 YES BUYs are paused, but dry/shadow signals still need measurement | Use `d1_yes_lotto_shadow_24h` for PF/PnL, source split, fill simulation, and city concentration |
 | D1 YES live audit | Live command is not the daily active sleeve | Run `d1_yes_lotto_live_24h` only on demand to confirm legacy fills/cancels and no unexpected live BUY activity |
