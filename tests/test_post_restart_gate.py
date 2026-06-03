@@ -163,6 +163,7 @@ def test_check_tp_sell_chain_passes_when_live_placement_is_frozen(tmp_path, monk
 
     monkeypatch.setattr(post_restart_gate, "get_conn", lambda tier: sqlite3.connect(db_path))
     monkeypatch.setattr(post_restart_gate, "audit_yes_tp_sells", lambda **kwargs: [])
+    monkeypatch.setenv("V2_LIVE_ORDER_PLACEMENT_ENABLED", "false")
     monkeypatch.setattr(post_restart_gate.v2cfg, "V2_LIVE_ORDER_PLACEMENT_ENABLED", False)
     monkeypatch.setattr(post_restart_gate, "_launchctl_getenv", lambda name: None)
 
