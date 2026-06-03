@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import gzip
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -51,6 +51,27 @@ def _pin_station_collector_now(monkeypatch, fixed_now: datetime) -> None:
             return datetime.fromisoformat(value)
 
     monkeypatch.setattr(station_mod, "datetime", FixedDateTime)
+
+
+def _pin_metar_fast_now(monkeypatch, fixed_now: datetime) -> None:
+    import v2.collectors.metar_fast as metar_mod
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return fixed_now.replace(tzinfo=None)
+            return fixed_now.astimezone(tz)
+
+        @classmethod
+        def fromtimestamp(cls, value, tz=None):
+            return datetime.fromtimestamp(value, tz=tz)
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return datetime.fromisoformat(value)
+
+    monkeypatch.setattr(metar_mod, "datetime", FixedDateTime)
 
 
 def test_parse_metar_api_rows_maps_to_station_rows():
@@ -209,3 +230,136 @@ async def test_metar_fast_collector_publishes_only_when_effective_obs_changes(mo
     assert second.cities_succeeded == 1
     assert second.rows_inserted == 0
     bus.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_metar_fast_collector_writes_ok_source_status_with_freshness_counts(
+    monkeypatch,
+):
+    fixed_now = datetime(2026, 6, 3, 12, 10, tzinfo=timezone.utc)
+    _pin_station_collector_now(monkeypatch, fixed_now)
+    _pin_metar_fast_now(monkeypatch, fixed_now)
+    city_cfg = {
+        "NYC": {
+            "primary_station": "KLGA",
+            "temperature_unit": "fahrenheit",
+            "tz": "UTC",
+        }
+    }
+    rows_by_station = parse_metar_api_rows(
+        [
+            {
+                "icaoId": "KLGA",
+                "obsTime": (fixed_now - timedelta(minutes=10)).timestamp(),
+                "temp": 20.0,
+            },
+            {
+                "icaoId": "KLGA",
+                "obsTime": (fixed_now - timedelta(minutes=20)).timestamp(),
+                "temp": 21.0,
+            },
+        ],
+        {"KLGA"},
+    )
+
+    collector = AsyncMetarFastCollector()
+    collector.get_cities = lambda: city_cfg
+    collector.station_collector.get_cities = lambda: city_cfg
+    collector.station_collector.store_sqlite = MagicMock(return_value=2)
+    collector.station_collector.store_redis = AsyncMock(return_value=True)
+    collector._fetch_payload = AsyncMock(
+        return_value=MetarBatchPayload(rows_by_station, "api", "ok")
+    )
+    monkeypatch.setattr("v2.collectors.metar_fast.get_db", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr("v2.collectors.metar_fast.log_collection", MagicMock())
+
+    redis = FakeRedis()
+    bus = AsyncMock()
+
+    result = await collector.run_cycle(redis, bus)
+
+    assert result.cities_succeeded == 1
+    status = redis.data["pm:d0_source_collector_status:metar_fast"]
+    assert status["collector"] == "metar_fast"
+    assert status["source"] == "metar"
+    assert status["status"] == "ok"
+    assert status["fresh_count"] == "1"
+    assert status["stale_count"] == "1"
+    assert float(status["max_age_min"]) == pytest.approx(20.0)
+    assert status["last_success_at"] == "2026-06-03T12:10:00+00:00"
+    assert status["last_error"] == ""
+    assert status["payload_source"] == "api"
+    assert status["payload_status"] == "ok"
+    assert status["cities_attempted"] == "1"
+    assert status["cities_succeeded"] == "1"
+    assert status["rows_inserted"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_metar_fast_collector_writes_empty_source_status(monkeypatch):
+    fixed_now = datetime(2026, 6, 3, 12, 10, tzinfo=timezone.utc)
+    _pin_metar_fast_now(monkeypatch, fixed_now)
+    city_cfg = {
+        "NYC": {
+            "primary_station": "KLGA",
+            "temperature_unit": "fahrenheit",
+            "tz": "UTC",
+        }
+    }
+
+    collector = AsyncMetarFastCollector()
+    collector.get_cities = lambda: city_cfg
+    collector.station_collector.store_sqlite = MagicMock()
+    collector._fetch_payload = AsyncMock(return_value=MetarBatchPayload({}, "api", "ok"))
+    monkeypatch.setattr("v2.collectors.metar_fast.get_db", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr("v2.collectors.metar_fast.log_collection", MagicMock())
+
+    redis = FakeRedis()
+    bus = AsyncMock()
+
+    result = await collector.run_cycle(redis, bus)
+
+    assert result.cities_succeeded == 0
+    collector.station_collector.store_sqlite.assert_not_called()
+    status = redis.data["pm:d0_source_collector_status:metar_fast"]
+    assert status["source"] == "metar"
+    assert status["status"] == "empty"
+    assert status["fresh_count"] == "0"
+    assert status["stale_count"] == "0"
+    assert status["max_age_min"] == ""
+    assert status["last_success_at"] == ""
+    assert status["last_error"] == ""
+
+
+@pytest.mark.asyncio
+async def test_metar_fast_collector_writes_error_source_status_on_fetch_failure(
+    monkeypatch,
+):
+    fixed_now = datetime(2026, 6, 3, 12, 10, tzinfo=timezone.utc)
+    _pin_metar_fast_now(monkeypatch, fixed_now)
+    city_cfg = {
+        "NYC": {
+            "primary_station": "KLGA",
+            "temperature_unit": "fahrenheit",
+            "tz": "UTC",
+        }
+    }
+
+    collector = AsyncMetarFastCollector()
+    collector.get_cities = lambda: city_cfg
+    collector._fetch_payload = AsyncMock(side_effect=RuntimeError("cache failed"))
+
+    redis = FakeRedis()
+    bus = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="cache failed"):
+        await collector.run_cycle(redis, bus)
+
+    status = redis.data["pm:d0_source_collector_status:metar_fast"]
+    assert status["source"] == "metar"
+    assert status["status"] == "error"
+    assert status["fresh_count"] == "0"
+    assert status["stale_count"] == "0"
+    assert status["max_age_min"] == ""
+    assert status["last_success_at"] == ""
+    assert "cache failed" in status["last_error"]
