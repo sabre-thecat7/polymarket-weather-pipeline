@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from v2 import config as v2cfg
-from v2.collectors.base import ParsedRecord
+from v2.collectors.base import CollectionResult, ParsedRecord
 from v2.collectors.station import AsyncStationCollector
 
 
@@ -55,6 +55,28 @@ class FakeRedisHash:
     async def expire(self, key: str, ttl: int):
         self.expire_count += 1
         return True
+
+
+def _patch_station_super_run_cycle(
+    monkeypatch,
+    *,
+    rows_inserted: int = 1,
+    errors: list[str] | None = None,
+):
+    async def fake_super_run_cycle(self, redis, bus, **kwargs):
+        return CollectionResult(
+            collector="station",
+            cities_attempted=1,
+            cities_succeeded=1,
+            rows_inserted=rows_inserted,
+            errors=list(errors or []),
+            duration_s=0.1,
+        )
+
+    monkeypatch.setattr(
+        "v2.collectors.base.AsyncCollector.run_cycle",
+        fake_super_run_cycle,
+    )
 
 
 # ── Mock API responses ─────────────────────────────────────────────────
@@ -1050,6 +1072,164 @@ class TestStationStoreRedis:
 
         mapping = redis.hset.call_args[1]["mapping"]
         assert mapping["max_so_far"] == "22.0"  # °C, not °F
+
+
+# ── Test IEM/ASOS source status ───────────────────────────────────────
+
+
+class TestStationIemAsosStatus:
+    @pytest.mark.asyncio
+    async def test_run_cycle_writes_iem_asos_success_status(self, monkeypatch):
+        fixed_now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+        _patch_station_super_run_cycle(monkeypatch, rows_inserted=2)
+
+        collector = AsyncStationCollector()
+        collector._fetch_metar_batch = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.fetch_all = AsyncMock(
+            return_value={
+                "KDAL": [
+                    {
+                        "station": "KDAL",
+                        "obs_time": "2026-06-03T12:50:00+00:00",
+                        "temp_f": 80.0,
+                        "source": "iem",
+                    },
+                    {
+                        "station": "KDAL",
+                        "obs_time": "2026-06-03T12:30:00+00:00",
+                        "temp_f": 78.0,
+                        "source": "iem",
+                    },
+                ]
+            }
+        )
+        collector._iem_batch_fetcher.last_status_by_network = {"TX_ASOS": "ok"}
+
+        redis = FakeRedisHash()
+        result = await collector.run_cycle(redis, AsyncMock())
+
+        assert result.rows_inserted == 2
+        status = redis.data["pm:d0_source_collector_status:iem_asos"]
+        assert status["collector"] == "iem_asos"
+        assert status["source"] == "iem_asos"
+        assert status["status"] == "ok"
+        assert status["fresh_count"] == "1"
+        assert status["stale_count"] == "1"
+        assert status["max_age_min"] == "30.0"
+        assert status["last_success_at"] == "2026-06-03T13:00:00+00:00"
+        assert status["last_error"] == ""
+
+    @pytest.mark.asyncio
+    async def test_run_cycle_writes_iem_asos_empty_status(self, monkeypatch):
+        fixed_now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        _patch_station_super_run_cycle(monkeypatch, rows_inserted=0)
+
+        collector = AsyncStationCollector()
+        collector._fetch_metar_batch = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.fetch_all = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.last_status_by_network = {"TX_ASOS": "ok"}
+
+        redis = FakeRedisHash()
+        result = await collector.run_cycle(redis, AsyncMock())
+
+        assert result.rows_inserted == 0
+        status = redis.data["pm:d0_source_collector_status:iem_asos"]
+        assert status["status"] == "empty"
+        assert status["fresh_count"] == "0"
+        assert status["stale_count"] == "0"
+        assert status["max_age_min"] == "0.0"
+        assert status["last_error"] == ""
+
+    @pytest.mark.asyncio
+    async def test_run_cycle_writes_iem_asos_error_status_on_fetch_failure(self, monkeypatch):
+        fixed_now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        _patch_station_super_run_cycle(monkeypatch, rows_inserted=0)
+
+        collector = AsyncStationCollector()
+        collector._fetch_metar_batch = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.fetch_all = AsyncMock(
+            side_effect=RuntimeError("IEM unavailable")
+        )
+
+        redis = FakeRedisHash()
+        result = await collector.run_cycle(redis, AsyncMock())
+
+        assert result.rows_inserted == 0
+        status = redis.data["pm:d0_source_collector_status:iem_asos"]
+        assert status["status"] == "error"
+        assert status["fresh_count"] == "0"
+        assert status["stale_count"] == "0"
+        assert status["last_error"] == "RuntimeError: IEM unavailable"
+
+    @pytest.mark.asyncio
+    async def test_run_cycle_writes_iem_asos_error_status_on_store_failure(self, monkeypatch):
+        fixed_now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+        _patch_station_super_run_cycle(
+            monkeypatch,
+            rows_inserted=0,
+            errors=["Dallas: RuntimeError: store failed"],
+        )
+
+        collector = AsyncStationCollector()
+        collector._fetch_metar_batch = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.fetch_all = AsyncMock(
+            return_value={
+                "KDAL": [
+                    {
+                        "station": "KDAL",
+                        "obs_time": "2026-06-03T12:50:00+00:00",
+                        "temp_f": 80.0,
+                        "source": "iem",
+                    }
+                ]
+            }
+        )
+        collector._iem_batch_fetcher.last_status_by_network = {"TX_ASOS": "ok"}
+
+        redis = FakeRedisHash()
+        result = await collector.run_cycle(redis, AsyncMock())
+
+        assert result.errors == ["Dallas: RuntimeError: store failed"]
+        status = redis.data["pm:d0_source_collector_status:iem_asos"]
+        assert status["status"] == "error"
+        assert status["fresh_count"] == "1"
+        assert status["stale_count"] == "0"
+        assert status["last_error"] == "Dallas: RuntimeError: store failed"
+
+    @pytest.mark.asyncio
+    async def test_run_cycle_does_not_fail_when_iem_asos_status_write_fails(
+        self,
+        monkeypatch,
+    ):
+        import v2.collectors.station as station_mod
+
+        fixed_now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        _patch_station_super_run_cycle(monkeypatch, rows_inserted=0)
+
+        async def fail_status_write(*args, **kwargs):
+            raise RuntimeError("redis write failed")
+
+        monkeypatch.setattr(station_mod, "write_source_status", fail_status_write)
+        collector = AsyncStationCollector()
+        collector._fetch_metar_batch = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.fetch_all = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.last_status_by_network = {"TX_ASOS": "ok"}
+
+        result = await collector.run_cycle(FakeRedisHash(), AsyncMock())
+
+        assert result.rows_inserted == 0
 
 
 # ── Test collect_city integration ──────────────────────────────────────

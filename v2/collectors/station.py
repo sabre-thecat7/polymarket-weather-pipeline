@@ -12,7 +12,9 @@ Dual-writes to SQLite (station_obs_hourly/station_daily) + Redis (pm:obs:{city})
 import asyncio
 import csv
 import io
+import json
 import logging
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -28,11 +30,13 @@ from v2 import config as v2cfg
 from v2.collectors.base import AsyncCollector, ParsedRecord
 from v2.collectors.iem_batch import IemBatchFetcher
 from v2.observation_sources import OBSERVATION_SOURCE_PRIORITY, normalize_observation_source
+from v2.source_freshness_status import write_source_status
 
 log = logging.getLogger(__name__)
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 OPEN_METEO_URL = f"{app_cfg.OPEN_METEO_BASE}/forecast"
+IEM_ASOS_SOURCE = "iem_asos"
 _OBS_REDIS_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -61,6 +65,57 @@ def _normalize_obs_time_to_utc(obs_time: str, tz_name: str | None) -> str:
             parsed = parsed.replace(tzinfo=timezone.utc)
 
     return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iem_asos_obs_dt(obs_time: Any) -> datetime | None:
+    text = str(obs_time or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _iem_asos_freshness_counts(
+    rows_by_station: dict[str, list[dict]],
+    *,
+    now: datetime,
+    max_source_age_min: float | None,
+) -> tuple[int, int, float]:
+    fresh_count = 0
+    stale_count = 0
+    max_age_min = 0.0
+    for rows in rows_by_station.values():
+        for row in rows:
+            obs_dt = _parse_iem_asos_obs_dt(row.get("obs_time"))
+            if obs_dt is None or max_source_age_min is None:
+                stale_count += 1
+                continue
+            age_min = (now - obs_dt).total_seconds() / 60.0
+            if not math.isfinite(age_min) or age_min < 0:
+                stale_count += 1
+                continue
+            max_age_min = max(max_age_min, age_min)
+            if age_min <= max_source_age_min:
+                fresh_count += 1
+            else:
+                stale_count += 1
+    return fresh_count, stale_count, round(max_age_min, 2)
+
+
+def _iem_asos_network_error(network_status: dict[str, str]) -> str | None:
+    failed = {
+        network: status
+        for network, status in network_status.items()
+        if str(status or "").strip().lower() not in {"", "ok"}
+    }
+    if not failed:
+        return None
+    return "; ".join(f"{network}={status}" for network, status in sorted(failed.items()))
 
 
 @dataclass
@@ -95,6 +150,81 @@ class AsyncStationCollector(AsyncCollector):
     def name(self) -> str:
         return "station"
 
+    async def _write_iem_asos_source_status(
+        self,
+        redis,
+        *,
+        now: datetime,
+        fetch_error: str | None,
+        result_errors: list[str],
+    ) -> None:
+        try:
+            max_source_age_min = float(getattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", None))
+        except (TypeError, ValueError):
+            max_source_age_min = None
+
+        fresh_count, stale_count, max_age_min = _iem_asos_freshness_counts(
+            self._iem_batch_cache,
+            now=now,
+            max_source_age_min=max_source_age_min,
+        )
+        rows_returned = fresh_count + stale_count
+        network_status = dict(self._iem_batch_fetcher.last_status_by_network)
+        network_error = _iem_asos_network_error(network_status)
+        store_error = "; ".join(str(error) for error in result_errors if error)
+        last_error = (
+            "; ".join(part for part in (fetch_error, network_error, store_error) if part) or None
+        )
+        status = "error" if last_error else "ok"
+        if status == "ok" and rows_returned == 0:
+            status = "empty"
+        last_success_at = now if status != "error" else None
+        cooldowns = {
+            network: until.astimezone(timezone.utc).isoformat()
+            for network, until in self._iem_batch_fetcher.cooldown_until_by_network.items()
+        }
+
+        try:
+            await write_source_status(
+                redis,
+                IEM_ASOS_SOURCE,
+                status,
+                fresh_count,
+                stale_count,
+                max_age_min,
+                last_success_at,
+                last_error,
+            )
+            return
+        except TypeError:
+            pass
+        except Exception as exc:
+            log.warning("Could not write %s source status: %s", IEM_ASOS_SOURCE, exc)
+            return
+
+        try:
+            await write_source_status(
+                redis,
+                IEM_ASOS_SOURCE,
+                now=now,
+                status=status,
+                fields={
+                    "source": IEM_ASOS_SOURCE,
+                    "fresh_count": fresh_count,
+                    "stale_count": stale_count,
+                    "max_age_min": max_age_min,
+                    "last_success_at": last_success_at,
+                    "last_error": last_error or "",
+                    "max_source_age_min": max_source_age_min,
+                    "network_status_json": json.dumps(network_status, sort_keys=True),
+                    "network_cooldown_until_json": json.dumps(cooldowns, sort_keys=True),
+                    "stations_returned": len(self._iem_batch_cache),
+                    "rows_returned": rows_returned,
+                },
+            )
+        except Exception as exc:
+            log.warning("Could not write %s source status: %s", IEM_ASOS_SOURCE, exc)
+
     async def run_cycle(self, redis, bus, **kwargs):
         """Override to pre-fetch METAR batch before per-city collection."""
         # Fetch METAR for all 37 cities in one HTTP call BEFORE per-city fetch
@@ -113,6 +243,7 @@ class AsyncStationCollector(AsyncCollector):
             self._metar_cache = {}
 
         # Fetch IEM/ASOS for US stations in network batches before per-city fetch.
+        iem_fetch_error: str | None = None
         if v2cfg.V2_IEM_BATCH_ENABLED:
             try:
                 async with httpx.AsyncClient(timeout=30) as client:
@@ -124,13 +255,22 @@ class AsyncStationCollector(AsyncCollector):
                         iem_count,
                         len(self._iem_batch_cache),
                     )
-            except Exception:
+            except Exception as exc:
                 log.exception("IEM batch fetch failed — continuing with other sources")
+                iem_fetch_error = f"{type(exc).__name__}: {exc}"
                 self._iem_batch_cache = {}
 
         try:
             # Run the normal per-city collection cycle (IEM/NWS/OM/current + cached batches)
-            return await super().run_cycle(redis, bus, **kwargs)
+            result = await super().run_cycle(redis, bus, **kwargs)
+            if v2cfg.V2_IEM_BATCH_ENABLED:
+                await self._write_iem_asos_source_status(
+                    redis,
+                    now=datetime.now(timezone.utc),
+                    fetch_error=iem_fetch_error,
+                    result_errors=result.errors,
+                )
+            return result
         finally:
             # Clear caches after cycle
             self._metar_cache = {}
