@@ -115,6 +115,14 @@ def _reason(row: dict[str, Any]) -> str:
     return str(row.get("terminal_reason") or row.get("reject_reason") or "").lower()
 
 
+def _reason_values(row: dict[str, Any]) -> set[str]:
+    return {
+        str(value).strip().lower()
+        for value in (row.get("reject_reason"), row.get("terminal_reason"))
+        if str(value or "").strip()
+    }
+
+
 def _accepted_by_policy(row: dict[str, Any]) -> bool:
     return _status(row) != "rejected"
 
@@ -172,6 +180,8 @@ def _source_age_bucket(value: Any) -> str:
 
 def _shadow_30m_candidate(row: dict[str, Any]) -> bool:
     if _status(row) != "rejected":
+        return False
+    if not (_reason_values(row) & STALE_SOURCE_REJECT_REASONS):
         return False
     source = normalize_observation_source(row.get("observed_max_source"))
     if source not in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES:
