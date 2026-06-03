@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -8,6 +9,7 @@ log = logging.getLogger(__name__)
 
 KEY_PREFIX = "pm:d0_source_collector_status"
 DEFAULT_TTL_S = 172800
+DEFAULT_WRITE_TIMEOUT_S = 1.0
 
 
 def source_status_key(collector: str) -> str:
@@ -33,6 +35,7 @@ async def write_source_status(
     status: str,
     fields: dict[str, Any] | None = None,
     ttl_s: int = DEFAULT_TTL_S,
+    timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
 ) -> None:
     now = now or datetime.now(timezone.utc)
     mapping: dict[str, str] = {
@@ -46,8 +49,14 @@ async def write_source_status(
             mapping[str(key)] = redis_value
     redis_key = source_status_key(collector)
     try:
-        await redis.hset(redis_key, mapping=mapping)
-        await redis.expire(redis_key, ttl_s)
+        await asyncio.wait_for(redis.hset(redis_key, mapping=mapping), timeout=timeout_s)
+        await asyncio.wait_for(redis.expire(redis_key, ttl_s), timeout=timeout_s)
+    except TimeoutError:
+        log.warning(
+            "Timed out writing D0 source collector status for %s after %.2fs",
+            collector,
+            timeout_s,
+        )
     except Exception as exc:
         log.warning("Could not write D0 source collector status for %s: %s", collector, exc)
 

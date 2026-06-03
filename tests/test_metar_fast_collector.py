@@ -12,6 +12,7 @@ from v2.collectors.metar_fast import (
     AVIATIONWEATHER_CACHE_URL,
     AsyncMetarFastCollector,
     MetarBatchPayload,
+    _observation_age_summary,
     parse_metar_api_rows,
     parse_metar_cache_bytes,
 )
@@ -119,6 +120,29 @@ def test_parse_metar_cache_bytes_filters_configured_stations():
     assert rows["KLGA"][0]["obs_time"] == "2026-05-28 13:51:00"
 
 
+def test_metar_age_summary_counts_invalid_and_future_rows(monkeypatch):
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+    now = datetime(2026, 6, 3, 12, 0, tzinfo=timezone.utc)
+
+    fresh_count, stale_count, max_age_min, invalid_count, future_count = _observation_age_summary(
+        {
+            "KLGA": [
+                {"obs_time": "2026-06-03 11:50:00"},
+                {"obs_time": "2026-06-03 11:30:00"},
+                {"obs_time": "bad"},
+                {"obs_time": "2026-06-03 12:05:00"},
+            ]
+        },
+        now,
+    )
+
+    assert fresh_count == 1
+    assert stale_count == 3
+    assert max_age_min == pytest.approx(30.0)
+    assert invalid_count == 1
+    assert future_count == 1
+
+
 @pytest.mark.asyncio
 async def test_metar_fast_collector_uses_cache_fallback_on_api_429(monkeypatch):
     collector = AsyncMetarFastCollector()
@@ -161,7 +185,7 @@ async def test_metar_fast_collector_uses_cache_fallback_on_api_429(monkeypatch):
     log_collection = MagicMock()
     monkeypatch.setattr("v2.collectors.metar_fast.log_collection", log_collection)
 
-    redis = AsyncMock()
+    redis = FakeRedis()
     bus = AsyncMock()
     result = await collector.run_cycle(redis, bus)
 
@@ -180,6 +204,9 @@ async def test_metar_fast_collector_uses_cache_fallback_on_api_429(monkeypatch):
     sleep.assert_awaited_once()
     conn.close.assert_called_once()
     log_collection.assert_called_once()
+    status = redis.data["pm:d0_source_collector_status:metar_fast"]
+    assert status["payload_source"] == "cache"
+    assert status["payload_status"] == "cache_fallback"
 
 
 @pytest.mark.asyncio
@@ -285,8 +312,11 @@ async def test_metar_fast_collector_writes_ok_source_status_with_freshness_count
     assert status["status"] == "ok"
     assert status["fresh_count"] == "1"
     assert status["stale_count"] == "1"
+    assert status["invalid_count"] == "0"
+    assert status["future_count"] == "0"
     assert float(status["max_age_min"]) == pytest.approx(20.0)
-    assert status["last_success_at"] == "2026-06-03T12:10:00+00:00"
+    assert status["last_success_ts_utc"] == "2026-06-03T12:10:00+00:00"
+    assert status["last_success_at"] == ""
     assert status["last_error"] == ""
     assert status["payload_source"] == "api"
     assert status["payload_status"] == "ok"
@@ -326,7 +356,10 @@ async def test_metar_fast_collector_writes_empty_source_status(monkeypatch):
     assert status["status"] == "empty"
     assert status["fresh_count"] == "0"
     assert status["stale_count"] == "0"
+    assert status["invalid_count"] == "0"
+    assert status["future_count"] == "0"
     assert status["max_age_min"] == ""
+    assert status["last_success_ts_utc"] == ""
     assert status["last_success_at"] == ""
     assert status["last_error"] == ""
 
@@ -360,6 +393,9 @@ async def test_metar_fast_collector_writes_error_source_status_on_fetch_failure(
     assert status["status"] == "error"
     assert status["fresh_count"] == "0"
     assert status["stale_count"] == "0"
+    assert status["invalid_count"] == "0"
+    assert status["future_count"] == "0"
     assert status["max_age_min"] == ""
+    assert status["last_success_ts_utc"] == ""
     assert status["last_success_at"] == ""
     assert "cache failed" in status["last_error"]

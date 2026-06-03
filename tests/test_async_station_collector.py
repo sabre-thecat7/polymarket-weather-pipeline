@@ -14,7 +14,7 @@ import pytest
 
 from v2 import config as v2cfg
 from v2.collectors.base import CollectionResult, ParsedRecord
-from v2.collectors.station import AsyncStationCollector
+from v2.collectors.station import AsyncStationCollector, _iem_asos_freshness_counts
 
 
 def _pin_station_collector_now(monkeypatch, fixed_now: datetime) -> None:
@@ -1078,6 +1078,31 @@ class TestStationStoreRedis:
 
 
 class TestStationIemAsosStatus:
+    def test_iem_asos_freshness_counts_invalid_and_future_rows(self, monkeypatch):
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+        now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
+
+        fresh_count, stale_count, max_age_min, invalid_count, future_count = (
+            _iem_asos_freshness_counts(
+                {
+                    "KDAL": [
+                        {"obs_time": "2026-06-03T12:50:00+00:00"},
+                        {"obs_time": "2026-06-03T12:30:00+00:00"},
+                        {"obs_time": "bad"},
+                        {"obs_time": "2026-06-03T13:05:00+00:00"},
+                    ]
+                },
+                now=now,
+                max_source_age_min=v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN,
+            )
+        )
+
+        assert fresh_count == 1
+        assert stale_count == 3
+        assert max_age_min == pytest.approx(30.0)
+        assert invalid_count == 1
+        assert future_count == 1
+
     @pytest.mark.asyncio
     async def test_run_cycle_writes_iem_asos_success_status(self, monkeypatch):
         fixed_now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
@@ -1118,8 +1143,11 @@ class TestStationIemAsosStatus:
         assert status["status"] == "ok"
         assert status["fresh_count"] == "1"
         assert status["stale_count"] == "1"
+        assert status["invalid_count"] == "0"
+        assert status["future_count"] == "0"
         assert status["max_age_min"] == "30.0"
-        assert status["last_success_at"] == "2026-06-03T13:00:00+00:00"
+        assert status["last_success_ts_utc"] == "2026-06-03T13:00:00+00:00"
+        assert status["last_success_at"] == ""
         assert status["last_error"] == ""
 
     @pytest.mark.asyncio
@@ -1142,7 +1170,11 @@ class TestStationIemAsosStatus:
         assert status["status"] == "empty"
         assert status["fresh_count"] == "0"
         assert status["stale_count"] == "0"
-        assert status["max_age_min"] == "0.0"
+        assert status["invalid_count"] == "0"
+        assert status["future_count"] == "0"
+        assert status["max_age_min"] == ""
+        assert status["last_success_ts_utc"] == ""
+        assert status["last_success_at"] == ""
         assert status["last_error"] == ""
 
     @pytest.mark.asyncio
@@ -1166,6 +1198,8 @@ class TestStationIemAsosStatus:
         assert status["status"] == "error"
         assert status["fresh_count"] == "0"
         assert status["stale_count"] == "0"
+        assert status["last_success_ts_utc"] == ""
+        assert status["last_success_at"] == ""
         assert status["last_error"] == "RuntimeError: IEM unavailable"
 
     @pytest.mark.asyncio

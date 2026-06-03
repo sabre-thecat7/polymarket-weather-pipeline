@@ -86,26 +86,41 @@ def _iem_asos_freshness_counts(
     *,
     now: datetime,
     max_source_age_min: float | None,
-) -> tuple[int, int, float]:
+) -> tuple[int, int, float | None, int, int]:
     fresh_count = 0
     stale_count = 0
-    max_age_min = 0.0
+    max_age_min: float | None = None
+    invalid_count = 0
+    future_count = 0
     for rows in rows_by_station.values():
         for row in rows:
             obs_dt = _parse_iem_asos_obs_dt(row.get("obs_time"))
-            if obs_dt is None or max_source_age_min is None:
-                stale_count += 1
+            if obs_dt is None:
+                invalid_count += 1
                 continue
             age_min = (now - obs_dt).total_seconds() / 60.0
-            if not math.isfinite(age_min) or age_min < 0:
+            if not math.isfinite(age_min):
+                invalid_count += 1
+                continue
+            if age_min < 0:
+                future_count += 1
+                continue
+            max_age_min = age_min if max_age_min is None else max(max_age_min, age_min)
+            if max_source_age_min is None:
                 stale_count += 1
                 continue
-            max_age_min = max(max_age_min, age_min)
             if age_min <= max_source_age_min:
                 fresh_count += 1
             else:
                 stale_count += 1
-    return fresh_count, stale_count, round(max_age_min, 2)
+    stale_count += invalid_count + future_count
+    return (
+        fresh_count,
+        stale_count,
+        None if max_age_min is None else round(max_age_min, 2),
+        invalid_count,
+        future_count,
+    )
 
 
 def _is_iem_asos_cooldown_status(status: str) -> bool:
@@ -181,10 +196,12 @@ class AsyncStationCollector(AsyncCollector):
         except (TypeError, ValueError):
             max_source_age_min = None
 
-        fresh_count, stale_count, max_age_min = _iem_asos_freshness_counts(
-            self._iem_batch_cache,
-            now=now,
-            max_source_age_min=max_source_age_min,
+        fresh_count, stale_count, max_age_min, invalid_count, future_count = (
+            _iem_asos_freshness_counts(
+                self._iem_batch_cache,
+                now=now,
+                max_source_age_min=max_source_age_min,
+            )
         )
         rows_returned = fresh_count + stale_count
         network_status = dict(self._iem_batch_fetcher.last_status_by_network)
@@ -200,7 +217,7 @@ class AsyncStationCollector(AsyncCollector):
             status = "cooldown"
         if status == "ok" and rows_returned == 0:
             status = "empty"
-        last_success_at = now if status not in {"error", "cooldown"} else None
+        last_success_ts_utc = now.isoformat() if status == "ok" else ""
         cooldowns = {
             network: until.astimezone(timezone.utc).isoformat()
             for network, until in self._iem_batch_fetcher.cooldown_until_by_network.items()
@@ -216,8 +233,11 @@ class AsyncStationCollector(AsyncCollector):
                     "source": IEM_ASOS_SOURCE,
                     "fresh_count": fresh_count,
                     "stale_count": stale_count,
-                    "max_age_min": max_age_min,
-                    "last_success_at": last_success_at,
+                    "invalid_count": invalid_count,
+                    "future_count": future_count,
+                    "max_age_min": "" if max_age_min is None else max_age_min,
+                    "last_success_ts_utc": last_success_ts_utc,
+                    "last_success_at": "",
                     "last_error": last_error or "",
                     "last_message": cooldown_message or last_error or "",
                     "max_source_age_min": max_source_age_min,

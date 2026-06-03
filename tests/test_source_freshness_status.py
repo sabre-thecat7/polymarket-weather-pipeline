@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -33,6 +34,14 @@ class FailingRedis:
 
     async def expire(self, key, ttl):
         raise RuntimeError("redis unavailable")
+
+
+class SlowRedis:
+    async def hset(self, key, mapping):
+        await asyncio.sleep(1)
+
+    async def expire(self, key, ttl):
+        await asyncio.sleep(1)
 
 
 @pytest.mark.asyncio
@@ -84,4 +93,15 @@ async def test_write_source_status_does_not_raise_on_redis_error():
         "metar_fast",
         status="error",
         fields={"last_message": "api failed"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_write_source_status_does_not_hang_on_redis_timeout():
+    await write_source_status(
+        SlowRedis(),
+        "metar_fast",
+        status="ok",
+        fields={"last_message": "slow redis"},
+        timeout_s=0.001,
     )

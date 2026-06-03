@@ -91,24 +91,44 @@ def _freshness_threshold_min() -> float | None:
 def _observation_age_summary(
     rows_by_station: dict[str, list[dict[str, Any]]],
     now: datetime,
-) -> tuple[int, int, float | None]:
+) -> tuple[int, int, float | None, int, int]:
     threshold_min = _freshness_threshold_min()
     ages_min: list[float] = []
+    invalid_count = 0
+    future_count = 0
     for rows in rows_by_station.values():
         for row in rows:
             obs_dt = _parse_utc_obs_time(row.get("obs_time"))
             if obs_dt is None:
+                invalid_count += 1
                 continue
             age_min = (now - obs_dt).total_seconds() / 60.0
-            if math.isfinite(age_min):
-                ages_min.append(age_min)
+            if not math.isfinite(age_min):
+                invalid_count += 1
+                continue
+            if age_min < 0:
+                future_count += 1
+                continue
+            ages_min.append(age_min)
 
     if threshold_min is None:
-        return 0, 0, max(ages_min) if ages_min else None
+        return (
+            0,
+            len(ages_min) + invalid_count + future_count,
+            max(ages_min) if ages_min else None,
+            invalid_count,
+            future_count,
+        )
 
     fresh_count = sum(1 for age_min in ages_min if 0 <= age_min <= threshold_min)
-    stale_count = len(ages_min) - fresh_count
-    return fresh_count, stale_count, max(ages_min) if ages_min else None
+    stale_count = len(ages_min) - fresh_count + invalid_count + future_count
+    return (
+        fresh_count,
+        stale_count,
+        max(ages_min) if ages_min else None,
+        invalid_count,
+        future_count,
+    )
 
 
 def _append_station_row(
@@ -297,10 +317,13 @@ class AsyncMetarFastCollector:
         message: str = "",
     ) -> None:
         try:
-            fresh_count, stale_count, max_age_min = _observation_age_summary(
-                rows_by_station or {},
-                now,
+            fresh_count, stale_count, max_age_min, invalid_count, future_count = (
+                _observation_age_summary(
+                    rows_by_station or {},
+                    now,
+                )
             )
+            last_success_ts_utc = now.isoformat() if status == "ok" else ""
             await write_source_status(
                 redis,
                 self.name,
@@ -310,8 +333,11 @@ class AsyncMetarFastCollector:
                     "source": METAR_SOURCE_STATUS_SOURCE,
                     "fresh_count": fresh_count,
                     "stale_count": stale_count,
+                    "invalid_count": invalid_count,
+                    "future_count": future_count,
                     "max_age_min": "" if max_age_min is None else round(max_age_min, 3),
-                    "last_success_at": now.isoformat() if status == "ok" else "",
+                    "last_success_ts_utc": last_success_ts_utc,
+                    "last_success_at": "",
                     "last_error": last_error or "",
                     "payload_source": payload_source,
                     "payload_status": payload_status,
