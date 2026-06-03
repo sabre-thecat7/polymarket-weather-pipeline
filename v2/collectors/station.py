@@ -36,6 +36,7 @@ log = logging.getLogger(__name__)
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 OPEN_METEO_URL = f"{app_cfg.OPEN_METEO_BASE}/forecast"
+IEM_BATCH_COLLECTOR_STATUS = "iem_batch"
 IEM_ASOS_SOURCE = "iem_asos"
 _OBS_REDIS_LOCKS: dict[str, asyncio.Lock] = {}
 
@@ -187,25 +188,7 @@ class AsyncStationCollector(AsyncCollector):
         try:
             await write_source_status(
                 redis,
-                IEM_ASOS_SOURCE,
-                status,
-                fresh_count,
-                stale_count,
-                max_age_min,
-                last_success_at,
-                last_error,
-            )
-            return
-        except TypeError:
-            pass
-        except Exception as exc:
-            log.warning("Could not write %s source status: %s", IEM_ASOS_SOURCE, exc)
-            return
-
-        try:
-            await write_source_status(
-                redis,
-                IEM_ASOS_SOURCE,
+                IEM_BATCH_COLLECTOR_STATUS,
                 now=now,
                 status=status,
                 fields={
@@ -223,7 +206,7 @@ class AsyncStationCollector(AsyncCollector):
                 },
             )
         except Exception as exc:
-            log.warning("Could not write %s source status: %s", IEM_ASOS_SOURCE, exc)
+            log.warning("Could not write %s source status: %s", IEM_BATCH_COLLECTOR_STATUS, exc)
 
     async def run_cycle(self, redis, bus, **kwargs):
         """Override to pre-fetch METAR batch before per-city collection."""

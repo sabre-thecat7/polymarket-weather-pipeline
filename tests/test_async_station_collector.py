@@ -1112,8 +1112,8 @@ class TestStationIemAsosStatus:
         result = await collector.run_cycle(redis, AsyncMock())
 
         assert result.rows_inserted == 2
-        status = redis.data["pm:d0_source_collector_status:iem_asos"]
-        assert status["collector"] == "iem_asos"
+        status = redis.data["pm:d0_source_collector_status:iem_batch"]
+        assert status["collector"] == "iem_batch"
         assert status["source"] == "iem_asos"
         assert status["status"] == "ok"
         assert status["fresh_count"] == "1"
@@ -1138,7 +1138,7 @@ class TestStationIemAsosStatus:
         result = await collector.run_cycle(redis, AsyncMock())
 
         assert result.rows_inserted == 0
-        status = redis.data["pm:d0_source_collector_status:iem_asos"]
+        status = redis.data["pm:d0_source_collector_status:iem_batch"]
         assert status["status"] == "empty"
         assert status["fresh_count"] == "0"
         assert status["stale_count"] == "0"
@@ -1162,7 +1162,7 @@ class TestStationIemAsosStatus:
         result = await collector.run_cycle(redis, AsyncMock())
 
         assert result.rows_inserted == 0
-        status = redis.data["pm:d0_source_collector_status:iem_asos"]
+        status = redis.data["pm:d0_source_collector_status:iem_batch"]
         assert status["status"] == "error"
         assert status["fresh_count"] == "0"
         assert status["stale_count"] == "0"
@@ -1200,7 +1200,7 @@ class TestStationIemAsosStatus:
         result = await collector.run_cycle(redis, AsyncMock())
 
         assert result.errors == ["Dallas: RuntimeError: store failed"]
-        status = redis.data["pm:d0_source_collector_status:iem_asos"]
+        status = redis.data["pm:d0_source_collector_status:iem_batch"]
         assert status["status"] == "error"
         assert status["fresh_count"] == "1"
         assert status["stale_count"] == "0"
