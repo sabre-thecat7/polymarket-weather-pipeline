@@ -1169,6 +1169,32 @@ class TestStationIemAsosStatus:
         assert status["last_error"] == "RuntimeError: IEM unavailable"
 
     @pytest.mark.asyncio
+    async def test_run_cycle_writes_iem_asos_cooldown_status(self, monkeypatch):
+        fixed_now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        monkeypatch.setattr(v2cfg, "V2_IEM_BATCH_ENABLED", True)
+        _patch_station_super_run_cycle(monkeypatch, rows_inserted=0)
+
+        collector = AsyncStationCollector()
+        collector._fetch_metar_batch = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.fetch_all = AsyncMock(return_value={})
+        collector._iem_batch_fetcher.last_status_by_network = {"TX_ASOS": "429_cooldown"}
+        collector._iem_batch_fetcher.cooldown_until_by_network = {
+            "TX_ASOS": fixed_now + timedelta(minutes=30)
+        }
+
+        redis = FakeRedisHash()
+        result = await collector.run_cycle(redis, AsyncMock())
+
+        assert result.rows_inserted == 0
+        status = redis.data["pm:d0_source_collector_status:iem_batch"]
+        assert status["status"] == "cooldown"
+        assert status["last_error"] == ""
+        assert status["last_message"] == "TX_ASOS=429_cooldown"
+        assert status["network_status_json"] == '{"TX_ASOS": "429_cooldown"}'
+        assert status["network_cooldown_until_json"] == ('{"TX_ASOS": "2026-06-03T13:30:00+00:00"}')
+
+    @pytest.mark.asyncio
     async def test_run_cycle_writes_iem_asos_error_status_on_store_failure(self, monkeypatch):
         fixed_now = datetime(2026, 6, 3, 13, 0, tzinfo=timezone.utc)
         _pin_station_collector_now(monkeypatch, fixed_now)

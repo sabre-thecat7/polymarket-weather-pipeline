@@ -108,15 +108,32 @@ def _iem_asos_freshness_counts(
     return fresh_count, stale_count, round(max_age_min, 2)
 
 
-def _iem_asos_network_error(network_status: dict[str, str]) -> str | None:
-    failed = {
+def _is_iem_asos_cooldown_status(status: str) -> bool:
+    normalized = str(status or "").strip().lower()
+    return normalized == "cooldown_active" or normalized.endswith("_cooldown")
+
+
+def _iem_asos_network_findings(
+    network_status: dict[str, str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    cooldowns = {
+        network: status
+        for network, status in network_status.items()
+        if _is_iem_asos_cooldown_status(status)
+    }
+    errors = {
         network: status
         for network, status in network_status.items()
         if str(status or "").strip().lower() not in {"", "ok"}
+        and not _is_iem_asos_cooldown_status(status)
     }
-    if not failed:
+    return cooldowns, errors
+
+
+def _format_iem_asos_network_findings(findings: dict[str, str]) -> str | None:
+    if not findings:
         return None
-    return "; ".join(f"{network}={status}" for network, status in sorted(failed.items()))
+    return "; ".join(f"{network}={status}" for network, status in sorted(findings.items()))
 
 
 @dataclass
@@ -171,15 +188,19 @@ class AsyncStationCollector(AsyncCollector):
         )
         rows_returned = fresh_count + stale_count
         network_status = dict(self._iem_batch_fetcher.last_status_by_network)
-        network_error = _iem_asos_network_error(network_status)
+        network_cooldowns, network_errors = _iem_asos_network_findings(network_status)
+        network_error = _format_iem_asos_network_findings(network_errors)
+        cooldown_message = _format_iem_asos_network_findings(network_cooldowns)
         store_error = "; ".join(str(error) for error in result_errors if error)
         last_error = (
             "; ".join(part for part in (fetch_error, network_error, store_error) if part) or None
         )
         status = "error" if last_error else "ok"
+        if status == "ok" and network_cooldowns:
+            status = "cooldown"
         if status == "ok" and rows_returned == 0:
             status = "empty"
-        last_success_at = now if status != "error" else None
+        last_success_at = now if status not in {"error", "cooldown"} else None
         cooldowns = {
             network: until.astimezone(timezone.utc).isoformat()
             for network, until in self._iem_batch_fetcher.cooldown_until_by_network.items()
@@ -198,6 +219,7 @@ class AsyncStationCollector(AsyncCollector):
                     "max_age_min": max_age_min,
                     "last_success_at": last_success_at,
                     "last_error": last_error or "",
+                    "last_message": cooldown_message or last_error or "",
                     "max_source_age_min": max_source_age_min,
                     "network_status_json": json.dumps(network_status, sort_keys=True),
                     "network_cooldown_until_json": json.dumps(cooldowns, sort_keys=True),
