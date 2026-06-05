@@ -167,16 +167,20 @@ def _edge_bucket(edge: Any) -> str:
     return "15%+"
 
 
-def _source_age_bucket(value: Any) -> str:
+def _source_age_bucket(value: Any, source: str | None = None) -> str:
     try:
         age = float(value)
     except (TypeError, ValueError):
         return "unknown"
     if not age >= 0:
         return "invalid"
-    if age <= 15.0:
+    if age <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
         return "fresh_le_15m"
-    return "stale_gt_15m"
+    normalized_source = normalize_observation_source(source)
+    live_age_limit = v2cfg.d0_xgb_live_source_age_limit_min(normalized_source)
+    if normalized_source == "metar" and age <= live_age_limit:
+        return "metar_15_20m_live"
+    return "stale_gt_source_limit"
 
 
 def _shadow_30m_candidate(row: dict[str, Any]) -> bool:
@@ -424,10 +428,11 @@ def build_report_from_conn(
         if _status(row) == "rejected"
     )
     source_age_bucket_counts = Counter(
-        _source_age_bucket(row.get("observed_max_age_min")) for row in rows
+        _source_age_bucket(row.get("observed_max_age_min"), row.get("observed_max_source"))
+        for row in rows
     )
     accepted_source_age_bucket_counts = Counter(
-        _source_age_bucket(row.get("observed_max_age_min"))
+        _source_age_bucket(row.get("observed_max_age_min"), row.get("observed_max_source"))
         for row in rows
         if _accepted_by_policy(row)
     )
@@ -436,7 +441,8 @@ def build_report_from_conn(
         for row in rows
         if _accepted_by_policy(row)
         and str(row.get("observed_max_source") or "").strip().lower() in FRESH_ALLOWED_SOURCES
-        and _source_age_bucket(row.get("observed_max_age_min")) == "fresh_le_15m"
+        and _source_age_bucket(row.get("observed_max_age_min"), row.get("observed_max_source"))
+        in {"fresh_le_15m", "metar_15_20m_live"}
     )
     disallowed_source_reject_count = sum(
         reject_reason_counts.get(reason, 0) for reason in DISALLOWED_SOURCE_REJECT_REASONS

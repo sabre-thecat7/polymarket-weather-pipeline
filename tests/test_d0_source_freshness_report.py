@@ -17,7 +17,9 @@ from scripts.report_d0_source_freshness import (
 from v2 import config as v2cfg
 
 
-def test_bucket_age() -> None:
+def test_bucket_age(monkeypatch) -> None:
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+
     assert bucket_age(None) == "unknown"
     assert bucket_age(10.0) == "fresh_le_15m"
     assert bucket_age(15.0) == "fresh_le_15m"

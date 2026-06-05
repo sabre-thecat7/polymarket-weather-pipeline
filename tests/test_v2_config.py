@@ -344,18 +344,20 @@ def test_d0_xgb_metar_15_20m_live_source_age_policy(monkeypatch):
 
 
 def test_d0_xgb_metar_live_source_age_policy_env_override(monkeypatch):
-    monkeypatch.setenv("V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", "12")
-    monkeypatch.setenv("V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN", "18")
+    with monkeypatch.context() as scoped:
+        scoped.setenv("V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", "12")
+        scoped.setenv("V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN", "18")
 
-    cfg = _reload_v2_config()
+        cfg = _reload_v2_config()
 
-    assert cfg.d0_xgb_live_source_age_limit_min("metar") == pytest.approx(18.0)
-    assert cfg.d0_xgb_live_source_age_limit_min("iem_asos") == pytest.approx(12.0)
-    assert cfg.live_d0_xgb_observed_source_reject_reason("metar", 18.0) is None
-    assert (
-        cfg.live_d0_xgb_observed_source_reject_reason("metar", 18.1)
-        == cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
-    )
+        assert cfg.d0_xgb_live_source_age_limit_min("metar") == pytest.approx(18.0)
+        assert cfg.d0_xgb_live_source_age_limit_min("iem_asos") == pytest.approx(12.0)
+        assert cfg.live_d0_xgb_observed_source_reject_reason("metar", 18.0) is None
+        assert (
+            cfg.live_d0_xgb_observed_source_reject_reason("metar", 18.1)
+            == cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+        )
+    _reload_v2_config()
 
 
 def test_d0_xgb_ignore_drawdown_throttle_default_and_override(monkeypatch):
@@ -363,9 +365,11 @@ def test_d0_xgb_ignore_drawdown_throttle_default_and_override(monkeypatch):
     cfg = _reload_v2_config()
     assert cfg.V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE is True
 
-    monkeypatch.setenv("V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE", "false")
-    cfg = _reload_v2_config()
-    assert cfg.V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE is False
+    with monkeypatch.context() as scoped:
+        scoped.setenv("V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE", "false")
+        cfg = _reload_v2_config()
+        assert cfg.V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE is False
+    _reload_v2_config()
 
 
 def test_d0_xgb_strategy_router_defaults(monkeypatch):

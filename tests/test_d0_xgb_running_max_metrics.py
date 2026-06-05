@@ -333,7 +333,8 @@ def test_report_counts_source_freshness_and_rejects():
     summary = report["summary"]
 
     assert summary["source_age_bucket_counts"]["fresh_le_15m"] == 2
-    assert summary["source_age_bucket_counts"]["stale_gt_15m"] == 2
+    assert summary["source_age_bucket_counts"]["metar_15_20m_live"] == 1
+    assert summary["source_age_bucket_counts"]["stale_gt_source_limit"] == 1
     assert summary["accepted_source_age_bucket_counts"] == {"fresh_le_15m": 1}
     assert summary["fresh_allowed_source_accepted_count"] == 1
     assert summary["disallowed_source_reject_count"] == 1
@@ -515,6 +516,7 @@ def test_report_counts_shadow_30m_source_age_candidates():
     assert report["summary"]["shadow_30m_candidate_by_source"] == {
         "iem_asos": 1,
     }
+    assert report["summary"]["accepted_source_age_bucket_counts"]["metar_15_20m_live"] == 1
 
 
 def test_report_summarizes_d0_xgb_pf_by_side_edge_tier_and_source():
