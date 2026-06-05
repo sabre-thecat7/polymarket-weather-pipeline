@@ -170,6 +170,7 @@ def test_d0_xgb_requires_known_allowed_fresh_observation_source():
 
 def test_d0_xgb_requires_observation_age_at_or_below_live_limit(monkeypatch):
     monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN", 20.0)
 
     assert reject_reason(observed_max_source="wu_intraday", observed_max_age_min=15.0) is None
     assert reject_reason(observed_max_source="iem_asos", observed_max_age_min=15.0) is None

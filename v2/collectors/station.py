@@ -735,7 +735,6 @@ class AsyncStationCollector(AsyncCollector):
         local_today = now_utc.astimezone(city_tz).date().isoformat()
 
         source_rank = OBSERVATION_SOURCE_PRIORITY
-        source_selection_fresh_age_min = v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
 
         def _mapped_source(source: str | None) -> str | None:
             return normalize_observation_source(source)
@@ -759,11 +758,12 @@ class AsyncStationCollector(AsyncCollector):
                     parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.astimezone(timezone.utc)
 
-        def _is_fresh(obs_dt: datetime | None) -> bool:
+        def _is_fresh(obs_dt: datetime | None, source: str | None) -> bool:
             if obs_dt is None:
                 return False
             age_min = (now_utc - obs_dt).total_seconds() / 60.0
-            return -5.0 <= age_min <= source_selection_fresh_age_min
+            source_age_limit = v2cfg.d0_xgb_live_source_age_limit_min(source)
+            return -5.0 <= age_min <= source_age_limit
 
         obs_items = []
         for seq, rec in enumerate(records):
@@ -838,7 +838,7 @@ class AsyncStationCollector(AsyncCollector):
                 source
                 for source, state in source_states.items()
                 if source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
-                and _is_fresh(state.latest_dt)
+                and _is_fresh(state.latest_dt, source)
             ]
             candidate_sources = fresh_sources or list(source_states)
             best_rank = min(source_rank[source] for source in candidate_sources)
@@ -969,7 +969,7 @@ class AsyncStationCollector(AsyncCollector):
                     source
                     for source, state in source_states.items()
                     if source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
-                    and _is_fresh(state.latest_dt)
+                    and _is_fresh(state.latest_dt, source)
                 ]
                 candidate_sources = fresh_sources or list(source_states)
                 best_rank = min(source_rank.get(source, 999) for source in candidate_sources)

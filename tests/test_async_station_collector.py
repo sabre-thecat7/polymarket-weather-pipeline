@@ -283,7 +283,7 @@ class TestStationParse:
 # ── Test store_redis ───────────────────────────────────────────────────
 
 
-class TestStationStoreRedis:
+class TestStoreRedis:
     @pytest.mark.asyncio
     async def test_store_redis_returns_false_when_effective_obs_is_unchanged(self, monkeypatch):
         """Unchanged D0 obs refreshes TTL but reports no effective update."""
@@ -539,6 +539,54 @@ class TestStationStoreRedis:
         assert mapping["max_so_far"] == "70.0"
         assert mapping["observed_max_source"] == "metar"
         assert mapping["latest_source"] == "metar"
+
+    @pytest.mark.asyncio
+    async def test_store_redis_uses_metar_20m_policy_over_stale_iem(self, monkeypatch):
+        fixed_now = datetime(2026, 6, 3, 16, 20, tzinfo=timezone.utc)
+        _pin_station_collector_now(monkeypatch, fixed_now)
+        collector = AsyncStationCollector()
+        collector.get_cities = lambda: {
+            "NYC": {
+                "temperature_unit": "fahrenheit",
+                "primary_station": "KLGA",
+                "tz": "UTC",
+            }
+        }
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+        monkeypatch.setattr(v2cfg, "V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN", 20.0)
+
+        redis = AsyncMock()
+        redis.hset = AsyncMock()
+        redis.expire = AsyncMock()
+        redis.hgetall = AsyncMock(return_value={})
+        redis.hdel = AsyncMock()
+
+        records = [
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-06-03T16:04:00+00:00",
+                    "source": "iem",
+                    "temp_f": 78.0,
+                },
+                meta={"temp_c": None},
+            ),
+            ParsedRecord(
+                fields={
+                    "station": "KLGA",
+                    "obs_time": "2026-06-03T16:02:00+00:00",
+                    "source": "metar",
+                    "temp_f": 77.0,
+                },
+                meta={"temp_c": None},
+            ),
+        ]
+
+        await collector.store_redis(redis, "NYC", records)
+
+        mapping = redis.hset.call_args[1]["mapping"]
+        assert mapping["observed_max_source"] == "metar"
+        assert float(mapping["max_so_far"]) == 77.0
 
     @pytest.mark.asyncio
     async def test_store_redis_uses_fresh_metar_over_stale_existing_iem(self, monkeypatch):
