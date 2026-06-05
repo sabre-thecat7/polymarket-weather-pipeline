@@ -177,6 +177,18 @@ def summarize_redis_obs(
     stale_pct = (stale / total) if total else 0.0
     unhealthy_pct = (unhealthy / total) if total else 0.0
     db_lookup_error_count = sum(db_lookup_error_counts.values())
+    metar_15_30m_count = sum(
+        1
+        for row in enriched_rows
+        if row["observed_max_source_normalized"] == "metar"
+        and _safe_float(row.get("observed_max_age_min")) is not None
+        and v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
+        < _safe_float(row.get("observed_max_age_min"))
+        <= 30.0
+    )
+    metar_20_30m_shadow_count = sum(
+        1 for row in shadow_30m_candidate_rows if row["observed_max_source"] == "metar"
+    )
     return {
         "total_cities": total,
         "source_counts": dict(source_counts),
@@ -191,9 +203,8 @@ def summarize_redis_obs(
         "redis_stale_but_db_fresh_rows": redis_stale_but_db_fresh_rows,
         "shadow_30m_candidate_count": len(shadow_30m_candidate_rows),
         "shadow_30m_candidate_rows": shadow_30m_candidate_rows,
-        "metar_15_30m_count": sum(
-            1 for row in shadow_30m_candidate_rows if row["observed_max_source"] == "metar"
-        ),
+        "metar_15_30m_count": metar_15_30m_count,
+        "metar_20_30m_shadow_count": metar_20_30m_shadow_count,
         "metar_15_20m_live_count": age_bucket_counts["metar_live_15_20m"],
         "iem_asos_15_30m_count": sum(
             1 for row in shadow_30m_candidate_rows if row["observed_max_source"] == "iem_asos"
@@ -349,7 +360,8 @@ def render_md(summary: dict[str, Any]) -> str:
         f"- Redis stale but DB fresh count: {summary['redis_stale_but_db_fresh_count']}",
         f"- Shadow <=30m candidate count: {summary.get('shadow_30m_candidate_count', 0)}",
         f"- METAR live 15-20m count: {summary.get('metar_15_20m_live_count', 0)}",
-        f"- METAR shadow >20-30m count: {summary.get('metar_15_30m_count', 0)}",
+        f"- METAR 15-30m total count: {summary.get('metar_15_30m_count', 0)}",
+        f"- METAR shadow >20-30m count: {summary.get('metar_20_30m_shadow_count', 0)}",
         f"- IEM ASOS 15-30m count: {summary.get('iem_asos_15_30m_count', 0)}",
         f"- DB lookup error count: {summary.get('db_lookup_error_count', 0)}",
         "",

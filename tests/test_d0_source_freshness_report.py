@@ -108,7 +108,8 @@ def test_summarize_redis_obs_counts_shadow_30m_candidates() -> None:
         {"city": "B2", "observed_max_source": "metar", "observed_max_age_min": 22.0},
         {"city": "C", "observed_max_source": "iem_asos", "observed_max_age_min": 25.0},
     ]
-    assert summary["metar_15_30m_count"] == 1
+    assert summary["metar_15_30m_count"] == 2
+    assert summary["metar_20_30m_shadow_count"] == 1
     assert summary["metar_15_20m_live_count"] == 1
     assert summary["iem_asos_15_30m_count"] == 1
 
@@ -303,6 +304,8 @@ def test_summarize_redis_obs_does_not_shadow_live_metar_18m() -> None:
     summary = summarize_redis_obs(rows, alert_pct=0.40)
 
     assert summary["shadow_30m_candidate_count"] == 0
+    assert summary["metar_15_30m_count"] == 1
+    assert summary["metar_20_30m_shadow_count"] == 0
     assert summary["metar_15_20m_live_count"] == 1
     assert summary["unhealthy_pct"] == 0.0
     assert summary["alert"] is False
@@ -497,6 +500,7 @@ def test_render_md_uses_configured_threshold_label(monkeypatch) -> None:
     assert "Redis stale but DB fresh count: 0" in md
     assert "Shadow <=30m candidate count: 0" in md
     assert "METAR live 15-20m count: 0" in md
+    assert "METAR 15-30m total count: 0" in md
     assert "METAR shadow >20-30m count: 0" in md
     assert "IEM ASOS 15-30m count: 0" in md
     assert "Collector Status" in md
