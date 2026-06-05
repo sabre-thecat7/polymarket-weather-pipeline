@@ -897,7 +897,7 @@ def test_redis_obs_hydration_prefers_station_obs_over_proxy_daily(monkeypatch):
     assert data["latest_source"] == "metar"
 
 
-def test_redis_obs_hydration_uses_fresh_hourly_proxy_over_daily_without_timestamp(monkeypatch):
+def test_redis_obs_hydration_prefers_allowed_daily_over_disallowed_hourly_proxy(monkeypatch):
     import v2.redis_client as redis_client
 
     fixed_now = datetime(2026, 5, 13, 16, 0, tzinfo=timezone.utc)
@@ -966,11 +966,11 @@ def test_redis_obs_hydration_uses_fresh_hourly_proxy_over_daily_without_timestam
     assert redis_client._hydrate_obs(redis, conn) == 1
     data = redis.mappings["pm:obs:NYC"]
 
-    assert data["max_so_far"] == "80.0"
-    assert data["observed_max_source"] == "open_meteo_proxy"
-    assert data["latest_source"] == "open_meteo_proxy"
-    assert data["latest_time"] == "2026-05-13T15:55:00+00:00"
-    assert data["latest_temp"] == "80.0"
+    assert data["max_so_far"] == "72.0"
+    assert data["observed_max_source"] == "iem_asos"
+    assert "latest_source" not in data
+    assert "latest_time" not in data
+    assert "latest_temp" not in data
 
 
 def test_redis_obs_hydration_uses_city_local_date_for_d0(monkeypatch):

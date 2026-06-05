@@ -381,18 +381,23 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
                     continue
                 source_groups.setdefault(mapped_source, []).append((rank, temp, row, obs_dt))
 
-            fresh_sources = [
+            allowed_sources = [
                 source
-                for source, candidates in source_groups.items()
+                for source in source_groups
+                if source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
+            ]
+            fresh_sources = []
+            for source in allowed_sources:
+                candidates = source_groups[source]
                 if _is_fresh(
                     max(
                         (obs_dt for _rank, _temp, _row, obs_dt in candidates if obs_dt),
                         default=None,
                     ),
                     source,
-                )
-            ]
-            candidate_sources = fresh_sources or list(source_groups)
+                ):
+                    fresh_sources.append(source)
+            candidate_sources = fresh_sources or allowed_sources or list(source_groups)
             source_candidates = [
                 candidate for source in candidate_sources for candidate in source_groups[source]
             ]
