@@ -504,7 +504,7 @@ def test_report_counts_shadow_30m_source_age_candidates():
                 "rejected",
                 "below_min_shares",
                 "metar",
-                20.0,
+                14.0,
             ),
         ],
     )
@@ -516,7 +516,13 @@ def test_report_counts_shadow_30m_source_age_candidates():
     assert report["summary"]["shadow_30m_candidate_by_source"] == {
         "iem_asos": 1,
     }
+    assert report["summary"]["metar_15_20_live_policy_count"] == 2
+    assert report["summary"]["accepted_metar_15_20_live_policy_count"] == 1
+    assert report["summary"]["source_age_policy_bucket_counts"]["metar_live_15_20m"] == 2
+    assert report["summary"]["source_age_policy_bucket_counts"]["shadow_20_30m"] == 1
+    assert report["summary"]["source_age_policy_bucket_counts"]["disallowed_source"] == 1
     assert report["summary"]["accepted_source_age_bucket_counts"]["metar_15_20m_live"] == 1
+    assert report["summary"]["accepted_source_age_policy_bucket_counts"]["metar_live_15_20m"] == 1
 
 
 def test_report_summarizes_d0_xgb_pf_by_side_edge_tier_and_source():

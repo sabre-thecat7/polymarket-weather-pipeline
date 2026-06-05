@@ -183,6 +183,25 @@ def _source_age_bucket(value: Any, source: str | None = None) -> str:
     return "stale_gt_source_limit"
 
 
+def _source_age_policy_bucket(row: dict[str, Any]) -> str:
+    source = normalize_observation_source(row.get("observed_max_source"))
+    try:
+        age = float(row.get("observed_max_age_min"))
+    except (TypeError, ValueError):
+        return "unknown"
+    if not age >= 0:
+        return "invalid"
+    if source not in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES:
+        return "disallowed_source"
+    if age <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
+        return "fresh_le_15m"
+    if source == "metar" and age <= v2cfg.V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN:
+        return "metar_live_15_20m"
+    if age <= 30.0:
+        return "shadow_20_30m"
+    return "stale_gt_30m"
+
+
 def _shadow_30m_candidate(row: dict[str, Any]) -> bool:
     if _status(row) != "rejected":
         return False
@@ -436,6 +455,23 @@ def build_report_from_conn(
         for row in rows
         if _accepted_by_policy(row)
     )
+    source_age_policy_bucket_counts = Counter(_source_age_policy_bucket(row) for row in rows)
+    accepted_source_age_policy_bucket_counts = Counter(
+        _source_age_policy_bucket(row) for row in rows if _accepted_by_policy(row)
+    )
+    metar_15_20_live_policy_count = sum(
+        1
+        for row in rows
+        if normalize_observation_source(row.get("observed_max_source")) == "metar"
+        and _source_age_policy_bucket(row) == "metar_live_15_20m"
+    )
+    accepted_metar_15_20_live_policy_count = sum(
+        1
+        for row in rows
+        if _accepted_by_policy(row)
+        and normalize_observation_source(row.get("observed_max_source")) == "metar"
+        and _source_age_policy_bucket(row) == "metar_live_15_20m"
+    )
     fresh_allowed_source_accepted_count = sum(
         1
         for row in rows
@@ -518,6 +554,10 @@ def build_report_from_conn(
         "source_quality_counts": dict(source_quality_counts),
         "source_age_bucket_counts": dict(source_age_bucket_counts),
         "accepted_source_age_bucket_counts": dict(accepted_source_age_bucket_counts),
+        "source_age_policy_bucket_counts": dict(source_age_policy_bucket_counts),
+        "accepted_source_age_policy_bucket_counts": dict(accepted_source_age_policy_bucket_counts),
+        "metar_15_20_live_policy_count": metar_15_20_live_policy_count,
+        "accepted_metar_15_20_live_policy_count": accepted_metar_15_20_live_policy_count,
         "source_age_p95_min": source_age_p95,
         "stale_source_count": source_quality_counts.get("blocked", 0),
         "terminal_reason_counts": dict(terminal_counts),
