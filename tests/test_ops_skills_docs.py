@@ -117,6 +117,10 @@ def test_ops_commands_doc_lists_canonical_commands_and_clean_windows():
         "LIVE_FIXED_TP_SELL"
     ) in text
     assert "script caps the SELL at 5 shares" in text
+    assert "D0 XGB full-size METAR 20m pilot" in text
+    assert "permits METAR source age `<=20m`" in text
+    assert "keeps IEM/WU `<=15m`" in text
+    assert "accepted_metar_15_20_live_policy_count" in text
 
 
 def test_codex_skill_installer_has_safe_default_copy_mode():

@@ -19,8 +19,9 @@ Use concise summaries in this format:
 | Minimum CLOB size | Live D0 XGB BUYs must submit at least 5 shares | Check `shares` and `posted_shares`, not only `size_usd / signal_price` |
 | Observation quality | Source alignment to WU settlement must be measured separately from trading PF | Use `d0_observation_source_quality_daily`; keep Open-Meteo as proxy-sized unless source evidence improves |
 | D0 source naming | NWS latest is not WU; WU daily is settlement | Keep `nws_latest`, `metar`, `iem_asos`, `wu_intraday`, and `open_meteo_proxy` separate in reports |
-| D0 source freshness gate | Live D0 should stay strict while we diagnose volume | BUYs require WU/IEM/METAR source and `observed_max_age_min <= 15`; `15-30m` is shadow opportunity only |
+| D0 source freshness gate | Live D0 should stay strict while allowing the approved METAR pilot | BUYs require WU/IEM/METAR source; WU/IEM remain `observed_max_age_min <= 15`, METAR is allowed through `<=20`, and NWS/Open-Meteo remain blocked |
 | Source collector status | Distinguish stale upstream data from broken polling | `metar_fast` reports METAR health; `iem_batch` reports IEM/ASOS health and cooldown/rate-limit state |
+| D0 XGB full-size METAR 20m pilot | Confirms current live posture after June 5 update | Use `d0_xgb_live_24h`; D0 XGB ignores only the global drawdown throttle, keeps router haircuts and budgets, permits METAR source age `<=20m`, keeps IEM/WU `<=15m`, and keeps NWS/Open-Meteo blocked |
 | V2 daily loss cap | Disabled while collecting clean live data | Dashboard `loss_cap_pct` should be `0.0`; review actual losses through PnL, PF, source, side, city, and concentration analytics |
 
 ## /health
@@ -112,7 +113,7 @@ Interpretation rules:
 | D0 observation source quality | Shows whether NWS, METAR, IEM/ASOS, WU intraday, and Open-Meteo are aligned to WU settlement | Use `scripts.report_d0_observation_source_quality`; this is source reliability, not trading PF |
 | D0 source freshness | Shows the current Redis observed-source mix, source age, and stale alert state | Use `d0_source_freshness_daily`; cross-check D0 live reports and collector logs before source-gate changes |
 | D0 collector health | Shows whether fresh-source misses are polling/runtime or upstream cadence | In `d0_source_freshness_*`, inspect `collector_status.metar_fast.status` and `collector_status.iem_batch.status`; `ok` means the collector ran, `empty` means no usable rows, `cooldown` means IEM rate-limit/cooldown, and `error` means fetch/store failure |
-| Shadow 30m opportunity | Shows strict `<=15m` rejects that were close to fresh | Use `shadow_30m_candidate_count`, `metar_15_30m_count`, and `iem_asos_15_30m_count` as analytics only. They must not loosen live routing without a separate plan |
+| Shadow 30m opportunity | Shows allowed-source rejects that were close to fresh but outside source policy | Use `shadow_30m_candidate_count`, `source_age_policy_bucket_counts`, `accepted_metar_15_20_live_policy_count`, `metar_15_20m_live_count`, `metar_15_30m_count`, and `iem_asos_15_30m_count`. METAR `15-20m` is live policy; METAR `>20m` and IEM/WU `>15m` are shadow only |
 | Redis-vs-DB freshness | Detects stale Redis source selection when DB has fresh METAR/IEM | Run `uv run python -m scripts.run_recurring_analytics --name d0_source_freshness_2h`; green requires `redis_stale_but_db_fresh_count == 0` before interpreting stale-source rejects as true station cadence |
 | D1 YES shadow PF/PnL | Live D1 YES BUYs are paused, but dry/shadow signals still need measurement | Use `d1_yes_lotto_shadow_24h` for PF/PnL, source split, fill simulation, and city concentration |
 | D1 YES live audit | Live command is not the daily active sleeve | Run `d1_yes_lotto_live_24h` only on demand to confirm legacy fills/cancels and no unexpected live BUY activity |
@@ -121,7 +122,7 @@ Interpretation rules:
 | Segment conclusions | Avoid overreacting to small samples | Require resolved-date and closed-position counts before kill/enable decisions |
 | Legacy edge script | Useful background, not current D0 XGB truth | Treat `scripts.agents.edge_analysis` as broad context unless updated to current live tables |
 | Side/source slices | PF can differ sharply by side and source | Split by YES/NO, edge bucket, city, tier, source, and observation freshness |
-| Source recommendation | Live D0 XGB should use only fresh observed running-max evidence | `WU intraday` if fresh and wired, otherwise `IEM/ASOS`, then `METAR`. Live D0 XGB should reject `NWS latest`, `Open-Meteo proxy`, unknown source, missing source, and source age `>15m`; keep blocked sources in analytics/shadow. |
+| Source recommendation | Live D0 XGB should use only fresh observed running-max evidence | `WU intraday` if fresh and wired, otherwise `IEM/ASOS` or `METAR`. Live D0 XGB should reject `NWS latest`, `Open-Meteo proxy`, unknown source, missing source, IEM/WU age `>15m`, and METAR age `>20m`; keep blocked sources in analytics/shadow. |
 
 Optional fixed-TP live SELL verification:
 
