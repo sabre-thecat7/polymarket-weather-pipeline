@@ -319,6 +319,13 @@ def test_d0_xgb_metar_15_20m_live_source_age_policy(monkeypatch):
 
     assert cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN == pytest.approx(15.0)
     assert cfg.V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN == pytest.approx(20.0)
+    assert (
+        cfg.V2_D0_XGB_OBSERVED_AGE_STALE_LEGACY_REJECT_REASON == "d0_xgb_observed_age_stale_gt_15m"
+    )
+    assert (
+        cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+        == "d0_xgb_observed_age_stale_gt_source_limit"
+    )
     assert cfg.d0_xgb_live_source_age_limit_min("metar") == pytest.approx(20.0)
     assert cfg.d0_xgb_live_source_age_limit_min("METAR") == pytest.approx(20.0)
     assert cfg.d0_xgb_live_source_age_limit_min("iem_asos") == pytest.approx(15.0)

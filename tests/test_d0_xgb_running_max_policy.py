@@ -174,8 +174,17 @@ def test_d0_xgb_requires_observation_age_at_or_below_live_limit(monkeypatch):
     assert reject_reason(observed_max_source="wu_intraday", observed_max_age_min=15.0) is None
     assert reject_reason(observed_max_source="iem_asos", observed_max_age_min=15.0) is None
     assert reject_reason(observed_max_source="metar", observed_max_age_min=15.0) is None
+    assert reject_reason(observed_max_source="metar", observed_max_age_min=20.0) is None
     assert (
-        reject_reason(observed_max_source="metar", observed_max_age_min=15.1)
+        reject_reason(observed_max_source="metar", observed_max_age_min=20.1)
+        == v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="iem_asos", observed_max_age_min=15.1)
+        == v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+    )
+    assert (
+        reject_reason(observed_max_source="wu_intraday", observed_max_age_min=15.1)
         == v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
     )
     assert (

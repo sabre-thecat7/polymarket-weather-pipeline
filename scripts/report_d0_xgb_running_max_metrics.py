@@ -33,9 +33,10 @@ DISALLOWED_SOURCE_REJECT_REASONS = frozenset(
 )
 STALE_SOURCE_REJECT_REASONS = frozenset(
     {
-        "d0_xgb_observed_age_stale_gt_15m",
-        "d0_xgb_observed_age_invalid",
-        "d0_xgb_running_max_source_stale",
+        v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_LEGACY_REJECT_REASON,
+        v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON,
+        v2cfg.V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON,
+        v2cfg.V2_D0_XGB_SOURCE_STALE_REJECT_REASON,
     }
 )
 

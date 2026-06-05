@@ -669,7 +669,8 @@ V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_OPEN_METEO_REJECT_REASON = (
 )
 V2_D0_XGB_OBSERVED_SOURCE_DISALLOWED_REJECT_REASON = "d0_xgb_observed_source_disallowed"
 V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON = "d0_xgb_observed_age_invalid"
-V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON = "d0_xgb_observed_age_stale_gt_15m"
+V2_D0_XGB_OBSERVED_AGE_STALE_LEGACY_REJECT_REASON = "d0_xgb_observed_age_stale_gt_15m"
+V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON = "d0_xgb_observed_age_stale_gt_source_limit"
 V2_D0_XGB_BUDGET_REJECT_REASON = "d0_xgb_budget_cap"
 V2_D0_XGB_CITY_BUDGET_REJECT_REASON = "d0_xgb_city_budget_cap"
 V2_D0_XGB_CITY_REJECT_REASON = "d0_xgb_city_not_enabled"

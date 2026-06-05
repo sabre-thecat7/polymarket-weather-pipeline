@@ -226,7 +226,9 @@ def test_report_counts_d0_xgb_orders_by_status_and_side():
     assert report["summary"]["accepted_policy_violation_count"] == 2
 
 
-def test_report_summarizes_source_age_buckets_and_new_source_rejects():
+def test_report_counts_source_freshness_and_rejects():
+    from v2 import config as v2cfg
+
     conn = setup_conn()
     conn.executemany(
         """INSERT INTO v2_orders
@@ -297,9 +299,31 @@ def test_report_summarizes_source_age_buckets_and_new_source_rejects():
                 "d0_xgb_running_max_limit_escalation",
                 None,
                 None,
-                "d0_xgb_observed_age_stale_gt_15m",
+                v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_LEGACY_REJECT_REASON,
                 "metar",
                 15.1,
+            ),
+            (
+                4,
+                "2026-05-28T12:03:00+00:00",
+                "NYC",
+                "2026-05-28",
+                "76-77",
+                "NO",
+                0.60,
+                25,
+                42,
+                -0.12,
+                "xgb",
+                "rejected",
+                "live",
+                0,
+                "d0_xgb_running_max_limit_escalation",
+                None,
+                None,
+                v2cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON,
+                "metar",
+                20.1,
             ),
         ],
     )
@@ -309,11 +333,11 @@ def test_report_summarizes_source_age_buckets_and_new_source_rejects():
     summary = report["summary"]
 
     assert summary["source_age_bucket_counts"]["fresh_le_15m"] == 2
-    assert summary["source_age_bucket_counts"]["stale_gt_15m"] == 1
+    assert summary["source_age_bucket_counts"]["stale_gt_15m"] == 2
     assert summary["accepted_source_age_bucket_counts"] == {"fresh_le_15m": 1}
     assert summary["fresh_allowed_source_accepted_count"] == 1
     assert summary["disallowed_source_reject_count"] == 1
-    assert summary["stale_source_reject_count"] == 1
+    assert summary["stale_source_reject_count"] == 2
 
 
 def test_report_counts_shadow_30m_source_age_candidates():
