@@ -62,6 +62,36 @@ def bucket_age(age_min: float | None) -> str:
     return "stale_gt_30m"
 
 
+def bucket_source_age(source: str | None, age_min: float | None) -> str:
+    parsed_age = _safe_float(age_min)
+    if parsed_age is None:
+        return "unknown"
+    if parsed_age < 0:
+        return "invalid_future"
+    if parsed_age <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
+        return "fresh_le_15m"
+
+    normalized_source = normalize_observation_source(source)
+    source_limit = v2cfg.d0_xgb_live_source_age_limit_min(normalized_source)
+    if (
+        normalized_source == "metar"
+        and parsed_age <= source_limit
+        and source_limit > v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
+    ):
+        return "metar_live_15_20m"
+    if parsed_age <= 30.0:
+        return "near_fresh_15_30m"
+    return "stale_gt_30m"
+
+
+def _is_live_source_age(source: str | None, age_min: Any) -> bool:
+    normalized_source = normalize_observation_source(source)
+    parsed_age = _safe_float(age_min)
+    if normalized_source not in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES or parsed_age is None:
+        return False
+    return 0 <= parsed_age <= v2cfg.d0_xgb_live_source_age_limit_min(normalized_source)
+
+
 def source_issue(row: dict[str, Any]) -> str | None:
     raw_observed_source = row.get("observed_max_source")
     raw_latest_source = row.get("latest_source")
@@ -94,22 +124,14 @@ def summarize_redis_obs(
     for row in rows:
         enriched = dict(row)
         source = normalize_observation_source(enriched.get("observed_max_source")) or "unknown"
-        age_bucket = bucket_age(enriched.get("observed_max_age_min"))
+        age_bucket = bucket_source_age(source, enriched.get("observed_max_age_min"))
         issue = source_issue(enriched)
         db_lookup_error = str(enriched.get("db_lookup_error") or "").strip()
         db_best_source = normalize_observation_source(enriched.get("db_best_fresh_source"))
         db_best_age = _safe_float(enriched.get("db_best_fresh_age_min"))
         redis_age = _safe_float(enriched.get("observed_max_age_min"))
-        redis_is_stale = (
-            redis_age is None
-            or redis_age > v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
-            or redis_age < 0
-        )
-        db_is_fresh = (
-            db_best_source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
-            and db_best_age is not None
-            and 0 <= db_best_age <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
-        )
+        redis_is_stale = not _is_live_source_age(source, redis_age)
+        db_is_fresh = _is_live_source_age(db_best_source, db_best_age)
         if redis_is_stale and db_is_fresh:
             redis_stale_but_db_fresh_rows.append(
                 {
@@ -123,7 +145,9 @@ def summarize_redis_obs(
             )
         shadow_30m_candidate = (
             source in v2cfg.V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES
-            and age_bucket == "near_fresh_15_30m"
+            and redis_age is not None
+            and redis_age > v2cfg.d0_xgb_live_source_age_limit_min(source)
+            and redis_age <= 30.0
         )
         if shadow_30m_candidate:
             shadow_30m_candidate_rows.append(
@@ -134,6 +158,10 @@ def summarize_redis_obs(
                 }
             )
         enriched["observed_max_source_normalized"] = source
+        enriched["source_live_eligible"] = _is_live_source_age(
+            source,
+            enriched.get("observed_max_age_min"),
+        )
         enriched["source_issue"] = issue
         source_counts[source] += 1
         age_bucket_counts[age_bucket] += 1
@@ -141,7 +169,7 @@ def summarize_redis_obs(
             source_issue_counts[issue] += 1
         if db_lookup_error:
             db_lookup_error_counts[db_lookup_error] += 1
-        if age_bucket != "fresh_le_15m" or issue or db_lookup_error:
+        if not enriched["source_live_eligible"] or issue or db_lookup_error:
             unhealthy += 1
         enriched_rows.append(enriched)
     total = len(rows)
@@ -166,6 +194,7 @@ def summarize_redis_obs(
         "metar_15_30m_count": sum(
             1 for row in shadow_30m_candidate_rows if row["observed_max_source"] == "metar"
         ),
+        "metar_15_20m_live_count": age_bucket_counts["metar_live_15_20m"],
         "iem_asos_15_30m_count": sum(
             1 for row in shadow_30m_candidate_rows if row["observed_max_source"] == "iem_asos"
         ),
@@ -224,7 +253,7 @@ def load_db_fresh_sources(now: datetime | None = None) -> dict[str, dict[str, An
                 if latest_dt is None:
                     continue
                 age = age_from_latest_time(row["obs_time"], now=now)
-                if age is None or age > v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
+                if not _is_live_source_age(source, age):
                     continue
                 candidate = {
                     "db_best_fresh_source": source,
@@ -293,6 +322,10 @@ def load_redis_obs(redis_url: str) -> list[dict[str, Any]]:
                 "fresh_le_15m": (
                     age_min is not None and age_min <= v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
                 ),
+                "source_live_eligible": _is_live_source_age(
+                    data.get("observed_max_source"),
+                    age_min,
+                ),
             }
         )
     return rows
@@ -310,16 +343,17 @@ def render_md(summary: dict[str, Any]) -> str:
         "# D0 Source Freshness",
         "",
         f"- Total cities: {summary['total_cities']}",
-        f"- Stale >{v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:g}m pct: {summary['stale_pct']:.1%}",
+        f"- Source-policy stale pct: {summary['stale_pct']:.1%}",
         f"- Unhealthy source pct: {summary['unhealthy_pct']:.1%}",
         f"- Alert: {summary['alert']}",
         f"- Redis stale but DB fresh count: {summary['redis_stale_but_db_fresh_count']}",
         f"- Shadow <=30m candidate count: {summary.get('shadow_30m_candidate_count', 0)}",
-        f"- METAR 15-30m count: {summary.get('metar_15_30m_count', 0)}",
+        f"- METAR live 15-20m count: {summary.get('metar_15_20m_live_count', 0)}",
+        f"- METAR shadow >20-30m count: {summary.get('metar_15_30m_count', 0)}",
         f"- IEM ASOS 15-30m count: {summary.get('iem_asos_15_30m_count', 0)}",
         f"- DB lookup error count: {summary.get('db_lookup_error_count', 0)}",
         "",
-        f"| City | Source | Latest source | Age min | Fresh <={v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:g}m | Source issue |",
+        "| City | Source | Latest source | Age min | Live source fresh | Source issue |",
         "|---|---|---|---:|---:|---|",
     ]
     for row in summary["rows"]:
@@ -329,7 +363,7 @@ def render_md(summary: dict[str, Any]) -> str:
                 source=row.get("observed_max_source_normalized") or "unknown",
                 latest_source=normalize_observation_source(row.get("latest_source")) or "unknown",
                 age="" if row.get("observed_max_age_min") is None else row["observed_max_age_min"],
-                fresh=row.get("fresh_le_15m"),
+                fresh=row.get("source_live_eligible"),
                 issue=row.get("source_issue") or "",
             )
         )

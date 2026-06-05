@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from scripts.report_d0_source_freshness import (
     age_from_latest_time,
     bucket_age,
+    bucket_source_age,
     load_collector_status,
     load_db_fresh_sources,
     load_redis_obs,
@@ -24,6 +25,16 @@ def test_bucket_age() -> None:
     assert bucket_age(30.0) == "near_fresh_15_30m"
     assert bucket_age(30.1) == "stale_gt_30m"
     assert bucket_age(-1.0) == "invalid_future"
+
+
+def test_bucket_source_age_uses_source_specific_live_policy(monkeypatch) -> None:
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", 15.0)
+    monkeypatch.setattr(v2cfg, "V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN", 20.0)
+
+    assert bucket_source_age("metar", 20.0) == "metar_live_15_20m"
+    assert bucket_source_age("metar", 20.1) == "near_fresh_15_30m"
+    assert bucket_source_age("iem_asos", 15.1) == "near_fresh_15_30m"
+    assert bucket_source_age("wu_intraday", 15.0) == "fresh_le_15m"
 
 
 def test_summarize_redis_obs_counts_sources_and_alert() -> None:
@@ -56,6 +67,12 @@ def test_summarize_redis_obs_counts_shadow_30m_candidates() -> None:
             "city": "B",
             "observed_max_source": "metar",
             "latest_source": "metar",
+            "observed_max_age_min": 18.0,
+        },
+        {
+            "city": "B2",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
             "observed_max_age_min": 22.0,
         },
         {
@@ -81,14 +98,16 @@ def test_summarize_redis_obs_counts_shadow_30m_candidates() -> None:
     summary = summarize_redis_obs(rows)
 
     assert summary["age_bucket_counts"]["fresh_le_15m"] == 1
+    assert summary["age_bucket_counts"]["metar_live_15_20m"] == 1
     assert summary["age_bucket_counts"]["near_fresh_15_30m"] == 3
     assert summary["age_bucket_counts"]["stale_gt_30m"] == 1
     assert summary["shadow_30m_candidate_count"] == 2
     assert summary["shadow_30m_candidate_rows"] == [
-        {"city": "B", "observed_max_source": "metar", "observed_max_age_min": 22.0},
+        {"city": "B2", "observed_max_source": "metar", "observed_max_age_min": 22.0},
         {"city": "C", "observed_max_source": "iem_asos", "observed_max_age_min": 25.0},
     ]
     assert summary["metar_15_30m_count"] == 1
+    assert summary["metar_15_20m_live_count"] == 1
     assert summary["iem_asos_15_30m_count"] == 1
 
 
@@ -250,6 +269,43 @@ def test_summarize_redis_obs_counts_db_fresh_replacement() -> None:
     ]
 
 
+def test_summarize_redis_obs_treats_metar_18m_db_row_as_fresh() -> None:
+    rows = [
+        {
+            "city": "Dallas",
+            "observed_max_source": "iem_asos",
+            "latest_source": "iem_asos",
+            "observed_max_age_min": 65.0,
+            "db_best_fresh_source": "metar",
+            "db_best_fresh_age_min": 18.0,
+            "db_best_fresh_latest_time_utc": "2026-06-01T19:42:00+00:00",
+        }
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert summary["redis_stale_but_db_fresh_count"] == 1
+    assert summary["redis_stale_but_db_fresh_rows"][0]["db_best_fresh_source"] == "metar"
+
+
+def test_summarize_redis_obs_does_not_shadow_live_metar_18m() -> None:
+    rows = [
+        {
+            "city": "Madrid",
+            "observed_max_source": "metar",
+            "latest_source": "metar",
+            "observed_max_age_min": 18.0,
+        }
+    ]
+
+    summary = summarize_redis_obs(rows, alert_pct=0.40)
+
+    assert summary["shadow_30m_candidate_count"] == 0
+    assert summary["metar_15_20m_live_count"] == 1
+    assert summary["unhealthy_pct"] == 0.0
+    assert summary["alert"] is False
+
+
 def test_summarize_redis_obs_ignores_malformed_db_age() -> None:
     rows = [
         {
@@ -307,7 +363,8 @@ def test_load_db_fresh_sources_skips_missing_and_malformed_obs_time(monkeypatch,
         [
             ("KDAL", None, "metar"),
             ("KDAL", "not-a-time", "metar"),
-            ("KDAL", "2026-06-01T19:55:00+00:00", "metar"),
+            ("KDAL", "2026-06-01T19:42:00+00:00", "metar"),
+            ("KDAL", "2026-06-01T19:44:00+00:00", "iem"),
         ],
     )
     conn.commit()
@@ -331,8 +388,8 @@ def test_load_db_fresh_sources_skips_missing_and_malformed_obs_time(monkeypatch,
     assert sources == {
         "Dallas": {
             "db_best_fresh_source": "metar",
-            "db_best_fresh_age_min": 5.0,
-            "db_best_fresh_latest_time_utc": "2026-06-01T19:55:00+00:00",
+            "db_best_fresh_age_min": 18.0,
+            "db_best_fresh_latest_time_utc": "2026-06-01T19:42:00+00:00",
         }
     }
     assert tiers_seen == ["weather"]
@@ -432,12 +489,13 @@ def test_render_md_uses_configured_threshold_label(monkeypatch) -> None:
     md = render_md(summary)
 
     assert "Unhealthy source pct" in md
-    assert "Stale >20m pct" in md
-    assert "Fresh <=20m" in md
+    assert "Source-policy stale pct" in md
+    assert "Live source fresh" in md
     assert "Source issue" in md
     assert "Redis stale but DB fresh count: 0" in md
     assert "Shadow <=30m candidate count: 0" in md
-    assert "METAR 15-30m count: 0" in md
+    assert "METAR live 15-20m count: 0" in md
+    assert "METAR shadow >20-30m count: 0" in md
     assert "IEM ASOS 15-30m count: 0" in md
     assert "Collector Status" in md
     assert "DB lookup error count: 0" in md

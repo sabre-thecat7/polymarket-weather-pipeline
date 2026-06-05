@@ -265,7 +265,6 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
         local_today = now_utc.astimezone(city_tz).date().isoformat()
 
         source_rank = OBSERVATION_SOURCE_PRIORITY
-        max_fresh_age_min = v2cfg.V2_D0_XGB_MAX_FRESH_SOURCE_AGE_MIN
 
         station_daily_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(station_daily)").fetchall()
@@ -319,11 +318,11 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
                     parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.astimezone(timezone.utc)
 
-        def _is_fresh(obs_dt: datetime | None) -> bool:
+        def _is_fresh(obs_dt: datetime | None, source: str | None) -> bool:
             if obs_dt is None:
                 return False
             age_min = (now_utc - obs_dt).total_seconds() / 60.0
-            return -5.0 <= age_min <= max_fresh_age_min
+            return -5.0 <= age_min <= v2cfg.d0_xgb_live_source_age_limit_min(source)
 
         obs_pairs = []
         for row in obs_rows:
@@ -389,7 +388,8 @@ def _hydrate_obs(r: redis_lib.Redis, conn: sqlite3.Connection) -> int:
                     max(
                         (obs_dt for _rank, _temp, _row, obs_dt in candidates if obs_dt),
                         default=None,
-                    )
+                    ),
+                    source,
                 )
             ]
             candidate_sources = fresh_sources or list(source_groups)
