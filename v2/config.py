@@ -499,6 +499,10 @@ V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN = _env_float_strict(
     "V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN",
     15.0,
 )
+V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN = _env_float_strict(
+    "V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN",
+    20.0,
+)
 V2_D0_XGB_STRATEGY_ROUTER_ENABLED = _env_bool_strict(
     "V2_D0_XGB_STRATEGY_ROUTER_ENABLED",
     True,
@@ -574,6 +578,15 @@ V2_D0_SOURCE_STALE_ALERT_CYCLES = _env_int_strict(
     min_value=1,
 )
 V2_D0_XGB_LIVE_ALLOWED_OBSERVED_SOURCES = frozenset({"wu_intraday", "iem_asos", "metar"})
+
+
+def d0_xgb_live_source_age_limit_min(observed_max_source: str | None) -> float:
+    source = normalize_observation_source(observed_max_source)
+    if source == "metar":
+        return V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN
+    return V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN
+
+
 V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER = _env_float_strict(
     "V2_D0_XGB_PROXY_SOURCE_SIZE_MULTIPLIER",
     0.50,
@@ -974,7 +987,7 @@ def live_d0_xgb_observed_source_reject_reason(
         return V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON
     if not math.isfinite(age) or age < 0:
         return V2_D0_XGB_OBSERVED_AGE_INVALID_REJECT_REASON
-    if age > V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN:
+    if age > d0_xgb_live_source_age_limit_min(source):
         return V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
 
     return None

@@ -311,6 +311,46 @@ def test_d0_xgb_side_budgets_must_fit_total_budget(monkeypatch):
         _reload_v2_config()
 
 
+def test_d0_xgb_metar_15_20m_live_source_age_policy(monkeypatch):
+    monkeypatch.delenv("V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", raising=False)
+    monkeypatch.delenv("V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN", raising=False)
+
+    cfg = _reload_v2_config()
+
+    assert cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN == pytest.approx(15.0)
+    assert cfg.V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN == pytest.approx(20.0)
+    assert cfg.d0_xgb_live_source_age_limit_min("metar") == pytest.approx(20.0)
+    assert cfg.d0_xgb_live_source_age_limit_min("METAR") == pytest.approx(20.0)
+    assert cfg.d0_xgb_live_source_age_limit_min("iem_asos") == pytest.approx(15.0)
+    assert cfg.d0_xgb_live_source_age_limit_min("wu_intraday") == pytest.approx(15.0)
+
+    assert cfg.live_d0_xgb_observed_source_reject_reason("metar", 19.9) is None
+    assert cfg.live_d0_xgb_observed_source_reject_reason("metar", 20.0) is None
+    assert (
+        cfg.live_d0_xgb_observed_source_reject_reason("metar", 20.1)
+        == cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+    )
+    assert (
+        cfg.live_d0_xgb_observed_source_reject_reason("iem_asos", 15.1)
+        == cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+    )
+
+
+def test_d0_xgb_metar_live_source_age_policy_env_override(monkeypatch):
+    monkeypatch.setenv("V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN", "12")
+    monkeypatch.setenv("V2_D0_XGB_METAR_LIVE_MAX_SOURCE_AGE_MIN", "18")
+
+    cfg = _reload_v2_config()
+
+    assert cfg.d0_xgb_live_source_age_limit_min("metar") == pytest.approx(18.0)
+    assert cfg.d0_xgb_live_source_age_limit_min("iem_asos") == pytest.approx(12.0)
+    assert cfg.live_d0_xgb_observed_source_reject_reason("metar", 18.0) is None
+    assert (
+        cfg.live_d0_xgb_observed_source_reject_reason("metar", 18.1)
+        == cfg.V2_D0_XGB_OBSERVED_AGE_STALE_REJECT_REASON
+    )
+
+
 def test_d0_xgb_strategy_router_defaults(monkeypatch):
     for name in (
         "V2_D0_XGB_STRATEGY_ROUTER_ENABLED",
