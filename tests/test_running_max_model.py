@@ -202,6 +202,34 @@ class TestSizingMultiplier:
         mult = _sizing_multiplier("Dallas", 24, "ols", "NO", None, None)
         assert 0.1 <= mult <= 1.1
 
+    def test_ols_still_obeys_drawdown_throttle(self):
+        from unittest.mock import patch
+
+        from v2.signal_engine import _sizing_multiplier
+
+        with patch("v2.bankroll.drawdown_multiplier", return_value=0.25):
+            mult = _sizing_multiplier("Dallas", 24, "ols", "NO", None, None)
+
+        assert mult == 0.25
+
+    def test_d0_xgb_can_ignore_drawdown_throttle(self):
+        from unittest.mock import patch
+
+        from v2.signal_engine import _sizing_multiplier
+
+        with patch("v2.bankroll.drawdown_multiplier", return_value=0.25):
+            mult = _sizing_multiplier(
+                "Dallas",
+                0,
+                "xgb",
+                "NO",
+                None,
+                None,
+                ignore_drawdown_throttle=True,
+            )
+
+        assert mult == 1.0
+
 
 class TestFromDB:
     """Integration test — loads from actual DB."""

@@ -121,6 +121,8 @@ def _sizing_multiplier(
     side: str,
     xgb_bucket_prob: float | None,
     model_server=None,
+    *,
+    ignore_drawdown_throttle: bool = False,
 ) -> float:
     """Compute composite sizing multiplier from calibration quality, XGB overlay,
     and drawdown throttle. Returns a multiplier in (0, 1.1].
@@ -156,12 +158,13 @@ def _sizing_multiplier(
         # >10%: baseline (non-monotonic, don't over-engineer)
 
     # Drawdown throttle
-    try:
-        from v2.bankroll import drawdown_multiplier
+    if not ignore_drawdown_throttle:
+        try:
+            from v2.bankroll import drawdown_multiplier
 
-        mult *= drawdown_multiplier()
-    except Exception:
-        pass
+            mult *= drawdown_multiplier()
+        except Exception:
+            pass
 
     return max(0.1, min(1.1, mult))
 
@@ -2456,7 +2459,15 @@ class SignalEngine:
             # Use in-memory XGB probs from current cycle (not DB — avoids stale/wrong-lead)
             _xgb_bp = _xgb_bucket_probs.get(b["short"]) if side == "NO" else None
             sizing_mult = _sizing_multiplier(
-                city, lead_hours, signal_source, side, _xgb_bp, self.model_server
+                city,
+                lead_hours,
+                signal_source,
+                side,
+                _xgb_bp,
+                self.model_server,
+                ignore_drawdown_throttle=(
+                    is_live and is_d0_xgb_live_cycle and v2cfg.V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE
+                ),
             )
             size *= sizing_mult
 

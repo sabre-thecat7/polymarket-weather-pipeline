@@ -358,6 +358,16 @@ def test_d0_xgb_metar_live_source_age_policy_env_override(monkeypatch):
     )
 
 
+def test_d0_xgb_ignore_drawdown_throttle_default_and_override(monkeypatch):
+    monkeypatch.delenv("V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE", raising=False)
+    cfg = _reload_v2_config()
+    assert cfg.V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE is True
+
+    monkeypatch.setenv("V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE", "false")
+    cfg = _reload_v2_config()
+    assert cfg.V2_D0_XGB_IGNORE_DRAWDOWN_THROTTLE is False
+
+
 def test_d0_xgb_strategy_router_defaults(monkeypatch):
     for name in (
         "V2_D0_XGB_STRATEGY_ROUTER_ENABLED",
