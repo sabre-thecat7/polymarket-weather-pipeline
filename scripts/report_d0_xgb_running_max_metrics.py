@@ -191,7 +191,8 @@ def _shadow_30m_candidate(row: dict[str, Any]) -> bool:
         age = float(row.get("observed_max_age_min"))
     except (TypeError, ValueError):
         return False
-    return v2cfg.V2_D0_XGB_LIVE_MAX_SOURCE_AGE_MIN < age <= 30.0
+    live_age_limit = v2cfg.d0_xgb_live_source_age_limit_min(source)
+    return live_age_limit < age <= 30.0
 
 
 def _pf_summary(rows: list[dict[str, Any]]) -> dict[str, float | int | None]:

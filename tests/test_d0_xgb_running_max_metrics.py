@@ -511,10 +511,9 @@ def test_report_counts_shadow_30m_source_age_candidates():
 
     report = build_report_from_conn(conn, mode="live", hours=24, now="2026-06-03T13:00:00+00:00")
 
-    assert report["summary"]["shadow_30m_candidate_count"] == 2
+    assert report["summary"]["shadow_30m_candidate_count"] == 1
     assert report["summary"]["shadow_30m_candidate_by_source"] == {
         "iem_asos": 1,
-        "metar": 1,
     }
 
 
